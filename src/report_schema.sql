@@ -860,8 +860,14 @@ SELECT CASE t.status
                    SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('solve_redundant_given', 'solve_disabled_by_truth_false', 'solve_vacuous_disjunction')
                )
            ) THEN 'spec_or_invariant_defect'
-           WHEN t.kind = 'solve' AND EXISTS (
-               SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict = 'GaveUp'
+           WHEN t.kind = 'solve' AND (
+               EXISTS (
+                   SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict = 'GaveUp'
+               ) OR EXISTS (
+                   SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('solve_vacuity_check_capped', 'solve_necessity_check_gave_up')
+               ) OR EXISTS (
+                   SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('solve_vacuity_check_capped', 'solve_necessity_check_gave_up')
+               )
            ) THEN 'resource_or_horizon_ceiling'
            WHEN EXISTS (
                SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'solve_certify_budget_exceeded'
@@ -961,6 +967,7 @@ WITH base AS (
            t.trust_level,
            t.summary_line,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id) AS claim_count,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.verdict IN ('Proved', 'None') AND c.vacuous = 0) AS certifiable_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.verdict = 'Proved') AS proved_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.query_kind IN ('prove', 'prove_when')) AS prove_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict IN ('Proved', 'Found', 'Listed') OR (c.verdict = 'None' AND coalesce(c.expect_mode, '') <> 'Satisfiable')) AND c.vacuous = 0) AS ok_claims,
@@ -1095,6 +1102,7 @@ SELECT j.target_id,
        j.status,
        j.trust_level,
        j.claim_count,
+       j.certifiable_claims,
        j.certified_claims,
        j.certify_requested_claims,
        j.vacuity_checked_claims,
@@ -1147,9 +1155,9 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.claim_count > 0 AND j.certified_claims = j.claim_count THEN ' · DRUP certified'
-                               WHEN j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.claim_count || ' DRUP certified'
-                               WHEN j.claim_count > 0 THEN ' · uncertified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims >= j.certifiable_claims THEN ' · DRUP certified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.certifiable_claims || ' DRUP certified'
+                               WHEN j.certifiable_claims > 0 THEN ' · uncertified'
                                ELSE ''
                            END ||
                            CASE
@@ -1183,9 +1191,9 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.claim_count > 0 AND j.certified_claims = j.claim_count THEN ' · DRUP certified'
-                               WHEN j.claim_count > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.claim_count || ' DRUP certified'
-                               WHEN j.model_mode LIKE 'symbolic_%' AND j.claim_count > 0 THEN ' · uncertified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims >= j.certifiable_claims THEN ' · DRUP certified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.certifiable_claims || ' DRUP certified'
+                               WHEN j.model_mode LIKE 'symbolic_%' AND j.certifiable_claims > 0 THEN ' · uncertified'
                                ELSE ''
                            END ||
                            CASE WHEN j.dedup_mode IS NOT NULL AND j.dedup_mode <> '' THEN ' · ' || j.dedup_mode ELSE '' END ||
@@ -1196,8 +1204,8 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.goals_total > 0 THEN ' · goals ' || j.goals_reached || '/' || j.goals_total
                                WHEN j.has_symbolic_goals_unchecked = 1 THEN ' · goals unchecked'
+                               WHEN j.goals_total > 0 THEN ' · goals ' || j.goals_reached || '/' || j.goals_total
                                ELSE ''
                            END ||
                            CASE

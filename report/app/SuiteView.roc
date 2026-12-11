@@ -313,6 +313,10 @@ SuiteView := [].{
 		}
 		kind = Decode.text(record, "kind")
 		claim_count = Decode.uint(assurance, "claim_count")
+		certifiable = match Decode.uint_opt(assurance, "certifiable_claims") {
+			Ok(n) => n
+			Err(_) => claim_count
+		}
 		certified = Decode.uint(assurance, "certified_claims")
 		vac_ignored = Decode.uint(assurance, "vacuity_ignored_claims")
 		max_budget = Decode.number(assurance, "max_budget_pct") ?? 0.0
@@ -341,13 +345,13 @@ SuiteView := [].{
 			if (match mut_score { Ok(pct) => pct < 100.0, Err(_) => False }) { [{ label: "Mutants <100%", tone: "warn" }] } else { [] },
 		].fold([], |acc, xs| acc.concat(xs))
 		positive = [
-			if claim_count > 0 and certified == claim_count { [{ label: "DRUP", tone: "ok" }] } else { [] },
+			if certifiable > 0 and certified >= certifiable { [{ label: "DRUP", tone: "ok" }] } else { [] },
 			if extent == "Exhausted" { [{ label: "Exhausted", tone: "ok" }] } else { [] },
 			if (!paired_fuzz_id.is_empty() and ["verified", "improved", "passed_bounded"].contains(paired_fuzz_status)) or (kind == "fuzz" and !paired_spec_id.is_empty()) { [{ label: "Cross-checked", tone: "ok" }] } else { [] },
 			if (match mut_score { Ok(pct) => pct >= 100.0, Err(_) => False }) { [{ label: "Mutants 100%", tone: "ok" }] } else { [] },
 		].fold([], |acc, xs| acc.concat(xs))
 		neutral = [
-			if claim_count > 0 and certified < claim_count and (kind == "solve" or model_mode.starts_with("symbolic_")) { [{ label: "Uncertified", tone: "" }] } else { [] },
+			if certifiable > 0 and certified < certifiable and (kind == "solve" or model_mode.starts_with("symbolic_")) { [{ label: "Uncertified", tone: "" }] } else { [] },
 			if dedup == "Exact" { [{ label: "Exact", tone: "" }] } else { [] },
 			if dedup == "KeyOnly" or dedup == "Key-only" { [{ label: "Key-only", tone: "" }] } else { [] },
 			if verify == "EveryStep" { [{ label: "EveryStep", tone: "" }] } else { [] },

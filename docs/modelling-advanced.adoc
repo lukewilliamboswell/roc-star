@@ -262,12 +262,14 @@ Three built-in checks keep symbolic proofs honest:
 
 Automatic DRUP certification (`certify`):: On `prove_inductive_target`,
 `bmc_target`, and `prove_k_inductive_target`, `certify` defaults to `Auto`:
-every UNSAT solver claim within `Solve.auto_certify_max_clauses` (20,000) and
-`Solve.auto_certify_max_conflicts` (5,000) is independently verified by the
-DRUP proof checker. (Direct pure calls such as `Model.prove_inductive` default
-to `certify: Off` unless you pass `certify: Auto` or `certify: Always`.) Pass
-`--certify` to `TARGET suite` (or set `ROC_STAR_SOLVE_CERTIFY=1`) to force
-`Always` certification on every symbolic claim.
+`prove_inductive_target` and `bmc_target` certify UNSAT proof claims directly
+up to `Solve.auto_certify_max_clauses` (20,000), while `prove_k_inductive_target`
+(winning `k` replay) and UNSAT `find` queries apply both the 20,000-clause and
+`Solve.auto_certify_max_conflicts` (5,000) caps. (Direct pure calls such as
+`Model.prove_inductive` default to `certify: Off` unless you pass `certify: Auto`
+or `certify: Always`.) Pass `--certify` to `TARGET suite` (or set
+`ROC_STAR_SOLVE_CERTIFY=1`) to force `Always` certification on every symbolic
+claim.
 Action-guard non-vacuity (`vacuity`):: A typo in a guard (such as `s.lt(0)` on
 an unsigned counter) disables an action completely; 1-step or `k`-step induction
 would then skip that action and still report `Proved`. Both `prove_inductive`

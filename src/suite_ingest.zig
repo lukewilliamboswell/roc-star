@@ -636,6 +636,16 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
                 "INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES (?1,?2,'solve_to_fuzz','This fuzz target cross-checks the paired symbolic Solve target.')",
                 .{ solve_id, target },
             );
+        } else if (try lookupPairedTarget(
+            d,
+            "SELECT target_id FROM targets WHERE name=?1 AND kind='model_explore' AND target_id!=?2 ORDER BY seq_order LIMIT 1",
+            paired_name,
+            target,
+        )) |model_id| {
+            try d.run(
+                "INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES (?1,?2,'model_to_fuzz','This fuzz target cross-checks or extends the paired Model target.')",
+                .{ model_id, target },
+            );
         }
     }
     const comparison = get(report, "baseline_comparison");

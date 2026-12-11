@@ -301,14 +301,19 @@ ModelView := [].{
 		cert_items = if claims.is_empty() {
 			[]
 		} else {
-			cert_n = claims.keep_if(|c| Decode.text(c, "certified") == "1").len()
-			total_steps = claims.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
-			if cert_n == claims.len() {
-				[{ label: "Certification", value: "DRUP · ${Fmt.grouped(total_steps)} steps", tone: Good }]
-			} else if cert_n > 0 {
-				[{ label: "Certification", value: "${cert_n.to_str()}/${claims.len().to_str()} DRUP", tone: Caution }]
+			certifiable = claims.keep_if(|c| ["Proved", "None"].contains(Decode.text(c, "verdict")) and Decode.text(c, "vacuous") != "1")
+			if certifiable.is_empty() {
+				[]
 			} else {
-				[{ label: "Certification", value: "Uncertified", tone: Neutral }]
+				cert_n = certifiable.keep_if(|c| Decode.text(c, "certified") == "1").len()
+				total_steps = certifiable.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
+				if cert_n >= certifiable.len() {
+					[{ label: "Certification", value: "DRUP · ${Fmt.grouped(total_steps)} steps", tone: Good }]
+				} else if cert_n > 0 {
+					[{ label: "Certification", value: "${cert_n.to_str()}/${certifiable.len().to_str()} DRUP", tone: Caution }]
+				} else {
+					[{ label: "Certification", value: "Uncertified", tone: Neutral }]
+				}
 			}
 		}
 		dedup_items = if dedup.is_empty() {
@@ -360,21 +365,27 @@ ModelView := [].{
 	claims_panel = |claims| {
 		summary_info = claims.map(|cs| {
 			total = cs.len()
-			cert = cs.keep_if(|c| Decode.text(c, "certified") == "1").len()
-			steps = cs.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
-			(badge_txt, badge_cls) = if total > 0 and cert == total {
+			certifiable = cs.keep_if(|c| ["Proved", "None"].contains(Decode.text(c, "verdict")) and Decode.text(c, "vacuous") != "1")
+			cert = certifiable.keep_if(|c| Decode.text(c, "certified") == "1").len()
+			steps = certifiable.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
+			(badge_txt, badge_cls) = if certifiable.is_empty() {
+				("SAT only", "suite-badge")
+			} else if cert >= certifiable.len() {
 				("✓ DRUP-certified · ${Fmt.grouped(steps)} steps", "suite-badge pass")
 			} else if cert > 0 {
-				("${cert.to_str()}/${total.to_str()} DRUP-certified", "suite-badge caution")
+				("${cert.to_str()}/${certifiable.len().to_str()} DRUP-certified", "suite-badge caution")
 			} else {
 				("Uncertified", "suite-badge")
 			}
 			{ title: "Symbolic solver claims (${total.to_str()})", badge_txt, badge_cls }
 		})
 		table_rows = claims.map(|cs| cs.map(|c| {
+			verdict_c = Decode.text(c, "verdict")
 			cert_txt = if Decode.text(c, "certified") == "1" {
 				s = Decode.text(c, "proof_steps")
 				if s.is_empty() { "✓ DRUP" } else { "✓ DRUP (${Fmt.grouped(Decode.uint(c, "proof_steps"))})" }
+			} else if !["Proved", "None"].contains(verdict_c) or Decode.text(c, "vacuous") == "1" {
+				"—"
 			} else {
 				"Uncertified"
 			}

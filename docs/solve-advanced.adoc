@@ -227,7 +227,8 @@ stage introduces bounded ranges (`u16_in`, etc.) or non-functional relations.
 |`Solve.transfer`
 |Moves to a new *unbounded* variable record `vb` via a pure function
 `map : va -> vb`, proving `prev_frontier(a) => proves(map(a))` without doubling
-SAT variables. Fails with `Err(Malformed)` if `vars` declares bounded ranges
+SAT variables. Ensure `map(a)` produces values matching the bit widths declared
+in `vars`. Fails with `Err(Malformed)` if `vars` declares bounded ranges
 (switch to `Solve.bridge` in that case).
 
 |`Solve.lemmas_target(name, chain)`

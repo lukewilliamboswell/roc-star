@@ -1955,6 +1955,7 @@ const BenchFitRow = struct {
 
 const AssuranceRow = struct {
     claim_count: i64 = 0,
+    certifiable_claims: i64 = 0,
     certified_claims: i64 = 0,
     certify_requested_claims: i64 = 0,
     vacuity_checked_claims: i64 = 0,
@@ -2497,7 +2498,7 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
 
     if (caps.has_assurance_view) {
         const aq = try database.prepare(
-            "SELECT claim_count,certified_claims,certify_requested_claims,vacuity_checked_claims,vacuity_ignored_claims," ++
+            "SELECT claim_count,certifiable_claims,certified_claims,certify_requested_claims,vacuity_checked_claims,vacuity_ignored_claims," ++
                 "necessity_checked_claims,redundant_hypotheses_claims,max_budget_pct," ++
                 "model_mode,model_extent,bounded_reason,dedup_mode,por_mode,por_disabled_reason,verify_mode,total_states,goals_reached,goals_total,dead_events," ++
                 "fuzz_attempted,fuzz_accepted,fuzz_accepted_pct,fuzz_decode_rejected,fuzz_property_rejected,fuzz_goals_reached,fuzz_goals_total,fuzz_examples_total,fuzz_retained_witnesses,fuzz_trace_rules_passed,fuzz_trace_rules_total," ++
@@ -2510,48 +2511,49 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
         if (try aq.step() == .row) {
             t.assurance = .{
                 .claim_count = colInt(aq, 0) orelse 0,
-                .certified_claims = colInt(aq, 1) orelse 0,
-                .certify_requested_claims = colInt(aq, 2) orelse 0,
-                .vacuity_checked_claims = colInt(aq, 3) orelse 0,
-                .vacuity_ignored_claims = colInt(aq, 4) orelse 0,
-                .necessity_checked_claims = colInt(aq, 5) orelse 0,
-                .redundant_hypotheses_claims = colInt(aq, 6) orelse 0,
-                .max_budget_pct = colReal(aq, 7),
-                .model_mode = try colStr(a, aq, 8),
-                .model_extent = try colStr(a, aq, 9),
-                .bounded_reason = try colStr(a, aq, 10),
-                .dedup_mode = try colStr(a, aq, 11),
-                .por_mode = try colStr(a, aq, 12),
-                .por_disabled_reason = try colStr(a, aq, 13),
-                .verify_mode = try colStr(a, aq, 14),
-                .total_states = colInt(aq, 15),
-                .goals_reached = colInt(aq, 16),
-                .goals_total = colInt(aq, 17),
-                .dead_events = colInt(aq, 18),
-                .fuzz_attempted = colInt(aq, 19),
-                .fuzz_accepted = colInt(aq, 20),
-                .fuzz_accepted_pct = colReal(aq, 21),
-                .fuzz_decode_rejected = colInt(aq, 22),
-                .fuzz_property_rejected = colInt(aq, 23),
-                .fuzz_goals_reached = colInt(aq, 24),
-                .fuzz_goals_total = colInt(aq, 25),
-                .fuzz_examples_total = colInt(aq, 26),
-                .fuzz_retained_witnesses = colInt(aq, 27),
-                .fuzz_trace_rules_passed = colInt(aq, 28),
-                .fuzz_trace_rules_total = colInt(aq, 29),
-                .total_mutants = colInt(aq, 30),
-                .killed_mutants = colInt(aq, 31),
-                .survived_mutants = colInt(aq, 32),
-                .mutation_score_pct = colReal(aq, 33),
-                .paired_target_id = colInt(aq, 34),
-                .paired_fuzz_id = colInt(aq, 35),
-                .paired_fuzz_name = try colStr(a, aq, 36),
-                .paired_fuzz_status = try colStr(a, aq, 37),
-                .paired_mutants_id = colInt(aq, 38),
-                .paired_mutation_score_pct = colReal(aq, 39),
-                .paired_symbolic_id = colInt(aq, 40),
-                .paired_spec_id = colInt(aq, 41),
-                .evidence_summary = try colStr(a, aq, 42),
+                .certifiable_claims = colInt(aq, 1) orelse 0,
+                .certified_claims = colInt(aq, 2) orelse 0,
+                .certify_requested_claims = colInt(aq, 3) orelse 0,
+                .vacuity_checked_claims = colInt(aq, 4) orelse 0,
+                .vacuity_ignored_claims = colInt(aq, 5) orelse 0,
+                .necessity_checked_claims = colInt(aq, 6) orelse 0,
+                .redundant_hypotheses_claims = colInt(aq, 7) orelse 0,
+                .max_budget_pct = colReal(aq, 8),
+                .model_mode = try colStr(a, aq, 9),
+                .model_extent = try colStr(a, aq, 10),
+                .bounded_reason = try colStr(a, aq, 11),
+                .dedup_mode = try colStr(a, aq, 12),
+                .por_mode = try colStr(a, aq, 13),
+                .por_disabled_reason = try colStr(a, aq, 14),
+                .verify_mode = try colStr(a, aq, 15),
+                .total_states = colInt(aq, 16),
+                .goals_reached = colInt(aq, 17),
+                .goals_total = colInt(aq, 18),
+                .dead_events = colInt(aq, 19),
+                .fuzz_attempted = colInt(aq, 20),
+                .fuzz_accepted = colInt(aq, 21),
+                .fuzz_accepted_pct = colReal(aq, 22),
+                .fuzz_decode_rejected = colInt(aq, 23),
+                .fuzz_property_rejected = colInt(aq, 24),
+                .fuzz_goals_reached = colInt(aq, 25),
+                .fuzz_goals_total = colInt(aq, 26),
+                .fuzz_examples_total = colInt(aq, 27),
+                .fuzz_retained_witnesses = colInt(aq, 28),
+                .fuzz_trace_rules_passed = colInt(aq, 29),
+                .fuzz_trace_rules_total = colInt(aq, 30),
+                .total_mutants = colInt(aq, 31),
+                .killed_mutants = colInt(aq, 32),
+                .survived_mutants = colInt(aq, 33),
+                .mutation_score_pct = colReal(aq, 34),
+                .paired_target_id = colInt(aq, 35),
+                .paired_fuzz_id = colInt(aq, 36),
+                .paired_fuzz_name = try colStr(a, aq, 37),
+                .paired_fuzz_status = try colStr(a, aq, 38),
+                .paired_mutants_id = colInt(aq, 39),
+                .paired_mutation_score_pct = colReal(aq, 40),
+                .paired_symbolic_id = colInt(aq, 41),
+                .paired_spec_id = colInt(aq, 42),
+                .evidence_summary = try colStr(a, aq, 43),
             };
         }
     }
@@ -2611,6 +2613,11 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             caveatHasCode(caveats.items, "solve_vacuous_disjunction"))
         {
             has_spec = true;
+        }
+        if (caveatHasCode(caveats.items, "solve_vacuity_check_capped") or
+            caveatHasCode(caveats.items, "solve_necessity_check_gave_up"))
+        {
+            has_gave_up = true;
         }
         t.failure_mode = first_bad orelse (if (caveats.items.len > 0) caveats.items[0] else t.status);
         t.repair_class = if (has_platform)
@@ -3076,8 +3083,8 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         }
 
         if (t.assurance) |as| {
-            if (as.claim_count > as.certified_claims) {
-                uncertified_claims += @intCast(as.claim_count - as.certified_claims);
+            if (as.certifiable_claims > as.certified_claims) {
+                uncertified_claims += @intCast(as.certifiable_claims - as.certified_claims);
                 uncertified_targets += 1;
             }
             if (as.vacuity_ignored_claims > 0) vacuity_ignored_claims += @intCast(as.vacuity_ignored_claims);
@@ -3095,7 +3102,8 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         } else {
             var target_uncert: usize = 0;
             for (t.solve_claims) |c| {
-                if (!c.certified) target_uncert += 1;
+                const certifiable = !c.vacuous and (std.mem.eql(u8, c.verdict, "Proved") or std.mem.eql(u8, c.verdict, "None"));
+                if (certifiable and !c.certified) target_uncert += 1;
                 if (c.vacuity_status) |vs| if (std.mem.eql(u8, vs, "ignored")) {
                     vacuity_ignored_claims += 1;
                 };
