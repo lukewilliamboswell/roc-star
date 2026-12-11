@@ -50,6 +50,9 @@ main! = |raw_args| {
 validate_script_headers! = |root| {
 	blueprint = Path.read_utf8!(Path.join(root, "Blueprint.roc"))?
 	tooling_roc = Tooling.stable_tag(blueprint)?
+	if !blueprint.contains("Fetch(\"roc\", Recipes.roc_release(\"${tooling_roc}\"))") {
+		return Err(PlatformCompilerMustMatchToolingRelease(tooling_roc))
+	}
 	locked = Tooling.roc_packages(blueprint)?
 	scripts = Files.direct_files!(Path.join(root, "scripts"))?.keep_if(|path| Path.ext(path).map_ok(Path.display) == Ok("roc"))
 	for path in scripts {
@@ -157,8 +160,8 @@ validate_recipe_paths! = |root| {
 	Ok({})
 }
 
-## The platform, its targets and every other Roc file outside scripts/ float
-## on the latest nightly, so none of them may carry a compiler pin.
+## Keep the compiler choice in Blueprint. Applications remain usable with
+## other compilers for compatibility checks.
 validate_unpinned_sources! = |root| {
 	for relative in legacy_pin_files {
 		if Path.exists!(Path.join(root, relative))? {

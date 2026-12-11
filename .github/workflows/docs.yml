@@ -20,22 +20,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # One run uses one compiler: the tag is resolved here and passed to every job.
-  resolve:
-    name: Resolve the latest Roc nightly
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      nightly-tag: ${{ steps.nightly.outputs.tag }}
-    steps:
-      - id: nightly
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "tag=$(gh api repos/roc-lang/nightlies/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: resolve
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -50,10 +35,11 @@ jobs:
         with:
           install-nix: 'true'
 
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
+      - name: Use the compiler locked by Blueprint
+        run: |
+          compiler=$(blueprint run roc-path)
+          test -x "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
 
       - id: renderer
         name: Locate the roc-docs renderer Blueprint.lock pins

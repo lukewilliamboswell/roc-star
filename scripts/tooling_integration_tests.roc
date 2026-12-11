@@ -19,6 +19,7 @@ import src/Integrity
 import src/LinkInputs
 import src/Project
 import src/ReleaseExamples
+import src/RocSource
 import src/Script
 import src/TargetSuites
 
@@ -44,7 +45,7 @@ main! = |_args| {
 			AutomationIO.run!("git", ["init", "-q"], source)?
 			AutomationIO.run!("git", ["add", "."], source)?
 			manifest : ReleaseExamples.Manifest
-			manifest = { schema: 1, version: "1.2.3", source_sha: Str.repeat("a", 40), platform_url: "https://github.com/owner/repo/releases/download/1.2.3/hash.tar.zst", compiler: "nightly-2026-09-26-d6267b4" }
+			manifest = { schema: 1, version: "1.2.3", source_sha: Str.repeat("a", 40), platform_url: "https://github.com/owner/repo/releases/download/1.2.3/hash.tar.zst", compiler: "0.1.0" }
 			first = Path.join(temp, "one.zip")
 			second = Path.join(temp, "two.zip")
 			original = Path.read_utf8!(Path.join(source, "examples/nested/main.roc"))?
@@ -93,7 +94,9 @@ main! = |_args| {
 			Script.require!(actual == manifest, "Manifest must survive packaging")?
 			Script.require!(ReleaseExamples.unpack!(first, suite) |> Try.is_err, "Unpacking must require a fresh destination")?
 			Script.require!(Path.is_file!(Path.join(suite, "examples/shared/main.roc"))?, "Package must include the helper packages beside the examples")?
-			Script.require!(!Path.read_utf8!(Path.join(suite, "examples/nested/main.roc"))?.contains("roc: \"nightly"), "An archived example must not pin a compiler")?
+			archived = Path.read_utf8!(Path.join(suite, "examples/nested/main.roc"))?
+			header = RocSource.app_header(archived)?.first()?
+			Script.require!(!header.fields.any(|field| field.name == "roc"), "An archived example must not pin a compiler")?
 			ReleaseExamples.rewrite!(suite, "roc", "nightly-2026-09-29-7f11a82")?
 			Script.require!(ReleaseExamples.validate_release!(suite) |> Try.is_err, "Reject modified publication compiler")?
 			ReleaseExamples.rewrite!(suite, "roc", manifest.compiler)?

@@ -1,23 +1,13 @@
 name: Fuzz builtins
 
-# A bounded daily search of the builtin targets on the latest Roc nightly. A
-# new nightly can change how a builtin behaves without any change here, and
-# neither pull-request smoke runs nor the published examples search for long
-# enough to notice. Each target fuzzes for a few seconds from the corpus the
-# previous run left in the Actions cache, about ten minutes in all. A target
-# that fails keeps its input as an artifact; reproduce it with `replay`, not
-# with the seed. This workflow never commits, opens issues or publishes.
+# Run each builtin target against the pinned compiler and retain failing
+# inputs for replay. The daily run starts with the last cached corpus.
 on:
   schedule:
     # Daily, after the Nightly compatibility run.
     - cron: "47 14 * * *"
   workflow_dispatch:
     inputs:
-      nightly-tag:
-        description: Roc nightly to search with; empty uses the latest
-        required: false
-        default: ""
-        type: string
       seconds:
         description: Seconds each target fuzzes
         required: false
@@ -53,19 +43,11 @@ jobs:
         with:
           install-nix: 'true'
 
-      - id: nightly
-        name: Resolve the Roc nightly
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REQUESTED: ${{ inputs.nightly-tag }}
+      - name: Use the compiler locked by Blueprint
         run: |
-          tag="${REQUESTED:-$(gh api repos/roc-lang/nightlies/releases/latest --jq .tag_name)}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-      - name: Install that nightly
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ steps.nightly.outputs.tag }}
+          compiler=$(blueprint run roc-path)
+          test -x "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
 
       - name: Restore the content-addressed linker-input download cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -119,13 +101,11 @@ jobs:
       - name: Record what ran
         if: always()
         env:
-          NIGHTLY_TAG: ${{ steps.nightly.outputs.tag }}
           SECONDS_PER_TARGET: ${{ inputs.seconds || '8' }}
         run: |
           {
             echo "## Builtin search"
             echo
-            echo "- Nightly: \`$NIGHTLY_TAG\`"
             echo "- \`roc version\`: \`$(roc version)\`"
             echo "- Source commit: \`$GITHUB_SHA\`"
             echo "- Targets: every case under \`tests/targets/builtins/\`, $SECONDS_PER_TARGET seconds each, on x64musl"

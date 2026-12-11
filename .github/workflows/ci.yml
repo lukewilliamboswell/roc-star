@@ -1,11 +1,7 @@
 name: CI
 
-# Tests the working tree. The scripts run on the tooling compiler that
-# Blueprint.roc names; the platform, its targets and the bundle a release would
-# publish are checked with the latest Roc nightly, which is not pinned. A new
-# nightly can therefore fail an untouched pull request: compare with the latest
-# Nightly compatibility run and with trunk before treating a failure as a
-# regression in the change.
+# The platform, scripts and bundles use the compiler in Blueprint.lock.
+# nightly.yml checks the published release separately.
 on:
   pull_request:
   push:
@@ -19,20 +15,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # One run uses one compiler: the tag is resolved here and passed to every job.
-  resolve:
-    name: Resolve the latest Roc nightly
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      nightly-tag: ${{ steps.nightly.outputs.tag }}
-    steps:
-      - id: nightly
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "tag=$(gh api repos/roc-lang/nightlies/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
-
   native-sanitizers:
     name: Native sanitizers
     runs-on: ubuntu-22.04
@@ -53,11 +35,8 @@ jobs:
         run: |
           blueprint run native-sanitizers
 
-  # A new nightly can change the generated bindings when nothing here changed.
-  # This job then fails on every pull request until the bindings are upgraded.
   host-bindings:
     name: Host bindings
-    needs: resolve
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -71,11 +50,6 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
-
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
       - name: Regenerate the bindings and compare them with the committed file
         env:
@@ -87,7 +61,6 @@ jobs:
   # and the API reference audit.
   check:
     name: Repository checks
-    needs: resolve
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -102,15 +75,16 @@ jobs:
         with:
           install-nix: 'true'
 
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
-
-      - name: Show the compilers
+      - name: Use the compiler locked by Blueprint
         run: |
-          blueprint run stable-version
+          compiler=$(blueprint run roc-path)
+          test -x "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
+
+      - name: Check the platform and script compiler versions
+        run: |
           roc version
+          test "$(roc version)" = "$(blueprint run stable-version)"
 
       - name: Check the scripts, the platform and every target
         run: blueprint run check
@@ -129,9 +103,7 @@ jobs:
           blueprint run check-docs -- .test-cache/docs
 
       - name: Compare Model temporal rules with direct search on 4096 graphs
-        env:
-          ROC: roc
-        run: python3 tests/model/run_graph_diff.py
+        run: blueprint run graph
 
   # Guards the fingerprint. The lock is trusted on the strength of a short
   # list of hashed files, which does not include the scripts that build the
@@ -194,7 +166,6 @@ jobs:
   # runner jobs test these bytes and nothing else.
   bundle:
     name: Platform bundle
-    needs: resolve
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -208,11 +179,6 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
-
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
       - name: Restore the content-addressed linker-input download cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -249,7 +215,7 @@ jobs:
   # builds, replays and briefly fuzzes every target in tests/targets.json.
   test:
     name: Targets on ${{ matrix.os }}
-    needs: [resolve, bundle]
+    needs: bundle
     strategy:
       fail-fast: false
       matrix:
@@ -268,10 +234,11 @@ jobs:
         with:
           install-nix: 'true'
 
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
+      - name: Use the compiler locked by Blueprint
+        run: |
+          compiler=$(blueprint run roc-path)
+          test -x "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
 
       - name: Download the platform bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

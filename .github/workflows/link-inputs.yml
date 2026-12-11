@@ -44,20 +44,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # One run uses one compiler: the tag is resolved here and passed to every job.
-  resolve:
-    name: Resolve the latest Roc nightly
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      nightly-tag: ${{ steps.nightly.outputs.tag }}
-    steps:
-      - id: nightly
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "tag=$(gh api repos/roc-lang/nightlies/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
-
   validate-request:
     runs-on: ubuntu-24.04
     permissions: {}
@@ -78,7 +64,7 @@ jobs:
   # and bundles them. The build is byte-reproducible, so where it runs does
   # not change what it makes.
   build:
-    needs: [resolve, validate-request]
+    needs: validate-request
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -92,11 +78,6 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
-
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
       # Zig keys its cache by the content of every input, so a restored cache
       # can only supply what this build would have produced anyway.
@@ -140,7 +121,7 @@ jobs:
   # links and runs every case against the candidate bundle.
   test:
     name: test (${{ matrix.os }})
-    needs: [resolve, build]
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -158,11 +139,6 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
-
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
       - name: Download the candidate bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

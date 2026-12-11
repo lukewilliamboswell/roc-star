@@ -50,7 +50,7 @@ ReleaseExamples := [].{
 	validate_release! = |root| {
 		manifest : Manifest
 		manifest = Json.parse(Path.read_utf8!(Path.join(root, "release.json"))?)?
-		if manifest.schema != 1 or !valid_version(manifest.version) or !Integrity.is_hex(manifest.source_sha, 40) or !Version.nightly(manifest.compiler) or !Script.starts_with(manifest.platform_url, "https://github.com/") or !manifest.platform_url.contains("/releases/download/${manifest.version}/") or !Script.ends_with(manifest.platform_url, ".tar.zst") {
+		if manifest.schema != 1 or !valid_version(manifest.version) or !Integrity.is_hex(manifest.source_sha, 40) or !Version.compiler(manifest.compiler) or !Script.starts_with(manifest.platform_url, "https://github.com/") or !manifest.platform_url.contains("/releases/download/${manifest.version}/") or !Script.ends_with(manifest.platform_url, ".tar.zst") {
 			return Err(InvalidReleaseExamplesManifest)
 		}
 		ReleaseExamples.validate_suite!(root)?
@@ -72,7 +72,7 @@ ReleaseExamples := [].{
 		Ok(manifest)
 	}
 	rewrite! = |root, name, value| {
-		if name == "roc" and !Version.nightly(value) {
+		if name == "roc" and !Version.compiler(value) {
 			return Err(InvalidCompilerTag(value))
 		}
 		for path in Files.roc_files!(Path.join(root, "examples"))? {
@@ -179,7 +179,7 @@ ReleaseExamples := [].{
 	## stable platform release when `wanted` is empty.
 	resolve! : Str, Str, Str => Try(Selection, _)
 	resolve! = |repository, compiler, wanted| {
-		if !Files.safe_name(repository) or Str.split_on(repository, "/").len() != 2 or !Version.nightly(compiler) {
+		if !Files.safe_name(repository) or Str.split_on(repository, "/").len() != 2 or !Version.compiler(compiler) {
 			return Err(InvalidReleaseSelection)
 		}
 		releases = releases!(repository, 1, [])?
@@ -267,7 +267,7 @@ ReleaseExamples := [].{
 		if Path.exists!(destination)? {
 			return Err(SuiteDestinationMustBeFresh)
 		}
-		if selection.schema != 1 or !Integrity.is_hex(selection.source_sha, 40) or !Version.nightly(selection.compiler) {
+		if selection.schema != 1 or !Integrity.is_hex(selection.source_sha, 40) or !Version.compiler(selection.compiler) {
 			return Err(InvalidReleaseSelection)
 		}
 		Env.with_temp_dir!(

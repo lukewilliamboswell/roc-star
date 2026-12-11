@@ -89,7 +89,7 @@ compilers! = || {
 
 ## Where the bundle's SBOM is, what it is, and what it does not establish.
 sbom_section = |bundle_url|
-	"## Software bill of materials\n\nThe bundle's SBOM sits beside it, bound to its SHA-256 and attested with it: [SPDX 3.0.1](${bundle_url}.spdx.json), [SPDX 2.3](${bundle_url}.spdx-2.3.json), [CycloneDX](${bundle_url}.cdx.json) and the [evidence manifest](${bundle_url}.sbom-manifest.json). It lists every member of the archive by digest, and the platform, libFuzzer, SQLite, Zig runtime, musl and LLVM runtimes as contained components; rocsat is a runtime package dependency, and Zig and `llvm-objcopy` are build dependencies. It marks as incomplete which upstream sources each object file holds, and the compiler that ran `roc bundle`, which is named under Compilers.\n"
+	"## Software bill of materials\n\nThe bundle's SBOM sits beside it, bound to its SHA-256 and attested with it: [SPDX 3.0.1](${bundle_url}.spdx.json), [SPDX 2.3](${bundle_url}.spdx-2.3.json), [CycloneDX](${bundle_url}.cdx.json) and the [evidence manifest](${bundle_url}.sbom-manifest.json). It lists each archive member by digest. The bundle contains the platform, libFuzzer, SQLite, the Zig runtime, musl and LLVM runtimes. The rocsat package is a runtime dependency. Roc, Zig and `llvm-objcopy` are build dependencies. The mapping of upstream sources to individual object files remains incomplete.\n"
 
 ## Choose the highest release version among filenames under docs/releases/,
 ## skipping non-AsciiDoc files and the author template.

@@ -49,13 +49,10 @@ Script := [].{
 		Ok(Command.{ base: Cmd.new(program).clear_envs().envs($kept), program })
 	}
 
-	## The tooling compiler that Blueprint.roc names. It runs the scripts and
-	## nothing else.
+	## Script shebangs and tooling tests use this name.
 	roc_stable! = || Ok(command("roc-stable"))
 
-	## The package compiler: whatever `roc` is on PATH, which is meant to be the
-	## latest nightly. It checks, tests, bundles and builds the platform and
-	## every application that depends on it.
+	## Blueprint supplies the same release under both command names.
 	roc! = || Ok(command("roc"))
 
 	env_str! = |name|

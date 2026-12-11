@@ -25,7 +25,7 @@ import src/WeaverCli
 ## them with the committed `src/roc_platform_abi.zig`.
 ##
 ## The compiler under test is `roc`. Its glue specification comes from the
-## source archive its nightly release attaches, checked against the SHA-256
+## source archive its release attaches, checked against the SHA-256
 ## that GitHub records for the asset. `--roc-source DIR` reads the
 ## specification from a Roc checkout instead, for a compiler built from source.
 ##
@@ -57,9 +57,9 @@ check! = |options, root, work| {
 			Script.info!("GLUE", "specification from the checkout at ${Path.display(checkout)}")?
 			Path.absolute!(checkout)?
 		}
-		Err(NoValue) => match Glue.nightly_tag(version) {
+		Err(NoValue) => match Glue.release_tag(version) {
 			Ok(tag) => fetch_source!(tag, root, work)?
-			Err(NotANightly) => return Script.fail!("this compiler is not a nightly release; name its source with --roc-source DIR")
+			Err(UnknownCompiler) => return Script.fail!("provide the compiler source with --roc-source DIR")
 		}
 	}
 	specification = Path.join(source, "src/glue/src/ZigGlue.roc")
@@ -82,16 +82,16 @@ check! = |options, root, work| {
 	}
 }
 
-## The most a nightly's source archive may hold, decompressed.
+## The most a release's source archive may hold, decompressed.
 source_archive_limit : U64
 source_archive_limit = 1024 * 1024 * 1024
 
-## Download a nightly's source archive, check it against the digest in the
+## Download a release's source archive, check it against the digest in the
 ## release metadata, and unpack its `src/glue` into the work directory.
 fetch_source! = |tag, root, work| {
 	asset = Glue.source_asset(tag)
-	Script.info!("GLUE", "specification from roc-lang/nightlies ${tag}, ${asset}")?
-	digest = AutomationIO.text!("gh", ["api", "repos/roc-lang/nightlies/releases/tags/${tag}", "--jq", ".assets[] | select(.name == \"${asset}\") | .digest"], root)?
+	Script.info!("GLUE", "specification from ${Glue.repository(tag)} ${tag}, ${asset}")?
+	digest = AutomationIO.text!("gh", ["api", "repos/${Glue.repository(tag)}/releases/tags/${tag}", "--jq", ".assets[] | select(.name == \"${asset}\") | .digest"], root)?
 	expected = match Glue.sha256_of_digest(digest) {
 		Ok(hex) => hex
 		Err(NotSha256) => return Script.fail!("release ${tag} records no SHA-256 digest for ${asset}")

@@ -336,7 +336,7 @@ run_step! = |stage, settings, roc, item, work|
 		Build => {
 			Path.create_all!(Path.join(work, "executables"))?
 			run_quiet!(settings.verbose, roc, ["build", "--fuzz", Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(executable_path(work, item))}")], 0)?
-			# A successful link must retain the nightly's executable ASLR.
+			# A successful link must retain the compiler's executable ASLR.
 			# Seed and fuzz stages also exercise startup after relocation.
 			if Project.host_target!()? == X64Musl {
 				bytes = Path.read_bytes!(executable_path(work, item))?

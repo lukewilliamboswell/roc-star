@@ -126,6 +126,20 @@
       "modified": "",
       "target": "",
       "origin": "reviewed"
+    },
+    {
+      "id": "roc",
+      "name": "Roc compiler",
+      "version": "0.1.0",
+      "producer": "Organization: Roc contributors",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:github/roc-lang/roc@0.1.0",
+      "download": "https://github.com/roc-lang/roc/releases/tag/0.1.0",
+      "sha256": "",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
     }
   ],
   "relationships": [
@@ -191,6 +205,13 @@
       "relation": "dependsOn",
       "scope": "build",
       "basis": "Removes the debug sections from each member of libhost.a, keeping its symbol table; it adds nothing and does not ship"
+    },
+    {
+      "from": "Subject",
+      "to": "roc",
+      "relation": "dependsOn",
+      "scope": "build",
+      "basis": "Roc generates the host bindings and creates the platform bundle."
     }
   ],
   "coverage": [
@@ -198,12 +219,6 @@
       "scope": "native-closure",
       "status": "incomplete",
       "reason": "Each archive member is listed by digest. Which upstream sources each library holds is stated per library above, not per object file.",
-      "contact": "https://github.com/lukewilliamboswell/roc-star/security"
-    },
-    {
-      "scope": "bundling-compiler",
-      "status": "incomplete",
-      "reason": "roc bundle runs the latest nightly at release time; the release notes name it under Compilers. It compresses files and adds nothing of its own.",
       "contact": "https://github.com/lukewilliamboswell/roc-star/security"
     }
   ],
@@ -215,18 +230,33 @@
     },
     {
       "input": "program:roc-stable:x86_64-linux",
-      "component": "",
-      "reason": "Pinned compiler that runs repository scripts; it does not build the bundle"
+      "component": "roc",
+      "reason": "Runs repository scripts with the pinned Roc compiler"
     },
     {
       "input": "program:roc-stable:aarch64-linux",
-      "component": "",
-      "reason": "Pinned compiler that runs repository scripts; it does not build the bundle"
+      "component": "roc",
+      "reason": "Runs repository scripts with the pinned Roc compiler"
     },
     {
       "input": "program:roc-stable:aarch64-darwin",
-      "component": "",
-      "reason": "Pinned compiler that runs repository scripts; it does not build the bundle"
+      "component": "roc",
+      "reason": "Runs repository scripts with the pinned Roc compiler"
+    },
+    {
+      "input": "program:roc:x86_64-linux",
+      "component": "roc",
+      "reason": "Builds the platform and examples with the pinned Roc compiler"
+    },
+    {
+      "input": "program:roc:aarch64-linux",
+      "component": "roc",
+      "reason": "Builds the platform and examples with the pinned Roc compiler"
+    },
+    {
+      "input": "program:roc:aarch64-darwin",
+      "component": "roc",
+      "reason": "Builds the platform and examples with the pinned Roc compiler"
     },
     {
       "input": "program:zig:x86_64-linux",
@@ -512,6 +542,41 @@
       "input": "task:test-quality",
       "component": "",
       "reason": "Native allocation, trace, baseline and supervisor tests; tests do not ship"
+    },
+    {
+      "input": "tool:nix#lean4",
+      "component": "",
+      "reason": "Checks the foundational theorems in CI."
+    },
+    {
+      "input": "tool:nix#python3",
+      "component": "",
+      "reason": "Runs the solver and graph comparisons in CI."
+    },
+    {
+      "input": "tool:nix#z3",
+      "component": "",
+      "reason": "Checks solver results and compiled clauses in CI."
+    },
+    {
+      "input": "task:lean",
+      "component": "",
+      "reason": "Checks the Lean proofs."
+    },
+    {
+      "input": "task:z3",
+      "component": "",
+      "reason": "Compares arithmetic and solver results with Z3."
+    },
+    {
+      "input": "task:graph",
+      "component": "",
+      "reason": "Compares temporal search with a finite graph oracle."
+    },
+    {
+      "input": "task:roc-path",
+      "component": "",
+      "reason": "Prints the compiler path for CI jobs."
     }
   ],
   "imported_documents": [],

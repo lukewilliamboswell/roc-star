@@ -37,7 +37,7 @@ check_tooling! = |stable| {
 }
 
 check_platform! = |roc| {
-	Script.info!("CHECK", "Formatting, type-checking and testing the platform with the latest nightly")?
+	Script.info!("CHECK", "Formatting, type-checking and testing the platform with the pinned Roc release")?
 	roc.run!(["fmt", "--check", "platform", "examples", "tests", "trophy-case"])?
 	roc.run!(["check", "platform/main.roc"])?
 	# One run on the root covers the expects of every module it imports.
@@ -55,7 +55,7 @@ check_platform! = |roc| {
 
 ## Positive controls and negative compiler rejection contracts (compiler
 ## repros and compile-time DSL rejections) checked through the pinned
-## release-package utility against the nightly compiler on PATH.
+## release-package utility against the pinned compiler.
 check_compiler_contracts! = || {
 	Script.info!("CHECK", "Compiler rejection contracts in tests/compiler-contracts.json")?
 	Script.command("release-package").run!(["check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])
