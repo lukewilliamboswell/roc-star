@@ -1440,7 +1440,7 @@ Validate := [].{
 	native_i8_div : [Div, Rem], I8, I8 -> Try(U64, [Overflow, DivByZero])
 	native_i8_div = |op, x, y| if y == 0 {
 		Err(DivByZero)
-	} else if x == I8.lowest and y == -1 {
+	} else if op == Div and x == I8.lowest and y == -1 {
 		Err(Overflow)
 	} else {
 		ans = match op {
@@ -1454,7 +1454,7 @@ Validate := [].{
 	native_i64_div : [Div, Rem], I64, I64 -> Try(U64, [Overflow, DivByZero])
 	native_i64_div = |op, x, y| if y == 0 {
 		Err(DivByZero)
-	} else if x == I64.lowest and y == -1 {
+	} else if op == Div and x == I64.lowest and y == -1 {
 		Err(Overflow)
 	} else {
 		ans = match op {

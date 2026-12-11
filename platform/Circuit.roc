@@ -769,13 +769,13 @@ Circuit := [].{
 		}
 	}
 
-	## Signed truncating quotient and remainder of `xs` by `ys`, and a wire
-	## that is true when `ys != 0` and not `(xs == I_MIN and ys == -1)`.
-	divide_signed : Net, Word, Word -> (Net, Word, Word, I32)
+	## Signed truncating quotient, remainder and their respective validity wires.
+	## The quotient can overflow. The remainder fits even for I_MIN % -1.
+	divide_signed : Net, Word, Word -> (Net, Word, Word, I32, I32)
 	divide_signed = |net, xs, ys| {
 		width = xs.len()
 		if width == 0 {
-			(net, [], [], no)
+			(net, [], [], no, no)
 		} else {
 			zero = List.repeat(no, width)
 			neg_x = sign(xs)
@@ -796,7 +796,7 @@ Circuit := [].{
 			(net12, is_neg_one) = equal(net11, ys, neg_one)
 			(net13, overflow) = and_gate(net12, is_min, is_neg_one)
 			(net14, valid) = and_gate(net13, nonzero, -overflow)
-			(net14, q, r, valid)
+			(net14, q, r, valid, nonzero)
 		}
 	}
 }
@@ -855,8 +855,8 @@ expect {
 	(net4, c1) = Circuit.clz(net3, Circuit.constant(0b00101, 5))
 	(net5, c2) = Circuit.ctz(net4, Circuit.constant(0b01000, 5))
 	(net6, c3) = Circuit.popcount(net5, Circuit.constant(0b10110, 5))
-	(net7, q, r, v1) = Circuit.divide_signed(net6, Circuit.constant(256 - 7, 8), Circuit.constant(2, 8))
-	(net8, _, _, v2) = Circuit.divide_signed(net7, Circuit.constant(128, 8), Circuit.constant(255, 8))
+	(net7, q, r, v1, rv1) = Circuit.divide_signed(net6, Circuit.constant(256 - 7, 8), Circuit.constant(2, 8))
+	(net8, _, rem_min, v2, rv2) = Circuit.divide_signed(net7, Circuit.constant(128, 8), Circuit.constant(255, 8))
 	(net9, ib1) = Circuit.in_bounds(net8, Circuit.constant(3, 2), 4)
 	(net10, ib2) = Circuit.in_bounds(net9, Circuit.constant(4, 8), 4)
 	Circuit.known(s1) == Ok(0b0110)
@@ -869,6 +869,8 @@ expect {
 		and Circuit.known(r) == Ok(256 - 1)
 		and v1 == Circuit.yes
 		and v2 == Circuit.no
+		and rv1 == Circuit.yes and rv2 == Circuit.yes
+		and Circuit.known(rem_min) == Ok(0)
 		and ib1 == Circuit.yes
 		and ib2 == Circuit.no
 		and net10.count == 1
