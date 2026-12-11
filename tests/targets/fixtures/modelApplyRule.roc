@@ -33,5 +33,8 @@ target = Model.apply_target({
 	examples: [Fuzz.saved({ name: "up to three and down", revision: "1", bytes: [0, 0, 0, 1] })],
 })
 
+## Target show renders decoded trace events without running the machine.
 expect target.show([0, 0, 0, 0]) == "[Up, Up, Up, Up]"
+
+## Four consecutive Up events violate the counter's upper-bound rule.
 expect Model.apply(counter, decode([0, 0, 0, 0])).verdict == Violated({ rule: "never above three" })

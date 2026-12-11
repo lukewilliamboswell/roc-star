@@ -491,15 +491,14 @@ expect ExifWalker.header_is_safe(|v| ExifWalker.segment_lies_inside(v.start, v.l
 ## overflowing.
 expect ExifWalker.header_is_safe(|v| v.length.gte(6)) == Ok(Crashes({ start: 481_036_337_147, length: 18_446_743_962_040_401_921, len: 0 }))
 
-# The copy runs: a little-endian segment with one orientation entry.
+## The copied Exif walker decodes a little-endian segment with one orientation entry.
 expect {
 	blank = ExifWalker.segment_bytes({ start: 3, length: 28, offset: 8, count: 1, little: Bool.True })
 	bytes = ExifWalker.write(blank, 3 + 6 + 8 + 2, [0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0])
 	ExifWalker.inspect_exif_orientation(bytes, 3, 28, 0) == Ok(Exif(RightTop))
 }
 
-# Term against copy: the copy returns `Ok(NoExif)` exactly when the term says
-# all three guards pass.
+## The copied walker returns Ok(NoExif) exactly when the term says all three guards pass.
 expect ExifWalker.boundary_shapes({}).all(
 	|shape| {
 		bytes = ExifWalker.segment_bytes(shape)
@@ -508,8 +507,7 @@ expect ExifWalker.boundary_shapes({}).all(
 	},
 )
 
-# And the term calls every one of those walks safe, on the first, second and
-# last turns of the loop.
+## Every boundary walk evaluates as safe on the first, second, and last loop turns.
 expect ExifWalker.boundary_shapes({}).all(
 	|shape| {
 		bytes = ExifWalker.segment_bytes(shape)
@@ -517,7 +515,7 @@ expect ExifWalker.boundary_shapes({}).all(
 	},
 )
 
-# The grid has both kinds: 490 of its 4,608 segments reach the loop.
+## The boundary grid covers both outcomes with 490 of 4,608 segments reaching the loop.
 expect {
 	shapes = ExifWalker.boundary_shapes({})
 	reaching = shapes.count_if(

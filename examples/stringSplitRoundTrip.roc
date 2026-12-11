@@ -9,11 +9,9 @@ Input := { delimiter : Str, value : Str }.{
 
 	generator_for : Fuzz.FuzzEncoding -> Fuzz.Generator(Input)
 	generator_for = |_| {
-		{
-			value: Fuzz.str,
-			delimiter: Fuzz.str,
-		}.Fuzz
-	}
+		value: Fuzz.str,
+		delimiter: Fuzz.str,
+	}.Fuzz
 }
 
 ## `split_on` followed by `join_with` allocates at most one string per part
@@ -24,7 +22,7 @@ Input := { delimiter : Str, value : Str }.{
 ## delimiter (such as a single repeated byte) can produce from `value`.
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	limit = 2 * Str.count_utf8_bytes(input.value) + 4
+	limit = 2 * input.value.count_utf8_bytes() + 4
 	rejoined = Star.expect_allocs_at_most!(
 		limit,
 		|| {
@@ -48,5 +46,5 @@ target = Fuzz.target_with!({
 	name: "string-split-round-trip",
 	generator: Input.generator_for(Default),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

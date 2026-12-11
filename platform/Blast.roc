@@ -247,8 +247,16 @@ Blast := [].{
 			var $i = values.len()
 			while $i > 0 {
 				$i = $i - 1
-				(net3, onward) = Circuit.or_gate($net, -(values.get($i) ?? Circuit.no), $rest)
-				(net4, here) = Circuit.and_gate(net3, defineds.get($i) ?? Circuit.no, onward)
+				val_wire = match values.get($i) {
+					Ok(w) => w
+					Err(_) => crash "Blast.build_term: All value index out of bounds"
+				}
+				def_wire = match defineds.get($i) {
+					Ok(w) => w
+					Err(_) => crash "Blast.build_term: All defined index out of bounds"
+				}
+				(net3, onward) = Circuit.or_gate($net, -val_wire, $rest)
+				(net4, here) = Circuit.and_gate(net3, def_wire, onward)
 				$net = net4
 				$rest = here
 			}
@@ -262,8 +270,16 @@ Blast := [].{
 			var $i = values.len()
 			while $i > 0 {
 				$i = $i - 1
-				(net3, onward) = Circuit.or_gate($net, values.get($i) ?? Circuit.no, $rest)
-				(net4, here) = Circuit.and_gate(net3, defineds.get($i) ?? Circuit.no, onward)
+				val_wire = match values.get($i) {
+					Ok(w) => w
+					Err(_) => crash "Blast.build_term: Any value index out of bounds"
+				}
+				def_wire = match defineds.get($i) {
+					Ok(w) => w
+					Err(_) => crash "Blast.build_term: Any defined index out of bounds"
+				}
+				(net3, onward) = Circuit.or_gate($net, val_wire, $rest)
+				(net4, here) = Circuit.and_gate(net3, def_wire, onward)
 				$net = net4
 				$rest = here
 			}
@@ -359,7 +375,10 @@ Blast := [].{
 		} else {
 			(net1, idx_wires, idx_def) = word(net, scope, idx)?
 			(net2, val_wires, val_def) = word(net1, scope, val)?
-			item_term = items.get(slot) ?? Lit(0)
+			item_term = match items.get(slot) {
+				Ok(term_at_slot) => term_at_slot
+				Err(_) => crash "Blast.build_term: Update slot out of bounds"
+			}
 			(net3, item_wires, item_def) = word(net2, scope, item_term)?
 			if item_wires.len() != val_wires.len() {
 				Err(WidthMismatch({ left: item_wires.len().to_u8_wrap(), right: val_wires.len().to_u8_wrap() }))
@@ -522,7 +541,7 @@ Blast := [].{
 	}
 }
 
-# Zero-clause `Bits` and `Concat`.
+## Bits slicing and Concat emit zero clauses and preserve wire order.
 expect {
 	net0 = Circuit.new({})
 	(net1, x) = Circuit.input(net0, 8)
@@ -538,8 +557,7 @@ expect {
 	}
 }
 
-# Narrow index `uint(2)` on a 4-element table is unconditionally in bounds,
-# and unselected crashing elements do not fault.
+## Narrow Select indices stay unconditionally in bounds and ignore untaken crashing slots.
 expect {
 	net0 = Circuit.new({})
 	(net1, idx2) = Circuit.input(net0, 2)
@@ -554,7 +572,7 @@ expect {
 	}
 }
 
-# `flag_wire` returns the exact wire of a `Flag` input.
+## flag_wire returns the exact wire of a Flag input and reports unbound ids.
 expect {
 	net0 = Circuit.new({})
 	(_net1, f) = Circuit.fresh(net0)

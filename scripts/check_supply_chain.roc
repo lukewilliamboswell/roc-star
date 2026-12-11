@@ -198,12 +198,18 @@ pins_compiler = |source|
 		_ => Bool.False
 	}
 
+## pins_compiler detects pinned roc compiler tags in app headers.
 expect pins_compiler("app [main!] {\n\tpf: platform \"../platform/main.roc\",\n\troc: \"nightly-2026-09-29-7f11a82\",\n}\n")
+
+## pins_compiler ignores roc record fields outside the app header.
 expect !pins_compiler("app [target] { star: platform \"../platform/main.roc\" }\nvalue = { roc: \"body\" }\n")
 
 is_full_sha = |value| value.to_utf8().len() == 40 and value.to_utf8().all(|byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))
 
+## is_full_sha accepts 40-character lowercase hex commit SHAs.
 expect is_full_sha("0123456789abcdef0123456789abcdef01234567")
+
+## is_full_sha rejects short version tags.
 expect !is_full_sha("v7")
 
 cli_parser = Cli.assert_valid(

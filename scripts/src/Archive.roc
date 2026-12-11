@@ -224,53 +224,103 @@ listing = |format, archive, limit| Archive.members(format, archive, "", limit, B
 
 contents = |format, archive, limit| Archive.members(format, archive, "", limit, Bool.True).map_ok(|found| found.map(|member| { name: member.entry.name, bytes: member.bytes }))
 
-# Both formats give back exactly what they were given, in order.
+## Packing and reading a tar archive preserves member contents in order.
 expect Archive.packed(Tar, files) |> then(|archive| contents(Tar, archive, 100)) == Ok(files)
+
+## Packing and reading a zip archive preserves member contents in order.
 expect Archive.packed(Zip, files) |> then(|archive| contents(Zip, archive, 100)) == Ok(files)
+
+## Listing a packed tar archive reports exact member names and byte sizes.
 expect Archive.packed(Tar, files) |> then(|archive| listing(Tar, archive, 100)) == Ok([{ name: "a.txt", size: 6, directory: Bool.False }, { name: "dir/b.bin", size: 4, directory: Bool.False }])
+
+## Listing a packed zip archive reports exact member names and byte sizes.
 expect Archive.packed(Zip, files) |> then(|archive| listing(Zip, archive, 100)) == Ok([{ name: "a.txt", size: 6, directory: Bool.False }, { name: "dir/b.bin", size: 4, directory: Bool.False }])
+
+## Packing a tar archive is deterministic across repeated calls.
 expect Archive.packed(Tar, files) == Archive.packed(Tar, files)
+
+## Packing a zip archive is deterministic across repeated calls.
 expect Archive.packed(Zip, files) == Archive.packed(Zip, files)
 
-# The limit bounds the members together.
+## Listing a tar archive fails when aggregate size exceeds the limit.
 expect Archive.packed(Tar, files) |> then(|archive| listing(Tar, archive, 9)) |> Try.is_err
+
+## Listing a zip archive fails when aggregate size exceeds the limit.
 expect Archive.packed(Zip, files) |> then(|archive| listing(Zip, archive, 9)) |> Try.is_err
+
+## Reading zip contents fails when aggregate size exceeds the limit.
 expect Archive.packed(Zip, files) |> then(|archive| contents(Zip, archive, 9)) |> Try.is_err
+
+## Listing a tar archive succeeds when aggregate size equals the limit.
 expect Archive.packed(Tar, files) |> then(|archive| listing(Tar, archive, 10)) |> Try.is_ok
 
-# Names must be portable and relative, on the way in and on the way out.
+## Packing a tar archive rejects parent-traversal member names.
 expect Archive.packed(Tar, [{ name: "../outside", bytes: [] }]).is_err()
+
+## Packing a zip archive rejects non-portable member names with spaces.
 expect Archive.packed(Zip, [{ name: "a b", bytes: [] }]).is_err()
+
+## Listing a zip archive rejects parent-traversal member names.
 expect Zip.create([{ path: "../outside", content: [] }], None) |> then(|archive| listing(Zip, archive, 100)) |> Try.is_err
+
+## Listing a tar archive rejects member names with spaces.
 expect Tar.create([Tar.file("a b", [])]).map_err(|_| Unwritable) |> then(|archive| listing(Tar, archive, 100)) |> Try.is_err
+
+## Listing a tar archive rejects members under .git directories.
 expect Tar.create([Tar.file("dir/.git/config", [])]).map_err(|_| Unwritable) |> then(|archive| listing(Tar, archive, 100)) |> Try.is_err
 
-# Directories are listed and never written as files.
+## Tar directory entries appear in listings with directory set to true.
 expect Tar.create([Tar.dir("dir/"), Tar.file("dir/a", [1])]).map_err(|_| Unwritable) |> then(|archive| listing(Tar, archive, 100)) == Ok([{ name: "dir/", size: 0, directory: Bool.True }, { name: "dir/a", size: 1, directory: Bool.False }])
+
+## Zip directory entries appear in listings with directory set to true.
 expect Zip.create_items([Directory({ path: "dir/" })], None).map_err(|_| Unwritable) |> then(|archive| listing(Zip, archive, 100)) == Ok([{ name: "dir/", size: 0, directory: Bool.True }])
 
-# Links of every kind refuse the archive, as do devices.
+## Listing a tar archive rejects symbolic links.
 expect Tar.create([Tar.file("a", []), Tar.symlink("link", "missing")]).map_err(|_| Unwritable) |> then(|archive| listing(Tar, archive, 100)) == Err(ArchiveLinksForbidden("link"))
+
+## Listing a tar archive rejects hard links.
 expect Tar.create([Tar.file("a", []), Tar.hard_link("link", "a")]).map_err(|_| Unwritable) |> then(|archive| listing(Tar, archive, 100)) == Err(ArchiveLinksForbidden("link"))
+
+## Listing a zip archive rejects symbolic links.
 expect Zip.create_items([SymbolicLink({ path: "link", target: "missing" })], None).map_err(|_| Unwritable) |> then(|archive| listing(Zip, archive, 100)) == Err(ArchiveLinksForbidden("link"))
+
+## Listing a tar archive rejects character device entries.
 expect Tar.create([Tar.file("device", [])]).map_err(|_| Unwritable).map_ok(|archive| with_type(archive, '3')) |> then(|archive| listing(Tar, archive, 100)) == Err(ArchiveMemberNotFileOrDirectory("device"))
+
+## Listing a tar archive rejects contiguous special entries.
 expect Tar.create([Tar.file("contiguous", [])]).map_err(|_| Unwritable).map_ok(|archive| with_type(archive, '7')) |> then(|archive| listing(Tar, archive, 100)) == Err(ArchiveMemberNotFileOrDirectory("contiguous"))
 
-# A member may appear once, and an archive must be whole.
+## Listing a tar archive rejects duplicate member names.
 expect Tar.create([Tar.file("a", [1])]).map_err(|_| Unwritable) |> then(|one| listing(Tar, one.drop_last(1024).concat(one), 100)) == Err(UnsafeArchiveName("a"))
+
+## Listing a tar archive rejects missing end-of-archive blocks.
 expect Archive.packed(Tar, files) |> then(|archive| listing(Tar, archive.take_first(2048), 100)) == Err(TarArchiveHasNoEnd)
+
+## Listing a truncated tar archive fails cleanly.
 expect Archive.packed(Tar, files) |> then(|archive| listing(Tar, archive.take_first(1536), 100)) |> Try.is_err
+
+## Listing a severely truncated tar archive fails cleanly.
 expect Archive.packed(Tar, files) |> then(|archive| listing(Tar, archive.take_first(1000), 100)) |> Try.is_err
+
+## Listing a truncated zip archive fails cleanly.
 expect Archive.packed(Zip, files) |> then(|archive| listing(Zip, archive.drop_last(1), 100)) |> Try.is_err
 
-# A gzip file holds a tar archive, and a damaged one is refused.
+## Gzip-compressed tar archives unpack cleanly within the size limit.
 expect Archive.packed(Tar, files).map_ok(|archive| Gzip.compress(archive, 6)) |> then(|archive| contents(Tar, archive, 100000)) == Ok(files)
+
+## Gzip-compressed tar archives reject decompressed sizes above the limit.
 expect Archive.packed(Tar, files).map_ok(|archive| Gzip.compress(archive, 6)) |> then(|archive| contents(Tar, archive, 100)) |> Try.is_err
+
+## Gzip-compressed tar archives reject corrupted trailers.
 expect Archive.packed(Tar, files).map_ok(|archive| Gzip.compress(archive, 6).drop_last(8).concat([0, 0, 0, 0, 0, 0, 0, 0])) |> then(|archive| contents(Tar, archive, 100000)) |> Try.is_err
+
+## Gzip-compressed tar archives reject trailing garbage bytes.
 expect Archive.packed(Tar, files).map_ok(|archive| Gzip.compress(archive, 6).concat([0])) |> then(|archive| contents(Tar, archive, 100000)) |> Try.is_err
 
-# Extracting part of an archive reads nothing outside it.
+## Subdirectory tar extraction ignores links and files outside the prefix.
 expect Tar.create([Tar.file("root/keep/a", [1]), Tar.symlink("root/link", "x"), Tar.file("root/keep", [2])]).map_err(|_| Unwritable) |> then(|archive| Archive.members(Tar, archive, "root/keep/", 100, Bool.True)) == Ok([{ entry: { name: "a", size: 1, directory: Bool.False }, bytes: [1] }])
+
+## Subdirectory zip extraction ignores links outside the prefix.
 expect Zip.create_items([File({ path: "root/keep/a", content: [1] }), SymbolicLink({ path: "root/link", target: "x" })], None).map_err(|_| Unwritable) |> then(|archive| Archive.members(Zip, archive, "root/keep/", 100, Bool.True)) == Ok([{ entry: { name: "a", size: 1, directory: Bool.False }, bytes: [1] }])
 
 # Archives made by GNU tar 1.35 (`tar --format=ustar --owner=0 --group=0
@@ -291,11 +341,19 @@ info_zip_plain = hex("504b03040a00000000000000210020303a360600000006000000050000
 
 info_zip_linked = hex("504b03040a00000000000000210020303a36060000000600000005000000612e74787468656c6c6f0a504b03040a000000000000002100d97ba0f00700000007000000040000006c696e6b6d697373696e67504b01021e030a00000000000000210020303a360600000006000000050000000000000001000000a48100000000612e747874504b01021e030a000000000000002100d97ba0f00700000007000000040000000000000000000000eda1290000006c696e6b504b0506000000000200020065000000520000000000")
 
-# What the programs wrote reads back byte for byte, and their links are refused.
+## GNU tar archives read back byte for byte.
 expect contents(Tar, gnu_plain, 100) == Ok([{ name: "a.txt", bytes: "hello\n".to_utf8() }])
+
+## Info-ZIP archives read back byte for byte.
 expect contents(Zip, info_zip_plain, 100) == Ok([{ name: "a.txt", bytes: "hello\n".to_utf8() }])
+
+## GNU tar archives with symlinks are refused.
 expect listing(Tar, gnu_linked, 100) == Err(ArchiveLinksForbidden("link"))
+
+## Info-ZIP archives with symlinks are refused.
 expect listing(Zip, info_zip_linked, 100) == Err(ArchiveLinksForbidden("link"))
+
+## Subdirectory extraction skips symlinks outside the requested prefix.
 expect Archive.members(Zip, info_zip_linked, "a.txt/", 100, Bool.True) == Ok([])
 
 ## A ustar header of the given ASCII fields, with every other byte NUL.

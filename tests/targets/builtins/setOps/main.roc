@@ -29,5 +29,5 @@ target = Fuzz.target_with!({
 		Star.expect_allocs_at_most!(20000, || Model.run(input, |raw| raw % 32, |item| item))
 		Fuzz.keep
 	},
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

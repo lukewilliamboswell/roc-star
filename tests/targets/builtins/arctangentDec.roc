@@ -89,4 +89,4 @@ test = |{ x, y }| {
 test! : Input => Fuzz.Outcome
 test! = |input| Star.expect_allocs_at_most!(0, || test(input))
 
-target = Fuzz.target_with!({ examples: [], name: "arctangentDec", generator: { x: decimal, y: decimal }.Fuzz, test!, show: |input| Str.inspect(input) })
+target = Fuzz.target_with!({ examples: [], name: "arctangentDec", generator: { x: decimal, y: decimal }.Fuzz, test!, show: Str.inspect })

@@ -47,13 +47,13 @@ target = Star.suite([
 		examples: [Fuzz.example({ name: "zero", revision: "1", make: || 0 }), Fuzz.example({ name: "highest", revision: "1", make: || U64.highest })],
 		generator: Fuzz.u64,
 		test!: round_trip!,
-		show: |input| Str.inspect(input),
+		show: Str.inspect,
 	}),
 	Bench.workload({
 		name: "encode and parse numbers",
 		cases: [100, 200, 400, 800, 1600, 3200, 6400],
-		setup: |n| numbers(n),
-		run: |values| encode_and_parse(values),
+		setup: numbers,
+		run: encode_and_parse,
 		# A ceiling for CI: `bench` exits with 1 if this ever grows faster.
 		max_growth: Linear,
 	}),
@@ -74,8 +74,8 @@ target = Star.suite([
 	Bench.workload({
 		name: "encode numbers",
 		cases: [100, 400, 1600, 6400],
-		setup: |n| numbers(n),
-		run: |values| Json.to_str(values),
+		setup: numbers,
+		run: Json.to_str,
 	}),
 	Bench.scenario({
 		name: "parse a 500-number document",

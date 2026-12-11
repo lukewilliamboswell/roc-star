@@ -180,5 +180,5 @@ target = Fuzz.target_with!({
 	name: "decRound",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

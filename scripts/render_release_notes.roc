@@ -120,10 +120,19 @@ base = |version|
 		_ => Err(InvalidReleaseVersion(version))
 	}
 
+## Newer minor versions sort later than older ones.
 expect later(order_key("0.5.0") ?? (0, 0, 0, 0, 0), order_key("0.4.3") ?? (0, 0, 0, 0, 0))
+
+## Final releases sort later than their release candidates.
 expect later(order_key("0.5.0") ?? (0, 0, 0, 0, 0), order_key("0.5.0-rc2") ?? (0, 0, 0, 0, 0))
+
+## Release candidates compare numerically rather than lexicographically.
 expect later(order_key("0.5.0-rc10") ?? (0, 0, 0, 0, 0), order_key("0.5.0-rc2") ?? (0, 0, 0, 0, 0))
+
+## Equal versions are not strictly later than each other.
 expect !later(order_key("0.4.3") ?? (0, 0, 0, 0, 0), order_key("0.4.3") ?? (0, 0, 0, 0, 0))
+
+## Higher patch numbers in an older minor release do not outrank a newer minor release.
 expect !later(order_key("0.4.10") ?? (0, 0, 0, 0, 0), order_key("0.5.0") ?? (0, 0, 0, 0, 0))
 
 render = |source, platform_url, manual_url| {
@@ -184,6 +193,7 @@ resolve_urls = |line, platform_url, manual_url|
 
 contains = |value, needle| Str.split_on(value, needle).len() > 1
 
+## render converts AsciiDoc headings, source blocks, and URL placeholders to Markdown.
 expect render(
 	"= roc-star 1.2.3\n\n== Use this release\n\n[source,roc]\n----\napp [target] { star: platform \"{platform-url}\" }\n----\n\nManual: {manual-url}\n",
 	"https://example.test/1.2.3/hash.tar.zst",
@@ -192,6 +202,11 @@ expect render(
 	"# roc-star 1.2.3\n\n## Use this release\n\n```roc\napp [target] { star: platform \"https://example.test/1.2.3/hash.tar.zst\" }\n```\n\nManual: https://example.test/1.2.3/manual.pdf\n",
 )
 
+## render rejects source block declarations not followed by a delimiter.
 expect render("= roc-star 1.2.3\n\n[source,roc]\nnot-a-delimiter\n", "platform", "manual") == Err(MissingSourceBlockDelimiter)
+
+## render rejects unclosed source blocks.
 expect render("= roc-star 1.2.3\n\n[source,roc]\n----\nbody", "platform", "manual") == Err(UnclosedSourceBlock)
+
+## render rejects outputs that still contain unresolved URL placeholders.
 expect render("= roc-star 1.2.3\n{platform-url}\n", "{platform-url}", "manual") == Err(UnresolvedReleaseUrl)

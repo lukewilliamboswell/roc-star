@@ -40,5 +40,5 @@ target = Fuzz.target_with!({
 	name: "json-round-trip",
 	generator: Fuzz.u64,
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

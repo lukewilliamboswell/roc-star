@@ -48,11 +48,14 @@ BitTricks := [].{
 	)
 }
 
+## Bitwise average equals (a + b) // 2 without overflow across all 32-bit pairs.
 expect BitTricks.average_is_exact({}) == Ok(Proved)
+
+## Guarded x & (x - 1) == 0 matches the exact power-of-two predicate for all U16 values.
 expect BitTricks.trick_is_right({}) == Ok(Proved)
+
+## Omitting the zero guard crashes at x == 0.
 expect BitTricks.unguarded({}) == Ok(Crashes({ x: 0 }))
 
-# The trick on real numbers.
-expect {
-	BitTricks.average(4_000_000_000.U32, 4_000_000_002.U32) == 4_000_000_001
-}
+## Bitwise average computes the exact midpoint on large U32 values without overflow.
+expect BitTricks.average(4_000_000_000.U32, 4_000_000_002.U32) == 4_000_000_001

@@ -211,30 +211,26 @@ Fuzz := [].{
 			example: |index| match declared_examples.get(index) {
 				Ok(Typed(declared)) => { name: declared.name, revision: declared.revision, bytes: Binary.encode((declared.make)()), shown_sha256: "" }
 				Ok(Saved(declared)) => declared
-				Err(_) => crash "example index is outside the declared inventory"
+				Err(_) => crash "Fuzz.target_with!: example index is outside the declared inventory"
 			},
-			run!: |input| {
-				match prepare_input!(generator, input) {
-					Ok(value) => {
-						measured = Star.measure!("$property", || property!(value))
-						match measured.value {
-							Keep => 0
-							Reject => 2
-						}
+			run!: |input| match prepare_input!(generator, input) {
+				Ok(value) => {
+					measured = Star.measure!("$property", || property!(value))
+					match measured.value {
+						Keep => 0
+						Reject => 2
 					}
-					Err(MalformedInput) => 1
-					Err(BudgetExceeded) => 3
-					Err(UnsupportedVersion(_)) => 4
 				}
+				Err(MalformedInput) => 1
+				Err(BudgetExceeded) => 3
+				Err(UnsupportedVersion(_)) => 4
 			},
-			show: |input| {
-				match decode_input(generator, input) {
-					Ok(value) => show_value(value)
-					Err(_) => "<rejected: malformed input or decoding budget exceeded>"
-				}
+			show: |input| match decode_input(generator, input) {
+				Ok(value) => show_value(value)
+				Err(_) => "<rejected: malformed input or decoding budget exceeded>"
 			},
 		})
-		if Str.is_empty(config.paired_target_name) {
+		if config.paired_target_name.is_empty() {
 			built
 		} else {
 			built.with_paired_target(config.paired_target_name)
@@ -249,10 +245,8 @@ Fuzz := [].{
 			name: config.name,
 			examples: config.examples,
 			generator: Fuzz.raw_bytes,
-			test!: |input| {
-				if (property!(input) == 0) Keep else Reject
-			},
-			show: |input| Str.inspect(input),
+			test!: |input| if (property!(input) == 0) Keep else Reject,
+			show: Str.inspect,
 			paired_target_name: config.paired_target_name,
 		})
 	}
@@ -268,10 +262,8 @@ Fuzz := [].{
 			name: config.name,
 			examples: config.examples,
 			generator: Fuzz.raw_bytes,
-			test: |input| {
-				if (property(input) == 0) Keep else Reject
-			},
-			show: |input| Str.inspect(input),
+			test: |input| if (property(input) == 0) Keep else Reject,
+			show: Str.inspect,
 			paired_target_name: config.paired_target_name,
 		})
 	}
@@ -280,19 +272,19 @@ Fuzz := [].{
 	mutants_target : MutantsTargetSpec -> Target
 	mutants_target = |config| {
 		if config.baseline.count() != 1 or config.baseline.kind() != Property {
-			crash "Fuzz.mutants_target baseline must be a single Fuzz property target"
+			crash "Fuzz.mutants_target: baseline must be a single Fuzz property target"
 		}
 		var $seen = Set.empty()
 		for entry in config.mutants {
-			if Str.is_empty(entry.name) {
-				crash "Fuzz.mutants_target mutant names must be non-empty"
+			if entry.name.is_empty() {
+				crash "Fuzz.mutants_target: mutant names must be non-empty"
 			}
 			if $seen.contains(entry.name) {
-				crash "Fuzz.mutants_target mutant names must be unique"
+				crash "Fuzz.mutants_target: mutant names must be unique"
 			}
 			$seen = $seen.insert(entry.name)
 			if entry.target.count() != 1 or entry.target.kind() != Property {
-				crash "Fuzz.mutants_target mutants must each be a single Fuzz property target"
+				crash "Fuzz.mutants_target: mutants must each be a single Fuzz property target"
 			}
 		}
 		base = config.baseline
@@ -403,7 +395,7 @@ Fuzz := [].{
 	i8_in : I8, I8 -> Generator(I8)
 	i8_in = |low, high| {
 		if low > high {
-			crash "i8_in requires low to be less than or equal to high"
+			crash "Fuzz.i8_in: requires low to be less than or equal to high"
 		}
 		|state| {
 			u_low = U8.bitwise_xor(I8.to_u8_wrap(low), 0x80).to_u64()
@@ -423,7 +415,7 @@ Fuzz := [].{
 	i16_in : I16, I16 -> Generator(I16)
 	i16_in = |low, high| {
 		if low > high {
-			crash "i16_in requires low to be less than or equal to high"
+			crash "Fuzz.i16_in: requires low to be less than or equal to high"
 		}
 		|state| {
 			u_low = U16.bitwise_xor(I16.to_u16_wrap(low), 0x8000).to_u64()
@@ -443,7 +435,7 @@ Fuzz := [].{
 	i32_in : I32, I32 -> Generator(I32)
 	i32_in = |low, high| {
 		if low > high {
-			crash "i32_in requires low to be less than or equal to high"
+			crash "Fuzz.i32_in: requires low to be less than or equal to high"
 		}
 		|state| {
 			u_low = U32.bitwise_xor(I32.to_u32_wrap(low), 0x8000_0000).to_u64()
@@ -463,7 +455,7 @@ Fuzz := [].{
 	i64_in : I64, I64 -> Generator(I64)
 	i64_in = |low, high| {
 		if low > high {
-			crash "i64_in requires low to be less than or equal to high"
+			crash "Fuzz.i64_in: requires low to be less than or equal to high"
 		}
 		|state| {
 			u_low = U64.bitwise_xor(I64.to_u64_wrap(low), 0x8000_0000_0000_0000)
@@ -522,11 +514,11 @@ Fuzz := [].{
 	f32_in : F32, F32 -> Generator(F32)
 	f32_in = |low, high| |state| {
 		if !F32.is_finite(low) or !F32.is_finite(high) {
-			crash "f32_in requires finite bounds"
+			crash "Fuzz.f32_in: requires finite bounds"
 		}
 
 		if low > high {
-			crash "f32_in requires low to be less than or equal to high"
+			crash "Fuzz.f32_in: requires low to be less than or equal to high"
 		}
 
 		# 2^24 - 1 is the largest integer whose successor an F32 can still
@@ -589,11 +581,11 @@ Fuzz := [].{
 	f64_in : F64, F64 -> Generator(F64)
 	f64_in = |low, high| |state| {
 		if !F64.is_finite(low) or !F64.is_finite(high) {
-			crash "f64_in requires finite bounds"
+			crash "Fuzz.f64_in: requires finite bounds"
 		}
 
 		if low > high {
-			crash "f64_in requires low to be less than or equal to high"
+			crash "Fuzz.f64_in: requires low to be less than or equal to high"
 		}
 
 		choice = state.u64_in_inclusive_range(0, U64.highest)
@@ -641,7 +633,7 @@ Fuzz := [].{
 
 		while $index < length_choice.value {
 			generated = item_generator($state)
-			$items = List.append($items, generated.value)
+			$items = $items.append(generated.value)
 			$state = generated.state
 			$index = $index + 1
 		}
@@ -655,94 +647,114 @@ Fuzz := [].{
 # therefore `[selector, b0, b1, b2, b3, b4, b5, b6, b7]`, and a five-byte input
 # for `f32` is `[selector, b0, b1, b2, b3]`.
 
-# Exhausted input produces positive zero rather than a NaN.
-expect F64.to_bits(Fuzz.f64(Arbitrary.new([])).value) == 0
-expect F32.to_bits(Fuzz.f32(Arbitrary.new([])).value) == 0
+## Exhausted float inputs produce positive zero rather than NaN.
+expect {
+	F64.to_bits(Fuzz.f64(Arbitrary.new([])).value) == 0
+		and F32.to_bits(Fuzz.f32(Arbitrary.new([])).value) == 0
+}
 
-# Consumption is constant, so later fields of a record decode the same bytes
-# whichever branch the float generator takes.
-expect Fuzz.f64(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])).state.len() == 3
-expect Fuzz.f32(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8])).state.len() == 3
+## Float generators consume a constant number of bytes regardless of branch.
+expect {
+	Fuzz.f64(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])).state.len() == 3
+		and Fuzz.f32(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8])).state.len() == 3
+}
 
-# Every entry of the F64 boundary table lands in the class it was chosen for.
-expect F64.to_bits(Fuzz.f64(Arbitrary.new([0, 0, 0, 0, 0, 0, 0, 0, 0])).value) == 0
-expect F64.to_bits(Fuzz.f64(Arbitrary.new([1, 0, 0, 0, 0, 0, 0, 0, 0])).value) == 0x8000000000000000
-expect F64.is_nan(Fuzz.f64(Arbitrary.new([2, 0, 0, 0, 0, 0, 0, 0, 0])).value)
-expect F64.is_nan(Fuzz.f64(Arbitrary.new([3, 0, 0, 0, 0, 0, 0, 0, 0])).value)
-expect F64.is_nan(Fuzz.f64(Arbitrary.new([4, 0, 0, 0, 0, 0, 0, 0, 0])).value)
-expect Fuzz.f64(Arbitrary.new([5, 0, 0, 0, 0, 0, 0, 0, 0])).value == F64.infinity
-expect Fuzz.f64(Arbitrary.new([6, 0, 0, 0, 0, 0, 0, 0, 0])).value == F64.infinity.negate()
-expect F64.to_bits(Fuzz.f64(Arbitrary.new([7, 0, 0, 0, 0, 0, 0, 0, 0])).value) == 1
-expect F64.to_bits(Fuzz.f64(Arbitrary.new([8, 0, 0, 0, 0, 0, 0, 0, 0])).value) == 0x000FFFFFFFFFFFFF
-expect F64.to_bits(Fuzz.f64(Arbitrary.new([9, 0, 0, 0, 0, 0, 0, 0, 0])).value) == 0x0010000000000000
-expect Fuzz.f64(Arbitrary.new([10, 0, 0, 0, 0, 0, 0, 0, 0])).value == 1.0
-expect Fuzz.f64(Arbitrary.new([11, 0, 0, 0, 0, 0, 0, 0, 0])).value == -1.0
-expect Fuzz.f64(Arbitrary.new([13, 0, 0, 0, 0, 0, 0, 0, 0])).value == F64.highest
-expect Fuzz.f64(Arbitrary.new([14, 0, 0, 0, 0, 0, 0, 0, 0])).value == F64.lowest
-expect Fuzz.f64(Arbitrary.new([15, 0, 0, 0, 0, 0, 0, 0, 0])).value == 9007199254740992.0
+## Every entry of the F64 boundary table lands in its intended IEEE 754 class.
+expect {
+	f64_at = |sel| Fuzz.f64(Arbitrary.new([sel, 0, 0, 0, 0, 0, 0, 0, 0])).value
+	F64.to_bits(f64_at(0)) == 0
+		and F64.to_bits(f64_at(1)) == 0x8000000000000000
+		and F64.is_nan(f64_at(2))
+		and F64.is_nan(f64_at(3))
+		and F64.is_nan(f64_at(4))
+		and f64_at(5) == F64.infinity
+		and f64_at(6) == F64.infinity.negate()
+		and F64.to_bits(f64_at(7)) == 1
+		and F64.to_bits(f64_at(8)) == 0x000FFFFFFFFFFFFF
+		and F64.to_bits(f64_at(9)) == 0x0010000000000000
+		and f64_at(10) == 1.0
+		and f64_at(11) == -1.0
+		and f64_at(13) == F64.highest
+		and f64_at(14) == F64.lowest
+		and f64_at(15) == 9007199254740992.0
+}
 
-# Every entry of the F32 boundary table lands in the class it was chosen for.
-expect F32.to_bits(Fuzz.f32(Arbitrary.new([0, 0, 0, 0, 0])).value) == 0
-expect F32.to_bits(Fuzz.f32(Arbitrary.new([1, 0, 0, 0, 0])).value) == 0x80000000
-expect F32.is_nan(Fuzz.f32(Arbitrary.new([2, 0, 0, 0, 0])).value)
-expect F32.is_nan(Fuzz.f32(Arbitrary.new([3, 0, 0, 0, 0])).value)
-expect F32.is_nan(Fuzz.f32(Arbitrary.new([4, 0, 0, 0, 0])).value)
-expect Fuzz.f32(Arbitrary.new([5, 0, 0, 0, 0])).value == F32.infinity
-expect Fuzz.f32(Arbitrary.new([6, 0, 0, 0, 0])).value == F32.infinity.negate()
-expect F32.to_bits(Fuzz.f32(Arbitrary.new([7, 0, 0, 0, 0])).value) == 1
-expect F32.to_bits(Fuzz.f32(Arbitrary.new([8, 0, 0, 0, 0])).value) == 0x007FFFFF
-expect F32.to_bits(Fuzz.f32(Arbitrary.new([9, 0, 0, 0, 0])).value) == 0x00800000
-expect Fuzz.f32(Arbitrary.new([10, 0, 0, 0, 0])).value == 1.0
-expect Fuzz.f32(Arbitrary.new([11, 0, 0, 0, 0])).value == -1.0
-expect Fuzz.f32(Arbitrary.new([13, 0, 0, 0, 0])).value == F32.highest
-expect Fuzz.f32(Arbitrary.new([14, 0, 0, 0, 0])).value == F32.lowest
-expect Fuzz.f32(Arbitrary.new([15, 0, 0, 0, 0])).value == 16777216.0
+## Every entry of the F32 boundary table lands in its intended IEEE 754 class.
+expect {
+	f32_at = |sel| Fuzz.f32(Arbitrary.new([sel, 0, 0, 0, 0])).value
+	F32.to_bits(f32_at(0)) == 0
+		and F32.to_bits(f32_at(1)) == 0x80000000
+		and F32.is_nan(f32_at(2))
+		and F32.is_nan(f32_at(3))
+		and F32.is_nan(f32_at(4))
+		and f32_at(5) == F32.infinity
+		and f32_at(6) == F32.infinity.negate()
+		and F32.to_bits(f32_at(7)) == 1
+		and F32.to_bits(f32_at(8)) == 0x007FFFFF
+		and F32.to_bits(f32_at(9)) == 0x00800000
+		and f32_at(10) == 1.0
+		and f32_at(11) == -1.0
+		and f32_at(13) == F32.highest
+		and f32_at(14) == F32.lowest
+		and f32_at(15) == 16777216.0
+}
 
-# Selectors past the table reinterpret the drawn bits directly.
-expect Fuzz.f64(Arbitrary.new([16, 0, 0, 0, 0, 0, 0, 240, 63])).value == 1.0
-expect Fuzz.f32(Arbitrary.new([16, 0, 0, 128, 63])).value == 1.0
+## Float selectors past the boundary table reinterpret drawn bits directly.
+expect {
+	Fuzz.f64(Arbitrary.new([16, 0, 0, 0, 0, 0, 0, 240, 63])).value == 1.0
+		and Fuzz.f32(Arbitrary.new([16, 0, 0, 128, 63])).value == 1.0
+}
 
-# Both endpoints of a bounded range are reachable, and a degenerate range
-# returns its single value without needing input.
-expect Fuzz.f64_in(-5.0, 5.0)(Arbitrary.new([0, 0, 0, 0, 0, 0, 0, 0])).value == -5.0
-expect Fuzz.f64_in(-5.0, 5.0)(Arbitrary.new([255, 255, 255, 255, 255, 255, 255, 255])).value == 5.0
-expect Fuzz.f64_in(1.5, 1.5)(Arbitrary.new([])).value == 1.5
-expect Fuzz.f32_in(-5.0, 5.0)(Arbitrary.new([0, 0, 0])).value == -5.0
-expect Fuzz.f32_in(-5.0, 5.0)(Arbitrary.new([255, 255, 255])).value == 5.0
-expect Fuzz.f32_in(1.5, 1.5)(Arbitrary.new([])).value == 1.5
+## Bounded float ranges reach both endpoints and handle degenerate ranges without input.
+expect {
+	Fuzz.f64_in(-5.0, 5.0)(Arbitrary.new([0, 0, 0, 0, 0, 0, 0, 0])).value == -5.0
+		and Fuzz.f64_in(-5.0, 5.0)(Arbitrary.new([255, 255, 255, 255, 255, 255, 255, 255])).value == 5.0
+		and Fuzz.f64_in(1.5, 1.5)(Arbitrary.new([])).value == 1.5
+		and Fuzz.f32_in(-5.0, 5.0)(Arbitrary.new([0, 0, 0])).value == -5.0
+		and Fuzz.f32_in(-5.0, 5.0)(Arbitrary.new([255, 255, 255])).value == 5.0
+		and Fuzz.f32_in(1.5, 1.5)(Arbitrary.new([])).value == 1.5
+}
 
-# Bounded generation stays inside its bounds and stays finite even when the
-# range spans every representable value.
-expect Fuzz.f64_in(-5.0, 5.0)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8])).value >= -5.0
-expect Fuzz.f64_in(-5.0, 5.0)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8])).value <= 5.0
-expect F64.is_finite(Fuzz.f64_in(F64.lowest, F64.highest)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8])).value)
-expect F64.is_finite(Fuzz.f64_in(F64.lowest, F64.highest)(Arbitrary.new([255, 255, 255, 255, 255, 255, 255, 255])).value)
-expect F32.is_finite(Fuzz.f32_in(F32.lowest, F32.highest)(Arbitrary.new([1, 2, 3])).value)
-expect F32.is_finite(Fuzz.f32_in(F32.lowest, F32.highest)(Arbitrary.new([255, 255, 255])).value)
+## Bounded float generation stays within bounds and finite across full float ranges.
+expect {
+	sample = Fuzz.f64_in(-5.0, 5.0)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8])).value
+	sample >= -5.0
+		and sample <= 5.0
+		and F64.is_finite(Fuzz.f64_in(F64.lowest, F64.highest)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8])).value)
+		and F64.is_finite(Fuzz.f64_in(F64.lowest, F64.highest)(Arbitrary.new([255, 255, 255, 255, 255, 255, 255, 255])).value)
+		and F32.is_finite(Fuzz.f32_in(F32.lowest, F32.highest)(Arbitrary.new([1, 2, 3])).value)
+		and F32.is_finite(Fuzz.f32_in(F32.lowest, F32.highest)(Arbitrary.new([255, 255, 255])).value)
+}
 
-# Bounded generation consumes a constant number of bytes.
-expect Fuzz.f64_in(0.0, 1.0)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).state.len() == 2
-expect Fuzz.f32_in(0.0, 1.0)(Arbitrary.new([1, 2, 3, 4, 5])).state.len() == 2
+## Bounded float generators consume a constant number of entropy bytes.
+expect {
+	Fuzz.f64_in(0.0, 1.0)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).state.len() == 2
+		and Fuzz.f32_in(0.0, 1.0)(Arbitrary.new([1, 2, 3, 4, 5])).state.len() == 2
+}
 
-# Integer generators cover full bit-widths and negative/positive endpoints cleanly.
-expect Fuzz.u16_in(10, 20)(Arbitrary.new([])).value == 10
-expect Fuzz.u16_in(10, 20)(Arbitrary.new([255])).value <= 20
-expect Fuzz.u32_in(100, 200)(Arbitrary.new([0])).value == 100
-expect Fuzz.u32(Arbitrary.new([0xff, 0xff, 0xff, 0xff])).value == U32.highest
-expect Fuzz.i8(Arbitrary.new([0])).value == I8.lowest
-expect Fuzz.i8_in(-5, 5)(Arbitrary.new([0])).value == -5
-expect Fuzz.i8_in(-5, 5)(Arbitrary.new([10])).value == 5
-expect Fuzz.i16_in(-1000, 1000)(Arbitrary.new([0, 0])).value == -1000
-expect Fuzz.i32_in(-100_000, 100_000)(Arbitrary.new([0, 0, 0])).value == -100_000
-expect Fuzz.i64_in(I64.lowest, I64.highest)(Arbitrary.new([])).value == I64.lowest
-expect Fuzz.i64_in(I64.lowest, I64.highest)(Arbitrary.new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])).value == I64.highest
+## Integer generators cover full bit-widths and signed/unsigned endpoints cleanly.
+expect {
+	Fuzz.u16_in(10, 20)(Arbitrary.new([])).value == 10
+		and Fuzz.u16_in(10, 20)(Arbitrary.new([255])).value <= 20
+		and Fuzz.u32_in(100, 200)(Arbitrary.new([0])).value == 100
+		and Fuzz.u32(Arbitrary.new([0xff, 0xff, 0xff, 0xff])).value == U32.highest
+		and Fuzz.i8(Arbitrary.new([0])).value == I8.lowest
+		and Fuzz.i8_in(-5, 5)(Arbitrary.new([0])).value == -5
+		and Fuzz.i8_in(-5, 5)(Arbitrary.new([10])).value == 5
+		and Fuzz.i16_in(-1000, 1000)(Arbitrary.new([0, 0])).value == -1000
+		and Fuzz.i32_in(-100_000, 100_000)(Arbitrary.new([0, 0, 0])).value == -100_000
+		and Fuzz.i64_in(I64.lowest, I64.highest)(Arbitrary.new([])).value == I64.lowest
+		and Fuzz.i64_in(I64.lowest, I64.highest)(Arbitrary.new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])).value == I64.highest
+}
 
-# Versioned decode errors preserve malformed vs budget vs unsupported version.
-expect decode_input(Fuzz.u8, [82, 70, 90, 2, 1]) == Err(UnsupportedVersion(2))
-expect decode_input(Fuzz.u8, [82, 70, 90, 1, 2]) == Err(MalformedInput)
-expect decode_input(Fuzz.bytes, [82, 70, 90, 1, 1, 20, 255, 255, 255, 255, 255, 255, 255, 255]) == Err(BudgetExceeded)
+## Versioned decode errors preserve malformed, budget-exceeded, and unsupported-version cases.
+expect {
+	decode_input(Fuzz.u8, [82, 70, 90, 2, 1]) == Err(UnsupportedVersion(2))
+		and decode_input(Fuzz.u8, [82, 70, 90, 1, 2]) == Err(MalformedInput)
+		and decode_input(Fuzz.bytes, [82, 70, 90, 1, 1, 20, 255, 255, 255, 255, 255, 255, 255, 255]) == Err(BudgetExceeded)
+}
 
-# Fuzz.saved defaults shown_sha256 to empty and preserves explicit digests.
+## Fuzz.saved defaults shown_sha256 to empty and preserves explicit digests.
 expect {
 	t = Fuzz.target_with({
 		name: "saved-sha",
@@ -758,7 +770,7 @@ expect {
 	t.example(0).shown_sha256 == "" and t.example(1).shown_sha256 == "abc123" and t.paired_target() == "spec-a"
 }
 
-# Fuzz.mutants_target exposes baseline slot 0 and indexed mutant slots.
+## Fuzz.mutants_target exposes baseline slot 0 and indexed mutant slots.
 expect {
 	base = Fuzz.from_bytes({ name: "base", examples: [], test: |_| 0 })
 	m1 = Fuzz.from_bytes({ name: "off-by-one", examples: [], test: |_| 1 })

@@ -44,6 +44,7 @@ expect [[], [200, 13, 77], [255, 255, 255], [100, 90, 3], [9, 200, 1]].map(Shape
 	Ok(Found({ len: 9, start: 0, count: 9 })),
 ]
 
+## Solve.find discovers the smallest integer right triangle (3, 4, 5).
 expect Solve.find(Shapes.sides, Shapes.right_angled) == Ok(Found({ a: 3, b: 4, c: 5 }))
 
 ## Steered: the first side is kept, and the second is the one nearest 150 in

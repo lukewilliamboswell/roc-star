@@ -121,5 +121,5 @@ target = Fuzz.target_with!({
 	name: "simdLoadUnits",
 	generator,
 	test!,
-	show: |case| Str.inspect(case),
+	show: Str.inspect,
 })

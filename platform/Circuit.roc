@@ -67,7 +67,7 @@ Circuit := [].{
 	key = |a, b| a.to_u32_wrap().to_u64().shl_wrap(32).bitwise_or(b.to_u32_wrap().to_u64())
 
 	and_gate : Net, I32, I32 -> (Net, I32)
-	and_gate = |net, a, b| {
+	and_gate = |net, a, b|
 		if a == no or b == no or a == -b {
 			(net, no)
 		} else if a == yes or a == b {
@@ -87,7 +87,6 @@ Circuit := [].{
 				}
 			}
 		}
-	}
 
 	or_gate : Net, I32, I32 -> (Net, I32)
 	or_gate = |net, a, b| {
@@ -553,8 +552,14 @@ Circuit := [].{
 			var $next_level = List.with_capacity(($cur.len() + 1) // 2)
 			var $j = 0
 			while $j + 1 < $cur.len() {
-				(lo_w, lo_d) = $cur.get($j) ?? ([], no)
-				(hi_w, hi_d) = $cur.get($j + 1) ?? ([], no)
+				(lo_w, lo_d) = match $cur.get($j) {
+					Ok(item) => item
+					Err(_) => crash "Circuit.mux_table: low index out of bounds"
+				}
+				(hi_w, hi_d) = match $cur.get($j + 1) {
+					Ok(item) => item
+					Err(_) => crash "Circuit.mux_table: high index out of bounds"
+				}
 				(n1, w) = choose($net, sel, hi_w, lo_w)
 				(n2, d) = mux(n1, sel, hi_d, lo_d)
 				$net = n2
@@ -562,26 +567,31 @@ Circuit := [].{
 				$j = $j + 2
 			}
 			if $j < $cur.len() {
-				last_item = $cur.get($j) ?? ([], no)
+				last_item = match $cur.get($j) {
+					Ok(item) => item
+					Err(_) => crash "Circuit.mux_table: odd trailing index out of bounds"
+				}
 				$next_level = $next_level.append(last_item)
 			}
 			$cur = $next_level
 			$bit = $bit + 1
 		}
-		(out_w, out_d) = $cur.get(0) ?? ([], no)
+		(out_w, out_d) = match $cur.get(0) {
+			Ok(item) => item
+			Err(_) => crash "Circuit.mux_table: empty table"
+		}
 		($net, out_w, out_d)
 	}
 
 	## The word at a new width, and a wire that is true when no set bit was lost.
 	resize : Net, Word, U64 -> (Net, Word, I32)
-	resize = |net, word, width| {
+	resize = |net, word, width|
 		if width >= word.len() {
 			(net, word.concat(List.repeat(no, width - word.len())), yes)
 		} else {
 			(net1, lost) = or_all(net, word.drop_first(width))
 			(net1, word.take_first(width), -lost)
 		}
-	}
 
 	## The low bits of `xs * ys`, and a wire that is true when the product does
 	## not fit. Shift and add, putting the operand with fewer active bits on the
@@ -607,7 +617,10 @@ Circuit := [].{
 			$k = $k - 1
 			(next, any) = or_gate($net, wire_at(xs, $k), wire_at($above, $k + 1))
 			$net = next
-			$above = $above.set($k, any) ?? $above
+			$above = match $above.set($k, any) {
+				Ok(updated) => updated
+				Err(_) => crash "Circuit.multiply: above index out of bounds"
+			}
 		}
 		var $acc = List.repeat(no, width)
 		var $spill = no
@@ -666,7 +679,7 @@ Circuit := [].{
 	## still fits. Widening repeats the sign bit. Narrowing fits when every
 	## bit dropped equals the sign bit that is left.
 	resize_signed : Net, Word, U64 -> (Net, Word, I32)
-	resize_signed = |net, word, width| {
+	resize_signed = |net, word, width|
 		if width >= word.len() {
 			(net, word.concat(List.repeat(sign(word), width - word.len())), yes)
 		} else {
@@ -682,7 +695,6 @@ Circuit := [].{
 			}
 			($net, kept, $fits)
 		}
-	}
 
 	## Would signed `xs + ys` leave the width? `sum` is their wrapped sum. It
 	## does when both have the same sign and the sum has the other one.
@@ -789,7 +801,7 @@ Circuit := [].{
 	}
 }
 
-# Constants fold away, and a repeated gate is the same wire.
+## Constants fold away and repeated gates reuse the same cached wire.
 expect {
 	net0 = Circuit.new({})
 	(net1, a) = Circuit.fresh(net0)
@@ -803,7 +815,7 @@ expect {
 	first == second and third == -fourth and fifth == a and sixth == -a and net8.count == 8 and Circuit.variables(net8) == 5
 }
 
-# Arithmetic on constant words needs no clauses at all.
+## Arithmetic on constant words folds completely without emitting clauses.
 expect {
 	net0 = Circuit.new({})
 	(net1, sum, carry) = Circuit.add(net0, Circuit.constant(200, 8), Circuit.constant(100, 8), Circuit.no)
@@ -817,11 +829,14 @@ expect {
 		and net4.count == 1
 }
 
-expect Circuit.known(Circuit.shift_left(Circuit.constant(0b1011, 4), 1)) == Ok(0b0110)
-expect Circuit.known(Circuit.shift_right(Circuit.constant(0b1011, 4), 1)) == Ok(0b0101)
-expect Circuit.known(Circuit.shift_right(Circuit.constant(0b1011, 4), 9)) == Ok(0)
+## Left and right shifts of constant words drop leaving bits and zero-fill.
+expect {
+	Circuit.known(Circuit.shift_left(Circuit.constant(0b1011, 4), 1)) == Ok(0b0110)
+		and Circuit.known(Circuit.shift_right(Circuit.constant(0b1011, 4), 1)) == Ok(0b0101)
+		and Circuit.known(Circuit.shift_right(Circuit.constant(0b1011, 4), 9)) == Ok(0)
+}
 
-# Active-bit operand ordering makes `c * x` and `x * c` generate identical clauses.
+## Active-bit operand ordering makes c * x and x * c generate identical clauses.
 expect {
 	net0 = Circuit.new({})
 	(net1, sym) = Circuit.input(net0, 64)
@@ -831,7 +846,7 @@ expect {
 	p1 == p2 and s1 == s2 and n_left.count == n_right.count
 }
 
-# Bit counting, barrel shifts/rotates, and signed division fold constants cleanly.
+## Bit counting, barrel shifts/rotates, and signed division fold constants cleanly.
 expect {
 	net0 = Circuit.new({})
 	(net1, s1) = Circuit.shift_by(net0, Circuit.constant(0b1011, 4), Left, Circuit.constant(5, 8))

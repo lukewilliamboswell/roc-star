@@ -106,5 +106,5 @@ target = Fuzz.target_with!({
 	name: "iterCustom",
 	generator: case_gen,
 	test!,
-	show: |c| Str.inspect(c),
+	show: Str.inspect,
 })

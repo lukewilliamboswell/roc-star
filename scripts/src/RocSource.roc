@@ -129,8 +129,14 @@ scan_fields = |tokens, depth, fields| match tokens {
 	[] => Err(IncompleteAppHeader)
 }
 
+## replace_platform updates the platform URL in an app header.
 expect RocSource.replace_platform("app [x] { p: platform \"old\" }", "new") == Ok("app [x] { p: platform \"new\" }")
+
+## rewrite inserts a missing app header field without touching body records.
 expect RocSource.rewrite("app [x] { p: platform \"old\", model: \"local.roc\" }\nx = {roc: \"body\"}", "roc", "new") == Ok("app [x] { p: platform \"old\", model: \"local.roc\" , roc: \"new\" }\nx = {roc: \"body\"}")
+
+## rewrite leaves non-app package headers unchanged.
 expect RocSource.rewrite("package [] {}", "roc", "new") == Ok("package [] {}")
 
+## rewrite preserves comments inside multiline app headers.
 expect RocSource.rewrite("app [x] { p: platform \"old\", # keep comment\n}\nbody = \"", "roc", "new") == Ok("app [x] { p: platform \"old\", # keep comment\n roc: \"new\" }\nbody = \"")

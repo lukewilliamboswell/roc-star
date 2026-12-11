@@ -88,6 +88,7 @@ Signed := [].{
 ## that number. `value_signed` reads the bits back as Roc would.
 expect Signed.absolute_is_not_negative({}) == Ok(Crashes({ x: 2_147_483_648 }))
 
+## value_signed interprets the 32-bit sign bit as I32.lowest.
 expect Solve.Uint.of_width(2_147_483_648, 32).value_signed() == I32.lowest.to_i64()
 
 ## The wrapping subtraction read as unsigned is the true distance, for every
@@ -100,7 +101,7 @@ expect Signed.naive_distance_is_exact({}) == Ok(Crashes({ a: 0, b: 2_147_483_648
 ## Each signed form is the thing the proofs exemplar spells out by hand.
 expect Signed.by_hand_is_the_same({}) == [Ok(Proved), Ok(Proved), Ok(Proved), Ok(Proved)]
 
-# The terms against Roc's own `I32`, on every pair of edge values.
+## Signed term operations match Roc I32 arithmetic and comparisons across edge values.
 expect {
 	edges : List(I32)
 	edges = [I32.lowest, I32.lowest + 1, -1_000_000, -2, -1, 0, 1, 2, 1_000_000, I32.highest - 1, I32.highest]

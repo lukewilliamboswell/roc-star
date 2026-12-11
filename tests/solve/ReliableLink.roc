@@ -59,6 +59,7 @@ ReliableLink := [].{
 production : ReliableLink.Config
 production = { space: 65_536, window: 8 }
 
+## Production window of 8 in a 16-bit sequence space prevents sequence collisions.
 expect ReliableLink.acceptance_is_safe(production) == Ok(Proved)
 
 ## The widest safe window is one less than the sequence space.
@@ -84,6 +85,7 @@ expect ReliableLink.acceptance_is_safe({ space: 65_536, window: 65_536 }) == Ok(
 proposals : List(List(U64))
 proposals = [[], [0, 0, 0], [999_999, 999_999, 999_999], [65_530, 65_533, 65_535], [500_000, 123, 77], [131_071, 0, 131_073], [200_000, 200_004, 200_008], [7, 900_000, 3]]
 
+## Steered wrap-crossing proposals keep as many leading bits as the window allows.
 expect proposals.map(|proposed| ReliableLink.near_the_wrap(production, proposed)) == [
 	Ok(State({ acked: 65_529, got: 65_529, sent: 65_536 })),
 	Ok(State({ acked: 65_528, got: 65_528, sent: 65_536 })),

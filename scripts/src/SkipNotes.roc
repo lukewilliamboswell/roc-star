@@ -60,11 +60,26 @@ hanging = { name: "hanging", skip_seed: Bool.False, skip_fuzz: Bool.True }
 noted : SkipNotes.Note
 noted = { name: "hanging", operation: "fuzz", reason: "The parser does not terminate on some inputs.", issue: "https://github.com/owner/repo/issues/1" }
 
+## validate succeeds when no targets are skipped and no notes exist.
 expect SkipNotes.validate([running], []) == Ok({})
+
+## validate succeeds when every skipped operation has a matching note.
 expect SkipNotes.validate([running, hanging], [noted]) == Ok({})
+
+## validate rejects a skipped operation without a matching note.
 expect SkipNotes.validate([running, hanging], []) == Err(SkipWithoutNote("hanging", "fuzz"))
+
+## validate rejects a skip note for a target that is not skipped.
 expect SkipNotes.validate([running], [noted]) == Err(SkipNoteWithoutSkip("hanging", "fuzz"))
+
+## validate rejects a skip note with a non-URL issue field.
 expect SkipNotes.validate([hanging], [{ ..noted, issue: "later" }]) == Err(InvalidSkipNote("hanging"))
+
+## validate rejects a skip note whose operation does not match the skipped one.
 expect SkipNotes.validate([hanging], [{ ..noted, operation: "seed" }]) == Err(SkipNoteWithoutSkip("hanging", "seed"))
+
+## describe formats a matching skip note with its issue URL.
 expect SkipNotes.describe([noted], "hanging", "fuzz") == "The parser does not terminate on some inputs. (https://github.com/owner/repo/issues/1)"
+
+## describe falls back to a default message when no skip note matches.
 expect SkipNotes.describe([], "hanging", "fuzz") == "no reason recorded"

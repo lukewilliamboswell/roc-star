@@ -28,5 +28,8 @@ nonempty_digits = |value| !value.is_empty() and value.to_utf8().all(|byte| byte 
 
 lower_hex_digit = |byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')
 
+## Version.semantic rejects two-part version strings.
 expect !Version.semantic("1.2")
+
+## Version.nightly rejects non-dated nightly identifiers.
 expect !Version.nightly("nightly-main")

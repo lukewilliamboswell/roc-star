@@ -124,8 +124,10 @@ mixed = |key| {
 
 wide = IndexPaths.widen(IndexModel.machine(ReadyIndex.empty()))
 
-## What the search could not reach, in six bytes: a fork at bit 32.
+## Six shaped bytes decode to two keys parting at bit 32.
 expect IndexPaths.shaped([2, 0, 0, 0, 0, 32]) == [Insert(0, 0), Insert(0x100000000, 1)]
+
+## Applying that shaped path reaches the bit-32 fork goal.
 expect Model.apply(wide, IndexPaths.shaped([2, 0, 0, 0, 0, 32])).reached == ["an insert fills an empty index", "an insert forks beside a single leaf", "an insert forks at bit 32"]
 
 ## The tour breaks no rule and reaches all 73 goals.

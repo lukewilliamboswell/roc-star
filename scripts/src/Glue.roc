@@ -35,10 +35,23 @@ Glue := [].{
 	}
 }
 
+## nightly_tag parses a valid nightly version banner.
 expect Glue.nightly_tag("Roc compiler version nightly-2026-10-09-258ab27\n") == Ok("nightly-2026-10-09-258ab27")
+
+## nightly_tag rejects debug compiler banners.
 expect Glue.nightly_tag("Roc compiler version debug-b759efd1") == Err(NotANightly)
+
+## nightly_tag rejects non-nightly tag strings.
 expect Glue.nightly_tag("nightly-build") == Err(NotANightly)
+
+## source_asset formats the nightly source archive filename.
 expect Glue.source_asset("nightly-2026-10-09-258ab27") == "roc_nightly-source-2026-10-09-258ab27.tar.gz"
+
+## source_url formats the GitHub nightly release download URL.
 expect Glue.source_url("nightly-2026-10-09-258ab27") == "https://github.com/roc-lang/nightlies/releases/download/nightly-2026-10-09-258ab27/roc_nightly-source-2026-10-09-258ab27.tar.gz"
+
+## sha256_of_digest strips the sha256 prefix from a 64-char hex digest.
 expect Glue.sha256_of_digest("sha256:a3407158152293bd1bf7183655374502d8da5f06192aa930ed8d240a979d2679\n") == Ok("a3407158152293bd1bf7183655374502d8da5f06192aa930ed8d240a979d2679")
+
+## sha256_of_digest rejects non-sha256 digests.
 expect Glue.sha256_of_digest("sha512:a3") == Err(NotSha256)

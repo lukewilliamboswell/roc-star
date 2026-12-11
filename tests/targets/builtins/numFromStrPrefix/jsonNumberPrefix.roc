@@ -253,5 +253,5 @@ target = Fuzz.target_with!({
 	name: "jsonNumberPrefix",
 	generator,
 	test!,
-	show: |case| Str.inspect(case),
+	show: Str.inspect,
 })

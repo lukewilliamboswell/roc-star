@@ -6,7 +6,7 @@ Model :: {}.{
 
 	## Resource domain shared by encoded source values and entropy generation.
 	valid : Input -> Bool
-	valid = |input| {
+	valid = |input|
 		input.initial.len() <= 64 and input.capacity <= 100 and input.stop <= 35 and input.ops.len() <= 32 and input.ops.all(
 			|op| match op {
 				Reserve(capacity) => capacity <= 100
@@ -14,7 +14,6 @@ Model :: {}.{
 				_ => Bool.True
 			},
 		)
-	}
 
 	operation : U8, U8, U64, List(U8) -> Op
 	operation = |kind, value, capacity, items| match kind {
@@ -34,29 +33,32 @@ Model :: {}.{
 	}
 
 	contains : List(U8), U8 -> Bool
-	contains = |xs, raw| List.any(xs, |x| x % 32 == raw % 32)
+	contains = |xs, raw| xs.any(|x| x % 32 == raw % 32)
 
 	insert : List(U8), U8 -> List(U8)
 	insert = |xs, raw| if (contains(xs, raw)) xs else xs.append(raw)
 
 	from_list : List(U8) -> List(U8)
-	from_list = |xs| List.fold(xs, [], insert)
+	from_list = |xs| xs.fold([], insert)
 
 	remove : List(U8), U8 -> List(U8)
 	remove = |xs, raw| {
 		if !contains(xs, raw) {
 			return xs
 		}
-		last = List.last(xs) ?? crash "model lost last element"
-		prefix = List.take_first(xs, xs.len() - 1)
-		List.map(prefix, |x| if (x % 32 == raw % 32) last else x)
+		last = match xs.last() {
+			Ok(value) => value
+			Err(_) => crash "Model.remove: non-empty model lost last element"
+		}
+		prefix = xs.take_first(xs.len() - 1)
+		prefix.map(|x| if (x % 32 == raw % 32) last else x)
 	}
 
 	verify : Set(item), List(U8), (U8 -> item), (item -> U8), U64 -> {}
 		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
 	verify = |set, model, make, token, stop| {
-		expected = List.map(model, |raw| token(make(raw)))
-		actual = List.map(set.to_list(), token)
+		expected = model.map(|raw| token(make(raw)))
+		actual = set.to_list().map(token)
 		if actual != expected {
 			crash "Set ordered representatives differ from list model"
 		}
@@ -75,7 +77,7 @@ Model :: {}.{
 		if List.from_iter(set.iter().map(token)) != expected {
 			crash "Set.iter changed order"
 		}
-		if List.from_iter(set.iter_rev().map(token)) != List.fold(expected, [], |acc, x| acc.prepend(x)) {
+		if List.from_iter(set.iter_rev().map(token)) != expected.fold([], |acc, x| acc.prepend(x)) {
 			crash "Set.iter_rev changed order"
 		}
 		if set.iter().len_if_known() != Ok(set.len()) {
@@ -119,7 +121,7 @@ Model :: {}.{
 		if initial.capacity() < input.capacity or !initial.is_empty() {
 			crash "Set.with_capacity violated request"
 		}
-		var $set = List.fold(input.initial, initial, |s, raw| s.insert(make(raw)))
+		var $set = input.initial.fold(initial, |s, raw| s.insert(make(raw)))
 		var $model = from_list(input.initial)
 		verify($set, $model, make, token, input.stop)
 		for op in input.ops {
@@ -168,7 +170,7 @@ Model :: {}.{
 				}
 				Union(raws) => {
 					$set = $set.union(Set.from_list(raws.map(make)))
-					$model = List.fold(raws, $model, insert)
+					$model = raws.fold($model, insert)
 				}
 				Intersection(raws) => {
 					$set = $set.intersection(Set.from_list(raws.map(make)))

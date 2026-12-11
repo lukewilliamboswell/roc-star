@@ -80,5 +80,5 @@ target = Fuzz.target_with!({
 		|values, modulus| { values, modulus },
 	),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

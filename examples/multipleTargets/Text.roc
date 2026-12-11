@@ -15,7 +15,7 @@ Text :: [].{
 			}
 			Fuzz.keep
 		},
-		show: |input| Str.inspect(input),
+		show: Str.inspect,
 		examples: [Fuzz.example({ name: "unicode-and-empty-fields", revision: "1", make: || Input.{ value: "π,,é", delimiter: "," } })],
 	})
 }

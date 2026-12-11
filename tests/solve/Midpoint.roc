@@ -40,9 +40,10 @@ expect Midpoint.stays_between(Midpoint.careful) == Ok(Proved)
 ## The obvious version crashes, and the solver says where.
 expect Midpoint.stays_between(Midpoint.naive) == Ok(Crashes({ lo: 1, hi: 4_294_967_295 }))
 
+## Careful midpoint equals the exact 33-bit average for all ordered U32 pairs.
 expect Midpoint.is_the_midpoint({}) == Ok(Proved)
 
-# The term against the real code: the same function, on numbers and on terms.
+## Evaluating the symbolic term matches running the same function on concrete U32 pairs.
 expect {
 	pairs = [(0, 0), (0, 1), (3, 10), (7, 4_000_000_000), (4_294_967_294, 4_294_967_295), (2_147_483_648, 2_147_483_648)]
 	pairs.all(
@@ -54,5 +55,5 @@ expect {
 	)
 }
 
-# And where the real code crashes, the term says so instead of crashing.
+## Evaluating the naive midpoint term reports Overflow where concrete U32 addition crashes.
 expect Midpoint.naive(Solve.Uint.from_u32(4_000_000_000), Solve.Uint.from_u32(4_000_000_000)).eval() == Err(Overflow)

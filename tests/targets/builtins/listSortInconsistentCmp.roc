@@ -88,5 +88,5 @@ target = Fuzz.target_with!({
 		|values, seed| { values, seed },
 	),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

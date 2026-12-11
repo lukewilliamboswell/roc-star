@@ -27,7 +27,7 @@ Binary := [].{
 
 		## Append a tagged, length-prefixed UTF-8 string.
 		encode_str : Str, List(U8) -> Try(List(U8), [])
-		encode_str = |value, state| Ok(write_string(List.append(state, 0), value))
+		encode_str = |value, state| Ok(write_string(state.append(0), value))
 
 		## Read a tagged UTF-8 string, rejecting malformed bytes.
 		parse_str : Format, State -> Try({ value : Str, rest : State }, [MalformedInput, BudgetExceeded])
@@ -35,7 +35,7 @@ Binary := [].{
 
 		## Append a tagged boolean encoded as zero or one.
 		encode_bool : Bool, List(U8) -> Try(List(U8), [])
-		encode_bool = |value, state| Ok(List.append(List.append(state, 1), if (value) 1 else 0))
+		encode_bool = |value, state| Ok(state.append(1).append(if (value) 1 else 0))
 
 		## Read a tagged boolean, rejecting values other than zero or one.
 		parse_bool : Format, State -> Try({ value : Bool, rest : State }, [MalformedInput, BudgetExceeded])
@@ -46,7 +46,7 @@ Binary := [].{
 
 		## Append the marker for an empty record.
 		encode_null : List(U8) -> Try(List(U8), [])
-		encode_null = |state| Ok(List.append(state, 15))
+		encode_null = |state| Ok(state.append(15))
 
 		## Read the empty-record marker.
 		parse_null : Format, State -> Try({ value : {}, rest : State }, [MalformedInput, BudgetExceeded])
@@ -54,7 +54,7 @@ Binary := [].{
 
 		## Append a tagged U8 in little-endian byte order.
 		encode_u8 : U8, List(U8) -> Try(List(U8), [])
-		encode_u8 = |value, state| Ok(write_unsigned(List.append(state, 2), U8.to_u128(value), 1))
+		encode_u8 = |value, state| Ok(write_unsigned(state.append(2), U8.to_u128(value), 1))
 
 		## Read a tagged U8 from little-endian bytes.
 		parse_u8 : Format, State -> Try({ value : U8, rest : State }, [MalformedInput, BudgetExceeded])
@@ -65,7 +65,7 @@ Binary := [].{
 
 		## Append a tagged I8 in little-endian byte order.
 		encode_i8 : I8, List(U8) -> Try(List(U8), [])
-		encode_i8 = |value, state| Ok(write_unsigned(List.append(state, 3), I8.to_u128_wrap(value), 1))
+		encode_i8 = |value, state| Ok(write_unsigned(state.append(3), I8.to_u128_wrap(value), 1))
 
 		## Read a tagged I8 from little-endian bytes.
 		parse_i8 : Format, State -> Try({ value : I8, rest : State }, [MalformedInput, BudgetExceeded])
@@ -76,7 +76,7 @@ Binary := [].{
 
 		## Append a tagged U16 in little-endian byte order.
 		encode_u16 : U16, List(U8) -> Try(List(U8), [])
-		encode_u16 = |value, state| Ok(write_unsigned(List.append(state, 4), U16.to_u128(value), 2))
+		encode_u16 = |value, state| Ok(write_unsigned(state.append(4), U16.to_u128(value), 2))
 
 		## Read a tagged U16 from little-endian bytes.
 		parse_u16 : Format, State -> Try({ value : U16, rest : State }, [MalformedInput, BudgetExceeded])
@@ -87,7 +87,7 @@ Binary := [].{
 
 		## Append a tagged I16 in little-endian byte order.
 		encode_i16 : I16, List(U8) -> Try(List(U8), [])
-		encode_i16 = |value, state| Ok(write_unsigned(List.append(state, 5), I16.to_u128_wrap(value), 2))
+		encode_i16 = |value, state| Ok(write_unsigned(state.append(5), I16.to_u128_wrap(value), 2))
 
 		## Read a tagged I16 from little-endian bytes.
 		parse_i16 : Format, State -> Try({ value : I16, rest : State }, [MalformedInput, BudgetExceeded])
@@ -98,7 +98,7 @@ Binary := [].{
 
 		## Append a tagged U32 in little-endian byte order.
 		encode_u32 : U32, List(U8) -> Try(List(U8), [])
-		encode_u32 = |value, state| Ok(write_unsigned(List.append(state, 6), U32.to_u128(value), 4))
+		encode_u32 = |value, state| Ok(write_unsigned(state.append(6), U32.to_u128(value), 4))
 
 		## Read a tagged U32 from little-endian bytes.
 		parse_u32 : Format, State -> Try({ value : U32, rest : State }, [MalformedInput, BudgetExceeded])
@@ -109,7 +109,7 @@ Binary := [].{
 
 		## Append a tagged I32 in little-endian byte order.
 		encode_i32 : I32, List(U8) -> Try(List(U8), [])
-		encode_i32 = |value, state| Ok(write_unsigned(List.append(state, 7), I32.to_u128_wrap(value), 4))
+		encode_i32 = |value, state| Ok(write_unsigned(state.append(7), I32.to_u128_wrap(value), 4))
 
 		## Read a tagged I32 from little-endian bytes.
 		parse_i32 : Format, State -> Try({ value : I32, rest : State }, [MalformedInput, BudgetExceeded])
@@ -120,7 +120,7 @@ Binary := [].{
 
 		## Append a tagged U64 in little-endian byte order.
 		encode_u64 : U64, List(U8) -> Try(List(U8), [])
-		encode_u64 = |value, state| Ok(write_unsigned(List.append(state, 8), U64.to_u128(value), 8))
+		encode_u64 = |value, state| Ok(write_unsigned(state.append(8), U64.to_u128(value), 8))
 
 		## Read a tagged U64 from little-endian bytes.
 		parse_u64 : Format, State -> Try({ value : U64, rest : State }, [MalformedInput, BudgetExceeded])
@@ -131,7 +131,7 @@ Binary := [].{
 
 		## Append a tagged I64 in little-endian byte order.
 		encode_i64 : I64, List(U8) -> Try(List(U8), [])
-		encode_i64 = |value, state| Ok(write_unsigned(List.append(state, 9), I64.to_u128_wrap(value), 8))
+		encode_i64 = |value, state| Ok(write_unsigned(state.append(9), I64.to_u128_wrap(value), 8))
 
 		## Read a tagged I64 from little-endian bytes.
 		parse_i64 : Format, State -> Try({ value : I64, rest : State }, [MalformedInput, BudgetExceeded])
@@ -142,7 +142,7 @@ Binary := [].{
 
 		## Append a tagged U128 in little-endian byte order.
 		encode_u128 : U128, List(U8) -> Try(List(U8), [])
-		encode_u128 = |value, state| Ok(write_unsigned(List.append(state, 10), U128.to_u128_wrap(value), 16))
+		encode_u128 = |value, state| Ok(write_unsigned(state.append(10), U128.to_u128_wrap(value), 16))
 
 		## Read a tagged U128 from little-endian bytes.
 		parse_u128 : Format, State -> Try({ value : U128, rest : State }, [MalformedInput, BudgetExceeded])
@@ -153,7 +153,7 @@ Binary := [].{
 
 		## Append a tagged I128 in little-endian byte order.
 		encode_i128 : I128, List(U8) -> Try(List(U8), [])
-		encode_i128 = |value, state| Ok(write_unsigned(List.append(state, 11), I128.to_u128_wrap(value), 16))
+		encode_i128 = |value, state| Ok(write_unsigned(state.append(11), I128.to_u128_wrap(value), 16))
 
 		## Read a tagged I128 from little-endian bytes.
 		parse_i128 : Format, State -> Try({ value : I128, rest : State }, [MalformedInput, BudgetExceeded])
@@ -164,7 +164,7 @@ Binary := [].{
 
 		## Append an F32's tagged IEEE 754 bits.
 		encode_f32 : F32, List(U8) -> Try(List(U8), [])
-		encode_f32 = |value, state| Ok(write_unsigned(List.append(state, 12), U32.to_u128(F32.to_bits(value)), 4))
+		encode_f32 = |value, state| Ok(write_unsigned(state.append(12), U32.to_u128(F32.to_bits(value)), 4))
 
 		## Read an F32 from tagged IEEE 754 bits.
 		parse_f32 : Format, State -> Try({ value : F32, rest : State }, [MalformedInput, BudgetExceeded])
@@ -175,7 +175,7 @@ Binary := [].{
 
 		## Append an F64's tagged IEEE 754 bits.
 		encode_f64 : F64, List(U8) -> Try(List(U8), [])
-		encode_f64 = |value, state| Ok(write_unsigned(List.append(state, 13), U64.to_u128(F64.to_bits(value)), 8))
+		encode_f64 = |value, state| Ok(write_unsigned(state.append(13), U64.to_u128(F64.to_bits(value)), 8))
 
 		## Read an F64 from tagged IEEE 754 bits.
 		parse_f64 : Format, State -> Try({ value : F64, rest : State }, [MalformedInput, BudgetExceeded])
@@ -186,7 +186,7 @@ Binary := [].{
 
 		## Append a tagged Dec as signed 128-bit attos.
 		encode_dec : Dec, List(U8) -> Try(List(U8), [])
-		encode_dec = |value, state| Ok(write_unsigned(List.append(state, 14), I128.to_u128_wrap(Dec.to_attos(value)), 16))
+		encode_dec = |value, state| Ok(write_unsigned(state.append(14), I128.to_u128_wrap(Dec.to_attos(value)), 16))
 
 		## Read a tagged Dec from signed 128-bit attos.
 		parse_dec : Format, State -> Try({ value : Dec, rest : State }, [MalformedInput, BudgetExceeded])
@@ -198,7 +198,7 @@ Binary := [].{
 		## Write a list marker and count, then encode each item.
 		encode_list : List(U8), U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
 		encode_list = |state, count, write_items|
-			write_items(write_count(List.append(state, 20), count), |current, write_value| write_value(current))
+			write_items(write_count(state.append(20), count), |current, write_value| write_value(current))
 
 		## Read a counted list header and charge the container budget.
 		parse_list_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
@@ -218,7 +218,7 @@ Binary := [].{
 		## Write a record marker and count, then encode each field name and value.
 		encode_record : List(U8), U64, (List(U8), (List(U8), Str, (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
 		encode_record = |state, count, write_fields|
-			write_fields(write_count(List.append(state, 21), count), |current, name, write_value| write_value(write_string(current, name)))
+			write_fields(write_count(state.append(21), count), |current, name, write_value| write_value(write_string(current, name)))
 
 		## Read a counted record header and charge the container budget.
 		parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
@@ -245,7 +245,7 @@ Binary := [].{
 		## Write a tuple marker and count, then encode its ordered elements.
 		encode_tuple : List(U8), U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
 		encode_tuple = |state, count, write_items|
-			write_items(write_count(List.append(state, 22), count), |current, write_value| write_value(current))
+			write_items(write_count(state.append(22), count), |current, write_value| write_value(current))
 
 		## Read a tuple header and require its count to match the derived shape.
 		parse_tuple_start : Format, State, U64 -> Try(State, [MalformedInput, BudgetExceeded])
@@ -265,7 +265,7 @@ Binary := [].{
 		## Write a tag name and payload count, then encode its payloads.
 		encode_tag : List(U8), Str, U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
 		encode_tag = |state, name, count, write_payloads|
-			write_payloads(write_count(write_string(List.append(state, 23), name), count), |current, write_value| write_value(current))
+			write_payloads(write_count(write_string(state.append(23), name), count), |current, write_value| write_value(current))
 
 		# Infer the spec from parse so this codec also type-checks with the
 		# compiler that compares the 0.5.0 public API.
@@ -293,7 +293,7 @@ Binary := [].{
 		## Write a dictionary marker and count, then encode each key and value.
 		encode_dict : List(U8), U64, (List(U8), (List(U8), (List(U8) -> Try(List(U8), err)), (List(U8) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)) -> Try(List(U8), err)
 		encode_dict = |state, count, write_entries|
-			write_entries(write_count(List.append(state, 24), count), |current, write_key, write_value| write_value(write_key(current)?))
+			write_entries(write_count(state.append(24), count), |current, write_key, write_value| write_value(write_key(current)?))
 
 		## Read a counted dictionary header and charge the container budget.
 		parse_dict_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
@@ -448,7 +448,7 @@ Binary := [].{
 
 		## Encode a payload-free dictionary key tag with its name and zero count.
 		encode_key_tag : Format, List(U8), Str -> Try(List(U8), [])
-		encode_key_tag = |_, state, name| Ok(write_count(write_string(List.append(state, 23), name), 0))
+		encode_key_tag = |_, state, name| Ok(write_count(write_string(state.append(23), name), 0))
 
 		## Decode a dictionary key tag with the ordinary tag-union codec.
 		parse_key_tag_union : Format, _, State -> Try({ value : a, rest : State }, [MalformedInput, BudgetExceeded])
@@ -466,8 +466,9 @@ Binary := [].{
 	encode = |value| {
 		Shape : a
 		encode_shape = Shape.encoder_for(Format.Default)
-		Ok(encoded) = encode_shape(value, [82, 70, 90, 1, 1])
-		encoded
+		match encode_shape(value, [82, 70, 90, 1, 1]) {
+			Ok(encoded) => encoded
+		}
 	}
 
 	## Decode a version-one encoded-value input, enforcing all input budgets.
@@ -495,7 +496,7 @@ Binary := [].{
 
 	## Wrap generator entropy without changing any generator decisions.
 	entropy : List(U8) -> List(U8)
-	entropy = |bytes| List.concat([82, 70, 90, 1, 0], bytes)
+	entropy = |bytes| [82, 70, 90, 1, 0].concat(bytes)
 
 	## Identify generated entropy and encoded values. Bare bytes are entropy;
 	## a reserved format prefix with an unsupported version or form is rejected.
@@ -516,7 +517,7 @@ write_unsigned = |state, value, width| {
 	var $remaining = value
 	var $index = 0
 	while $index < width {
-		$output = List.append($output, U128.to_u8_wrap($remaining))
+		$output = $output.append(U128.to_u8_wrap($remaining))
 		$remaining = U128.shr_zf_wrap($remaining, 8)
 		$index = $index + 1
 	}
@@ -527,7 +528,7 @@ write_count : List(U8), U64 -> List(U8)
 write_count = |state, value| write_unsigned(state, U64.to_u128(value), 8)
 
 write_string : List(U8), Str -> List(U8)
-write_string = |state, value| List.concat(write_count(state, Str.count_utf8_bytes(value)), Str.to_utf8(value))
+write_string = |state, value| write_count(state, value.count_utf8_bytes()).concat(value.to_utf8())
 
 take_node : Binary.State, U8 -> Try(Binary.State, [MalformedInput, BudgetExceeded])
 take_node = |state, expected| {
@@ -558,7 +559,11 @@ read_unsigned = |state, width| {
 	var $index = width
 	while $index > 0 {
 		$index = $index - 1
-		$value = U128.bitwise_or(U128.shl_wrap($value, 8), U8.to_u128(state.bytes.get($index).catch(|_| 0, |value| value)))
+		byte = match state.bytes.get($index) {
+			Ok(value) => value
+			Err(_) => crash "Binary.read_unsigned: byte index out of bounds"
+		}
+		$value = U128.bitwise_or(U128.shl_wrap($value, 8), U8.to_u128(byte))
 	}
 	Ok({ value: $value, rest: Binary.State.{ bytes: state.bytes.drop_first(width), nodes: state.nodes, containers: state.containers } })
 }
@@ -623,6 +628,7 @@ skip_value = |state| {
 	}
 }
 
+## Binary codec round-trips records with byte lists and scalar fields.
 expect {
 	value : { bytes : List(U8), radix : U8 }
 	value = { bytes: [0, 127, 255], radix: 10 }
@@ -631,6 +637,7 @@ expect {
 	decoded == Ok(value)
 }
 
+## Binary codec round-trips tuples of extreme integers, decimals, booleans, and UTF-8.
 expect {
 	value : (I128, U64, Dec, Bool, Str)
 	value = (I128.lowest, U64.highest, -0.25, True, "🦊")
@@ -639,6 +646,7 @@ expect {
 	decoded == Ok(value)
 }
 
+## Binary codec round-trips tag unions with payloads.
 expect {
 	value : [Empty, Pair(Str, U64)]
 	value = Pair("hello", 42)
@@ -647,6 +655,7 @@ expect {
 	decoded == Ok(value)
 }
 
+## Binary codec round-trips dictionaries with string keys.
 expect {
 	value = Dict.from_list([("first", 1.U64), ("second", 2.U64)])
 	decoded : Try(Dict(Str, U64), _)
@@ -660,6 +669,7 @@ RoundTripInput := { bytes : List(U8), radix : U8 }.{
 	is_eq : _
 }
 
+## Binary codec round-trips nominal records with derived codecs.
 expect {
 	value = RoundTripInput.{ bytes: [1, 2, 3], radix: 16 }
 	decoded : Try(RoundTripInput, _)
@@ -667,15 +677,15 @@ expect {
 	decoded == Ok(value)
 }
 
+## Unknown record fields containing nested containers are skipped cleanly.
 expect {
-	# Reordered fields and unknown fields are parsed structurally. The skipped
-	# field contains containers, tags and dictionary entries rather than a scalar.
 	encoded = Binary.encode({ known: 7.U64, unknown: [Pair(Dict.from_list([("key", [1.U8, 2])]))] })
 	decoded : Try({ known : U64 }, _)
 	decoded = Binary.decode(encoded)
 	decoded == Ok({ known: 7 })
 }
 
+## Missing required record fields fail decoding as MalformedInput.
 expect {
 	encoded = Binary.encode({ other: 7.U64 })
 	decoded : Try({ required : U64 }, _)
@@ -683,6 +693,7 @@ expect {
 	decoded == Err(MalformedInput)
 }
 
+## Every strict prefix of an encoded value is rejected cleanly.
 expect {
 	encoded = Binary.encode({ values: [1.U64, 2, 3], text: "some text" })
 	var $length = 0
@@ -701,42 +712,58 @@ expect {
 	$all_rejected
 }
 
+## Declared list counts above the parser node budget fail as BudgetExceeded.
 expect {
 	decoded : Try(List(U8), _)
 	decoded = Binary.decode([82, 70, 90, 1, 1, 20, 255, 255, 255, 255, 255, 255, 255, 255])
 	decoded == Err(BudgetExceeded)
 }
 
+## Invalid UTF-8 bytes in a string field fail as MalformedInput.
 expect {
 	decoded : Try(Str, _)
 	decoded = Binary.decode([82, 70, 90, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 255])
 	decoded == Err(MalformedInput)
 }
 
+## Trailing bytes after a complete encoded value fail as MalformedInput.
 expect {
 	decoded : Try(U8, _)
 	decoded = Binary.decode(Binary.encode(42.U8).append(0))
 	decoded == Err(MalformedInput)
 }
 
+## Binary.form rejects unsupported format version headers.
 expect Binary.form([82, 70, 90, 2, 1]) == Err(UnsupportedVersion(2))
+
+## Binary.form rejects unknown format discriminator bytes.
 expect Binary.form([82, 70, 90, 1, 2]) == Err(MalformedInput)
+
+## Binary.decode surfaces UnsupportedVersion for newer format headers.
 expect {
 	decoded : Try(U8, _)
 	decoded = Binary.decode([82, 70, 90, 2, 1])
 	decoded == Err(UnsupportedVersion(2))
 }
+
+## Bare byte slices without the magic header classify as Entropy.
 expect Binary.form([3, 2, 1]) == Ok(Entropy([3, 2, 1]))
+
+## Framed entropy strips the format header and returns the raw bytes.
 expect Binary.form(Binary.entropy([3, 2, 1])) == Ok(Entropy([3, 2, 1]))
 
+## Malformed values inside skipped unknown record fields still fail decoding.
 expect {
-	Ok(known) = Binary.Format.encode_u64(7, write_string(write_count([82, 70, 90, 1, 1, 21], 2), "known"))
+	known = match Binary.Format.encode_u64(7, write_string(write_count([82, 70, 90, 1, 1, 21], 2), "known")) {
+		Ok(bytes) => bytes
+	}
 	encoded = write_string(known, "unknown").concat([1, 2])
 	decoded : Try({ known : U64 }, _)
 	decoded = Binary.decode(encoded)
 	decoded == Err(MalformedInput)
 }
 
+## Float codec preserves negative zero, infinity, and NaN equivalence.
 expect {
 	value = (F32.from_bits(0x80000000), F64.from_bits(0x8000000000000000), F64.infinity, F64.nan)
 	decoded : Try((F32, F64, F64, F64), _)

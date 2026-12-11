@@ -34,6 +34,24 @@ expect stays_between(naive) == Ok(Crashes({ lo: 1, hi: 4_294_967_295 }))
 ## result is in range.
 expect stays_between(careful) == Ok(Proved)
 
+## The paired `Solve.prove_and_check` target structurally binds `careful` into
+## its proof claim and links the differential fuzz target to the proof.
+expect {
+	paired = Solve.prove_and_check({
+		name: "midpoint",
+		vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
+		given: |v| v.lo.lte(v.hi),
+		symbolic: |v| careful(v.lo, v.hi),
+		claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
+		generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
+		lift: |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) },
+		concrete: |{ lo, hi }| careful(lo, hi).to_u64(),
+		show: Str.inspect,
+		seed: Seeded(|v| { lo: v.lo.value().to_u32_wrap(), hi: v.hi.value().to_u32_wrap() }),
+	})
+	paired.count() == 2
+}
+
 ## The proof is about the term. This target checks that the term means what
 ## the compiled code does: on every pair the fuzzer tries, `careful` on `U32`s
 ## and the plain evaluator on the same term give the same number.
@@ -50,16 +68,13 @@ test = |{ lo, hi }| {
 	Fuzz.keep
 }
 
-u32 : Fuzz.Generator(U32)
-u32 = Fuzz.map(Fuzz.u64_in(0, U32.highest.to_u64()), |n| n.to_u32_wrap())
-
 target = Fuzz.target_with({
 	name: "midpoint",
 	examples: [
 		Fuzz.example({ name: "equal", revision: "1", make: || { lo: 7, hi: 7 } }),
 		Fuzz.example({ name: "top-of-range", revision: "1", make: || { lo: 1, hi: U32.highest } }),
 	],
-	generator: { lo: u32, hi: u32 }.Fuzz,
+	generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
 	test,
 	show: Str.inspect,
 })

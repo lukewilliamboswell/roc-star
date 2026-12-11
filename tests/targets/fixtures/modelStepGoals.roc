@@ -28,4 +28,5 @@ target = Model.step_target({
 	examples: [Fuzz.example({ name: "the top", revision: "1", make: || 3 })],
 })
 
+## Stepping from state 3 preserves all invariants and reaches both goals.
 expect Model.step_from(counter, 3) == Preserved({ events: 1, reached: ["reaches three", "comes down from three"] })

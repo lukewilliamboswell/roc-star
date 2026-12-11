@@ -77,9 +77,14 @@ Project := [].{
 	library_names = |spec| spec.input_names.keep_if(|name| name != "libhost.a")
 }
 
+## Target.parse decodes known target names.
 expect match Project.Target.parse("x64musl") {
 	Ok(target) => target.name() == "x64musl"
 	Err(_) => Bool.False
 }
+
+## Target.parse rejects unsupported target names.
 expect Project.Target.parse("windows") |> Try.is_err
+
+## Distinct Project.Target variants compare unequal.
 expect Project.Target.(X64Musl) != Project.Target.(Arm64Mac)

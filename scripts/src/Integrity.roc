@@ -35,11 +35,16 @@ parse_lines = |lines, number, found|
 		[] => Ok(found)
 	}
 
+## digest_bytes matches the standard SHA-256 test vector for "abc".
 expect Integrity.digest_bytes("abc".to_utf8()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+## parse_manifest accepts a valid digest and filename line.
 expect match Integrity.parse_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  file\n") {
 	Ok(_) => Bool.True
 	Err(_) => Bool.False
 }
+
+## parse_manifest rejects a malformed digest line.
 expect match Integrity.parse_manifest("bad  file\n") {
 	Err(_) => Bool.True
 	Ok(_) => Bool.False

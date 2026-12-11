@@ -1,6 +1,6 @@
 Stack := [].{
 	push : List(a), a -> List(a)
-	push = |items, item| List.prepend(items, item)
+	push = |items, item| items.prepend(item)
 
 	pop : List(a) -> Try({ value : a, rest : List(a) }, [Empty])
 	pop = |items|

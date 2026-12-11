@@ -10,13 +10,13 @@ import star.Fuzz
 import star.Star
 
 backslash : U8
-backslash = 92
+backslash = '\\'
 
 letter_u : U8
-letter_u = 117
+letter_u = 'u'
 
 hash : U8
-hash = 35
+hash = '#'
 
 comments_before : List(U8), U64 -> U64
 comments_before = |bytes, end| bytes.take_first(end).fold(0, |n, b| if (b == hash) n + 1 else n)
@@ -63,5 +63,5 @@ target = Fuzz.target_with!({
 		_ = Star.measure!("scan", || scan(input))
 		Fuzz.keep
 	},
-	show: |n| n.to_str(),
+	show: U64.to_str,
 })

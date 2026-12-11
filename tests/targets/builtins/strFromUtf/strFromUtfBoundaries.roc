@@ -84,5 +84,5 @@ target = Fuzz.target_with!({
 	name: "strFromUtfBoundaries",
 	generator,
 	test!,
-	show: |case| Str.inspect(case),
+	show: Str.inspect,
 })
