@@ -22,21 +22,11 @@ ModelView := [].{
 		trace_steps = data.map(|d| Decode.rows(d, "traces"))
 		edges = data.map(|d| Decode.rows(d, "edges"))
 		rules = data.map(|d| Decode.rows(d, "rules"))
-		available = rules.map(|rs| rs.keep_if(|r| !Decode.text(r, "shortest_trace_id").is_empty()))
-		first = SliceUi.selected(available, "shortest_trace_id", active)
-		# The selected rule stores shortest_trace_id while step rows store trace_id.
-		selected_trace = trace_steps.map2(
-			first,
-			|steps, r| {
-				id = Decode.text(r, "shortest_trace_id")
-				wanted = if id.is_empty() {
-					Decode.text(steps.first() ?? [], "trace_id")
-				} else {
-					id
-				}
-				steps.keep_if(|s| Decode.text(s, "trace_id") == wanted)
-			},
-		)
+		available = trace_steps.map2(rules, ModelView.trace_options)
+		selected = SliceUi.selected(available, "trace_id", active)
+		selected_trace = SliceUi.selected_rows(data, selected, "traces", "trace_id")
+		goal = selected.map(|r| Decode.text(r, "trace_purpose") == "goal_witness")
+		failed = goal.map2(data, |is_goal, d| !is_goal and ["finding", "error"].contains(Decode.text(Decode.first(d, "target"), "status")))
 
 		frontier = depth.map2(run, DrawModel.frontier)
 		visible_edges = edges.map2(event.signal(), |rs, name| rs.keep_if(|r| name.is_empty() or Decode.text(r, "event_name") == name))
@@ -87,8 +77,8 @@ ModelView := [].{
 										[
 											Html.h2_s(trace.map(|rs| "Shortest recorded trace (${(rs.len().max(1) - 1).to_str()} steps)"), []),
 											Html.p_s(run.lift().map(ModelView.horizon), [Engine.class("bench-section-note"), Engine.test_id("model-horizon")]),
-											SliceUi.pick(options, "shortest_trace_id", "name", "Rule witness", active),
-											ModelView.filmstrip(trace, document.map(|d| Decode.text(Decode.first(d, "target"), "status") == "finding"), run.lift()),
+											SliceUi.pick(options, "trace_id", "trace_label", "Rule witness", active),
+											ModelView.filmstrip(trace, failed.lift(), run.lift()),
 										],
 									),
 									|| Html.p("No witness trace was recorded.", "muted"),
@@ -187,6 +177,44 @@ ModelView := [].{
 				)
 			},
 		)
+	}
+
+	## A crash or key collision may have no rule reference. Select from
+	## recorded traces and put counterexamples ahead of reached goals.
+	trace_options : List(Decode.Row), List(Decode.Row) -> List(Decode.Row)
+	trace_options = |steps, rules| {
+		names = rules.fold(Dict.empty(), |acc, rule| {
+			id = Decode.text(rule, "shortest_trace_id")
+			if id.is_empty() or acc.contains(id) { acc } else { acc.insert(id, Decode.text(rule, "name")) }
+		})
+		choices = steps.fold({ seen: Set.empty(), issues: [], goals: [] }, |acc, step| {
+			id = Decode.text(step, "trace_id")
+			if acc.seen.contains(id) { return acc }
+			purpose = Decode.text(step, "trace_purpose")
+			rule_name = Decode.text(step, "rule_name")
+			name = if rule_name.is_empty() { names.get(id) ?? "Trace #${id}" } else { rule_name }
+			label = match purpose {
+				"goal_witness" => "Goal · ${name}"
+				"counterexample" | "lasso_stem" | "lasso_cycle" => "Counterexample · ${name}"
+				"crash_trace" => "Crash · ${name}"
+				_ => name
+			}
+			item = step.append(("trace_label", label))
+			if purpose == "goal_witness" {
+				{ ..acc, seen: acc.seen.insert(id), goals: acc.goals.append(item) }
+			} else {
+				{ ..acc, seen: acc.seen.insert(id), issues: acc.issues.append(item) }
+			}
+		})
+		choices.issues.concat(choices.goals)
+	}
+
+	## A goal declared first cannot hide an unlinked failure.
+	expect {
+		goal = [("trace_id", "2"), ("trace_purpose", "goal_witness")]
+		fault = [("trace_id", "3"), ("trace_purpose", "counterexample"), ("rule_name", "key collision")]
+		items = ModelView.trace_options([goal, goal, fault], [[("shortest_trace_id", "2"), ("name", "sent")]])
+		items.map(|r| Decode.text(r, "trace_label")) == ["Counterexample · key collision", "Goal · sent"]
 	}
 
 	horizon : Decode.Row -> Str
@@ -421,7 +449,7 @@ ModelView := [].{
 	filmstrip : Signal(ctx, List(Decode.Row)), Signal(ctx, Bool), Signal(ctx, Decode.Row) -> Elem(ctx)
 	filmstrip = |steps, finding, run_row| Engine.remount_on(steps.map(|rs| Decode.text(rs.first() ?? [], "trace_id")), || Engine.state(U64.highest, |cursor| {
 		rows = steps.lift()
-		cycle_start_sig = run_row.lift().map(|r| Decode.uint(r, "cycle_start_step"))
+		cycle_start_sig = run_row.lift().map2(rows, |r, rs| if Decode.text(rs.first() ?? [], "trace_purpose") == "goal_witness" { 0 } else { Decode.uint(r, "cycle_start_step") })
 		position = { rows, finding: finding.lift(), picked: cursor.signal() }.Engine.Signal.map(|r| {
 			last = r.rows.len().max(1) - 1
 			index = if r.picked == U64.highest { if r.finding { last } else { 0 } } else { r.picked.min(last) }
@@ -484,9 +512,8 @@ ModelView := [].{
 					})
 					is_fault = { pos: position.lift_row(), fin: finding.lift().lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
 						(i, r) = x.item
-						deadlock = i > 0 and Decode.list_text(Decode.text(r, "enabled_events_json")).is_empty() and !Decode.text(r, "enabled_events_json").is_empty()
 						crashed = Decode.text(r, "trace_purpose") == "crash_trace" and Decode.text(r, "state_after_json") == "\"<crashed>\""
-						(x.fin and i == x.pos.last) or deadlock or crashed
+						(x.fin and i == x.pos.last) or crashed
 					})
 					card_cls = { selected: current, fault: is_fault, cycle: is_cycle }.Engine.Signal.map(|c| {
 						base_ = if c.selected and c.fault { "suite-trace-card active fault" }
@@ -521,7 +548,13 @@ ModelView := [].{
 									"initial state"
 								} else {
 									n_ch = ModelView.changes(r).len()
-									if n_ch == 0 { "state unchanged" } else { "${n_ch.to_str()} ${if n_ch == 1 { "field changed" } else { "fields changed" }}" }
+									if n_ch > 0 {
+										"${n_ch.to_str()} ${if n_ch == 1 { "field changed" } else { "fields changed" }}"
+									} else if Decode.text(r, "state_before_json") != Decode.text(r, "state_after_json") {
+										"state changed"
+									} else {
+										"no visible change"
+									}
 								}
 							}), [Engine.class("suite-trace-step-meta")]),
 							Engine.when(phase_label.map(|lbl| !lbl.is_empty()), || Html.span_s(phase_label, [Engine.class("suite-event-chip warn")]), || Engine.text("")),

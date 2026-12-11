@@ -15,7 +15,7 @@ SolveView := [].{
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	view = |data, token, active, active_solution| {
-		claims = data.map(|d| Decode.rows(d, "claims"))
+		claims = data.map(|d| SolveView.prioritize(Decode.rows(d, "claims")))
 		assurance = data.map(|d| Decode.first(d, "assurance"))
 		links = data.map(Decode.related_links)
 		claim = SliceUi.selected(claims, "claim_id", active)
@@ -79,7 +79,7 @@ SolveView := [].{
 							shown,
 							lens,
 							[
-								Engine.when(properties.map(|rs| rs.len() > 1), || SliceUi.pick(properties, "claim_id", "name", "Property", active), || Engine.text("")),
+								Engine.when(properties.map(|rs| rs.len() > 1), || SliceUi.pick(properties, "claim_id", "property_label", "Property", active), || Engine.text("")),
 							],
 						),
 						Engine.switch(
@@ -99,8 +99,8 @@ SolveView := [].{
 														Html.div("suite-plot-legend", [
 															Html.p("Proved", "plot-key shape-square accepted"),
 															Html.p("Found / listed / UNSAT", "plot-key shape-circle typical"),
-															Html.p("Refuted, vacuous, crashes, or invalid", "plot-key shape-cross worst"),
-															Html.p("Budget exhausted", "plot-key shape-triangle budget"),
+															Html.p("Counterexample, vacuity, defect or unexpected result", "plot-key shape-hollow worst"),
+															Html.p("Budget exhausted or incomplete", "plot-key shape-triangle budget"),
 														]),
 													],
 												),
@@ -116,12 +116,6 @@ SolveView := [].{
 																wall = match Decode.number(r, "wall_ns") { Ok(ns) => Fmt.unit(ns, "ns"), Err(_) => "—" }
 																assump = Decode.list_text(Decode.text(r, "assumptions_json"))
 																assump_txt = if assump.is_empty() { "None" } else { Str.join_with(assump, ", ") }
-																proof_steps_raw = Decode.text(r, "proof_steps")
-																proof_fmt = if Decode.text(r, "certified") == "1" {
-																	if proof_steps_raw.is_empty() { "Certified (0 steps)" } else { "Certified (${Fmt.grouped(Decode.uint(r, "proof_steps"))} steps)" }
-																} else {
-																	"Not requested"
-																}
 																expect_raw = Decode.text(r, "expect_mode")
 																expect_fmt = if expect_raw.is_empty() { "Either" } else { expect_raw }
 																r.concat([
@@ -133,7 +127,7 @@ SolveView := [].{
 																	("rest_fmt", grp("restarts")),
 																	("wall_fmt", wall),
 																	("assump_fmt", assump_txt),
-																	("proof_fmt", proof_fmt),
+																	("proof_fmt", SolveView.certificate(r).value),
 																	("expect_fmt", expect_fmt),
 																])
 															}),
@@ -285,13 +279,31 @@ SolveView := [].{
 		)
 	}
 
+	## Show failures before successful claims, preserving their order within each group.
+	prioritize : List(Decode.Row) -> List(Decode.Row)
+	prioritize = |claims| {
+		grouped = claims.fold({ issues: [], rest: [] }, |acc, claim| {
+			verdict_ = Decode.text(claim, "verdict")
+			mode = Decode.text(claim, "expect_mode")
+			issue = match verdict_ {
+				"Found" => mode == "Unsatisfiable"
+				"None" => mode == "Satisfiable"
+				"Proved" | "Listed" => False
+				_ => True
+			}
+			row = claim.append(("property_label", "${Decode.text(claim, "name")} · ${verdict_}"))
+			if issue { { ..acc, issues: acc.issues.append(row) } } else { { ..acc, rest: acc.rest.append(row) } }
+		})
+		grouped.issues.concat(grouped.rest)
+	}
+
 	portfolio : List(Decode.Row), Str -> Chart.Layout
 	portfolio = |claims, selected_id| {
-		coords = claims.map(|r| {
+		coords = claims.keep_if(|r| !Decode.text(r, "clauses").is_empty() and !Decode.text(r, "conflicts").is_empty()).map(|r| {
 			verdict_ = Decode.text(r, "verdict")
 			kind = match verdict_ {
 				"Proved" => 1
-				"Found" => 0
+				"Found" => if Decode.text(r, "expect_mode") == "Unsatisfiable" { 4 } else { 0 }
 				"Listed" => 0
 				"None" => if Decode.text(r, "expect_mode") == "Satisfiable" { 4 } else { 0 }
 				"Refuted" => 4
@@ -310,13 +322,13 @@ SolveView := [].{
 				series: kind,
 			}
 		})
-		budget_val = claims.fold(0.F64, |hi, r| hi.max(Decode.number(r, "conflict_budget") ?? 0))
+		budget_val = Decode.number(claims.find_first(|r| Decode.text(r, "claim_id") == selected_id) ?? [], "conflict_budget") ?? 0
 		ceiling = if budget_val > 0 {
-			Ok({ y: budget_val, label: "Conflict limit (${Fmt.compact(budget_val)})" })
+			Ok({ y: budget_val, label: "Selected limit (${Fmt.compact(budget_val)})" })
 		} else {
 			Err(NoCeiling)
 		}
-		Chart.layout_ext("solve-portfolio", "Clauses (log scale)", "Conflicts (log scale)", Log10, Dots, coords, selected_id, ceiling)
+		Chart.layout_ext("solve-portfolio", "Clauses", "Conflicts (log scale)", Log10, Dots, coords, selected_id, ceiling)
 	}
 
 	operator : Decode.Row, Decode.Row -> Str
@@ -390,7 +402,7 @@ SolveView := [].{
 					_ => "Enumeration returned assignments within the requested limit."
 				}
 			}
-			"Found" => "The solver found a concrete assignment."
+			"Found" => if em == "Unsatisfiable" { "This assignment satisfies a claim expected to have no solution." } else { "The solver found a concrete assignment." }
 			_ => "No recognized solver verdict."
 		}
 	}
@@ -416,16 +428,29 @@ SolveView := [].{
 		)
 	}
 
+	## Both the evidence strip and the effort panel describe the same property.
+	certificate : Decode.Row -> SliceUi.EvidenceItem
+	certificate = |claim| {
+		verdict_ = Decode.text(claim, "verdict")
+		if Decode.text(claim, "certified") == "1" {
+			steps = Decode.text(claim, "proof_steps")
+			val = if steps.is_empty() { "DRUP" } else { "DRUP · ${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps" }
+			{ label: "Certification", value: val, tone: Good }
+		} else if verdict_ == "InvalidProof" {
+			{ label: "Certification", value: "Invalid proof", tone: Problem }
+		} else if ["Found", "Refuted", "Crashes", "Listed"].contains(verdict_) {
+			{ label: "Certification", value: "N/A", tone: Neutral }
+		} else if Decode.text(claim, "certify_requested") == "1" {
+			{ label: "Certification", value: "Requested, unverified", tone: Caution }
+		} else {
+			{ label: "Certification", value: "Uncertified", tone: Neutral }
+		}
+	}
+
 	evidence_items : Decode.Row, Decode.Row -> List(SliceUi.EvidenceItem)
 	evidence_items = |claim, assurance| {
 		cert_item = if !claim.is_empty() {
-			if Decode.text(claim, "certified") == "1" {
-				steps = Decode.text(claim, "proof_steps")
-				val = if steps.is_empty() { "DRUP · 0 steps" } else { "DRUP · ${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps" }
-				{ label: "Certification", value: val, tone: Good }
-			} else {
-				{ label: "Certification", value: "Uncertified", tone: Neutral }
-			}
+			SolveView.certificate(claim)
 		} else {
 			total = Decode.uint(assurance, "certifiable_claims")
 			cert = Decode.uint(assurance, "certified_claims")
@@ -437,7 +462,7 @@ SolveView := [].{
 		}
 		vac_item = if Decode.text(claim, "verdict") == "Vacuous" or Decode.text(claim, "vacuous") == "1" {
 			{ label: "Vacuity", value: "Vacuous", tone: Problem }
-		} else if Decode.text(claim, "verdict") == "Incomplete" or Decode.text(claim, "vacuity_status") == "incomplete" or (Decode.uint(assurance, "capped") > 0 and Decode.uint(assurance, "vacuity_incomplete_claims") == 0) {
+		} else if Decode.text(claim, "verdict") == "Incomplete" or Decode.text(claim, "vacuity_status") == "incomplete" or (claim.is_empty() and Decode.uint(assurance, "capped") > 0 and Decode.uint(assurance, "vacuity_incomplete_claims") == 0) {
 			{ label: "Vacuity", value: "Incomplete", tone: Caution }
 		} else match Decode.text(claim, "vacuity_status") {
 			"checked_witnessed" => { label: "Vacuity", value: "Witnessed", tone: Good }
@@ -466,11 +491,13 @@ SolveView := [].{
 		}
 		limit = Decode.uint(claim, "conflict_budget")
 		actual = Decode.uint(claim, "conflicts")
-		budget_item = if limit > 0 {
+		budget_item = if limit > 0 and !Decode.text(claim, "conflicts").is_empty() {
 			used_pct = (actual.to_f64() * 100.0 / limit.to_f64()).min(100.0)
 			headroom = (100.0 - used_pct).max(0.0)
 			tone = if actual >= limit { Problem } else if used_pct >= 75.0 { Caution } else { Good }
 			{ label: "Budget headroom", value: "${Fmt.fixed(headroom, 0)}%", tone }
+		} else if !claim.is_empty() {
+			{ label: "Budget headroom", value: "—", tone: Neutral }
 		} else {
 			match Decode.number(assurance, "max_budget_pct") {
 				Ok(used_pct) => {
@@ -532,7 +559,7 @@ SolveView := [].{
 	budget = |r| {
 		limit = Decode.uint(r, "conflict_budget")
 		actual = Decode.uint(r, "conflicts")
-		if limit == 0 { return "" }
+		if limit == 0 or Decode.text(r, "conflicts").is_empty() { return "" }
 		ratio = actual.to_f64() / limit.to_f64()
 		fill = if ratio >= 1 { "var(--bad)" } else if ratio >= 0.75 { "var(--warnc)" } else { "var(--c0)" }
 		caption = "${Fmt.grouped(actual)} / ${Fmt.grouped(limit)} conflicts (${Fmt.fixed(ratio * 100, 1)}%)"
@@ -697,13 +724,24 @@ SolveView := [].{
 
 	# A sibling result cannot supply evidence for the selected claim.
 	expect {
-		group = [("vacuity_checked_claims", "1"), ("necessity_checked_claims", "1")]
+		group = [("max_budget_pct", "90"), ("capped", "1"), ("vacuity_checked_claims", "1"), ("necessity_checked_claims", "1")]
 		missing = SolveView.evidence_items([("verdict", "Proved")], group)
 		partial = SolveView.evidence_items([("verdict", "Incomplete"), ("necessity_status", "budget_skipped")], group)
 		witnessed = SolveView.evidence_items([("vacuity_status", "checked_witnessed")], [("capped", "1"), ("vacuity_incomplete_claims", "1")])
 		witnessed.any(|i| i.value == "Witnessed")
 			and missing.map(|i| i.value) == ["Uncertified", "Unknown", "Not checked", "—"]
 			and partial.map(|i| i.value) == ["Uncertified", "Incomplete", "Budget skipped", "—"]
+	}
+
+	## A missing measurement is not a recorded zero.
+	expect SolveView.portfolio([[("claim_id", "1"), ("verdict", "Proved")]], "1").hits.is_empty()
+
+	## A satisfiable result is evidence of a mismatch only when UNSAT was required.
+	expect {
+		sat = [("name", "expected"), ("verdict", "Found")]
+		unexpected = [("name", "unexpected"), ("verdict", "Found"), ("expect_mode", "Unsatisfiable")]
+		first = SolveView.prioritize([sat, unexpected]).first() ?? []
+		Decode.text(first, "name") == "unexpected" and SolveView.certificate(first).value == "N/A"
 	}
 
 	expect SolveView.hex(0, 32) == "0x00000000"

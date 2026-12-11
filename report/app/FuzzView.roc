@@ -13,23 +13,18 @@ import ReportTable
 FuzzView := [].{
 	col = ReportTable.column
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, witness| {
+	view = |data, token, witness, finding| {
 		progress = data.map(|d| Decode.rows(d, "progress"))
 		goals = data.map(|d| Decode.rows(d, "goals"))
 		frontier = data.map(|d| Decode.rows(d, "frontier"))
 		findings = data.map(|d| Decode.rows(d, "findings"))
 		regions = data.map(|d| Decode.rows(d, "regions"))
-		selected = findings.map2(witness.signal(), |rs, id| rs.find_first(|r| FuzzView.finding_witness(r) == id) ?? (rs.first() ?? []))
-		shown = witness.signal().map2(
-			selected,
-			|id, finding| if id.is_empty() {
-				FuzzView.finding_witness(finding)
-			} else {
-				id
-			},
-		)
+		# Findings can share an input or have no input. Keep their identity
+		# separate from the witness selected on a goal or cost chart.
+		selected = SliceUi.selected(findings, "finding_id", finding)
+		shown = goals.map2(witness.signal(), FuzzView.chart_witness)
 		target = data.map(|d| Decode.text(Decode.first(d, "target"), "name"))
 		Engine.state(
 			"Progress & worst cases",
@@ -44,6 +39,7 @@ FuzzView := [].{
 				saved = shown.lift()
 				name = target.lift()
 				key = token.lift()
+				pin = discovered.map2(witness.signal(), |rs, id| if rs.any(|g| Decode.text(g, "witness_id") == id) { id } else { "" })
 				lenses = ["Progress & worst cases", "Goals", "Memory & trace", "Failures"]
 				Html.div(
 					"suite-discipline",
@@ -187,20 +183,9 @@ FuzzView := [].{
 									|show_orig| {
 										picked_f = picked.lift()
 										failures_f = failures.lift()
-										saved_f = saved.lift()
 										key_f = key.lift()
 										name_f = name.lift()
-										active_witness = { row: picked_f, fallback: saved_f, orig: show_orig.signal() }.Engine.Signal.map(|x| {
-											orig_id = Decode.text(x.row, "witness_id")
-											min_id = Decode.text(x.row, "minimized_witness_id")
-											if x.orig and !orig_id.is_empty() {
-												orig_id
-											} else if !min_id.is_empty() {
-												min_id
-											} else {
-												x.fallback
-											}
-										})
+										active_witness = picked_f.map2(show_orig.signal(), FuzzView.finding_witness)
 										has_both = picked_f.map(|r| {
 											a = Decode.text(r, "witness_id")
 											b = Decode.text(r, "minimized_witness_id")
@@ -217,7 +202,11 @@ FuzzView := [].{
 														[
 															Html.h2("Findings", ""),
 															Html.p_s(picked_f.map(|r| "${Decode.text(r, "finding_kind").replace_each("_", " ")} · ${Decode.text(r, "message")}"), [Engine.class("banner warn")]),
-															SliceUi.pick(failures_f.map(|rs| rs.map(|r| r.append(("saved_witness", FuzzView.finding_witness(r))))), "saved_witness", "message", "Finding evidence", witness),
+															Engine.when(
+																failures_f.map(|rs| rs.len() > 1),
+																|| SliceUi.pick(failures_f, "finding_id", "message", "Finding evidence", finding),
+																|| Engine.text(""),
+															),
 															Html.unsafe_html("div", [], picked_f.map(FuzzView.reduction)),
 															SliceUi.detail(
 																"Evidence and shrinking",
@@ -265,6 +254,7 @@ FuzzView := [].{
 													),
 													|| Engine.text(""),
 												),
+												Engine.when(picked_f.map(|r| !r.is_empty() and FuzzView.finding_witness(r, False).is_empty()), || Html.p("No input was saved for this finding.", "muted"), || Engine.text("")),
 												Engine.when(failures_f.map(|rs| rs.is_empty()), || Html.p("No failures were recorded.", "muted"), || Engine.text("")),
 											],
 										)
@@ -283,8 +273,13 @@ FuzzView := [].{
 													|| Html.div(
 														"",
 														[
-															Html.p("Code edges discovered above (green diamonds mark when goals were first reached; click a diamond to inspect its input). Input outcomes below.", "bench-section-note"),
+															Html.p("Select a green diamond to inspect the input that first reached a goal.", "bench-section-note"),
 															Chart.view("fuzz-discovery", "Coverage discovery", observations.map2(discovered, DrawFuzz.coverage), |id| [witness.set(id)]),
+															Engine.when(pin.map(|id| !id.is_empty()), || Html.div("suite-panel", [
+																Html.h3("Goal input", ""),
+																WitnessView.preview(key, pin),
+																FuzzView.commands(pin, name),
+															]), || Engine.text("")),
 															Chart.view("fuzz-throughput", "Throughput by outcome", observations.map(DrawFuzz.rejections), |_| []),
 															Html.div("suite-plot-legend", [
 																Html.p("Accepted", "plot-key accepted"),
@@ -294,7 +289,7 @@ FuzzView := [].{
 															]),
 														],
 													),
-													|| Html.p("The report contains declared examples without a recorded fuzz campaign.", "muted"),
+													|| Html.p("No fuzz progress samples were recorded.", "muted"),
 												),
 											],
 										),
@@ -309,16 +304,17 @@ FuzzView := [].{
 														"",
 														|fmetric| {
 															f_costs = costs.lift()
-															f_saved = saved.lift()
 															f_key = key.lift()
 															f_name = name.lift()
 															f_metrics = f_costs.map(FuzzView.frontier_metrics)
 															chosen_metric = f_metrics.map2(fmetric.signal(), |ms, m| if ms.contains(m) { m } else { ms.first() ?? "" })
-															layout = { rows: f_costs, metric: chosen_metric, sel: f_saved }.Engine.Signal.map(|v| FuzzView.frontier_plot(v.rows, v.metric, v.sel))
+															metric_rows = f_costs.map2(chosen_metric, |rs, metric| rs.keep_if(|r| Decode.text(r, "metric") == metric))
+															f_saved = metric_rows.map2(witness.signal(), FuzzView.chart_witness)
+															layout = { rows: metric_rows, metric: chosen_metric, sel: f_saved }.Engine.Signal.map(|v| FuzzView.frontier_plot(v.rows, v.metric, v.sel))
 															Html.div(
 																"",
 																[
-																	Html.p("Compares the typical (median) cost against the worst input seen at each size. Click a red × to inspect that worst-case input.", "bench-section-note"),
+																	Html.p("Compares the typical (median) cost against the worst input seen at each size. Select a red ring to inspect its input.", "bench-section-note"),
 																	Engine.when(
 																		f_metrics.map(|ms| ms.len() > 1),
 																		|| Html.div("toolbar", [
@@ -337,7 +333,7 @@ FuzzView := [].{
 																	Chart.view("fuzz-frontier", "Cost frontier", layout, |id| [witness.set(id)]),
 																	Html.div("suite-plot-legend", [
 																		Html.p("Typical median", "plot-key shape-circle typical"),
-																		Html.p("Worst observed", "plot-key shape-cross worst"),
+																		Html.p("Worst observed", "plot-key shape-hollow worst"),
 																		Html.p("Budget ceiling", "plot-key shape-triangle budget"),
 																	]),
 																	Engine.when(
@@ -401,7 +397,7 @@ FuzzView := [].{
 		} else if examples_total > 0 {
 			{ label: "Acceptance", value: "Examples only (${Fmt.grouped(examples_total)})", tone: Neutral }
 		} else {
-			{ label: "Acceptance", value: "Examples only", tone: Neutral }
+			{ label: "Acceptance", value: "No samples", tone: Neutral }
 		}
 		g_total = match Decode.uint_opt(assurance, "fuzz_goals_total") {
 			Ok(n) => n
@@ -490,10 +486,30 @@ FuzzView := [].{
 		"<svg class=\"suite-meter\" viewBox=\"0 0 360 44\" role=\"img\" aria-label=\"${Fmt.xml(label)}\"><text x=\"0\" y=\"12\" font-size=\"11\" fill=\"var(--ink)\">${Fmt.xml(label)}</text><rect y=\"18\" width=\"360\" height=\"8\" rx=\"2\" fill=\"var(--sel)\"/><rect y=\"30\" width=\"${Fmt.fixed(rem_w, 1)}\" height=\"8\" rx=\"2\" fill=\"var(--ok)\"/></svg>"
 	}
 
-	finding_witness : Decode.Row -> Str
-	finding_witness = |r| {
+	chart_witness : List(Decode.Row), Str -> Str
+	chart_witness = |rows, choice| {
+		ids = rows.map(|r| Decode.text(r, "witness_id")).drop_if(Str.is_empty)
+		if ids.contains(choice) { choice } else { ids.first() ?? "" }
+	}
+
+	finding_witness : Decode.Row, Bool -> Str
+	finding_witness = |r, show_original| {
+		original = Decode.text(r, "witness_id")
 		minimized = Decode.text(r, "minimized_witness_id")
-		if minimized.is_empty() { Decode.text(r, "witness_id") } else { minimized }
+		if minimized.is_empty() or (show_original and !original.is_empty()) { original } else { minimized }
+	}
+
+	## Chart selections cannot leak a replay input from another metric or goal.
+	expect {
+		rows = [[("witness_id", "")], [("witness_id", "23")], [("witness_id", "42")]]
+		FuzzView.chart_witness(rows, "7") == "23" and FuzzView.chart_witness(rows, "42") == "42" and FuzzView.chart_witness([], "42").is_empty()
+	}
+
+	## Only the selected finding can provide an input for replay.
+	expect {
+		row = [("witness_id", "7"), ("minimized_witness_id", "2")]
+		FuzzView.finding_witness(row, True) == "7" and FuzzView.finding_witness(row, False) == "2"
+			and FuzzView.finding_witness([("witness_id", "7")], False) == "7" and FuzzView.finding_witness([], False).is_empty()
 	}
 
 	commands : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
