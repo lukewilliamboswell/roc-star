@@ -1,0 +1,17 @@
+(test "A pending query keeps its own result when the editor changes"
+  (setup (initial-location "/#/sql?token=abcd"))
+  (steps
+    (fill (test-id "suite-sql-text") "  ")
+    (expect-disabled (test-id "suite-sql-run") true)
+    (fill (test-id "suite-sql-text") "SELECT NULL, ''")
+    (expect-disabled (test-id "suite-sql-run") false)
+    (stub-http "query" :url "/api/sql" :status 200 :body "{\"columns\":[\"missing\",\"blank\"],\"rows\":[[null,\"\"]],\"elapsed_ms\":3,\"truncated\":false}")
+    (click (test-id "suite-sql-run"))
+    (fill (test-id "suite-sql-text") "SELECT 0")
+    (run-effect 1)
+    (expect-visible (text "NULL"))
+    (expect-visible (text "''"))
+    (expect-visible (text "1 row · 3 ms"))
+    (click (role button :name "Restore last query"))
+    (expect-value (test-id "suite-sql-text") "SELECT NULL, ''")
+    (expect-absent (role button :name "Restore last query"))))
