@@ -64,8 +64,8 @@ Differential := [].{}
 dest : U64, U64, U64 -> U64
 dest = |g,s,e| g.shr_wrap((4*s + 2*e).to_u8_wrap()) % 4
 
-one : U64, Model.Rule(U64,U64,Bool) -> Bool
-one = |g,rule| {
+one : U64, Model.Rule(U64,U64,Bool), Bool -> Bool
+one = |g,rule,recovery| {
     machine : Model.Machine(U64,U64)
     machine = {
         init: 0,
@@ -75,9 +75,9 @@ one = |g,rule| {
     }
     match Model.check(machine,{depth: 5}).verdict {
         Holds(Exhausted) => Bool.False
-        Unfulfilled(_) => Bool.True
-        Stranded(_) => Bool.True
-        _ => crash "unexpected"
+        Unfulfilled(_) if !recovery => Bool.True
+        Stranded(_) if recovery => Bool.True
+        _ => crash "unexpected verdict on graph ${g.to_str()}"
     }
 }
 
@@ -85,15 +85,16 @@ compare : U64,List(U64) -> Bool
 compare = |offset, want| {
     var $g = offset
     for x in want {
-        if one($g, Model.eventually("e",|s|s==2)) != (x%2==1) { crash "temporal mismatch on graph ${$g.to_str()}" }
-        if one($g, Model.leads_to("l",|s|s==1,|s|s==2)) != (x%4>=2) { crash "temporal mismatch on graph ${$g.to_str()}" }
-        if one($g, Model.always_reachable("a",|s|s==2)) != (x>=4) { crash "temporal mismatch on graph ${$g.to_str()}" }
+        if one($g, Model.eventually("e",|s|s==2), Bool.False) != (x%2==1) { crash "eventually mismatch on graph ${$g.to_str()}" }
+        if one($g, Model.leads_to("l",|s|s==1,|s|s==2), Bool.False) != (x%4>=2) { crash "leads_to mismatch on graph ${$g.to_str()}" }
+        if one($g, Model.always_reachable("a",|s|s==2), Bool.True) != (x>=4) { crash "always_reachable mismatch on graph ${$g.to_str()}" }
         $g = $g+1
     }
     Bool.True
 }
 ''' + '\n'.join(f'expect compare({i}, {expected[i:i+64]})' for i in range(0,4096,64)))
     run(path)
+    print(f"Matched three temporal verdicts on each of {len(expected)} graphs.")
 
 
 if __name__ == "__main__":

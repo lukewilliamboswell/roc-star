@@ -122,6 +122,11 @@ jobs:
           roc docs --output=.test-cache/docs platform/main.roc
           blueprint run check-docs -- .test-cache/docs
 
+      - name: Compare Model temporal rules with direct search on 4096 graphs
+        env:
+          ROC: roc
+        run: python3 tests/model/run_graph_diff.py
+
   # Guards the fingerprint. The lock is trusted on the strength of a short
   # list of hashed files, which does not include the scripts that build the
   # libraries. So when a pull request touches that recipe, and only then, this
