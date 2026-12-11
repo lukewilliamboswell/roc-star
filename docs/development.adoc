@@ -65,9 +65,9 @@ Two Roc compilers are involved, and they are not interchangeable:
   to work with.
 
 `Blueprint.roc` declares the tooling environment and `Blueprint.lock` pins it:
-`roc-stable`, fetched tools (`zig`, `roc-docs`, and `roc-policy`), the Roc
-bundles the scripts depend on, and Nix tools (including `curl`, `gh`, `git`,
-`jq`, and `llvm`).
+`roc-stable`, fetched tools (`zig`, `roc-docs`, `roc-policy`, and
+`release-package`), the Roc bundles the scripts depend on, and Nix tools
+(including `curl`, `gh`, `git`, `jq`, and `llvm`).
 https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] fetches the
 release archives and uses Nix for the remaining tools, the same way on a
 contributor's machine and on every CI runner. To work on roc-star you need:
@@ -124,14 +124,13 @@ Review tooling changes in pull requests:
 
 Upgrade roc-automation:: Review the upstream changes and the
 https://lukewilliamboswell.github.io/roc-automation/actions.html[shared action
-guidance]. Pin the shared actions, nightly workflow, and archive tester checkout
-in `.github/` to the same reviewed full commit SHA. Check the CI, documentation,
-and release dry run before merging. The shared nightly validates the published
-examples after the upgrade reaches `trunk`.
-Upgrade the documentation renderer:: Change the roc-docs release in
-`Blueprint.roc` and the documentation and release workflow labels. Run
-`blueprint update roc-docs` and review the digests for all three development
-hosts, then build the manual with `blueprint run docs`.
+guidance]. Pin the shared actions and nightly workflow in `.github/` to the
+same reviewed full commit SHA, and update the tools release tag for `roc-docs`,
+`roc-policy`, and `release-package` in `Blueprint.roc` along with the workflow
+labels. Run `blueprint update` and review the digests for all three development
+hosts, then build the manual with `blueprint run docs`. Check the CI,
+documentation, and release dry run before merging. The shared nightly validates
+the published examples after the upgrade reaches `trunk`.
 
 Update the lock:: Run `blueprint update`, or `blueprint update INPUT` to move
 one input, then `blueprint run check`.
@@ -232,8 +231,9 @@ service. Never commit generated archives, objects, or manifests.
 The `Linker inputs` producer, `link-inputs.yml`, runs on a pull request that
 touches the recipe and on dispatch. One Linux job cross-compiles both targets,
 and a job on each target runs every case against the candidate. It packages both targets without
-`libhost.a`, tests each candidate through a fresh host and final bundle, emits a
-canonical aggregate manifest, and attests that manifest and both archives. It has
+`libhost.a`, tests each candidate through a fresh host and final bundle, binds
+per-target SBOM sidecars and records them in a schema-3 aggregate manifest, and
+attests that manifest, both archives, and their SBOM sidecars. It has
 no publication authority. Release new inputs for changes to their sources,
 runtimes/toolchains, flags, targets, security fixes, or the macOS adapter compiled
 into `libfuzzer.a`. The macOS coverage shim stays with `libhost.a`.
@@ -417,7 +417,8 @@ blueprint run test-targets -- --operation fuzz --max-total-time 2
 `blueprint run check` needs no native inputs: it formats, tests the scripts,
 runs the pin and supply-chain checks, the native allocation/trace engine and
 supervisor lifecycle suite, type-checks the platform and runs its
-`expect` tests from `platform/main.roc`, and type-checks every case in
+`expect` tests from `platform/main.roc`, runs the compiler rejection contracts
+in `tests/compiler-contracts.json`, and type-checks every case in
 `tests/targets.json`. After native inputs are prepared, `test-targets`
 provides the focused operations shown above.
 
@@ -467,9 +468,12 @@ blueprint run site
 `docs` runs `roc-docs`, the renderer `actions/build-docs` runs, at the
 roc-automation tools release that `Blueprint.roc` names and `Blueprint.lock`
 pins by digest. It writes the working tree's manual, PDF and API reference
-under `.docs-out/`. `site` assembles what GitHub Pages serves: the latest
-release's documentation, restored from the archive that release published, with
-the working tree's under `unreleased/`.
+under `.docs-out/`. `site` assembles what GitHub Pages serves locally: the
+latest release's documentation, restored from the archive that release
+published, with the working tree's under `unreleased/`. The `docs.yml`
+workflow performs the same site assembly through `actions/restore-release-docs`,
+verifying the latest release's docs archive by identity, byte size, and SHA-256
+before mounting the working tree under `unreleased/`.
 
 Keep Mermaid source in the manual. The renderer generates diagrams for the
 site and PDF during the ordinary documentation build; no prepared diagram
@@ -489,9 +493,12 @@ stages always run. The `skips` list is the record
 of what is switched off now.
 
 A file under `trophy-case/repros/` that can run is a case in
-`tests/targets.json`. The one kept there is a deliberate type error that the
-compiler once panicked on; `blueprint run check` requires `roc check` to report
-it.
+`tests/targets.json`. Deliberate compile-time rejections, including
+`trophy-case/repros/postcheck_panic_on_type_error.roc` and `Solve` DSL
+compile-time checks under `tests/compiler-contracts/`, are declared in
+`tests/compiler-contracts.json` alongside a positive control and checked by
+`release-package check-compiler-contracts` (run standalone with
+`blueprint run compiler-contracts`, and as part of `blueprint run check`).
 
 Four workflows each answer one question:
 
@@ -775,8 +782,9 @@ seeded smoke cases. Cases keep exact stdout and exit expectations while
 available for diagnosis. Seeds and local harness metadata live under
 `examples/.roc-star/`. The local driver also accepts flat archives.
 
-The release test jobs run the exact ZIP and bundle through the reviewed shared
-`release-package test-archive` utility before publication. Its loopback bundle
+The release test jobs locate the Blueprint-pinned `release-package` binary via
+`actions/blueprint-tool` and run the exact ZIP and bundle through
+`release-package test-archive` before publication. Its loopback bundle
 replacement preserves the archived sources and verifies the candidate bytes.
 
 The daily `Nightly compatibility` workflow uses the shared single-job caller

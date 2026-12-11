@@ -77,11 +77,75 @@ jobs:
       - name: Audit the generated API reference
         run: blueprint run check-docs -- "${{ steps.docs.outputs.site-directory }}/api"
 
-      - name: Assemble the site around the latest release
+      - id: restore-plan
+        name: Resolve the latest release documentation archive
         env:
           GH_TOKEN: ${{ github.token }}
           SITE: ${{ steps.docs.outputs.site-directory }}
-        run: blueprint run site -- --working-tree-site "$SITE" --output "$RUNNER_TEMP/pages"
+        run: |
+          set -euo pipefail
+          manifest=$(
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -sc \
+              --arg repo "$GITHUB_REPOSITORY" \
+              --arg site "$SITE" \
+              '
+                [ .[] | .[]
+                  | select(.draft == false and .prerelease == false)
+                  | select((.assets // []) | any(.name | endswith(".tar.zst")))
+                  | select(.tag_name | test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))
+                  | . + { semver: (.tag_name | split(".") | map(tonumber)) }
+                ]
+                | sort_by(.semver) | last // null
+                | if . == null then null
+                  else
+                    .tag_name as $tag
+                    | ((.assets // []) | map(select(.name == "roc-star-docs-\($tag).zip" or .name == "roc-fuzz-docs-\($tag).zip"))) as $docs
+                    | if ($docs | length) == 1 then { tag: $tag, asset: $docs[0].name } else null end
+                  end
+                | if . != null then
+                    {
+                      schema_version: 1,
+                      mounts: [
+                        {
+                          mount: ".",
+                          source: {
+                            type: "release",
+                            repository: $repo,
+                            tag: .tag,
+                            asset_name: .asset
+                          }
+                        }
+                      ],
+                      working_tree_mounts: [
+                        {
+                          mount: "unreleased",
+                          source_dir: $site
+                        }
+                      ]
+                    }
+                  else
+                    {
+                      schema_version: 1,
+                      mounts: [],
+                      working_tree_mounts: [
+                        {
+                          mount: ".",
+                          source_dir: $site
+                        }
+                      ]
+                    }
+                  end
+              '
+          )
+          echo "manifest-json=$manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble the site around the latest release
+        uses: lukewilliamboswell/roc-automation/actions/restore-release-docs@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          manifest-json: ${{ steps.restore-plan.outputs.manifest-json }}
+          destination: ${{ runner.temp }}/pages
+          inventory-out: ${{ runner.temp }}/restore-inventory.json
+          token: ${{ github.token }}
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5

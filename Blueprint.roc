@@ -28,6 +28,7 @@ config = [
 				# The shared documentation renderer, as actions/build-docs runs it.
 				Fetch("roc-docs", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-docs-{system}")),
 				Fetch("roc-policy", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-policy-{system}")),
+				Fetch("release-package", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/release-package-{system}")),
 			]),
 			# Every bundle the scripts depend on, including dependencies of
 			# dependencies: `roc-stable deps scripts/check_all.roc` lists them.
@@ -51,6 +52,7 @@ config = [
 	Shell("default", [Use("dev")]),
 	# Everything a pull request must pass that does not depend on the target.
 	Task("check", [Use("dev"), Run(["scripts/check_all.roc"])]),
+	Task("compiler-contracts", [Use("dev"), Run(["release-package", "check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])]),
 	Task("check-supply-chain", [Use("dev"), Run(["scripts/check_supply_chain.roc"])]),
 	Task("test-quality", [Use("dev"), Run(["scripts/test_quality.roc"])]),
 	Task("native-sanitizers", [Use("dev"), Run(["scripts/test_native_sanitizers.roc"])]),
@@ -77,6 +79,9 @@ config = [
 	# The renderer's persistent path, for actions/blueprint-tool to hand to
 	# actions/build-docs.
 	Task("docs-path", [Use("dev"), Run(["sh", "-c", "realpath \"$(command -v roc-docs)\""])]),
+	# The release-package utility's persistent path, for actions/blueprint-tool
+	# to hand to the shared release archive test.
+	Task("release-package-path", [Use("dev"), Run(["sh", "-c", "realpath \"$(command -v release-package)\""])]),
 	# The Pages site: the latest release's documentation, with the working
 	# tree's under unreleased/. Run `docs` first.
 	Task("site", [Use("dev"), Run(["scripts/build_site.roc"])]),

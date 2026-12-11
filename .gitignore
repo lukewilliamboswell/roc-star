@@ -24,5 +24,6 @@ __pycache__/
 
 # Native unit-test build and lifecycle fixture scratch files.
 /.zig-cache
+/.tmp/
 # Data from before the rename to roc-star.
 .roc-fuzz/

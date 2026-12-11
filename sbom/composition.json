@@ -304,6 +304,21 @@
       "reason": "Repository policy and pin checker; nothing it provides ships"
     },
     {
+      "input": "program:release-package:x86_64-linux",
+      "component": "",
+      "reason": "Release archive tester and compiler-contract checker; nothing it provides ships"
+    },
+    {
+      "input": "program:release-package:aarch64-linux",
+      "component": "",
+      "reason": "Release archive tester and compiler-contract checker; nothing it provides ships"
+    },
+    {
+      "input": "program:release-package:aarch64-darwin",
+      "component": "",
+      "reason": "Release archive tester and compiler-contract checker; nothing it provides ships"
+    },
+    {
       "input": "roc-package:7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr",
       "component": "",
       "reason": "Package the repository scripts import (https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst); scripts do not ship"
@@ -399,6 +414,11 @@
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },
     {
+      "input": "task:compiler-contracts",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
       "input": "task:check-supply-chain",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
@@ -475,6 +495,11 @@
     },
     {
       "input": "task:docs-path",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
+      "input": "task:release-package-path",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },

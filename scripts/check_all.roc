@@ -5,7 +5,6 @@ app [main!] {
 	roc: "0.1.0",
 }
 
-import cli.OsStr
 import cli.Path
 import src/Script
 import src/Files
@@ -51,17 +50,15 @@ check_platform! = |roc| {
 	# The solver against brute force, through the internal modules that
 	# platform/solver.roc exposes to this root alone.
 	roc.run!(["test", "tests/solve/validate/main.roc"])?
-	check_repros!(roc)
+	check_compiler_contracts!()
 }
 
-## A repro under trophy-case/ that can run is a case in tests/targets.json. The
-## one kept here is a deliberate type error that the compiler used to panic on:
-## it must be reported as an error, which `roc check` does with exit code 1.
-check_repros! = |roc| {
-	repro = "trophy-case/repros/postcheck_panic_on_type_error.roc"
-	Script.info!("RUN", "roc check ${repro} (expecting a reported type error)")?
-	code = Script.exit_code!(roc.cmd(["check", OsStr.from_str(repro)]))?
-	Script.require!(code == 1, "roc check ${repro} exited with code ${code.to_str()}; it must report the type error and exit with 1")
+## Positive controls and negative compiler rejection contracts (compiler
+## repros and compile-time DSL rejections) checked through the pinned
+## release-package utility against the nightly compiler on PATH.
+check_compiler_contracts! = || {
+	Script.info!("CHECK", "Compiler rejection contracts in tests/compiler-contracts.json")?
+	Script.command("release-package").run!(["check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])
 }
 
 check_fuzz_targets! = || {

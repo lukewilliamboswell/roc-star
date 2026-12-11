@@ -393,9 +393,12 @@ jobs:
         with:
           install-nix: 'true'
 
-      - name: Build the reviewed shared archive tester
+      - name: Locate the reviewed release-package binary Blueprint.lock pins
         id: shared-suite
-        uses: ./.github/actions/setup-shared-suite
+        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          task: release-package-path
+          label: release-package tools-0.14.0
 
       - name: Install the Roc nightly this run resolved
         if: matrix.compiler == 'nightly'
@@ -458,7 +461,7 @@ jobs:
           RP_NAME: roc-star
           RP_OUTPUT: ${{ github.workspace }}/.release/shared-suite
           RP_DIRECTORY: ${{ runner.temp }}/shared-suite-evidence
-          SHARED_TESTER: ${{ steps.shared-suite.outputs.executable }}
+          SHARED_TESTER: ${{ steps.shared-suite.outputs.binary }}
         run: |
           mkdir -p "$RP_OUTPUT"
           cp .release/assets/*.zip "$RP_OUTPUT/"
