@@ -273,6 +273,16 @@ Engine := [].{
 		var $ok = Bool.True
 		var $id = 0
 		for decl in decls {
+			# Differential checks call inside before building a SAT instance.
+			# Reject malformed domains here too, even for unused variables.
+			match decl.sort {
+				Flag => if decl.lo != 0 or decl.hi != 1 {
+					return Bool.False
+				}
+				Number(width) => if width == 0 or width > 64 or decl.hi > Term.mask(width) {
+					return Bool.False
+				}
+			}
 			number = match values.get($id) {
 				Ok(found) => found
 				Err(_) => crash "Engine.inside: value index out of bounds"
@@ -561,15 +571,19 @@ Engine := [].{
 	## Up to `limit` different answers within a budget of conflicts for all of
 	## them together. After each one a clause is added that makes some chosen
 	## bit differ, and the same solver carries on. `stopped` says why the list
-	## ends: `Finished` when there are no more answers or `limit` was reached,
+	## ends: `Finished` when there are no more answers, `Limit` when the cap was reached,
 	## `GaveUp` when the budget ran out first.
-	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, GaveUp(Effort)], spent : Effort }, Term.Fault)
+	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, Limit, GaveUp(Effort)], spent : Effort }, Term.Fault)
 	many_within = |compiled, wanted, limit, budget| {
 		question = asked(compiled, wanted)
 		var $sat = load(compiled, wanted)?
 		var $spent = { conflicts: 0, decisions: 0, propagations: 0, restarts: 0 }
 		var $found = []
-		var $stopped = Finished
+		var $stopped = if limit == 0 {
+			Limit
+		} else {
+			Finished
+		}
 		var $more = limit > 0
 		while $more {
 			(sat1, answer, once) = run($sat, question, [], [], budget - $spent.conflicts)?
@@ -594,6 +608,9 @@ Engine := [].{
 						},
 					)
 					if differ.is_empty() or $found.len() >= limit {
+						if !differ.is_empty() {
+							$stopped = Limit
+						}
 						$sat = sat1
 						$more = Bool.False
 					} else {
@@ -610,7 +627,7 @@ Engine := [].{
 	many = |compiled, wanted, limit| {
 		listed = many_within(compiled, wanted, limit, no_limit)?
 		match listed.stopped {
-			Finished => Ok(listed.found)
+			Finished | Limit => Ok(listed.found)
 			GaveUp(effort) => Err(GaveUp(effort))
 		}
 	}
