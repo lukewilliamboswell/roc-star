@@ -99,7 +99,7 @@ expect {
 	}
 }
 
-expect Model.explain(Model.explore(documented, { depth: 10, key: whole })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 events from the start, and every step from each of them checked (6 steps). Goals reached: 1 of 1."
+expect Model.explain(Model.explore(documented, { depth: 10, key: whole })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 events from the start, with 6 steps checked. Goals reached: 1 of 1."
 
 # The examples in the doc comments of the exposed functions, word for word.
 expect Model.goals(documented) == ["reaches three"]
@@ -217,19 +217,19 @@ expect Model.explore(counter(9, 4), { depth: 10, key: whole }).verdict == Violat
 ## `explore` defaults to `verify: EveryStep`, so even a lossy `n % 4` key catches count 4 before dropping it.
 expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4) }).verdict == Violated({ rule: "stays below the limit", trace: [Up, Up, Up, Up] })
 
-## Opting into `verify: NewStates` with a lossy `n % 4` key drops count 4 unseen because `4 % 4 == 0`.
-expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4), verify: NewStates }).verdict == Holds(Exhausted)
+## Opting into `verify: NewStates` skips the state rule at count 4 but still detects a key collision.
+expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4), verify: NewStates }).verdict == KeyCollision({ trace: [Up, Up, Up, Up] })
 
 ## Explicitly passing `verify: EveryStep` matches the default and catches count 4 on the same trace.
 expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4), verify: EveryStep }).verdict == Violated({ rule: "stays below the limit", trace: [Up, Up, Up, Up] })
 
-## What `EveryStep` cannot do: under a limit of 5, count 4 is valid and dropped, so 5 is never stepped to.
-expect Model.explore(counter(9, 5), { depth: 10, key: modulo(4), verify: EveryStep }).verdict == Holds(Exhausted)
+## Under a limit of 5, count 4 is valid but the key collision prevents a false pass.
+expect Model.explore(counter(9, 5), { depth: 10, key: modulo(4), verify: EveryStep }).verdict == KeyCollision({ trace: [Up, Up, Up, Up] })
 
 # Each result in words.
-expect Model.explain(Model.explore(counter(9, 10), { depth: 5, key: whole })) == "Holds within 5 events of the start, and nothing is known beyond that. The depth limit stopped the search: 6 states visited, 9 steps checked, and the farthest states not stepped from. Goals reached: 1 of 1."
-expect Model.explain(Model.explore(stepped(3, 1), { depth: 10, key: whole })) == "No rule fails in any reachable state, and 1 of 3 goals can never be reached: \"goes up from five\". The search ran out of new states: 4 visited, the farthest 3 events from the start, and every step from each of them checked (6 steps)."
-expect Model.explain(Model.explore(counter(9, 10), { depth: 2, key: whole })) == "No rule fails within 2 events of the start, and 1 of 1 goals were not reached there: \"reaches three\". They may be reachable further on. The depth limit stopped the search: 3 states visited, 3 steps checked, and the farthest states not stepped from."
+expect Model.explain(Model.explore(counter(9, 10), { depth: 5, key: whole })) == "Holds within 5 events of the start, and nothing is known beyond that. The depth limit stopped the search: 6 states visited, 9 steps checked, and the frontier left unexpanded. Goals reached: 1 of 1."
+expect Model.explain(Model.explore(stepped(3, 1), { depth: 10, key: whole })) == "No rule fails in any reachable state, and 1 of 3 goals can never be reached: \"goes up from five\". The search ran out of new states: 4 visited, the farthest 3 events from the start, with 6 steps checked."
+expect Model.explain(Model.explore(counter(9, 10), { depth: 2, key: whole })) == "No rule fails within 2 events of the start, and 1 of 1 goals were not reached there: \"reaches three\". They may be reachable further on. The depth limit stopped the search: 3 states visited, 3 steps checked, and the frontier left unexpanded."
 expect Model.explain(Model.explore(stepped(3, 12), { depth: 10, key: whole, blame: EveryRule })) == "Violated: \"stays below ten\" fails at the end of a trace of length 1, and no shorter trace breaks an `always` rule. Rules broken there: \"stays below ten\", \"a step moves by one\". The search stopped there (states visited: 2, steps checked: 1)."
 expect Model.explain(Model.explore(lift, { depth: 10, key: whole })) == "Deadlock: a trace of length 2 leaves the machine at rest where \"the lift never jams\" forbids it, and no shorter trace breaks any rule. The search stopped there (states visited: 3, steps checked: 6)."
 
@@ -568,7 +568,7 @@ expect {
 		},
 	)
 	report.verdict == PorUnsound({ kind: NonCommuting, trace: [], first: DoA, second: DoB })
-		and Str.starts_with(Model.explain(report), "PorUnsound: the `independent` predicate marked an enabled pair independent even though their keys do not commute after a trace of length 0.")
+		and Str.starts_with(Model.explain(report), "PorUnsound: the `independent` predicate marked an enabled pair independent even though the resulting states or keys do not commute after a trace of length 0.")
 }
 
 ## Inline POR spot-checking catches Reflexive, Asymmetric, and DisablesPeer predicates during `explore`.

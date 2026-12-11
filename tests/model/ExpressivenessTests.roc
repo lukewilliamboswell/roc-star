@@ -71,9 +71,9 @@ lock_table = |n| {
 expect {
 	m = lock_table(6)
 	raw = Model.explore(m, { depth: 30, key: |s| s })
-	sym = Model.explore(m, { depth: 30, key: |s| Model.canonical_bag(s, 3, slot_idx) })
+	sym = Model.explore(m, { depth: 30, key_mode: AssumeSymmetry, key: |s| Model.canonical_bag(s, 3, slot_idx) })
 	raw.verdict == Holds(Exhausted)
-		and sym.verdict == Holds(Exhausted)
+		and sym.verdict == Holds(Conditional)
 		and raw.states == 256
 		and sym.states == 13
 		and sym.steps < raw.steps
@@ -122,8 +122,8 @@ expect {
 		(occupied, Model.renumber_ids(actors))
 	}
 	raw = Model.explore(m, { depth: 10, key: |s| s })
-	sym = Model.explore(m, { depth: 10, key: sym_key })
-	raw.states == 9 and sym.states == 5 and sym.verdict == Holds(Exhausted)
+	sym = Model.explore(m, { depth: 10, key_mode: AssumeSymmetry, key: sym_key })
+	raw.states == 9 and sym.states == 5 and sym.verdict == Holds(Conditional)
 }
 
 # ---------------------------------------------------------------------------
@@ -292,7 +292,7 @@ expect {
 	full = Model.explore(m, { depth: 10, key: |s| s })
 	por = Model.explore(m, { depth: 10, key: |s| s, independent: Independent(|a, b| a != b) })
 	full.verdict == Holds(Exhausted)
-		and por.verdict == Holds(Exhausted)
+		and por.verdict == Holds(Conditional)
 		and full.states == 8
 		and por.states == 8
 		and full.steps == 12
@@ -322,7 +322,7 @@ expect {
 		},
 		rules: [Model.at_rest("must finish both", |s| s.b0 and s.b1)],
 	}
-	por = Model.explore(m, { depth: 10, key: |s| s, independent: Independent(|a, b| a != b) })
+	por = Model.explore(m, { depth: 10, key: |s| s, independent: ValidateIndependent(|a, b| a != b) })
 	por.verdict == Holds(Exhausted) and por.states == 4 and por.steps == 3
 }
 
@@ -386,7 +386,7 @@ sound_wakeup_machine = {
 expect {
 	indep = |x, y| (x == EvA and y == EvB) or (x == EvB and y == EvA)
 	checked = Model.check_independence(sound_wakeup_machine, { depth: 10, key: |s| s, independent: indep })
-	report = Model.explore(sound_wakeup_machine, { depth: 10, key: |s| s, independent: Independent(indep) })
+	report = Model.explore(sound_wakeup_machine, { depth: 10, key: |s| s, independent: ValidateIndependent(indep) })
 	checked == Valid({ states: 5, pairs_checked: 3, extent: Exhausted })
 		and report.verdict == Holds(Exhausted)
 		and report.states == 5
@@ -477,7 +477,7 @@ expect {
 			dedup: Fingerprint128(Model.blake3_fingerprint),
 		},
 	)
-	fp.verdict == Holds(Exhausted) and fp.states == 13
+	fp.verdict == Holds(Conditional) and fp.states == 13
 }
 
 # `Fingerprint128` automatically pairs with `verify: EveryStep` even when `verify: NewStates`
@@ -517,7 +517,7 @@ expect {
 			dedup: Fingerprint128(Model.blake3_fingerprint),
 		},
 	)
-	r.verdict == Holds(Exhausted) and r.states == 8 and r.steps == 12
+	r.verdict == Holds(Conditional) and r.states == 8 and r.steps == 12
 }
 
 # `Fingerprint128` works with `always_reachable` and `eventually` tracking graphs (`Index(key)`).

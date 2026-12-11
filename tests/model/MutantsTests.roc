@@ -134,7 +134,7 @@ expect {
 	report = Model.check_mutants(queue_machine(impossible_goal), queue_mutants(impossible_goal).take_first(1), { depth: 10, key: |s| s })
 	!report.baseline_ok
 		and !report.all_killed
-		and Str.starts_with(Model.explain_mutants(report), "Baseline failed before mutant validation could trust the spec")
+		and Str.starts_with(Model.explain_mutants(report), "Baseline failed or was incomplete")
 }
 
 # ---------------------------------------------------------------------------

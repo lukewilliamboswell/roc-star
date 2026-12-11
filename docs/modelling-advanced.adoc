@@ -380,8 +380,18 @@ in each finite state (`0 .. tag_count - 1`), returning a hashable `List(U64)`.
 `Model.renumber_ids(ids)`:: Renumbers opaque actor or key IDs in
 first-occurrence order (`0, 1, 2, ...`).
 
-Because `options.verify` defaults to `EveryStep`, state invariants are checked
-on the concrete state after every step before collapsing by the canonical key.
+To merge these states, choose `key_mode: AssumeSymmetry` explicitly.
+Check that the symmetry preserves the initial conditions, enabled transitions
+and rule labels. `EveryStep` checks concrete states reached by the reduced
+search. It cannot check paths lost after a merge. A clean reduced run returns
+`Holds(Conditional)`. Compare with full-state search on small instances.
+
+For temporal rules, distinct workers may have distinct fairness obligations.
+If two workers alternate who can finish, neither finish action stays enabled.
+Merging the states can make a finish look continuously enabled and hide a
+fair cycle. Temporal, recovery, resting-state and active partial-order checks
+therefore require equal states on every key revisit, even with
+`AssumeSymmetry`. A conflicting revisit returns `KeyCollision`.
 
 === State budgets and compact fingerprints
 
@@ -391,7 +401,9 @@ checked between complete node expansions, so a `Bounded` run (with
 `options.dedup: Fingerprint128(Model.blake3_fingerprint)`:: Stores 128-bit
 `(U64, U64)` BLAKE3 fingerprints instead of full keys, cutting memory use on
 large states. `explore` automatically enforces `verify: EveryStep` when
-fingerprinting is active. Any key containing a `Dict` or `Set` must
+fingerprinting is active. A clean safety search is `Conditional` because a
+collision may omit paths. Temporal, recovery and resting-state checks retain
+the full state for comparison, reducing the memory savings. Any key containing a `Dict` or `Set` must
 canonicalize entry order before hashing so equal states produce identical
 fingerprints.
 
@@ -413,15 +425,18 @@ reachable state `s` and enabled pair `(a, b)`:
 . *Commutes:* `key(step(step(s, a), b)) == key(step(step(s, b), a))`, with an
   injective `key`.
 
-You do not have to take those four laws on faith:
+`Independent(indep)` checks every enabled pair at each expanded state,
+including slept transitions. A violation yields `PorUnsound` with the
+offending pair and trace. Pruned paths can contain additional states, so
+a clean result remains `Conditional`.
 
-* Run `Model.check_independence(machine, { depth, key, independent })` in
-  `roc test` to validate the predicate across a non-POR search before relying
-  on it (`Valid({ states, pairs_checked, extent })` or `Unsound(violation)`).
-* During `Model.explore`, roc-star also performs inline diamond spot-checking
-  on expanded states. If `options.independent` violates any of the four laws,
-  the search stops immediately with `PorUnsound({ kind, trace, first, second })`,
-  where `kind` is `Reflexive`, `Asymmetric`, `DisablesPeer`, or `NonCommuting`.
+Use `ValidateIndependent(indep)` to first search the same model without
+pruning. A bounded validation leaves the reduction conditional. Exhaustive
+validation permits `Exhausted` once the reduced search also finishes.
+For a separate diagnostic run use
+`Model.check_independence(machine, { depth, key, independent })`. Require
+`Valid({ extent: Exhausted, .. })` for the entire model. Both checks compare
+the final states and keys of each commuting pair.
 
 Partial-order reduction is automatically disabled (with a suite report note)
 when step rules (`step_always`, `step_sometimes`), temporal or liveness rules,
@@ -444,10 +459,5 @@ or `Fingerprint128` deduplication are active.
 * *`Fingerprint128` trades exact equality for memory.* A 128-bit BLAKE3
   fingerprint has negligible accidental collision probability, yet it still
   relies on deterministic canonicalization of any `Dict` or `Set` inside `key`.
-* *`options.independent` inline spot-checking catches violations at visited
-  states.* Validate new independence predicates thoroughly with
-  `Model.check_independence`, and pair them with an injective `key` (such as
-  `Model.explore_exact_target`).
-
 The link:api/Model/index.html[`Model` API reference] documents every type and
 function.
