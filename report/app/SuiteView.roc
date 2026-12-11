@@ -194,16 +194,6 @@ SuiteView := [].{
 		}), " · ")
 	}
 
-	overview_badge : List(Decode.Row) -> (Str, Str)
-	overview_badge = |rows| {
-		groups = rows.map(SuiteView.group)
-		if groups.contains("Needs attention") { ("Attention required", "problem") }
-		else if groups.contains("In progress") { ("In progress", "running") }
-		else if groups.contains("Passed with caveats") { ("Caveats", "caution") }
-		else if groups.contains("Passed") { ("Passed", "pass") }
-		else { ("", "") }
-	}
-
 	filters = [("", "All"), ("solve", "Proofs"), ("model", "State machines"), ("fuzz", "Fuzz"), ("bench", "Benchmarks"), ("profile", "Profiles")]
 
 	group : Decode.Row -> Str
@@ -273,11 +263,27 @@ SuiteView := [].{
 	target_href : Decode.Row, Str -> Str
 	target_href = |row, key| Route.link(Route.target(Decode.text(row, "kind"), Decode.uint(row, "target_id")), key)
 
+	## The fuzz runner can leave a temporary path or a generic "passed"
+	## label in summary_line. Prefer the saved evidence in those cases.
+	description : Decode.Row -> Str
+	description = |record| {
+		line = Decode.text(record, "summary_line")
+		if line.starts_with("Report: ") or line == "passed" or line == Decode.text(record, "status") { "" } else { line }
+	}
+
 	check_summary : Decode.Slice, Decode.Row -> Str
 	check_summary = |data, record| {
-		summary = Decode.text(record, "summary_line")
+		summary = SuiteView.description(record)
 		status_ = Decode.text(record, "status")
-		if !summary.is_empty() and summary != status_ {
+		if ["finding", "error", "inconclusive"].contains(status_) {
+			repair = Decode.rows(data, "repairs").find_first(|r| Decode.text(r, "target_id") == Decode.text(record, "target_id")) ?? []
+			mode = Decode.text(repair, "failure_mode")
+			if !mode.is_empty() and mode != status_ {
+				cause = if mode == "roc_crash" { "Roc crash" } else { mode.replace_each("_", " ") }
+				return if summary.is_empty() or summary == cause { cause } else { "${cause} · ${summary}" }
+			}
+		}
+		if !summary.is_empty() {
 			return summary
 		}
 		assurance = Decode.assurance_for(data, Decode.text(record, "target_id"))
@@ -398,8 +404,11 @@ SuiteView := [].{
 		href = item.map2(token, SuiteView.target_href)
 		spark = data.map2(item, SuiteView.micro_for)
 		summary_text = data.map2(item, SuiteView.check_summary)
-		chips = data.map2(item, SuiteView.assurance_chips)
-		Engine.element("a", [Engine.attr_s("href", href), Engine.class("suite-target"), Engine.test_id("suite-target")], [
+		chips = data.map2(item, |doc, row| {
+			facts = SuiteView.assurance_chips(doc, row)
+			if Decode.text(row, "trust_level") == "degraded" { facts.prepend({ label: "Partial evidence", tone: "bad" }) } else { facts }
+		})
+		Engine.element("a", [Engine.attr_s("href", href), Engine.class_s(item.map(|r| "suite-target ${SuiteView.tone(r)}")), Engine.test_id("suite-target")], [
 			Html.div("suite-target-identity", [
 				Html.span_s(item.map(|row| Decode.text(row, "name")), [Engine.class("suite-target-name")]),
 				Html.span_s(item.map(|row| {
@@ -556,21 +565,15 @@ SuiteView := [].{
 	initial : SuiteView.Panel
 	initial = { tab: "checks", filter: "", outcome: "All outcomes", query: "" }
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str) -> Elem(ctx)
-	view = |data, token| Engine.state(SuiteView.initial, |panel| SuiteView.overview(data.lift(), token.lift(), panel))
-
 	overview : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, SuiteView.Panel) -> Elem(ctx)
 	overview = |data, token, panel| {
 		inventory = data.map(|d| Decode.rows(d, "targets"))
 		state = panel.signal()
 		shown = inventory.map2(state, |rows, s| SuiteView.visible(rows, s.filter, s.outcome, s.query))
 		Html.div("suite-hub", [
-			Html.p_s(inventory.map(SuiteView.elapsed), [Engine.class("suite-kicker")]),
-			Html.div("suite-title-row", [
+			Html.div("suite-run-heading", [
 				Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(inventory.map(SuiteView.headline))]),
-				Engine.when(inventory.map(|rows| !rows.is_empty()), || Html.span_s(inventory.map(|rows| SuiteView.overview_badge(rows).0), [
-					Engine.class_s(inventory.map(|rows| "suite-badge suite-overview-badge ${SuiteView.overview_badge(rows).1}")),
-				]), || Engine.text("")),
+				Html.span_s(inventory.map(SuiteView.elapsed), [Engine.class("suite-elapsed")]),
 			]),
 			Html.p_s(inventory.map(SuiteView.counts), [Engine.class("suite-takeaway")]),
 			Html.unsafe_html("div", [Engine.class("suite-timeline")], inventory.map2(token, SuiteView.timeline)),

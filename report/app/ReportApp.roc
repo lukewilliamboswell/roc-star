@@ -14,6 +14,7 @@ import Detail
 import Live
 import Route
 import SuiteApp
+import SuiteView
 
 ## The roc-star report of a profile or a bench run. The page is served by
 ## the target itself (`TARGET profile --serve`, `TARGET bench --serve`), by
@@ -55,6 +56,7 @@ ReportApp := [Report].{
 			suite_active: Engine.cell(""),
 			suite_secondary: Engine.cell(""),
 			suite_focus: Engine.cell(""),
+			suite_panel: Engine.cell(SuiteView.initial),
 			suite_theme: Engine.cell("system"),
 			suite_welcome_dismissed: Engine.cell(False),
 			## The full profile while a re-profile of some inputs is shown.
@@ -124,7 +126,12 @@ ReportApp := [Report].{
 		{ storage_keys: [], max_inflight: 32 },
 		|boot| {
 			cells = ReportApp.cell_set
-			ReportApp.store.with_initial(cells.token, Live.token_of(boot.url)).with_initial(cells.suite_location, Route.parse(boot.url))
+			location = Route.parse(boot.url)
+			ReportApp.store
+				.with_initial(cells.token, Live.token_of(boot.url))
+				.with_initial(cells.suite_location, location)
+				.with_initial(cells.suite_active, Route.selection(location, "case"))
+				.with_initial(cells.suite_secondary, Route.selection(location, "diff_case"))
 		},
 		|boot| if Route.is_suite(boot.url) {
 			cells = ReportApp.cell_set
@@ -135,6 +142,7 @@ ReportApp := [Report].{
 				active: cells.suite_active,
 				secondary: cells.suite_secondary,
 				focus: cells.suite_focus,
+				panel: cells.suite_panel,
 				theme: cells.suite_theme,
 				welcome_dismissed: cells.suite_welcome_dismissed,
 			})

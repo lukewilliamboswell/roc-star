@@ -21,6 +21,7 @@ SuiteApp := [].{
 		location : Engine.Cell(st, Route.Location),
 		cache : Engine.Cell(st, List(SuiteApp.Entry)),
 		refresh : Engine.Cell(st, U64),
+		panel : Engine.Cell(st, SuiteView.Panel),
 		active : Engine.Cell(st, Str),
 		secondary : Engine.Cell(st, Str),
 		focus : Engine.Cell(st, Str),
@@ -34,8 +35,8 @@ SuiteApp := [].{
 	clear : SuiteApp.Cells(st), Route.Location -> List(Engine.Write(st))
 	clear = |cells, location| [
 		cells.location.set(location),
-		cells.active.set((location.query.find_first(|(k, _)| k == "case").map_ok(|(_, id)| id)) ?? ""),
-		cells.secondary.set((location.query.find_first(|(k, _)| k == "diff_case").map_ok(|(_, id)| id)) ?? ""),
+		cells.active.set(Route.selection(location, "case")),
+		cells.secondary.set(Route.selection(location, "diff_case")),
 		cells.focus.set(""),
 	]
 
@@ -86,7 +87,14 @@ SuiteApp := [].{
 				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
 			})),
 			SuiteApp.navigation(location, answer.map(Api.contents), cells),
-			SuiteApp.welcome(cells.welcome_dismissed),
+			Engine.when(page.map(|p| p == Suite), || SuiteApp.welcome(cells.welcome_dismissed), || Engine.text("")),
+			Engine.when(
+				answer.map(|a| match a { Failed(_) => True, _ => False }),
+				|| Html.div("suite-retry", [
+					Html.button("Retry loading report", [Engine.test_id("suite-retry")], Engine.handle(|_| [cells.refresh.update(|n| n + 1)])),
+				]),
+				|| Engine.text(""),
+			),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "mutants", "unknown"], |kind| {
 				if kind == "sql" {
 					Html.div("suite-document", [SqlView.view(token)])
@@ -108,7 +116,7 @@ SuiteApp := [].{
 							if mid == 0 { rows } else { rows.keep_if(|n| Decode.text(n, "target_id") == mid.to_str()) }
 						})
 						detail = match kind {
-							"suite" => SuiteView.view(document, token)
+							"suite" => SuiteView.overview(document, token, cells.panel.state())
 							"bench" => Html.div("suite-lenses", [
 								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
 								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
@@ -137,17 +145,42 @@ SuiteApp := [].{
 		|| Engine.element("aside", [Engine.class("suite-welcome"), Engine.attr("aria-label", "About the experimental suite report"), Engine.test_id("suite-welcome")], [
 			Html.div("suite-welcome-copy", [
 				Engine.element("strong", [], [Engine.text("This suite report is experimental")]),
-				Html.p("I’m exploring ways to present suite results so you can spot problems quickly and understand what happened in a run. The design is still evolving, and I’d love your help improving it.", ""),
-				Engine.element("p", [], [
-					Engine.text("If the report helped or something was hard to understand, "),
-					Engine.element("a", [Engine.attr("href", "https://github.com/lukewilliamboswell/roc-star/issues")], [Engine.text("please share your feedback on GitHub")]),
-					Engine.text("."),
-				]),
+				Engine.element("a", [Engine.attr("href", "https://github.com/lukewilliamboswell/roc-star/issues"), Engine.attr("rel", "noreferrer")], [Engine.text("Share feedback on GitHub")]),
 			]),
 			Html.button("Dismiss", [Engine.attr("aria-label", "Dismiss experimental report banner"), Engine.test_id("suite-welcome-dismiss")], Engine.handle(|_| [dismissed.set(True)])),
 		]),
 		|| Engine.text(""),
 	)
+
+	## Follow recorded suite order, including checks from other disciplines.
+	neighbours : List(Decode.Row), Decode.Row -> { previous : Decode.Row, next : Decode.Row, position : Str }
+	neighbours = |rows, current| {
+		id = Decode.text(current, "target_id")
+		empty = { previous: [], next: [], position: "" }
+		if id.is_empty() or rows.len() < 2 { return empty }
+		match rows.find_first_index(|r| Decode.text(r, "target_id") == id) {
+			Err(_) => empty
+			Ok(i) => {
+				previous: if i == 0 { [] } else { rows.get(i - 1) ?? [] },
+				next: rows.get(i + 1) ?? [],
+				position: "${(i + 1).to_str()} of ${rows.len().to_str()}",
+			}
+		}
+	}
+
+	step_link : Signal(ctx, Decode.Row), Signal(ctx, Str), Str, Str -> Elem(ctx)
+	step_link = |row, token, label, symbol| {
+		title = row.map(|r| "${label} check · ${SuiteApp.target_label(r)}")
+		Engine.when(
+			row.map(|r| !r.is_empty()),
+			|| Engine.element("a", [
+				Engine.attr_s("href", row.map2(token, SuiteView.target_href)),
+				Engine.attr_s("title", title),
+				Engine.attr_s("aria-label", title),
+			], [Engine.text(symbol)]),
+			|| Engine.element("span", [Engine.attr("aria-hidden", "true")], [Engine.text(symbol)]),
+		)
+	}
 
 	navigation : Signal(ctx, Route.Location), Signal(ctx, Decode.Slice), SuiteApp.Cells(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
@@ -207,6 +240,7 @@ SuiteApp := [].{
 										}
 									})
 									label = current.map(SuiteApp.target_label)
+									near = entries.map2(current, SuiteApp.neighbours)
 									Html.div(
 										"suite-crumb",
 										[
@@ -235,6 +269,11 @@ SuiteApp := [].{
 												),
 												|| Html.span_s(label, [Engine.class("suite-current-target")]),
 											),
+											Engine.when(near.map(|n| !n.position.is_empty()), || Html.div("suite-pager", [
+												SuiteApp.step_link(near.map(|n| n.previous), token, "Previous", "←"),
+												Html.span_s(near.map(|n| n.position), [Engine.attr("title", "Position in the full run")]),
+												SuiteApp.step_link(near.map(|n| n.next), token, "Next", "→"),
+											]), || Engine.text("")),
 										],
 									)
 								},
@@ -263,9 +302,9 @@ SuiteApp := [].{
 														host = SuiteApp.os_name(Decode.text(r, "os"))
 														cpu = Decode.text(r, "cpu_model")
 														if cpu.is_empty() {
-															"Recorded on ${host} ▾"
+															"Recorded on ${host}"
 														} else {
-															"Recorded on ${host} (${cpu}) ▾"
+															"Recorded on ${host} (${cpu})"
 														}
 													},
 												),
@@ -440,14 +479,14 @@ SuiteApp := [].{
 		Html.p_s(row.map(|r| {
 			kind = SuiteView.kind_name(Decode.text(r, "kind"))
 			module_ = Decode.text(r, "module_hint")
-			ms = Decode.number(r, "duration_ms") ?? 0
-			Str.join_with([kind, if module_.is_empty() { "" } else { "Module ${module_}" }, if ms <= 0 { "" } else { "${Fmt.fixed(ms / 1000, 1)} s" }].drop_if(Str.is_empty), " · ")
+			time = Decode.number(r, "duration_ms").map_ok(SuiteView.duration) ?? ""
+			Str.join_with([kind, if module_.is_empty() { "" } else { "Module ${module_}" }, time].drop_if(Str.is_empty), " · ")
 		}), [Engine.class("suite-kind")]),
 		Html.div("suite-title-row", [
 			Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
 			SuiteView.badge(row),
 			Engine.when(row.map(|r| ["caveat", "degraded"].contains(Decode.text(r, "trust_level"))), || Html.span_s(row.map(|r| SuiteView.trust(Decode.text(r, "trust_level"))), [Engine.class("suite-badge caution")]), || Engine.text("")),
 		]),
-		Engine.when(row.map(|r| Decode.text(r, "summary_line") != Decode.text(r, "status")), || Html.p_s(row.map(|r| Decode.text(r, "summary_line")), [Engine.class("muted")]), || Engine.text("")),
+		Engine.when(row.map(|r| !SuiteView.description(r).is_empty()), || Html.p_s(row.map(SuiteView.description), [Engine.class("muted")]), || Engine.text("")),
 	])
 }

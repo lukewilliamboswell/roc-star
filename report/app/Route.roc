@@ -36,6 +36,9 @@ Route := [].{
 		{ page, token, query }
 	}
 
+	selection : Route.Location, Str -> Str
+	selection = |loc, key| loc.query.find_first(|(k, _)| k == key).map_ok(|(_, value)| value) ?? ""
+
 	path : Route.Page -> Str
 	path = |page| match page {
 		Suite => "/suite"
@@ -57,7 +60,7 @@ Route := [].{
 
 	probe_id : Route.Location -> U64
 	probe_id = |loc| match loc.page {
-		Profile(_) => U64.from_str((loc.query.find_first(|(key, _)| key == "probe").map_ok(|(_, value)| value)) ?? "") ?? 0
+		Profile(_) => U64.from_str(Route.selection(loc, "probe")) ?? 0
 		_ => 0
 	}
 
@@ -92,5 +95,7 @@ Route := [].{
 	expect Route.parse(Route.link(Mutants(7), "123")).page == Mutants(7)
 	expect Route.target("model_mutants", 7) == Mutants(7)
 	expect Route.target("fuzz_mutants", 8) == Mutants(8)
+	expect Route.selection(Route.parse("#/bench/3?token=key&case=24&diff_case=1"), "case") == "24"
+	expect Route.selection(Route.parse("#/bench/3?token=key"), "diff_case") == ""
 	expect !Route.is_suite("http://localhost/#token=abc")
 }

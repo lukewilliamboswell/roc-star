@@ -44,6 +44,7 @@ const overview = [_]Query{
     run_metadata,
     .{ .key = "targets", .statement = "SELECT * FROM targets ORDER BY seq_order" },
     .{ .key = "assurance", .statement = "SELECT * FROM v_assurance_summary ORDER BY seq_order", .requires_table = "v_assurance_summary" },
+    .{ .key = "repairs", .statement = "SELECT target_id,failure_mode FROM v_repair_queue WHERE status IN ('finding','error','inconclusive')", .requires_table = "v_repair_queue" },
     .{ .key = "notes", .statement = "SELECT * FROM notes ORDER BY note_id" },
     .{ .key = "evidence_links", .statement = "SELECT * FROM evidence_links ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
@@ -708,11 +709,16 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         const parsed = try std.json.parseFromSlice(std.json.Value, reply, response.body, .{});
         try std.testing.expect(parsed.value.object.count() > 0);
     }
+    try writer.exec("UPDATE targets SET status='finding' WHERE target_id=3");
+    try writer.exec("INSERT INTO fuzz_findings(target_id,finding_kind,message,original_bytes) VALUES(3,'roc_crash','example failed',3)");
     const suite_resp = State.handle(&state, reply, "suite", get);
     try std.testing.expectEqual(@as(u16, 200), suite_resp.status);
     const suite_read = try std.json.parseFromSlice(std.json.Value, reply, suite_resp.body, .{});
     const suite_assurance = suite_read.value.object.get("assurance").?.array.items;
     try std.testing.expectEqual(@as(usize, 6), suite_assurance.len);
+    const repairs = suite_read.value.object.get("repairs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), repairs.len);
+    try std.testing.expectEqualStrings("roc_crash", repairs[0].object.get("failure_mode").?.string);
 
     const model_body = State.handle(&state, reply, "model/2", get);
     try std.testing.expectEqual(@as(u16, 200), model_body.status);
