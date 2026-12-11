@@ -145,7 +145,7 @@ ReportApp := [Report].{
 				panel: cells.suite_panel,
 				theme: cells.suite_theme,
 				welcome_dismissed: cells.suite_welcome_dismissed,
-			})
+			}, match boot.primary_modifier { Meta => "⌘+Enter", Ctrl => "Ctrl+Enter" })
 		} else {
 			ReportApp.view({})
 		},

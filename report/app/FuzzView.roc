@@ -27,7 +27,7 @@ FuzzView := [].{
 		shown = goals.map2(witness.signal(), FuzzView.chart_witness)
 		target = data.map(|d| Decode.text(Decode.first(d, "target"), "name"))
 		Engine.state(
-			"Progress & worst cases",
+			"",
 			|lens| {
 				document = data.lift()
 				observations = progress.lift()
@@ -39,8 +39,12 @@ FuzzView := [].{
 				saved = shown.lift()
 				name = target.lift()
 				key = token.lift()
+				coverage = observations.map2(discovered, DrawFuzz.coverage)
 				pin = discovered.map2(witness.signal(), |rs, id| if rs.any(|g| Decode.text(g, "witness_id") == id) { id } else { "" })
 				lenses = ["Progress & worst cases", "Goals", "Memory & trace", "Failures"]
+				current = lens.signal().map2(document, |choice, d| {
+					if choice.is_empty() { FuzzView.initial_lens(d) } else { choice }
+				})
 				Html.div(
 					"suite-discipline",
 					[
@@ -51,9 +55,9 @@ FuzzView := [].{
 							token: key,
 							empty_links_label: "",
 						}),
-						SuiteLenses.bar(lenses, lens.signal(), lens, []),
+						SuiteLenses.bar(lenses, current, lens, []),
 						Engine.switch(
-							lens.signal(),
+							current,
 							lenses,
 							|mode| match mode {
 								"Goals" => Html.div(
@@ -273,8 +277,12 @@ FuzzView := [].{
 													|| Html.div(
 														"",
 														[
-															Html.p("Select a green diamond to inspect the input that first reached a goal.", "bench-section-note"),
-															Chart.view("fuzz-discovery", "Coverage discovery", observations.map2(discovered, DrawFuzz.coverage), |id| [witness.set(id)]),
+															Engine.when(
+																coverage.map(|plot| plot.hits.any(|hit| !hit.id.is_empty())),
+																|| Html.p("Select a green diamond to inspect the input that first reached a goal.", "bench-section-note"),
+																|| Engine.text(""),
+															),
+															Chart.view("fuzz-discovery", "Coverage discovery", coverage, |id| [witness.set(id)]),
 															Engine.when(pin.map(|id| !id.is_empty()), || Html.div("suite-panel", [
 																Html.h3("Goal input", ""),
 																WitnessView.preview(key, pin),
@@ -475,7 +483,10 @@ FuzzView := [].{
 	reduction : Decode.Row -> Str
 	reduction = |finding| {
 		original = Decode.number(finding, "original_bytes") ?? 0
-		remaining = Decode.number(finding, "minimized_bytes") ?? original
+		remaining = match Decode.number(finding, "minimized_bytes") {
+			Ok(bytes) => bytes
+			Err(_) => return ""
+		}
 		if original <= 0 { return "" }
 		if remaining >= original {
 			return "<p class=\"muted\">Shrinking could not reduce the failing input below ${Fmt.xml(Fmt.unit(original, "bytes"))}.</p>"
@@ -484,6 +495,28 @@ FuzzView := [].{
 		rem_w = ((remaining / original) * 360).max(4).min(360)
 		label = "Shrunk from ${Fmt.unit(original, "bytes")} to ${Fmt.unit(remaining, "bytes")} (${Fmt.fixed(100 * share, 1)}% smaller)"
 		"<svg class=\"suite-meter\" viewBox=\"0 0 360 44\" role=\"img\" aria-label=\"${Fmt.xml(label)}\"><text x=\"0\" y=\"12\" font-size=\"11\" fill=\"var(--ink)\">${Fmt.xml(label)}</text><rect y=\"18\" width=\"360\" height=\"8\" rx=\"2\" fill=\"var(--sel)\"/><rect y=\"30\" width=\"${Fmt.fixed(rem_w, 1)}\" height=\"8\" rx=\"2\" fill=\"var(--ok)\"/></svg>"
+	}
+
+	## A missing minimized size says nothing about whether shrinking ran.
+	expect FuzzView.reduction([("original_bytes", "14")]).is_empty()
+
+	## Take the reader to the first available evidence even when fuzzing
+	## stopped before the first progress sample.
+	initial_lens : Decode.Slice -> Str
+	initial_lens = |d| {
+		if !Decode.rows(d, "findings").is_empty() { return "Failures" }
+		if Decode.rows(d, "progress").is_empty() and Decode.rows(d, "frontier").is_empty() {
+			if !Decode.rows(d, "goals").is_empty() { return "Goals" }
+			if !Decode.rows(d, "examples").is_empty() { return "Memory & trace" }
+		}
+		"Progress & worst cases"
+	}
+
+	## Examples-only runs open the recorded cases instead of two empty charts.
+	expect {
+		examples = [("examples", [[("name", "sample")]])]
+		FuzzView.initial_lens(examples) == "Memory & trace"
+			and FuzzView.initial_lens(examples.append(("findings", [[("finding_id", "1")]]))) == "Failures"
 	}
 
 	chart_witness : List(Decode.Row), Str -> Str
@@ -513,7 +546,7 @@ FuzzView := [].{
 	}
 
 	commands : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-	commands = |witness, target| Engine.state({ box: Engine.outbox({}), notice: "" }, |copied| {
+	commands = |witness, target| Engine.remount_on(witness, || Engine.state({ box: Engine.outbox({}), notice: "", manual: "" }, |copied| {
 		steps = witness.lift().map2(target.lift(), |id, name| {
 			input = "witness-${id}.bin"
 			selector = if name.is_empty() { "" } else { " --target='${name.replace_each("'", "'\"'\"'")}'" }
@@ -524,11 +557,15 @@ FuzzView := [].{
 			}
 		})
 		Html.div("toolbar", [
-			Html.button("Copy replay command", [], copied.update_by(steps, |s, cmd| { box: s.box.post(cmd.replay), notice: "Copied replay command." })),
-			Html.button("Copy minimize command", [], copied.update_by(steps, |s, cmd| { box: s.box.post(cmd.minimize), notice: "Copied minimize command." })),
-			Html.button("Copy retain command", [], copied.update_by(steps, |s, cmd| { box: s.box.post(cmd.retain), notice: "Copied retain command." })),
-			Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted")]),
-			Engine.on_post(copied.signal().map(|s| s.box), |command| [Clipboard.text(command)], Engine.ignore({})),
+			Html.button("Copy replay command", [], copied.update_by(steps, |s, cmd| { box: s.box.post(cmd.replay), notice: "", manual: "" })),
+			Html.button("Copy minimize command", [], copied.update_by(steps, |s, cmd| { box: s.box.post(cmd.minimize), notice: "", manual: "" })),
+			Html.button("Copy retain command", [], copied.update_by(steps, |s, cmd| { box: s.box.post(cmd.retain), notice: "", manual: "" })),
+			Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
+			Engine.when(copied.signal().map(|s| !s.manual.is_empty()), || Html.pre_s(copied.signal().map(|s| s.manual), [Engine.class("suite-source")]), || Engine.text("")),
+			Engine.on_post(copied.signal().map(|s| s.box), |command| [Clipboard.text(command)], copied.on_result(|s, command, result| match result {
+				Ok(_) => { ..s, notice: "Command copied.", manual: "" }
+				Err(_) => { ..s, notice: "Copy blocked. Select the command below to copy it.", manual: command }
+			})),
 		])
-	})
+	}))
 }

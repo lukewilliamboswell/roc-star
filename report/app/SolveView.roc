@@ -362,17 +362,19 @@ SolveView := [].{
 			params = Str.join_with(entries.map(|e| e.name), ", ")
 			"# ${title}\nexpect {\n${Str.join_with(entries.map(|e| e.definition), "\n")}\n    claim_under_test(${params})\n}"
 		})
-		Engine.state({ box: Engine.outbox({}), copied: False }, |store|
+		Engine.remount_on(snippet, || Engine.state({ box: Engine.outbox({}), notice: "" }, |store|
 			Html.div("suite-proof-template", [
 				Html.div("toolbar", [
 					Html.p("Use this assignment in a Roc test.", "muted"),
-					Html.button("Copy expect template", [], store.update_by(snippet.lift(), |s, text| { box: s.box.post(text), copied: True })),
-					Engine.when(store.signal().map(|s| s.copied), || Html.span_s(Engine.const("Copied!"), [Engine.class("muted")]), || Engine.text("")),
-					Engine.on_post(store.signal().map(|s| s.box), |text| [Clipboard.text(text)], Engine.ignore({})),
+					Html.button("Copy expect template", [], store.update_by(snippet.lift(), |s, text| { box: s.box.post(text), notice: "" })),
+					Html.span_s(store.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
+					Engine.on_post(store.signal().map(|s| s.box), |text| [Clipboard.text(text)], store.on_result(|s, _, result| {
+						{ ..s, notice: if result.is_ok() { "Copied!" } else { "Copy blocked. Select the template below to copy it." } }
+					})),
 				]),
 				Html.pre_s(snippet.lift(), [Engine.class("suite-source")]),
 			]),
-		)
+		))
 	}
 
 	verdict : Decode.Row -> Str

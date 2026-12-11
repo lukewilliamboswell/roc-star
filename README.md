@@ -3,10 +3,10 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lukewilliamboswell/roc-star/badge)](https://scorecard.dev/viewer/?uri=github.com/lukewilliamboswell/roc-star)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14753/badge)](https://www.bestpractices.dev/projects/14753)
 
-roc-star tests pure Roc code. You can fuzz a parser, explore the states of
-a protocol, prove an integer bound or measure how a function scales. Run
-the checks together with `Star.suite` to save results and failing inputs in
-a SQLite report.
+roc-star is a correctness and performance toolbox for pure Roc code.
+You can fuzz a parser, explore the states of a protocol, prove an integer
+bound or measure how a function scales. Run the checks together with
+`Star.suite` to save results and failing inputs in a SQLite report.
 
 Use [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on
 Linux x86-64 with musl or Apple Silicon macOS 11 or later. Download and

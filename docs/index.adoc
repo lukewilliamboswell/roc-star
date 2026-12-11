@@ -11,7 +11,8 @@
 :source-highlighter: rouge
 
 [.lead]
-Use roc-star to test pure Roc code. Start with a rule such as
+roc-star is a correctness and performance toolbox for pure Roc code.
+Start with a rule such as
 “popping a stack after a push returns the item and the original stack.”
 A fuzz target tries to break the rule. A model can check it across a
 finite set of states. A benchmark shows how much the operations cost

@@ -79,19 +79,19 @@ SuiteView := [].{
 		status_ = Decode.text(target, "status")
 		stroke = SuiteView.timeline_color(target)
 		if kind == "solve" {
-			rows = Decode.rows(data, "solve_points").keep_if(|r| Decode.text(r, "target_id") == id)
+			rows = Decode.rows(data, "solve_points").keep_if(|r| Decode.text(r, "target_id") == id and Decode.number(r, "conflicts").is_ok())
 			best = rows.fold({ hi_pct: 0.F64, hi_c: 0.F64 }, |acc, r| {
 				c = Decode.number(r, "conflicts") ?? 0
 				b = Decode.number(r, "conflict_budget") ?? 0
 				pct = if b > 0 { (c / b).min(1) } else { 0 }
-				if pct >= acc.hi_pct { { hi_pct: pct, hi_c: c } } else { acc }
+				if pct > acc.hi_pct or (pct == acc.hi_pct and c > acc.hi_c) { { hi_pct: pct, hi_c: c } } else { acc }
 			})
 			if rows.is_empty() {
 				return ""
 			}
-			fill_w = (best.hi_pct * 110).max(3).min(110)
+			fill_w = if best.hi_pct == 0 { 0.F64 } else { (best.hi_pct * 110).max(1).min(110) }
 			bar_col = if best.hi_pct >= 1 { "var(--bad)" } else if best.hi_pct >= 0.75 { "var(--warnc)" } else { stroke }
-			lbl = if best.hi_pct > 0 { "${Fmt.fixed(best.hi_pct * 100, 0)}% of limit" } else { "${Fmt.compact(best.hi_c)} conflicts" }
+			lbl = if best.hi_pct > 0 and best.hi_pct < 0.01 { "<1% of limit" } else if best.hi_pct > 0 { "${Fmt.fixed(best.hi_pct * 100, 0)}% of limit" } else { "${Fmt.compact(best.hi_c)} conflicts" }
 			return "<svg class=\"suite-micro\" viewBox=\"0 0 120 28\" role=\"img\" aria-label=\"Solver effort ${Fmt.xml(lbl)}\"><rect x=\"2\" y=\"6\" width=\"110\" height=\"6\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"2\" y=\"6\" width=\"${Fmt.fixed(fill_w, 1)}\" height=\"6\" rx=\"3\" fill=\"${bar_col}\"/><text x=\"2\" y=\"24\" fill=\"var(--muted)\" font-size=\"9.5\">${Fmt.xml(lbl)}</text></svg>"
 		}
 		if kind == "model_explore" {
@@ -104,7 +104,7 @@ SuiteView := [].{
 			bw = (104 / ys.len().to_f64()).min(14).max(3)
 			gap = 108 / ys.len().to_f64()
 			bars = ys.map_with_index(|y, i| {
-				h = (22 * y / hi).max(2)
+				h = if y == 0 { 0.F64 } else { (22 * y / hi).max(1) }
 				x = 2 + i.to_f64() * gap
 				"<rect x=\"${Fmt.fixed(x, 1)}\" y=\"${Fmt.fixed(25 - h, 1)}\" width=\"${Fmt.fixed(bw - 1, 1)}\" height=\"${Fmt.fixed(h, 1)}\" rx=\"1\" fill=\"var(--c0)\" opacity=\"0.85\"/>"
 			})
@@ -289,6 +289,11 @@ SuiteView := [].{
 		assurance = Decode.assurance_for(data, Decode.text(record, "target_id"))
 		evidence = Decode.text(assurance, "evidence_summary")
 		if !evidence.is_empty() and evidence != status_ {
+			# The stored summary rounds to whole percent. The chart shows
+			# low but nonzero usage using the individual conflict counts.
+			if Decode.text(record, "kind") == "solve" and evidence.ends_with(" · 0% budget") {
+				return evidence.drop_suffix(" · 0% budget")
+			}
 			return evidence
 		}
 		if Decode.text(record, "kind").starts_with("bench") {
@@ -431,7 +436,15 @@ SuiteView := [].{
 					|| Engine.text(""),
 				),
 			]),
-			Html.unsafe_html("span", [Engine.class("suite-micro-box")], spark),
+			Html.unsafe_html("span", [Engine.class("suite-micro-box"), Engine.attr_s("title", item.map(|r| match Decode.text(r, "kind") {
+				"fuzz" => "Accepted inputs by sample"
+				"model_explore" => "New states by search depth"
+				"solve" => "Highest conflict budget usage among sampled claims"
+				"profile" => "Median time by input size"
+				"bench_workload" => "Median cost by case"
+				"bench_scenario" => "Median cost by case"
+				_ => ""
+			}))], spark),
 			Html.span_s(item.map(|row| "${SuiteView.row_time(row)} ›"), [Engine.class("suite-duration")]),
 		])
 	}
@@ -565,8 +578,8 @@ SuiteView := [].{
 	initial : SuiteView.Panel
 	initial = { tab: "checks", filter: "", outcome: "All outcomes", query: "" }
 
-	overview : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, SuiteView.Panel) -> Elem(ctx)
-	overview = |data, token, panel| {
+	overview : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, SuiteView.Panel), Str -> Elem(ctx)
+	overview = |data, token, panel, shortcut| {
 		inventory = data.map(|d| Decode.rows(d, "targets"))
 		state = panel.signal()
 		shown = inventory.map2(state, |rows, s| SuiteView.visible(rows, s.filter, s.outcome, s.query))
@@ -578,12 +591,12 @@ SuiteView := [].{
 			Html.p_s(inventory.map(SuiteView.counts), [Engine.class("suite-takeaway")]),
 			Html.unsafe_html("div", [Engine.class("suite-timeline")], inventory.map2(token, SuiteView.timeline)),
 			Html.div("tabs suite-lens-tabs", [
-				Html.button("Checks", [Engine.class_s(state.map(|s| if s.tab == "checks" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "checks" })),
-				Html.button("Coverage by module", [Engine.class_s(state.map(|s| if s.tab == "coverage" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "coverage" })),
-				Html.button("Query data (SQL)", [Engine.class_s(state.map(|s| if s.tab == "sql" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "sql" })),
+				Html.button("Checks", [Engine.attr_s("aria-pressed", state.map(|s| if s.tab == "checks" { "true" } else { "false" })), Engine.class_s(state.map(|s| if s.tab == "checks" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "checks" })),
+				Html.button("Coverage by module", [Engine.attr_s("aria-pressed", state.map(|s| if s.tab == "coverage" { "true" } else { "false" })), Engine.class_s(state.map(|s| if s.tab == "coverage" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "coverage" })),
+				Html.button("Query data (SQL)", [Engine.attr_s("aria-pressed", state.map(|s| if s.tab == "sql" { "true" } else { "false" })), Engine.class_s(state.map(|s| if s.tab == "sql" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "sql" })),
 			]),
 			Engine.switch(state.map(|s| s.tab), ["checks", "coverage", "sql"], |tab| if tab == "sql" {
-				SqlView.view(token)
+				SqlView.view(token, shortcut)
 			} else if tab == "coverage" {
 				SuiteView.matrix(inventory, token)
 			} else {

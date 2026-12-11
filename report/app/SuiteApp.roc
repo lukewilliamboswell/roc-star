@@ -63,9 +63,9 @@ SuiteApp := [].{
 		], [Engine.text(label)])
 	}
 
-	view : SuiteApp.Cells(st) -> Elem(ctx)
+	view : SuiteApp.Cells(st), Str -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |cells| {
+	view = |cells, shortcut| {
 		location = cells.location.signal()
 		token = location.map(|loc| loc.token)
 		page = location.map(|loc| loc.page)
@@ -97,7 +97,7 @@ SuiteApp := [].{
 			),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "mutants", "unknown"], |kind| {
 				if kind == "sql" {
-					Html.div("suite-document", [SqlView.view(token)])
+					Html.div("suite-document", [SqlView.view(token, shortcut)])
 				} else if kind == "unknown" {
 					Html.p("This report link does not identify a suite page.", "status error")
 				} else {
@@ -116,7 +116,7 @@ SuiteApp := [].{
 							if mid == 0 { rows } else { rows.keep_if(|n| Decode.text(n, "target_id") == mid.to_str()) }
 						})
 						detail = match kind {
-							"suite" => SuiteView.overview(document, token, cells.panel.state())
+							"suite" => SuiteView.overview(document, token, cells.panel.state(), shortcut)
 							"bench" => Html.div("suite-lenses", [
 								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
 								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),

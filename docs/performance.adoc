@@ -147,23 +147,33 @@ these results.
 
 Open the browser report with `TARGET serve results.sqlite`.
 
-* *Suite overview* groups targets by status. Look for `Vacuous`,
-  `Vacuity incomplete` and `Necessity skipped` on proof groups. A
-  `Conditional` model needs review of its reduction assumptions.
-  `Paired fuzz passed` means the linked fuzz target passed on the inputs
-  it exercised.
-* *`Solve`, `Model`, and `Fuzz` views*: open with a persistent Evidence & Trust
-  Boundary strip at the top showing certification, vacuity, search extent,
-  deduplication, acceptance, and clickable links to paired targets (`Proof`,
-  `Model`, `Symbolic`, `Fuzz`, `Mutants`). Symbolic `Model` views also display
-  the DRUP claims table and certificate badge. The "Measurement and execution
-  notes" panel opens automatically whenever a target carries a `caveat`,
-  `warning`, or `error` note and stays collapsed for info-only notes.
-* *SQL tab*: runs read-only `SELECT` queries against the database and includes
-  clickable starter presets (`Suite overview`, `Assurance summary`,
-  `Repair queue`, `Mutation scores`, `CPU speed & IPC health`,
-  `Bench case summary`, `Missed fuzz goals`, `Solver effort`, and
-  `List all tables`).
+Start with *Needs attention*. In *Checks*, search for a target or module
+and filter by outcome and type. The match count changes as you filter.
+The headline still describes the entire run. Use *Reset filters* to see
+every target.
+
+Open a check to inspect its evidence. The arrows beside its name step
+through the full run in execution order. *All checks* returns to your
+filtered list. *Coverage by module* shows which kinds of checks each
+module has.
+
+* For a proof, check the certificate and look for `Vacuous`,
+  `Vacuity incomplete` or `Necessity skipped`. A symbolic model can
+  also include certified claims.
+* For a state machine, check the search extent and the assumptions behind
+  any reduction. Follow a paired fuzz link to see the inputs it exercised.
+* A fuzz target with findings opens on *Failures*. Select a finding and
+  inspect the saved input before copying its replay command. When the
+  runner saved both inputs, you can compare the original with the
+  minimized example.
+
+Use *Query data (SQL)* to inspect the saved rows. Select *Repair queue*
+for the failure modes or *Missed fuzz goals* for required goals the run
+didn't reach. Selecting a preset runs it immediately. To run an edited
+`SELECT`, choose *Run query*, press Command+Enter on macOS or press
+Ctrl+Enter on Linux. If you edit the query again, the results stay
+visible until you run it. *Restore last query* recovers the SQL that
+produced them.
 
 Instruction counts use a process-wide hardware counter on macOS and a
 user-space thread counter on Linux; the report falls back to wall time where

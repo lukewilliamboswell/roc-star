@@ -36,8 +36,8 @@ SqlView := [].{
 		Value(text) => { text, placeholder: False }
 	}
 
-	view : Signal(ctx, Str) -> Elem(ctx)
-	view = |token| {
+	view : Signal(ctx, Str), Str -> Elem(ctx)
+	view = |token, shortcut| {
 		initial : SqlView.State
 		initial = { query: SqlView.overview, execute: "", serial: 0.U64, result: Idle }
 		Engine.state(
@@ -86,8 +86,8 @@ SqlView := [].{
 						Html.div(
 							"toolbar",
 							[
-								Html.action_button(Engine.const("Run query"), query.map(|text| text.trim().is_empty()), [Engine.test_id("suite-sql-run")], panel.update(SqlView.run)),
-								Html.span_s(Engine.const("Ctrl+Enter or ⌘+Enter"), [Engine.class("muted")]),
+								Html.action_button(Engine.const("Run query"), query.map(|text| text.trim().is_empty()), [Engine.test_id("suite-sql-run"), Engine.class("suite-sql-run")], panel.update(SqlView.run)),
+								Html.span_s(Engine.const(shortcut), [Engine.class("muted")]),
 								Engine.when(
 									state.map(|s| s.serial > 0 and s.query != s.execute),
 									|| Html.div(
