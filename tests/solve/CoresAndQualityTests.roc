@@ -226,32 +226,51 @@ expect {
 		and min_div_neg1 == Err(Overflow)
 }
 
-# Staged composite proof (`Solve.lemma`, `Solve.connector`, `Solve.lemmas_target`) across heterogeneous records.
+## Frontier-typed `LemmaChain` (`start_lemma`, `then_lemma`, `bridge`, `transfer`, `lemmas_target`) composes stages across heterogeneous records.
 expect {
-	staged = Solve.lemmas_target(
-		"staged-pipeline",
-		[
-			Solve.lemma({
-				name: "stage-1-header",
-				vars: { start: Solve.u16, len: Solve.u16 }.Solve,
-				assumes: |v| v.start.plus_overflows(6).not().both((v.start + 6).lte(v.len)),
-				proves: |v| (v.start + 6).lte(v.len),
-				variable_names: ["start", "len"],
-			}),
-			Solve.connector({
-				name: "header-to-entries",
-				vars: { tiff: Solve.u16, len: Solve.u16, count: Solve.u16_in(0, 10) }.Solve,
-				from: |v| v.tiff.lte(v.len),
-				to: |v| v.tiff.lte(v.len).both(v.count.lte(10)),
-			}),
-			Solve.lemma({
-				name: "stage-2-entries",
-				vars: { base: Solve.u16_in(0, 1000), count: Solve.u16_in(0, 10) }.Solve,
-				assumes: |_| Solve.truth(Bool.True),
-				proves: |v| (v.base + v.count * 12).lte(1120),
-			}),
-		],
+	stage1 = Solve.start_lemma({
+		name: "stage-1-header",
+		vars: { start: Solve.u16, len: Solve.u16 }.Solve,
+		assumes: |v| v.start.plus_overflows(6).not().both((v.start + 6).lte(v.len)),
+		proves: |v| v.start.plus_overflows(6).not().both((v.start + 6).lte(v.len)),
+		variable_names: ["start", "len"],
+	})
+	stage1b = Solve.then_lemma(
+		stage1,
+		{
+			name: "stage-1b-len",
+			proves: |v| v.len.gte(6),
+		},
 	)
+	bridged = Solve.bridge(
+		stage1b,
+		{
+			name: "header-to-entries",
+			vars: { base: Solve.u16_in(0, 1000), count: Solve.u16_in(0, 10) }.Solve,
+			link: |a, b| a.len.gte(b.base),
+			proves: |b| b.base.lte(1000).both(b.count.lte(10)),
+			variable_names: ["base", "count"],
+		},
+	)
+	stage2 = Solve.then_lemma(
+		bridged,
+		{
+			name: "stage-2-entries",
+			proves: |b| (b.base + b.count * 12).lte(1120),
+		},
+	)
+	transferred = Solve.transfer(
+		stage2,
+		{
+			name: "entries-to-end",
+			vars: Solve.u16,
+			map: |b| b.base + b.count * 12,
+			proves: |end_pos| end_pos.lte(1120),
+			variable_names: ["end_pos"],
+			certify: Always,
+		},
+	)
+	staged = Solve.lemmas_target("staged-pipeline", transferred)
 	staged.name() == "staged-pipeline" and staged.kind() == Solve and staged.count() == 1
 }
 
@@ -468,14 +487,14 @@ expect {
 		and Target.show(t, e2.bytes) == "{ acked: 983039, got: 983047, sent: 983047 }"
 }
 
-# `FindTarget` and `AskTarget` expose `expect_mode`, `extra_names`, and `certify`.
+## `FindTarget` and `AskTarget` expose `expect_mode`, `extra_names`, and `Certify`.
 expect {
 	ft = Solve.find_target({
 		name: "find-unsat-certified",
 		vars: Solve.u8,
 		claim: |x| x.gt(200).both(x.lt(100)),
 		expect_mode: Unsatisfiable,
-		certify: Bool.True,
+		certify: Always,
 	})
 	at = Solve.ask_target({
 		name: "ask-sat-core",
@@ -485,7 +504,7 @@ expect {
 		query: { near: [], assuming: [0, 1], within: 10_000 },
 		expect_mode: Satisfiable,
 		extra_names: ["x == 5", "x > 10"],
-		certify: Bool.True,
+		certify: Auto,
 	})
 	ft.name() == "find-unsat-certified" and ft.kind() == Solve
 		and at.name() == "ask-sat-core" and at.kind() == Solve
@@ -583,26 +602,66 @@ expect {
 	ok_u and disagreed_u and all_rej and ok_s and ok_c
 }
 
+## Structurally bound `prove_and_check*` triad binds `symbolic(v)` into
+## `claim(v, out)`, supports partial-operation short-circuiting under `given`,
+## and preserves `solve_to_fuzz` pairing and lazy `Seeded` witness minting.
 expect {
 	paired = Solve.prove_and_check({
 		name: "midpoint",
 		vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
 		given: |v| v.lo.lte(v.hi),
-		claim: |v| {
-			mid = CoresAndQualityTests.careful_mid(v.lo, v.hi)
-			Solve.all([v.lo.lte(mid), mid.lte(v.hi)])
-		},
 		symbolic: |v| CoresAndQualityTests.careful_mid(v.lo, v.hi),
+		claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
 		generator: { lo: CoresAndQualityTests.u32_gen, hi: CoresAndQualityTests.u32_gen }.Fuzz,
 		lift: |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) },
 		concrete: |{ lo, hi }| CoresAndQualityTests.careful_mid(lo, hi).to_u64(),
 		show: Str.inspect,
 		seed: Seeded(|v| { lo: v.lo.value().to_u32_wrap(), hi: v.hi.value().to_u32_wrap() }),
 	})
+	partial_div = Solve.prove_and_check({
+		name: "guarded-div",
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
+		given: |v| v.b.neq(0),
+		symbolic: |v| v.a // v.b,
+		claim: |v, q| q.lte(v.a),
+		generator: { a: Fuzz.u8, b: Fuzz.u8 }.Fuzz,
+		lift: |{ a, b }| { a: Solve.Uint.from_u8(a), b: Solve.Uint.from_u8(b) },
+		concrete: |{ a, b }| (a // b).to_u64(),
+		show: Str.inspect,
+		seed: Seeded(|v| { a: v.a.value().to_u8_wrap(), b: v.b.value().to_u8_wrap() }),
+		check_necessity: Bool.True,
+	})
+	signed_pc = Solve.prove_and_check_signed({
+		name: "signed-add",
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
+		given: |v| v.a.plus_overflows_signed(v.b).not(),
+		symbolic: |v| v.a.plus_signed(v.b),
+		claim: |v, sum| sum.eq(v.b.plus_signed(v.a)),
+		generator: { a: Fuzz.i8, b: Fuzz.i8 }.Fuzz,
+		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		concrete: |{ a, b }| (a + b).to_i64(),
+		show: Str.inspect,
+		certify: Always,
+	})
+	claim_pc = Solve.prove_and_check_claim({
+		name: "signed-lt",
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
+		given: |v| v.a.lt_signed(v.b),
+		symbolic: |v| v.a.lt_signed(v.b),
+		claim: |_v, is_lt| is_lt,
+		generator: { a: Fuzz.i8, b: Fuzz.i8 }.Fuzz,
+		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		concrete: |{ a, b }| a < b,
+		show: Str.inspect,
+		certify: Auto,
+	})
 	m0 = paired.get(0)
 	m1 = paired.get(1)
-	match (m0, m1) {
-		(Ok(p), Ok(c)) =>
+	div_check = partial_div.get(1)
+	signed_check = signed_pc.get(1)
+	claim_check = claim_pc.get(1)
+	match (m0, m1, div_check, signed_check, claim_check) {
+		(Ok(p), Ok(c), Ok(dc), Ok(sc), Ok(cc)) =>
 			paired.count() == 2
 				and p.name() == "midpoint-proof" and p.kind() == Solve
 				and c.name() == "midpoint-check" and c.kind() == Property
@@ -611,6 +670,10 @@ expect {
 				and c.example_count() == 1
 				and c.example(0).name == "midpoint-witness"
 				and c.show(c.example(0).bytes) != ""
+				and dc.example_count() == 1
+				and dc.show(dc.example(0).bytes) != ""
+				and sc.name() == "signed-add-check" and sc.paired_target() == "signed-add-proof"
+				and cc.name() == "signed-lt-check" and cc.paired_target() == "signed-lt-proof"
 		_ => Bool.False
 	}
 }
@@ -768,7 +831,7 @@ expect {
 		name: "pt-cert-vac",
 		vars: Solve.u8,
 		claim: |x| x.lt(10).implies(x.lt(20)),
-		certify: Bool.True,
+		certify: Always,
 		vacuity: Check,
 	})
 	pwt = Solve.prove_when_target({
@@ -776,7 +839,7 @@ expect {
 		vars: Solve.u8,
 		given: |x| x.lt(10),
 		claim: |x| x.plus_wrap(1).eq(Solve.Uint.from_u8(1).plus_wrap(x)),
-		certify: Bool.True,
+		certify: Auto,
 		check_necessity: Bool.True,
 	})
 	suite_t = Solve.suite_target({
@@ -787,7 +850,7 @@ expect {
 				vars: Solve.u8,
 				given: |x| x.lt(10),
 				claim: |x| x.lt(20),
-				certify: Bool.True,
+				certify: Always,
 				check_necessity: Bool.True,
 			}),
 		],
@@ -796,15 +859,13 @@ expect {
 		name: "mid-unseeded",
 		vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
 		given: |v| v.lo.lte(v.hi),
-		claim: |v| {
-			mid = CoresAndQualityTests.careful_mid(v.lo, v.hi)
-			Solve.all([v.lo.lte(mid), mid.lte(v.hi)])
-		},
 		symbolic: |v| CoresAndQualityTests.careful_mid(v.lo, v.hi),
+		claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
 		generator: { lo: CoresAndQualityTests.u32_gen, hi: CoresAndQualityTests.u32_gen }.Fuzz,
 		lift: |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) },
 		concrete: |{ lo, hi }| CoresAndQualityTests.careful_mid(lo, hi).to_u64(),
 		show: Str.inspect,
+		certify: Off,
 	})
 	(
 		match given_crash {
@@ -830,6 +891,7 @@ expect {
 		and (unseeded_pc.get(1).map_ok(|t| t.example_count()) == Ok(0))
 }
 
+## `diagnose_gave_up` classifies linear search-budget exhaustion as `SearchBudget`.
 expect {
 	diag_search = Solve.diagnose_gave_up(
 		{ x: Solve.u8, y: Solve.u8 }.Solve,
@@ -840,4 +902,58 @@ expect {
 		Ok(d) => d.kind == SearchBudget and d.total_clauses > 0 and !d.suggestions.is_empty()
 		Err(_) => Bool.False
 	}
+}
+
+## Public Wave 1B helpers: `prove_checked`, `prove_detailed_with`, `find_detailed_with`,
+## `extract_pure`, `let_`, `let_claim`, and `Target.verification_certify`.
+expect {
+	checked_ok = Solve.prove_checked({
+		vars: { lo: Solve.u8, hi: Solve.u8 }.Solve,
+		claim: |v| v.lo.lte(v.hi).implies((v.lo + (v.hi - v.lo) // 2).lte(v.hi)),
+		certify: Auto,
+	})
+	checked_vac = Solve.prove_checked({
+		vars: Solve.u8,
+		claim: |x| Solve.all([x.lt(10).implies(x.lt(20)), Solve.if_else_claim(x.lte(255), Solve.truth(Bool.True), x.eq(0))]),
+	})
+	checked_top_false = Solve.prove_checked({
+		vars: Solve.u8,
+		claim: |x| Solve.truth(Bool.False).implies(x.eq(42)),
+	})
+	pd_cert = Solve.prove_detailed_with(
+		{ a: Solve.u8, b: Solve.u8 }.Solve,
+		|v| Solve.let_(v.a.plus_wrap(v.b), |sum| Solve.let_claim(sum.eq(v.b.plus_wrap(v.a)), |ok| ok.both(ok))),
+		{ budget: 10_000, certify: Always },
+	)
+	fd_cert = Solve.find_detailed_with(
+		Solve.u8,
+		|x| x.lt(5).both(x.gt(10)),
+		{ budget: 10_000, certify: Auto },
+	)
+	ok_checked = match checked_ok {
+		Ok(Proved({ witness: Witness(v), certified: Bool.True, proof_steps: Ok(steps), .. })) =>
+			v.lo.value() <= v.hi.value() and steps > 0
+		_ => Bool.False
+	}
+	ok_vac = match checked_vac {
+		Ok(Vacuous(_)) => Bool.True
+		_ => Bool.False
+	}
+	ok_top_false = match checked_top_false {
+		Ok(Vacuous(_)) => Bool.True
+		_ => Bool.False
+	}
+	ok_pd = match pd_cert {
+		Ok(r) => r.outcome == Proved and r.certified and (r.proof_steps.map_ok(|s| s > 0) ?? Bool.False) and r.definitions == 2
+		Err(_) => Bool.False
+	}
+	ok_fd = match fd_cert {
+		Ok(r) => r.outcome == None and r.certified and (r.proof_steps.map_ok(|s| s > 0) ?? Bool.False)
+		Err(_) => Bool.False
+	}
+	ok_pure = Solve.extract_pure(Solve.pure("unit")) == Ok("unit")
+		and Solve.extract_pure(Solve.u8) == Err(Malformed)
+	ok_flags = Target.verification_certify([1]) == Forced
+		and Target.verification_certify([]) == Default
+	ok_checked and ok_vac and ok_top_false and ok_pd and ok_fd and ok_pure and ok_flags
 }

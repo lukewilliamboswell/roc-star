@@ -5,14 +5,20 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from collections import defaultdict
 
 
-DEFAULT_ROC = "/Users/luke/roc-macos_apple_silicon-0.1.0/roc"
-DEFAULT_Z3 = "/opt/homebrew/bin/z3"
+def resolve_binary(cli_value: str | None, env_var: str, name: str) -> str:
+    candidate = cli_value or os.environ.get(env_var) or shutil.which(name)
+    if not candidate:
+        raise SystemExit(
+            f"error: could not find '{name}' on PATH; pass --{name} or set {env_var}"
+        )
+    return candidate
 
 
 def parse_smt_scalar(val_str: str) -> int:
@@ -94,10 +100,13 @@ def verify_roc_model_in_z3(z3_bin: str, smt_script: str, decls: list[dict], valu
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run 8-64 bit Z3 differential checks against roc-star.")
-    parser.add_argument("--roc", default=DEFAULT_ROC, help="Path to roc compiler")
-    parser.add_argument("--z3", default=DEFAULT_Z3, help="Path to z3 binary")
+    parser.add_argument("--roc", default=None, help="Path to roc compiler (default: $ROC or 'roc' on PATH)")
+    parser.add_argument("--z3", default=None, help="Path to z3 binary (default: $Z3 or 'z3' on PATH)")
     parser.add_argument("--per-width", type=int, default=15, help="Random cases per width (8, 16, 32, 64)")
     args = parser.parse_args()
+
+    roc_bin = resolve_binary(args.roc, "ROC", "roc")
+    z3_bin = resolve_binary(args.z3, "Z3", "z3")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     runner_roc = os.path.join(script_dir, "z3_diff_runner.roc")
@@ -106,7 +115,7 @@ def main() -> int:
         runner_bin = os.path.join(tmpdir, "z3_diff_runner")
         print(f"Building {runner_roc} (--opt=speed)...")
         build_proc = subprocess.run(
-            [args.roc, "build", "--opt=speed", runner_roc, f"--output={runner_bin}"],
+            [roc_bin, "build", "--opt=speed", runner_roc, f"--output={runner_bin}"],
             text=True,
             capture_output=True,
         )
@@ -142,7 +151,7 @@ def main() -> int:
 
             # 1. Check Failing query (`Proved` vs Z3 `unsat`, `Refuted`/`Crashes` vs Z3 `sat`)
             rf = c["roc_failing"]
-            zf_status, zf_model = run_z3(args.z3, c["smt_failing"], len(decls), want_model=True)
+            zf_status, zf_model = run_z3(z3_bin, c["smt_failing"], len(decls), want_model=True)
             stats_by_width[w][f"z3_failing_{zf_status}"] += 1
             if zf_status == "unknown":
                 stats_by_width[w]["z3_unknown"] += 1
@@ -157,7 +166,7 @@ def main() -> int:
                 if zf_status not in ("sat", "unknown"):
                     discrepancies.append(f"[{w}b] {name} (Failing): roc={rf['status']}, z3={zf_status}")
                 elif zf_status == "sat":
-                    pin_status = verify_roc_model_in_z3(args.z3, c["smt_failing"], decls, rf["values"])
+                    pin_status = verify_roc_model_in_z3(z3_bin, c["smt_failing"], decls, rf["values"])
                     if pin_status != "sat":
                         discrepancies.append(f"[{w}b] {name} (Failing model): roc={rf['values']} rejected by z3 ({pin_status})")
                     else:
@@ -171,7 +180,7 @@ def main() -> int:
 
             # 2. Check Holding query (`None` vs Z3 `unsat`, `Found` vs Z3 `sat`)
             rh = c["roc_holding"]
-            zh_status, zh_model = run_z3(args.z3, c["smt_holding"], len(decls), want_model=True)
+            zh_status, zh_model = run_z3(z3_bin, c["smt_holding"], len(decls), want_model=True)
             stats_by_width[w][f"z3_holding_{zh_status}"] += 1
             if zh_status == "unknown":
                 stats_by_width[w]["z3_unknown"] += 1
@@ -186,7 +195,7 @@ def main() -> int:
                 if zh_status not in ("sat", "unknown"):
                     discrepancies.append(f"[{w}b] {name} (Holding): roc=Found, z3={zh_status}")
                 elif zh_status == "sat":
-                    pin_status = verify_roc_model_in_z3(args.z3, c["smt_holding"], decls, rh["values"])
+                    pin_status = verify_roc_model_in_z3(z3_bin, c["smt_holding"], decls, rh["values"])
                     if pin_status != "sat":
                         discrepancies.append(f"[{w}b] {name} (Holding model): roc={rh['values']} rejected by z3 ({pin_status})")
                     else:

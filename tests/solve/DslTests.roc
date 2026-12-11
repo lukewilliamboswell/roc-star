@@ -171,7 +171,7 @@ expect Solve.prove(
 expect ("false => true <=> false".Solve.Claim).eval() == Ok(Bool.True)
 expect ("false => false => false".Solve.Claim).eval() == Ok(Bool.True)
 
-# `a < b == true`, `a < b == c < d`, `a == b <= c`, `a <= b == c`
+## `a < b == true`, parenthesized `(a < b) == (b < c)`, `a == b <= c`, `a <= b == c`
 expect Solve.prove(
 	{ a: Solve.u8, b: Solve.u8, c: Solve.u8 }.Solve,
 	|v|
@@ -179,7 +179,7 @@ expect Solve.prove(
 		\\let b = ${v.b}
 		\\let c = ${v.c}
 		\\(a < b == true <=> a < b)
-		\\and (a < b == b < c <=> ((a < b and b < c) or (a >= b and b >= c)))
+		\\and (((a < b) == (b < c)) <=> ((a < b and b < c) or (a >= b and b >= c)))
 		\\and ((a == b <= c) <=> (a == b and b <= c))
 		\\and ((a <= b == c) <=> (a <= b and b == c))
 ) == Ok(Proved)

@@ -156,24 +156,37 @@ Term := [
 	# -- Sharing -------------------------------------------------------------
 
 	## Stir one more number into a fingerprint (lane 0).
+	## Avoids a zero fixed point when `seed == value`.
 	mix : U64, U64 -> U64
 	mix = |seed, value| {
-		a = seed.bitwise_xor(value).times_wrap(0x9E3779B97F4A7C15)
-		b = a.bitwise_xor(a.shr_wrap(29)).times_wrap(0xBF58476D1CE4E5B9)
-		b.bitwise_xor(b.shr_wrap(32))
+		a = seed.times_wrap(0x9E3779B97F4A7C15).plus_wrap(0x517CC1B727220A95).bitwise_xor(value)
+		b = a.bitwise_xor(a.shr_wrap(30)).times_wrap(0xBF58476D1CE4E5B9)
+		c = b.bitwise_xor(b.shr_wrap(27)).times_wrap(0x94D049BB133111EB)
+		c.bitwise_xor(c.shr_wrap(31))
 	}
 
 	## Independent second mixing function (lane 1) for 128-bit fingerprints.
 	mix2 : U64, U64 -> U64
 	mix2 = |seed, value| {
-		a = seed.plus_wrap(0x9E3779B97F4A7C15).bitwise_xor(value.times_wrap(0xBF58476D1CE4E5B9))
-		b = a.bitwise_xor(a.shr_wrap(30)).times_wrap(0x94D049BB133111EB)
-		c = b.bitwise_xor(b.shr_wrap(27)).times_wrap(0xD6E8FEB86659FD93)
-		c.bitwise_xor(c.shr_wrap(31))
+		a = seed.times_wrap(0xD6E8FEB86659FD93).plus_wrap(0x94D049BB133111EB).bitwise_xor(value.times_wrap(0xBF58476D1CE4E5B9))
+		b = a.bitwise_xor(a.shr_wrap(32)).times_wrap(0xD6E8FEB86659FD93)
+		c = b.bitwise_xor(b.shr_wrap(32)).times_wrap(0xD6E8FEB86659FD93)
+		c.bitwise_xor(c.shr_wrap(32))
 	}
 
+	## Cross-diffusing 128-bit mix so both 64-bit lanes influence each other.
 	mix128 : (U64, U64), U64, U64 -> (U64, U64)
-	mix128 = |(s0, s1), v0, v1| (mix(s0, v0), mix2(s1, v1))
+	mix128 = |(s0, s1), v0, v1| {
+		n0 = mix(s0.bitwise_xor(s1.shr_wrap(17)), v0.plus_wrap(v1.times_wrap(0x9E3779B97F4A7C15)))
+		n1 = mix2(s1.bitwise_xor(n0.shr_wrap(19)), v1.plus_wrap(v0.times_wrap(0xBF58476D1CE4E5B9)))
+		(n0, n1)
+	}
+
+	mix128_u64 : (U64, U64), U64 -> (U64, U64)
+	mix128_u64 = |state, v| mix128(state, v, v.bitwise_xor(0xA0761D6478BD642F))
+
+	seed128 : U64 -> (U64, U64)
+	seed128 = |tag| mix128_u64((0x243F6A8885A308D3, 0x13198A2E03707344), tag)
 
 	## A 128-bit summary of a term's structure, for telling shared terms apart.
 	## Equal terms have equal fingerprints. A `Shared` term carries its own, so
@@ -181,17 +194,17 @@ Term := [
 	## shared keeps the walk short.
 	fingerprint128 : Term -> (U64, U64)
 	fingerprint128 = |term| match term {
-		Lit(value) => (mix(1, value), mix2(0x101, value))
-		Const(value, width) => (mix(mix(2, value), width.to_u64()), mix2(mix2(0x102, value), width.to_u64()))
-		Var(id, width) => (mix(mix(3, id), width.to_u64()), mix2(mix2(0x103, id), width.to_u64()))
-		Flag(id) => (mix(4, id), mix2(0x104, id))
+		Lit(value) => mix128_u64(seed128(1), value)
+		Const(value, width) => mix128_u64(mix128_u64(seed128(2), value), width.to_u64())
+		Var(id, width) => mix128_u64(mix128_u64(seed128(3), id), width.to_u64())
+		Flag(id) => mix128_u64(seed128(4), id)
 		Truth(value) => {
 			v = if value {
 				1
 			} else {
 				0
 			}
-			(mix(5, v), mix2(0x105, v))
+			mix128_u64(seed128(5), v)
 		}
 		Arith(op, a, b) => {
 			code = match op {
@@ -209,11 +222,11 @@ Term := [
 			}
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			(mix(mix(mix(6, code), a0), b0), mix2(mix2(mix2(0x106, code), a1), b1))
+			mix128(mix128(mix128_u64(seed128(6), code), a0, a1), b0, b1)
 		}
 		BitNot(a) => {
 			(a0, a1) = fingerprint128(a)
-			(mix(7, a0), mix2(0x107, a1))
+			mix128(seed128(7), a0, a1)
 		}
 		Shift(direction, a, count) => {
 			code = match direction {
@@ -221,7 +234,7 @@ Term := [
 				Right => 1
 			}
 			(a0, a1) = fingerprint128(a)
-			(mix(mix(mix(8, code), a0), count.to_u64()), mix2(mix2(mix2(0x108, code), a1), count.to_u64()))
+			mix128_u64(mix128(mix128_u64(seed128(8), code), a0, a1), count.to_u64())
 		}
 		Resize(mode, a, to) => {
 			code = match mode {
@@ -229,13 +242,12 @@ Term := [
 				Wrap => 1
 			}
 			(a0, a1) = fingerprint128(a)
-			(mix(mix(mix(9, code), a0), to.to_u64()), mix2(mix2(mix2(0x109, code), a1), to.to_u64()))
+			mix128_u64(mix128(mix128_u64(seed128(9), code), a0, a1), to.to_u64())
 		}
 		Overflows(op, a, b) => {
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			c = three(op)
-			(mix(mix(mix(10, c), a0), b0), mix2(mix2(mix2(0x10A, c), a1), b1))
+			mix128(mix128(mix128_u64(seed128(10), three(op)), a0, a1), b0, b1)
 		}
 		Compare(op, a, b) => {
 			code = match op {
@@ -245,19 +257,17 @@ Term := [
 			}
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			(mix(mix(mix(11, code), a0), b0), mix2(mix2(mix2(0x10B, code), a1), b1))
+			mix128(mix128(mix128_u64(seed128(11), code), a0, a1), b0, b1)
 		}
 		Signed(op, a, b) => {
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			c = three(op)
-			(mix(mix(mix(12, c), a0), b0), mix2(mix2(mix2(0x10C, c), a1), b1))
+			mix128(mix128(mix128_u64(seed128(12), three(op)), a0, a1), b0, b1)
 		}
 		SignedOverflows(op, a, b) => {
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			c = three(op)
-			(mix(mix(mix(13, c), a0), b0), mix2(mix2(mix2(0x10D, c), a1), b1))
+			mix128(mix128(mix128_u64(seed128(13), three(op)), a0, a1), b0, b1)
 		}
 		SignedCompare(op, a, b) => {
 			code = match op {
@@ -266,57 +276,57 @@ Term := [
 			}
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			(mix(mix(mix(14, code), a0), b0), mix2(mix2(mix2(0x10E, code), a1), b1))
+			mix128(mix128(mix128_u64(seed128(14), code), a0, a1), b0, b1)
 		}
 		SignedResize(a, to) => {
 			(a0, a1) = fingerprint128(a)
-			(mix(mix(15, a0), to.to_u64()), mix2(mix2(0x10F, a1), to.to_u64()))
+			mix128_u64(mix128(seed128(15), a0, a1), to.to_u64())
 		}
 		Not(a) => {
 			(a0, a1) = fingerprint128(a)
-			(mix(16, a0), mix2(0x110, a1))
+			mix128(seed128(16), a0, a1)
 		}
-		All(items) => fingerprints128((mix(17, items.len()), mix2(0x111, items.len())), items)
-		Any(items) => fingerprints128((mix(18, items.len()), mix2(0x112, items.len())), items)
+		All(items) => fingerprints128(mix128_u64(seed128(17), items.len()), items)
+		Any(items) => fingerprints128(mix128_u64(seed128(18), items.len()), items)
 		Implies(a, b) => {
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			(mix(mix(19, a0), b0), mix2(mix2(0x113, a1), b1))
+			mix128(mix128(seed128(19), a0, a1), b0, b1)
 		}
 		Same(a, b) => {
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			(mix(mix(20, a0), b0), mix2(mix2(0x114, a1), b1))
+			mix128(mix128(seed128(20), a0, a1), b0, b1)
 		}
 		Choose(c, a, b) => {
 			(c0, c1) = fingerprint128(c)
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			(mix(mix(mix(21, c0), a0), b0), mix2(mix2(mix2(0x115, c1), a1), b1))
+			mix128(mix128(mix128(seed128(21), c0, c1), a0, a1), b0, b1)
 		}
 		Shared(key, _) => key
 		Given(defs, body) => {
-			(d0, d1) = fingerprints128((mix(22, defs.len()), mix2(0x116, defs.len())), defs)
+			d = fingerprints128(mix128_u64(seed128(22), defs.len()), defs)
 			(b0, b1) = fingerprint128(body)
-			(mix(d0, b0), mix2(d1, b1))
+			mix128(d, b0, b1)
 		}
-		Ref(index) => (mix(23, index), mix2(0x117, index))
+		Ref(index) => mix128_u64(seed128(23), index)
 		Select(items, idx) => {
-			(s0, s1) = fingerprints128((mix(24, items.len()), mix2(0x118, items.len())), items)
+			s = fingerprints128(mix128_u64(seed128(24), items.len()), items)
 			(i0, i1) = fingerprint128(idx)
-			mix128((s0, s1), i0, i1)
+			mix128(s, i0, i1)
 		}
 		SelectOr(items, idx, fallback) => {
-			(s0, s1) = fingerprints128((mix(25, items.len()), mix2(0x119, items.len())), items)
+			s = fingerprints128(mix128_u64(seed128(25), items.len()), items)
 			(i0, i1) = fingerprint128(idx)
 			(f0, f1) = fingerprint128(fallback)
-			mix128(mix128((s0, s1), i0, i1), f0, f1)
+			mix128(mix128(s, i0, i1), f0, f1)
 		}
 		Update(items, idx, val, slot) => {
-			(s0, s1) = fingerprints128((mix(26, items.len()), mix2(0x11A, items.len())), items)
+			s = fingerprints128(mix128_u64(seed128(26), items.len()), items)
 			(i0, i1) = fingerprint128(idx)
 			(v0, v1) = fingerprint128(val)
-			mix128(mix128(mix128((s0, s1), i0, i1), v0, v1), slot, slot)
+			mix128_u64(mix128(mix128(s, i0, i1), v0, v1), slot)
 		}
 		ShiftBy(dir, a, count) => {
 			code = match dir {
@@ -327,16 +337,16 @@ Term := [
 			}
 			(a0, a1) = fingerprint128(a)
 			(c0, c1) = fingerprint128(count)
-			(mix(mix(mix(27, code), a0), c0), mix2(mix2(mix2(0x11B, code), a1), c1))
+			mix128(mix128(mix128_u64(seed128(27), code), a0, a1), c0, c1)
 		}
 		Bits(a, lo, hi) => {
 			(a0, a1) = fingerprint128(a)
-			(mix(mix(mix(28, a0), lo.to_u64()), hi.to_u64()), mix2(mix2(mix2(0x11C, a1), lo.to_u64()), hi.to_u64()))
+			mix128_u64(mix128_u64(mix128(seed128(28), a0, a1), lo.to_u64()), hi.to_u64())
 		}
 		Concat(hi, lo) => {
 			(h0, h1) = fingerprint128(hi)
 			(l0, l1) = fingerprint128(lo)
-			(mix(mix(29, h0), l0), mix2(mix2(0x11D, h1), l1))
+			mix128(mix128(seed128(29), h0, h1), l0, l1)
 		}
 		BitCount(op, a) => {
 			code = match op {
@@ -345,7 +355,7 @@ Term := [
 				Popcount => 2
 			}
 			(a0, a1) = fingerprint128(a)
-			(mix(mix(30, code), a0), mix2(mix2(0x11E, code), a1))
+			mix128(mix128_u64(seed128(30), code), a0, a1)
 		}
 		SignedDiv(op, a, b) => {
 			code = match op {
@@ -354,7 +364,7 @@ Term := [
 			}
 			(a0, a1) = fingerprint128(a)
 			(b0, b1) = fingerprint128(b)
-			(mix(mix(mix(31, code), a0), b0), mix2(mix2(mix2(0x11F, code), a1), b1))
+			mix128(mix128(mix128_u64(seed128(31), code), a0, a1), b0, b1)
 		}
 	}
 
@@ -373,15 +383,13 @@ Term := [
 	}
 
 	fingerprints128 : (U64, U64), List(Term) -> (U64, U64)
-	fingerprints128 = |(seed0, seed1), items| {
-		var $o0 = seed0
-		var $o1 = seed1
+	fingerprints128 = |seed, items| {
+		var $acc = seed
 		for item in items {
 			(i0, i1) = fingerprint128(item)
-			$o0 = mix($o0, i0)
-			$o1 = mix2($o1, i1)
+			$acc = mix128($acc, i0, i1)
 		}
-		($o0, $o1)
+		$acc
 	}
 
 	## Mark a term to be worked out once. See `Shared`.
@@ -410,15 +418,232 @@ Term := [
 		}
 	}
 
-	## The shared terms met so far, keyed by `(scope_id, fingerprint128)`, and
-	## their definitions in single-scope topological order.
+	## The shared terms met so far, bucketed by `(scope_id, fingerprint128)`,
+	## and their definitions in single-scope topological order.
 	Lifting : {
-		seen : Dict((U64, (U64, U64)), U64),
+		seen : Dict((U64, (U64, U64)), List(U64)),
 		defs : List(Term),
 		def_scope : List(U64),
+		def_fp : List([SharedFp((U64, U64)), LocalFp]),
 		scope_id : U64,
 		next_scope : U64,
 		local_to_flat : List(U64),
+	}
+
+	## Bounded structural check of an unlifted `Shared` body against a lifted
+	## definition (`defs[cand_idx]`), resolving `Ref` via `local_to_flat` and
+	## bounding recursive `Shared`->`Ref` checks to prevent DAG blowup.
+	matches_lifted : { raw : Term, lifted : Term, state : Lifting, budget : U64, shared_depth : U64 } -> [Matched(U64), Mismatched]
+	matches_lifted = |{ raw, lifted, state, budget, shared_depth }| {
+		if budget == 0 {
+			return Mismatched
+		}
+		rem = budget - 1
+		match_one = |a, b, b0| matches_lifted({ raw: a, lifted: b, state, budget: b0, shared_depth })
+		match_two = |a1, b1, a2, b2, b0| match match_one(a1, b1, b0) {
+			Matched(b_next) => match_one(a2, b2, b_next)
+			Mismatched => Mismatched
+		}
+		match_list = |xs, ys, b0| if xs.len() != ys.len() {
+			Mismatched
+		} else {
+			var $rem = b0
+			var $i = 0.U64
+			while $i < xs.len() {
+				match (xs.get($i), ys.get($i)) {
+					(Ok(x), Ok(y)) => match match_one(x, y, $rem) {
+						Matched(b_next) => {
+							$rem = b_next
+						}
+						Mismatched => return Mismatched
+					}
+					_ => return Mismatched
+				}
+				$i = $i + 1
+			}
+			Matched($rem)
+		}
+		match (raw, lifted) {
+			(Lit(a), Lit(b)) => if a == b {
+				Matched(rem)
+			} else {
+				Mismatched
+			}
+			(Const(av, aw), Const(bv, bw)) => if av == bv and aw == bw {
+				Matched(rem)
+			} else {
+				Mismatched
+			}
+			(Var(ai, aw), Var(bi, bw)) => if ai == bi and aw == bw {
+				Matched(rem)
+			} else {
+				Mismatched
+			}
+			(Flag(a), Flag(b)) => if a == b {
+				Matched(rem)
+			} else {
+				Mismatched
+			}
+			(Truth(a), Truth(b)) => if a == b {
+				Matched(rem)
+			} else {
+				Mismatched
+			}
+			(Arith(ao, a1, a2), Arith(bo, b1, b2)) => if ao == bo {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(BitNot(a), BitNot(b)) => match_one(a, b, rem)
+			(Shift(ad, a, ac), Shift(bd, b, bc)) => if ad == bd and ac == bc {
+				match_one(a, b, rem)
+			} else {
+				Mismatched
+			}
+			(Resize(am, a, at), Resize(bm, b, bt)) => if am == bm and at == bt {
+				match_one(a, b, rem)
+			} else {
+				Mismatched
+			}
+			(Overflows(ao, a1, a2), Overflows(bo, b1, b2)) => if ao == bo {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(Compare(ao, a1, a2), Compare(bo, b1, b2)) => if ao == bo {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(Signed(ao, a1, a2), Signed(bo, b1, b2)) => if ao == bo {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(SignedOverflows(ao, a1, a2), SignedOverflows(bo, b1, b2)) => if ao == bo {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(SignedCompare(ao, a1, a2), SignedCompare(bo, b1, b2)) => if ao == bo {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(SignedResize(a, at), SignedResize(b, bt)) => if at == bt {
+				match_one(a, b, rem)
+			} else {
+				Mismatched
+			}
+			(Not(a), Not(b)) => match_one(a, b, rem)
+			(All(xs), All(ys)) => match_list(xs, ys, rem)
+			(Any(xs), Any(ys)) => match_list(xs, ys, rem)
+			(Implies(a1, a2), Implies(b1, b2)) => match_two(a1, b1, a2, b2, rem)
+			(Same(a1, a2), Same(b1, b2)) => match_two(a1, b1, a2, b2, rem)
+			(Choose(ac, a1, a2), Choose(bc, b1, b2)) => match match_one(ac, bc, rem) {
+				Matched(b1_rem) => match_two(a1, b1, a2, b2, b1_rem)
+				Mismatched => Mismatched
+			}
+			(Select(xs, ai), Select(ys, bi)) => match match_list(xs, ys, rem) {
+				Matched(b1_rem) => match_one(ai, bi, b1_rem)
+				Mismatched => Mismatched
+			}
+			(SelectOr(xs, ai, af), SelectOr(ys, bi, bf)) => match match_list(xs, ys, rem) {
+				Matched(b1_rem) => match_two(ai, bi, af, bf, b1_rem)
+				Mismatched => Mismatched
+			}
+			(Update(xs, ai, av, aslot), Update(ys, bi, bv, bslot)) => if aslot == bslot {
+				match match_list(xs, ys, rem) {
+					Matched(b1_rem) => match_two(ai, bi, av, bv, b1_rem)
+					Mismatched => Mismatched
+				}
+			} else {
+				Mismatched
+			}
+			(ShiftBy(ad, a1, a2), ShiftBy(bd, b1, b2)) => if ad == bd {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(Bits(a, alo, ahi), Bits(b, blo, bhi)) => if alo == blo and ahi == bhi {
+				match_one(a, b, rem)
+			} else {
+				Mismatched
+			}
+			(Concat(a1, a2), Concat(b1, b2)) => match_two(a1, b1, a2, b2, rem)
+			(BitCount(ao, a), BitCount(bo, b)) => if ao == bo {
+				match_one(a, b, rem)
+			} else {
+				Mismatched
+			}
+			(SignedDiv(ao, a1, a2), SignedDiv(bo, b1, b2)) => if ao == bo {
+				match_two(a1, b1, a2, b2, rem)
+			} else {
+				Mismatched
+			}
+			(Ref(local_idx), Ref(flat_idx)) => {
+				resolved = state.local_to_flat.get(local_idx) ?? U64.highest
+				if resolved == flat_idx {
+					Matched(rem)
+				} else {
+					Mismatched
+				}
+			}
+			(Shared(child_key, child_inner), Ref(ref_idx)) => {
+				scope_ok = state.def_scope.get(ref_idx) == Ok(0)
+					or (state.scope_id != 0 and state.def_scope.get(ref_idx) == Ok(state.scope_id))
+				fp_ok = state.def_fp.get(ref_idx) == Ok(SharedFp(child_key))
+				if !(scope_ok and fp_ok) {
+					Mismatched
+				} else if shared_depth == 0 {
+					Matched(rem)
+				} else {
+					match state.defs.get(ref_idx) {
+						Ok(ref_def) => matches_lifted({ raw: child_inner, lifted: ref_def, state, budget: rem, shared_depth: shared_depth - 1 })
+						Err(_) => Mismatched
+					}
+				}
+			}
+			(Shared(_, child_inner), other_lifted) =>
+				matches_lifted({ raw: child_inner, lifted: other_lifted, state, budget: rem, shared_depth })
+			_ => Mismatched
+		}
+	}
+
+	lookup_bucket : Term, List(U64), Lifting -> [Hit(U64), Miss]
+	lookup_bucket = |inner, bucket, state| {
+		for cand_idx in bucket {
+			match state.defs.get(cand_idx) {
+				Ok(cand_def) => match matches_lifted({ raw: inner, lifted: cand_def, state, budget: 64, shared_depth: 1 }) {
+					Matched(_) => return Hit(cand_idx)
+					Mismatched => {}
+				}
+				Err(_) => {}
+			}
+		}
+		Miss
+	}
+
+	lookup_seen : Term, (U64, U64), Lifting -> [Hit(U64), Miss]
+	lookup_seen = |inner, key, state| {
+		match lookup_bucket(inner, state.seen.get((state.scope_id, key)) ?? [], state) {
+			Hit(idx) => Hit(idx)
+			Miss => if state.scope_id != 0 {
+				lookup_bucket(inner, state.seen.get((0, key)) ?? [], state)
+			} else {
+				Miss
+			}
+		}
+	}
+
+	lookup_exact_bucket : Term, List(U64), List(Term) -> [Hit(U64), Miss]
+	lookup_exact_bucket = |lifted_inner, bucket, defs| {
+		for cand_idx in bucket {
+			if defs.get(cand_idx) == Ok(lifted_inner) {
+				return Hit(cand_idx)
+			}
+		}
+		Miss
 	}
 
 	## Does an elaborated/lifted subterm reference any definition bound in `scope_id`?
@@ -576,15 +801,9 @@ Term := [
 			(a1, b1, after) = lift2(a, b, state)
 			(SignedDiv(op, a1, b1), after)
 		}
-		Shared(key, inner) => match state.seen.get((state.scope_id, key)) {
-			Ok(index) => (Ref(index), state)
-			Err(_) => {
-				if state.scope_id != 0 {
-					match state.seen.get((0, key)) {
-						Ok(index) => return (Ref(index), state)
-						Err(_) => {}
-					}
-				}
+		Shared(key, inner) => match lookup_seen(inner, key, state) {
+			Hit(index) => (Ref(index), state)
+			Miss => {
 				(inner1, after) = lift(inner, state)
 				if literal_only(inner1) {
 					(inner1, after)
@@ -594,14 +813,21 @@ Term := [
 					} else {
 						0
 					}
-					index = after.defs.len()
-					next_state = {
-						..after,
-						seen: after.seen.insert((entry_scope, key), index),
-						defs: after.defs.append(inner1),
-						def_scope: after.def_scope.append(entry_scope),
+					bucket = after.seen.get((entry_scope, key)) ?? []
+					match lookup_exact_bucket(inner1, bucket, after.defs) {
+						Hit(existing) => (Ref(existing), after)
+						Miss => {
+							index = after.defs.len()
+							next_state = {
+								..after,
+								seen: after.seen.insert((entry_scope, key), bucket.append(index)),
+								defs: after.defs.append(inner1),
+								def_scope: after.def_scope.append(entry_scope),
+								def_fp: after.def_fp.append(SharedFp(key)),
+							}
+							(Ref(index), next_state)
+						}
 					}
-					(Ref(index), next_state)
 				}
 			}
 		}
@@ -617,6 +843,7 @@ Term := [
 					..after_def,
 					defs: after_def.defs.append(def1),
 					def_scope: after_def.def_scope.append(my_scope),
+					def_fp: after_def.def_fp.append(LocalFp),
 					local_to_flat: after_def.local_to_flat.append(flat_idx),
 				}
 			}
@@ -653,6 +880,7 @@ Term := [
 	literal_only : Term -> Bool
 	literal_only = |term| match term {
 		Lit(_) => Bool.True
+		Shared(_, inner) => literal_only(inner)
 		Arith(_, a, b) => literal_only(a) and literal_only(b)
 		BitNot(a) => literal_only(a)
 		Shift(_, a, _) => literal_only(a)
@@ -679,7 +907,7 @@ Term := [
 	## around the whole term; a term without any comes back without one.
 	elaborate : Term -> Try(Term, Fault)
 	elaborate = |term| {
-		(lifted, state) = lift(term, { seen: Dict.empty(), defs: [], def_scope: [], scope_id: 0, next_scope: 1, local_to_flat: [] })
+		(lifted, state) = lift(term, { seen: Dict.empty(), defs: [], def_scope: [], def_fp: [], scope_id: 0, next_scope: 1, local_to_flat: [] })
 		if state.defs.is_empty() {
 			(out, width) = infer(lifted, [])?
 			match width {
@@ -1983,4 +2211,81 @@ expect {
 		and Term.eval(SignedDiv(Rem, Const(128, 8), Const(255, 8)), []) == Err(Overflow)
 		and Term.eval(SignedDiv(Div, Const(1, 8), Const(0, 8)), []) == Err(DivByZero)
 		and Term.eval(SignedDiv(Div, Const(1, 1), Const(1, 1)), []) == Err(Overflow)
+}
+
+## `literal_only` unwraps `Shared` so shared literals stay width-polymorphic.
+expect {
+	shared_lit = Term.shared(Lit(7))
+	nested_lit = Term.shared(Arith(Plus, shared_lit, Lit(2)))
+	shared_var = Term.shared(Arith(Plus, Var(0, 8), Lit(1)))
+	Term.literal_only(shared_lit)
+		and Term.literal_only(nested_lit)
+		and !Term.literal_only(shared_var)
+		and Term.elaborate(All([Compare(Eq, Var(0, 8), nested_lit), Compare(Eq, Var(1, 16), nested_lit)]))
+			== Ok(All([Compare(Eq, Var(0, 8), Arith(Plus, Const(7, 8), Const(2, 8))), Compare(Eq, Var(1, 16), Arith(Plus, Const(7, 16), Const(2, 16)))]))
+}
+
+## `mix` and `mix2` avoid a zero fixed point at `seed == value`, and `fingerprint128` cross-diffuses both lanes.
+expect {
+	no_zero_fp = Term.mix(0, 0) != 0
+		and Term.mix(42, 42) != 0
+		and Term.mix(42, 42) != Term.mix(43, 43)
+		and Term.mix2(0, 0) != 0
+		and Term.mix2(42, 42) != 0
+	s_base = Term.Shared((0x1111, 0x2222), Var(0, 8))
+	s_lane0 = Term.Shared((0x1112, 0x2222), Var(0, 8))
+	s_lane1 = Term.Shared((0x1111, 0x2223), Var(0, 8))
+	(b0, b1) = Term.fingerprint128(BitNot(s_base))
+	(l0_a, l0_b) = Term.fingerprint128(BitNot(s_lane0))
+	(l1_a, l1_b) = Term.fingerprint128(BitNot(s_lane1))
+	no_zero_fp and l0_a != b0 and l0_b != b1 and l1_a != b0 and l1_b != b1
+}
+
+## `Term.lift` shares a 200-step deep `Shared` DAG linearly without exponential blowup.
+expect {
+	var $cur = Term.Var(0, 8)
+	var $i = 0.U64
+	while $i < 200 {
+		$cur = Term.shared(Arith(PlusWrap, $cur, $cur))
+		$i = $i + 1
+	}
+	match Term.elaborate(Compare(Eq, $cur, Const(0, 8))) {
+		Ok(Given(defs, Compare(Eq, Ref(last), Const(0, 8)))) => defs.len() == 200 and last == 199
+		_ => Bool.False
+	}
+}
+
+## Distinct expressions with identical forced 128-bit fingerprints never alias, while identical ones still share.
+expect {
+	colliding_key = (0xDEAD_BEEF, 0xCAFE_BABE)
+	a = Term.Shared(colliding_key, Arith(PlusWrap, Var(0, 8), Const(1, 8)))
+	b = Term.Shared(colliding_key, Arith(PlusWrap, Var(0, 8), Const(2, 8)))
+	top_claim = All([Compare(Eq, a, a), Compare(Eq, b, b), Compare(Eq, a, b)])
+	top_ok = match Term.elaborate(top_claim) {
+		Ok(Given(defs, All([Compare(Eq, Ref(a1), Ref(a2)), Compare(Eq, Ref(b1), Ref(b2)), Compare(Eq, Ref(a3), Ref(b3))]))) =>
+			defs.len() == 2
+				and a1 == a2
+				and a1 == a3
+				and b1 == b2
+				and b1 == b3
+				and a1 != b1
+				and Term.holds(Given(defs, Compare(Eq, Ref(a1), Ref(b1))), [10]) == Ok(Bool.False)
+		_ => Bool.False
+	}
+
+	child_key = (0x1234, 0x5678)
+	parent_key = (0x9ABC, 0xDEF0)
+	c1 = Term.Shared(child_key, Arith(PlusWrap, Var(0, 8), Const(1, 8)))
+	c2 = Term.Shared(child_key, Arith(PlusWrap, Var(1, 8), Const(1, 8)))
+	p1 = Term.Shared(parent_key, Arith(PlusWrap, c1, Const(10, 8)))
+	p2 = Term.Shared(parent_key, Arith(PlusWrap, c2, Const(10, 8)))
+	nested_ok = match Term.elaborate(Compare(Eq, p1, p2)) {
+		Ok(Given(defs, Compare(Eq, Ref(r1), Ref(r2)))) =>
+			defs.len() == 4
+				and r1 != r2
+				and Term.holds(Given(defs, Compare(Eq, Ref(r1), Ref(r2))), [1, 2]) == Ok(Bool.False)
+		_ => Bool.False
+	}
+
+	top_ok and nested_ok
 }

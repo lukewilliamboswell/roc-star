@@ -103,6 +103,19 @@ Target := [
 	## Prefer the constructors in `Model` and `Solve`.
 	new_verification : { name : Str, kind : [ModelExplore, Solve], run! : () => U8 } -> Target
 	new_verification = |inner| {
+		run_unit! = inner.run!
+		new_verification_with({
+			name: inner.name,
+			kind: inner.kind,
+			run!: |_flags| run_unit!(),
+		})
+	}
+
+	## Construct a verification target whose callback receives the runner's
+	## verification flags byte buffer (e.g. from `--certify`).
+	## Prefer the constructors in `Model` and `Solve`.
+	new_verification_with : { name : Str, kind : [ModelExplore, Solve], run! : List(U8) => U8 } -> Target
+	new_verification_with = |inner| {
 		label = inner.name
 		purpose : Target.Kind
 		purpose = match inner.kind {
@@ -113,7 +126,7 @@ Target := [
 			name: label,
 			kind: purpose,
 			paired_target_name: "",
-			run!: |_| (inner.run!)(),
+			run!: inner.run!,
 			show: |_| label,
 			example_count: || 0,
 			example: |_| crash "a verification target has no input examples",
@@ -125,6 +138,14 @@ Target := [
 			mutant_target: |_| crash "only mutant targets declare mutant subtargets",
 			mutant_seconds: || 0,
 		})
+	}
+
+	## Decode the suite-level DRUP certification flag passed into a
+	## verification target's `run!` buffer (`[1, ..]` forces certification).
+	verification_certify : List(U8) -> [Forced, Default]
+	verification_certify = |flags| match flags {
+		[1, ..] => Forced
+		_ => Default
 	}
 
 	## Configuration for [`new_mutants`](#Target.new_mutants).
@@ -401,3 +422,36 @@ Target := [
 
 no_plan : Target.Plan
 no_plan = { cases: [], max_growth: Unlimited, measure: Case }
+
+## `Target.verification_certify` decodes leading byte `1` as `Forced` and all
+## other buffers as `Default`.
+expect {
+	actual =
+		\\empty: ${Str.inspect(Target.verification_certify([]))}
+		\\zero: ${Str.inspect(Target.verification_certify([0]))}
+		\\one: ${Str.inspect(Target.verification_certify([1]))}
+		\\one_trailing: ${Str.inspect(Target.verification_certify([1, 0, 2]))}
+		\\two: ${Str.inspect(Target.verification_certify([2]))}
+
+	expected =
+		\\empty: Default
+		\\zero: Default
+		\\one: Forced
+		\\one_trailing: Forced
+		\\two: Default
+
+	actual == expected
+}
+
+## `Target.new_verification_with` preserves name, kind, and single-target count.
+expect {
+	t = Target.new_verification_with({
+		name: "solve-flags",
+		kind: Solve,
+		run!: |flags| match Target.verification_certify(flags) {
+			Forced => 1
+			Default => 0
+		},
+	})
+	t.name() == "solve-flags" and t.kind() == Solve and t.count() == 1
+}

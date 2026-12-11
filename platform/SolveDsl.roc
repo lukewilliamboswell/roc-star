@@ -1275,7 +1275,11 @@ SolveDsl := [].{
 					return Err(fmt_err(span, "list literal is not valid in '=='"))
 				}
 				if sa == Flag and sb == Flag {
-					Ok((Expr.(Logic(Iff, a1, b1, span)), Flag))
+					match (is_unparen_ord_chain(raw_a), is_unparen_ord_chain(raw_b)) {
+						(Ok(_), Ok(_)) =>
+							Err(fmt_err(span, "ambiguous '==' between unparenthesized comparisons; add parentheses or use '<=>'"))
+						_ => Ok((Expr.(Logic(Iff, a1, b1, span)), Flag))
+					}
 				} else if sa == Num and sb == Num {
 					Ok((Expr.(CmpChain([a1, b1], [Eq], span)), Flag))
 				} else {
@@ -1293,6 +1297,7 @@ SolveDsl := [].{
 				var $flat_exprs = []
 				var $flat_ops = []
 				var $idx = 0.U64
+				var $prev_was_ord = Bool.False
 				for raw_item in items {
 					(r, s) = resolve(raw_item, env)?
 					if s == NumList {
@@ -1303,11 +1308,16 @@ SolveDsl := [].{
 					}
 					if s == Num {
 						$flat_exprs = $flat_exprs.append(r)
+						$prev_was_ord = Bool.False
 					} else {
 						match (is_unparen_ord_chain(raw_item), r) {
 							(Ok(_), CmpChain(sub_e, sub_ops, _)) => {
+								if $prev_was_ord {
+									return Err(fmt_err(span, "ambiguous '==' between unparenthesized comparisons; add parentheses or use '<=>'"))
+								}
 								$flat_exprs = $flat_exprs.concat(sub_e)
 								$flat_ops = $flat_ops.concat(sub_ops)
+								$prev_was_ord = Bool.True
 							}
 							_ => return Err(fmt_err(span, "cannot chain '==' on Claim; use parentheses or 'and'"))
 						}
@@ -1629,8 +1639,8 @@ SolveDsl := [].{
 
 # -- Internal `SolveDsl` AST / precedence / `Given` / `literal_only` tests ----
 
-# Precedence: `not a < b` parses as `not (a < b)`, `H => A <=> B` as `H => (A <=> B)`,
-# `a < b == true` as `(a < b) == true`, and `=>` is right-associative.
+## Precedence: `not a < b` parses as `not (a < b)`, `H => A <=> B` as `H => (A <=> B)`,
+## `a < b == true` as `(a < b) == true`, and `=>` is right-associative.
 expect {
 	x = Term.Var(0, 8)
 	y = Term.Var(1, 8)
@@ -1645,8 +1655,8 @@ expect {
 		and c4 == Ok(Implies(Compare(Lt, x, y), Implies(Compare(Lt, y, z), Compare(Eq, z, Lit(0)))))
 }
 
-# `let` with `Term.literal_only` stays inlined across distinct widths;
-# non-literal `let` used >= 2 times lowers to `Term.Given` + `Term.Ref`.
+## `let` with `Term.literal_only` stays inlined across distinct widths (including `Shared` literals);
+## non-literal `let` used >= 2 times lowers to `Term.Given` + `Term.Ref`.
 expect {
 	u8 = Term.Var(0, 8)
 	u16 = Term.Var(1, 16)
@@ -1658,6 +1668,13 @@ expect {
 		}
 		Err(_) => Bool.False
 	}
+	shared_lit_ok = match SolveDsl.compile_claim(["let c = ", "\n", " == c and ", " == c"]) {
+		Ok(ast) => {
+			term = SolveDsl.eval_claim(ast, [Term.shared(Lit(5)), u8, u16])
+			Term.elaborate(term) == Ok(All([Compare(Eq, u8, Const(5, 8)), Compare(Eq, u16, Const(5, 16))]))
+		}
+		Err(_) => Bool.False
+	}
 	given_ok = match SolveDsl.compile_claim(["let s = plus_wrap(", ", 1)\nlet t = s + s\nt == 0"]) {
 		Ok(ast) => {
 			term = SolveDsl.eval_claim(ast, [u8])
@@ -1665,10 +1682,10 @@ expect {
 		}
 		Err(_) => Bool.False
 	}
-	flex_ok and given_ok
+	flex_ok and shared_lit_ok and given_ok
 }
 
-# `a == b <= c` and `a <= b == c` chain into `All` with shared middle operand.
+## `a == b <= c` and `a <= b == c` chain into `All` with shared middle operand.
 expect {
 	x = Term.Var(0, 8)
 	y = Term.Var(1, 8)
@@ -1676,7 +1693,37 @@ expect {
 	mid == Ok(Given([Arith(Plus, x, Lit(1))], All([Compare(Eq, x, Ref(0)), Compare(Lte, Ref(0), y)])))
 }
 
-# Compile-time rejections for Round-3 rules.
+## Unparenthesized `a < b == c < d` is rejected, while parenthesized/iff forms and mixed chains work.
+expect {
+	a = Term.Var(0, 8)
+	b = Term.Var(1, 8)
+	c = Term.Var(2, 8)
+	d = Term.Var(3, 8)
+	rejected_pair = match SolveDsl.compile_claim(["", " < ", " == ", " < ", ""]) {
+		Err(msg) => msg.contains("parentheses") and msg.contains("<=>")
+		Ok(_) => Bool.False
+	}
+	rejected_chain = match SolveDsl.compile_claim(["", " < ", " == ", " < ", " == ", ""]) {
+		Err(msg) => msg.contains("parentheses") and msg.contains("<=>")
+		Ok(_) => Bool.False
+	}
+	paren_eq = SolveDsl.compile_claim(["(", " < ", ") == (", " < ", ")"])
+		.map_ok(|ast| SolveDsl.eval_claim(ast, [a, b, c, d]))
+	paren_iff = SolveDsl.compile_claim(["(", " < ", ") <=> (", " < ", ")"])
+		.map_ok(|ast| SolveDsl.eval_claim(ast, [a, b, c, d]))
+	lt_then_eq = SolveDsl.compile_claim(["", " < ", " == ", ""])
+		.map_ok(|ast| SolveDsl.eval_claim(ast, [a, b, c]))
+	eq_then_lt = SolveDsl.compile_claim(["", " == ", " < ", ""])
+		.map_ok(|ast| SolveDsl.eval_claim(ast, [a, b, c]))
+	rejected_pair
+		and rejected_chain
+		and paren_eq == Ok(Same(Compare(Lt, a, b), Compare(Lt, c, d)))
+		and paren_iff == Ok(Same(Compare(Lt, a, b), Compare(Lt, c, d)))
+		and lt_then_eq == Ok(All([Compare(Lt, a, b), Compare(Eq, b, c)]))
+		and eq_then_lt == Ok(All([Compare(Eq, a, b), Compare(Lt, b, c)]))
+}
+
+## Compile-time rejections for Round-3 rules.
 expect {
 	is_err = |res| match res {
 		Err(_) => Bool.True
