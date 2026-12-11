@@ -231,4 +231,50 @@ theorem ordered_minimal {xs tail kept : List A}
       rw [eq]
 
 end Cores
+
+/-- A total bridge is checked by quantifying over both sets of raw inputs.
+Instantiate the target input at the proposed witness, even when decoding
+the target is many-to-one. -/
+theorem raw_bridge {src : A → Prop} {valid : B → Prop} {link : A → C → Prop}
+    {post : C → Prop} (decode : B → C) (w : A → B)
+    (bounds : ∀ a, src a → valid (w a))
+    (coverage : ∀ a b, src a → valid b → b = w a → link a (decode b))
+    (checked : ∀ a b, src a → valid b → link a (decode b) → post (decode b)) :
+    ∀ a, src a → ∃ b, valid b ∧ link a (decode b) ∧ post (decode b) :=
+  bridge_total (link := fun a b => link a (decode b))
+    (fun a ha => ⟨w a, bounds a ha, coverage a _ ha (bounds a ha) rfl⟩) checked
+
+/-- An exhausted finite search establishes safety when every successor
+has a stored representative and every observed key hit preserves identity.
+No claim is made about a depth frontier left open. -/
+theorem exhausted {init seen safe : S → Prop} {edge : S → S → Prop} (key : S → A)
+    (start : ∀ s, init s → seen s)
+    (closed : ∀ s t, seen s → edge s t → ∃ u, seen u ∧ key u = key t)
+    (hits : ∀ s t u, seen s → edge s t → seen u → key u = key t → u = t)
+    (checked : ∀ s, seen s → safe s) {t} (r : Reach init edge t) : safe t := by
+  apply checked
+  induction r with
+  | start h => exact start _ h
+  | @next s t _ e ih =>
+    obtain ⟨u, su, eq⟩ := closed s t ih e
+    exact hits s t u ih e su eq ▸ su
+
+/-- A commuting diamond lets an adjacent pair swap before any common
+suffix. This local fact assumes the two events remain enabled in either
+order. It makes no assertion about intermediate labels or fairness. -/
+def runTrace (step : S → E → Option S) (s : S) : List E → Option S
+  | [] => some s
+  | e :: rest => (step s e).bind fun t => runTrace step t rest
+
+theorem swap_pair (step : S → E → Option S) {s left right : S} {a b : E}
+    (first : step s a = some left) (second : step s b = some right)
+    (preserved : ∃ t, step left b = some t)
+    (commute : step left b = step right a) (suffix : List E) :
+    ∃ t, step right a = some t ∧
+      runTrace step s (a :: b :: suffix) = runTrace step t suffix ∧
+      runTrace step s (b :: a :: suffix) = runTrace step t suffix := by
+  obtain ⟨t, h⟩ := preserved
+  have other := commute.symm.trans h
+  exact ⟨t, other, by simp [runTrace, first, h], by simp [runTrace, second, other]⟩
+
 end RocStar
