@@ -1,20 +1,15 @@
 [#model-a-component-and-check-it]
 = Model a component and check it
 
-Stateful sub-systems — a queue, a cache, an index, a protocol handler, or a
-workflow — fail in ways single-call tests and golden tables rarely catch. A bug
-may stay invisible on every individual operation and appear only after a
-particular sequence of actions (push, push, pop; insert, overwrite, remove a
-missing key), when internal state drifts out of step with what callers expect.
+Stateful sub-systems (a queue, a cache, an index, a protocol handler, or a
+workflow) fail in ways single-call tests rarely catch. A bug may stay invisible
+on every individual operation and appear only after a particular sequence of
+actions (push, push, pop; insert, overwrite, remove a missing key), when
+internal state drifts out of step with what callers expect.
 
-You do not need to model an entire application to catch these bugs. Peel out a
-pure stateful sub-system and describe it once with the `Model` module as a
-*state machine* with rules. That one description works at every stage of
-development — before writing the implementation to shake out design flaws,
-during development to check your code against a simple oracle, and afterwards
-to grade existing tests and guard against regressions.
-
-One `Model.Machine` drives four complementary checks:
+Peel out a pure stateful sub-system and describe it once with the `Model`
+module as a *state machine* with rules. One `Model.Machine` drives four
+complementary checks:
 
 [mermaid]
 ....
@@ -43,7 +38,7 @@ In practice, models grow in five small steps as you learn the domain:
 Two runnable examples accompany this chapter. `examples/queueModel.roc` is a
 complete first model in under 60 lines. `examples/indexModel/` models a
 compressed binary radix tree copied unedited from another project, and the
-empirical numbers below come from it. Both are standard applications, so
+numbers below come from it. Both are standard applications, so
 `roc test` runs their searches and `roc build --fuzz` builds their fuzz
 targets:
 
@@ -73,7 +68,7 @@ A `Model.Machine(state, event)` has four fields:
 * `rules`: the correctness properties and coverage goals checked as the machine
   runs.
 
-A dependable pattern for the correctness oracle is a *reference model*: keep an
+A common pattern for the correctness oracle is a *reference model*: keep an
 obviously simple reference (such as a plain `List`) right beside the real
 component inside the same `State` record, apply every event to both, and check
 that they always agree. Before writing the real component, you can model just
@@ -113,7 +108,7 @@ Each rule in `rules` plays a specific role:
   history fields in `State`.
 * *Goals* (`Model.sometimes` and `Model.step_sometimes`), called *cover points*
   in hardware verification, require at least one visited state or transition to
-  satisfy them. Goals guard against a *vacuous pass* — a model that breaks no
+  satisfy them. Goals guard against a *vacuous pass*, where a model breaks no
   invariant only because it never reached the interesting cases.
 * *Deadlock rules* (`Model.at_rest`) name the states where the machine is
   permitted to stop. A state is *at rest* when no event is enabled, or when
@@ -174,11 +169,13 @@ a failure when `blame: EveryRule` is set (`report.blamed`), and `Model.explain`
 to format the result in plain sentences.
 
 A search remembers every state it has visited and drops duplicates. When a
-state type has no hash — such as `ReadyIndex` in `examples/indexModel/` — pass
-a `key` function to `Model.explore` to identify states by a hashable part such
-as the reference list, and pass `verify: EveryStep` so the search checks state
-rules on every transition before deduplicating by key. That way, two different
-implementations sharing the same reference key cannot hide a broken one:
+state type has no hash (such as `ReadyIndex` in `examples/indexModel/`), pass a
+`key` function to `Model.explore` to identify states by a hashable part such as
+the reference list. Whenever `options.key` omits part of the state, pair it
+with `verify: EveryStep` so the search checks state rules on every transition
+before deduplicating by key; otherwise a distinct implementation sharing the
+same key can mask a failure. Because `verify: EveryStep` still does not step
+from the deduplicated state, the rules must pin the omitted state to the key:
 
 [source,roc]
 ----
@@ -198,7 +195,7 @@ state where one part of the system is permanently stuck while something else
 keeps moving.
 
 Suppose a caller cancels an operation by sending a stop message, the stop
-message can be lost, and nothing retries it — while an unrelated network link
+message can be lost, and nothing retries it, while an unrelated network link
 keeps flapping up and down so the machine never comes to rest:
 
 [source,roc]
@@ -234,8 +231,8 @@ ignore `always_reachable`.
 == Grade a test you already have
 
 You do not have to abandon existing tests when you adopt a model. `Model.apply`
-runs any list of events as given — without asking `enabled` whether each event
-belongs to the small world — checks every invariant along the path, and reports
+runs any list of events as given (without asking `enabled` whether each event
+belongs to the small world), checks every invariant along the path, and reports
 which goals the path never reached.
 
 Feed an existing test's event schedule into `Model.apply` to see what that test
@@ -297,9 +294,9 @@ links the exhaustive search and the fuzz campaign together in the report.
 == Scale beyond the small world with fuzz targets
 
 An exhaustive search checks *every* sequence, but only inside the small world
-that `enabled` lists. Once that small world passes, turn the exact same
-`Model.Machine` — with the same reference oracle, invariants, and goals — into
-a fuzz target to test far longer paths and full-width values:
+that `enabled` lists. Once that small world passes, turn the same
+`Model.Machine` (with its reference oracle, invariants, and goals) into a fuzz
+target to test far longer paths and full-width values:
 
 `Model.walk_target`:: Each byte of fuzzer input picks among the events
 `enabled` returns for the current state, so every input is a valid path and no
@@ -336,17 +333,14 @@ are decoded into events matters as much as the oracle. Of 26 one-line bugs
 seeded one at a time into the radix tree in `examples/indexModel/`, one breaks
 forks at bit 32. The six-key search misses it because none of its six keys
 diverge at bit 32. A decoder that generates uniform random 64-bit keys also
-misses it in 60-second campaigns. `IndexPaths.shaped` instead biases generation
-by deriving each new key one bit flip away from a previously named key, so a
-fork at *any* of the 64 bits is only a few bytes away — and every campaign with
-shaped keys finds the bit-32 bug.
+misses it in 60-second campaigns. `IndexPaths.shaped` instead biases generation by deriving each new key one bit
+flip away from a previously named key, so a fork at *any* of the 64 bits is
+only a few bytes away. Every campaign with shaped keys finds the bit-32 bug.
 
 `examples` are purposeful seeds checked on every run and added to the starting
-corpus. Together with biased decoding and a reference model oracle, a handful
-of seeds (like `IndexPaths.tour`) covers far more ground than large tables of
-hand-written golden tests. Use `Model.walk_example` to turn a trace (such as a
-goal witness from `Model.explore`) into an example for a `walk_target`, and
-paste any `Fuzz.saved` declaration printed by `TARGET retain` directly into the
+corpus. Use `Model.walk_example` to turn a trace (such as a goal witness from
+`Model.explore`) into an example for a `walk_target`, and paste any
+`Fuzz.saved` declaration printed by `TARGET retain` directly into the
 `examples` list of any Model target.
 
 [#read-goals-in-the-campaign-report]
@@ -363,7 +357,7 @@ In a large world, a campaign can pass every invariant while leaving goals
 unreached; roc-star then reports the campaign as `inconclusive` rather than
 passed. Decode the radix tree's keys with `IndexPaths.uniform` (random keys
 spread uniformly across 64 bits), and 60-second campaigns break no rule while
-reaching only 28 to 31 of the 73 goals — never testing a fork at bit 39 or
+reaching only 28 to 31 of the 73 goals, never testing a fork at bit 39 or
 below:
 
 [source,text]
@@ -380,15 +374,15 @@ reaches the missed cases.
 == Check one step from any state
 
 Some bugs lie far too many steps from `init` for any breadth-first search or
-random walk to reach — for example, one step before a 32-bit sequence number
-wraps around.
+random walk to reach, such as one step before a 32-bit sequence number wraps
+around.
 
-`Model.step_from` tests such states directly using the idea behind proof by
-induction. If the `always` rules hold in `init` (the *base case*), and from
-*any* state that satisfies the `always` rules, every enabled event preserves
-all `always` and `step_always` rules (the *induction step*), then the rules
-hold in *every* reachable state — even billions of steps from `init`. A rule
-set strong enough to pass that check is called an *inductive invariant*.
+`Model.step_from` tests such states directly using proof by induction. If the
+`always` rules hold in `init` (the *base case*), and from *any* state that
+satisfies the `always` rules, every enabled event preserves all `always` and
+`step_always` rules (the *induction step*), then the rules hold in *every*
+reachable state, even billions of steps from `init`. A rule set strong enough
+to pass that check is called an *inductive invariant*.
 
 Given any state (reachable or not), `Model.step_from(machine, state)` checks
 whether the state satisfies the `always` rules, takes every enabled event once,
@@ -425,24 +419,36 @@ Using `step_target` comes with two costs that reward iteration:
 * *Generating valid states:* the generator must produce rule-satisfying states
   often enough, because `Outside` states are rejected (watch the report's
   rejected count). Declare valid corner-case states in `examples` so the fuzzer
-  can mutate from them — or, when valid states obey tight arithmetic
-  constraints, use xref:solve.adoc#prove-facts-about-integer-arithmetic[`Solve`]
-  to repair proposals into valid states.
+  can mutate from them, or use
+  xref:solve.adoc#prove-facts-about-integer-arithmetic[`Solve`] to repair
+  proposals when valid states obey tight arithmetic constraints.
 
 == Liveness, fairness, and larger state spaces
 
-* *Liveness and fairness rules:* Add `Model.eventually(name, pred)` and
-  `Model.leads_to(name, trigger, response)` alongside `Model.weakly_fair` and
-  `Model.strongly_fair` assumptions. When a liveness rule fails, `Model.explore`
-  returns `Unfulfilled({ rule, stem, cycle })` — either a finite halting trace
-  or a repeating fair lasso counterexample whose loop-back step is recorded in
-  the suite report.
-* *Scalability controls:* Use `Model.canonical_bag` and `Model.renumber_ids` in
-  `options.key` for symmetry reduction, `options.max_states` to bound explored
-  states cleanly, `options.independent` for sleep-set partial-order reduction
-  (automatically disabled with a suite note when step rules, temporal rules, or
-  fingerprint dedup are active), and `options.dedup: Fingerprint128(Model.blake3_fingerprint)`
-  for compact 128-bit state deduplication.
+Add `Model.eventually(name, pred)` and `Model.leads_to(name, trigger, response)`
+alongside `Model.weakly_fair` and `Model.strongly_fair` assumptions to check
+liveness. When a liveness rule fails, `Model.explore` returns
+`Unfulfilled({ rule, stem, cycle })`, giving either a finite halting trace
+(`cycle == []`) or a repeating fair lasso counterexample whose loop-back step
+is recorded in the suite report.
+
+When a finite search grows large, four controls bound or reduce the state
+space:
+
+Symmetry reduction:: Use `Model.canonical_bag` and `Model.renumber_ids` inside
+  `options.key` to collapse equivalent states.
+State budgets:: Set `options.max_states` to stop cleanly between complete node
+  expansions (reporting `Bounded` with `bounded_reason: States`).
+Partial-order reduction:: Set `options.independent` to enable sleep-set
+  reduction. `Model.explore` trusts the supplied independence predicate: it
+  must be symmetric, irreflexive, globally commutative with enabledness
+  preservation across all reachable states, and paired with an injective `key`.
+  An unsound predicate can prune real counterexamples. Partial-order reduction
+  is automatically disabled (with a suite note) when step rules, temporal
+  rules, or fingerprint dedup are active.
+Fingerprint deduplication:: Set
+  `options.dedup: Fingerprint128(Model.blake3_fingerprint)` to store compact
+  128-bit state fingerprints (paired automatically with `verify: EveryStep`).
 
 == Prove unbounded properties symbolically with `Solve`
 
@@ -450,19 +456,27 @@ For machines whose state consists of fixed-width bitvectors, express transitions
 as a `Model.SymbolicMachine` and prove properties across all bit-width values
 without enumerating states:
 
-* `Model.prove_inductive` / `prove_inductive_target` checks 1-step induction
+`Model.prove_inductive` / `prove_inductive_target`:: Check 1-step induction
   (`init => I` and `I & step => I'`).
-* `Model.bmc` / `bmc_target` searches symbolically for counterexamples up to a
+`Model.bmc` / `bmc_target`:: Search symbolically for counterexamples up to a
   chosen depth `k` (returning bounded status `passed_bounded` when none exist).
-* `Model.prove_k_inductive` / `prove_k_inductive_target` strengthens induction
-  automatically up to `max_k` steps, and `Model.find_goal` solves for a concrete
-  trace reaching a named `sometimes` goal.
+`Model.prove_k_inductive` / `prove_k_inductive_target`:: Strengthen induction
+  automatically up to `max_k` steps.
+`Model.find_goal`:: Solve for a concrete trace reaching a named `sometimes`
+  goal.
+
+A `Model.SymbolicMachine` is a separate symbolic encoding from a concrete
+`Model.Machine`. Proving an invariant on the symbolic machine checks that
+encoding, not the concrete implementation, so verify agreement with concrete
+behavior using `Model.explore`, `walk_target` / `apply_target`, or
+`Solve.cross_check*`.
 
 == Test specification strength with mutants
 
-`Model.check_mutants` and `Model.mutants_target` verify that your baseline model
-holds and then run each seeded defect mutant against the same rules. Any mutant
-that survives points to an untested branch or missing invariant; suite runs
+`Model.check_mutants` and `Model.mutants_target` test the specification itself
+rather than only the implementation. They confirm that the baseline model
+holds, then run each seeded defect mutant against the same rules. Any mutant
+that survives reveals an untested branch or a weak invariant. Suite runs
 execute each mutant in an isolated subprocess and record the mutation score
 alongside the paired specification target.
 
@@ -470,11 +484,18 @@ alongside the paired specification target.
 
 * *A finite search covers only the small world you list.* Exhausting six keys
   says nothing about a seventh key. Pair `explore` with `walk_target` /
-  `step_target` for fuzzing, or with `Model.prove_k_inductive` for symbolic
-  proofs across full bit widths.
-* *A search keeps every visited state in memory* unless `max_states` or
-  `Fingerprint128` dedup is configured. Make sure `==` and any search `key`
-  distinguish everything that `step` and `rules` inspect.
+  `apply_target` / `step_target` for concrete fuzzing, or with
+  `Model.prove_k_inductive` for symbolic proofs across full bit widths.
+* *A `SymbolicMachine` is a separate encoding.* Check that its transitions
+  agree with the concrete `Model.Machine` and implementation.
+* *Search deduplication and partial-order reduction rely on sound options.*
+  A search keeps every visited state in memory unless `max_states` or
+  `Fingerprint128` dedup is configured. Make sure `==` and `options.key`
+  distinguish everything that `step` and `rules` inspect; when a custom
+  `options.key` omits part of the state, pair it with `verify: EveryStep` so
+  distinct implementations sharing a key cannot mask failures. Likewise,
+  `options.independent` trusts the supplied independence predicate without
+  verifying it.
 * *Goals grade a campaign; they do not steer it.* The first input to reach a
   goal counts as new coverage so the corpus retains a witness; use
   `Model.find_goal` or `Solve.mint_examples` when you want solver-minted seeds

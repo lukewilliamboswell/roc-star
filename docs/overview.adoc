@@ -5,9 +5,9 @@ Most developers start testing the same way: write a function, then write a few
 `expect` assertions that pass a specific input and check for an exact expected
 output. That works well for confirming obvious cases and locking down bugs you
 have already seen. Eventually, though, a table of hand-written examples hits a
-wall—and correctness is only half of software quality. A function that returns
-the right answer but slows down quadratically on larger inputs, or allocates
-far more memory than expected, still hurts real users.
+wall. Correctness is also only half of software quality: a function that returns
+the right answer while slowing down quadratically on larger inputs, or
+allocating far more memory than expected, still hurts real users.
 
 `roc-star` is a correctness and performance toolbox for pure Roc code. You do
 not need prior experience with fuzzing, formal methods, state-machine models,
@@ -18,8 +18,8 @@ on the same code.
 
 == Beyond golden test tables: rules, oracles, and seeds
 
-When you test a function with a table of hardcoded input/output pairs—often
-called *golden test cases*—every new case checks only the exact situation you
+When you test a function with a table of hardcoded input/output pairs (often
+called *golden test cases*), every new case checks only the exact situation you
 imagined when you wrote it. As the code grows, large golden tables become
 brittle to maintain while still missing unexpected combinations of lengths,
 boundary values, Unicode text, or call sequences.
@@ -34,29 +34,26 @@ A more durable approach replaces most of those pairs with two ideas:
   normalizing it once; an optimized algorithm agrees with a simple reference
   implementation; or parsing arbitrary bytes returns either a valid value or an
   ordinary error without crashing.
-* *Purposeful seeds* (`Fuzz.example` and retained failure *witnesses*—concrete
-  inputs that trigger a specific behavior or failure) are a handful of
+* *Purposeful seeds* (`Fuzz.example` and retained failure *witnesses*, which are
+  concrete inputs that trigger a specific behavior or failure) are a handful of
   deliberate starting inputs. They run deterministically on every check and also
   bias typed input generation into the interesting corners of your domain.
 
 A small set of purposeful seeds paired with a real correctness oracle explores
-far more behavior—and catches far more surprises—than a large table of golden
+far more behavior and catches far more surprises than a large table of golden
 test cases. Golden `expect` tests still earn their keep for documenting
 canonical examples and pinning known regressions, while oracles and seeds carry
 the search for everything you did not think to list.
 
 == Slice into sub-systems
 
-Testing with fuzzers, state-machine models, integer proofs, or performance
-workloads is not an all-or-nothing decision. You do not need to rewrite an
-entire application, and you do not need to test every module the same way.
-
-Instead, carve pure *sub-systems* out of your larger codebase—a parser, a data
-structure, a protocol state machine, an index or bounds calculation, a hot
-inner loop—and match the technique to each slice. Prefer grouping all targets
-for a sub-system (or feature area) into one `Star.suite` application under a
-dedicated directory such as `quality/`, separate from the shipped application
-so the shipped app never depends on roc-star; see
+You do not need to rewrite an entire application or test every module the same
+way. Carve pure *sub-systems* out of your larger codebase (a parser, a data
+structure, a protocol state machine, an index or bounds calculation, a hot inner
+loop) and match the technique to each slice. Prefer grouping all targets for a
+sub-system or feature area into one `Star.suite` application under a dedicated
+directory such as `quality/`, separate from the shipped application so the
+shipped app never depends on roc-star; see
 xref:target-design.adoc#organize-and-name-suites[Organize and name suites] and
 xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both].
 
@@ -136,22 +133,42 @@ SQL inspection
 
 === Where each tool stops
 
-Knowing a tool's limits is as important as knowing its strengths:
+Every verification tool proves or measures something specific and leaves other
+questions open. In particular, a proof or model check verifies only the claim
+you wrote under the model's assumptions, never the compiler, operating system,
+or unmodeled code. Combining formal checks with concrete fuzzing
+(`Solve.cross_check`, `Solve.prove_and_check`, `Model.walk_target`,
+`Model.apply_target`) and runtime observations (`Star` goals, trace rules, and
+allocation baselines) closes the gap between a model and the compiled binary.
+
+Specifications also need validation: a proof can hold vacuously because its
+premises contradict each other, and a weak oracle or under-exercised generator
+can pass broken code. roc-star guards against vacuous or weak specs with
+`Solve.prove_when`, `Solve.prove_target` vacuity checks, `check_necessity`, and
+`Solve.audit_hypotheses`; with `Model.sometimes` and `Star` `with_goals`
+(which report `inconclusive` when required cases go unreached); and with
+mutation checks (`Model.check_mutants`, `Model.mutants_target`, and
+`Fuzz.mutants_target`).
 
 * *Fuzz campaigns* never prove the absence of bugs. A clean run means only that
-  no explored input broke your oracle within the time budget—and a weak oracle
-  will quietly pass wrong answers.
+  no explored input broke your oracle within the time budget, and a weak oracle
+  quietly passes wrong answers.
 * *Goals* grade a campaign; they do not steer it. A target whose generator
   never reaches an important branch can pass every rule while leaving goals
   unreached, which is why roc-star reports an unreached goal as `inconclusive`
-  rather than passed.
+  instead of passed.
 * *Model search* checks every reachable state only within the small world and
-  depth you specify. Fuzzing the same model explores much larger worlds, but
-  without a guarantee of completeness.
+  depth you specify. Fuzzing the same model (`walk_target`, `apply_target`)
+  explores much larger worlds without a completeness guarantee, and symbolic
+  checks (`Model.SymbolicMachine`) verify a separate symbolic encoding that
+  should still be checked against concrete behavior.
 * *`Solve`* operates on fixed-width integers of 1 to 64 bits and checks only
   the claim you wrote. Multiplying free variables makes solving sharply harder
-  with each bit, a `Proved` verdict trusts the solver, and using `Solve` to
-  generate inputs is orders of magnitude slower than a typed `Fuzz` generator.
+  with each bit. Plain `Proved` trusts the SAT solver (use
+  `Solve.prove_certified` or `certify: Bool.True` to verify the solver's UNSAT
+  proof against the bit-blasted CNF, while term elaboration and bit-blasting
+  remain trusted). Using `Solve` as a fuzz generator is orders of magnitude
+  slower than a typed `Fuzz` generator.
 * *`Bench` and `profile`* describe the sizes, input shapes, and machine you
   measured. They cannot predict behavior on a different input shape or a
   dramatically larger scale, and accurate function/line attribution requires
@@ -159,8 +176,7 @@ Knowing a tool's limits is as important as knowing its strengths:
 
 == Before, during, and after a feature
 
-Good tests are not an afterthought bolted on right before a release. Different
-tools in roc-star pay off at different stages of a feature's life:
+Different tools in roc-star pay off at different stages of a feature's life:
 
 * *Before writing the full implementation:* Sketch a small `Model` state
   machine to test a protocol, queue, or cache design for sequence bugs and
@@ -210,7 +226,7 @@ manual translation:
   target.
 * A fuzz failure, budget violation, or first goal witness is saved as exact
   bytes that `TARGET retain` turns into a `Fuzz.saved` declaration in your
-  target's examples—and any slow or budget-breaking witness can be handed
+  target's examples. Any slow or budget-breaking witness can also be handed
   straight to `TARGET profile` to pinpoint the hot lines.
 * `Star.suite` runs proofs, models, fuzz targets, profiles, and benchmark
   workloads in sequence and records all of their evidence in one SQLite report.
@@ -253,9 +269,9 @@ flowchart LR
     Oracle["Correctness oracle (What must hold)"] --> Target
 ....
 
-*Typed* means your test receives ordinary Roc values—such as a `U64`, a `Str`,
-or a record `{ delimiter : Str, value : Str }`—instead of forcing every target
-to parse raw byte arrays itself. You choose the useful shapes and bounds;
+*Typed* means your test receives ordinary Roc values (such as a `U64`, a `Str`,
+or a record `{ delimiter : Str, value : Str }`) instead of forcing every target
+to parse raw byte arrays itself. You choose the useful shapes and bounds, and
 purposeful `Fuzz.example` seeds start the search from concrete values you care
 about.
 
@@ -284,8 +300,8 @@ flowchart LR
     Inspect --> Retain["Fix bug and retain regression"]
 ....
 
-Coverage here is search feedback, not a percentage metric and not proof that
-all bugs are gone. Later runs reuse the saved corpus to pick up where earlier
+Coverage here is search feedback, not a percentage metric or proof that all
+bugs are gone. Later runs reuse the saved corpus to pick up where earlier
 exploration left off.
 
 [cols="1,2,2",options="header"]
@@ -308,10 +324,10 @@ saves witnesses you can show, replay, minimize, and retain.
 generators toward useful inputs.
 |===
 
-A target compiles with `roc` into a single self-contained executable—no
-separate fuzzer, model checker, solver, or profiler needs to be installed.
-Normal usage works exclusively through roc-star's commands and Roc APIs; the
-embedded native engine is exposed only through the
+A target compiles with `roc` into a single self-contained executable, with no
+separate fuzzer, model checker, solver, or profiler to install. Normal usage
+works through roc-star's commands and Roc APIs; the embedded native engine is
+exposed only through the
 xref:internals.adoc#use-the-libfuzzer-interface[expert escape hatch].
 
 [#choose-a-good-first-target]

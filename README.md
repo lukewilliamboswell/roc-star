@@ -5,18 +5,17 @@
 
 `roc-star` (informally `roc-*`) is a correctness and performance toolbox for
 pure Roc code, built as a Roc platform. Slice pure sub-systems out of your
-application, pick the right tool—or combine several—for each slice, and keep
-their evidence together in one executable and one SQLite report.
+application, pick or combine the tools each slice needs, and keep their evidence
+together in one executable and one SQLite report.
 
 ## Goals
 
-roc-star exists to help Roc programmers deliver quality software.
+roc-star helps Roc programmers verify correctness and performance together.
 
-- **Correctness and performance together.** They are two critical quality
-  factors and often the foundation of the rest, and they are hard to balance
-  without suitable tooling. roc-star treats them as one job: the same file
-  holds the correctness oracles a piece of code must keep and the workloads and
-  budgets that show what it costs.
+- **Correctness and performance together.** Correctness fixes can regress
+  scaling, and optimizations can break invariants. roc-star keeps both in the
+  same file: the correctness oracles a piece of code must satisfy and the
+  workloads and budgets that measure what it costs.
 - **Tools that work well together.** Each tool answers a different question
   about the same sub-system, and a result from one feeds another: a failure
   becomes a saved example, a rule checked by search can be fuzzed, and an input
@@ -38,10 +37,13 @@ roc-star exists to help Roc programmers deliver quality software.
   baselines: a rise fails CI, while a fall passes and can be accepted to
   tighten the baseline.
 - **State-machine models (`Model`)** describe a stateful component once, search
-  every sequence in a small world under `roc test`, and fuzz the same machine
-  over a large world.
+  every sequence in a small world under `roc test`, check specification strength
+  with mutants, prove bitvector invariants symbolically, and fuzz the same
+  machine over a large world.
 - **Integer proofs (`Solve`)** prove a claim about fixed-width integer
-  arithmetic for every value at once, or return exact values that break it.
+  arithmetic for every value at once (with vacuity checks, hypothesis auditing,
+  concrete cross-checking, and optional DRUP proof verification), or return
+  exact values that break or crash it.
 - **Performance workloads, budgets, cost search, and profiling (`Bench`,
   `Target.with_budget`, `cost`, `profile`)** measure how instructions, time,
   and allocations scale against `max_growth` ceilings, fail inputs that exceed
@@ -51,6 +53,10 @@ roc-star exists to help Roc programmers deliver quality software.
   these targets into one executable, run them in sequence, and store all
   verification and performance evidence in one shareable SQLite database that
   opens in the browser or answers SQL queries.
+
+Proofs and small-world searches check the claim you wrote under the model's
+assumptions, not the compiler or unmodeled code. Pairing them with fuzz targets
+and `Star` observations checks both the specification and the compiled program.
 
 The platform supports Linux x86-64 with musl and Apple Silicon macOS 11 or newer.
 
@@ -112,15 +118,14 @@ The site also provides the
 [generated API reference](https://lukewilliamboswell.github.io/roc-star/api/)
 and a downloadable PDF manual.
 
-Examples under [`examples/`](examples/) demonstrate round trips, parser
+Examples under [`examples/`](examples/) show round trips, parser
 robustness, collection invariants, structured inputs, multi-target and
 multi-file applications, state-machine models, integer proofs, and benchmark
 workloads. Repository examples use relative paths to the local platform; for a
 published platform, download the examples archive attached to that release,
-whose applications name that release's platform URL. The focused compiler and
-builtin regression targets are tests, not examples, and live under
-[`tests/targets/`](tests/targets/). The [trophy case](trophy-case/README.md)
-records bugs found through fuzzing.
+whose applications name that release's platform URL. Compiler and builtin
+regression targets live under [`tests/targets/`](tests/targets/). The
+[trophy case](trophy-case/README.md) records bugs found through fuzzing.
 
 Repository development begins in [the contributor guide](CONTRIBUTING.md).
 Security reports follow [the private reporting policy](SECURITY.md).

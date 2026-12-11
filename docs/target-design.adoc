@@ -3,14 +3,9 @@
 
 The first tutorial generated a list of `U8` values. Real applications work with
 records, parsers, domain rules, stateful modules, and performance-sensitive
-algorithms—and most of a real codebase is I/O or wiring around a handful of
-pure, logic-heavy sub-systems.
-
-Testing with roc-star is not all-or-nothing. Slice out the pure sub-systems
-that carry real complexity, choose the target kind that matches your question,
-and evolve each target as you learn more about the domain: before writing an
-implementation (to nail down its contract), during development (to flush out
-edge cases), and after shipping (to lock in regressions and resource bounds).
+algorithms. Slice out the pure sub-systems that carry real complexity, pick the
+target kind that matches your question, and organize related targets into a
+`Star.suite`.
 
 [#start-from-the-operation]
 == Start from the sub-system and its correctness oracle
@@ -18,10 +13,10 @@ edge cases), and after shipping (to lock in regressions and resource bounds).
 A *correctness oracle* is a rule written in code that decides whether an
 output is right for *any* input, without a precomputed table of expected
 answers. Calling a function without an oracle only catches crashes, hangs,
-and memory leaks; it silently passes ordinary wrong answers—returning `41`
-instead of `42`, dropping an element, or misparsing a negative number.
+and memory leaks; it silently passes ordinary wrong answers (returning `41`
+instead of `42`, dropping an element, or misparsing a negative number).
 
-Choose an operation that is fast, deterministic, and runs in memory—such as a
+Choose an operation that is fast, deterministic, and runs in memory, such as a
 parser, encoder/decoder pair, planner, formatter, or business-rule function.
 Write the oracle in one plain sentence before thinking about generators. If
 that sentence needs several unrelated "and" clauses, split it into separate
@@ -36,7 +31,7 @@ Inverse:: Applying an operation followed by its reverse restores the starting
 Idempotence:: Running an operation twice gives the same result as running it
   once. Use this for formatters, canonicalizers, deduplicators, and path
   normalizers.
-Invariant:: A structural or domain rule still holds after the operation—such as
+Invariant:: A structural or domain rule still holds after the operation, such as
   sort order, preserved length, conserved totals, membership, or valid bounds.
   Use this for data structures, schedulers, pricing rules, and filters.
 Differential (reference oracle):: A fast or optimized implementation agrees
@@ -45,11 +40,11 @@ Differential (reference oracle):: A fast or optimized implementation agrees
   optimization.
 Robustness:: Arbitrary or malformed input may return `Ok` or an expected `Err`,
   but must never crash, hang, or leak memory. Use this for untrusted-input
-  parsers—paired with xref:observations.adoc#campaign-goals[campaign goals] so
+  parsers, paired with xref:observations.adoc#campaign-goals[campaign goals] so
   you also verify that valid inputs are reached.
 
-There is no need to fuzz every function in an application. Focus on the
-sub-systems where edge cases hide, and match the tool to the question:
+Focus on the sub-systems where edge cases hide, and match the tool to the
+question:
 
 * Use a *fuzz property* (`Fuzz`) for stateless transformations, parsers,
   encoders, and invariants over structured inputs.
@@ -59,26 +54,15 @@ sub-systems where edge cases hide, and match the tool to the question:
   when you want a mathematical proof over every possible fixed-width integer
   value (bounds, wrap-around, bit manipulation) rather than sampled search.
 
-You can combine all of these—plus performance benchmarks—for the same
+You can combine all of these, along with performance benchmarks, for the same
 sub-system in one executable using <<combine-tools-with-suite,`Star.suite`>>.
 
 == Seeds and generators instead of golden tables
 
-Traditional test suites often grow into hundred-row tables of hand-written
-golden input/output pairs. Those tables only check the exact cases you thought
-to write down, and every time a rule or format changes you have to update
-dozens of brittle expected outputs.
-
-In roc-star, a small handful of purposeful `Fuzz.example` *seeds* paired with a
-biased typed generator and a real correctness oracle covers dramatically more
-ground—and ages far better. A *seed* is a known starting input that places the
-fuzzer immediately inside interesting code paths. The *corpus* is the directory
-of interesting inputs the fuzzer collects and mutates over time. Coverage-guided
-exploration mutates your few seeds, keeps every mutation that reaches a new
-branch, and discovers edge-case combinations you never anticipated. When a
-domain rule changes, you update one oracle instead of a hundred hardcoded rows.
-
-Keep one design rule clear when combining generators and seeds:
+A small handful of purposeful `Fuzz.example` *seeds* starts coverage-guided
+exploration inside interesting code paths, while the *corpus* holds the binary
+inputs the fuzzer keeps and mutates as it reaches new branches. Keep one design
+rule clear when combining generators and seeds:
 
 * *Generators and seeds control bias.* They steer exploration toward realistic,
   useful shapes so the campaign spends its time inside real application logic.
@@ -107,8 +91,8 @@ ratio = Fuzz.f64_in(0.0, 1.0)
 * `Fuzz.u8_in(low, high)` and `Fuzz.u64_in(low, high)` restrict integers to an
   inclusive range.
 * `Fuzz.f64` (and `Fuzz.f32`) automatically bias about half of their outputs
-  toward floating-point boundary values—`NaN`, infinities, signed zeros,
-  subnormals, and precision limits—while `Fuzz.f64_in` and `Fuzz.f32_in`
+  toward floating-point boundary values (`NaN`, infinities, signed zeros,
+  subnormals, and precision limits), while `Fuzz.f64_in` and `Fuzz.f32_in`
   produce finite values within inclusive bounds.
 * `Fuzz.list(item_generator, max_len)` generates a list of length `0` through
   `max_len`. Choose a bound large enough to trigger real behavior without
@@ -226,7 +210,7 @@ examples: [
   fixed input for xref:observations.adoc#allocation-ratchets[allocation baselines].
   roc-star encodes the value directly into mutable corpus seed bytes; no
   inverse generator is needed.
-`Fuzz.saved`:: An exact binary *witness*—a concrete input saved from an earlier
+`Fuzz.saved`:: An exact binary *witness*: a concrete input saved from an earlier
   failure or a reached goal (produced by `TARGET retain`). Keeping the original
   bytes preserves exact generator entropy and storage shape whenever logical
   encoding alone would not reproduce the same path.
@@ -270,9 +254,9 @@ encoding with a `Fuzz` property, exhaustively search its state transitions with
 and track its scaling cost with `Bench.workload` and `Bench.scenario`.
 
 Pass any mix of `Target` values to `Star.suite` to compile shared library code
-once into a single executable while keeping every target independent—never cram
-unrelated assertions into one property or add a manual selector byte to its
-input:
+once into a single executable while keeping every target independent. Do not
+cram unrelated assertions into one property or add a manual selector byte to
+its input:
 
 [source,roc]
 ----
@@ -299,8 +283,8 @@ roc build --fuzz formats.roc --output=formats
 ./formats --target=json-limits explore .roc-star/corpus/json-limits --time=60
 ----
 
-To run *every* member of a suite in sequence—correctness checks, model
-searches, proofs, and benchmarks—and browse the combined evidence, see
+To run *every* member of a suite in sequence (correctness checks, model
+searches, proofs, and benchmarks) and browse the combined evidence, see
 xref:performance.adoc#inspect-a-suite-report[running a suite and opening its
 SQLite report].
 
@@ -400,7 +384,7 @@ only and flags the `fuzz` stage with a caveat) and no `stack_bytes` /
 |Fuzz exploration plus readable coverage views in `profile` (showing which Roc
 functions and lines examples or a corpus reached, and `stack_bytes`), or
 running `suite --only=solve,model,fuzz,profile` for coverage inspection
-|Still carries `--fuzz` instrumentation overhead—do not trust `bench` or raw
+|Still carries `--fuzz` instrumentation overhead; do not trust `bench` or raw
 CPU shares from this build
 
 |`roc build --opt=dev`
@@ -412,9 +396,9 @@ compare allocations or timings across different build modes
 |===
 
 For a mixed `Star.suite` that contains both `Fuzz` properties and `Bench`
-workloads, build the same entry point twice—once with `--fuzz --debug` (or
-`--fuzz`) for exploration and once with `--debug` for undistorted performance
-measurements—writing to distinct output paths:
+workloads, build the same entry point twice (once with `--fuzz --debug` or
+`--fuzz` for exploration, and once with `--debug` for undistorted performance
+measurements), writing to distinct output paths:
 
 [source,sh]
 ----

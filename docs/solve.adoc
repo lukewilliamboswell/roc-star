@@ -1,7 +1,7 @@
 [#prove-facts-about-integer-arithmetic]
 = Prove facts about integer arithmetic
 
-A single pair of `U32` values has `2^64` — over 18 quintillion — combinations.
+A single pair of `U32` values has `2^64` (over 18 quintillion) combinations.
 Hand-written examples and even long fuzz runs can sample only a tiny fraction
 of that space, so an integer overflow, sign mistake, or off-by-one error can
 easily hide in a handful of edge cases out of billions.
@@ -11,14 +11,13 @@ possible combination at once. State the property you expect, and `Solve` either
 *proves* it holds without crashing for all values, or hands back exact concrete
 values that break or crash it.
 
-`Solve` is built into the roc-star platform — no external solver needs to be
+`Solve` is built into the roc-star platform. No external solver needs to be
 installed, and applications that do not import `star.Solve` pay nothing for it.
 
 == Slice out arithmetic kernels and combine tools
 
-`Solve` operates strictly on fixed-width integers and booleans, not on whole
-applications. It shines when you slice out pure arithmetic kernels and ask
-questions that sampling rarely settles:
+`Solve` operates on fixed-width integers and booleans. Slice out pure
+arithmetic kernels for questions that sampling cannot settle:
 
 * *Safety and guard checks:* does this sum or product ever overflow for any
   inputs that pass my guard? Can this division ever divide by zero? Does this
@@ -26,13 +25,10 @@ questions that sampling rarely settles:
 * *Equivalence oracles:* does this fast bit-twiddling or wrapping calculation
   agree with a plain, wider specification for *every* possible input?
 
-Use `Solve` before writing surrounding code to verify a tricky formula or
-wrap-around rule, during development to catch corner cases immediately, and
-afterwards in `roc test` and suite reports so regressions cannot slip back in.
-Pair `Solve` with `Fuzz`, `Model`, or `Bench` on the wider sub-system: prove
-the arithmetic core across every input with `Solve`, and fuzz the compiled code
-around it — including checking that the symbolic term and the compiled Roc
-function agree.
+Run `Solve` directly in `roc test` or inside a `Star.suite`. Pair it with
+`Fuzz`, `Model`, or `Bench` on the wider sub-system: prove the arithmetic core
+across every input with `Solve`, and fuzz the compiled code around it (including
+cross-checking that the symbolic term and the compiled Roc function agree).
 
 [#declare-free-variables-and-a-claim]
 == Declare free variables and a claim
@@ -85,9 +81,9 @@ function you prove is the exact function you ship.
 
 The answer above covers all `2^64` pairs of `U32`s and pinpoints one where
 `lo + hi` overflows (`1 + 4_294_967_295`). Change the body to
-`lo + (hi - lo) // 2`, and the exact same claim returns `Ok(Proved)`. The
-complete runnable version — both proved and cross-checked against compiled
-`U32` execution in a fuzz target — is in `examples/midpoint.roc`.
+`lo + (hi - lo) // 2`, and the exact same claim returns `Ok(Proved)`.
+`examples/midpoint.roc` contains the complete runnable version, both proved
+and cross-checked against compiled `U32` execution in a fuzz target.
 
 Other free-variable declarations:
 
@@ -113,12 +109,16 @@ in one executable and one SQLite report, wrap them as suite targets:
 * `Solve.enumerate_target` records up to `limit` distinct assignments.
 * `Solve.ask_target` runs a query with `extras` and selected `assuming` indices
   (matching `Solve.ask`).
-* `Solve.group(name, specs)` — or its record-argument equivalent
-  `Solve.suite_target({ name, claims })` — collects related `prove_spec`,
+* `Solve.group(name, specs)` (or its record-argument equivalent
+  `Solve.suite_target({ name, claims })`) collects related `prove_spec`,
   `prove_when_spec`, `find_spec`, `enumerate_spec`, and `ask_spec` queries
   under one suite member, even when each query declares different free
-  variables. `Solve.lemmas_target` chains named lemmas and connectors into a
-  single multi-claim target.
+  variables.
+* `Solve.lemmas_target` chains named `lemma` stages and `connector` steps into
+  a single multi-claim target. It checks each stage and connector independently
+  in order without checking syntactic equality between adjacent stages, so keep
+  Stage A's `proves` predicate identical to the connector's `from` (and the
+  connector's `to` identical to Stage B's `assumes`).
 
 == Write claims with the compile-time expression DSL
 
@@ -152,41 +152,51 @@ expect Solve.prove(
 
 In addition to fixed-width arithmetic and constant shifts, `Solve` provides:
 
-* *Symbolic table indexing:* `Solve.select(elems, idx)` (faults with
-  `OutOfBounds` when `idx >= elems.len()`), `Solve.select_or(elems, idx, fallback)`
-  (total), and `Solve.update(elems, idx, val)` — all short-circuiting unselected
+Symbolic table indexing:: `Solve.select(elems, idx)` (faults with `OutOfBounds`
+  when `idx >= elems.len()`), `Solve.select_or(elems, idx, fallback)` (total),
+  and `Solve.update(elems, idx, val)`. All three short-circuit unselected
   element faults.
-* *Variable-width shifts and rotates:* `shl_by`, `shr_by`, `rotl_by`, and
+Variable-width shifts and rotates:: `shl_by`, `shr_by`, `rotl_by`, and
   `rotr_by` accept any count width from 1 to 64 bits.
-* *Bit slicing and counting:* zero-clause `bits` and `concat`, plus `clz`,
-  `ctz`, and `popcount`.
-* *Signed division and remainder:* `div_signed` and `rem_signed` follow Roc's
+Bit slicing and counting:: Zero-clause `bits` and `concat`, plus `clz`, `ctz`,
+  and `popcount`.
+Signed division and remainder:: `div_signed` and `rem_signed` follow Roc's
   truncating two's-complement semantics, faulting on zero divisors and
   `INT_MIN // -1`.
 
 == Diagnose UNSAT claims, check spec quality, and certify proofs
 
-* *Minimal UNSAT cores and hypothesis auditing:* `Solve.find_or_core` returns
+A proof only establishes what you wrote, so `Solve` provides tools to check
+premises, tie symbolic expressions to compiled code, and audit solver proofs:
+
+Vacuity detection:: Plain `Solve.prove` and `Solve.prove_within` do not check
+  whether a claim's premises are satisfiable. Use `Solve.prove_when` or
+  `Solve.prove_when_target` to verify that `given` is satisfiable before
+  accepting a proof (`Vacuous` otherwise). `Solve.prove_target` runs the same
+  check automatically on top-level implications (`vacuity: Check` by default;
+  set `vacuity: Ignore` to opt out).
+Minimal UNSAT cores and hypothesis auditing:: `Solve.find_or_core` returns
   either a satisfying assignment or a minimal unsatisfiable subset of named
-  rules. `Solve.audit_hypotheses` identifies redundant hypotheses without
-  dropping guards that prevent faults on partial operations (such as `d != 0`
-  before `a // d`).
-* *Goal-directed fuzz seeding:* `Solve.prepare_named` and lazy
+  rules. Set `check_necessity: Bool.True` on `Solve.prove_when_target` to flag
+  a `given` premise the proof did not need, or call `Solve.audit_hypotheses`
+  over named rules to find redundant hypotheses without dropping guards that
+  prevent faults on partial operations (such as `d != 0` before `a // d`).
+Concrete cross-checking:: Use `Solve.cross_check*` and `Solve.prove_and_check`
+  to compare a symbolic expression against compiled Roc execution and link the
+  proof target to its fuzz target in suite reports. In `Solve.prove_and_check`,
+  have `claim` invoke `symbolic` so the proved property matches the expression
+  being cross-checked against `concrete`.
+Goal-directed fuzz seeding:: `Solve.prepare_named` and lazy
   `Solve.mint_examples` turn satisfying solutions into `Fuzz.Example` seeds on
   demand. In suite targets, set `expect_mode: Satisfiable` on `find_target` or
   `ask_target` to treat `None` as a finding with an UNSAT diagnostic.
-* *Vacuity detection and concrete cross-checking:* `Solve.prove_when` and
-  `Solve.prove_when_target` verify that `given` is satisfiable before accepting
-  a proof (`Vacuous` otherwise); `Solve.prove_target` runs the same check
-  automatically on top-level implications (`vacuity: Check`). Use
-  `Solve.cross_check*` and `Solve.prove_and_check` to tie a symbolic claim to
-  compiled Roc execution and link the proof target to its fuzz target in suite
-  reports.
-* *Opt-in DRUP proof verification:* `Solve.prove_certified` and
-  `certify: Bool.True` on `Solve` suite targets ask the SAT solver for a DRUP
-  unsatisfiability proof and check it independently in Roc (`InvalidProof(step)`
-  on mismatch).
-* *Diagnosing budget exhaustion:* `Solve.diagnose_gave_up` attributes clauses by
+Opt-in DRUP proof verification:: `Solve.prove_certified` and
+  `certify: Bool.True` on `Solve` suite targets ask `rocsat` for a DRUP
+  unsatisfiability proof and check it independently in Roc against the
+  bit-blasted CNF (`InvalidProof(step)` on mismatch). This removes the SAT
+  solver from the trusted computing base, while `SolveDsl`, term elaboration,
+  and bit-blasting remain trusted.
+Diagnosing budget exhaustion:: `Solve.diagnose_gave_up` attributes clauses by
   operation and bit width so you can tell nonlinear blowup from unshared DAG
   expansion or backend speed limits.
 
@@ -259,8 +269,8 @@ of its free variables.
 |The concrete values in `v` make the claim false.
 
 |`Ok(Crashes(v))`
-|Evaluating the claim on `v` overflows or divides by zero — where Roc would
-crash.
+|Evaluating the claim on `v` overflows or divides by zero (where Roc would
+crash).
 
 |`Err(GaveUp(effort))`
 |The solver hit its conflict budget before settling the claim. Nothing is
@@ -279,9 +289,12 @@ Roc values with `v.lo.value()` (`U64`), `v.x.value_signed()` (`I64`), or
 
 Every returned assignment (`Refuted`, `Crashes`, and `Found`) is double-checked
 through a plain, non-solver term evaluator before being returned, so a
-counterexample never depends on the solver being bug-free. `Proved` and `None`
-do rely on the solver having ruled out every combination; roc-star tests the
-solver against exhaustive brute-force enumeration at small bit widths.
+counterexample never depends on the solver being bug-free. Uncertified `Proved`
+and `None` verdicts rely on the solver having ruled out every combination
+(roc-star tests the solver against exhaustive brute-force enumeration at small
+bit widths); enable DRUP certification (`Solve.prove_certified` or
+`certify: Bool.True`) to verify `rocsat`'s UNSAT proof independently against
+the bit-blasted CNF.
 
 `Solve.evaluate(vars, claim, values)` runs a claim on concrete `U64` values
 without invoking the solver, and `term.eval()` evaluates a term that contains
@@ -311,9 +324,9 @@ use the `_wrap` forms instead.)
 if the value does not fit; `to_width_wrap` keeps the low bits.
 
 |`lt_signed`, `plus_signed`, `to_width_signed`, and other `_signed` forms
-|Interpret the same bits as a *two's complement* signed integer — the standard
+|Interpret the same bits as a *two's complement* signed integer (the standard
 bit encoding used by `I8` through `I64`, where the top bit carries the sign and
-the lowest negative number has no positive counterpart — crashing where `I8` to
+the lowest negative number has no positive counterpart), crashing where `I8` to
 `I64` crash.
 |===
 
@@ -343,7 +356,7 @@ When the solver explores a branch of bit assignments and reaches a
 contradiction, that dead end is called a *conflict*; the solver learns a clause
 from it so it does not repeat the mistake. `Solve` measures its work in
 conflicts rather than wall-clock time. Because the conflict count depends only
-on the claim — never on CPU speed or build flags — a budget is completely
+on the claim (never on CPU speed or build flags), a budget is completely
 deterministic across laptops and CI, and increasing a budget never changes an
 answer that was already settled.
 
@@ -372,8 +385,7 @@ pass `--opt=speed` or use a smaller explicit budget with `_within`.
 
 == Find values and steer fuzz generators
 
-`Solve` does not only prove claims — it can also *construct* values that
-satisfy them:
+`Solve` can also construct values that satisfy a claim:
 
 * `Solve.find(vars, claim)` returns `Ok(Found(v))` with values making the claim
   hold, or `Ok(None)` if no such values exist.
@@ -386,13 +398,11 @@ satisfy them:
   claim comes back unchanged, and proposing all zeros yields the smallest
   solution whenever the variable ranges start at zero.
 
-Steering connects `Solve` directly to fuzzing and purposeful seeds. When valid
-states satisfy tight relational constraints — ordering invariants, bounded
-windows, or wrap-around boundaries — random bytes almost never land on them,
-and maintaining hand-written golden tables covers only the cases you remember
-to list. Instead, state the validity rules once as a `Solve.Claim`, let the
-fuzzer's bytes propose raw numbers, and let `Solve` repair each proposal into a
-valid corner-case state.
+Steering connects `Solve` directly to fuzzing and seeds. When valid states
+satisfy tight relational constraints (ordering invariants, bounded windows, or
+wrap-around boundaries), random bytes almost never land on them. State the
+validity rules once as a `Solve.Claim`, let the fuzzer's bytes propose raw
+numbers, and let `Solve` repair each proposal into a valid corner-case state.
 
 For repeated queries inside a fuzz target, compile the formula once with
 `Solve.prepare` or `Solve.prepare_with` in a top-level constant (so the
@@ -407,15 +417,15 @@ one valid state in 12,000 crosses that wrap, and almost no random triple is a
 valid state at all; `Solve.ask` reaches wrapping states immediately from raw
 fuzzer proposals.
 
-As a generator, `Solve` complements hand-written generators rather than
-replacing them, because each fuzz input invokes the solver. On an Apple Silicon
-Mac, `examples/slidingWindow.roc` (three counters plus one optional extra
-claim) runs around 200 inputs per second. A larger full-link state with frames
-and acknowledgements ran 15 to 23 inputs per second via the solver, compared to
+Each fuzz input invokes the solver, so `Solve` generators are much slower than
+hand-written constructive generators. On an Apple Silicon Mac,
+`examples/slidingWindow.roc` (three counters plus one optional extra claim)
+runs around 200 inputs per second. A larger full-link state with frames and
+acknowledgements ran 15 to 23 inputs per second via the solver, compared to
 around 138,000 inputs per second with a hand-written constructive generator.
-Reach for `Solve` when the constraints are already written as a claim, or to
-mint rare corner-case seeds that a custom generator would need delicate code to
-reach.
+Use `Solve` as a generator when the constraints are already written as a claim,
+or to mint rare corner-case seeds that a custom generator would need delicate
+code to reach.
 
 == Limits
 
@@ -431,10 +441,19 @@ reach.
   under plain `roc test`; use `--opt=speed` for larger claims.
 * *A term is not automatically the shipped code.* When a claim restates an
   expression by hand instead of calling one unannotated function, tie them
-  together with `Solve.cross_check`, `Solve.prove_and_check`, or `Solve.evaluate`.
-* *DRUP certification is opt-in.* Plain `Proved` and `None` trust the bit-blaster
-  and SAT solver; enable `Solve.prove_certified` or `certify: Bool.True` to
-  check the solver's UNSAT proof independently.
+  together with `Solve.cross_check*`, `Solve.prove_and_check` (having `claim`
+  invoke `symbolic`), or `Solve.evaluate`.
+* *Premise and stage-boundary checks.* Plain `Solve.prove` and
+  `Solve.prove_within` do not check premise satisfiability (use `prove_when`,
+  `prove_when_target`, or `prove_target` for vacuity checks).
+  `Solve.lemmas_target` verifies each stage and connector independently, so
+  keep adjacent stage predicates identical.
+* *Trusted computing base and DRUP certification.* Uncertified `Proved` and
+  `None` verdicts trust the SAT solver as well as the front end. Enabling
+  `Solve.prove_certified` or `certify: Bool.True` verifies `rocsat`'s DRUP
+  UNSAT proof against the bit-blasted CNF, removing the SAT solver from the
+  trusted computing base while `SolveDsl`, term elaboration, and bit-blasting
+  remain trusted.
 * *Shared terms use a 128-bit scope-aware fingerprint.* `x.shared()` and DSL
   `let` bindings deduplicate structurally identical sub-terms within matching
   scopes using a 128-bit fingerprint.

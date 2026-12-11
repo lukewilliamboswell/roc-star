@@ -42,10 +42,9 @@ The roc-star target is a separate development application that imports
 
 == Write a correctness oracle and two seeds
 
-Instead of maintaining a large table of golden input/output pairs, write one
-correctness oracle that checks the push-then-pop rule for *any* initial stack,
-and give it two small `Fuzz.example` seeds (`empty` and `single-zero`) that
-run deterministically and seed the search corpus.
+Write one correctness oracle that checks the push-then-pop rule for *any*
+initial stack, and give it two small `Fuzz.example` seeds (`empty` and
+`single-zero`) that run deterministically and seed the search corpus.
 
 Create `quality/stack/main.roc`:
 
@@ -170,8 +169,8 @@ Ask roc-star to shrink the witness into a smaller reproducing input:
 ./stack-target replay .roc-star/minimized-crash
 ----
 
-Minimization shines most on large structured inputs, and practicing it here
-makes the habit automatic.
+Minimization matters most on larger structured inputs, where shrinking strips
+unrelated bytes down to the smallest reproducing trigger.
 
 Now fix `push` in `quality/stack/Stack.roc` so both operations use the front of
 the list:
@@ -336,11 +335,10 @@ roc build --debug quality/stack/main.roc --output=stack-target
 
 On a `--debug` build, `suite` checks the fuzz target's declared examples,
 profiles them, and measures `stack-drain` across all four sizes, confirming
-that draining scales linearly (`max_growth: Linear`). (As a quick experiment,
-try adding a second workload that calls `Stack.push` `n` times with
-`max_growth: Linear`: `bench` will flag quadratic growth because `List.prepend`
-copies the list on every push—exactly the kind of correctness-versus-performance
-tradeoff a unified suite surfaces early.)
+that draining scales linearly (`max_growth: Linear`). As a quick experiment,
+add a second workload that calls `Stack.push` `n` times with
+`max_growth: Linear`: `bench` flags quadratic growth because `List.prepend`
+copies the list on every push.
 
 == Where to go next
 

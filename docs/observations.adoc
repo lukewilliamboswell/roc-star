@@ -16,8 +16,8 @@ to lock in:
   input actually reached each important case. Missing a goal makes the
   campaign `inconclusive` rather than silently green.
 * *Logical trace rules (`Star.trace_rules!`)* constrain the order and counts of
-  named events within a single input—for example, "decode before check, check
-  exactly once, and never hit the fallback"—without brittle timestamps.
+  named events within a single input (for example, "decode before check, check
+  exactly once, and never hit the fallback") without brittle timestamps.
 * *Allocation measurements and assertions (`Star.measure!`,
   `Star.expect_allocs_at_most!`, `Star.expect_no_leaks!`)* inspect exact heap
   allocator behavior inside named regions of your property.
@@ -37,7 +37,7 @@ in xref:performance.adoc#inspect-a-suite-report[suite reports].
 == Declare campaign goals
 
 A *campaign goal* is a named milestone that at least one kept input must reach
-across the campaign—combining declared examples, the starting corpus, and
+across the campaign, combining declared examples, the starting corpus, and
 exploration. While a trace rule is judged on *every* input, a goal is judged
 once over the whole campaign:
 
@@ -62,7 +62,7 @@ Attaching `with_goals` to the target gives the runner the full inventory before
 any input executes, so it can report every goal that no input ever reached.
 
 An input reaches a goal whenever an event with that name occurs in the
-property—either through `Star.mark!` or when a `Star.measure!` region of that
+property, either through `Star.mark!` or when a `Star.measure!` region of that
 name completes. Because a goal mark is an ordinary event,
 <<declare-logical-trace-rules,trace rules>> apply to it in its region. Only a
 *kept* input counts: an input that marks a goal and then returns `Fuzz.reject`,
@@ -101,19 +101,19 @@ unreached goals. In `report.json`, the `goals` object records `status`
 (`reached`, `unreached`, or `none_declared`), `required`, the counts, the
 `unreached` names, and an `inventory` entry per goal in declaration order. Each
 entry reports `inputs` (kept executions that reached the goal) and `first`, its
-*witness*—the first input that reached it—with `source` (`example`, `corpus`,
+*witness* (the first input that reached it) with `source` (`example`, `corpus`,
 or `exploration` with 1-based `attempt`). `summary.md` lists unreached goals
 first, followed by a table of reached goals and their witnesses.
 
 A campaign that breaks no property or trace rule yet leaves a goal unreached is
-`inconclusive` and exits with status `1`. Treat `inconclusive` as a safety net
-rather than a nuisance: missing a goal is not a defect in your code under test,
-it is a warning that the campaign lacked the evidence you asked for (just like
-an exploration that keeps zero inputs). Fix it by tightening your generator or
-by adding a purposeful `Fuzz.example` seed that enters the missing case.
+`inconclusive` and exits with status `1`. Unreached goals validate the campaign
+itself rather than blaming the code under test: they show that your generator
+and seeds never reached a case the oracle was meant to judge, just as keeping
+zero inputs does. Fix an `inconclusive` result by tightening the generator or
+adding a `Fuzz.example` seed that enters the missing case.
 
-Pass `--allow-unreached-goals` when partial evidence is intentional—for
-example, a fast `check` whose harder goals are left for exploration. The run's
+Pass `--allow-unreached-goals` when partial evidence is intentional (for
+example, a fast `check` whose harder goals are left for exploration). The run's
 outcome then ignores unreached goals while the report still lists them with
 `required` set to `false`. `accept` reports goals without failing on them.
 
@@ -224,12 +224,12 @@ Each finished region returns a `Star.Stats` record with exact, deterministic
 allocator figures:
 
 `allocs`, `reallocs`, `deallocs`:: Separate counts of Roc allocator calls. A
-  reallocation counts once under `reallocs`—not again as an allocation and a
+  reallocation counts once under `reallocs`, not again as an allocation and a
   deallocation. Total allocation requests equal `allocs + reallocs`.
 `requested_bytes`:: Total bytes requested by every allocation plus the full new
   size requested by every reallocation (including Roc's own allocation headers
   and excluding platform bookkeeping). This measures *allocator traffic*, not
-  copied bytes and not resident set size (RSS—the physical RAM pages mapped by
+  copied bytes and not resident set size (RSS, the physical RAM pages mapped by
   the operating system).
 `entry_live_allocs`, `entry_live_bytes`:: Roc allocations already alive when
   the region begins, such as the decoded input. They contribute to entry and
@@ -249,10 +249,10 @@ You can assert on any field of `Star.Stats` with ordinary Roc `if` / `crash`
 checks, or use the built-in helpers:
 
 * `Star.expect_allocs_at_most!(limit, || ...)` crashes if `allocs + reallocs`
-  exceeds `limit`—handy for verifying that an operation mutates uniquely owned
+  exceeds `limit`. Use it to verify that an operation mutates uniquely owned
   storage in place.
 * `Star.expect_allocs_at_least!(limit, || ...)` crashes if `allocs + reallocs`
-  falls below `limit`—useful for verifying copy-on-write on shared storage.
+  falls below `limit`. Use it to verify copy-on-write on shared storage.
 * `Star.expect_no_leaks!(|| ...)` crashes if the callback leaves net live
   allocations behind after its return value is dropped.
 
@@ -265,8 +265,8 @@ two reads, never on a raw process-wide total.
 === Declare logical trace rules
 
 Sometimes an operation returns the right answer even though it took the wrong
-internal path—silently falling back to a slower algorithm, validating twice, or
-skipping a step. Logical trace rules check the order and count of named events
+internal path (falling back to a slower algorithm, validating twice, or
+skipping a step). Logical trace rules check the order and count of named events
 within one input, with no brittle wall-clock timestamps:
 
 [source,roc]
@@ -301,11 +301,11 @@ and unfinished regions.
 [#allocation-ratchets]
 == Hold allocations under a baseline
 
-Because Roc allocation counts and byte totals are completely deterministic—no
-wall-clock noise, no warm-up runs, no statistical retries—you can record each
+Because Roc allocation counts and byte totals are completely deterministic (no
+wall-clock noise, warm-up runs, or statistical retries), you can record each
 declared example's observations once and use them as a *ratchet*: a ceiling
-that fails CI when memory usage silently rises, while passing and pointing out
-when an optimization lowers it.
+that fails CI when memory usage rises, while passing and pointing out when an
+optimization lowers it.
 
 Allocation baselines complement
 xref:performance.adoc#performance-budgets[performance budgets

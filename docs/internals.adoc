@@ -87,10 +87,11 @@ important failure artifacts whenever exact historical reproduction matters.
 [#understand-generator-dispatch]
 == Understand generator dispatch
 
-`generator_for` uses Roc's ordinary static dispatch. It is a method associated
-with the target's input type — not a runtime interface, registry, or callback
-table. Package APIs can require their own methods with `where` clauses, so the
-method does not need to be a compiler-defined name.
+`generator_for` uses Roc's ordinary static dispatch. It is a method on the
+target's input type, resolved at compile time instead of through a runtime
+interface, registry, or callback table. Package APIs can require their own
+methods with `where` clauses, so the method does not need to be a
+compiler-defined name.
 
 The pattern mirrors `Json.parser_for`:
 

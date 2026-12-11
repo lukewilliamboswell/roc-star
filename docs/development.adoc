@@ -5,10 +5,9 @@
 roc-star exists to help Roc programmers deliver quality software. Judge a
 change by these goals:
 
-* *Correctness and performance together.* They are two critical quality
-  factors and often the foundation of the rest, and they are hard to balance
-  without suitable tooling. A tool for one should not make the other harder to
-  see.
+* *Correctness and performance together.* Correctness fixes can regress
+  scaling, and optimizations can break invariants. A tool for one should not
+  make the other harder to see.
 * *Tools that work well together.* One target file, one executable, one
   vocabulary and one shape of report. A result from one tool should be usable
   by another without conversion.

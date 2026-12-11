@@ -5,8 +5,7 @@ Every compiled roc-star executable contains its supervisor, baseline reader,
 benchmark runner, SQLite suite writer, and evidence writer. A CI job only needs
 Roc and the compiled binary.
 
-Testing does not have to be all-or-nothing. Slice pure sub-systems out of your
-application and add the CI checks that match each slice:
+Match the CI command to each kind of target:
 
 * *State-machine searches and integer proofs*: run `roc test` (or
   `roc test --opt=speed` for larger `Model.check` graphs and `Solve.prove`
@@ -146,10 +145,10 @@ For a single property target with `--report-dir`:
 
 For a project combining `roc test` checks, a multi-discipline `Star.suite`
 with fuzz exploration, and undistorted `Bench` growth checks, build the same
-suite entry point twice—once with `--fuzz --debug` for exploration and once
-with `--debug` for clean profiling and benchmarking (see
-xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both])—and
-upload the resulting SQLite reports as CI artifacts:
+suite entry point twice (once with `--fuzz --debug` for exploration and once
+with `--debug` for clean profiling and benchmarking; see
+xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both])
+and upload the resulting SQLite reports as CI artifacts:
 
 [source,yaml]
 ----
@@ -186,7 +185,12 @@ that every source branch ran. A retained corpus and a declared regression
 inventory serve different purposes: corpus reduction can drop redundant seeds,
 whereas source-declared examples still run independently on every `check`.
 Inspect attempted, accepted, and rejected execution counts to confirm the
-property exercised useful inputs — a campaign that rejects every input provides
-no passing evidence. Where an exhaustive answer matters, combine fuzzing with
-`Model` state-space searches, `Solve` bit-vector proofs, and `Bench` workloads
-on the same sub-system.
+property exercised useful inputs, because a campaign that rejects every input
+provides no passing evidence.
+
+CI treats unreached goals (`inconclusive`), zero accepted inputs, vacuous
+implications (`Solve.prove_target` / `Solve.prove_when_target`), and surviving
+mutants (`Model.mutants_target`, `Fuzz.mutants_target`) as verification
+failures rather than silent passes. Combining `Solve` proofs and `Model`
+searches with concrete fuzzing, runtime observations, and `Bench` workloads on
+the same sub-system checks both the specification and the compiled executable.
