@@ -7,12 +7,9 @@ Tooling := [].{
 
 	## The release tag in the roc-stable download recipe.
 	stable_tag = |blueprint|
-		match Str.split_on(blueprint, "Fetch(\"roc-stable\", Recipes.roc_nightly(\"") {
-			[_, rest] => match Str.split_on(rest, "\"") {
-				[tag, ..] if !tag.is_empty() => Ok(tag)
-				_ => Err(MissingToolingCompiler)
-			}
-			_ => Err(MissingToolingCompiler)
+		match extract_stable_tag(blueprint, "Fetch(\"roc-stable\", Recipes.roc_release(\"") {
+			Ok(tag) => Ok(tag)
+			Err(_) => extract_stable_tag(blueprint, "Fetch(\"roc-stable\", Recipes.roc_nightly(\"")
 		}
 
 	## Every bundle URL listed under `RocPackages([...])`.
@@ -54,7 +51,21 @@ Tooling := [].{
 		}
 }
 
+extract_stable_tag = |blueprint, marker|
+	match Str.split_on(blueprint, marker) {
+		[_, rest] => match Str.split_on(rest, "\"") {
+			[tag, ..] if !tag.is_empty() => Ok(tag)
+			_ => Err(MissingToolingCompiler)
+		}
+		_ => Err(MissingToolingCompiler)
+	}
+
 sample = "app [config] { pf: platform \"https://example.org/blueprint.tar.zst\" }\nconfig = [\n\tEnvironment(\"dev\", [\n\t\tPrograms([Fetch(\"roc-stable\", Recipes.roc_nightly(\"nightly-2026-09-29-7f11a82\"))]),\n\t\t# A comment that mentions \"https://example.org/ignored.tar.zst\".\n\t\tRocPackages([\n\t\t\t\"https://example.org/one.tar.zst\",\n\t\t\t# \"https://example.org/commented.tar.zst\",\n\t\t\t\"https://example.org/two.tar.zst\",\n\t\t]),\n\t]),\n]\n"
+
+release_sample = "app [config] { pf: platform \"https://example.org/blueprint.tar.zst\" }\nconfig = [\n\tEnvironment(\"dev\", [\n\t\tPrograms([Fetch(\"roc-stable\", Recipes.roc_release(\"0.1.0\"))]),\n\t]),\n]\n"
+
+## stable_tag extracts the pinned roc-stable release version from Blueprint.roc.
+expect Tooling.stable_tag(release_sample) == Ok("0.1.0")
 
 ## stable_tag extracts the pinned roc-stable nightly tag from Blueprint.roc.
 expect Tooling.stable_tag(sample) == Ok("nightly-2026-09-29-7f11a82")

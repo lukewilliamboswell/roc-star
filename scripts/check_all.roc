@@ -2,7 +2,7 @@
 app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-27-f79ae91",
+	roc: "0.1.0",
 }
 
 import cli.OsStr
@@ -33,7 +33,8 @@ check_tooling! = |stable| {
 	for path in app_files {
 		stable.run!(["check", Path.to_os_str(path)])?
 	}
-	(Script.roc_stable!()?).run!(["scripts/check_supply_chain.roc"])
+	(Script.roc_stable!()?).run!(["scripts/check_supply_chain.roc"])?
+	Script.command("roc-policy").run!(["check-pins", "--root", ".", "--blueprint", "Blueprint.roc", "--scripts-dir", "scripts", "--exclude", ".claude/**"])
 }
 
 check_platform! = |roc| {

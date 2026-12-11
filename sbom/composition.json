@@ -249,6 +249,11 @@
       "reason": "coreutils is a development and release tool; nothing it provides ships"
     },
     {
+      "input": "tool:nix#curl",
+      "component": "",
+      "reason": "curl is a development and build-input download tool; nothing it provides ships"
+    },
+    {
       "input": "tool:nix#gh",
       "component": "",
       "reason": "gh is a development and release tool; nothing it provides ships"
@@ -282,6 +287,21 @@
       "input": "program:roc-docs:aarch64-darwin",
       "component": "",
       "reason": "Documentation renderer; the manual is a separate release file"
+    },
+    {
+      "input": "program:roc-policy:x86_64-linux",
+      "component": "",
+      "reason": "Repository policy and pin checker; nothing it provides ships"
+    },
+    {
+      "input": "program:roc-policy:aarch64-linux",
+      "component": "",
+      "reason": "Repository policy and pin checker; nothing it provides ships"
+    },
+    {
+      "input": "program:roc-policy:aarch64-darwin",
+      "component": "",
+      "reason": "Repository policy and pin checker; nothing it provides ships"
     },
     {
       "input": "roc-package:7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr",

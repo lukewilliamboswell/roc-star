@@ -101,12 +101,12 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
 
       - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
@@ -127,7 +127,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
 
@@ -152,12 +152,12 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
 
       - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
@@ -199,30 +199,8 @@ jobs:
           echo "url=$(jq -er .bundle.url .release/previous-release.json)" >> "$GITHUB_OUTPUT"
           echo "version=$(jq -er .version .release/previous-release.json)" >> "$GITHUB_OUTPUT"
 
-      # The new parser contract prevents the latest compiler from loading 0.5.0.
-      # Use the last nightly that passed its published examples to compare both APIs.
-      - name: Check the public API against 0.5.0
-        if: steps.previous.outputs.version == '0.5.0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREVIOUS_URL: ${{ steps.previous.outputs.url }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.release_version }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          work=$(mktemp -d "$RUNNER_TEMP/roc-bump.XXXXXX")
-          tag=nightly-2026-11-09-9e85de7
-          archive=roc_nightly-linux_x86_64-${tag#nightly-}.tar.gz
-          gh release download "$tag" --repo roc-lang/nightlies --pattern "$archive" --dir "$work"
-          printf '%s  %s\n' 9d2480e900bee27cae0974266c088f43e8e2ceaa6543c2be7314b7bdd2b7891d "$work/$archive" | sha256sum -c
-          tar -xzf "$work/$archive" -C "$work"
-          args=(bump --old "$PREVIOUS_URL")
-          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
-            args+=(--expect "${RELEASE_VERSION%%-*}")
-          fi
-          "$work/${archive%.tar.gz}/roc" "${args[@]}" platform/main.roc
-
       - name: Report the bump this change needs
-        if: github.event_name != 'workflow_dispatch' && steps.previous.outputs.version != '0.5.0'
+        if: github.event_name != 'workflow_dispatch'
         env:
           PREVIOUS_URL: ${{ steps.previous.outputs.url }}
         run: roc bump --old "$PREVIOUS_URL" platform/main.roc
@@ -230,7 +208,6 @@ jobs:
       # A dry run skips this. A release fails here when the requested version
       # understates the change to the public API.
       - name: Check the version against the public API
-        if: steps.previous.outputs.version != '0.5.0'
         uses: roc-lang/release-package/actions/run-bump-check@d2560ead9f724bfaabfbc8134b8895e120171064 # main
         with:
           release_version: ${{ needs.validate.outputs.release_version }}
@@ -286,7 +263,7 @@ jobs:
       # from a locked supplier file, so there is no supplier SBOM to fetch.
       - id: sbom
         name: Bind the bundle's SBOM sidecars
-        uses: lukewilliamboswell/roc-automation/actions/sbom-sidecars@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/sbom-sidecars@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           files: ${{ steps.bundle.outputs.file }}
           version: ${{ needs.validate.outputs.release_version }}
@@ -344,28 +321,29 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
 
       - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
       - id: renderer
         name: Locate the roc-docs renderer Blueprint.lock pins
-        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           task: docs-path
-          label: roc-docs tools-0.12.0
+          label: roc-docs tools-0.14.0
 
       - id: docs
         name: Build versioned HTML, PDF, and API documentation
-        uses: lukewilliamboswell/roc-automation/actions/build-docs@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/build-docs@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           renderer-binary: ${{ steps.renderer.outputs.binary }}
           site-url: https://lukewilliamboswell.github.io/roc-star/
+          repository-url: https://github.com/lukewilliamboswell/roc-star
           pdf-filename: roc-star.pdf
           docs-version: ${{ needs.validate.outputs.release_version }}
           api-entrypoint: platform/main.roc
@@ -411,7 +389,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
 
@@ -421,16 +399,15 @@ jobs:
 
       - name: Install the Roc nightly this run resolved
         if: matrix.compiler == 'nightly'
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
 
       - name: Install the numbered Roc release
         if: matrix.compiler != 'nightly'
-        uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf # main
+        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
-          version: ${{ matrix.compiler }}
-          cache: 'false'
+          nightly-tag: ${{ matrix.compiler }}
 
       - name: Record the compiler under test
         env:
@@ -646,7 +623,7 @@ jobs:
       # publishes. It refuses a tag that already exists.
       - id: publish
         name: Stage a draft, verify every asset, then publish
-        uses: lukewilliamboswell/roc-automation/actions/publish-release@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/publish-release@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           version: ${{ needs.validate.outputs.release_version }}
           prerelease: ${{ needs.validate.outputs.is_prerelease }}

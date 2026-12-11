@@ -94,7 +94,7 @@ RupCheck := [].{
 			Err(BadToken)
 		} else {
 			signed = if $neg {
-				-$val
+				0 - $val
 			} else {
 				$val
 			}

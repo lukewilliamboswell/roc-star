@@ -9,7 +9,7 @@
 # release named below; it runs the scripts under scripts/. The platform and its
 # targets are checked, built and run with whatever `roc` is on PATH, which is
 # meant to be the latest nightly, so nothing here provides a bare `roc`.
-app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.15.0-rc.1/FwWWY6PczB7QsUoWKgaLTuBGGajLjfA4MhaLD36sJxrN.tar.zst" }
+app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.15.0/5giAmGTfXJEHeG1gewGLv1fCGsF8cWowLJLkk7qij9di.tar.zst" }
 
 import pf.Config
 import pf.Recipes
@@ -24,9 +24,10 @@ config = [
 		[
 			Programs([
 				Fetch("zig", zig_archive),
-				Fetch("roc-stable", Recipes.roc_nightly("nightly-2026-11-27-f79ae91")),
+				Fetch("roc-stable", Recipes.roc_release("0.1.0")),
 				# The shared documentation renderer, as actions/build-docs runs it.
-				Fetch("roc-docs", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.12.0/roc-docs-{system}")),
+				Fetch("roc-docs", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-docs-{system}")),
+				Fetch("roc-policy", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-policy-{system}")),
 			]),
 			# Every bundle the scripts depend on, including dependencies of
 			# dependencies: `roc-stable deps scripts/check_all.roc` lists them.
@@ -43,7 +44,7 @@ config = [
 			]),
 			# llvm-objcopy strips the host's debug information and keeps its
 			# symbols (scripts/build_platform.roc).
-			Tools(["nix#coreutils", "nix#gh", "nix#git", "nix#jq", "nix#llvm"]),
+			Tools(["nix#coreutils", "nix#curl", "nix#gh", "nix#git", "nix#jq", "nix#llvm"]),
 			Expect(["sh"]),
 		],
 	),

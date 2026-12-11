@@ -10,13 +10,13 @@ runs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: lukewilliamboswell/roc-automation
-        ref: acc5efdcd929b38e665cd3ae6e694d1c4887f9c7
+        ref: c554614bc0fe370558c10845ba94e9ef355fe11e
         path: .test-cache/shared-automation
         persist-credentials: false
     - id: tooling
-      uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+      uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
       with:
-        nightly-tag: nightly-2026-10-09-258ab27
+        nightly-tag: '0.1.0'
     - shell: bash
       env:
         TOOLING_ROC: ${{ steps.tooling.outputs.roc }}

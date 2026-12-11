@@ -37,7 +37,7 @@ import Target
 ## building is still measured running. The runner holds the input and the
 ## result of `run` until the measurement has stopped and releases them after
 ## it, so releasing them is not counted, and the work that produces the
-## result cannot be optimised away. Because the runner holds the input, `run`
+## result cannot be optimized away. Because the runner holds the input, `run`
 ## shares it, and a `run` that updates its input in place copies it first:
 ## use [`in_place`](#Bench.in_place) when updating the input is the
 ## operation.

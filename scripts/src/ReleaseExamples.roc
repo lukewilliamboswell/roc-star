@@ -422,6 +422,7 @@ seed_bytes = |hex| {
 }
 
 seed_nibble = |byte| if (byte >= '0' and byte <= '9') Ok(byte - '0') else if (byte >= 'a' and byte <= 'f') Ok(byte - 'a' + 10) else Err(InvalidSeedHex)
+
 ## seed_bytes decodes lowercase hex pairs into raw bytes.
 expect seed_bytes("00ff10") == Ok([0, 255, 16])
 

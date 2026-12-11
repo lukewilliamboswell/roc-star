@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	arg_path: "https://github.com/roc-lang/path/releases/download/4.0.0/7YfABZPwJAXtLBY2vm8FqMyGAtNxncCJ65HdNKHFGNnE.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-27-f79ae91",
+	roc: "0.1.0",
 }
 
 import cli.Path
@@ -39,19 +39,12 @@ main! = |_args| {
 	compilers = compilers!()?
 
 	if version == Version.dry_run {
-		var $highest = Err(NoReleaseNotes)
+		var $names = []
 		for path in Files.direct_files!("docs/releases")? {
 			name = Path.filename(path).map_ok(Path.display).map_err(|_| InvalidReleaseNotePath(Path.display(path)))?
-			if Script.ends_with(name, ".adoc") {
-				candidate = Str.replace_each(name, ".adoc", "")
-				key = order_key(candidate)?
-				$highest = match $highest {
-					Ok((_, best)) if !later(key, best) => $highest
-					_ => Ok((candidate, key))
-				}
-			}
+			$names = $names.append(name)
 		}
-		(highest, _) = $highest?
+		highest = highest_release_note($names)?
 		if highest == previous {
 			Path.write_utf8!(notes_path, "Dry run: ${highest} is the highest version under docs/releases/ and is already released, so there are no notes to render.\n")?
 			return Script.pass!("Release notes dry run: ${highest} is already released")
@@ -96,7 +89,34 @@ compilers! = || {
 
 ## Where the bundle's SBOM is, what it is, and what it does not establish.
 sbom_section = |bundle_url|
-	"## Software bill of materials\n\nThe bundle's SBOM sits beside it, bound to its SHA-256 and attested with it: [SPDX](${bundle_url}.spdx.json), [CycloneDX](${bundle_url}.cdx.json) and the [evidence manifest](${bundle_url}.sbom-manifest.json). It lists every member of the archive by digest, and the platform, libFuzzer, Zig runtime, musl and LLVM runtimes as components; Zig is a build dependency. It marks as incomplete which upstream sources each object file holds, and the compiler that ran `roc bundle`, which is named under Compilers.\n"
+	"## Software bill of materials\n\nThe bundle's SBOM sits beside it, bound to its SHA-256 and attested with it: [SPDX 3.0.1](${bundle_url}.spdx.json), [SPDX 2.3](${bundle_url}.spdx-2.3.json), [CycloneDX](${bundle_url}.cdx.json) and the [evidence manifest](${bundle_url}.sbom-manifest.json). It lists every member of the archive by digest, and the platform, libFuzzer, SQLite, Zig runtime, musl and LLVM runtimes as contained components; rocsat is a runtime package dependency, and Zig and `llvm-objcopy` are build dependencies. It marks as incomplete which upstream sources each object file holds, and the compiler that ran `roc bundle`, which is named under Compilers.\n"
+
+## Choose the highest release version among filenames under docs/releases/,
+## skipping non-AsciiDoc files and the author template.
+highest_release_note : List(Str) -> Try(Str, _)
+highest_release_note = |names| {
+	var $highest = Err(NoReleaseNotes)
+	for name in names {
+		if Script.ends_with(name, ".adoc") and name != "template.adoc" {
+			candidate = Str.replace_each(name, ".adoc", "")
+			key = order_key(candidate)?
+			$highest = match $highest {
+				Ok((_, best)) if !later(key, best) => $highest
+				_ => Ok((candidate, key))
+			}
+		}
+	}
+	match $highest {
+		Ok((highest, _)) => Ok(highest)
+		Err(err) => Err(err)
+	}
+}
+
+## highest_release_note ignores template.adoc and selects the latest version.
+expect highest_release_note(["template.adoc", "0.8.0.adoc", "0.9.0-rc1.adoc", "0.9.0.adoc"]) == Ok("0.9.0")
+
+## highest_release_note returns NoReleaseNotes when only template.adoc is present.
+expect highest_release_note(["template.adoc"]) == Err(NoReleaseNotes)
 
 valid_release_version = |value| Version.semantic(value) or (ReleaseCandidate.parse(value) |> Try.is_ok)
 
