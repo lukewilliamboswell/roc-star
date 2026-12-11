@@ -85,13 +85,13 @@ import Telemetry
 ##
 ## A search keeps the states it has met and does not look at one twice. "The
 ## same state" is decided by `==` and the hash ([`check`](#Model.check)) or by a key you
-## give ([`explore`](#Model.explore)), and by default a state already met is dropped
-## before any rule sees it. So if two different states compare equal, the
-## second is never checked and nothing reachable only through it is ever
-## visited: a broken state can vanish without a word. Write a state's `is_eq`
-## by hand only if it compares everything `step` and the rules read. When in
-## doubt, search with `verify: EveryStep`, which checks the rules on every
-## state a step produces before asking whether it was met before.
+## give ([`explore`](#Model.explore)). [`explore`](#Model.explore) defaults to
+## `verify: EveryStep`, which checks the state rules on every state a step
+## produces before asking whether its key was met before, so a custom key cannot
+## silently hide a broken state behind an equal key. [`check`](#Model.check) fixes
+## the whole state as its key and uses `verify: NewStates`, which checks each
+## distinct state once; write a state's `is_eq` by hand only if it compares
+## everything `step` and the rules read.
 ##
 ## ## When the code under test crashes
 ##
@@ -284,6 +284,39 @@ Model := [].{
 	##   one of them is stuck, is not known.
 	Extent : [Exhausted, Bounded]
 
+	## Why a candidate sleep-set independence predicate failed validation.
+	##
+	## - `Reflexive`: `independent(a, a)` returned `Bool.True` for an enabled event `a`.
+	## - `Asymmetric`: `independent(a, b)` and `independent(b, a)` disagreed.
+	## - `DisablesPeer`: `independent(a, b)` returned `Bool.True`, but taking `first`
+	##   disabled `second`.
+	## - `NonCommuting`: `independent(a, b)` returned `Bool.True` and both stayed
+	##   enabled, but `key(step(step(s, first), second)) != key(step(step(s, second), first))`.
+	IndependenceFailureKind : [Reflexive, Asymmetric, DisablesPeer, NonCommuting]
+
+	## Witness to an unsound sleep-set independence predicate at the state
+	## reached by `trace` for the enabled event pair `(first, second)`.
+	IndependenceViolation(event) : {
+		kind : IndependenceFailureKind,
+		trace : List(event),
+		first : event,
+		second : event,
+	}
+
+	## Options for [`check_independence`](#Model.check_independence).
+	IndependenceOptions(state, event, key) := {
+		depth : U64,
+		key : state -> key,
+		independent : event, event -> Bool,
+		max_states : U64 ?? U64.highest,
+	}
+
+	## Verdict of [`check_independence`](#Model.check_independence).
+	IndependenceVerdict(event) : [
+		Valid({ states : U64, pairs_checked : U64, extent : Extent }),
+		Unsound(IndependenceViolation(event)),
+	]
+
 	## What a search concluded.
 	##
 	## - `Holds`: no rule failed, as far as the extent says.
@@ -302,6 +335,9 @@ Model := [].{
 	## - `Unreached`: no `always` rule failed, and no state visited or step
 	##   taken satisfied this `sometimes` rule. When the extent is `Exhausted`
 	##   none ever will.
+	## - `PorUnsound`: inline sleep-set partial-order validation detected that
+	##   `options.independent` violates irreflexivity, symmetry, enabledness
+	##   preservation, or key-commutativity at `trace`. The search stopped there.
 	Verdict(event) : [
 		Holds(Extent),
 		Violated({ rule : Str, trace : List(event) }),
@@ -309,6 +345,7 @@ Model := [].{
 		Stranded({ rule : Str, trace : List(event) }),
 		Unfulfilled({ rule : Str, stem : List(event), cycle : List(event) }),
 		Unreached({ rule : Str, extent : Extent }),
+		PorUnsound(IndependenceViolation(event)),
 	]
 
 	## A verdict with the size of the search behind it: the number of distinct
@@ -337,7 +374,7 @@ Model := [].{
 	check : Machine(state, event), { depth : U64 } -> Search(event)
 		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	check = |machine, { depth }| {
-		report = explore(machine, { depth, key: itself })
+		report = explore(machine, { depth, key: itself, verify: NewStates })
 		{ verdict: report.verdict, states: report.states, depth: report.depth }
 	}
 
@@ -351,11 +388,11 @@ Model := [].{
 	##   the rest has no hash, such as a reference kept beside the real
 	##   structure. A key that leaves something out is only sound when the
 	##   rules pin the rest to it, and then only with `verify: EveryStep`.
-	## - `verify`: `NewStates` checks the state rules once for each new key.
-	##   `EveryStep` checks them on the state after every step, before asking
-	##   whether its key was met, so a broken state can no longer hide behind
-	##   an equal key. It costs one round of rules for each step instead of
-	##   each state, and it does not step from the hidden state. Rules about
+	## - `verify`: defaults to `EveryStep`, checking state rules on the state
+	##   after every step before asking whether its key was met, so a broken
+	##   state cannot hide behind an equal key. `NewStates` checks state rules
+	##   once per new key (faster when `key` is injective, as in [`check`](#Model.check)
+	##   and [`explore_exact_target`](#Model.explore_exact_target)). Rules about
 	##   steps are checked on every step either way.
 	## - `blame`: with `FirstRule`, `blamed` names the one rule the verdict
 	##   names. With `EveryRule` it names every `always` rule the offending
@@ -367,7 +404,8 @@ Model := [].{
 	##   partially-expanded states.
 	## - `independent`: opt-in sleep-set partial-order reduction. Requires an
 	##   injective `key`, symmetry, irreflexivity, and global commutativity with
-	##   enabledness preservation on all reachable states. Automatically disabled
+	##   enabledness preservation on all reachable states; validate with
+	##   [`check_independence`](#Model.check_independence). Automatically disabled
 	##   when step rules, temporal/liveness rules, or `Fingerprint128` are used.
 	## - `dedup`: `Exact` stores full keys in `seen`, while `Fingerprint128(fp)`
 	##   stores 128-bit `(U64, U64)` fingerprints paired automatically with
@@ -375,7 +413,7 @@ Model := [].{
 	Options(state, event, key) := {
 		depth : U64,
 		key : state -> key,
-		verify : [NewStates, EveryStep] ?? NewStates,
+		verify : [NewStates, EveryStep] ?? EveryStep,
 		blame : [FirstRule, EveryRule] ?? FirstRule,
 		max_states : U64 ?? U64.highest,
 		independent : [None, Independent((event, event -> Bool))] ?? None,
@@ -438,6 +476,59 @@ Model := [].{
 		finish_search(machine, options, $search)
 	}
 
+	## Validate a candidate sleep-set independence predicate with a bounded
+	## non-POR breadth-first search. At every visited state `s` and enabled
+	## pair `(a, b)`, verifies irreflexivity (`!indep(a, a)`), symmetry
+	## (`indep(a, b) == indep(b, a)`), enabledness preservation, and
+	## key-commutativity (`key(step(step(s, a), b)) == key(step(step(s, b), a))`).
+	check_independence : Machine(state, event), IndependenceOptions(state, event, key) -> IndependenceVerdict(event)
+		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	check_independence = |machine, options| {
+		var $seen = Set.empty().insert((options.key)(machine.init))
+		var $frontier = [{ state: machine.init, trace: [] }]
+		var $level = 0.U64
+		var $pairs_checked = 0.U64
+		var $budget_stopped = Bool.False
+		while $level < options.depth and !$frontier.is_empty() and !$budget_stopped and $seen.len() < options.max_states {
+			var $next = []
+			for node in $frontier {
+				if $seen.len() >= options.max_states {
+					$budget_stopped = Bool.True
+					break
+				}
+				enabled = (machine.enabled)(node.state)
+				var $peers = []
+				for event in enabled {
+					after = (machine.step)(node.state, event)
+					match check_transition_independence({
+						machine,
+						key: options.key,
+						independent: options.independent,
+						trace: node.trace,
+						peers: $peers,
+						event,
+						after,
+					}) {
+						SpotUnsound(violation) => return Unsound(violation)
+						SpotOk(checked) => {
+							$pairs_checked = $pairs_checked + checked
+							$peers = $peers.append({ event, after })
+						}
+					}
+					after_key = (options.key)(after)
+					if !$seen.contains(after_key) {
+						$seen = $seen.insert(after_key)
+						$next = $next.append({ state: after, trace: node.trace.append(event) })
+					}
+				}
+			}
+			$frontier = $next
+			$level = $level + 1
+		}
+		extent = if ($budget_stopped or !$frontier.is_empty()) Bounded else Exhausted
+		Valid({ states: $seen.len(), pairs_checked: $pairs_checked, extent })
+	}
+
 	## Configure a deterministic breadth-first search for `Star.suite`.
 	## `state_fields` supplies named values for the comparison between two
 	## states in a report. `events` can list event kinds that may stay disabled
@@ -461,7 +552,54 @@ Model := [].{
 	explore_target = |config| Target.new_verification({
 		name: config.name,
 		kind: ModelExplore,
-		run!: || explore_report!(config),
+		run!: || explore_report_with!(config, CustomKey),
+	}).with_paired_target(config.paired_target_name)
+
+	## Configure a deterministic full-state breadth-first search for `Star.suite`.
+	## Fixes `key: |state| state`, `dedup: Exact`, and `verify: NewStates` so
+	## full-state models run at full speed without a custom-key caveat.
+	ExploreExactTarget(state, event) := {
+		name : Str,
+		machine : Machine(state, event),
+		depth : U64,
+		blame : [FirstRule, EveryRule] ?? FirstRule,
+		max_states : U64 ?? U64.highest,
+		independent : [None, Independent((event, event -> Bool))] ?? None,
+		show_state : state -> Str,
+		show_event : event -> Str,
+		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
+		events : List(event) ?? [],
+		paired_target_name : Str ?? "",
+	}
+
+	## Search a model by its full state as a suite member, fixing `key` to the
+	## whole state and `verify: NewStates` with no custom-key caveat.
+	explore_exact_target : ExploreExactTarget(state, event) -> Target
+		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	explore_exact_target = |config| Target.new_verification({
+		name: config.name,
+		kind: ModelExplore,
+		run!: || explore_report_with!(
+			{
+				name: config.name,
+				machine: config.machine,
+				options: {
+					depth: config.depth,
+					key: itself,
+					verify: NewStates,
+					blame: config.blame,
+					max_states: config.max_states,
+					independent: config.independent,
+					dedup: Exact,
+				},
+				show_state: config.show_state,
+				show_event: config.show_event,
+				state_fields: config.state_fields,
+				events: config.events,
+				paired_target_name: config.paired_target_name,
+			},
+			ExactKey,
+		),
 	}).with_paired_target(config.paired_target_name)
 
 	## Canonical multiset counts for symmetric finite-state actors (ordered by
@@ -561,6 +699,15 @@ Model := [].{
 				"Unfulfilled: a trace of length ${stem.len().to_str()} halts without fulfilling \"${rule}\". Every state along it was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
 			} else {
 				"Unfulfilled: a fair run follows a stem of length ${stem.len().to_str()} and repeats a cycle of length ${cycle.len().to_str()} without fulfilling \"${rule}\". Every state in the cycle was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
+			}
+			PorUnsound({ kind, trace, first: _, second: _ }) => {
+				reason = match kind {
+					Reflexive => "marked an enabled event independent of itself"
+					Asymmetric => "gave asymmetric answers for an enabled event pair"
+					DisablesPeer => "marked an enabled pair independent even though one disables the other"
+					NonCommuting => "marked an enabled pair independent even though their keys do not commute"
+				}
+				"PorUnsound: the `independent` predicate ${reason} after a trace of length ${trace.len().to_str()}. ${stopped}"
 			}
 		}
 	}
@@ -928,6 +1075,7 @@ Model := [].{
 		outcome : [
 			Killed(Kill(event)),
 			Survived({ extent : Extent, states : U64, depth : U64 }),
+			PorUnsound(IndependenceViolation(event)),
 		],
 		states : U64,
 		steps : U64,
@@ -986,6 +1134,7 @@ Model := [].{
 					$killed = $killed + 1
 					Killed(GoalUnreached({ rule, extent }))
 				}
+				PorUnsound(violation) => PorUnsound(violation)
 			}
 			$results = $results.append({
 				name: mutant.name,
@@ -1000,7 +1149,7 @@ Model := [].{
 			results: $results,
 			killed: $killed,
 			survived: $survived,
-			all_killed: baseline_ok and $survived.is_empty(),
+			all_killed: baseline_ok and $killed == mutants.len(),
 		}
 	}
 
@@ -1016,6 +1165,7 @@ Model := [].{
 			Killed(Stranded({ trace, .. })) => Ok(trace)
 			Killed(Unfulfilled({ stem, cycle, .. })) => Ok(stem.concat(cycle))
 			Killed(GoalUnreached(_)) => Err(GoalOnly)
+			PorUnsound({ trace, .. }) => Ok(trace)
 		}
 	}
 
@@ -1026,10 +1176,12 @@ Model := [].{
 		killed = report.killed.to_str()
 		if !report.baseline_ok {
 			"Baseline failed before mutant validation could trust the spec (${explain(report.baseline)})."
-		} else if report.survived.is_empty() {
+		} else if report.killed == report.results.len() {
 			"All ${killed} of ${total} mutants killed. Baseline: ${explain(report.baseline)}"
-		} else {
+		} else if !report.survived.is_empty() {
 			"Spec quality failure: ${report.survived.len().to_str()} of ${total} mutants survived (${quoted(report.survived)}); ${killed} killed."
+		} else {
+			"Spec quality failure: partial-order independence failed on one or more mutants; ${killed} of ${total} killed."
 		}
 	}
 
@@ -1134,6 +1286,15 @@ Model := [].{
 	## Result of [`find_goal`](#Model.find_goal).
 	GoalVerdict(state, event) : SymbolicModel.GoalVerdict(state, event)
 
+	## Solver telemetry metric for one symbolic SAT claim.
+	SymbolicClaimMetric : SymbolicModel.ClaimMetric
+
+	## Action guard non-vacuity check result for one symbolic action.
+	SymbolicActionVacuity(event) : SymbolicModel.ActionVacuity(event)
+
+	## Result of checking one symbolic `sometimes` or `step_sometimes` goal.
+	SymbolicGoalCheck(state, event) : SymbolicModel.GoalCheck(state, event)
+
 	## Symbolic rules partitioned by kind.
 	SortedRules(state, event, truth) : SymbolicModel.SortedRules(state, event, truth)
 
@@ -1199,18 +1360,74 @@ Model := [].{
 	prove_inductive : SymbolicMachine(state, event), InductiveOptions -> Try(InductionVerdict(state, event), SymbolicProblem)
 	prove_inductive = |machine, cfg| SymbolicModel.prove_inductive(lower_machine(machine), cfg)
 
+	## Like [`prove_inductive`](#Model.prove_inductive), also returning per-claim
+	## certification metrics, action-guard vacuity results, and checked goals.
+	prove_inductive_detailed : SymbolicMachine(state, event),
+	InductiveOptions -> Try(
+		{
+			verdict : InductionVerdict(state, event),
+			claims : List(SymbolicClaimMetric),
+			action_vacuity : List(SymbolicActionVacuity(event)),
+			goals : List(SymbolicGoalCheck(state, event)),
+		},
+		SymbolicProblem,
+	)
+	prove_inductive_detailed = |machine, cfg| {
+		res = SymbolicModel.prove_inductive_with_metrics(lower_machine(machine), cfg)?
+		Ok({ verdict: res.verdict, claims: res.claims, action_vacuity: res.action_vacuity, goals: res.goals })
+	}
+
 	## Bounded model checking from `init` up to `depth` symbolic steps within a total conflict `budget`.
 	bmc : SymbolicMachine(state, event), BmcOptions -> Try(BmcVerdict(state, event), SymbolicProblem)
 	bmc = |machine, cfg| SymbolicModel.bmc(lower_machine(machine), cfg)
+
+	## Like [`bmc`](#Model.bmc), also returning per-claim certification metrics and checked goals.
+	bmc_detailed : SymbolicMachine(state, event),
+	BmcOptions -> Try(
+		{
+			verdict : BmcVerdict(state, event),
+			claims : List(SymbolicClaimMetric),
+			goals : List(SymbolicGoalCheck(state, event)),
+		},
+		SymbolicProblem,
+	)
+	bmc_detailed = |machine, cfg| SymbolicModel.bmc_with_metrics(lower_machine(machine), cfg)
 
 	## Prove safety and `at_rest` by k-step simple-path induction for `k = 1..=max_k`.
 	prove_k_inductive : SymbolicMachine(state, event), KInductiveOptions -> Try(KInductionVerdict(state, event), SymbolicProblem)
 	prove_k_inductive = |machine, cfg| SymbolicModel.prove_k_inductive(lower_machine(machine), cfg)
 
+	## Like [`prove_k_inductive`](#Model.prove_k_inductive), also returning per-claim
+	## certification metrics, action-guard vacuity results, and checked goals.
+	prove_k_inductive_detailed : SymbolicMachine(state, event),
+	KInductiveOptions -> Try(
+		{
+			verdict : KInductionVerdict(state, event),
+			claims : List(SymbolicClaimMetric),
+			action_vacuity : List(SymbolicActionVacuity(event)),
+			goals : List(SymbolicGoalCheck(state, event)),
+		},
+		SymbolicProblem,
+	)
+	prove_k_inductive_detailed = |machine, cfg| SymbolicModel.prove_k_inductive_with_metrics(lower_machine(machine), cfg)
+
 	## Find a shortest concrete trace up to `depth` reaching the named `sometimes`
 	## or `step_sometimes` goal.
 	find_goal : SymbolicMachine(state, event), Str, GoalOptions -> Try(GoalVerdict(state, event), SymbolicProblem)
 	find_goal = |machine, goal_name, cfg| SymbolicModel.find_goal(lower_machine(machine), goal_name, cfg)
+
+	## Like [`find_goal`](#Model.find_goal), also returning per-claim certification metrics and effort.
+	find_goal_detailed : SymbolicMachine(state, event),
+	Str,
+	GoalOptions -> Try(
+		{
+			verdict : GoalVerdict(state, event),
+			claims : List(SymbolicClaimMetric),
+			effort : Solve.Effort,
+		},
+		SymbolicProblem,
+	)
+	find_goal_detailed = |machine, goal_name, cfg| SymbolicModel.find_goal_with_metrics(lower_machine(machine), goal_name, cfg)
 
 	## Configuration for [`prove_inductive_target`](#Model.prove_inductive_target).
 	ProveInductiveTarget(state, event) := {
@@ -1220,6 +1437,9 @@ Model := [].{
 		show_event : event -> Str,
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
 		budget : U64 ?? Solve.default_budget,
+		certify : Solve.Certify ?? Auto,
+		vacuity : [Check, Ignore] ?? Check,
+		check_goals : [Ignore, CheckWithin(U64)] ?? Ignore,
 		paired_target_name : Str ?? "",
 	}
 
@@ -1232,6 +1452,8 @@ Model := [].{
 		show_event : event -> Str,
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
 		budget : U64 ?? Solve.default_budget,
+		certify : Solve.Certify ?? Auto,
+		check_goals : [Ignore, CheckWithin(U64)] ?? Ignore,
 		paired_target_name : Str ?? "",
 	}
 
@@ -1244,33 +1466,220 @@ Model := [].{
 		show_event : event -> Str,
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
 		budget : U64 ?? Solve.default_budget,
+		certify : Solve.Certify ?? Auto,
+		vacuity : [Check, Ignore] ?? Check,
+		check_goals : [Ignore, CheckWithin(U64)] ?? Ignore,
 		paired_target_name : Str ?? "",
 	}
 
 	## Run symbolic 1-step induction as a suite verification target.
 	prove_inductive_target : ProveInductiveTarget(state, event) -> Target
-	prove_inductive_target = |config| Target.new_verification({
+	prove_inductive_target = |config| Target.new_verification_with({
 		name: config.name,
 		kind: ModelExplore,
-		run!: || run_prove_inductive_target!(config),
+		run!: |flags| run_prove_inductive_target!(config, Target.verification_certify(flags)),
 	}).with_paired_target(config.paired_target_name)
 
 	## Run symbolic bounded model checking as a suite verification target.
 	## Passing within `depth` exits with status `4` (`passed_bounded`).
 	bmc_target : BmcTarget(state, event) -> Target
-	bmc_target = |config| Target.new_verification({
+	bmc_target = |config| Target.new_verification_with({
 		name: config.name,
 		kind: ModelExplore,
-		run!: || run_bmc_target!(config),
+		run!: |flags| run_bmc_target!(config, Target.verification_certify(flags)),
 	}).with_paired_target(config.paired_target_name)
 
 	## Run k-step simple-path induction as a suite verification target.
 	prove_k_inductive_target : ProveKInductiveTarget(state, event) -> Target
-	prove_k_inductive_target = |config| Target.new_verification({
+	prove_k_inductive_target = |config| Target.new_verification_with({
 		name: config.name,
 		kind: ModelExplore,
-		run!: || run_prove_k_inductive_target!(config),
+		run!: |flags| run_prove_k_inductive_target!(config, Target.verification_certify(flags)),
 	}).with_paired_target(config.paired_target_name)
+
+	# -- Zero-SAT differential cross-checking (`Machine` <-> `SymbolicMachine`) --
+
+	## Bridge lifting concrete states and events to ground symbolic terms for
+	## zero-SAT differential cross-checking via `.eval()`.
+	CrossCheckBridge(c_state, c_event, s_state, s_event) := {
+		lift_state : c_state -> s_state,
+		lift_event : c_event -> s_event,
+		action_index : c_event -> U64,
+		probe_events : c_state -> List(c_event) ?? no_probe_events,
+		check_helpers : Bool ?? Bool.True,
+		check_symbolic_only_rules : Bool ?? Bool.True,
+		require_matching_rules : Bool ?? Bool.False,
+	}
+
+	## Build a zero-boilerplate `CrossCheckBridge` when concrete and symbolic
+	## machines share unit event tags (`c_event == s_event`), extracting each
+	## action's constant tag via `Solve.extract_pure` with zero SAT calls and
+	## automatically probing all unit events at every visited state.
+	unit_bridge : SymbolicMachine(s_state, event), (c_state -> s_state) -> CrossCheckBridge(c_state, event, s_state, event)
+		where [event.is_eq : event, event -> Bool]
+	unit_bridge = |symbolic, lift_state| {
+		var $events = List.with_capacity(symbolic.actions.len())
+		var $idx = 0
+		for act in symbolic.actions {
+			if !act.is_unit {
+				crash "Model.unit_bridge: action ${$idx.to_str()} is not a unit action; build a CrossCheckBridge directly"
+			}
+			ev = match Solve.extract_pure(act.event) {
+				Ok(u) => u
+				Err(_) => crash "Model.unit_bridge: action ${$idx.to_str()} declares free variables; build a CrossCheckBridge directly"
+			}
+			$events = $events.append(ev)
+			$idx = $idx + 1
+		}
+		{
+			lift_state,
+			lift_event: |ev| ev,
+			action_index: |ev| position($events, ev) ?? $events.len(),
+			probe_events: |_| $events,
+		}
+	}
+
+	## One concrete-vs-symbolic discrepancy found during zero-SAT cross-checking.
+	Discrepancy(c_state, c_event) : [
+		InitMismatch({ concrete : c_state }),
+		HelperMismatch({ helper : [Same, Share, Choose], state : c_state }),
+		InvalidActionIndex({ state : c_state, event : c_event, index : U64, action_count : U64 }),
+		GuardMismatch({ state : c_state, event : c_event, concrete_enabled : Bool, symbolic_enabled : Bool }),
+		StepMismatch({ state : c_state, event : c_event, concrete_after : c_state }),
+		AtRestMismatch({ state : c_state, concrete_at_rest : Bool, symbolic_at_rest : Bool }),
+		RuleMismatch({ kind : Str, rule : Str, state : c_state, concrete : Bool, symbolic : Bool }),
+		RuleInventoryMismatch({ side : [ConcreteOnly, SymbolicOnly], kind : Str, rule : Str }),
+		SymbolicInvariantViolated({ rule : Str, state : c_state }),
+		SymbolicCrashed({ context : Str, state : c_state, problem : SymbolicProblem }),
+	]
+
+	## Result of differential cross-checking between a concrete `Machine` and a `SymbolicMachine`.
+	CrossCheckVerdict(c_state, c_event) : [
+		Agreed({ states : U64, steps : U64, extent : [Trace, Exhausted, Bounded] }),
+		Disagreed({ trace : List(c_event), discrepancy : Discrepancy(c_state, c_event) }),
+		Disabled({ at : U64, trace : List(c_event) }),
+	]
+
+	## Options for [`cross_check_explore`](#Model.cross_check_explore).
+	CrossCheckExploreConfig(c_state, c_event, s_state, s_event, key) := {
+		concrete : Machine(c_state, c_event),
+		symbolic : SymbolicMachine(s_state, s_event),
+		bridge : CrossCheckBridge(c_state, c_event, s_state, s_event),
+		depth : U64,
+		key : c_state -> key,
+		max_states : U64 ?? U64.highest,
+	}
+
+	## Configuration for [`cross_check_walk_target`](#Model.cross_check_walk_target).
+	CrossCheckWalkTarget(c_state, c_event, s_state, s_event) := {
+		name : Str,
+		concrete : Machine(c_state, c_event),
+		symbolic : SymbolicMachine(s_state, s_event),
+		bridge : CrossCheckBridge(c_state, c_event, s_state, s_event),
+		examples : List(Fuzz.Example(List(U8))) ?? [],
+		paired_target_name : Str ?? "",
+	}
+
+	## Configuration for [`cross_check_apply_target`](#Model.cross_check_apply_target).
+	CrossCheckApplyTarget(c_state, c_event, s_state, s_event) := {
+		name : Str,
+		concrete : Machine(c_state, c_event),
+		symbolic : SymbolicMachine(s_state, s_event),
+		bridge : CrossCheckBridge(c_state, c_event, s_state, s_event),
+		decode : List(U8) -> List(c_event),
+		examples : List(Fuzz.Example(List(U8))) ?? [],
+		paired_target_name : Str ?? "",
+	}
+
+	## Differentially cross-check a concrete trace against a `SymbolicMachine`
+	## purely via `.eval()` with zero SAT calls.
+	cross_check_trace : {
+		concrete : Machine(c_state, c_event),
+		symbolic : SymbolicMachine(s_state, s_event),
+		bridge : CrossCheckBridge(c_state, c_event, s_state, s_event),
+		trace : List(c_event),
+	} -> CrossCheckVerdict(c_state, c_event)
+		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+	cross_check_trace = |{ concrete, symbolic, bridge, trace }|
+		run_cross_check_trace(concrete, symbolic, bridge, trace)
+
+	## Breadth-first explore `concrete` up to `depth` and cross-check every
+	## visited state and transition against `symbolic` with zero SAT calls,
+	## returning a shortest discrepancy trace if the two models diverge.
+	cross_check_explore : CrossCheckExploreConfig(c_state, c_event, s_state, s_event, key) -> CrossCheckVerdict(c_state, c_event)
+		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+	cross_check_explore = |config|
+		run_cross_check_explore(config)
+
+	## Replay a symbolic counterexample or witness trace (from `bmc`,
+	## `prove_k_inductive`, or `find_goal`) on the concrete `Machine` by lowering
+	## each symbolic event and running [`cross_check_trace`](#Model.cross_check_trace).
+	replay_symbolic_trace : {
+		concrete : Machine(c_state, c_event),
+		symbolic : SymbolicMachine(s_state, s_event),
+		bridge : CrossCheckBridge(c_state, c_event, s_state, s_event),
+		lower_event : s_event -> c_event,
+		trace : List(s_event),
+	} -> CrossCheckVerdict(c_state, c_event)
+		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+	replay_symbolic_trace = |{ concrete, symbolic, bridge, lower_event, trace }|
+		run_cross_check_trace(concrete, symbolic, bridge, trace.map(lower_event))
+
+	## Fuzz target driving random walks on `concrete` and differentially
+	## checking every step against `symbolic` with zero SAT calls.
+	cross_check_walk_target : CrossCheckWalkTarget(c_state, c_event, s_state, s_event) -> Target
+		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+	cross_check_walk_target = |config| {
+		concrete = config.concrete
+		symbolic = config.symbolic
+		bridge = config.bridge
+		Fuzz.target_with!({
+			name: config.name,
+			examples: config.examples,
+			generator: Fuzz.raw_bytes,
+			test!: |bytes| match run_cross_check_walk_bytes(concrete, symbolic, bridge, bytes) {
+				Agreed(_) => {
+					Star.mark!("symbolic and concrete agreed")
+					Fuzz.keep
+				}
+				Disagreed({ trace, discrepancy }) =>
+					crash "Model.cross_check_walk_target: ${Str.inspect(discrepancy)} after ${Str.inspect(trace)}"
+				Disabled({ at, trace }) =>
+					crash "Model.cross_check_walk_target: disabled event at ${at.to_str()} after ${Str.inspect(trace)}"
+			},
+			show: |bytes| Str.inspect(run_cross_check_walk_bytes(concrete, symbolic, bridge, bytes)),
+			paired_target_name: config.paired_target_name,
+		}).with_goals(["symbolic and concrete agreed"])
+	}
+
+	## Fuzz target decoding arbitrary concrete event sequences and differentially
+	## checking guards, transitions, helpers, and rules against `symbolic` with
+	## zero SAT calls.
+	cross_check_apply_target : CrossCheckApplyTarget(c_state, c_event, s_state, s_event) -> Target
+		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+	cross_check_apply_target = |config| {
+		concrete = config.concrete
+		symbolic = config.symbolic
+		bridge = config.bridge
+		decode = config.decode
+		Fuzz.target_with!({
+			name: config.name,
+			examples: config.examples,
+			generator: Fuzz.raw_bytes,
+			test!: |bytes| match run_cross_check_applied(concrete, symbolic, bridge, decode(bytes)) {
+				Agreed(_) => {
+					Star.mark!("symbolic and concrete agreed")
+					Fuzz.keep
+				}
+				Disagreed({ trace, discrepancy }) =>
+					crash "Model.cross_check_apply_target: ${Str.inspect(discrepancy)} after ${Str.inspect(trace)}"
+				Disabled({ at, trace }) =>
+					crash "Model.cross_check_apply_target: disabled event at ${at.to_str()} after ${Str.inspect(trace)}"
+			},
+			show: |bytes| Str.inspect(decode(bytes)),
+			paired_target_name: config.paired_target_name,
+		}).with_goals(["symbolic and concrete agreed"])
+	}
 }
 
 DedupId(key) : [ExactId(key), FpId((U64, U64))]
@@ -1287,6 +1696,129 @@ PorStatus(event) : [
 	AutoDisabled(List(Str)),
 ]
 
+KeyKind : [ExactKey, CustomKey]
+
+SpotCheckMode : [SpotCheck, SkipSpotCheck]
+
+SteppedPeer(state, event) : { event : event, after : state }
+
+SpotCheckResult(event) : [
+	SpotOk(U64),
+	SpotUnsound(Model.IndependenceViolation(event)),
+]
+
+effective_verify : Model.Options(state, event, key) -> [NewStates, EveryStep]
+effective_verify = |options| if (options.verify == EveryStep or is_fingerprint128(options.dedup)) EveryStep else NewStates
+
+is_spot_check_node : U64 -> Bool
+is_spot_check_node = |node_index| node_index < 64 or node_index % 64 == 0
+
+independence_failure_name : Model.IndependenceFailureKind -> Str
+independence_failure_name = |kind| match kind {
+	Reflexive => "Reflexive"
+	Asymmetric => "Asymmetric"
+	DisablesPeer => "DisablesPeer"
+	NonCommuting => "NonCommuting"
+}
+
+check_transition_independence : {
+	machine : Model.Machine(state, event),
+	key : state -> key,
+	independent : event, event -> Bool,
+	trace : List(event),
+	peers : List(SteppedPeer(state, event)),
+	event : event,
+	after : state,
+} -> SpotCheckResult(event)
+	where [key.is_eq : key, key -> Bool, event.is_eq : event, event -> Bool]
+check_transition_independence = |{ machine, key, independent, trace, peers, event, after }| {
+	if independent(event, event) {
+		return SpotUnsound({ kind: Reflexive, trace, first: event, second: event })
+	}
+	var $after_enabled = Unchecked
+	for peer in peers {
+		ab = independent(peer.event, event)
+		ba = independent(event, peer.event)
+		if ab != ba {
+			return SpotUnsound({ kind: Asymmetric, trace, first: peer.event, second: event })
+		}
+		if ab {
+			peer_enabled = (machine.enabled)(peer.after)
+			if !list_contains(peer_enabled, event) {
+				return SpotUnsound({ kind: DisablesPeer, trace, first: peer.event, second: event })
+			}
+			after_enabled = match $after_enabled {
+				Checked(ev_list) => ev_list
+				Unchecked => {
+					computed = (machine.enabled)(after)
+					$after_enabled = Checked(computed)
+					computed
+				}
+			}
+			if !list_contains(after_enabled, peer.event) {
+				return SpotUnsound({ kind: DisablesPeer, trace, first: event, second: peer.event })
+			}
+			ab_key = key((machine.step)(peer.after, event))
+			ba_key = key((machine.step)(after, peer.event))
+			if ab_key != ba_key {
+				return SpotUnsound({ kind: NonCommuting, trace, first: peer.event, second: event })
+			}
+		}
+	}
+	SpotOk(peers.len())
+}
+
+make_por_unsound_advance : {
+	batch : BatchAcc(state, event, key),
+	violation : Model.IndependenceViolation(event),
+	rule_count : U64,
+} -> Advance(state, event, key)
+make_por_unsound_advance = |{ batch, violation, rule_count }| {
+	activity: batch.activity,
+	revisited: batch.revisited,
+	self_loops: batch.self_loops,
+	deadlocks: batch.deadlocks,
+	next_count: batch.next.len(),
+	result: Done({
+		verdict: PorUnsound(violation),
+		states: dedup_len(batch.seen),
+		depth: batch.deepest,
+		steps: batch.steps,
+		blamed: [],
+		reached: witnesses(batch.found, rule_count),
+		unreached: waiting(batch.state_goals, batch.step_goals),
+		bounded_reason: None,
+	}),
+}
+
+spot_check_transition : {
+	batch : BatchAcc(state, event, key),
+	nacc : NodeAcc(state, event),
+	machine : Model.Machine(state, event),
+	key : state -> key,
+	independent : event, event -> Bool,
+	trace : List(event),
+	event : event,
+	after : state,
+	rule_count : U64,
+} -> [ContinueSpot(NodeAcc(state, event)), DoneSpot(Advance(state, event, key))]
+	where [key.is_eq : key, key -> Bool, event.is_eq : event, event -> Bool]
+spot_check_transition = |{ batch, nacc, machine, key, independent, trace, event, after, rule_count }| match nacc.spot_check {
+	SkipSpotCheck => ContinueSpot(nacc)
+	SpotCheck => match check_transition_independence({
+		machine,
+		key,
+		independent,
+		trace,
+		peers: nacc.stepped_peers,
+		event,
+		after,
+	}) {
+		SpotUnsound(violation) => DoneSpot(make_por_unsound_advance({ batch, violation, rule_count }))
+		SpotOk(_) => ContinueSpot({ ..nacc, stepped_peers: nacc.stepped_peers.append({ event, after }) })
+	}
+}
+
 SearchState(state, event, key) : {
 	rules : Sorted(state, event),
 	index : Index(key),
@@ -1301,6 +1833,7 @@ SearchState(state, event, key) : {
 	level : U64,
 	deepest : U64,
 	steps : U64,
+	expanded_nodes : U64,
 	budget_stopped : Bool,
 }
 
@@ -1375,6 +1908,7 @@ seed_search = |machine, options| {
 		level: 0,
 		deepest: 0,
 		steps: 0,
+		expanded_nodes: 0,
 		budget_stopped: Bool.False,
 	})
 }
@@ -1403,11 +1937,12 @@ BatchAcc(state, event, key) : {
 	sleep_info : Dict(key, SleepEntry(event)),
 	deepest : U64,
 	steps : U64,
+	expanded_nodes : U64,
 	budget_stopped : Bool,
 	next : List(SearchNode(state, event, key)),
 }
 
-NodeAcc(event) : {
+NodeAcc(state, event) : {
 	moved : Bool,
 	out : List(U64),
 	liveness_out : List(LivenessEdge(event)),
@@ -1415,6 +1950,8 @@ NodeAcc(event) : {
 	sf_enabled : List(U64),
 	cur_sleep : List(event),
 	slept_events : List(event),
+	spot_check : SpotCheckMode,
+	stepped_peers : List(SteppedPeer(state, event)),
 }
 
 init_batch_acc : SearchState(state, event, key), Activity(key) -> BatchAcc(state, event, key)
@@ -1433,11 +1970,12 @@ init_batch_acc = |search, activity| {
 	sleep_info: search.sleep_info,
 	deepest: search.deepest,
 	steps: search.steps,
+	expanded_nodes: search.expanded_nodes,
 	budget_stopped: search.budget_stopped,
 	next: [],
 }
 
-prepare_node : BatchAcc(state, event, key), SearchNode(state, event, key), Bool, Bool, U64, U64 -> { batch : BatchAcc(state, event, key), nacc : NodeAcc(event) }
+prepare_node : BatchAcc(state, event, key), SearchNode(state, event, key), Bool, Bool, U64, U64 -> { batch : BatchAcc(state, event, key), nacc : NodeAcc(state, event) }
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 prepare_node = |batch, node, collect, por_active, wf_words, sf_words| {
 	(node_sleep, next_sleep_info) = if por_active {
@@ -1459,8 +1997,9 @@ prepare_node = |batch, node, collect, por_active, wf_words, sf_words| {
 	} else {
 		batch.activity
 	}
+	spot_check = if (por_active and is_spot_check_node(batch.expanded_nodes)) SpotCheck else SkipSpotCheck
 	{
-		batch: { ..batch, activity: next_activity, sleep_info: next_sleep_info },
+		batch: { ..batch, activity: next_activity, sleep_info: next_sleep_info, expanded_nodes: batch.expanded_nodes + 1 },
 		nacc: {
 			moved: Bool.False,
 			out: [],
@@ -1469,6 +2008,8 @@ prepare_node = |batch, node, collect, por_active, wf_words, sf_words| {
 			sf_enabled: bs_empty(sf_words),
 			cur_sleep: node_sleep,
 			slept_events: [],
+			spot_check,
+			stepped_peers: [],
 		},
 	}
 }
@@ -1489,7 +2030,7 @@ record_enabled_activity = |batch, enabled, show_event| {
 	{ ..batch, activity: $activity }
 }
 
-process_transition : BatchAcc(state, event, key), NodeAcc(event), Model.Options(state, event, key), Sorted(state, event), SearchNode(state, event, key), event, state, U64, Bool, (state -> Str), (event -> Str), U64, Bool, Bool, Bool, Bool, (event, event -> Bool) -> [Continue({ batch : BatchAcc(state, event, key), nacc : NodeAcc(event) }), DoneAdvance(Advance(state, event, key))]
+process_transition : BatchAcc(state, event, key), NodeAcc(state, event), Model.Options(state, event, key), Sorted(state, event), SearchNode(state, event, key), event, state, U64, Bool, (state -> Str), (event -> Str), U64, Bool, Bool, Bool, Bool, (event, event -> Bool) -> [Continue({ batch : BatchAcc(state, event, key), nacc : NodeAcc(state, event) }), DoneAdvance(Advance(state, event, key))]
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 process_transition = |batch, nacc, options, rules, node, event, after, count, collect, show_state, show_event, search_level, every, track_reachable, track_liveness, por_active, indep_fn| {
 	next_steps = batch.steps + 1
@@ -1680,6 +2221,7 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 			sleep_info: $sleep_info,
 			deepest: $deepest,
 			steps: next_steps,
+			expanded_nodes: batch.expanded_nodes,
 			budget_stopped: batch.budget_stopped,
 			next: $next,
 		},
@@ -1691,11 +2233,13 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 			sf_enabled: $sf_enabled,
 			cur_sleep: $cur_sleep,
 			slept_events: nacc.slept_events,
+			spot_check: nacc.spot_check,
+			stepped_peers: nacc.stepped_peers,
 		},
 	})
 }
 
-finalize_node : BatchAcc(state, event, key), NodeAcc(event), SearchNode(state, event, key), Bool, Bool, Bool, Bool -> BatchAcc(state, event, key)
+finalize_node : BatchAcc(state, event, key), NodeAcc(state, event), SearchNode(state, event, key), Bool, Bool, Bool, Bool -> BatchAcc(state, event, key)
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 finalize_node = |batch, nacc, node, tracking, track_reachable, track_liveness, collect| {
 	var $graph = batch.graph
@@ -1730,7 +2274,7 @@ finalize_node = |batch, nacc, node, tracking, track_reachable, track_liveness, c
 	{ ..batch, graph: $graph, liveness: $liveness, activity: next_activity }
 }
 
-check_node_rest : BatchAcc(state, event, key), NodeAcc(event), Sorted(state, event), Model.Options(state, event, key), SearchNode(state, event, key), U64 -> [ContinueRest(BatchAcc(state, event, key)), DoneRest(Advance(state, event, key))]
+check_node_rest : BatchAcc(state, event, key), NodeAcc(state, event), Sorted(state, event), Model.Options(state, event, key), SearchNode(state, event, key), U64 -> [ContinueRest(BatchAcc(state, event, key)), DoneRest(Advance(state, event, key))]
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 check_node_rest = |batch, nacc, rules, options, node, count| {
 	if !rules.rest.is_empty() and !nacc.moved {
@@ -1787,6 +2331,7 @@ finish_advance = |batch, rules, next_level| {
 		level: next_level,
 		deepest: batch.deepest,
 		steps: batch.steps,
+		expanded_nodes: batch.expanded_nodes,
 		budget_stopped: batch.budget_stopped,
 	}),
 }
@@ -1796,7 +2341,7 @@ advance_search : Model.Machine(state, event), Model.Options(state, event, key), 
 advance_search = |machine, options, search, activity, collect, show_state, show_event| {
 	rules = search.rules
 	count = machine.rules.len()
-	every = options.verify == EveryStep or is_fingerprint128(options.dedup)
+	every = effective_verify(options) == EveryStep
 	track_reachable = !rules.reachable.is_empty()
 	track_liveness = !rules.liveness.is_empty()
 	tracking = track_reachable or track_liveness
@@ -1823,12 +2368,26 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 		for event in enabled {
 			if por_active and list_contains($nacc.cur_sleep, event) {
 				$nacc = { ..$nacc, slept_events: $nacc.slept_events.append(event) }
+				if $nacc.spot_check == SpotCheck {
+					after = (machine.step)(node.state, event)
+					match spot_check_transition({ batch: $batch, nacc: $nacc, machine, key: options.key, independent: indep_fn, trace: node.trace, event, after, rule_count: count }) {
+						ContinueSpot(checked_nacc) => {
+							$nacc = checked_nacc
+						}
+						DoneSpot(done) => return done
+					}
+				}
 			} else {
 				after = (machine.step)(node.state, event)
 				match process_transition($batch, $nacc, options, rules, node, event, after, count, collect, show_state, show_event, search.level, every, track_reachable, track_liveness, por_active, indep_fn) {
 					Continue(updated) => {
 						$batch = updated.batch
-						$nacc = updated.nacc
+						match spot_check_transition({ batch: $batch, nacc: updated.nacc, machine, key: options.key, independent: indep_fn, trace: node.trace, event, after, rule_count: count }) {
+							ContinueSpot(checked_nacc) => {
+								$nacc = checked_nacc
+							}
+							DoneSpot(done) => return done
+						}
 					}
 					DoneAdvance(done) => return done
 				}
@@ -1863,7 +2422,7 @@ advance_search_report! : Model.Machine(state, event), Model.Options(state, event
 advance_search_report! = |machine, options, search, activity, show_state, show_event| {
 	rules = search.rules
 	count = machine.rules.len()
-	every = options.verify == EveryStep or is_fingerprint128(options.dedup)
+	every = effective_verify(options) == EveryStep
 	track_reachable = !rules.reachable.is_empty()
 	track_liveness = !rules.liveness.is_empty()
 	tracking = track_reachable or track_liveness
@@ -1892,6 +2451,16 @@ advance_search_report! = |machine, options, search, activity, show_state, show_e
 		for event in enabled {
 			if por_active and list_contains($nacc.cur_sleep, event) {
 				$nacc = { ..$nacc, slept_events: $nacc.slept_events.append(event) }
+				if $nacc.spot_check == SpotCheck {
+					emit_msnp!(2, depth, state_str, show_event(event), trace_str)
+					after = (machine.step)(node.state, event)
+					match spot_check_transition({ batch: $batch, nacc: $nacc, machine, key: options.key, independent: indep_fn, trace: node.trace, event, after, rule_count: count }) {
+						ContinueSpot(checked_nacc) => {
+							$nacc = checked_nacc
+						}
+						DoneSpot(done) => return done
+					}
+				}
 			} else {
 				ev_str = show_event(event)
 				emit_msnp!(2, depth, state_str, ev_str, trace_str)
@@ -1900,7 +2469,12 @@ advance_search_report! = |machine, options, search, activity, show_state, show_e
 				match process_transition($batch, $nacc, options, rules, node, event, after, count, Bool.True, show_state, show_event, search.level, every, track_reachable, track_liveness, por_active, indep_fn) {
 					Continue(updated) => {
 						$batch = updated.batch
-						$nacc = updated.nacc
+						match spot_check_transition({ batch: $batch, nacc: updated.nacc, machine, key: options.key, independent: indep_fn, trace: node.trace, event, after, rule_count: count }) {
+							ContinueSpot(checked_nacc) => {
+								$nacc = checked_nacc
+							}
+							DoneSpot(done) => return done
+						}
 					}
 					DoneAdvance(done) => return done
 				}
@@ -2076,8 +2650,8 @@ record_goal_hits = |activity, name, hits| {
 no_fields : state -> List({ key : Str, value : Str })
 no_fields = |_| []
 
-emit_search_notes! : Model.Options(state, event, key), Sorted(state, event) => {}
-emit_search_notes! = |options, rules| {
+emit_search_notes! : Model.Options(state, event, key), Sorted(state, event), KeyKind => {}
+emit_search_notes! = |options, rules, key_kind| {
 	if is_fingerprint128(options.dedup) {
 		Telemetry.row!(
 			29,
@@ -2085,11 +2659,33 @@ emit_search_notes! = |options, rules| {
 				("severity", Telemetry.string("caveat")),
 				("code", Telemetry.string("probabilistic_state_dedup")),
 				("message", Telemetry.string("Using 128-bit fingerprint state deduplication (`Fingerprint128`) paired with `verify: EveryStep`; distinct states have a ~2^-128 collision probability.")),
-				("trust_downgrade", Telemetry.string("caveat")),
+				("trust_level", Telemetry.string("caveat")),
+			],
+		)
+	}
+	if key_kind == CustomKey and effective_verify(options) == NewStates {
+		Telemetry.row!(
+			29,
+			[
+				("severity", Telemetry.string("caveat")),
+				("code", Telemetry.string("custom_key_new_states_verify")),
+				("message", Telemetry.string("`verify: NewStates` with a custom `key` skips state rule checks on transitions to already-seen keys. Use `verify: EveryStep` or `Model.explore_exact_target` for full-state keys.")),
+				("trust_level", Telemetry.string("caveat")),
 			],
 		)
 	}
 	match resolve_por(options, rules) {
+		Active(_) => {
+			Telemetry.row!(
+				29,
+				[
+					("severity", Telemetry.string("info")),
+					("code", Telemetry.string("por_active")),
+					("message", Telemetry.string("Sleep-set partial-order reduction (`independent`) is active with inline diamond spot-checking; run `Model.check_independence` to validate the predicate exhaustively.")),
+					("trust_level", Telemetry.string("full")),
+				],
+			)
+		}
 		AutoDisabled(reasons) => {
 			reason_list = Str.join_with(reasons, ", ")
 			Telemetry.row!(
@@ -2098,21 +2694,21 @@ emit_search_notes! = |options, rules| {
 					("severity", Telemetry.string("info")),
 					("code", Telemetry.string("por_auto_disabled")),
 					("message", Telemetry.string("Sleep-set partial-order reduction (`independent`) was automatically disabled because the search uses ${reason_list}.")),
-					("trust_downgrade", Telemetry.string("none")),
+					("trust_level", Telemetry.string("full")),
 				],
 			)
 		}
-		_ => {}
+		Disabled => {}
 	}
 }
 
-explore_report! : Model.ExploreTarget(state, event, key) => U8
+explore_report_with! : Model.ExploreTarget(state, event, key), KeyKind => U8
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
-explore_report! = |config| {
+explore_report_with! = |config, key_kind| {
 	machine = config.machine
 	options = config.options
 	rules = sorted(machine.rules)
-	emit_search_notes!(options, rules)
+	emit_search_notes!(options, rules, key_kind)
 	init_activity = empty_activity(options.dedup)
 	emit_msnp!(0, 0, (config.show_state)(machine.init), "", "")
 	var $search = match seed_search(machine, options) {
@@ -2194,11 +2790,35 @@ report_search! = |config, report, activity, extent| {
 				(stem.len() + 1).to_str()
 			},
 		)
+		PorUnsound({ kind, trace, first, second }) => {
+			first_str = (config.show_event)(first)
+			second_str = (config.show_event)(second)
+			kind_str = independence_failure_name(kind)
+			Telemetry.row!(
+				29,
+				[
+					("severity", Telemetry.string("error")),
+					("code", Telemetry.string("por_unsound")),
+					("message", Telemetry.string("Sleep-set partial-order reduction (`independent`) failed inline diamond validation (${kind_str}) for (${first_str}, ${second_str}) after ${trace.len().to_str()} steps.")),
+					("trust_level", Telemetry.string("degraded")),
+				],
+			)
+			("PorUnsound", 2, Failure({ rule: "independent (${kind_str}: ${first_str}, ${second_str})", trace, stem_len: 0, is_lasso: Bool.False }), "null")
+		}
 	}
 	bounded_reason = match report.bounded_reason {
 		None => "null"
 		Depth => Telemetry.string("max_steps")
 		States => Telemetry.string("max_states")
+	}
+	dedup_mode = match config.options.dedup {
+		Exact => "Exact"
+		Fingerprint128(_) => "Fingerprint128"
+	}
+	(por_mode, por_disabled_reason) = match resolve_por(config.options, sorted(config.machine.rules)) {
+		Active(_) => ("active", "null")
+		Disabled => ("disabled", "null")
+		AutoDisabled(reasons) => ("auto_disabled", Telemetry.string(Str.join_with(reasons, ", ")))
 	}
 	Telemetry.row!(
 		1,
@@ -2212,8 +2832,11 @@ report_search! = |config, report, activity, extent| {
 			("max_depth_reached", report.depth.to_str()),
 			("total_states", report.states.to_str()),
 			("total_steps", report.steps.to_str()),
-			("verify_mode", Telemetry.string(Str.inspect(config.options.verify))),
+			("verify_mode", Telemetry.string(Str.inspect(effective_verify(config.options)))),
 			("blame_mode", Telemetry.string(Str.inspect(config.options.blame))),
+			("dedup_mode", Telemetry.string(dedup_mode)),
+			("por_mode", Telemetry.string(por_mode)),
+			("por_disabled_reason", por_disabled_reason),
 			("paired_target_name", Telemetry.string(config.paired_target_name)),
 		],
 	)
@@ -4168,6 +4791,9 @@ walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
 
 # -- Symbolic target orchestration & telemetry -------------------------------
 
+no_probe_events : state -> List(event)
+no_probe_events = |_| []
+
 lower_machine : Model.SymbolicMachine(state, event) -> SymbolicModel.Machine(state, event)
 lower_machine = |machine| {
 	vars: machine.vars,
@@ -4179,25 +4805,131 @@ lower_machine = |machine| {
 	rules: Model.sort_rules(machine.rules),
 }
 
-run_prove_inductive_target! : Model.ProveInductiveTarget(state, event) => U8
-run_prove_inductive_target! = |config| {
+effective_symbolic_certify : Solve.Certify, [Forced, Default] -> Solve.Certify
+effective_symbolic_certify = |requested, override| match override {
+	Forced => Always
+	Default => requested
+}
+
+symbolic_problem_verdicts : SymbolicModel.Problem -> { claim_verdict : Str, run_verdict : Str }
+symbolic_problem_verdicts = |problem| match problem {
+	InvalidProof(_) => { claim_verdict: "InvalidProof", run_verdict: "InvalidProof" }
+	Disagreement => { claim_verdict: "Disagreement", run_verdict: "Disagreement" }
+	_ => { claim_verdict: "Problem", run_verdict: "Error" }
+}
+
+SymbolicGoalPlan(state, event) : {
+	verdict : Str,
+	status : U8,
+	unchecked_goals_note : [None, UncheckedGoals(U64)],
+	witnesses : List({ trace_id : U64, name : Str, states : List(state), trace : List(event) }),
+	goal_statuses : Dict(Str, [ReachedGoal(U64), UnreachedGoal]),
+}
+
+plan_symbolic_goals : {
+	base_verdict : Str,
+	base_status : U8,
+	safety_held : Bool,
+	check_goals : [Ignore, CheckWithin(U64)],
+	goal_count : U64,
+	goals : List(SymbolicModel.GoalCheck(state, event)),
+} -> SymbolicGoalPlan(state, event)
+plan_symbolic_goals = |{ base_verdict, base_status, safety_held, check_goals, goal_count, goals }| {
+	if !safety_held {
+		return {
+			verdict: base_verdict,
+			status: base_status,
+			unchecked_goals_note: None,
+			witnesses: [],
+			goal_statuses: Dict.empty(),
+		}
+	}
+	match check_goals {
+		Ignore => {
+			note = if goal_count > 0 {
+				UncheckedGoals(goal_count)
+			} else {
+				None
+			}
+			{
+				verdict: base_verdict,
+				status: base_status,
+				unchecked_goals_note: note,
+				witnesses: [],
+				goal_statuses: Dict.empty(),
+			}
+		}
+		CheckWithin(_) => {
+			var $next_trace_id = 2.U64
+			var $witnesses = []
+			var $statuses = Dict.empty()
+			var $has_unreached = Bool.False
+			var $has_gave_up = Bool.False
+			for entry in goals {
+				match entry.verdict {
+					Reached({ depth: _, trace, states }) => {
+						tid = $next_trace_id
+						$next_trace_id = $next_trace_id + 1
+						$witnesses = $witnesses.append({ trace_id: tid, name: entry.name, states, trace })
+						$statuses = $statuses.insert(entry.name, ReachedGoal(tid))
+					}
+					Unreached(_) | NoSuchGoal => {
+						$has_unreached = Bool.True
+						$statuses = $statuses.insert(entry.name, UnreachedGoal)
+					}
+					GaveUp(_) => {
+						$has_gave_up = Bool.True
+						$statuses = $statuses.insert(entry.name, UnreachedGoal)
+					}
+				}
+			}
+			(final_verdict, final_status) = if $has_unreached {
+				("Unreached", 1.U8)
+			} else if $has_gave_up {
+				("GaveUp", 1.U8)
+			} else {
+				(base_verdict, base_status)
+			}
+			{
+				verdict: final_verdict,
+				status: final_status,
+				unchecked_goals_note: None,
+				witnesses: $witnesses,
+				goal_statuses: $statuses,
+			}
+		}
+	}
+}
+
+run_prove_inductive_target! : Model.ProveInductiveTarget(state, event), [Forced, Default] => U8
+run_prove_inductive_target! = |config, certify_override| {
 	lowered = lower_machine(config.machine)
-	match SymbolicModel.prove_inductive_with_metrics(lowered, config.budget) {
+	goal_count = lowered.rules.goals.len() + lowered.rules.step_goals.len()
+	opts : SymbolicModel.InductiveOptions
+	opts = {
+		budget: config.budget,
+		certify: effective_symbolic_certify(config.certify, certify_override),
+		vacuity: config.vacuity,
+		check_goals: config.check_goals,
+	}
+	match SymbolicModel.prove_inductive_with_metrics(lowered, opts) {
 		Err(problem) => report_symbolic_problem!(config, "symbolic_inductive", "null", "null", lowered.actions.len(), problem)
 		Ok(res) => {
 			(cx_rule, cx_states, cx_trace) = match res.counterexample {
 				Counterexample(cx) => (cx.rule, cx.states, cx.trace)
 				NoCounterexample => ("", [], [])
 			}
-			(verdict, status, extent, bounded_reason, max_depth, actions_checked, rule_verdict, blamed_rule) = match res.verdict {
-				Proved(r) => ("Proved", 0, Telemetry.string("Proved"), "null", "1", r.actions_checked, "held", None)
-				BaseViolated(v) => ("BaseViolated", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
-				BaseCrashes(v) => ("BaseCrashes", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
-				BaseDeadlock(v) => ("BaseDeadlock", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
-				NotInductive(v) => ("NotInductive", 1, "null", "null", "1", lowered.actions.len(), "unchecked", Some(v.rule))
+			(verdict, status, safety_held, extent, bounded_reason, max_depth, actions_checked, rule_verdict, blamed_rule) = match res.verdict {
+				Proved(r) => ("Proved", 0, Bool.True, Telemetry.string("Proved"), "null", "1", r.actions_checked, "held", None)
+				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", "1", lowered.actions.len(), "unchecked", None)
+				BaseViolated(v) => ("BaseViolated", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				BaseCrashes(v) => ("BaseCrashes", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				BaseDeadlock(v) => ("BaseDeadlock", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				NotInductive(v) => ("NotInductive", 1, Bool.False, "null", "null", "1", lowered.actions.len(), "unchecked", Some(v.rule))
 				StepCrashes(v) => (
 					"StepCrashes",
 					2,
+					Bool.False,
 					"null",
 					"null",
 					"1",
@@ -4208,14 +4940,15 @@ run_prove_inductive_target! = |config| {
 						Guard | Step => None
 					},
 				)
-				Stuck(v) => ("Stuck", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
-				WeakProgressWitness(_) => ("WeakProgressWitness", 1, "null", "null", "0", lowered.actions.len(), "unchecked", None)
-				GaveUp(_) => ("GaveUp", 1, "null", Telemetry.string("budget"), "null", lowered.actions.len(), "unchecked", None)
+				Stuck(v) => ("Stuck", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				WeakProgressWitness(_) => ("WeakProgressWitness", 1, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", None)
+				GaveUp(_) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), "null", lowered.actions.len(), "unchecked", None)
 			}
 			report_symbolic_run!({
 				mode: "symbolic_inductive",
 				verdict,
 				status,
+				safety_held,
 				extent,
 				bounded_reason,
 				depth_limit: "null",
@@ -4230,6 +4963,10 @@ run_prove_inductive_target! = |config| {
 				cx_trace,
 				rules: config.machine.rules,
 				claims: res.claims,
+				action_vacuity: res.action_vacuity,
+				check_goals: config.check_goals,
+				goal_count,
+				goals: res.goals,
 				same: config.machine.same,
 				show_state: config.show_state,
 				show_event: config.show_event,
@@ -4239,25 +4976,34 @@ run_prove_inductive_target! = |config| {
 	}
 }
 
-run_bmc_target! : Model.BmcTarget(state, event) => U8
-run_bmc_target! = |config| {
+run_bmc_target! : Model.BmcTarget(state, event), [Forced, Default] => U8
+run_bmc_target! = |config, certify_override| {
 	lowered = lower_machine(config.machine)
+	goal_count = lowered.rules.goals.len() + lowered.rules.step_goals.len()
 	depth_limit = Telemetry.unsigned(config.depth)
-	match SymbolicModel.bmc_with_metrics(lowered, config.depth, config.budget) {
+	opts : SymbolicModel.BmcOptions
+	opts = {
+		depth: config.depth,
+		budget: config.budget,
+		certify: effective_symbolic_certify(config.certify, certify_override),
+		check_goals: config.check_goals,
+	}
+	match SymbolicModel.bmc_with_metrics(lowered, opts) {
 		Err(problem) => report_symbolic_problem!(config, "symbolic_bmc", depth_limit, "null", lowered.actions.len(), problem)
 		Ok(res) => {
-			(verdict, status, extent, bounded_reason, max_depth, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
-				Holds(r) => ("Holds", 4, Telemetry.string("Bounded"), Telemetry.string("max_steps"), r.depth.to_str(), "bounded", None, "", [], [])
-				Violated(v) => ("Violated", 2, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
-				Deadlock(v) => ("Deadlock", 2, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
-				Crashes(v) => ("Crashes", 2, "null", "null", v.depth.to_str(), "unchecked", None, "crash", v.states, v.trace)
-				WeakProgressWitness(v) => ("WeakProgressWitness", 1, "null", "null", v.depth.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
-				GaveUp(v) => ("GaveUp", 1, "null", Telemetry.string("budget"), v.depth.to_str(), "unchecked", None, "", [], [])
+			(verdict, status, safety_held, extent, bounded_reason, max_depth, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
+				Holds(r) => ("Holds", 4, Bool.True, Telemetry.string("Bounded"), Telemetry.string("max_steps"), r.depth.to_str(), "bounded", None, "", [], [])
+				Violated(v) => ("Violated", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Deadlock(v) => ("Deadlock", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Crashes(v) => ("Crashes", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", None, "crash", v.states, v.trace)
+				WeakProgressWitness(v) => ("WeakProgressWitness", 1, Bool.False, "null", "null", v.depth.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
+				GaveUp(v) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), v.depth.to_str(), "unchecked", None, "", [], [])
 			}
 			report_symbolic_run!({
 				mode: "symbolic_bmc",
 				verdict,
 				status,
+				safety_held,
 				extent,
 				bounded_reason,
 				depth_limit,
@@ -4272,6 +5018,10 @@ run_bmc_target! = |config| {
 				cx_trace,
 				rules: config.machine.rules,
 				claims: res.claims,
+				action_vacuity: [],
+				check_goals: config.check_goals,
+				goal_count,
+				goals: res.goals,
 				same: config.machine.same,
 				show_state: config.show_state,
 				show_event: config.show_event,
@@ -4281,28 +5031,39 @@ run_bmc_target! = |config| {
 	}
 }
 
-run_prove_k_inductive_target! : Model.ProveKInductiveTarget(state, event) => U8
-run_prove_k_inductive_target! = |config| {
+run_prove_k_inductive_target! : Model.ProveKInductiveTarget(state, event), [Forced, Default] => U8
+run_prove_k_inductive_target! = |config, certify_override| {
 	lowered = lower_machine(config.machine)
+	goal_count = lowered.rules.goals.len() + lowered.rules.step_goals.len()
 	depth_limit = Telemetry.unsigned(config.max_k)
-	match SymbolicModel.prove_k_inductive_with_metrics(lowered, config.max_k, config.budget) {
+	opts : SymbolicModel.KInductiveOptions
+	opts = {
+		max_k: config.max_k,
+		budget: config.budget,
+		certify: effective_symbolic_certify(config.certify, certify_override),
+		vacuity: config.vacuity,
+		check_goals: config.check_goals,
+	}
+	match SymbolicModel.prove_k_inductive_with_metrics(lowered, opts) {
 		Err(problem) => report_symbolic_problem!(config, "symbolic_k_inductive", depth_limit, depth_limit, lowered.actions.len(), problem)
 		Ok(res) => {
-			(verdict, status, extent, bounded_reason, max_depth, k_bound, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
-				Proved(r) => ("Proved", 0, Telemetry.string("Proved"), "null", r.k.to_str(), r.k.to_str(), "held", None, "", [], [])
-				Violated(v) => ("Violated", 2, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
-				Deadlock(v) => ("Deadlock", 2, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
-				Crashes(v) => ("Crashes", 2, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", None, "crash", v.states, v.trace)
-				NotInductive(v) => ("NotInductive", 1, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
-				InductiveCrashes(v) => ("InductiveCrashes", 2, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "crash", v.states, v.trace)
-				Stuck(v) => ("Stuck", 2, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
-				WeakProgressWitness(v) => ("WeakProgressWitness", 1, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
-				GaveUp(v) => ("GaveUp", 1, "null", Telemetry.string("budget"), v.k.to_str(), v.k.to_str(), "unchecked", None, "", [], [])
+			(verdict, status, safety_held, extent, bounded_reason, max_depth, k_bound, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
+				Proved(r) => ("Proved", 0, Bool.True, Telemetry.string("Proved"), "null", r.k.to_str(), r.k.to_str(), "held", None, "", [], [])
+				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", config.max_k.to_str(), config.max_k.to_str(), "unchecked", None, "", [], [])
+				Violated(v) => ("Violated", 2, Bool.False, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Deadlock(v) => ("Deadlock", 2, Bool.False, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Crashes(v) => ("Crashes", 2, Bool.False, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", None, "crash", v.states, v.trace)
+				NotInductive(v) => ("NotInductive", 1, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				InductiveCrashes(v) => ("InductiveCrashes", 2, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "crash", v.states, v.trace)
+				Stuck(v) => ("Stuck", 2, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				WeakProgressWitness(v) => ("WeakProgressWitness", 1, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
+				GaveUp(v) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), v.k.to_str(), v.k.to_str(), "unchecked", None, "", [], [])
 			}
 			report_symbolic_run!({
 				mode: "symbolic_k_inductive",
 				verdict,
 				status,
+				safety_held,
 				extent,
 				bounded_reason,
 				depth_limit,
@@ -4317,6 +5078,10 @@ run_prove_k_inductive_target! = |config| {
 				cx_trace,
 				rules: config.machine.rules,
 				claims: res.claims,
+				action_vacuity: res.action_vacuity,
+				check_goals: config.check_goals,
+				goal_count,
+				goals: res.goals,
 				same: config.machine.same,
 				show_state: config.show_state,
 				show_event: config.show_event,
@@ -4328,6 +5093,7 @@ run_prove_k_inductive_target! = |config| {
 
 report_symbolic_problem! : { name : Str, machine : Model.SymbolicMachine(state, event), show_state : state -> Str, show_event : event -> Str, state_fields : state -> List(Field), budget : U64, paired_target_name : Str, .. }, Str, Str, Str, U64, SymbolicModel.Problem => U8
 report_symbolic_problem! = |config, mode, depth_limit, k_bound, actions_checked, problem| {
+	{ claim_verdict, run_verdict } = symbolic_problem_verdicts(problem)
 	Telemetry.row!(11, [("claim_index", "0")])
 	Telemetry.row!(
 		7,
@@ -4335,15 +5101,22 @@ report_symbolic_problem! = |config, mode, depth_limit, k_bound, actions_checked,
 			("claim_index", "0"),
 			("name", Telemetry.string("validate_machine")),
 			("query_kind", Telemetry.string(mode)),
-			("verdict", Telemetry.string("Problem")),
+			("verdict", Telemetry.string(claim_verdict)),
+			("certified", "false"),
+			("certify_requested", "false"),
+			("vacuous", "false"),
+			("vacuity_status", Telemetry.string("not_applicable")),
+			("necessity_status", Telemetry.string("not_checked")),
+			("proof_steps", "null"),
 			("conflict_budget", Telemetry.unsigned(config.budget)),
 			("error_message", Telemetry.string(Str.inspect(problem))),
 		],
 	)
 	report_symbolic_run!({
 		mode,
-		verdict: "Error",
+		verdict: run_verdict,
 		status: 3,
+		safety_held: Bool.False,
 		extent: "null",
 		bounded_reason: "null",
 		depth_limit,
@@ -4358,6 +5131,10 @@ report_symbolic_problem! = |config, mode, depth_limit, k_bound, actions_checked,
 		cx_trace: [],
 		rules: config.machine.rules,
 		claims: [],
+		action_vacuity: [],
+		check_goals: Ignore,
+		goal_count: 0,
+		goals: [],
 		same: config.machine.same,
 		show_state: config.show_state,
 		show_event: config.show_event,
@@ -4365,10 +5142,63 @@ report_symbolic_problem! = |config, mode, depth_limit, k_bound, actions_checked,
 	})
 }
 
+emit_symbolic_trace! : {
+	trace_id : U64,
+	purpose : Str,
+	rule_name : Str,
+	states : List(state),
+	trace : List(event),
+	same : state, state -> Solve.Claim,
+	show_state : state -> Str,
+	show_event : event -> Str,
+	state_fields : state -> List(Field),
+} => {}
+emit_symbolic_trace! = |{ trace_id, purpose, rule_name, states, trace, same, show_state, show_event, state_fields }| {
+	if states.is_empty() {
+		return {}
+	}
+	safe_show = |st| match same(st, st).eval() {
+		Ok(_) => show_state(st)
+		Err(_) => "<crashed>"
+	}
+	safe_fields = |st| match same(st, st).eval() {
+		Ok(_) => state_fields(st)
+		Err(_) => []
+	}
+	s0 = states.get(0) ?? crash "non-empty states"
+	sum0 = safe_show(s0)
+	f0 = safe_fields(s0)
+	triggers0 = if trace.is_empty() {
+		[rule_name]
+	} else {
+		[]
+	}
+	emit_trace_step_row!(trace_id, purpose, rule_name, 0, "null", sum0, f0, sum0, f0, [], [], triggers0)
+	var $prev_sum = sum0
+	var $prev_fields = f0
+	var $step_idx = 0
+	while $step_idx < trace.len() {
+		ev = trace.get($step_idx) ?? crash "valid trace index"
+		next_state = states.get($step_idx + 1) ?? s0
+		next_sum = safe_show(next_state)
+		next_fields = safe_fields(next_state)
+		hits = if $step_idx + 1 == trace.len() {
+			[rule_name]
+		} else {
+			[]
+		}
+		emit_trace_step_row!(trace_id, purpose, rule_name, $step_idx + 1, Telemetry.string(show_event(ev)), $prev_sum, $prev_fields, next_sum, next_fields, [], [], hits)
+		$prev_sum = next_sum
+		$prev_fields = next_fields
+		$step_idx = $step_idx + 1
+	}
+}
+
 report_symbolic_run! : {
 	mode : Str,
 	verdict : Str,
 	status : U8,
+	safety_held : Bool,
 	extent : Str,
 	bounded_reason : Str,
 	depth_limit : Str,
@@ -4383,14 +5213,42 @@ report_symbolic_run! : {
 	cx_trace : List(event),
 	rules : List(Model.Rule(state, event, Solve.Claim)),
 	claims : List(SymbolicModel.ClaimMetric),
+	action_vacuity : List(SymbolicModel.ActionVacuity(event)),
+	check_goals : [Ignore, CheckWithin(U64)],
+	goal_count : U64,
+	goals : List(SymbolicModel.GoalCheck(state, event)),
 	same : state, state -> Solve.Claim,
 	show_state : state -> Str,
 	show_event : event -> Str,
 	state_fields : state -> List(Field),
 } => U8
 report_symbolic_run! = |info| {
+	goal_plan = plan_symbolic_goals({
+		base_verdict: info.verdict,
+		base_status: info.status,
+		safety_held: info.safety_held,
+		check_goals: info.check_goals,
+		goal_count: info.goal_count,
+		goals: info.goals,
+	})
+	match goal_plan.unchecked_goals_note {
+		UncheckedGoals(count) => Telemetry.row!(
+			29,
+			[
+				("severity", Telemetry.string("caveat")),
+				("code", Telemetry.string("symbolic_goals_unchecked")),
+				("trust_level", Telemetry.string("caveat")),
+				("message", Telemetry.string("Symbolic verification checked safety without checking ${count.to_str()} declared sometimes/step_sometimes goal(s); pass check_goals: CheckWithin(depth) to synthesize goal witnesses.")),
+			],
+		)
+		None => {}
+	}
 	var $claim_idx = 0.U64
 	for claim in info.claims {
+		proof_steps_json = match claim.proof_steps {
+			Ok(steps) => Telemetry.unsigned(steps)
+			Err(NotCertified) => "null"
+		}
 		Telemetry.row!(11, [("claim_index", $claim_idx.to_str())])
 		Telemetry.row!(
 			7,
@@ -4399,6 +5257,12 @@ report_symbolic_run! = |info| {
 				("name", Telemetry.string(claim.name)),
 				("query_kind", Telemetry.string(claim.query_kind)),
 				("verdict", Telemetry.string(claim.verdict)),
+				("certified", Telemetry.boolean(claim.certified)),
+				("certify_requested", Telemetry.boolean(claim.certify_requested)),
+				("vacuous", Telemetry.boolean(claim.vacuous)),
+				("vacuity_status", Telemetry.string(claim.vacuity_status)),
+				("necessity_status", Telemetry.string(claim.necessity_status)),
+				("proof_steps", proof_steps_json),
 				("conflict_budget", Telemetry.unsigned(claim.budget)),
 				("input_bits", claim.bits.to_str()),
 				("solver_variables", claim.vars.to_str()),
@@ -4411,11 +5275,40 @@ report_symbolic_run! = |info| {
 		)
 		$claim_idx = $claim_idx + 1
 	}
+	var $seen_event_names = Set.empty()
+	for entry in info.action_vacuity {
+		base_name = match entry.event_sample {
+			Sample(ev) => (info.show_event)(ev)
+			NoSample => "action_${entry.action_index.to_str()}"
+		}
+		event_name = if base_name.is_empty() or $seen_event_names.contains(base_name) {
+			"${base_name}#${entry.action_index.to_str()}"
+		} else {
+			base_name
+		}
+		$seen_event_names = $seen_event_names.insert(event_name)
+		(times_enabled, times_disabled) = match entry.status {
+			Satisfiable => ("1", "0")
+			Vacuous => ("0", "1")
+		}
+		Telemetry.row!(
+			4,
+			[
+				("event_name", Telemetry.string(event_name)),
+				("times_enabled", times_enabled),
+				("times_taken", "0"),
+				("times_disabled", times_disabled),
+				("self_loops", "0"),
+				("rules_violated_json", json_words([])),
+				("rules_reached_json", json_words([])),
+			],
+		)
+	}
 	Telemetry.row!(
 		1,
 		[
 			("mode", Telemetry.string(info.mode)),
-			("verdict", Telemetry.string(info.verdict)),
+			("verdict", Telemetry.string(goal_plan.verdict)),
 			("extent", info.extent),
 			("bounded_reason", info.bounded_reason),
 			("depth_limit", info.depth_limit),
@@ -4427,41 +5320,30 @@ report_symbolic_run! = |info| {
 	)
 	has_trace = !info.cx_states.is_empty()
 	if has_trace {
-		safe_show = |st| match (info.same)(st, st).eval() {
-			Ok(_) => (info.show_state)(st)
-			Err(_) => "<crashed>"
-		}
-		safe_fields = |st| match (info.same)(st, st).eval() {
-			Ok(_) => (info.state_fields)(st)
-			Err(_) => []
-		}
-		s0 = info.cx_states.get(0) ?? crash "non-empty cx_states"
-		sum0 = safe_show(s0)
-		f0 = safe_fields(s0)
-		triggers0 = if info.cx_trace.is_empty() {
-			[info.cx_rule]
-		} else {
-			[]
-		}
-		emit_trace_step_row!(1, "counterexample", info.cx_rule, 0, "null", sum0, f0, sum0, f0, [], [], triggers0)
-		var $prev_sum = sum0
-		var $prev_fields = f0
-		var $step_idx = 0
-		while $step_idx < info.cx_trace.len() {
-			ev = info.cx_trace.get($step_idx) ?? crash "valid cx_trace index"
-			next_state = info.cx_states.get($step_idx + 1) ?? s0
-			next_sum = safe_show(next_state)
-			next_fields = safe_fields(next_state)
-			hits = if $step_idx + 1 == info.cx_trace.len() {
-				[info.cx_rule]
-			} else {
-				[]
-			}
-			emit_trace_step_row!(1, "counterexample", info.cx_rule, $step_idx + 1, Telemetry.string((info.show_event)(ev)), $prev_sum, $prev_fields, next_sum, next_fields, [], [], hits)
-			$prev_sum = next_sum
-			$prev_fields = next_fields
-			$step_idx = $step_idx + 1
-		}
+		emit_symbolic_trace!({
+			trace_id: 1,
+			purpose: "counterexample",
+			rule_name: info.cx_rule,
+			states: info.cx_states,
+			trace: info.cx_trace,
+			same: info.same,
+			show_state: info.show_state,
+			show_event: info.show_event,
+			state_fields: info.state_fields,
+		})
+	}
+	for w in goal_plan.witnesses {
+		emit_symbolic_trace!({
+			trace_id: w.trace_id,
+			purpose: "goal_witness",
+			rule_name: w.name,
+			states: w.states,
+			trace: w.trace,
+			same: info.same,
+			show_state: info.show_state,
+			show_event: info.show_event,
+			state_fields: info.state_fields,
+		})
 	}
 	for rule in info.rules {
 		(kind, name, role) = rule_meta(rule)
@@ -4471,7 +5353,11 @@ report_symbolic_run! = |info| {
 		}
 		(verdict, hit_count, trace_id) = match role {
 			Assumption => ("assumption", "null", "null")
-			Goal => ("unchecked", "null", "null")
+			Goal => match goal_plan.goal_statuses.get(name) {
+				Ok(ReachedGoal(tid)) => ("reached", "1", tid.to_str())
+				Ok(UnreachedGoal) => ("unreached", "0", "null")
+				Err(_) => ("unchecked", "null", "null")
+			}
 			Check => if is_blamed {
 				(
 					"violated",
@@ -4488,7 +5374,610 @@ report_symbolic_run! = |info| {
 		}
 		emit_rule_row!(name, kind, verdict, hit_count, is_blamed, trace_id)
 	}
-	info.status
+	goal_plan.status
+}
+
+# -- Zero-SAT differential cross-checking (`Machine` <-> `SymbolicMachine`) ---
+
+CrossCheckCtx(c_state, c_event, s_state, s_event) : {
+	concrete : Model.Machine(c_state, c_event),
+	symbolic : Model.SymbolicMachine(s_state, s_event),
+	lowered : SymbolicModel.Machine(s_state, s_event),
+	bridge : Model.CrossCheckBridge(c_state, c_event, s_state, s_event),
+	conc_rules : Sorted(c_state, c_event),
+	sym_rules : SymbolicModel.SortedRules(s_state, s_event, Solve.Claim),
+	at_rest_units : [NoAtRest, AtRestUnits(List([Unit(s_event), NonUnit]))],
+}
+
+prepare_cross_check : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event) -> Try(CrossCheckCtx(c_state, c_event, s_state, s_event), Model.Discrepancy(c_state, c_event))
+prepare_cross_check = |concrete, symbolic, bridge| {
+	conc_rules = sorted(concrete.rules)
+	sym_rules = Model.sort_rules(symbolic.rules)
+	lowered = lower_machine(symbolic)
+
+	if bridge.require_matching_rules {
+		match check_rule_inventory(conc_rules, sym_rules) {
+			BadInventory(d) => return Err(d)
+			OkInventory => {}
+		}
+	}
+
+	need_rest = !sym_rules.rest.is_empty()
+	want_rest = need_rest or !conc_rules.rest.is_empty()
+	at_rest_units = if !want_rest {
+		NoAtRest
+	} else {
+		var $units = List.with_capacity(symbolic.actions.len())
+		var $idx = 0
+		var $usable = Bool.True
+		for act in symbolic.actions {
+			if act.is_unit {
+				match Solve.extract_pure(act.event) {
+					Ok(u) => {
+						$units = $units.append(Unit(u))
+					}
+					Err(prob) => if need_rest {
+						return Err(SymbolicCrashed({ context: "validate_at_rest", state: concrete.init, problem: SymbolicModel.map_solve_problem(prob) }))
+					} else {
+						$usable = Bool.False
+					}
+				}
+			} else {
+				match act.progress_witness {
+					Witness(_) => {
+						$units = $units.append(NonUnit)
+					}
+					None => if need_rest {
+						return Err(SymbolicCrashed({ context: "validate_at_rest", state: concrete.init, problem: ParameterizedAtRest($idx) }))
+					} else {
+						$usable = Bool.False
+					}
+				}
+			}
+			$idx = $idx + 1
+		}
+		if $usable {
+			AtRestUnits($units)
+		} else {
+			NoAtRest
+		}
+	}
+
+	Ok({ concrete, symbolic, lowered, bridge, conc_rules, sym_rules, at_rest_units })
+}
+
+check_rule_bucket_inventory : Str, List(Held(c_sub)), List(SymbolicModel.NamedRule(s_sub, Solve.Claim)) -> [OkInventory, BadInventory(Model.Discrepancy(c_state, c_event))]
+check_rule_bucket_inventory = |kind, c_list, s_list| {
+	for cr in c_list {
+		if !s_list.any(|sr| sr.name == cr.name) {
+			return BadInventory(RuleInventoryMismatch({ side: ConcreteOnly, kind, rule: cr.name }))
+		}
+	}
+	for sr in s_list {
+		if !c_list.any(|cr| cr.name == sr.name) {
+			return BadInventory(RuleInventoryMismatch({ side: SymbolicOnly, kind, rule: sr.name }))
+		}
+	}
+	OkInventory
+}
+
+check_rule_inventory : Sorted(c_state, c_event), SymbolicModel.SortedRules(s_state, s_event, Solve.Claim) -> [OkInventory, BadInventory(Model.Discrepancy(c_state, c_event))]
+check_rule_inventory = |conc, sym| {
+	match check_rule_bucket_inventory("always", conc.always, sym.always) {
+		BadInventory(d) => return BadInventory(d)
+		OkInventory => {}
+	}
+	match check_rule_bucket_inventory("step_always", conc.step_always, sym.step_always) {
+		BadInventory(d) => return BadInventory(d)
+		OkInventory => {}
+	}
+	match check_rule_bucket_inventory("at_rest", conc.rest, sym.rest) {
+		BadInventory(d) => return BadInventory(d)
+		OkInventory => {}
+	}
+	match check_rule_bucket_inventory("sometimes", conc.goals, sym.goals) {
+		BadInventory(d) => return BadInventory(d)
+		OkInventory => {}
+	}
+	check_rule_bucket_inventory("step_sometimes", conc.step_goals, sym.step_goals)
+}
+
+check_state_helpers : Model.SymbolicMachine(s_state, s_event), c_state, s_state -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+check_state_helpers = |symbolic, c_state, s_state| {
+	match (symbolic.same)(s_state, s_state).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Same, state: c_state }))
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:same", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	shared = (symbolic.share)(s_state)
+	match (symbolic.same)(shared, s_state).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Share, state: c_state }))
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:share", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	chosen = (symbolic.choose)(Solve.truth(Bool.True), s_state, s_state)
+	match (symbolic.same)(chosen, s_state).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Choose, state: c_state }))
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:choose", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	OkCheck
+}
+
+check_transition_helpers : Model.SymbolicMachine(s_state, s_event), c_state, c_state, s_state, s_state -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+	where [c_state.is_eq : c_state, c_state -> Bool]
+check_transition_helpers = |symbolic, c_before, c_after, s_before, s_after| {
+	match check_state_helpers(symbolic, c_after, s_after) {
+		BadCheck(d) => return BadCheck(d)
+		OkCheck => {}
+	}
+	ab = match (symbolic.same)(s_before, s_after).eval() {
+		Ok(v) => v
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:same_ab", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	ba = match (symbolic.same)(s_after, s_before).eval() {
+		Ok(v) => v
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:same_ba", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	if ab != ba or ab != (c_before == c_after) {
+		return BadCheck(HelperMismatch({ helper: Same, state: c_after }))
+	}
+	choose_left = (symbolic.choose)(Solve.truth(Bool.True), s_before, s_after)
+	match (symbolic.same)(choose_left, s_before).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Choose, state: c_after }))
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:choose_true", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	choose_right = (symbolic.choose)(Solve.truth(Bool.False), s_before, s_after)
+	match (symbolic.same)(choose_right, s_after).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Choose, state: c_after }))
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:choose_false", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	OkCheck
+}
+
+check_matched_rules : Str, c_state, List(Held(c_sub)), List(SymbolicModel.NamedRule(s_sub, Solve.Claim)), c_sub, s_sub, Bool -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+check_matched_rules = |kind, c_state, c_rules, s_rules, c_sub, s_sub, check_sym_only_invariant| {
+	for cr in c_rules {
+		match s_rules.find_first(|sr| sr.name == cr.name) {
+			Ok(sr) => {
+				c_val = (cr.test)(c_sub)
+				match (sr.test)(s_sub).eval() {
+					Ok(s_val) => if s_val != c_val {
+						return BadCheck(RuleMismatch({ kind, rule: cr.name, state: c_state, concrete: c_val, symbolic: s_val }))
+					}
+					Err(prob) => return BadCheck(SymbolicCrashed({ context: "${kind}:${cr.name}", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+				}
+			}
+			Err(_) => {}
+		}
+	}
+	if check_sym_only_invariant {
+		for sr in s_rules {
+			if !c_rules.any(|cr| cr.name == sr.name) {
+				match (sr.test)(s_sub).eval() {
+					Ok(Bool.True) => {}
+					Ok(Bool.False) => return BadCheck(SymbolicInvariantViolated({ rule: sr.name, state: c_state }))
+					Err(prob) => return BadCheck(SymbolicCrashed({ context: "${kind}:${sr.name}", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+				}
+			}
+		}
+	}
+	OkCheck
+}
+
+check_state_rules : CrossCheckCtx(c_state, c_event, s_state, s_event), c_state, s_state -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+check_state_rules = |ctx, c_state, s_state| {
+	match check_matched_rules("always", c_state, ctx.conc_rules.always, ctx.sym_rules.always, c_state, s_state, ctx.bridge.check_symbolic_only_rules) {
+		BadCheck(d) => return BadCheck(d)
+		OkCheck => {}
+	}
+	check_matched_rules("sometimes", c_state, ctx.conc_rules.goals, ctx.sym_rules.goals, c_state, s_state, Bool.False)
+}
+
+check_step_rules : CrossCheckCtx(c_state, c_event, s_state, s_event), Model.Transition(c_state, c_event), SymbolicModel.Transition(s_state, s_event) -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+check_step_rules = |ctx, c_tr, s_tr| {
+	match check_matched_rules("step_always", c_tr.after, ctx.conc_rules.step_always, ctx.sym_rules.step_always, c_tr, s_tr, ctx.bridge.check_symbolic_only_rules) {
+		BadCheck(d) => return BadCheck(d)
+		OkCheck => {}
+	}
+	check_matched_rules("step_sometimes", c_tr.after, ctx.conc_rules.step_goals, ctx.sym_rules.step_goals, c_tr, s_tr, Bool.False)
+}
+
+check_event_guard : CrossCheckCtx(c_state, c_event, s_state, s_event), c_state, s_state, c_event, Bool -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+check_event_guard = |ctx, c_state, s_state, c_event, concrete_enabled| {
+	idx = (ctx.bridge.action_index)(c_event)
+	act = match ctx.symbolic.actions.get(idx) {
+		Ok(a) => a
+		Err(_) => return BadCheck(InvalidActionIndex({ state: c_state, event: c_event, index: idx, action_count: ctx.symbolic.actions.len() }))
+	}
+	s_ev = (ctx.bridge.lift_event)(c_event)
+	match (act.guard)(s_state, s_ev).eval() {
+		Ok(symbolic_enabled) => if symbolic_enabled != concrete_enabled {
+			BadCheck(GuardMismatch({ state: c_state, event: c_event, concrete_enabled, symbolic_enabled }))
+		} else {
+			OkCheck
+		}
+		Err(prob) => BadCheck(SymbolicCrashed({ context: "guard:${idx.to_str()}", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+}
+
+check_state_guards_and_rest : CrossCheckCtx(c_state, c_event, s_state, s_event), c_state, s_state, List(c_event) -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+check_state_guards_and_rest = |ctx, c_state, s_state, enabled| {
+	for ev in enabled {
+		match check_event_guard(ctx, c_state, s_state, ev, Bool.True) {
+			BadCheck(d) => return BadCheck(d)
+			OkCheck => {}
+		}
+	}
+	probed = (ctx.bridge.probe_events)(c_state)
+	for ev in probed {
+		if !list_contains(enabled, ev) {
+			match check_event_guard(ctx, c_state, s_state, ev, Bool.False) {
+				BadCheck(d) => return BadCheck(d)
+				OkCheck => {}
+			}
+		}
+	}
+	match ctx.at_rest_units {
+		NoAtRest => OkCheck
+		AtRestUnits(units) => {
+			conc_at_rest = enabled.all(|ev| (ctx.concrete.step)(c_state, ev) == c_state)
+			sym_at_rest = match SymbolicModel.at_rest_claim(ctx.lowered, units, s_state).eval() {
+				Ok(v) => v
+				Err(prob) => return BadCheck(SymbolicCrashed({ context: "at_rest", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+			}
+			if sym_at_rest != conc_at_rest {
+				return BadCheck(AtRestMismatch({ state: c_state, concrete_at_rest: conc_at_rest, symbolic_at_rest: sym_at_rest }))
+			}
+			if conc_at_rest {
+				check_matched_rules("at_rest", c_state, ctx.conc_rules.rest, ctx.sym_rules.rest, c_state, s_state, ctx.bridge.check_symbolic_only_rules)
+			} else {
+				OkCheck
+			}
+		}
+	}
+}
+
+check_init_state : CrossCheckCtx(c_state, c_event, s_state, s_event) -> [OkInit(s_state), BadInit(Model.Discrepancy(c_state, c_event))]
+check_init_state = |ctx| {
+	c_init = ctx.concrete.init
+	s_init_lifted = (ctx.bridge.lift_state)(c_init)
+	if ctx.bridge.check_helpers {
+		match check_state_helpers(ctx.symbolic, c_init, ctx.symbolic.init) {
+			BadCheck(d) => return BadInit(d)
+			OkCheck => {}
+		}
+		match check_state_helpers(ctx.symbolic, c_init, s_init_lifted) {
+			BadCheck(d) => return BadInit(d)
+			OkCheck => {}
+		}
+	}
+	match (ctx.symbolic.same)(s_init_lifted, ctx.symbolic.init).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadInit(InitMismatch({ concrete: c_init }))
+		Err(prob) => return BadInit(SymbolicCrashed({ context: "init", state: c_init, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	match check_state_rules(ctx, c_init, s_init_lifted) {
+		BadCheck(d) => return BadInit(d)
+		OkCheck => {}
+	}
+	OkInit(s_init_lifted)
+}
+
+check_transition_step : CrossCheckCtx(c_state, c_event, s_state, s_event), c_state, s_state, c_event -> [OkStep({ c_after : c_state, s_after : s_state }), BadStep(Model.Discrepancy(c_state, c_event))]
+	where [c_state.is_eq : c_state, c_state -> Bool]
+check_transition_step = |ctx, c_before, s_before, c_ev| {
+	idx = (ctx.bridge.action_index)(c_ev)
+	act = match ctx.symbolic.actions.get(idx) {
+		Ok(a) => a
+		Err(_) => return BadStep(InvalidActionIndex({ state: c_before, event: c_ev, index: idx, action_count: ctx.symbolic.actions.len() }))
+	}
+	s_ev = (ctx.bridge.lift_event)(c_ev)
+	c_after = (ctx.concrete.step)(c_before, c_ev)
+	s_after_lifted = (ctx.bridge.lift_state)(c_after)
+	s_after_step = (act.step)(s_before, s_ev)
+	match (ctx.symbolic.same)(s_after_lifted, s_after_step).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadStep(StepMismatch({ state: c_before, event: c_ev, concrete_after: c_after }))
+		Err(prob) => return BadStep(SymbolicCrashed({ context: "step:${idx.to_str()}", state: c_before, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	if ctx.bridge.check_helpers {
+		match check_transition_helpers(ctx.symbolic, c_before, c_after, s_before, s_after_lifted) {
+			BadCheck(d) => return BadStep(d)
+			OkCheck => {}
+		}
+	}
+	match check_state_rules(ctx, c_after, s_after_lifted) {
+		BadCheck(d) => return BadStep(d)
+		OkCheck => {}
+	}
+	match check_step_rules(ctx, { before: c_before, event: c_ev, after: c_after }, { before: s_before, event: s_ev, after: s_after_lifted }) {
+		BadCheck(d) => return BadStep(d)
+		OkCheck => {}
+	}
+	OkStep({ c_after, s_after: s_after_lifted })
+}
+
+run_cross_check_trace : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(c_event) -> Model.CrossCheckVerdict(c_state, c_event)
+	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+run_cross_check_trace = |concrete, symbolic, bridge, trace| {
+	ctx = match prepare_cross_check(concrete, symbolic, bridge) {
+		Ok(c) => c
+		Err(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	var $c_state = concrete.init
+	var $s_state = match check_init_state(ctx) {
+		OkInit(s) => s
+		BadInit(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	var $taken = []
+	var $idx = 0.U64
+	for ev in trace {
+		enabled = (concrete.enabled)($c_state)
+		match check_state_guards_and_rest(ctx, $c_state, $s_state, enabled) {
+			BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+			OkCheck => {}
+		}
+		if !list_contains(enabled, ev) {
+			# Still check that symbolic guard agrees this event is disabled before reporting Disabled.
+			match check_event_guard(ctx, $c_state, $s_state, ev, Bool.False) {
+				BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+				OkCheck => return Disabled({ at: $idx, trace: $taken })
+			}
+		}
+		match check_transition_step(ctx, $c_state, $s_state, ev) {
+			BadStep(discrepancy) => return Disagreed({ trace: $taken.append(ev), discrepancy })
+			OkStep({ c_after, s_after }) => {
+				$c_state = c_after
+				$s_state = s_after
+				$taken = $taken.append(ev)
+				$idx = $idx + 1
+			}
+		}
+	}
+	final_enabled = (concrete.enabled)($c_state)
+	match check_state_guards_and_rest(ctx, $c_state, $s_state, final_enabled) {
+		BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+		OkCheck => {}
+	}
+	Agreed({ states: $taken.len() + 1, steps: $taken.len(), extent: Trace })
+}
+
+run_cross_check_walk_bytes : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(U8) -> Model.CrossCheckVerdict(c_state, c_event)
+	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+run_cross_check_walk_bytes = |concrete, symbolic, bridge, bytes| {
+	ctx = match prepare_cross_check(concrete, symbolic, bridge) {
+		Ok(c) => c
+		Err(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	var $c_state = concrete.init
+	var $s_state = match check_init_state(ctx) {
+		OkInit(s) => s
+		BadInit(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	var $taken = []
+	for byte in bytes {
+		enabled = (concrete.enabled)($c_state)
+		match check_state_guards_and_rest(ctx, $c_state, $s_state, enabled) {
+			BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+			OkCheck => {}
+		}
+		if enabled.is_empty() {
+			break
+		}
+		ev = match enabled.get(byte.to_u64() % enabled.len()) {
+			Ok(chosen) => chosen
+			Err(_) => {
+				break
+			}
+		}
+		match check_transition_step(ctx, $c_state, $s_state, ev) {
+			BadStep(discrepancy) => return Disagreed({ trace: $taken.append(ev), discrepancy })
+			OkStep({ c_after, s_after }) => {
+				$c_state = c_after
+				$s_state = s_after
+				$taken = $taken.append(ev)
+			}
+		}
+	}
+	final_enabled = (concrete.enabled)($c_state)
+	match check_state_guards_and_rest(ctx, $c_state, $s_state, final_enabled) {
+		BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+		OkCheck => {}
+	}
+	Agreed({ states: $taken.len() + 1, steps: $taken.len(), extent: Trace })
+}
+
+run_cross_check_applied : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(c_event) -> Model.CrossCheckVerdict(c_state, c_event)
+	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+run_cross_check_applied = |concrete, symbolic, bridge, events| {
+	ctx = match prepare_cross_check(concrete, symbolic, bridge) {
+		Ok(c) => c
+		Err(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	var $c_state = concrete.init
+	var $s_state = match check_init_state(ctx) {
+		OkInit(s) => s
+		BadInit(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	var $taken = []
+	for ev in events {
+		enabled = (concrete.enabled)($c_state)
+		match check_state_guards_and_rest(ctx, $c_state, $s_state, enabled) {
+			BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+			OkCheck => {}
+		}
+		listed = list_contains(enabled, ev)
+		match check_event_guard(ctx, $c_state, $s_state, ev, listed) {
+			BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+			OkCheck => {}
+		}
+		if listed {
+			match check_transition_step(ctx, $c_state, $s_state, ev) {
+				BadStep(discrepancy) => return Disagreed({ trace: $taken.append(ev), discrepancy })
+				OkStep({ c_after, s_after }) => {
+					$c_state = c_after
+					$s_state = s_after
+					$taken = $taken.append(ev)
+				}
+			}
+		}
+	}
+	final_enabled = (concrete.enabled)($c_state)
+	match check_state_guards_and_rest(ctx, $c_state, $s_state, final_enabled) {
+		BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+		OkCheck => {}
+	}
+	Agreed({ states: $taken.len() + 1, steps: $taken.len(), extent: Trace })
+}
+
+run_cross_check_explore : Model.CrossCheckExploreConfig(c_state, c_event, s_state, s_event, key) -> Model.CrossCheckVerdict(c_state, c_event)
+	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+run_cross_check_explore = |config| {
+	ctx = match prepare_cross_check(config.concrete, config.symbolic, config.bridge) {
+		Ok(c) => c
+		Err(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	s_init = match check_init_state(ctx) {
+		OkInit(s) => s
+		BadInit(discrepancy) => return Disagreed({ trace: [], discrepancy })
+	}
+	var $seen = Set.empty().insert((config.key)(config.concrete.init))
+	var $frontier = [{ c_state: config.concrete.init, s_state: s_init, trace: [] }]
+	var $level = 0.U64
+	var $steps = 0.U64
+	var $budget_stopped = Bool.False
+
+	while !$frontier.is_empty() and $level < config.depth {
+		var $next = []
+		for node in $frontier {
+			enabled = (config.concrete.enabled)(node.c_state)
+			match check_state_guards_and_rest(ctx, node.c_state, node.s_state, enabled) {
+				BadCheck(discrepancy) => return Disagreed({ trace: node.trace, discrepancy })
+				OkCheck => {}
+			}
+			for ev in enabled {
+				next_trace = node.trace.append(ev)
+				match check_transition_step(ctx, node.c_state, node.s_state, ev) {
+					BadStep(discrepancy) => return Disagreed({ trace: next_trace, discrepancy })
+					OkStep({ c_after, s_after }) => {
+						$steps = $steps + 1
+						k = (config.key)(c_after)
+						if !$seen.contains(k) {
+							if $seen.len() >= config.max_states {
+								$budget_stopped = Bool.True
+							} else {
+								$seen = $seen.insert(k)
+								$next = $next.append({ c_state: c_after, s_state: s_after, trace: next_trace })
+							}
+						}
+					}
+				}
+			}
+		}
+		if $budget_stopped {
+			break
+		}
+		$frontier = $next
+		$level = $level + 1
+	}
+
+	# Check guards and at_rest on any remaining frontier states at the depth cutoff
+	# (including `init` when `config.depth == 0`).
+	if !$budget_stopped {
+		for node in $frontier {
+			enabled = (config.concrete.enabled)(node.c_state)
+			match check_state_guards_and_rest(ctx, node.c_state, node.s_state, enabled) {
+				BadCheck(discrepancy) => return Disagreed({ trace: node.trace, discrepancy })
+				OkCheck => {}
+			}
+		}
+	}
+
+	extent = if $budget_stopped or !$frontier.is_empty() {
+		Bounded
+	} else {
+		Exhausted
+	}
+	Agreed({ states: $seen.len(), steps: $steps, extent })
+}
+
+# -- Symbolic telemetry planning unit tests ----------------------------------
+
+## `symbolic_problem_verdicts` maps `InvalidProof` and `Disagreement` directly
+## to platform-defect verdicts instead of generic `"Problem"` / `"Error"`.
+expect {
+	actual =
+		\\invalid_proof: ${Str.inspect(symbolic_problem_verdicts(InvalidProof(7)))}
+		\\disagreement: ${Str.inspect(symbolic_problem_verdicts(Disagreement))}
+		\\other: ${Str.inspect(symbolic_problem_verdicts(Malformed))}
+
+	expected =
+		\\invalid_proof: { claim_verdict: "InvalidProof", run_verdict: "InvalidProof" }
+		\\disagreement: { claim_verdict: "Disagreement", run_verdict: "Disagreement" }
+		\\other: { claim_verdict: "Problem", run_verdict: "Error" }
+
+	actual == expected
+}
+
+## `plan_symbolic_goals` emits `symbolic_goals_unchecked` caveat when `Ignore`
+## is used with declared goals, allocates witness trace IDs starting at 2 when
+## reached, and downgrades exit status to 1 (`inconclusive`) when any goal is
+## `Unreached` or `GaveUp`.
+expect {
+	unchecked = plan_symbolic_goals({
+		base_verdict: "Proved",
+		base_status: 0,
+		safety_held: Bool.True,
+		check_goals: Ignore,
+		goal_count: 2,
+		goals: [],
+	})
+	reached_all = plan_symbolic_goals({
+		base_verdict: "Proved",
+		base_status: 0,
+		safety_held: Bool.True,
+		check_goals: CheckWithin(4),
+		goal_count: 1,
+		goals: [{ name: "g1", verdict: Reached({ depth: 1, trace: ["e"], states: [0, 1] }) }],
+	})
+	unreached = plan_symbolic_goals({
+		base_verdict: "Holds",
+		base_status: 4,
+		safety_held: Bool.True,
+		check_goals: CheckWithin(4),
+		goal_count: 2,
+		goals: [
+			{ name: "g1", verdict: Reached({ depth: 1, trace: ["e"], states: [0, 1] }) },
+			{ name: "g2", verdict: Unreached({ depth: 4 }) },
+		],
+	})
+	gave_up = plan_symbolic_goals({
+		base_verdict: "Proved",
+		base_status: 0,
+		safety_held: Bool.True,
+		check_goals: CheckWithin(4),
+		goal_count: 1,
+		goals: [{ name: "g1", verdict: GaveUp({ depth: 2, effort: { conflicts: 5, decisions: 5, propagations: 5, restarts: 0 } }) }],
+	})
+	actual =
+		\\unchecked: ${unchecked.verdict}/${unchecked.status.to_str()}/${Str.inspect(unchecked.unchecked_goals_note)}
+		\\reached: ${reached_all.verdict}/${reached_all.status.to_str()}/${Str.inspect(reached_all.goal_statuses.get("g1"))}
+		\\unreached: ${unreached.verdict}/${unreached.status.to_str()}/${Str.inspect(unreached.goal_statuses.get("g2"))}
+		\\gave_up: ${gave_up.verdict}/${gave_up.status.to_str()}
+		\\cert_override: ${Str.inspect(effective_symbolic_certify(Off, Forced))}/${Str.inspect(effective_symbolic_certify(Auto, Default))}
+
+	expected =
+		\\unchecked: Proved/0/UncheckedGoals(2)
+		\\reached: Proved/0/Ok(ReachedGoal(2))
+		\\unreached: Unreached/1/Ok(UnreachedGoal)
+		\\gave_up: GaveUp/1
+		\\cert_override: Always/Auto
+
+	actual == expected
 }
 
 # -- Crash-snapshot (`MSNP`) & step_target attribution unit tests ------------
