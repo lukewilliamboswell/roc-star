@@ -12,10 +12,12 @@ import ReportTable
 SolveView := [].{
 	col = ReportTable.column
 
-	view : Signal(ctx, Decode.Slice), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, active, active_solution| {
+	view = |data, token, active, active_solution| {
 		claims = data.map(|d| Decode.rows(d, "claims"))
+		assurance = data.map(|d| Decode.first(d, "assurance"))
+		links = data.map(Decode.related_links)
 		claim = SliceUi.selected(claims, "claim_id", active)
 		all_vars = SliceUi.selected_rows(data, claim, "variables", "claim_id")
 		solutions = all_vars.map(
@@ -59,11 +61,19 @@ SolveView := [].{
 				options = solutions.lift()
 				expressions = formulas.lift()
 				operators = ops.lift()
+				strip_items = property.map2(assurance.lift(), SolveView.evidence_items)
 				tabs = ["Claim result", "Solver effort"]
 				shown = lens.signal()
 				Html.div(
 					"suite-discipline",
 					[
+						SliceUi.evidence_strip({
+							test_id: "solve-evidence-strip",
+							items: strip_items,
+							links: links.lift(),
+							token: token.lift(),
+							empty_links_label: "Standalone",
+						}),
 						SuiteLenses.bar(
 							tabs,
 							shown,
@@ -151,8 +161,7 @@ SolveView := [].{
 												"suite-panel",
 												[
 													Engine.each(
-														operators.map(|rows| rows.take_first(12)),
-														|r| "${Decode.text(r, "op_name")}:${Decode.text(r, "width_bits")}",
+														operators.map(|rows| Engine.Rows.distinct(rows.take_first(12), |r| "${Decode.text(r, "op_name")}:${Decode.text(r, "width_bits")}")),
 														|r| {
 															Html.unsafe_html("div", [], r.field(|row| row).map2(property.lift_row(), SolveView.operator))
 														},
@@ -190,6 +199,22 @@ SolveView := [].{
 													|| Engine.text(""),
 												),
 												Engine.when(
+													property.map(|c| Decode.text(c, "verdict") == "Disabled" or Decode.text(c, "vacuity_status") == "skipped_literal_false"),
+													|| Engine.element("span", [Engine.class("suite-badge caution"), Engine.test_id("solve-disabled-badge")], [Engine.text("◐ Disabled premise")]),
+													|| Engine.text(""),
+												),
+												Engine.when(
+													property.map(|c| {
+														dropped = Decode.text(c, "dropped_hypotheses_json")
+														!dropped.is_empty() and !["[]", "null"].contains(dropped)
+													}),
+													|| Html.span_s(property.map(|c| {
+														n = Decode.list_text(Decode.text(c, "dropped_hypotheses_json")).len()
+														if n > 0 { "! Redundant premises (${n.to_str()})" } else { "! Redundant premises" }
+													}), [Engine.class("suite-badge caution"), Engine.test_id("solve-redundant-badge")]),
+													|| Engine.text(""),
+												),
+												Engine.when(
 													property.map(|c| ["InvalidProof", "Disagreement"].contains(Decode.text(c, "verdict"))),
 													|| Html.span_s(property.map(|c| "× Solver defect (${Decode.text(c, "verdict")})"), [Engine.class("suite-badge problem"), Engine.test_id("solve-defect-badge")]),
 													|| Engine.text(""),
@@ -218,8 +243,7 @@ SolveView := [].{
 														Html.p("Bit cells are grouped in 4-bit nibbles from the least significant bit (matching hex digits). Red top border = sign/MSB · hatched = fixed 0 by range · amber = differs from target.", "bench-section-note"),
 														Engine.when(options.map(|items| items.len() > 1), || SliceUi.pick(options, "solution_index", "label", "Solution", active_solution), || Engine.text("")),
 														Engine.each(
-															variables,
-															|r| Decode.text(r, "var_order"),
+															variables.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "var_order"))),
 															|r| {
 																row = r.field(|v| v)
 																Html.div(
@@ -352,6 +376,7 @@ SolveView := [].{
 			"Refuted" => "This assignment makes the claim false."
 			"Crashes" => "This assignment makes the claim undefined."
 			"Vacuous" => "The preconditions are mutually unsatisfiable; the claim holds vacuously over zero valid inputs."
+			"Disabled" => "This claim has a literal-False premise and was skipped rather than proved."
 			"GaveUp" => "The solver stopped at its conflict budget. The claim remains unresolved."
 			"InvalidProof" => "The DRUP proof certificate failed independent verification. Treat this result as a solver defect."
 			"Disagreement" => "The concrete evaluator rejected the solver’s model. Treat this result as a tool defect."
@@ -372,7 +397,7 @@ SolveView := [].{
 				Engine.when(
 					items_sig.map(|xs| !xs.is_empty()),
 					|| Html.div("suite-chip-row", [
-						Engine.each(items_sig, |item| item, |item| Html.span_s(item.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
+						Engine.each(items_sig.map(|xs| Engine.Rows.distinct(xs, |item| item)), |item| Html.span_s(item.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
 					]),
 					|| Html.pre_s(raw_sig, [Engine.class("suite-source")]),
 				),
@@ -381,15 +406,118 @@ SolveView := [].{
 		)
 	}
 
+	evidence_items : Decode.Row, Decode.Row -> List(SliceUi.EvidenceItem)
+	evidence_items = |claim, assurance| {
+		cert_item = if !claim.is_empty() {
+			if Decode.text(claim, "certified") == "1" {
+				steps = Decode.text(claim, "proof_steps")
+				val = if steps.is_empty() { "DRUP · 0 steps" } else { "DRUP · ${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps" }
+				{ label: "Certification", value: val, tone: Good }
+			} else {
+				{ label: "Certification", value: "Uncertified", tone: Neutral }
+			}
+		} else {
+			total = Decode.uint(assurance, "claim_count")
+			cert = Decode.uint(assurance, "certified_claims")
+			if total > 0 and cert == total {
+				{ label: "Certification", value: "DRUP", tone: Good }
+			} else {
+				{ label: "Certification", value: "Uncertified", tone: Neutral }
+			}
+		}
+		vac_item = match Decode.text(claim, "vacuity_status") {
+			"checked_witnessed" => { label: "Vacuity", value: "Witnessed", tone: Good }
+			"checked_sat" => { label: "Vacuity", value: "Checked", tone: Good }
+			"ignored" => { label: "Vacuity", value: "Ignored", tone: Caution }
+			"vacuous" => { label: "Vacuity", value: "Vacuous", tone: Problem }
+			"skipped_literal_false" => { label: "Vacuity", value: "Disabled", tone: Caution }
+			"not_applicable" => { label: "Vacuity", value: "N/A", tone: Neutral }
+			_ => if Decode.text(claim, "vacuous") == "1" or Decode.text(claim, "verdict") == "Vacuous" {
+				{ label: "Vacuity", value: "Vacuous", tone: Problem }
+			} else if Decode.text(claim, "verdict") == "Disabled" {
+				{ label: "Vacuity", value: "Disabled", tone: Caution }
+			} else if Decode.uint(assurance, "vacuity_ignored_claims") > 0 {
+				{ label: "Vacuity", value: "Ignored", tone: Caution }
+			} else if Decode.uint(assurance, "vacuity_checked_claims") > 0 {
+				{ label: "Vacuity", value: "Witnessed", tone: Good }
+			} else {
+				{ label: "Vacuity", value: "—", tone: Neutral }
+			}
+		}
+		dropped = Decode.text(claim, "dropped_hypotheses_json")
+		has_dropped = !dropped.is_empty() and !["[]", "null"].contains(dropped)
+		nec_item = match Decode.text(claim, "necessity_status") {
+			"necessary" => { label: "Necessity", value: "Necessary", tone: Good }
+			"redundant" => { label: "Necessity", value: "Redundant", tone: Caution }
+			"budget_skipped" => { label: "Necessity", value: "Budget skipped", tone: Caution }
+			"not_checked" => if has_dropped { { label: "Necessity", value: "Redundant", tone: Caution } } else { { label: "Necessity", value: "Not checked", tone: Neutral } }
+			_ => if has_dropped or Decode.uint(assurance, "redundant_hypotheses_claims") > 0 {
+				{ label: "Necessity", value: "Redundant", tone: Caution }
+			} else if Decode.uint(assurance, "necessity_checked_claims") > 0 {
+				{ label: "Necessity", value: "Necessary", tone: Good }
+			} else {
+				{ label: "Necessity", value: "Not checked", tone: Neutral }
+			}
+		}
+		limit = Decode.uint(claim, "conflict_budget")
+		actual = Decode.uint(claim, "conflicts")
+		budget_item = if limit > 0 {
+			used_pct = (actual.to_f64() * 100.0 / limit.to_f64()).min(100.0)
+			headroom = (100.0 - used_pct).max(0.0)
+			tone = if actual >= limit { Problem } else if used_pct >= 75.0 { Caution } else { Good }
+			{ label: "Budget headroom", value: "${Fmt.fixed(headroom, 0)}%", tone }
+		} else {
+			match Decode.number(assurance, "max_budget_pct") {
+				Ok(used_pct) => {
+					headroom = (100.0 - used_pct).max(0.0)
+					tone = if used_pct >= 100.0 { Problem } else if used_pct >= 75.0 { Caution } else { Good }
+					{ label: "Budget headroom", value: "${Fmt.fixed(headroom, 0)}%", tone }
+				}
+				Err(_) => { label: "Budget headroom", value: "—", tone: Neutral }
+			}
+		}
+		[cert_item, vac_item, nec_item, budget_item]
+	}
+
 	diagnostic_panel : Signal(ctx, Decode.Row) -> Elem(ctx)
 	diagnostic_panel = |claim| {
 		raw_sig = claim.map(|c| Decode.text(c, "diagnostic_json"))
 		has_content = raw_sig.map(|raw| !raw.is_empty() and !["{}", "null"].contains(raw))
+		parsed = raw_sig.map(|raw| {
+			obj = Decode.object_text(raw)
+			{
+				summary: Decode.text(obj, "summary"),
+				kind: Decode.text(obj, "kind"),
+				suggestions: Decode.list_text(Decode.text(obj, "suggestions")),
+			}
+		})
 		Engine.when(
 			has_content,
 			|| Engine.element("section", [Engine.attr("aria-label", "Solver diagnostics"), Engine.class("suite-panel"), Engine.test_id("solve-diagnostic")], [
 				Html.h3("Solver diagnostics", ""),
-				Html.pre_s(raw_sig, [Engine.class("suite-source")]),
+				Engine.when(
+					parsed.map(|d| !d.summary.is_empty()),
+					|| Html.div("", [
+						Html.p_s(parsed.map(|d| d.summary), [Engine.class("banner warn"), Engine.test_id("solve-diagnostic-summary")]),
+						Engine.when(
+							parsed.map(|d| !d.kind.is_empty()),
+							|| Html.p_s(parsed.map(|d| "Cause: ${d.kind.replace_each("_", " ")}"), [Engine.class("muted")]),
+							|| Engine.text(""),
+						),
+						Engine.when(
+							parsed.map(|d| !d.suggestions.is_empty()),
+							|| Engine.element("ul", [], [
+								Engine.each(parsed.map(|d| Engine.Rows.by_position(d.suggestions)), |item| Engine.element("li", [], [Engine.text_s(item.item())])),
+							]),
+							|| Engine.text(""),
+						),
+						Engine.element("details", [Engine.class("suite-lens-details")], [
+							Engine.element("summary", [], [Engine.text("Raw diagnostic JSON")]),
+							Html.pre_s(raw_sig, [Engine.class("suite-source")]),
+						]),
+					]),
+					|| Html.pre_s(raw_sig, [Engine.class("suite-source")]),
+				),
 			]),
 			|| Engine.text(""),
 		)

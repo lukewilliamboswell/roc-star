@@ -48,6 +48,13 @@ FuzzView := [].{
 				Html.div(
 					"suite-discipline",
 					[
+						SliceUi.evidence_strip({
+							test_id: "fuzz-evidence-strip",
+							items: document.map(FuzzView.evidence_items),
+							links: document.map(Decode.related_links),
+							token: key,
+							empty_links_label: "",
+						}),
 						SuiteLenses.bar(lenses, lens.signal(), lens, []),
 						Engine.switch(
 							lens.signal(),
@@ -128,8 +135,7 @@ FuzzView := [].{
 													Html.h3("Peak live memory vs. baseline by region", ""),
 													Html.p("Indented rows are nested inside the region above them. Vertical ticks mark the recorded baseline.", "bench-section-note"),
 													Engine.each(
-														allocations.map(|rs| rs.take_first(30).map(|r| (r, DrawFuzz.region_depth(rs, r)))),
-														|(r, _)| Decode.text(r, "region_id"),
+														allocations.map(|rs| Engine.Rows.distinct(rs.take_first(30).map(|r| (r, DrawFuzz.region_depth(rs, r))), |(r, _)| Decode.text(r, "region_id"))),
 														|entry| Html.unsafe_html("div", [Engine.class("suite-bullet-row")], entry.field(|(r, d)| DrawFuzz.region_bullet(r, d))),
 													),
 												],
@@ -320,7 +326,7 @@ FuzzView := [].{
 																			Html.select(
 																				Engine.const("Frontier metric"),
 																				chosen_metric,
-																				f_metrics,
+																				f_metrics.map(|xs| Engine.Rows.distinct(xs, |v| v)),
 																				{ key: |v| v, label: |v| v.replace_each("_", " ") },
 																				[],
 																				fmetric.set_value(|s, ev| match ev { Chose(v) => v, NotOffered => s }),
@@ -361,6 +367,84 @@ FuzzView := [].{
 				)
 			},
 		)
+	}
+
+	evidence_items : Decode.Slice -> List(SliceUi.EvidenceItem)
+	evidence_items = |data| {
+		assurance = Decode.first(data, "assurance")
+		progress = Decode.rows(data, "progress")
+		last_tick = progress.last() ?? []
+		examples = Decode.rows(data, "examples")
+		goals = Decode.rows(data, "goals")
+		findings = Decode.rows(data, "findings")
+		frontier = Decode.rows(data, "frontier")
+		trace_rules = Decode.rows(data, "trace_rules")
+		attempted = match Decode.uint_opt(assurance, "fuzz_attempted") {
+			Ok(n) => n
+			Err(_) => Decode.uint(last_tick, "attempted")
+		}
+		accepted = match Decode.uint_opt(assurance, "fuzz_accepted") {
+			Ok(n) => n
+			Err(_) => Decode.uint(last_tick, "accepted")
+		}
+		examples_total = match Decode.uint_opt(assurance, "fuzz_examples_total") {
+			Ok(n) => n
+			Err(_) => examples.len()
+		}
+		accept_item = if attempted > 0 {
+			pct = match Decode.number(assurance, "fuzz_accepted_pct") {
+				Ok(p) => p
+				Err(_) => accepted.to_f64() * 100.0 / attempted.to_f64()
+			}
+			tone = if pct < 20.0 { Caution } else if pct >= 50.0 { Good } else { Neutral }
+			{ label: "Acceptance", value: "${Fmt.fixed(pct, 1)}% (${Fmt.grouped(accepted)}/${Fmt.grouped(attempted)})", tone }
+		} else if examples_total > 0 {
+			{ label: "Acceptance", value: "Examples only (${Fmt.grouped(examples_total)})", tone: Neutral }
+		} else {
+			{ label: "Acceptance", value: "Examples only", tone: Neutral }
+		}
+		g_total = match Decode.uint_opt(assurance, "fuzz_goals_total") {
+			Ok(n) => n
+			Err(_) => goals.len()
+		}
+		g_reached = match Decode.uint_opt(assurance, "fuzz_goals_reached") {
+			Ok(n) => n
+			Err(_) => goals.keep_if(|g| Decode.text(g, "reached") == "1" or Decode.uint(g, "hit_inputs") > 0).len()
+		}
+		goals_item = if g_total > 0 {
+			{ label: "Goals reached", value: "${g_reached.to_str()}/${g_total.to_str()}", tone: if g_reached == g_total { Good } else { Caution } }
+		} else {
+			{ label: "Goals reached", value: "None", tone: Neutral }
+		}
+		retained = match Decode.uint_opt(assurance, "fuzz_retained_witnesses") {
+			Ok(n) => n
+			Err(_) => FuzzView.count_witnesses(examples, goals, findings, frontier)
+		}
+		witness_item = { label: "Retained witnesses", value: Fmt.grouped(retained), tone: Neutral }
+		tr_total = match Decode.uint_opt(assurance, "fuzz_trace_rules_total") {
+			Ok(n) => n
+			Err(_) => trace_rules.len()
+		}
+		tr_passed = match Decode.uint_opt(assurance, "fuzz_trace_rules_passed") {
+			Ok(n) => n
+			Err(_) => trace_rules.keep_if(|r| Decode.text(r, "passed") == "1").len()
+		}
+		trace_item = if tr_total > 0 {
+			{ label: "Trace rules", value: "${tr_passed.to_str()}/${tr_total.to_str()}", tone: if tr_passed == tr_total { Good } else { Problem } }
+		} else {
+			{ label: "Trace rules", value: "None", tone: Neutral }
+		}
+		[accept_item, goals_item, witness_item, trace_item]
+	}
+
+	count_witnesses : List(Decode.Row), List(Decode.Row), List(Decode.Row), List(Decode.Row) -> U64
+	count_witnesses = |examples, goals, findings, frontier| {
+		add = |seen, id| if id.is_empty() { seen } else { seen.insert(id) }
+		s1 = examples.fold(Set.empty(), |s, r| add(s, Decode.text(r, "witness_id")))
+		s2 = goals.fold(s1, |s, r| add(s, Decode.text(r, "witness_id")))
+		s3 = findings.fold(s2, |s, r| add(add(s, Decode.text(r, "witness_id")), Decode.text(r, "minimized_witness_id")))
+		s4 = frontier.fold(s3, |s, r| add(s, Decode.text(r, "witness_id")))
+		s4.len()
 	}
 
 	frontier_metrics : List(Decode.Row) -> List(Str)

@@ -446,6 +446,7 @@ CREATE TABLE model_runs (
     bounded_reason TEXT,
     k_bound INTEGER,
     actions_checked INTEGER,
+    por_mode TEXT,
     por_disabled_reason TEXT,
     dedup_mode TEXT,
     paired_target_id INTEGER REFERENCES targets(target_id)
@@ -545,10 +546,13 @@ CREATE TABLE solve_claims (
     assumptions_json TEXT,
     error_message TEXT,
     certified INTEGER NOT NULL DEFAULT 0,
+    certify_requested INTEGER NOT NULL DEFAULT 0,
     proof_steps INTEGER,
     unsat_core_json TEXT,
     dropped_hypotheses_json TEXT,
     vacuous INTEGER NOT NULL DEFAULT 0,
+    vacuity_status TEXT,
+    necessity_status TEXT,
     expect_mode TEXT,
     diagnostic_json TEXT
 );
@@ -792,7 +796,7 @@ LEFT JOIN solve_eval_nodes e ON e.claim_id = c.claim_id
 CREATE VIEW v_model_diagnostics AS
 SELECT m.target_id, t.name AS target_name, t.status, m.mode, m.verdict, m.extent,
        m.bounded_reason, m.cycle_start_step, m.k_bound, m.actions_checked,
-       m.por_disabled_reason, m.dedup_mode,
+       m.por_mode, m.por_disabled_reason, m.dedup_mode,
        m.depth_limit, m.max_depth_reached, m.total_states, m.total_steps,
        m.outside_rejects,
        (SELECT json_group_array(r.name) FROM model_rules r WHERE r.target_id = m.target_id AND r.blamed = 1) AS blamed_rules_json,
@@ -840,27 +844,54 @@ SELECT CASE t.status
        END AS priority,
        t.target_id, t.seq_order, t.name AS target_name, t.kind, t.status, t.trust_level,
        CASE
-           WHEN t.kind = 'solve' AND EXISTS (
-               SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict IN ('Disagreement', 'InvalidProof')
+           WHEN t.kind IN ('solve', 'model_explore') AND (
+               EXISTS (
+                   SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict IN ('Disagreement', 'InvalidProof')
+               ) OR EXISTS (
+                   SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict IN ('Disagreement', 'InvalidProof')
+               )
            ) THEN 'platform_defect'
-           WHEN t.kind = 'solve' AND EXISTS (
-               SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND (s.vacuous = 1 OR s.verdict IN ('Vacuous', 'Problem') OR (s.verdict = 'None' AND s.expect_mode = 'Satisfiable'))
+           WHEN t.kind = 'solve' AND (
+               EXISTS (
+                   SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND (s.vacuous = 1 OR s.verdict IN ('Vacuous', 'Problem', 'Disabled') OR (s.verdict = 'None' AND s.expect_mode = 'Satisfiable'))
+               ) OR EXISTS (
+                   SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('solve_redundant_given', 'solve_disabled_by_truth_false', 'solve_vacuous_disjunction')
+               ) OR EXISTS (
+                   SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('solve_redundant_given', 'solve_disabled_by_truth_false', 'solve_vacuous_disjunction')
+               )
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind = 'solve' AND EXISTS (
                SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict = 'GaveUp'
            ) THEN 'resource_or_horizon_ceiling'
+           WHEN EXISTS (
+               SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'solve_certify_budget_exceeded'
+           ) OR EXISTS (
+               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'solve_certify_budget_exceeded'
+           ) THEN 'artifact_or_environment_drift'
            WHEN t.kind = 'solve' THEN 'code_defect'
            WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND t.status = 'finding' THEN 'spec_or_invariant_defect'
+           WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
+               SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'fuzz_build_required_for_mutant_exploration'
+           ) THEN 'artifact_or_environment_drift'
            WHEN t.kind = 'model_explore' AND EXISTS (
-               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict IN ('Broken', 'Stuck')
+               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict IN ('Broken', 'Stuck', 'WeakProgressWitness', 'VacuousAction', 'PorUnsound')
            ) THEN 'spec_or_invariant_defect'
+           WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' AND EXISTS (
+               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict = 'GaveUp'
+           ) THEN 'resource_or_horizon_ceiling'
            WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' AND EXISTS (
                SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.extent = 'Bounded'
            ) THEN 'search_or_generator_blind_spot'
            WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' THEN 'spec_or_invariant_defect'
            WHEN t.kind = 'model_explore' AND t.status = 'passed_bounded' THEN 'resource_or_horizon_ceiling'
-           WHEN t.kind = 'model_explore' AND t.status IN ('verified', 'improved') AND EXISTS (
-               SELECT 1 FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0
+           WHEN t.kind = 'model_explore' AND t.status IN ('verified', 'improved') AND (
+               EXISTS (
+                   SELECT 1 FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0
+               ) OR EXISTS (
+                   SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('symbolic_goals_unchecked', 'custom_key_new_states_verify')
+               ) OR EXISTS (
+                   SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('symbolic_goals_unchecked', 'custom_key_new_states_verify')
+               )
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind = 'model_explore' THEN 'code_defect'
            WHEN t.kind = 'fuzz' AND t.status = 'inconclusive' THEN 'search_or_generator_blind_spot'
@@ -868,6 +899,10 @@ SELECT CASE t.status
                SELECT 1 FROM fuzz_findings f WHERE f.target_id = t.target_id AND f.finding_kind IN ('timeout', 'oom')
            ) THEN 'resource_or_horizon_ceiling'
            WHEN t.kind = 'fuzz' AND t.status = 'finding' THEN 'code_defect'
+           WHEN t.kind = 'fuzz' AND (
+               EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'fuzz_build_required')
+               OR EXISTS (SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'fuzz_build_required')
+           ) THEN 'artifact_or_environment_drift'
            WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
                SELECT 1 FROM v_bench_health b WHERE b.target_id = t.target_id AND (b.machine_busy = 1 OR abs(coalesce(b.sentinel_drift, 0.0)) > 0.05)
            ) THEN 'artifact_or_environment_drift'
@@ -879,7 +914,7 @@ SELECT CASE t.status
            WHEN EXISTS (
                SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('fuzz_build_required', 'solve_certify_budget_exceeded')
            ) OR EXISTS (
-               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'fuzz_build_required'
+               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('fuzz_build_required', 'solve_certify_budget_exceeded')
            ) THEN 'artifact_or_environment_drift'
            ELSE 'code_defect'
        END AS repair_class,
@@ -887,8 +922,18 @@ SELECT CASE t.status
            WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
                SELECT 1 FROM v_spec_mutation_score ms WHERE ms.target_id = t.target_id AND ms.survived_mutants > 0
            ) THEN 'survived_mutants'
-           WHEN t.kind = 'solve' THEN coalesce((SELECT s.verdict FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict NOT IN ('Proved', 'Found', 'Listed') ORDER BY s.claim_id LIMIT 1), t.status)
-           WHEN t.kind = 'model_explore' THEN coalesce((SELECT m.verdict FROM model_runs m WHERE m.target_id = t.target_id), t.status)
+           WHEN t.kind = 'solve' THEN coalesce(
+               (SELECT s.verdict FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict NOT IN ('Proved', 'Found', 'Listed') ORDER BY s.claim_id LIMIT 1),
+               (SELECT wn.code FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.severity <> 'info' ORDER BY wn.note_id LIMIT 1),
+               t.status
+           )
+           WHEN t.kind = 'model_explore' THEN coalesce(
+               (SELECT m.verdict FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict NOT IN ('Holds', 'passed')),
+               (SELECT 'dead_events' FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0 LIMIT 1),
+               (SELECT wn.code FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.severity <> 'info' ORDER BY wn.note_id LIMIT 1),
+               (SELECT m.verdict FROM model_runs m WHERE m.target_id = t.target_id),
+               t.status
+           )
            WHEN t.kind = 'fuzz' THEN coalesce((SELECT group_concat(DISTINCT f.finding_kind) FROM fuzz_findings f WHERE f.target_id = t.target_id), t.status)
            WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
                SELECT 1 FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage IS NOT NULL
@@ -902,8 +947,314 @@ SELECT CASE t.status
 FROM targets t
 WHERE t.status IN ('error', 'finding', 'inconclusive', 'passed_bounded')
    OR t.trust_level IN ('caveat', 'degraded')
+   OR EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.severity <> 'info')
    OR (t.kind = 'model_explore' AND EXISTS (SELECT 1 FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0))
 ORDER BY priority ASC, t.seq_order ASC;
+
+CREATE VIEW v_assurance_summary AS
+WITH base AS (
+    SELECT t.target_id,
+           t.seq_order,
+           t.name,
+           t.kind,
+           t.status,
+           t.trust_level,
+           t.summary_line,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id) AS claim_count,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.verdict = 'Proved') AS proved_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.query_kind IN ('prove', 'prove_when')) AS prove_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict IN ('Proved', 'Found', 'Listed') OR (c.verdict = 'None' AND coalesce(c.expect_mode, '') <> 'Satisfiable')) AND c.vacuous = 0) AS ok_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.certified = 1) AS certified_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.certify_requested = 1) AS certify_requested_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.vacuity_status IN ('checked_witnessed', 'checked_sat')) AS vacuity_checked_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.vacuity_status = 'ignored') AS vacuity_ignored_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.vacuous = 1 OR c.verdict = 'Vacuous' OR c.vacuity_status = 'vacuous')) AS vacuous_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict = 'Disabled' OR c.vacuity_status = 'skipped_literal_false')) AS disabled_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.necessity_status IN ('necessary', 'redundant', 'budget_skipped')) AS necessity_checked_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.necessity_status = 'redundant' OR (c.dropped_hypotheses_json IS NOT NULL AND c.dropped_hypotheses_json NOT IN ('[]', 'null', '')))) AS redundant_hypotheses_claims,
+           (SELECT MAX(ROUND(100.0 * c.conflicts / NULLIF(CAST(c.conflict_budget AS REAL), 0), 1)) FROM solve_claims c WHERE c.target_id = t.target_id AND c.conflicts IS NOT NULL) AS max_budget_pct,
+           CASE WHEN t.kind = 'model_explore' THEN m.mode ELSE NULL END AS model_mode,
+           CASE WHEN t.kind = 'model_explore' THEN m.verdict ELSE NULL END AS model_verdict,
+           CASE WHEN t.kind = 'model_explore' THEN m.extent ELSE NULL END AS model_extent,
+           CASE WHEN t.kind = 'model_explore' THEN m.bounded_reason ELSE NULL END AS bounded_reason,
+           CASE WHEN t.kind = 'model_explore' THEN m.k_bound ELSE NULL END AS k_bound,
+           CASE WHEN t.kind = 'model_explore' THEN m.dedup_mode ELSE NULL END AS dedup_mode,
+           CASE WHEN t.kind = 'model_explore' THEN m.por_mode ELSE NULL END AS por_mode,
+           CASE WHEN t.kind = 'model_explore' THEN m.por_disabled_reason ELSE NULL END AS por_disabled_reason,
+           CASE WHEN t.kind = 'model_explore' THEN m.verify_mode ELSE NULL END AS verify_mode,
+           CASE WHEN t.kind = 'model_explore' THEN m.total_states ELSE NULL END AS total_states,
+           CASE WHEN t.kind = 'model_explore' THEN (SELECT count(*) FROM model_rules r WHERE r.target_id = t.target_id AND r.rule_kind IN ('sometimes', 'step_sometimes') AND r.verdict = 'reached') ELSE NULL END AS goals_reached,
+           CASE WHEN t.kind = 'model_explore' THEN (SELECT count(*) FROM model_rules r WHERE r.target_id = t.target_id AND r.rule_kind IN ('sometimes', 'step_sometimes')) ELSE NULL END AS goals_total,
+           CASE WHEN t.kind = 'model_explore' THEN (SELECT count(*) FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0) ELSE NULL END AS dead_events,
+           CASE WHEN t.kind = 'fuzz' THEN coalesce(lt.attempted, 0) ELSE NULL END AS fuzz_attempted,
+           CASE WHEN t.kind = 'fuzz' THEN coalesce(lt.accepted, 0) ELSE NULL END AS fuzz_accepted,
+           CASE WHEN t.kind = 'fuzz' AND coalesce(lt.attempted, 0) > 0 THEN ROUND(100.0 * lt.accepted / lt.attempted, 1) ELSE NULL END AS fuzz_accepted_pct,
+           CASE WHEN t.kind = 'fuzz' THEN coalesce(lt.decode_rejected, 0) ELSE NULL END AS fuzz_decode_rejected,
+           CASE WHEN t.kind = 'fuzz' THEN coalesce(lt.property_rejected, 0) ELSE NULL END AS fuzz_property_rejected,
+           CASE WHEN t.kind = 'fuzz' THEN (SELECT count(*) FROM fuzz_goals g WHERE g.target_id = t.target_id AND g.reached = 1) ELSE NULL END AS fuzz_goals_reached,
+           CASE WHEN t.kind = 'fuzz' THEN (SELECT count(*) FROM fuzz_goals g WHERE g.target_id = t.target_id) ELSE NULL END AS fuzz_goals_total,
+           CASE WHEN t.kind = 'fuzz' THEN (SELECT count(*) FROM fuzz_examples ex WHERE ex.target_id = t.target_id) ELSE NULL END AS fuzz_examples_total,
+           CASE WHEN t.kind = 'fuzz' THEN (
+               SELECT count(*) FROM (
+                   SELECT witness_id FROM fuzz_examples WHERE target_id = t.target_id AND witness_id IS NOT NULL
+                   UNION
+                   SELECT witness_id FROM fuzz_goals WHERE target_id = t.target_id AND witness_id IS NOT NULL
+                   UNION
+                   SELECT witness_id FROM fuzz_findings WHERE target_id = t.target_id AND witness_id IS NOT NULL
+                   UNION
+                   SELECT minimized_witness_id FROM fuzz_findings WHERE target_id = t.target_id AND minimized_witness_id IS NOT NULL
+                   UNION
+                   SELECT witness_id FROM fuzz_worst_frontier WHERE target_id = t.target_id AND witness_id IS NOT NULL
+               )
+           ) ELSE NULL END AS fuzz_retained_witnesses,
+           CASE WHEN t.kind = 'fuzz' THEN (SELECT count(*) FROM fuzz_trace_rules tr WHERE tr.target_id = t.target_id AND tr.passed = 1) ELSE NULL END AS fuzz_trace_rules_passed,
+           CASE WHEN t.kind = 'fuzz' THEN (SELECT count(*) FROM fuzz_trace_rules tr WHERE tr.target_id = t.target_id) ELSE NULL END AS fuzz_trace_rules_total,
+           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.total_mutants ELSE NULL END AS total_mutants,
+           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.killed_mutants ELSE NULL END AS killed_mutants,
+           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.survived_mutants ELSE NULL END AS survived_mutants,
+           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN coalesce(
+               ms.mutation_score_pct,
+               CASE WHEN coalesce(ms.total_mutants, 0) > 0 THEN ROUND(100.0 * ms.killed_mutants / ms.total_mutants, 2) END
+           ) ELSE NULL END AS mutation_score_pct,
+           CASE
+               WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN coalesce(
+                   ms.paired_target_id,
+                   (SELECT el.to_target_id FROM evidence_links el WHERE el.from_target_id = t.target_id AND el.link_kind = 'mutants_to_spec' ORDER BY el.link_id LIMIT 1)
+               )
+               WHEN t.kind = 'model_explore' THEN m.paired_target_id
+               ELSE NULL
+           END AS paired_target_id,
+           EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'symbolic_goals_unchecked') AS has_symbolic_goals_unchecked,
+           EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'solve_redundant_given') AS has_redundant_note,
+           CASE
+               WHEN t.kind = 'solve' THEN (
+                   SELECT el.to_target_id FROM evidence_links el
+                   WHERE el.from_target_id = t.target_id AND el.link_kind = 'solve_to_fuzz'
+                   ORDER BY el.link_id LIMIT 1
+               )
+               WHEN t.kind = 'model_explore' THEN coalesce(
+                   (SELECT el.to_target_id FROM evidence_links el
+                    WHERE el.from_target_id = t.target_id AND el.link_kind = 'model_to_fuzz'
+                    ORDER BY el.link_id LIMIT 1),
+                   (SELECT pt.target_id FROM targets pt WHERE pt.target_id = m.paired_target_id AND pt.kind = 'fuzz')
+               )
+               ELSE NULL
+           END AS paired_fuzz_id,
+           coalesce(
+               (SELECT el.from_target_id FROM evidence_links el
+                WHERE el.to_target_id = t.target_id AND el.link_kind = 'mutants_to_spec'
+                ORDER BY el.link_id LIMIT 1),
+               (SELECT ms2.target_id FROM mutant_summaries ms2
+                WHERE ms2.paired_target_id = t.target_id
+                ORDER BY ms2.target_id LIMIT 1)
+           ) AS paired_mutants_id,
+           CASE
+               WHEN t.kind = 'model_explore' THEN (
+                   SELECT el.from_target_id FROM evidence_links el
+                   WHERE el.to_target_id = t.target_id AND el.link_kind = 'symbolic_to_model'
+                   ORDER BY el.link_id LIMIT 1
+               )
+               ELSE NULL
+           END AS paired_symbolic_id,
+           CASE
+               WHEN t.kind = 'fuzz' THEN (
+                   SELECT el.from_target_id FROM evidence_links el
+                   WHERE el.to_target_id = t.target_id AND el.link_kind IN ('solve_to_fuzz', 'model_to_fuzz')
+                   ORDER BY el.link_id LIMIT 1
+               )
+               WHEN t.kind = 'model_explore' THEN coalesce(
+                   (SELECT el.to_target_id FROM evidence_links el
+                    WHERE el.from_target_id = t.target_id AND el.link_kind = 'symbolic_to_model'
+                    ORDER BY el.link_id LIMIT 1),
+                   (SELECT pt.target_id FROM targets pt WHERE pt.target_id = m.paired_target_id AND pt.kind = 'model_explore')
+               )
+               ELSE NULL
+           END AS paired_spec_id
+    FROM targets t
+    LEFT JOIN model_runs m ON m.target_id = t.target_id
+    LEFT JOIN fuzz_progress_ticks lt ON lt.target_id = t.target_id
+        AND lt.tick_idx = (SELECT max(p.tick_idx) FROM fuzz_progress_ticks p WHERE p.target_id = t.target_id)
+    LEFT JOIN mutant_summaries ms ON ms.target_id = t.target_id
+),
+joined AS (
+    SELECT b.*,
+           pf.name AS paired_fuzz_name,
+           pf.status AS paired_fuzz_status,
+           coalesce(
+               pms.mutation_score_pct,
+               CASE WHEN coalesce(pms.total_mutants, 0) > 0 THEN ROUND(100.0 * pms.killed_mutants / pms.total_mutants, 2) END
+           ) AS paired_mutation_score_pct
+    FROM base b
+    LEFT JOIN targets pf ON pf.target_id = b.paired_fuzz_id
+    LEFT JOIN mutant_summaries pms ON pms.target_id = b.paired_mutants_id
+)
+SELECT j.target_id,
+       j.seq_order,
+       j.name,
+       j.kind,
+       j.status,
+       j.trust_level,
+       j.claim_count,
+       j.certified_claims,
+       j.certify_requested_claims,
+       j.vacuity_checked_claims,
+       j.vacuity_ignored_claims,
+       j.necessity_checked_claims,
+       j.redundant_hypotheses_claims,
+       j.max_budget_pct,
+       j.model_mode,
+       j.model_extent,
+       j.bounded_reason,
+       j.dedup_mode,
+       j.por_mode,
+       j.por_disabled_reason,
+       j.verify_mode,
+       j.total_states,
+       j.goals_reached,
+       j.goals_total,
+       j.dead_events,
+       j.fuzz_attempted,
+       j.fuzz_accepted,
+       j.fuzz_accepted_pct,
+       j.fuzz_decode_rejected,
+       j.fuzz_property_rejected,
+       j.fuzz_goals_reached,
+       j.fuzz_goals_total,
+       j.fuzz_examples_total,
+       j.fuzz_retained_witnesses,
+       j.fuzz_trace_rules_passed,
+       j.fuzz_trace_rules_total,
+       j.total_mutants,
+       j.killed_mutants,
+       j.survived_mutants,
+       j.mutation_score_pct,
+       j.paired_target_id,
+       j.paired_fuzz_id,
+       j.paired_fuzz_name,
+       j.paired_fuzz_status,
+       j.paired_mutants_id,
+       j.paired_mutation_score_pct,
+       j.paired_symbolic_id,
+       j.paired_spec_id,
+       coalesce(
+           nullif(
+               substr(
+                   CASE
+                       WHEN j.kind = 'solve' THEN
+                           CASE
+                               WHEN j.claim_count > 0 AND (j.prove_claims > 0 OR j.proved_claims > 0) THEN ' · ' || j.proved_claims || '/' || j.claim_count || ' proved'
+                               WHEN j.claim_count > 0 THEN ' · ' || j.ok_claims || '/' || j.claim_count || ' passed'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.claim_count > 0 AND j.certified_claims = j.claim_count THEN ' · DRUP certified'
+                               WHEN j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.claim_count || ' DRUP certified'
+                               WHEN j.claim_count > 0 THEN ' · uncertified'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.vacuity_ignored_claims > 0 THEN ' · vacuity ignored'
+                               WHEN j.vacuity_checked_claims > 0 THEN ' · vacuity witnessed'
+                               WHEN j.vacuous_claims > 0 THEN ' · vacuous'
+                               WHEN j.disabled_claims > 0 THEN ' · disabled premise'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.redundant_hypotheses_claims > 0 OR j.has_redundant_note = 1 THEN ' · redundant premise'
+                               WHEN j.necessity_checked_claims > 0 THEN ' · premises necessary'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.paired_fuzz_id IS NOT NULL AND j.paired_fuzz_status IN ('verified', 'improved', 'passed_bounded') THEN ' · cross-checked'
+                               WHEN j.paired_fuzz_id IS NOT NULL THEN ' · cross-check ' || coalesce(j.paired_fuzz_status, 'paired')
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.max_budget_pct IS NOT NULL THEN ' · ' || CAST(ROUND(j.max_budget_pct, 0) AS INTEGER) || '% budget'
+                               ELSE ''
+                           END
+                       WHEN j.kind = 'model_explore' THEN
+                           CASE
+                               WHEN j.model_mode LIKE 'symbolic_%' AND j.model_extent IS NOT NULL AND j.k_bound IS NOT NULL THEN ' · ' || j.model_extent || ' (k=' || j.k_bound || ')'
+                               WHEN j.model_mode LIKE 'symbolic_%' AND j.model_extent IS NOT NULL THEN ' · ' || j.model_extent
+                               WHEN j.model_extent IS NOT NULL AND j.total_states IS NOT NULL THEN ' · ' || j.model_extent || ' (' || j.total_states || ' states)'
+                               WHEN j.model_extent IS NOT NULL THEN ' · ' || j.model_extent
+                               WHEN j.model_verdict IS NOT NULL THEN ' · ' || j.model_verdict
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.claim_count > 0 AND j.certified_claims = j.claim_count THEN ' · DRUP certified'
+                               WHEN j.claim_count > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.claim_count || ' DRUP certified'
+                               WHEN j.model_mode LIKE 'symbolic_%' AND j.claim_count > 0 THEN ' · uncertified'
+                               ELSE ''
+                           END ||
+                           CASE WHEN j.dedup_mode IS NOT NULL AND j.dedup_mode <> '' THEN ' · ' || j.dedup_mode ELSE '' END ||
+                           CASE WHEN j.verify_mode IS NOT NULL AND j.verify_mode <> '' THEN ' · ' || j.verify_mode ELSE '' END ||
+                           CASE
+                               WHEN j.por_mode = 'active' THEN ' · POR active'
+                               WHEN j.por_mode = 'auto_disabled' THEN ' · POR auto-disabled'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.goals_total > 0 THEN ' · goals ' || j.goals_reached || '/' || j.goals_total
+                               WHEN j.has_symbolic_goals_unchecked = 1 THEN ' · goals unchecked'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.dead_events > 0 THEN ' · ' || j.dead_events || CASE WHEN j.dead_events = 1 THEN ' dead event' ELSE ' dead events' END
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.paired_fuzz_id IS NOT NULL THEN ' · fuzz ' || coalesce(j.paired_fuzz_status, 'paired')
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.paired_mutation_score_pct IS NOT NULL THEN ' · mutants ' || CAST(ROUND(j.paired_mutation_score_pct, 0) AS INTEGER) || '%'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.paired_symbolic_id IS NOT NULL THEN ' · symbolic paired'
+                               ELSE ''
+                           END
+                       WHEN j.kind = 'fuzz' THEN
+                           CASE
+                               WHEN j.fuzz_attempted > 0 THEN ' · ' || CAST(ROUND(j.fuzz_accepted_pct, 0) AS INTEGER) || '% accepted'
+                               WHEN j.fuzz_examples_total > 0 THEN ' · ' || j.fuzz_examples_total || CASE WHEN j.fuzz_examples_total = 1 THEN ' example only' ELSE ' examples only' END
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.fuzz_goals_total > 0 THEN ' · goals ' || j.fuzz_goals_reached || '/' || j.fuzz_goals_total
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.fuzz_retained_witnesses > 0 THEN ' · ' || j.fuzz_retained_witnesses || CASE WHEN j.fuzz_retained_witnesses = 1 THEN ' witness' ELSE ' witnesses' END
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.fuzz_trace_rules_total > 0 THEN ' · ' || j.fuzz_trace_rules_passed || '/' || j.fuzz_trace_rules_total || ' trace rules'
+                               ELSE ''
+                           END ||
+                           CASE
+                               WHEN j.paired_mutation_score_pct IS NOT NULL THEN ' · mutants ' || CAST(ROUND(j.paired_mutation_score_pct, 0) AS INTEGER) || '%'
+                               ELSE ''
+                           END
+                       WHEN j.kind IN ('model_mutants', 'fuzz_mutants') THEN
+                           CASE
+                               WHEN j.total_mutants IS NOT NULL THEN
+                                   ' · ' || j.killed_mutants || '/' || j.total_mutants || ' killed' ||
+                                   CASE WHEN j.mutation_score_pct IS NOT NULL THEN ' (' || CAST(ROUND(j.mutation_score_pct, 0) AS INTEGER) || '%)' ELSE '' END ||
+                                   CASE WHEN j.survived_mutants > 0 THEN ' · ' || j.survived_mutants || ' survived' ELSE '' END
+                               ELSE ''
+                           END
+                       ELSE ''
+                   END,
+                   4
+               ),
+               ''
+           ),
+           coalesce(j.summary_line, j.status)
+       ) AS evidence_summary
+FROM joined j;
 
 -- Index target and case slices that are not already covered by their primary key.
 CREATE INDEX idx_notes_target ON notes(target_id);

@@ -114,8 +114,8 @@ SuiteApp := [].{
 								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
 							])
 							"fuzz" => FuzzView.view(document, token, cells.active)
-							"model" => ModelView.view(document, cells.active, cells.secondary)
-							"solve" => SolveView.view(document, cells.active, cells.secondary)
+							"model" => ModelView.view(document, token, cells.active, cells.secondary)
+							"solve" => SolveView.view(document, token, cells.active, cells.secondary)
 							"mutants" => MutantsView.view(mutants_id, token)
 							_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus)
 						}
@@ -222,8 +222,7 @@ SuiteApp := [].{
 															"suite-nav-popover suite-target-menu",
 															[
 																Engine.each(
-																	entries,
-																	|r| Decode.text(r, "target_id"),
+																	entries.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
 																	|entry| {
 																		row = entry.field(|value| value)
 																		href = row.map2(token.lift_row(), SuiteView.target_href)
@@ -283,8 +282,7 @@ SuiteApp := [].{
 												[Engine.class("suite-details")],
 												[
 													Engine.each(
-														meta.map(SuiteApp.env_rows),
-														|(label, _)| label,
+														meta.map(|r| Engine.Rows.distinct(SuiteApp.env_rows(r), |(label, _)| label)),
 														|item| Html.div("", [
 															Engine.element("dt", [], [Engine.text_s(item.field(|(label, _)| label))]),
 															Engine.element("dd", [], [Engine.text_s(item.field(|(_, value)| value))]),
@@ -293,7 +291,7 @@ SuiteApp := [].{
 												],
 											),
 											Engine.when(meta.map(|r| Decode.text(r, "instrumented") == "1"), || Html.p("Fuzz instrumentation was enabled; CPU and timing measurements are higher than normal.", "banner warn"), || Engine.text("")),
-											Engine.each(data.map(|doc| Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty())), |note| Decode.text(note, "note_id"), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [Engine.class("suite-note")])),
+											Engine.each(data.map(|doc| Engine.Rows.distinct(Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty()), |note| Decode.text(note, "note_id"))), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [Engine.class("suite-note")])),
 										],
 									),
 								],
@@ -418,10 +416,21 @@ SuiteApp := [].{
 	notes : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row) -> Elem(ctx)
 	notes = |entries, target| {
 		visible = entries.map2(target, |rows, row| !row.is_empty() and !rows.is_empty())
-		Engine.when(visible, || Engine.element("details", [Engine.class("suite-notes"), Engine.test_id("suite-target-notes")], [
+		has_caveat = entries.map(|rows| rows.any(|note| {
+			sev = Decode.text(note, "severity")
+			!sev.is_empty() and sev != "info"
+		}))
+		Engine.when(visible, || Engine.element("details", [
+			Engine.class("suite-notes"),
+			Engine.attr_presence("open", has_caveat.map(|auto_open| if auto_open { Present("") } else { Absent })),
+			Engine.test_id("suite-target-notes"),
+		], [
 			Engine.element("summary", [], [Engine.text_s(entries.map(|rows| "Measurement and execution notes (${rows.len().to_str()})"))]),
-			Engine.each(entries, |row| Decode.text(row, "note_id"), |entry| Html.p_s(entry.field(|note| Decode.text(note, "message")), [
-				Engine.class_s(entry.field(|note| if Decode.text(note, "severity") == "info" { "suite-note" } else { "suite-note banner warn" })),
+			Engine.each(entries.map(|xs| Engine.Rows.distinct(xs, |row| Decode.text(row, "note_id"))), |entry| Html.p_s(entry.field(|note| Decode.text(note, "message")), [
+				Engine.class_s(entry.field(|note| {
+					sev = Decode.text(note, "severity")
+					if sev.is_empty() or sev == "info" { "suite-note" } else { "suite-note banner warn" }
+				})),
 			])),
 		]), || Engine.text(""))
 	}

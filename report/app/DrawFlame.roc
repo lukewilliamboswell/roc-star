@@ -245,8 +245,7 @@ DrawFlame := [].{
 							"toolbar suite-flame-crumbs",
 							[
 								Engine.each(
-									breadcrumb,
-									|row| row.id,
+									breadcrumb.map(|xs| Engine.Rows.distinct(xs, |row| row.id)),
 									|row| {
 										Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
 									},

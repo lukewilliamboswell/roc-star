@@ -4,7 +4,12 @@ const std = @import("std");
 const db = @import("../report_db.zig");
 const serve = @import("serve.zig");
 
-const Query = struct { key: []const u8, statement: [:0]const u8, requires_table: ?[]const u8 = null };
+const Query = struct {
+    key: []const u8,
+    statement: [:0]const u8,
+    requires_table: ?[]const u8 = null,
+    fallback_statement: ?[:0]const u8 = null,
+};
 const eql = std.mem.eql;
 const gpa = std.heap.c_allocator;
 const profile_command = @import("profile_command.zig");
@@ -38,6 +43,7 @@ const navigation: Query = .{ .key = "navigation", .statement = "SELECT target_id
 const overview = [_]Query{
     run_metadata,
     .{ .key = "targets", .statement = "SELECT * FROM targets ORDER BY seq_order" },
+    .{ .key = "assurance", .statement = "SELECT * FROM v_assurance_summary ORDER BY seq_order", .requires_table = "v_assurance_summary" },
     .{ .key = "notes", .statement = "SELECT * FROM notes ORDER BY note_id" },
     .{ .key = "evidence_links", .statement = "SELECT * FROM evidence_links ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
@@ -46,6 +52,56 @@ const overview = [_]Query{
     glyph("model_points", "SELECT target_id,depth,new_states FROM model_depth_frontier", "depth"),
     glyph("profile_points", "SELECT target_id,input_id,byte_len,ns_median FROM profile_inputs", "byte_len,input_id"),
     glyph("solve_points", "SELECT target_id,claim_id,conflicts,conflict_budget FROM solve_claims", "claim_id"),
+};
+
+const scoped_assurance: Query = .{
+    .key = "assurance",
+    .statement = "SELECT * FROM v_assurance_summary WHERE target_id=?1",
+    .requires_table = "v_assurance_summary",
+};
+
+const related_links: Query = .{
+    .key = "related_links",
+    .statement =
+    \\SELECT el.link_id,
+    \\       el.link_kind,
+    \\       CASE WHEN el.from_target_id=?1 THEN 'outgoing' ELSE 'incoming' END AS direction,
+    \\       el.note,
+    \\       peer.target_id AS peer_target_id,
+    \\       peer.name AS peer_name,
+    \\       peer.kind AS peer_kind,
+    \\       peer.status AS peer_status,
+    \\       peer.trust_level AS peer_trust_level,
+    \\       CASE
+    \\           WHEN peer.kind IN ('model_mutants','fuzz_mutants') THEN coalesce(
+    \\               ms.mutation_score_pct,
+    \\               CASE WHEN coalesce(ms.total_mutants,0)>0 THEN ROUND(100.0*ms.killed_mutants/ms.total_mutants,2) END
+    \\           )
+    \\           ELSE NULL
+    \\       END AS peer_mutation_score_pct
+    \\FROM evidence_links el
+    \\JOIN targets peer ON peer.target_id=CASE WHEN el.from_target_id=?1 THEN el.to_target_id ELSE el.from_target_id END
+    \\LEFT JOIN mutant_summaries ms ON ms.target_id=peer.target_id
+    \\WHERE el.from_target_id=?1 OR el.to_target_id=?1
+    \\ORDER BY el.link_id
+    ,
+    .requires_table = "mutant_summaries",
+    .fallback_statement =
+    \\SELECT el.link_id,
+    \\       el.link_kind,
+    \\       CASE WHEN el.from_target_id=?1 THEN 'outgoing' ELSE 'incoming' END AS direction,
+    \\       el.note,
+    \\       peer.target_id AS peer_target_id,
+    \\       peer.name AS peer_name,
+    \\       peer.kind AS peer_kind,
+    \\       peer.status AS peer_status,
+    \\       peer.trust_level AS peer_trust_level,
+    \\       NULL AS peer_mutation_score_pct
+    \\FROM evidence_links el
+    \\JOIN targets peer ON peer.target_id=CASE WHEN el.from_target_id=?1 THEN el.to_target_id ELSE el.from_target_id END
+    \\WHERE el.from_target_id=?1 OR el.to_target_id=?1
+    \\ORDER BY el.link_id
+    ,
 };
 
 const bench = [_]Query{
@@ -60,6 +116,8 @@ const bench = [_]Query{
     .{ .key = "sources", .statement = "SELECT source_id,module,path,mtime_mismatch FROM source_files WHERE module IN (SELECT f.module FROM bench_function_growth g JOIN frames f USING(frame_id) WHERE g.target_id=?1 UNION SELECT f.module FROM bench_alloc_sites g JOIN frames f USING(frame_id) WHERE g.target_id=?1) ORDER BY path" },
 };
 const fuzz = [_]Query{
+    scoped_assurance,
+    related_links,
     scoped("progress", "fuzz_progress_ticks", "tick_idx"),
     scoped("examples", "fuzz_examples", "example_id"),
     scoped("regions", "fuzz_regions", "region_id"),
@@ -70,7 +128,10 @@ const fuzz = [_]Query{
     scoped("frontier", "fuzz_worst_frontier", "metric,size_class_bytes"),
 };
 const model = [_]Query{
+    scoped_assurance,
+    related_links,
     scoped("run", "model_runs", "target_id"),
+    scoped("claims", "solve_claims", "claim_id"),
     scoped("frontier", "model_depth_frontier", "depth"),
     scoped("rules", "model_rules", "rule_id"),
     scoped("events", "model_events", "event_name"),
@@ -82,6 +143,8 @@ const model = [_]Query{
     .{ .key = "companion_goals", .statement = "SELECT g.* FROM fuzz_goals g JOIN model_runs m ON m.paired_target_id=g.target_id WHERE m.target_id=?1 ORDER BY name" },
 };
 const solve = [_]Query{
+    scoped_assurance,
+    related_links,
     scoped("claims", "solve_claims", "claim_id"),
     forClaims("variables", "solve_variables", "claim_id,solution_index,var_order"),
     forClaims("blast_ops", "solve_blast_ops", "claim_id,clauses_added DESC,op_name,width_bits"),
@@ -192,18 +255,23 @@ fn valueJson(j: *std.json.Stringify, value: db.Value) !void {
 const Params = struct { target_id: i64 = 0, case_id: i64 = 0, diff_case: i64 = 0, series: ?[]const u8 = null, report_name: ?[]const u8 = null };
 
 fn queryRows(database: db.Database, out: *std.Io.Writer.Allocating, j: *std.json.Stringify, query: Query, params: Params, count: u8) !usize {
+    var sql = query.statement;
     if (query.requires_table) |table| {
-        const check = try database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+        const check = try database.prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=?");
         defer check.finalize();
         try check.bindText(1, table);
         if (try check.step() != .row) {
-            try j.objectField(query.key);
-            try j.beginArray();
-            try j.endArray();
-            return 0;
+            if (query.fallback_statement) |fallback| {
+                sql = fallback;
+            } else {
+                try j.objectField(query.key);
+                try j.beginArray();
+                try j.endArray();
+                return 0;
+            }
         }
     }
-    var statement = try database.prepare(query.statement);
+    var statement = try database.prepare(sql);
     defer statement.finalize();
     if (count >= 1) try statement.bindInt(1, params.target_id);
     if (count >= 2) try statement.bindInt(2, params.case_id);
@@ -600,7 +668,15 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
         \\  (1,1,'solve','solve','verified'), (2,2,'model','model_explore','verified'),
         \\  (3,3,'fuzz','fuzz','verified'), (4,4,'bench','bench_workload','verified'),
-        \\  (5,5,'profile','profile','verified');
+        \\  (5,5,'profile','profile','verified'), (6,6,'mutants','model_mutants','verified');
+    );
+    try writer.exec(
+        \\INSERT INTO solve_claims(claim_id,target_id,name,query_kind,verdict,conflicts,conflict_budget,certified,certify_requested)
+        \\ VALUES (1,1,'c1','prove','Proved',4,100,1,1),(2,2,'sym_step','prove','Proved',2,100,1,1);
+        \\INSERT INTO mutant_summaries(target_id,mode,baseline_ok,total_mutants,killed_mutants,survived_mutants,mutation_score_pct,paired_target_id)
+        \\ VALUES (6,'model_mutants',1,4,4,0,100.0,2);
+        \\INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES
+        \\  (1,3,'solve_to_fuzz','paired'),(2,3,'model_to_fuzz','paired'),(6,2,'mutants_to_spec','mutants');
     );
     try writer.exec(
         \\INSERT INTO bench_cases(case_id,target_id,case_index,label,runs,warmup_runs,wall_ns,cpu_runs,cpu_wall_ns,start_offset_ms)
@@ -632,12 +708,52 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         const parsed = try std.json.parseFromSlice(std.json.Value, reply, response.body, .{});
         try std.testing.expect(parsed.value.object.count() > 0);
     }
+    const suite_resp = State.handle(&state, reply, "suite", get);
+    try std.testing.expectEqual(@as(u16, 200), suite_resp.status);
+    const suite_read = try std.json.parseFromSlice(std.json.Value, reply, suite_resp.body, .{});
+    const suite_assurance = suite_read.value.object.get("assurance").?.array.items;
+    try std.testing.expectEqual(@as(usize, 6), suite_assurance.len);
+
     const model_body = State.handle(&state, reply, "model/2", get);
     try std.testing.expectEqual(@as(u16, 200), model_body.status);
     const model_read = try std.json.parseFromSlice(std.json.Value, reply, model_body.body, .{});
     const navigation_rows = model_read.value.object.get("navigation").?.array.items;
-    try std.testing.expectEqual(@as(usize, 5), navigation_rows.len);
+    try std.testing.expectEqual(@as(usize, 6), navigation_rows.len);
     try std.testing.expectEqualStrings("profile", navigation_rows[4].object.get("kind").?.string);
+    const model_claims = model_read.value.object.get("claims").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), model_claims.len);
+    try std.testing.expectEqualStrings("sym_step", model_claims[0].object.get("name").?.string);
+    const model_assurance = model_read.value.object.get("assurance").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), model_assurance.len);
+    const model_links = model_read.value.object.get("related_links").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), model_links.len);
+    var saw_mutant_link = false;
+    for (model_links) |lnk| {
+        if (std.mem.eql(u8, lnk.object.get("link_kind").?.string, "mutants_to_spec")) {
+            saw_mutant_link = true;
+            try std.testing.expectEqualStrings("incoming", lnk.object.get("direction").?.string);
+            const score_val = lnk.object.get("peer_mutation_score_pct").?;
+            const score_num: f64 = switch (score_val) {
+                .float => |f| f,
+                .integer => |n| @floatFromInt(n),
+                else => return error.UnexpectedType,
+            };
+            try std.testing.expectEqual(@as(f64, 100.0), score_num);
+        }
+    }
+    try std.testing.expect(saw_mutant_link);
+
+    const solve_resp = State.handle(&state, reply, "solve/1", get);
+    try std.testing.expectEqual(@as(u16, 200), solve_resp.status);
+    const solve_read = try std.json.parseFromSlice(std.json.Value, reply, solve_resp.body, .{});
+    try std.testing.expectEqual(@as(usize, 1), solve_read.value.object.get("assurance").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), solve_read.value.object.get("related_links").?.array.items.len);
+
+    const fuzz_resp = State.handle(&state, reply, "fuzz/3", get);
+    try std.testing.expectEqual(@as(u16, 200), fuzz_resp.status);
+    const fuzz_read = try std.json.parseFromSlice(std.json.Value, reply, fuzz_resp.body, .{});
+    try std.testing.expectEqual(@as(usize, 1), fuzz_read.value.object.get("assurance").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 2), fuzz_read.value.object.get("related_links").?.array.items.len);
     const file_rows = model_read.value.object.get("report_file").?.array.items;
     try std.testing.expectEqualStrings("report.sqlite", file_rows[0].object.get("name").?.string);
     const model_bins = model_read.value.object.get("companion_histogram").?.array.items;
@@ -681,7 +797,7 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
 
     try std.testing.expectEqual(@as(u16, 200), result.status);
     const decoded = try std.json.parseFromSlice(std.json.Value, reply, result.body, .{});
-    try std.testing.expectEqual(@as(i64, 5), decoded.value.object.get("rows").?.array.items[0].array.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 6), decoded.value.object.get("rows").?.array.items[0].array.items[0].integer);
     sql.body = "DELETE FROM targets";
     try std.testing.expectEqual(@as(u16, 400), State.handle(&state, reply, "sql", sql).status);
 }

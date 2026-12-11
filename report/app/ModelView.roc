@@ -12,10 +12,12 @@ import Fmt
 ModelView := [].{
 	col = ReportTable.column
 
-	view : Signal(ctx, Decode.Slice), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, active, event| {
+	view = |data, token, active, event| {
 		run = data.map(|d| Decode.first(d, "run"))
+		claims = data.map(|d| Decode.rows(d, "claims"))
+		links = data.map(ModelView.paired_links)
 		depth = data.map(|d| Decode.rows(d, "frontier"))
 		trace_steps = data.map(|d| Decode.rows(d, "traces"))
 		edges = data.map(|d| Decode.rows(d, "edges"))
@@ -64,6 +66,14 @@ ModelView := [].{
 				Html.div(
 					"suite-discipline",
 					[
+						SliceUi.evidence_strip({
+							test_id: "model-evidence-strip",
+							items: document.map(ModelView.evidence_items),
+							links: links.lift(),
+							token: token.lift(),
+							empty_links_label: "",
+						}),
+						ModelView.claims_panel(claims.lift()),
 						SuiteLenses.bar(lenses, shown, lens, []),
 						Engine.switch(
 							shown,
@@ -212,6 +222,9 @@ ModelView := [].{
 				"Stuck" => "Deadlock candidate in inductive step · verify reachability from init"
 				"StepCrashes" | "InductiveCrashes" | "BaseCrashes" => "Transition crashes under symbolic assignment"
 				"WeakProgressWitness" => "Parameterized progress witness missed a valid step"
+				"VacuousAction" => "An action guard was unsatisfiable across reachable states"
+				"InvalidProof" => "DRUP proof certificate failed independent verification"
+				"Disagreement" => "Concrete evaluator disagreed with symbolic assignment"
 				"GaveUp" => "Symbolic solver reached its conflict budget"
 				_ => "${mode.replace_each("_", " ")} · ${verdict_}"
 			}
@@ -229,6 +242,162 @@ ModelView := [].{
 			}
 		}
 		if extras.is_empty() { base } else { "${base} · ${extras}" }
+	}
+
+	paired_links : Decode.Slice -> List(Decode.RelatedLink)
+	paired_links = |data| {
+		direct = Decode.related_links(data)
+		if !direct.is_empty() {
+			direct
+		} else {
+			comp = Decode.first(data, "companion")
+			if comp.is_empty() {
+				[]
+			} else {
+				[{
+					link_id: "companion",
+					link_kind: "model_to_fuzz",
+					direction: "outgoing",
+					note: "",
+					peer_target_id: Decode.uint(comp, "target_id"),
+					peer_name: Decode.text(comp, "name"),
+					peer_kind: Decode.text(comp, "kind"),
+					peer_status: Decode.text(comp, "status"),
+					peer_trust_level: Decode.text(comp, "trust_level"),
+					peer_mutation_score_pct: Err(Missing),
+				}]
+			}
+		}
+	}
+
+	evidence_items : Decode.Slice -> List(SliceUi.EvidenceItem)
+	evidence_items = |data| {
+		run = Decode.first(data, "run")
+		assurance = Decode.first(data, "assurance")
+		rules = Decode.rows(data, "rules")
+		events = Decode.rows(data, "events")
+		claims = Decode.rows(data, "claims")
+		pick = |a, b| if !a.is_empty() { a } else { b }
+		mode = pick(Decode.text(run, "mode"), Decode.text(assurance, "model_mode"))
+		verdict_ = pick(Decode.text(run, "verdict"), Decode.text(assurance, "model_verdict"))
+		extent = pick(Decode.text(run, "extent"), Decode.text(assurance, "model_extent"))
+		dedup = pick(Decode.text(run, "dedup_mode"), Decode.text(assurance, "dedup_mode"))
+		verify = pick(Decode.text(run, "verify_mode"), Decode.text(assurance, "verify_mode"))
+		por = pick(Decode.text(run, "por_mode"), Decode.text(assurance, "por_mode"))
+		por_why = pick(Decode.text(run, "por_disabled_reason"), Decode.text(assurance, "por_disabled_reason"))
+		cov_items = if extent == "Exhausted" {
+			[{ label: "Coverage", value: "Exhausted", tone: Good }]
+		} else if extent == "Bounded" {
+			[{ label: "Coverage", value: "Bounded", tone: Caution }]
+		} else if mode.starts_with("symbolic_") and verdict_ == "Proved" {
+			[{ label: "Coverage", value: "Proved", tone: Good }]
+		} else if !extent.is_empty() {
+			[{ label: "Coverage", value: extent, tone: if extent == "Inconclusive" { Caution } else { Neutral } }]
+		} else if !verdict_.is_empty() {
+			[{ label: "Coverage", value: verdict_, tone: Neutral }]
+		} else {
+			[]
+		}
+		cert_items = if claims.is_empty() {
+			[]
+		} else {
+			cert_n = claims.keep_if(|c| Decode.text(c, "certified") == "1").len()
+			total_steps = claims.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
+			if cert_n == claims.len() {
+				[{ label: "Certification", value: "DRUP · ${Fmt.grouped(total_steps)} steps", tone: Good }]
+			} else if cert_n > 0 {
+				[{ label: "Certification", value: "${cert_n.to_str()}/${claims.len().to_str()} DRUP", tone: Caution }]
+			} else {
+				[{ label: "Certification", value: "Uncertified", tone: Neutral }]
+			}
+		}
+		dedup_items = if dedup.is_empty() {
+			[]
+		} else {
+			[{ label: "Dedup", value: dedup, tone: if dedup == "Fingerprint128" { Caution } else { Neutral } }]
+		}
+		verify_items = if verify.is_empty() {
+			[]
+		} else {
+			[{ label: "Verify", value: verify, tone: Neutral }]
+		}
+		por_items = if por == "active" {
+			[{ label: "POR", value: "Active", tone: Neutral }]
+		} else if por == "auto_disabled" or (!por_why.is_empty() and por != "active") {
+			val = if por_why.is_empty() { "Auto-disabled" } else { "Auto-disabled (${por_why})" }
+			[{ label: "POR", value: val, tone: Caution }]
+		} else if por == "disabled" {
+			[{ label: "POR", value: "Off", tone: Neutral }]
+		} else {
+			[]
+		}
+		goals_total = match Decode.uint_opt(assurance, "goals_total") {
+			Ok(n) => n
+			Err(_) => rules.keep_if(|r| ["sometimes", "step_sometimes"].contains(Decode.text(r, "rule_kind"))).len()
+		}
+		goals_reached = match Decode.uint_opt(assurance, "goals_reached") {
+			Ok(n) => n
+			Err(_) => rules.keep_if(|r| ["sometimes", "step_sometimes"].contains(Decode.text(r, "rule_kind")) and Decode.text(r, "verdict") == "reached").len()
+		}
+		dead_events = match Decode.uint_opt(assurance, "dead_events") {
+			Ok(n) => n
+			Err(_) => events.keep_if(|e| Decode.text(e, "times_enabled") == "0").len()
+		}
+		dead_txt = if dead_events > 0 { "${dead_events.to_str()} dead ${if dead_events == 1 { "event" } else { "events" }}" } else { "" }
+		goal_items = if goals_total > 0 and dead_events > 0 {
+			[{ label: "Goals", value: "${goals_reached.to_str()}/${goals_total.to_str()} · ${dead_txt}", tone: Caution }]
+		} else if goals_total > 0 {
+			[{ label: "Goals", value: "${goals_reached.to_str()}/${goals_total.to_str()}", tone: if goals_reached == goals_total { Good } else { Caution } }]
+		} else if dead_events > 0 {
+			[{ label: "Goals", value: dead_txt, tone: Caution }]
+		} else {
+			[]
+		}
+		cov_items.concat(cert_items).concat(dedup_items).concat(verify_items).concat(por_items).concat(goal_items)
+	}
+
+	claims_panel : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	claims_panel = |claims| {
+		summary_info = claims.map(|cs| {
+			total = cs.len()
+			cert = cs.keep_if(|c| Decode.text(c, "certified") == "1").len()
+			steps = cs.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
+			(badge_txt, badge_cls) = if total > 0 and cert == total {
+				("✓ DRUP-certified · ${Fmt.grouped(steps)} steps", "suite-badge pass")
+			} else if cert > 0 {
+				("${cert.to_str()}/${total.to_str()} DRUP-certified", "suite-badge caution")
+			} else {
+				("Uncertified", "suite-badge")
+			}
+			{ title: "Symbolic solver claims (${total.to_str()})", badge_txt, badge_cls }
+		})
+		table_rows = claims.map(|cs| cs.map(|c| {
+			cert_txt = if Decode.text(c, "certified") == "1" {
+				s = Decode.text(c, "proof_steps")
+				if s.is_empty() { "✓ DRUP" } else { "✓ DRUP (${Fmt.grouped(Decode.uint(c, "proof_steps"))})" }
+			} else {
+				"Uncertified"
+			}
+			clauses = if Decode.text(c, "clauses").is_empty() { "—" } else { Fmt.grouped(Decode.uint(c, "clauses")) }
+			conflicts = Decode.uint(c, "conflicts")
+			budget = Decode.uint(c, "conflict_budget")
+			effort = if budget > 0 { "${Fmt.grouped(conflicts)} / ${Fmt.grouped(budget)}" } else if !Decode.text(c, "conflicts").is_empty() { Fmt.grouped(conflicts) } else { "—" }
+			wall = match Decode.number(c, "wall_ns") { Ok(ns) => Fmt.unit(ns, "ns"), Err(_) => "—" }
+			[Decode.text(c, "name"), Decode.text(c, "verdict"), cert_txt, clauses, effort, wall]
+		}))
+		Engine.when(
+			claims.map(|cs| !cs.is_empty()),
+			|| Engine.element("details", [Engine.class("suite-panel suite-claims-panel"), Engine.test_id("model-claims-details")], [
+				Engine.element("summary", [], [
+					Html.div("suite-title-row", [
+						Engine.text_s(summary_info.map(|s| s.title)),
+						Html.span_s(summary_info.map(|s| s.badge_txt), [Engine.class_s(summary_info.map(|s| s.badge_cls)), Engine.test_id("model-certified-badge")]),
+					]),
+				]),
+				ReportTable.view(["Claim", "Verdict", "DRUP", "Clauses", "Conflicts / Budget", "Wall time"], table_rows),
+			]),
+			|| Engine.text(""),
+		)
 	}
 
 	filmstrip : Signal(ctx, List(Decode.Row)), Signal(ctx, Bool), Signal(ctx, Decode.Row) -> Elem(ctx)
@@ -287,7 +456,7 @@ ModelView := [].{
 				]),
 			]),
 			Html.div("suite-step-buttons suite-trace-cards", [
-				Engine.each(rows.map(|rs| rs.map_with_index(|entry, i| (i, entry))), |(i, _)| i.to_str(), |entry| {
+				Engine.each(rows.map(|rs| Engine.Rows.distinct(rs.map_with_index(|entry, i| (i, entry)), |(i, _)| i.to_str())), |entry| {
 					index = entry.field(|(i, _)| i)
 					current = position.lift_row().map2(index, |pos, i| pos.index == i)
 					transition = entry.field(|(_, r)| Decode.text(r, "event_name"))
@@ -389,7 +558,7 @@ ModelView := [].{
 		Html.h3("State after selected step", ""),
 		Html.div("suite-trace-state", [
 			Html.pre_s(step.map(|r| ModelView.summary(r, "state_after_json")), [Engine.class("suite-trace-code")]),
-			Engine.each(step.map(ModelView.changes), |change| change.field, |r| {
+			Engine.each(step.map(|s| Engine.Rows.distinct(ModelView.changes(s), |change| change.field)), |r| {
 				cl = r.field(|c| if c.before.is_empty() { "suite-added" } else if c.after.is_empty() { "suite-removed" } else { "suite-changed" })
 				Html.p_s(r.field(|c| {
 					before = if c.before.is_empty() { "—" } else { c.before }
@@ -413,7 +582,7 @@ ModelView := [].{
 				items.map(|xs| xs.is_empty()),
 				|| Html.p("None recorded", "muted"),
 				|| Html.div("suite-chip-row", [
-					Engine.each(items, |ev| ev, |ev| Html.span_s(ev.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
+					Engine.each(items.map(|xs| Engine.Rows.distinct(xs, |ev| ev)), |ev| Html.span_s(ev.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
 				]),
 			),
 		])

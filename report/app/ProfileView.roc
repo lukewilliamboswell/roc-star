@@ -145,7 +145,7 @@ ProfileView := [].{
 																		|| Html.select(
 																			Engine.const("Profile metric"),
 																			active_metric,
-																			avail,
+																			avail.map(|xs| Engine.Rows.distinct(xs, |k| k)),
 																			{ key: |k| k, label: ProfileView.metric_label },
 																			[],
 																			metric_lens.set_value(|st, ev| match ev { Chose(k) => { ..st, metric: k }, NotOffered => st }),
@@ -243,7 +243,7 @@ ProfileView := [].{
 																Html.select(
 																	Engine.const("Profile series"),
 																	displayed,
-																	series_options,
+																	series_options.map(|xs| Engine.Rows.distinct(xs, |s| s)),
 																	{ key: |s| s, label: |s| s.replace_each("_", " ") },
 																	[],
 																	series.set_value(

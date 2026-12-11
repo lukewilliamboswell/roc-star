@@ -26,20 +26,17 @@ ReportTable := [].{
 				Engine.element("thead", [], [
 					Engine.element("tr", [], [
 						Engine.each(
-							headings.lift().map(|hs| hs.map_with_index(|label, i| { label, id: i.to_str() })),
-							|h| h.id,
+							headings.lift().map(|hs| Engine.Rows.distinct(hs.map_with_index(|label, i| { label, id: i.to_str() }), |h| h.id)),
 							|h| Engine.element("th", [Engine.attr("scope", "col")], [Engine.text_s(h.field(|v| v.label))]),
 						),
 					]),
 				]),
 				Engine.element("tbody", [], [
 					Engine.each(
-						window.map(|w| w.display.map_with_index(|cells, i| { cells, id: i.to_str() })),
-						|e| e.id,
+						window.map(|w| Engine.Rows.distinct(w.display.map_with_index(|cells, i| { cells, id: i.to_str() }), |e| e.id)),
 						|entry| Engine.element("tr", [], [
 							Engine.each(
-								entry.field(|e| e.cells.map_with_index(|content, i| { content, id: i.to_str() })),
-								|cell| cell.id,
+								entry.field(|e| Engine.Rows.distinct(e.cells.map_with_index(|content, i| { content, id: i.to_str() }), |cell| cell.id)),
 								|cell| Engine.element("td", [], [Engine.text_s(cell.field(|c| if c.content.is_empty() { "—" } else { c.content }))]),
 							),
 						]),

@@ -63,7 +63,7 @@ pub const State = struct {
                     "model_runs",
                     "target_id,paired_target_id",
                     .{ target, if (paired) |p| p.id else null },
-                    "mode verdict extent depth_limit max_depth_reached total_states total_steps verify_mode blame_mode outside_rejects trace_len_p50 trace_len_max cycle_start_step bounded_reason k_bound actions_checked por_disabled_reason dedup_mode",
+                    "mode verdict extent depth_limit max_depth_reached total_states total_steps verify_mode blame_mode outside_rejects trace_len_p50 trace_len_max cycle_start_step bounded_reason k_bound actions_checked por_mode por_disabled_reason dedup_mode",
                     parsed,
                 );
                 if (paired) |p| try d.run(
@@ -92,14 +92,15 @@ pub const State = struct {
                 const wall_ns = if (self.solve_start) |start| if (start.index == index) nowNs() - start.ns else null else null;
                 self.solve_start = null;
                 const certified = boolean(get(parsed, "certified"));
+                const certify_requested = if (get(parsed, "certify_requested") != .null) boolean(get(parsed, "certify_requested")) else certified;
                 const vacuous = boolean(get(parsed, "vacuous")) or std.mem.eql(u8, str(get(parsed, "verdict")) orelse "", "Vacuous");
                 try insert(
                     a,
                     d,
                     "solve_claims",
-                    "target_id,wall_ns,certified,vacuous",
-                    .{ target, wall_ns orelse 0, certified, vacuous },
-                    "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message proof_steps unsat_core_json dropped_hypotheses_json expect_mode diagnostic_json",
+                    "target_id,wall_ns,certified,certify_requested,vacuous",
+                    .{ target, wall_ns orelse 0, certified, certify_requested, vacuous },
+                    "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message proof_steps unsat_core_json dropped_hypotheses_json vacuity_status necessity_status expect_mode diagnostic_json",
                     parsed,
                 );
                 try self.claims.putNoClobber(gpa, index, d.lastInsertRowId());
@@ -1099,4 +1100,56 @@ test "ingest handles v2 solve_claims, model_runs, evidence links, and mutant tag
     try std.testing.expectEqualStrings("KilledByCrash", mut2.column(0).text);
     try std.testing.expectEqualStrings("explore", mut2.column(1).text);
     try std.testing.expectEqualStrings("crashed", mut2.column(2).text);
+}
+
+test "ingest binds por_mode, vacuity_status, necessity_status, and certify_requested with clean defaults" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+
+    try database.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\ (1,1,'solve_t','solve','running'),
+        \\ (2,2,'model_t','model_explore','running');
+    );
+    var state: State = .{};
+    defer state.deinit();
+
+    // Legacy solve_claims omits new fields -> NULLs + certify_requested=0.
+    try state.record(&database, 1, .solve_start, "{\"claim_index\":0}");
+    try state.record(&database, 1, .solve_claims,
+        \\{"claim_index":0,"name":"legacy_c","query_kind":"prove","verdict":"Proved","conflict_budget":500}
+    );
+    // New solve_claims sets all new fields explicitly.
+    try state.record(&database, 1, .solve_start, "{\"claim_index\":1}");
+    try state.record(&database, 1, .solve_claims,
+        \\{"claim_index":1,"name":"hardened_c","query_kind":"prove_when","verdict":"Proved","conflict_budget":500,"certified":true,"certify_requested":true,"vacuity_status":"checked_witnessed","necessity_status":"necessary"}
+    );
+    // Model run with por_mode.
+    try state.record(&database, 2, .model_runs,
+        \\{"mode":"bfs_search","verdict":"Holds","extent":"Exhausted","total_states":10,"verify_mode":"EveryStep","dedup_mode":"Exact","por_mode":"active"}
+    );
+
+    const sc = try database.prepare("SELECT name,certify_requested,vacuity_status,necessity_status FROM solve_claims ORDER BY claim_id");
+    defer sc.finalize();
+    try std.testing.expectEqual(.row, try sc.step());
+    try std.testing.expectEqualStrings("legacy_c", sc.column(0).text);
+    try std.testing.expectEqual(@as(i64, 0), sc.column(1).integer);
+    try std.testing.expectEqual(db.Value.null_value, sc.column(2));
+    try std.testing.expectEqual(db.Value.null_value, sc.column(3));
+    try std.testing.expectEqual(.row, try sc.step());
+    try std.testing.expectEqualStrings("hardened_c", sc.column(0).text);
+    try std.testing.expectEqual(@as(i64, 1), sc.column(1).integer);
+    try std.testing.expectEqualStrings("checked_witnessed", sc.column(2).text);
+    try std.testing.expectEqualStrings("necessary", sc.column(3).text);
+
+    const mr = try database.prepare("SELECT por_mode,dedup_mode,verify_mode FROM model_runs WHERE target_id=2");
+    defer mr.finalize();
+    try std.testing.expectEqual(.row, try mr.step());
+    try std.testing.expectEqualStrings("active", mr.column(0).text);
+    try std.testing.expectEqualStrings("Exact", mr.column(1).text);
+    try std.testing.expectEqualStrings("EveryStep", mr.column(2).text);
 }

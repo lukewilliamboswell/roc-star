@@ -754,3 +754,165 @@ test "v2 schema views query cleanly over mutant, solve, model, fuzz, and bench d
     try std.testing.expectEqualStrings("artifact_or_environment_drift", queue.column(1).text);
     try std.testing.expectEqual(.done, try queue.step());
 }
+
+test "v_repair_queue fixes dead solve branch and classifies new formal-methods defects" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testPath(dir);
+    defer std.testing.allocator.free(path);
+    const db = try Database.create(path);
+    defer db.close();
+
+    try db.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status,trust_level) VALUES
+        \\  (1,1,'solve_cert_budget','solve','verified','caveat'),
+        \\  (2,2,'solve_redundant','solve','verified','caveat'),
+        \\  (3,3,'solve_disabled','solve','verified','caveat'),
+        \\  (4,4,'solve_vac_disj','solve','verified','caveat'),
+        \\  (5,5,'model_bad_proof','model_explore','error','degraded'),
+        \\  (6,6,'model_vac_action','model_explore','finding','full'),
+        \\  (7,7,'model_por_unsound','model_explore','finding','full'),
+        \\  (8,8,'model_unchecked_goals','model_explore','verified','caveat'),
+        \\  (9,9,'model_custom_key','model_explore','verified','caveat'),
+        \\  (10,10,'fuzz_no_instr','fuzz','verified','caveat');
+        \\INSERT INTO solve_claims(claim_id,target_id,name,query_kind,verdict,conflict_budget,certified,certify_requested) VALUES
+        \\  (1,1,'c1','prove','Proved',1000,0,1),
+        \\  (2,2,'c2','prove_when','Proved',1000,1,1),
+        \\  (3,3,'c3','prove','Disabled',1000,0,0),
+        \\  (4,4,'c4','prove','Proved',1000,0,0),
+        \\  (5,5,'sym_step','prove','InvalidProof',1000,0,1);
+        \\INSERT INTO model_runs(target_id,mode,verdict,extent) VALUES
+        \\  (5,'symbolic_inductive','Problem','Counterexample'),
+        \\  (6,'symbolic_inductive','VacuousAction','Counterexample'),
+        \\  (7,'bfs_search','PorUnsound','Counterexample'),
+        \\  (8,'symbolic_inductive','Holds','Proved'),
+        \\  (9,'bfs_search','Holds','Exhausted');
+        \\INSERT INTO worker_notes(target_id,severity,code,trust_level,message) VALUES
+        \\  (1,'caveat','solve_certify_budget_exceeded','caveat','DRUP replay hit conflict budget'),
+        \\  (2,'caveat','solve_redundant_given','caveat','Redundant hypothesis'),
+        \\  (3,'caveat','solve_disabled_by_truth_false','caveat','Disabled by false premise'),
+        \\  (4,'caveat','solve_vacuous_disjunction','caveat','Vacuous disjunction'),
+        \\  (8,'caveat','symbolic_goals_unchecked','caveat','Goals unchecked'),
+        \\  (9,'caveat','custom_key_new_states_verify','caveat','Custom key with NewStates');
+        \\INSERT INTO notes(target_id,severity,code,message) VALUES
+        \\  (10,'caveat','fuzz_build_required','Build with --fuzz');
+    );
+
+    const reader = try Database.openReadOnly(path);
+    defer reader.close();
+
+    const q = try reader.prepareUserQuery("SELECT target_name, repair_class FROM v_repair_queue ORDER BY seq_order");
+    defer q.finalize();
+    const expected = [_]struct { []const u8, []const u8 }{
+        .{ "solve_cert_budget", "artifact_or_environment_drift" },
+        .{ "solve_redundant", "spec_or_invariant_defect" },
+        .{ "solve_disabled", "spec_or_invariant_defect" },
+        .{ "solve_vac_disj", "spec_or_invariant_defect" },
+        .{ "model_bad_proof", "platform_defect" },
+        .{ "model_vac_action", "spec_or_invariant_defect" },
+        .{ "model_por_unsound", "spec_or_invariant_defect" },
+        .{ "model_unchecked_goals", "spec_or_invariant_defect" },
+        .{ "model_custom_key", "spec_or_invariant_defect" },
+        .{ "fuzz_no_instr", "artifact_or_environment_drift" },
+    };
+    for (expected) |row| {
+        try std.testing.expectEqual(.row, try q.step());
+        try std.testing.expectEqualStrings(row[0], q.column(0).text);
+        try std.testing.expectEqualStrings(row[1], q.column(1).text);
+    }
+    try std.testing.expectEqual(.done, try q.step());
+}
+
+test "v_assurance_summary summarizes all four disciplines and paired links in one row per target" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testPath(dir);
+    defer std.testing.allocator.free(path);
+    const db = try Database.create(path);
+    defer db.close();
+
+    const w1 = try db.storeWitness("a", "a");
+    const w2 = try db.storeWitness("b", "b");
+    try db.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status,trust_level) VALUES
+        \\  (1,1,'arith_spec','solve','verified','full'),
+        \\  (2,2,'arith_fuzz','fuzz','verified','full'),
+        \\  (3,3,'ring_model','model_explore','verified','full'),
+        \\  (4,4,'ring_sym','model_explore','verified','full'),
+        \\  (5,5,'ring_mutants','model_mutants','verified','full');
+        \\INSERT INTO solve_claims(claim_id,target_id,name,query_kind,verdict,conflicts,conflict_budget,certified,certify_requested,vacuity_status,necessity_status) VALUES
+        \\  (1,1,'c1','prove_when','Proved',40,1000,1,1,'checked_witnessed','necessary'),
+        \\  (2,1,'c2','prove_when','Proved',20,1000,1,1,'checked_witnessed','necessary'),
+        \\  (3,1,'c3','prove_when','Proved',10,1000,1,1,'checked_witnessed','necessary'),
+        \\  (4,4,'ind_step','prove','Proved',5,1000,1,1,'not_applicable','not_checked');
+        \\INSERT INTO model_runs(target_id,mode,verdict,extent,total_states,verify_mode,dedup_mode,por_mode,paired_target_id) VALUES
+        \\  (3,'bfs_search','Holds','Exhausted',142,'EveryStep','Exact','disabled',NULL),
+        \\  (4,'symbolic_k_inductive','Holds','Proved',NULL,NULL,NULL,NULL,3);
+        \\UPDATE model_runs SET k_bound=3 WHERE target_id=4;
+        \\INSERT INTO model_rules(target_id,name,rule_kind,verdict) VALUES
+        \\  (3,'g1','sometimes','reached'),
+        \\  (3,'g2','sometimes','reached'),
+        \\  (3,'g3','step_sometimes','reached');
+        \\INSERT INTO fuzz_progress_ticks(target_id,tick_idx,elapsed_ms,attempted,accepted,decode_rejected,property_rejected,goals_reached) VALUES
+        \\  (2,0,100,100,80,10,10,1),
+        \\  (2,1,500,1000,840,100,60,2);
+        \\INSERT INTO fuzz_goals(target_id,name,required,reached,hit_inputs,witness_id) VALUES
+        \\  (2,'g1',1,1,10,1),
+        \\  (2,'g2',1,1,5,2);
+        \\INSERT INTO fuzz_examples(target_id,name,revision,witness_id,outcome,duration_ms) VALUES
+        \\  (2,'ex1','r1',1,'passed',1.0);
+        \\INSERT INTO fuzz_trace_rules(target_id,scope_kind,region_name,rule_kind,arg_a,observed_a,observed_b,passed) VALUES
+        \\  (2,'example','r','occurs','ev',1,0,1),
+        \\  (2,'example','r','occurs','ev2',1,0,1);
+        \\INSERT INTO mutant_summaries(target_id,mode,baseline_ok,total_mutants,killed_mutants,survived_mutants,mutation_score_pct,paired_target_id) VALUES
+        \\  (5,'model_mutants',1,4,4,0,100.0,3);
+        \\INSERT INTO evidence_links(from_target_id,to_target_id,link_kind) VALUES
+        \\  (1,2,'solve_to_fuzz'),
+        \\  (4,3,'symbolic_to_model'),
+        \\  (5,3,'mutants_to_spec');
+    );
+    _ = w1;
+    _ = w2;
+
+    const reader = try Database.openReadOnly(path);
+    defer reader.close();
+
+    const stmt = try reader.prepareUserQuery(
+        "SELECT name, claim_count, certified_claims, vacuity_checked_claims, max_budget_pct, paired_fuzz_name, paired_mutation_score_pct, fuzz_retained_witnesses, evidence_summary FROM v_assurance_summary ORDER BY seq_order",
+    );
+    defer stmt.finalize();
+
+    // 1. Solve target
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqualStrings("arith_spec", stmt.column(0).text);
+    try std.testing.expectEqual(@as(i64, 3), stmt.column(1).integer);
+    try std.testing.expectEqual(@as(i64, 3), stmt.column(2).integer);
+    try std.testing.expectEqual(@as(i64, 3), stmt.column(3).integer);
+    try std.testing.expectEqual(@as(f64, 4.0), stmt.column(4).real);
+    try std.testing.expectEqualStrings("arith_fuzz", stmt.column(5).text);
+    try std.testing.expectEqualStrings("3/3 proved · DRUP certified · vacuity witnessed · premises necessary · cross-checked · 4% budget", stmt.column(8).text);
+
+    // 2. Fuzz target
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqualStrings("arith_fuzz", stmt.column(0).text);
+    try std.testing.expectEqual(@as(i64, 2), stmt.column(7).integer);
+    try std.testing.expectEqualStrings("84% accepted · goals 2/2 · 2 witnesses · 2/2 trace rules", stmt.column(8).text);
+
+    // 3. Concrete model_explore target
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqualStrings("ring_model", stmt.column(0).text);
+    try std.testing.expectEqual(@as(f64, 100.0), stmt.column(6).real);
+    try std.testing.expectEqualStrings("Exhausted (142 states) · Exact · EveryStep · goals 3/3 · mutants 100% · symbolic paired", stmt.column(8).text);
+
+    // 4. Symbolic model_explore target
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqualStrings("ring_sym", stmt.column(0).text);
+    try std.testing.expectEqualStrings("Proved (k=3) · DRUP certified", stmt.column(8).text);
+
+    // 5. Mutants target
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqualStrings("ring_mutants", stmt.column(0).text);
+    try std.testing.expectEqualStrings("4/4 killed (100%)", stmt.column(8).text);
+
+    try std.testing.expectEqual(.done, try stmt.step());
+}

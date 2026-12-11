@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn sysconf(name: c_int) c_long;
 extern "c" fn fileno(file: *std.c.FILE) c_int;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 pub const Kind = enum {
     solve,
@@ -61,6 +62,7 @@ const Options = struct {
     source_count: usize = 0,
     sentinel: bool = false,
     shrink_findings: bool = false,
+    certify: bool = false,
     timeout: ?u64 = null,
     serve_options: ?serve.Options = null,
     help: bool = false,
@@ -153,6 +155,8 @@ fn parse(argc: usize, argv: [*][*:0]u8) !Options {
             result.shrink_findings = true;
         } else if (std.mem.eql(u8, arg, "--sentinel")) {
             result.sentinel = true;
+        } else if (std.mem.eql(u8, arg, "--certify")) {
+            result.certify = true;
         } else if (std.mem.eql(u8, arg, "--serve")) {
             want_serve = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -180,11 +184,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
     if (options.help) {
         profile.print(
             \\TARGET suite [--db=PATH] [--only=solve,model,fuzz,profile,bench] [--target=NAME]
-            \\             [--time=SECONDS] [--timeout=SECONDS] [--serve [--port=N] [--no-open]] [--agent]
+            \\             [--time=SECONDS] [--timeout=SECONDS] [--certify] [--serve [--port=N] [--no-open]] [--agent]
             \\
             \\Run targets in series and save evidence to a new SQLite database.
             \\--time sets the fuzz campaign duration (default 60 seconds).
             \\--timeout sets the total deadline per target.
+            \\--certify requests DRUP proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
             \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
             \\--shrink-findings requests a short minimization of captured fuzz failures.
@@ -318,6 +323,10 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         server = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .pgid = 0 });
     }
 
+    if (options.certify) {
+        if (setenv("ROC_STAR_SOLVE_CERTIFY", "1", 1) != 0) return error.CannotEnableCertify;
+    }
+
     var exit: u8 = 0;
     for (members.items) |member| {
         if (wasInterrupted()) break;
@@ -345,6 +354,10 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         const report_doc = try renderSuiteReport(a, ro, path, exe, .{ .command = "suite", .format = .md, .target = options.name });
         writeAllFd(1, report_doc);
     } else {
+        var ro = try db.Database.openReadOnly(path);
+        defer ro.close();
+        const footer = try renderInteractiveFooter(a, ro);
+        if (footer.len > 0) writeAllFd(1, footer);
         profile.print("Suite report: {s}\n", .{path});
     }
     if (server) |*child| {
@@ -1637,17 +1650,22 @@ const SchemaCaps = struct {
     has_worker_notes: bool = false,
     has_mutant_summaries: bool = false,
     has_mutant_results: bool = false,
+    has_assurance_view: bool = false,
     model_has_cycle_start: bool = false,
     model_has_bounded_reason: bool = false,
     model_has_k_bound: bool = false,
     model_has_actions_checked: bool = false,
+    model_has_por_mode: bool = false,
     model_has_por_disabled_reason: bool = false,
     model_has_dedup_mode: bool = false,
     solve_has_certified: bool = false,
+    solve_has_certify_requested: bool = false,
     solve_has_proof_steps: bool = false,
     solve_has_unsat_core: bool = false,
     solve_has_dropped_hypotheses: bool = false,
     solve_has_vacuous: bool = false,
+    solve_has_vacuity_status: bool = false,
+    solve_has_necessity_status: bool = false,
     solve_has_expect_mode: bool = false,
     solve_has_diagnostic: bool = false,
 };
@@ -1656,15 +1674,16 @@ fn detectSchema(database: db.Database) !SchemaCaps {
     var caps: SchemaCaps = .{};
     {
         const stmt = try database.prepare(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('worker_notes','mutant_summaries','mutant_results')",
+            "SELECT type, name FROM sqlite_master WHERE (type='table' AND name IN ('worker_notes','mutant_summaries','mutant_results')) OR (type='view' AND name='v_assurance_summary')",
         );
         defer stmt.finalize();
         while (try stmt.step() == .row) {
-            if (stmt.column(0) == .text) {
-                const name = stmt.column(0).text;
+            if (stmt.column(1) == .text) {
+                const name = stmt.column(1).text;
                 if (std.mem.eql(u8, name, "worker_notes")) caps.has_worker_notes = true;
                 if (std.mem.eql(u8, name, "mutant_summaries")) caps.has_mutant_summaries = true;
                 if (std.mem.eql(u8, name, "mutant_results")) caps.has_mutant_results = true;
+                if (std.mem.eql(u8, name, "v_assurance_summary")) caps.has_assurance_view = true;
             }
         }
     }
@@ -1678,6 +1697,7 @@ fn detectSchema(database: db.Database) !SchemaCaps {
                 if (std.mem.eql(u8, col, "bounded_reason")) caps.model_has_bounded_reason = true;
                 if (std.mem.eql(u8, col, "k_bound")) caps.model_has_k_bound = true;
                 if (std.mem.eql(u8, col, "actions_checked")) caps.model_has_actions_checked = true;
+                if (std.mem.eql(u8, col, "por_mode")) caps.model_has_por_mode = true;
                 if (std.mem.eql(u8, col, "por_disabled_reason")) caps.model_has_por_disabled_reason = true;
                 if (std.mem.eql(u8, col, "dedup_mode")) caps.model_has_dedup_mode = true;
             }
@@ -1690,10 +1710,13 @@ fn detectSchema(database: db.Database) !SchemaCaps {
             if (stmt.column(1) == .text) {
                 const col = stmt.column(1).text;
                 if (std.mem.eql(u8, col, "certified")) caps.solve_has_certified = true;
+                if (std.mem.eql(u8, col, "certify_requested")) caps.solve_has_certify_requested = true;
                 if (std.mem.eql(u8, col, "proof_steps")) caps.solve_has_proof_steps = true;
                 if (std.mem.eql(u8, col, "unsat_core_json")) caps.solve_has_unsat_core = true;
                 if (std.mem.eql(u8, col, "dropped_hypotheses_json")) caps.solve_has_dropped_hypotheses = true;
                 if (std.mem.eql(u8, col, "vacuous")) caps.solve_has_vacuous = true;
+                if (std.mem.eql(u8, col, "vacuity_status")) caps.solve_has_vacuity_status = true;
+                if (std.mem.eql(u8, col, "necessity_status")) caps.solve_has_necessity_status = true;
                 if (std.mem.eql(u8, col, "expect_mode")) caps.solve_has_expect_mode = true;
                 if (std.mem.eql(u8, col, "diagnostic_json")) caps.solve_has_diagnostic = true;
             }
@@ -1781,11 +1804,13 @@ const ModelRunRow = struct {
     max_depth_reached: ?i64,
     total_states: ?i64,
     total_steps: ?i64,
+    verify_mode: ?[]const u8 = null,
     outside_rejects: ?i64,
     cycle_start_step: ?i64,
     bounded_reason: ?[]const u8,
     k_bound: ?i64,
     actions_checked: ?i64,
+    por_mode: ?[]const u8 = null,
     por_disabled_reason: ?[]const u8,
     dedup_mode: ?[]const u8,
 };
@@ -1831,10 +1856,13 @@ const SolveClaimRow = struct {
     assumptions_json: ?[]const u8,
     error_message: ?[]const u8,
     certified: bool,
+    certify_requested: bool = false,
     proof_steps: ?i64,
     unsat_core_json: ?[]const u8,
     dropped_hypotheses_json: ?[]const u8,
     vacuous: bool,
+    vacuity_status: ?[]const u8 = null,
+    necessity_status: ?[]const u8 = null,
     expect_mode: ?[]const u8,
     diagnostic_json: ?[]const u8,
     blast_ops: []const BlastOpRow,
@@ -1925,6 +1953,52 @@ const BenchFitRow = struct {
     max_growth_over: bool,
 };
 
+const AssuranceRow = struct {
+    claim_count: i64 = 0,
+    certified_claims: i64 = 0,
+    certify_requested_claims: i64 = 0,
+    vacuity_checked_claims: i64 = 0,
+    vacuity_ignored_claims: i64 = 0,
+    necessity_checked_claims: i64 = 0,
+    redundant_hypotheses_claims: i64 = 0,
+    max_budget_pct: ?f64 = null,
+    model_mode: ?[]const u8 = null,
+    model_extent: ?[]const u8 = null,
+    bounded_reason: ?[]const u8 = null,
+    dedup_mode: ?[]const u8 = null,
+    por_mode: ?[]const u8 = null,
+    por_disabled_reason: ?[]const u8 = null,
+    verify_mode: ?[]const u8 = null,
+    total_states: ?i64 = null,
+    goals_reached: ?i64 = null,
+    goals_total: ?i64 = null,
+    dead_events: ?i64 = null,
+    fuzz_attempted: ?i64 = null,
+    fuzz_accepted: ?i64 = null,
+    fuzz_accepted_pct: ?f64 = null,
+    fuzz_decode_rejected: ?i64 = null,
+    fuzz_property_rejected: ?i64 = null,
+    fuzz_goals_reached: ?i64 = null,
+    fuzz_goals_total: ?i64 = null,
+    fuzz_examples_total: ?i64 = null,
+    fuzz_retained_witnesses: ?i64 = null,
+    fuzz_trace_rules_passed: ?i64 = null,
+    fuzz_trace_rules_total: ?i64 = null,
+    total_mutants: ?i64 = null,
+    killed_mutants: ?i64 = null,
+    survived_mutants: ?i64 = null,
+    mutation_score_pct: ?f64 = null,
+    paired_target_id: ?i64 = null,
+    paired_fuzz_id: ?i64 = null,
+    paired_fuzz_name: ?[]const u8 = null,
+    paired_fuzz_status: ?[]const u8 = null,
+    paired_mutants_id: ?i64 = null,
+    paired_mutation_score_pct: ?f64 = null,
+    paired_symbolic_id: ?i64 = null,
+    paired_spec_id: ?i64 = null,
+    evidence_summary: ?[]const u8 = null,
+};
+
 const TargetReportData = struct {
     target_id: i64,
     seq_order: i64,
@@ -1938,6 +2012,7 @@ const TargetReportData = struct {
     validity_json: ?[]const u8,
     machine_busy: bool = false,
     sentinel_drift: ?f64 = null,
+    assurance: ?AssuranceRow = null,
 
     notes: []const NoteRow = &.{},
     model_run: ?ModelRunRow = null,
@@ -2038,14 +2113,15 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
     if (std.mem.eql(u8, t.kind, "model_explore") or std.mem.eql(u8, t.kind, "fuzz")) {
         const model_sql = try std.fmt.allocPrintSentinel(
             a,
-            "SELECT mode,verdict,extent,depth_limit,max_depth_reached,total_states,total_steps,outside_rejects," ++
-                "{s} AS cycle_start_step,{s} AS bounded_reason,{s} AS k_bound,{s} AS actions_checked,{s} AS por_disabled_reason,{s} AS dedup_mode " ++
+            "SELECT mode,verdict,extent,depth_limit,max_depth_reached,total_states,total_steps,verify_mode,outside_rejects," ++
+                "{s} AS cycle_start_step,{s} AS bounded_reason,{s} AS k_bound,{s} AS actions_checked,{s} AS por_mode,{s} AS por_disabled_reason,{s} AS dedup_mode " ++
                 "FROM model_runs WHERE target_id=?1",
             .{
                 if (caps.model_has_cycle_start) "cycle_start_step" else "NULL",
                 if (caps.model_has_bounded_reason) "bounded_reason" else "NULL",
                 if (caps.model_has_k_bound) "k_bound" else "NULL",
                 if (caps.model_has_actions_checked) "actions_checked" else "NULL",
+                if (caps.model_has_por_mode) "por_mode" else "NULL",
                 if (caps.model_has_por_disabled_reason) "por_disabled_reason" else "NULL",
                 if (caps.model_has_dedup_mode) "dedup_mode" else "NULL",
             },
@@ -2063,13 +2139,15 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
                 .max_depth_reached = colInt(mq, 4),
                 .total_states = colInt(mq, 5),
                 .total_steps = colInt(mq, 6),
-                .outside_rejects = colInt(mq, 7),
-                .cycle_start_step = colInt(mq, 8),
-                .bounded_reason = try colStr(a, mq, 9),
-                .k_bound = colInt(mq, 10),
-                .actions_checked = colInt(mq, 11),
-                .por_disabled_reason = try colStr(a, mq, 12),
-                .dedup_mode = try colStr(a, mq, 13),
+                .verify_mode = try colStr(a, mq, 7),
+                .outside_rejects = colInt(mq, 8),
+                .cycle_start_step = colInt(mq, 9),
+                .bounded_reason = try colStr(a, mq, 10),
+                .k_bound = colInt(mq, 11),
+                .actions_checked = colInt(mq, 12),
+                .por_mode = try colStr(a, mq, 13),
+                .por_disabled_reason = try colStr(a, mq, 14),
+                .dedup_mode = try colStr(a, mq, 15),
             };
         }
     }
@@ -2125,14 +2203,17 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
         const solve_sql = try std.fmt.allocPrintSentinel(
             a,
             "SELECT claim_id,name,query_kind,verdict,wall_ns,clauses,conflicts,conflict_budget,decisions,propagations,assumptions_json,error_message," ++
-                "{s} AS certified,{s} AS proof_steps,{s} AS unsat_core_json,{s} AS dropped_hypotheses_json,{s} AS vacuous,{s} AS expect_mode,{s} AS diagnostic_json " ++
+                "{s} AS certified,{s} AS certify_requested,{s} AS proof_steps,{s} AS unsat_core_json,{s} AS dropped_hypotheses_json,{s} AS vacuous,{s} AS vacuity_status,{s} AS necessity_status,{s} AS expect_mode,{s} AS diagnostic_json " ++
                 "FROM solve_claims WHERE target_id=?1 ORDER BY claim_id",
             .{
                 if (caps.solve_has_certified) "certified" else "0",
+                if (caps.solve_has_certify_requested) "certify_requested" else "0",
                 if (caps.solve_has_proof_steps) "proof_steps" else "NULL",
                 if (caps.solve_has_unsat_core) "unsat_core_json" else "NULL",
                 if (caps.solve_has_dropped_hypotheses) "dropped_hypotheses_json" else "NULL",
                 if (caps.solve_has_vacuous) "vacuous" else "0",
+                if (caps.solve_has_vacuity_status) "vacuity_status" else "NULL",
+                if (caps.solve_has_necessity_status) "necessity_status" else "NULL",
                 if (caps.solve_has_expect_mode) "expect_mode" else "NULL",
                 if (caps.solve_has_diagnostic) "diagnostic_json" else "NULL",
             },
@@ -2213,12 +2294,15 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
                 .assumptions_json = try colStr(a, cq, 10),
                 .error_message = try colStr(a, cq, 11),
                 .certified = (colInt(cq, 12) orelse 0) != 0,
-                .proof_steps = colInt(cq, 13),
-                .unsat_core_json = try colStr(a, cq, 14),
-                .dropped_hypotheses_json = try colStr(a, cq, 15),
-                .vacuous = ((colInt(cq, 16) orelse 0) != 0) or std.mem.eql(u8, verdict_str, "Vacuous"),
-                .expect_mode = try colStr(a, cq, 17),
-                .diagnostic_json = try colStr(a, cq, 18),
+                .certify_requested = (colInt(cq, 13) orelse 0) != 0,
+                .proof_steps = colInt(cq, 14),
+                .unsat_core_json = try colStr(a, cq, 15),
+                .dropped_hypotheses_json = try colStr(a, cq, 16),
+                .vacuous = ((colInt(cq, 17) orelse 0) != 0) or std.mem.eql(u8, verdict_str, "Vacuous"),
+                .vacuity_status = try colStr(a, cq, 18),
+                .necessity_status = try colStr(a, cq, 19),
+                .expect_mode = try colStr(a, cq, 20),
+                .diagnostic_json = try colStr(a, cq, 21),
                 .blast_ops = ops.items,
                 .fault_nodes = faults.items,
                 .variables = vars.items,
@@ -2411,6 +2495,67 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
         }
     }
 
+    if (caps.has_assurance_view) {
+        const aq = try database.prepare(
+            "SELECT claim_count,certified_claims,certify_requested_claims,vacuity_checked_claims,vacuity_ignored_claims," ++
+                "necessity_checked_claims,redundant_hypotheses_claims,max_budget_pct," ++
+                "model_mode,model_extent,bounded_reason,dedup_mode,por_mode,por_disabled_reason,verify_mode,total_states,goals_reached,goals_total,dead_events," ++
+                "fuzz_attempted,fuzz_accepted,fuzz_accepted_pct,fuzz_decode_rejected,fuzz_property_rejected,fuzz_goals_reached,fuzz_goals_total,fuzz_examples_total,fuzz_retained_witnesses,fuzz_trace_rules_passed,fuzz_trace_rules_total," ++
+                "total_mutants,killed_mutants,survived_mutants,mutation_score_pct,paired_target_id," ++
+                "paired_fuzz_id,paired_fuzz_name,paired_fuzz_status,paired_mutants_id,paired_mutation_score_pct,paired_symbolic_id,paired_spec_id,evidence_summary " ++
+                "FROM v_assurance_summary WHERE target_id=?1",
+        );
+        defer aq.finalize();
+        try aq.bindInt(1, tid);
+        if (try aq.step() == .row) {
+            t.assurance = .{
+                .claim_count = colInt(aq, 0) orelse 0,
+                .certified_claims = colInt(aq, 1) orelse 0,
+                .certify_requested_claims = colInt(aq, 2) orelse 0,
+                .vacuity_checked_claims = colInt(aq, 3) orelse 0,
+                .vacuity_ignored_claims = colInt(aq, 4) orelse 0,
+                .necessity_checked_claims = colInt(aq, 5) orelse 0,
+                .redundant_hypotheses_claims = colInt(aq, 6) orelse 0,
+                .max_budget_pct = colReal(aq, 7),
+                .model_mode = try colStr(a, aq, 8),
+                .model_extent = try colStr(a, aq, 9),
+                .bounded_reason = try colStr(a, aq, 10),
+                .dedup_mode = try colStr(a, aq, 11),
+                .por_mode = try colStr(a, aq, 12),
+                .por_disabled_reason = try colStr(a, aq, 13),
+                .verify_mode = try colStr(a, aq, 14),
+                .total_states = colInt(aq, 15),
+                .goals_reached = colInt(aq, 16),
+                .goals_total = colInt(aq, 17),
+                .dead_events = colInt(aq, 18),
+                .fuzz_attempted = colInt(aq, 19),
+                .fuzz_accepted = colInt(aq, 20),
+                .fuzz_accepted_pct = colReal(aq, 21),
+                .fuzz_decode_rejected = colInt(aq, 22),
+                .fuzz_property_rejected = colInt(aq, 23),
+                .fuzz_goals_reached = colInt(aq, 24),
+                .fuzz_goals_total = colInt(aq, 25),
+                .fuzz_examples_total = colInt(aq, 26),
+                .fuzz_retained_witnesses = colInt(aq, 27),
+                .fuzz_trace_rules_passed = colInt(aq, 28),
+                .fuzz_trace_rules_total = colInt(aq, 29),
+                .total_mutants = colInt(aq, 30),
+                .killed_mutants = colInt(aq, 31),
+                .survived_mutants = colInt(aq, 32),
+                .mutation_score_pct = colReal(aq, 33),
+                .paired_target_id = colInt(aq, 34),
+                .paired_fuzz_id = colInt(aq, 35),
+                .paired_fuzz_name = try colStr(a, aq, 36),
+                .paired_fuzz_status = try colStr(a, aq, 37),
+                .paired_mutants_id = colInt(aq, 38),
+                .paired_mutation_score_pct = colReal(aq, 39),
+                .paired_symbolic_id = colInt(aq, 40),
+                .paired_spec_id = colInt(aq, 41),
+                .evidence_summary = try colStr(a, aq, 42),
+            };
+        }
+    }
+
     try classifyTarget(a, &t);
     return t;
 }
@@ -2457,11 +2602,17 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
                 !(std.mem.eql(u8, c.verdict, "None") and !std.mem.eql(u8, c.expect_mode orelse "", "Satisfiable"));
             if (bad and first_bad == null) first_bad = c.verdict;
             if (std.mem.eql(u8, c.verdict, "Disagreement") or std.mem.eql(u8, c.verdict, "InvalidProof")) has_platform = true;
-            if (c.vacuous or std.mem.eql(u8, c.verdict, "Vacuous") or std.mem.eql(u8, c.verdict, "Problem") or
+            if (c.vacuous or std.mem.eql(u8, c.verdict, "Vacuous") or std.mem.eql(u8, c.verdict, "Problem") or std.mem.eql(u8, c.verdict, "Disabled") or
                 (std.mem.eql(u8, c.verdict, "None") and std.mem.eql(u8, c.expect_mode orelse "", "Satisfiable"))) has_spec = true;
             if (std.mem.eql(u8, c.verdict, "GaveUp")) has_gave_up = true;
         }
-        t.failure_mode = first_bad orelse t.status;
+        if (caveatHasCode(caveats.items, "solve_redundant_given") or
+            caveatHasCode(caveats.items, "solve_disabled_by_truth_false") or
+            caveatHasCode(caveats.items, "solve_vacuous_disjunction"))
+        {
+            has_spec = true;
+        }
+        t.failure_mode = first_bad orelse (if (caveats.items.len > 0) caveats.items[0] else t.status);
         t.repair_class = if (has_platform)
             "platform_defect"
         else if (has_spec)
@@ -2491,7 +2642,13 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
         const mv = if (t.model_run) |mr| mr.verdict else t.status;
         const me = if (t.model_run) |mr| mr.extent orelse "" else "";
         t.failure_mode = mv;
-        if (std.mem.eql(u8, mv, "Broken") or std.mem.eql(u8, mv, "Stuck") or std.mem.eql(u8, mv, "WeakProgressWitness")) {
+        var has_platform = std.mem.eql(u8, mv, "Disagreement") or std.mem.eql(u8, mv, "InvalidProof");
+        for (t.solve_claims) |c| {
+            if (std.mem.eql(u8, c.verdict, "Disagreement") or std.mem.eql(u8, c.verdict, "InvalidProof")) has_platform = true;
+        }
+        if (has_platform) {
+            t.repair_class = "platform_defect";
+        } else if (std.mem.eql(u8, mv, "Broken") or std.mem.eql(u8, mv, "Stuck") or std.mem.eql(u8, mv, "WeakProgressWitness") or std.mem.eql(u8, mv, "VacuousAction") or std.mem.eql(u8, mv, "PorUnsound")) {
             t.repair_class = "spec_or_invariant_defect";
         } else if (std.mem.eql(u8, t.status, "inconclusive") and std.mem.eql(u8, mv, "GaveUp")) {
             t.repair_class = "resource_or_horizon_ceiling";
@@ -2501,9 +2658,12 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             t.repair_class = "spec_or_invariant_defect";
         } else if (std.mem.eql(u8, t.status, "passed_bounded")) {
             t.repair_class = "resource_or_horizon_ceiling";
-        } else if ((std.mem.eql(u8, t.status, "verified") or std.mem.eql(u8, t.status, "improved")) and t.dead_events.len > 0) {
+        } else if (caveatHasCode(caveats.items, "solve_certify_budget_exceeded")) {
+            t.repair_class = "artifact_or_environment_drift";
+            if (std.mem.eql(u8, mv, "Holds") or std.mem.eql(u8, mv, "passed")) t.failure_mode = "solve_certify_budget_exceeded";
+        } else if ((std.mem.eql(u8, t.status, "verified") or std.mem.eql(u8, t.status, "improved")) and (t.dead_events.len > 0 or caveatHasCode(caveats.items, "symbolic_goals_unchecked") or caveatHasCode(caveats.items, "custom_key_new_states_verify"))) {
             t.repair_class = "spec_or_invariant_defect";
-            t.failure_mode = "dead_events";
+            t.failure_mode = if (t.dead_events.len > 0) "dead_events" else if (caveatHasCode(caveats.items, "symbolic_goals_unchecked")) "symbolic_goals_unchecked" else "custom_key_new_states_verify";
         } else {
             t.repair_class = "code_defect";
         }
@@ -2611,8 +2771,10 @@ fn renderModelFindings(doc: *agent.Doc, a: Allocator, t: TargetReportData) void 
         if (mr.total_steps) |s| doc.p(" | steps {d}", .{s});
         if (mr.cycle_start_step) |cs| doc.p(" | cycle_start_step {d}", .{cs});
         if (mr.bounded_reason) |br| if (!std.mem.eql(u8, br, "None")) doc.p(" | bounded_reason `{s}`", .{br});
+        if (mr.por_mode) |pm| if (pm.len > 0) doc.p(" | por `{s}`", .{pm});
         if (mr.por_disabled_reason) |pr| if (pr.len > 0) doc.p(" | por_disabled `{s}`", .{pr});
         if (mr.dedup_mode) |dm| if (dm.len > 0) doc.p(" | dedup `{s}`", .{dm});
+        if (mr.verify_mode) |vm| if (vm.len > 0) doc.p(" | verify `{s}`", .{vm});
         if (mr.outside_rejects) |orj| if (orj > 0) doc.p(" | outside_rejects {d}", .{orj});
         doc.raw("\n");
     }
@@ -2699,6 +2861,8 @@ fn renderSolveClaimsDetails(doc: *agent.Doc, a: Allocator, claims: []const Solve
         doc.p("- claim `{s}` ({s}): verdict `{s}`", .{ c.name, c.query_kind, c.verdict });
         if (c.expect_mode) |em| doc.p(" [expect={s}]", .{em});
         if (c.vacuous) doc.raw(" [VACUOUS]");
+        if (c.vacuity_status) |vs| if (vs.len > 0 and !std.mem.eql(u8, vs, "not_applicable")) doc.p(" [vacuity={s}]", .{vs});
+        if (c.necessity_status) |ns| if (ns.len > 0 and !std.mem.eql(u8, ns, "not_checked")) doc.p(" [necessity={s}]", .{ns});
         if (c.certified) {
             if (c.proof_steps) |ps| doc.p(" [DRUP-certified: {d} steps]", .{ps}) else doc.raw(" [DRUP-certified]");
         }
@@ -2887,6 +3051,13 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     var trust_codes: std.ArrayList([]const u8) = .empty;
     var repair_classes: std.ArrayList([]const u8) = .empty;
 
+    var uncertified_claims: usize = 0;
+    var uncertified_targets: usize = 0;
+    var vacuity_ignored_claims: usize = 0;
+    var standalone_solve_targets: usize = 0;
+    var fingerprint128_models: usize = 0;
+    var new_states_models: usize = 0;
+
     for (global_notes.items) |gn| {
         if (!std.mem.eql(u8, gn.severity, "info")) {
             has_caveat = true;
@@ -2902,6 +3073,47 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         for (t.caveat_codes) |cc| {
             has_caveat = true;
             if (!caveatHasCode(trust_codes.items, cc)) try trust_codes.append(a, cc);
+        }
+
+        if (t.assurance) |as| {
+            if (as.claim_count > as.certified_claims) {
+                uncertified_claims += @intCast(as.claim_count - as.certified_claims);
+                uncertified_targets += 1;
+            }
+            if (as.vacuity_ignored_claims > 0) vacuity_ignored_claims += @intCast(as.vacuity_ignored_claims);
+            if (std.mem.eql(u8, t.kind, "solve") and as.claim_count > 0 and as.paired_fuzz_id == null) {
+                standalone_solve_targets += 1;
+            }
+            if (std.mem.eql(u8, t.kind, "model_explore")) {
+                if (as.dedup_mode) |dm| if (std.mem.eql(u8, dm, "Fingerprint128")) {
+                    fingerprint128_models += 1;
+                };
+                if (as.verify_mode) |vm| if (std.mem.eql(u8, vm, "NewStates")) {
+                    new_states_models += 1;
+                };
+            }
+        } else {
+            var target_uncert: usize = 0;
+            for (t.solve_claims) |c| {
+                if (!c.certified) target_uncert += 1;
+                if (c.vacuity_status) |vs| if (std.mem.eql(u8, vs, "ignored")) {
+                    vacuity_ignored_claims += 1;
+                };
+            }
+            if (target_uncert > 0) {
+                uncertified_claims += target_uncert;
+                uncertified_targets += 1;
+            }
+            if (std.mem.eql(u8, t.kind, "model_explore")) {
+                if (t.model_run) |mr| {
+                    if (mr.dedup_mode) |dm| if (std.mem.eql(u8, dm, "Fingerprint128")) {
+                        fingerprint128_models += 1;
+                    };
+                    if (mr.verify_mode) |vm| if (std.mem.eql(u8, vm, "NewStates")) {
+                        new_states_models += 1;
+                    };
+                }
+            }
         }
 
         if (t.priority <= 4) {
@@ -2938,6 +3150,14 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
                 .finding = n_finding,
                 .inconclusive = n_inconclusive,
                 .@"error" = n_error,
+            },
+            .assurance = .{
+                .uncertified_claims = uncertified_claims,
+                .uncertified_targets = uncertified_targets,
+                .vacuity_ignored_claims = vacuity_ignored_claims,
+                .standalone_solve_targets = standalone_solve_targets,
+                .fingerprint128_models = fingerprint128_models,
+                .new_states_models = new_states_models,
             },
             .global_notes = global_notes.items,
             .repair_queue = queue.items,
@@ -3091,6 +3311,26 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         any_limit = true;
         doc.p("- {d} target(s) reported `passed_bounded`: holds only up to the finite bound (`k_bound`/`depth_limit`), not an unbounded proof\n", .{n_bounded});
     }
+    if (uncertified_claims > 0) {
+        any_limit = true;
+        doc.p("- {d} uncertified claim(s) across {d} target(s): re-run with `--certify` for independent DRUP proof checking\n", .{ uncertified_claims, uncertified_targets });
+    }
+    if (vacuity_ignored_claims > 0) {
+        any_limit = true;
+        doc.p("- {d} claim(s) ran with `vacuity: Ignore`: premise satisfiability was not checked\n", .{vacuity_ignored_claims});
+    }
+    if (standalone_solve_targets > 0) {
+        any_limit = true;
+        doc.p("- {d} standalone `solve` target(s) without paired concrete fuzz cross-checking\n", .{standalone_solve_targets});
+    }
+    if (fingerprint128_models > 0) {
+        any_limit = true;
+        doc.p("- {d} `model_explore` target(s) used `Fingerprint128` probabilistic state deduplication\n", .{fingerprint128_models});
+    }
+    if (new_states_models > 0) {
+        any_limit = true;
+        doc.p("- {d} `model_explore` target(s) used `verify: NewStates` (revisited transitions skipped)\n", .{new_states_models});
+    }
     if (!any_limit) doc.raw("- none\n");
 
     if (passed.items.len > 0) {
@@ -3100,7 +3340,8 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
                 doc.p("- ... ({d} more passed targets)\n", .{passed.items.len - idx});
                 break;
             }
-            doc.p("- `{s}` ({s}): {s}\n", .{ p_t.name, p_t.kind, p_t.summary_line orelse p_t.status });
+            const ev_summary = if (p_t.assurance) |as| as.evidence_summary else null;
+            doc.p("- `{s}` ({s}): {s}\n", .{ p_t.name, p_t.kind, ev_summary orelse p_t.summary_line orelse p_t.status });
         }
     }
 
@@ -3112,6 +3353,32 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     doc.command("open browser report", try std.fmt.allocPrint(a, "{s} serve {s}", .{ qexe, qdb }));
 
     return try a.dupe(u8, doc.buf.items);
+}
+
+pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 {
+    const caps = try detectSchema(database);
+    var out: std.ArrayList(u8) = .empty;
+    const sql: [:0]const u8 = if (caps.has_assurance_view)
+        "SELECT name,kind,status,trust_level,evidence_summary FROM v_assurance_summary ORDER BY seq_order"
+    else
+        "SELECT name,kind,status,trust_level,coalesce(summary_line,status) FROM targets ORDER BY seq_order";
+    const stmt = try database.prepare(sql);
+    defer stmt.finalize();
+    while (try stmt.step() == .row) {
+        const name = (try colStr(a, stmt, 0)) orelse "";
+        const kind = (try colStr(a, stmt, 1)) orelse "";
+        const status = (try colStr(a, stmt, 2)) orelse "pending";
+        const trust = (try colStr(a, stmt, 3)) orelse "full";
+        const evidence = (try colStr(a, stmt, 4)) orelse status;
+        const show_trust = (std.mem.eql(u8, trust, "caveat") or std.mem.eql(u8, trust, "degraded")) and
+            (std.mem.eql(u8, status, "verified") or std.mem.eql(u8, status, "improved") or std.mem.eql(u8, status, "passed_bounded"));
+        if (show_trust) {
+            try out.print(a, "  [{s}/{s}] {s} {s}: {s}\n", .{ status, trust, kind, name, evidence });
+        } else {
+            try out.print(a, "  [{s}] {s} {s}: {s}\n", .{ status, kind, name, evidence });
+        }
+    }
+    return out.items;
 }
 
 fn testSuiteDbPath(dir: std.testing.TmpDir, name: []const u8) ![:0]u8 {
@@ -3311,4 +3578,85 @@ test "renderSuiteReport handles both roc-star-db/1 and roc-star-db/2 databases u
         const parsed = try std.json.parseFromSlice(std.json.Value, a, v2_json, .{});
         try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("counts").?.object.get("total").?.integer);
     }
+}
+
+test "parse accepts --certify and report enriches Passed, Limits, JSON assurance, and interactive footer" {
+    // 1. CLI option parsing for --certify.
+    var arg0 = "TARGET".*;
+    var arg1 = "suite".*;
+    var arg2 = "--certify".*;
+    var argv = [_][*:0]u8{ &arg0, &arg1, &arg2 };
+    const parsed_opts = try parse(argv.len, &argv);
+    try std.testing.expect(parsed_opts.certify);
+
+    // 2. Assurance-enriched Passed lines, Limits counts, JSON assurance, and interactive footer.
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const path = try testSuiteDbPath(dir, "assurance.sqlite");
+    defer std.testing.allocator.free(path);
+    {
+        var writer = try db.Database.create(path);
+        defer writer.close();
+        try writer.exec(
+            \\UPDATE run_meta SET status='completed', executable='./suite', instrumented=1 WHERE id=1;
+            \\INSERT INTO targets(target_id,seq_order,name,kind,status,trust_level,summary_line) VALUES
+            \\  (1,1,'checked_solve','solve','verified','full','verified'),
+            \\  (2,2,'checked_fuzz','fuzz','verified','full','verified'),
+            \\  (3,3,'standalone_solve','solve','verified','full','verified'),
+            \\  (4,4,'approx_model','model_explore','verified','full','verified'),
+            \\  (5,5,'redundant_solve','solve','verified','caveat','verified'),
+            \\  (6,6,'sym_bad_proof','model_explore','error','degraded','InvalidProof');
+            \\INSERT INTO solve_claims(claim_id,target_id,name,query_kind,verdict,conflicts,conflict_budget,certified,certify_requested,vacuity_status,necessity_status) VALUES
+            \\  (1,1,'c1','prove_when','Proved',40,1000,1,1,'checked_witnessed','necessary'),
+            \\  (2,3,'c2','prove','Proved',5,1000,0,0,'ignored','not_checked'),
+            \\  (3,5,'c3','prove_when','Proved',2,1000,1,1,'checked_witnessed','redundant'),
+            \\  (4,6,'c4','prove','InvalidProof',1,1000,0,1,'not_applicable','not_checked');
+            \\INSERT INTO model_runs(target_id,mode,verdict,extent,total_states,verify_mode,dedup_mode,por_mode) VALUES
+            \\  (4,'bfs_search','Holds','Exhausted',50,'NewStates','Fingerprint128','disabled'),
+            \\  (6,'symbolic_inductive','Problem','Counterexample',NULL,NULL,NULL,NULL);
+            \\INSERT INTO worker_notes(target_id,severity,code,trust_level,message) VALUES
+            \\  (5,'caveat','solve_redundant_given','caveat','Unused premise');
+            \\INSERT INTO evidence_links(from_target_id,to_target_id,link_kind) VALUES
+            \\  (1,2,'solve_to_fuzz');
+        );
+        try writer.finish();
+    }
+
+    var ro = try db.Database.openReadOnly(path);
+    defer ro.close();
+
+    const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
+    // Passed line uses evidence_summary rather than bare ": verified".
+    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): 1/1 proved · DRUP certified · vacuity witnessed · premises necessary · cross-checked · 4% budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): verified\n") == null);
+    // Limits includes uncertified, vacuity: Ignore, standalone, Fingerprint128, and NewStates counts.
+    try std.testing.expect(std.mem.indexOf(u8, md, "uncertified claim(s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "vacuity: Ignore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "standalone `solve` target(s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "`Fingerprint128`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "`verify: NewStates`") != null);
+    // Findings classifies solve_redundant_given as spec_or_invariant_defect and symbolic model InvalidProof as platform_defect.
+    try std.testing.expect(std.mem.indexOf(u8, md, "[spec_or_invariant_defect] redundant_solve (solve)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "[platform_defect] sym_bad_proof (model_explore)") != null);
+
+    // JSON includes top-level assurance and per-target assurance object.
+    const js = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "report", .format = .json });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, js, .{});
+    const top_assurance = parsed.value.object.get("assurance").?.object;
+    try std.testing.expectEqual(@as(i64, 1), top_assurance.get("vacuity_ignored_claims").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), top_assurance.get("fingerprint128_models").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), top_assurance.get("new_states_models").?.integer);
+    const passed_arr = parsed.value.object.get("passed").?.array.items;
+    try std.testing.expect(passed_arr.len > 0);
+    const first_assurance = passed_arr[0].object.get("assurance").?.object;
+    try std.testing.expect(first_assurance.get("evidence_summary").?.string.len > 0);
+
+    // Interactive footer lists compact per-target verdict + evidence_summary.
+    const footer = try renderInteractiveFooter(a, ro);
+    try std.testing.expect(std.mem.indexOf(u8, footer, "[verified] solve checked_solve: 1/1 proved · DRUP certified") != null);
+    try std.testing.expect(std.mem.indexOf(u8, footer, "[verified/caveat] solve redundant_solve:") != null);
 }

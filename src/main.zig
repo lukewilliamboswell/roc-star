@@ -906,7 +906,8 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
         quality.attachHealth(path) catch selectionError("cannot attach verification health");
     }
     standalone_worker = true;
-    const status = abi.roc_star_run(heldTarget(), selected_target, makeInput(&.{}));
+    const certify = if (getenv("ROC_STAR_SOLVE_CERTIFY")) |val| std.mem.eql(u8, std.mem.span(val), "1") else false;
+    const status = abi.roc_star_run(heldTarget(), selected_target, if (certify) makeInput(&.{1}) else makeInput(&.{}));
     suite_wire.emit(.verdict, status);
     std.c._exit(if (status == 0 or status == 4) 0 else if (status == 3) 2 else 1);
 }

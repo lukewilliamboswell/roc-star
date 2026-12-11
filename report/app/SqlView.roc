@@ -10,6 +10,9 @@ SqlView := [].{
 	presets : List({ label : Str, sql : Str })
 	presets = [
 		{ label: "Suite overview", sql: "SELECT * FROM v_suite_overview" },
+		{ label: "Assurance summary", sql: "SELECT * FROM v_assurance_summary" },
+		{ label: "Repair queue", sql: "SELECT * FROM v_repair_queue" },
+		{ label: "Mutation scores", sql: "SELECT * FROM v_spec_mutation_score" },
 		{ label: "CPU speed & IPC health", sql: "SELECT * FROM v_bench_run_health LIMIT 100" },
 		{ label: "Bench case summary", sql: "SELECT * FROM v_bench_case_summary" },
 		{ label: "Missed fuzz goals", sql: "SELECT * FROM v_fuzz_goal_gaps" },

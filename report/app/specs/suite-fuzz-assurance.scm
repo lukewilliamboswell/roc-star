@@ -1,0 +1,16 @@
+(test "Fuzz surfaces persistent evidence strip with acceptance, goals, witnesses, trace rules, and paired links"
+  (setup (initial-location "/#/fuzz/14?token=abcd"))
+  (steps
+    (stub-http "fuzz assurance" :url "/api/fuzz/14" :status 200 :body "{\"target\":[{\"target_id\":14,\"name\":\"CodecFuzz\",\"kind\":\"fuzz\",\"status\":\"verified\"}],\"assurance\":[{\"target_id\":14,\"fuzz_attempted\":1200,\"fuzz_accepted\":950,\"fuzz_accepted_pct\":79.2,\"fuzz_goals_reached\":1,\"fuzz_goals_total\":2,\"fuzz_examples_total\":1,\"fuzz_retained_witnesses\":3,\"fuzz_trace_rules_passed\":1,\"fuzz_trace_rules_total\":1}],\"related_links\":[{\"link_id\":1,\"link_kind\":\"solve_to_fuzz\",\"direction\":\"incoming\",\"note\":\"paired\",\"peer_target_id\":7,\"peer_name\":\"CodecProof\",\"peer_kind\":\"solve\",\"peer_status\":\"verified\",\"peer_trust_level\":\"full\",\"peer_mutation_score_pct\":null},{\"link_id\":2,\"link_kind\":\"mutants_to_spec\",\"direction\":\"incoming\",\"note\":\"mutants\",\"peer_target_id\":15,\"peer_name\":\"CodecMutants\",\"peer_kind\":\"fuzz_mutants\",\"peer_status\":\"finding\",\"peer_trust_level\":\"full\",\"peer_mutation_score_pct\":85.0}],\"progress\":[{\"elapsed_ms\":1000,\"cov_edges\":40,\"attempted\":1200,\"accepted\":950,\"property_rejected\":200,\"decode_rejected\":50}],\"goals\":[{\"goal_id\":1,\"name\":\"escaped\",\"hit_inputs\":10,\"reached\":1,\"first_source\":\"fuzz\",\"first_elapsed_ms\":400,\"witness_id\":21},{\"goal_id\":2,\"name\":\"nested\",\"hit_inputs\":0,\"reached\":0,\"first_source\":\"\",\"witness_id\":null}],\"frontier\":[],\"findings\":[],\"regions\":[],\"examples\":[{\"name\":\"empty\",\"outcome\":\"passed\",\"duration_ms\":0.5,\"trace_rules_passed\":1}],\"trace_events\":[],\"trace_rules\":[{\"region_name\":\"decode\",\"rule_kind\":\"never_exceed\",\"arg_a\":\"alloc\",\"passed\":1}]}")
+    (run-effect 1)
+    (expect-visible (test-id "fuzz-evidence-strip"))
+    (expect-visible (text "79.2% (950/1,200)"))
+    (expect-visible (text "1/2"))
+    (expect-visible (text "3"))
+    (expect-visible (text "1/1"))
+    (expect-visible (text "Proof: CodecProof"))
+    (expect-visible (text "Mutants: CodecMutants · 85%"))
+    (click (text "Goals"))
+    (expect-visible (test-id "fuzz-evidence-strip"))
+    (expect-visible (text "Proof: CodecProof"))
+  ))

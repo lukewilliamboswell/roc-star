@@ -271,8 +271,14 @@ SuiteView := [].{
 	check_summary : Decode.Slice, Decode.Row -> Str
 	check_summary = |data, record| {
 		summary = Decode.text(record, "summary_line")
-		if !summary.is_empty() and summary != Decode.text(record, "status") {
+		status_ = Decode.text(record, "status")
+		if !summary.is_empty() and summary != status_ {
 			return summary
+		}
+		assurance = Decode.assurance_for(data, Decode.text(record, "target_id"))
+		evidence = Decode.text(assurance, "evidence_summary")
+		if !evidence.is_empty() and evidence != status_ {
+			return evidence
 		}
 		if Decode.text(record, "kind").starts_with("bench") {
 			validity = Decode.slice("{\"validity\":[${Decode.text(record, "validity_json")}]}") ?? []
@@ -297,10 +303,65 @@ SuiteView := [].{
 		if ["caveat", "degraded"].contains(Decode.text(record, "trust_level")) { SuiteView.trust(Decode.text(record, "trust_level")) } else { "" }
 	}
 
+	Chip : { label : Str, tone : Str }
+
+	assurance_chips : Decode.Slice, Decode.Row -> List(SuiteView.Chip)
+	assurance_chips = |data, record| {
+		assurance = Decode.assurance_for(data, Decode.text(record, "target_id"))
+		if assurance.is_empty() {
+			return []
+		}
+		kind = Decode.text(record, "kind")
+		claim_count = Decode.uint(assurance, "claim_count")
+		certified = Decode.uint(assurance, "certified_claims")
+		vac_ignored = Decode.uint(assurance, "vacuity_ignored_claims")
+		max_budget = Decode.number(assurance, "max_budget_pct") ?? 0.0
+		extent = Decode.text(assurance, "model_extent")
+		model_mode = Decode.text(assurance, "model_mode")
+		dedup = Decode.text(assurance, "dedup_mode")
+		verify = Decode.text(assurance, "verify_mode")
+		por = Decode.text(assurance, "por_mode")
+		dead_events = Decode.uint(assurance, "dead_events")
+		fuzz_attempted = Decode.uint(assurance, "fuzz_attempted")
+		fuzz_acc_pct = Decode.number(assurance, "fuzz_accepted_pct")
+		paired_fuzz_id = Decode.text(assurance, "paired_fuzz_id")
+		paired_fuzz_status = Decode.text(assurance, "paired_fuzz_status")
+		paired_spec_id = Decode.text(assurance, "paired_spec_id")
+		mut_score = match Decode.number(assurance, "mutation_score_pct") {
+			Ok(v) => Ok(v)
+			Err(_) => Decode.number(assurance, "paired_mutation_score_pct")
+		}
+		caution = [
+			if vac_ignored > 0 { [{ label: "Vacuity ignored", tone: "warn" }] } else { [] },
+			if max_budget >= 75.0 { [{ label: "Budget >=75%", tone: "warn" }] } else { [] },
+			if extent == "Bounded" { [{ label: "Bounded", tone: "warn" }] } else { [] },
+			if dedup == "Fingerprint128" { [{ label: "Fingerprint128", tone: "warn" }] } else { [] },
+			if dead_events > 0 { [{ label: "Dead events", tone: "warn" }] } else { [] },
+			if kind == "fuzz" and fuzz_attempted > 0 and (match fuzz_acc_pct { Ok(pct) => pct < 20.0, Err(_) => False }) { [{ label: "Low accept", tone: "warn" }] } else { [] },
+			if (match mut_score { Ok(pct) => pct < 100.0, Err(_) => False }) { [{ label: "Mutants <100%", tone: "warn" }] } else { [] },
+		].fold([], |acc, xs| acc.concat(xs))
+		positive = [
+			if claim_count > 0 and certified == claim_count { [{ label: "DRUP", tone: "ok" }] } else { [] },
+			if extent == "Exhausted" { [{ label: "Exhausted", tone: "ok" }] } else { [] },
+			if (!paired_fuzz_id.is_empty() and ["verified", "improved", "passed_bounded"].contains(paired_fuzz_status)) or (kind == "fuzz" and !paired_spec_id.is_empty()) { [{ label: "Cross-checked", tone: "ok" }] } else { [] },
+			if (match mut_score { Ok(pct) => pct >= 100.0, Err(_) => False }) { [{ label: "Mutants 100%", tone: "ok" }] } else { [] },
+		].fold([], |acc, xs| acc.concat(xs))
+		neutral = [
+			if claim_count > 0 and certified < claim_count and (kind == "solve" or model_mode.starts_with("symbolic_")) { [{ label: "Uncertified", tone: "" }] } else { [] },
+			if dedup == "Exact" { [{ label: "Exact", tone: "" }] } else { [] },
+			if dedup == "KeyOnly" or dedup == "Key-only" { [{ label: "Key-only", tone: "" }] } else { [] },
+			if verify == "EveryStep" { [{ label: "EveryStep", tone: "" }] } else { [] },
+			if por == "active" { [{ label: "POR on", tone: "" }] } else { [] },
+		].fold([], |acc, xs| acc.concat(xs))
+		caution.concat(positive).concat(neutral).take_first(3)
+	}
+
 	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str) -> Elem(ctx)
 	check_row = |data, item, token| {
 		href = item.map2(token, SuiteView.target_href)
 		spark = data.map2(item, SuiteView.micro_for)
+		summary_text = data.map2(item, SuiteView.check_summary)
+		chips = data.map2(item, SuiteView.assurance_chips)
 		Engine.element("a", [Engine.attr_s("href", href), Engine.class("suite-target"), Engine.test_id("suite-target")], [
 			Html.div("suite-target-identity", [
 				Html.span_s(item.map(|row| Decode.text(row, "name")), [Engine.class("suite-target-name")]),
@@ -311,7 +372,19 @@ SuiteView := [].{
 				}), [Engine.class("suite-kind")]),
 			]),
 			SuiteView.badge(item),
-			Html.span_s(data.map2(item, SuiteView.check_summary), [Engine.class("suite-summary")]),
+			Engine.element("span", [Engine.class("suite-summary")], [
+				Engine.when(summary_text.map(|txt| !txt.is_empty()), || Html.span_s(summary_text, []), || Engine.text("")),
+				Engine.when(
+					chips.map(|cs| !cs.is_empty()),
+					|| Engine.element("span", [Engine.class("suite-chip-row suite-summary-chips")], [
+						Engine.each(chips.map(|cs| Engine.Rows.distinct(cs, |c| c.label)), |chip| Html.span_s(
+							chip.field(|c| c.label),
+							[Engine.class_s(chip.field(|c| if c.tone.is_empty() { "suite-event-chip" } else { "suite-event-chip ${c.tone}" }))],
+						)),
+					]),
+					|| Engine.text(""),
+				),
+			]),
 			Html.unsafe_html("span", [Engine.class("suite-micro-box")], spark),
 			Html.span_s(item.map(|row| {
 				ms = Decode.uint(row, "duration_ms")
@@ -339,7 +412,7 @@ SuiteView := [].{
 					Engine.element("table", [Engine.class("suite-table")], [
 						Engine.element("thead", [], [Engine.element("tr", [], [Engine.element("th", [], [Engine.text("Module")])].concat(columns.map(|(_, label)| Engine.element("th", [], [Engine.text(label)]))))]),
 						Engine.element("tbody", [], [
-							Engine.each(modules, |name| name, |module_| {
+							Engine.each(modules.map(|xs| Engine.Rows.distinct(xs, |name| name)), |module_| {
 								name = module_.field(|value| value)
 								entries = inventory.lift_row().map2(name, |rows, current| rows.keep_if(|r| {
 									hint = Decode.text(r, "module_hint")
@@ -351,7 +424,7 @@ SuiteView := [].{
 									matching = entries.map(|rows| rows.keep_if(|r| Decode.text(r, "kind").starts_with(kind)))
 									Engine.element("td", [], [
 										Engine.when(matching.map(|rows| rows.is_empty()), || Engine.element("span", [Engine.class("muted"), Engine.attr("aria-label", "No check")], [Engine.text("·")]), || Engine.text("")),
-										Engine.each(matching, |r| Decode.text(r, "target_id"), |target| {
+										Engine.each(matching.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |target| {
 											item = target.field(|r| r)
 											Engine.element("a", [Engine.class("suite-matrix-check"), Engine.attr_s("href", item.map2(token.lift_row().lift_row(), SuiteView.target_href)), Engine.attr_s("title", item.map(|r| SuiteView.status(Decode.text(r, "status"))))], [
 												Engine.element("span", [Engine.class_s(item.map(|r| "suite-dot ${SuiteView.tone(r)}")), Engine.attr("aria-hidden", "true")], []),
@@ -406,7 +479,7 @@ SuiteView := [].{
 						Engine.element("th", [], [Engine.text("Note")]),
 					])]),
 					Engine.element("tbody", [], [
-						Engine.each(links, |r| Decode.text(r, "link_id"), |entry| {
+						Engine.each(links.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "link_id"))), |entry| {
 							row = entry.field(|r| r)
 							from_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "from_target_id"), x.key))
 							to_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "to_target_id"), x.key))
@@ -459,7 +532,7 @@ SuiteView := [].{
 						Engine.when(rows.map(|rs| !rs.is_empty()), || Html.div("suite-group", [
 							Engine.element("h2", [], [Engine.text_s(rows.map(|rs| "${label} (${rs.len().to_str()})"))]),
 							Html.div("suite-ledger", [
-								Engine.each(rows, |r| Decode.text(r, "target_id"), |r| SuiteView.check_row(data.lift().lift_row(), r.field(|row| row), token.lift().lift_row())),
+								Engine.each(rows.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift().lift_row(), r.field(|row| row), token.lift().lift_row())),
 							]),
 						]), || Engine.text(""))
 					})),
