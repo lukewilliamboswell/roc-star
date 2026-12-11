@@ -115,6 +115,7 @@
 ## answers, the order `find_near` promises, the answers under a budget, and
 ## shared terms against the same terms written out.
 import Term
+import SymbolicShape
 import Engine
 import Fuzz
 import Star
@@ -133,6 +134,8 @@ Solve := [].{
 	## Solve.find(Solve.map(Solve.u8, |x| { x: x }), |v| (v.x * 3).eq(51)) == Ok(Found({ x: 17 }))
 	## ```
 	Uint :: Term.{
+		encoder_for : SymbolicShape.Format -> (Uint, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
+		encoder_for = |_| |Uint.(term), out| Ok(out.append(Word(term)))
 
 		## Compile-time checked DSL literal for a `Uint`.
 		from_quote : Str -> Try(Uint, [BadQuotedBytes(Str)])
@@ -493,6 +496,8 @@ Solve := [].{
 	## the rest. A claim is what `find` and `prove` take, and a free variable
 	## declared with `Solve.bool` is one too.
 	Claim :: Term.{
+		encoder_for : SymbolicShape.Format -> (Claim, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
+		encoder_for = |_| |Claim.(term), out| Ok(out.append(Bit(term)))
 
 		## Compile-time checked DSL literal for a `Claim`.
 		from_quote : Str -> Try(Claim, [BadQuotedBytes(Str)])
@@ -688,6 +693,33 @@ Solve := [].{
 	## fields are written, which is the order `find_near` and `evaluate` take
 	## values in.
 	Vars(v) :: (Source -> { value : v, source : Source })
+
+	## Structural symbolic records, tuples, lists and tagged payloads.
+	## Nominal wrappers must opt into structural derivation with `encoder_for : _`.
+	a.Symbolic : where [a.encoder_for : SymbolicShape.Format -> (a, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))]
+
+	## The domain of a symbolic model value. Each free variable must occupy
+	## exactly one leaf, so the declared bounds describe the entire image.
+	## An arbitrary transformation can omit values even for unbounded inputs.
+	Domain(v) : {
+		valid : Bool,
+		member : v -> Claim,
+		equal : v, v -> Claim,
+		successor : Uint, List(v), v -> Claim,
+	}
+
+	domain : Vars(v) -> Domain(v) where [v.Symbolic]
+	domain = |Vars.(declare)| {
+		built = declare(symbolic)
+		schema = encode_symbolic(built.value)
+		decls = built.source.decls
+		{
+			valid: SymbolicShape.canonical(schema, decls.len()),
+			member: |v| Claim.(SymbolicShape.member(schema, decls, encode_symbolic(v))),
+			equal: |a, b| Claim.(SymbolicShape.equal(encode_symbolic(a), encode_symbolic(b))),
+			successor: |Uint.(tag), branches, result| Claim.(SymbolicShape.successor(schema, decls, tag, branches.map(encode_symbolic), encode_symbolic(result))),
+		}
+	}
 
 	## Declare zero free variables and yield a fixed value. Useful for unit
 	## tags in symbolic state machines and constant builders.
@@ -2396,6 +2428,15 @@ Solve := [].{
 }
 
 # -- Internals -------------------------------------------------------------
+
+encode_symbolic : a -> List(SymbolicShape.Token) where [a.Solve.Symbolic]
+encode_symbolic = |value| {
+	Shape : a
+	encode_shape = Shape.encoder_for(SymbolicShape.Format.Default)
+	match encode_shape(value, []) {
+		Ok(encoded) => encoded
+	}
+}
 
 ## What a description of free variables reads and extends: the free
 ## variables declared so far, and, when `concrete` is true, a solution to fill in instead.

@@ -1,1 +1,1 @@
-package [BitTricks, Budgets, CoresAndQualityTests, DslTests, Generator, Midpoint, ReliableLink, RunningMaximum, Shapes, Signed, SolveTests, SymbolicModelTests] { star: platform "../../platform/main.roc" }
+package [BitTricks, Budgets, CoresAndQualityTests, DomainTests, DslTests, Generator, Midpoint, ReliableLink, RunningMaximum, Shapes, Signed, SolveTests, SymbolicModelTests] { star: platform "../../platform/main.roc" }

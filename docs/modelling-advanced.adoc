@@ -211,15 +211,42 @@ counter_sym = {
 }
 ----
 
-The three helper fields tell the engine how to compare (`same`), branch on
-(`choose`), and deduplicate (`share`) symbolic states across unrolled steps.
+Give each rule a unique name, including goals. Reusing a name returns
+`Err(DuplicateRule(name))`.
 
-If a parameterized action (`symbolic_action_with`) participates in an `at_rest`
-check, supply `progress_witness: Witness(|state| ...)` to propose an enabled
-event that changes `state`. If the solver thinks a state is deadlocked, it
-double-checks whether any concrete event could still have progressed; if your
-witness missed one, the engine reports `WeakProgressWitness` instead of a false
-deadlock.
+Declare each `Solve.Uint` or `Solve.Claim` field exactly once in `vars` or in
+the action's `event` builder. You can use records, tuples, fixed-length
+lists and fixed tag constructors. For example, `Solve.map(Solve.u8, |x| Put(x))`
+declares a byte payload. Keep arithmetic in guards and steps. Dropping,
+duplicating or transforming a free variable in a builder returns
+`UnsupportedStateDomain` or `UnsupportedEventDomain`. Use the compiler's
+structural encoder (`encoder_for : _` on nominal wrappers). A custom encoder
+is trusted to expose all fields and preserve their identity.
+
+Match `init` to the declared widths and ranges. Use typed constants such as
+`Solve.Uint.from_u8(0)` in states and progress witnesses. A bare
+`Solve.num(0)` takes its width from each use. A counter with
+`vars: Solve.u8_in(0, 1)` can start at `Solve.Uint.from_u8(0)` and increment
+under `s.lt(1)`. Changing that guard to `s.lt(2)` enables a transition
+outside the domain. The engine reports a failure of `state domain`. The
+safety checks require every field of an enabled successor to be defined,
+including fields that no rule reads.
+
+Supply `same` for differential checks. Proofs compare all state fields when
+checking for progress or pruning repeated states in k-induction. Use
+`choose` to branch and `share` to share terms across unrolled steps. Each
+unrolled step checks that the resulting state equals the selected action's
+successor. Build terms with symbolic operations such as `.eq` and
+`Solve.if_else`. Host-language inspection of term structure or branching on
+whether a term is concrete can produce different programs for proof and
+replay.
+
+For a parameterized action (`symbolic_action_with`) in an `at_rest` check,
+use full-width event declarations and supply
+`progress_witness: Witness(|state| ...)`. Only an event in the declared
+domain that satisfies the guard and changes state can demonstrate progress.
+The engine checks suspected deadlocks against the action's free variables
+and reports `WeakProgressWitness` if a legal event could still make progress.
 
 === Symbolic engines and suite targets
 
@@ -234,8 +261,8 @@ and the three verification engines have suite target wrappers:
 
 |`Model.prove_inductive`
 |`Model.prove_inductive_target`
-|1-step induction: `init` holds, and for every action, `always` and `guard`
-preserve `always`, `step_always`, and `at_rest` across all bit-width values.
+|Checks `init`, proves domain closure and safety under each action guard
+and the `always` invariants, and checks `at_rest` over invariant states.
 
 |`Model.bmc`
 |`Model.bmc_target`
@@ -276,7 +303,9 @@ would then skip that action and still report `Proved`. Both `prove_inductive`
 and `prove_k_inductive` default to `vacuity: Check`. After safety and `at_rest`
 hold, the engine checks that each action's guard is satisfiable under the
 `always` invariants, returning `VacuousAction({ action_index, effort })` if an
-action can never fire. Checking each action guard directly avoids false
+action can never fire. A satisfying assignment can be unreachable from
+`init`. Use a `step_sometimes` goal to request a reachable witness.
+Checking each action guard directly avoids false
 positives on deadlock-free `at_rest` rules and finite-diameter `k`-induction
 prefixes. Set `vacuity: Ignore` only if an intentionally dead action is
 expected.
@@ -285,26 +314,30 @@ Checking declared goals (`check_goals`):: Safety induction proves nothing about
 `Ignore`; if the machine declares goals and `check_goals` stays `Ignore`, suite
 targets emit a `symbolic_goals_unchecked` caveat in the report. Pass
 `check_goals: CheckWithin(depth)` to synthesize concrete witnesses for every
-declared goal up to `depth` under the remaining conflict budget.
+declared goal up to `depth` under the remaining conflict budget. After
+safety succeeds, the detailed APIs report each goal separately. Compact
+`prove_inductive`, `prove_k_inductive` and `bmc` return
+`Err(UnreachedGoal({ name, depth }))` for a bounded miss or `Err(GaveUp(..))`
+when a goal query runs out of budget. A miss leaves deeper paths open.
 
 === Close the encoding gap with zero-SAT differential cross-checking
 
 A `Model.SymbolicMachine` is a separate definition from your concrete
 `Model.Machine` (and compiled Roc implementation). Proving an invariant on
 `counter_sym` only proves it for the symbolic encoding: if you wrote `< 4` in
-the symbolic guard and `<= 4` in the concrete implementation, or introduced a
-bug in `same`, `choose`, or `share`, the proof can pass while production code
-fails.
+the symbolic guard and `<= 4` in the concrete implementation, the proof can
+pass while production code fails.
 
 `Model` provides zero-SAT differential cross-checking that evaluates your
 symbolic machine on concrete values via `.eval()`, with no SAT calls at all. At
 every visited state and step, it checks:
 
-* `init` agreement (`InitMismatch`)
+* `init` agreement (`InitMismatch`) and domain membership of lifted states
+  and concrete enabled events (`StateOutsideDomain`, `EventOutsideDomain`)
 * `same`, `choose`, and `share` helper sanity (`HelperMismatch`, enabled by
   `check_helpers: Bool.True`)
-* `guard` vs `enabled` agreement in both directions: catching symbolic guards
-  that are either too narrow or too permissive (`GuardMismatch`)
+* agreement between `guard` and `enabled` for the enabled events and
+  additional legal probes (`GuardMismatch`)
 * `step` state equality (`StepMismatch`)
 * `at_rest` agreement (`AtRestMismatch`)
 * matching rules across `always`, `step_always`, `sometimes`, `step_sometimes`,
@@ -320,6 +353,15 @@ builds the `CrossCheckBridge` with zero boilerplate and automatically probes
 every unit event at every state. For parameterized events, write a
 `Model.CrossCheckBridge` record directly (`lift_state`, `lift_event`,
 `action_index`, and optional `probe_events`).
+
+Read the `extent` in an `Agreed` result. `Trace` covers only the visited
+trace. `Bounded` means a search limit stopped exploration. `Probed` means
+the concrete queue emptied, but parameterized actions, missing unit probes
+or collisions in the supplied state key limit coverage. `Exhausted`
+requires complete unit-action coverage and distinct keys for visited
+states. All of these checks rely on the bridge and the supplied concrete
+machine. Include disabled events in `probe_events` to catch guards that
+accept too much.
 
 [source,roc]
 ----
@@ -439,8 +481,8 @@ or `Fingerprint128` deduplication are active.
   bitvector multiplication grows sharply with bit width.
 * *A `SymbolicMachine` proves properties of its symbolic encoding.* Always pair
   symbolic proofs with `cross_check_explore` or `cross_check_walk_target` /
-  `cross_check_apply_target` so the symbolic guards, steps, helpers, and rules
-  cannot drift from the concrete machine.
+  `cross_check_apply_target` to detect differences between the symbolic
+  encoding and concrete machine on the states and events checked.
 * *`Fingerprint128` trades exact equality for memory.* A 128-bit BLAKE3
   fingerprint has negligible accidental collision probability, yet it still
   relies on deterministic canonicalization of any `Dict` or `Set` inside `key`.
