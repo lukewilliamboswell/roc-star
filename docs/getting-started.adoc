@@ -1,17 +1,14 @@
 [#fuzz-your-first-function]
 = Start with your first sub-system
 
-This tutorial walks through the full loop on one small, pure Roc sub-system:
-state a correctness oracle with a couple of seeds, let exploration find a real
-bug, inspect and minimize the witness, fix the code, retain the regression,
-and then evolve the same file into a suite that checks correctness and
-performance together. You do not need prior fuzzing or benchmarking
-experience.
+Test a stack by checking one rule. Push an item and pop it again. You
+should get back both the item and the original stack. You will find a bug,
+save the failing input, fix the stack and measure its performance.
 
-The example uses a stack because its rule is plain: pushing an item and then
-popping must return that item and the original stack. The tutorial places the
-module beside its target so the walkthrough is self-contained; in a real
-project, your target imports an existing module from your application.
+Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
+on Linux x86-64 with musl or Apple Silicon macOS 11 or later.
+Run `roc version` and check that it prints `Roc compiler version 0.1.0`.
+Run the commands below from the directory that contains `quality/`.
 
 == Slice out the sub-system
 
@@ -107,10 +104,8 @@ equal `initial`.
 oracle. `crash` tells roc-star to stop and save that input as a failing
 witness. `show` formats a saved input as a readable Roc value.
 
-The application header pins an immutable roc-star release URL. Install a
-compatible Roc compiler separately (as documented with that release); Roc
-fetches the platform through its normal package mechanism, so there is no
-separate roc-star installer.
+Roc downloads the platform bundle named in the application header
+when you build the target.
 
 == Build, find the bug, and retain the witness
 
@@ -366,10 +361,8 @@ link:api/index.html[generated API reference] for exact module signatures.
 
 == Repository and release examples
 
-The repository's `examples/` applications use relative paths to the local
-platform; prepare its native inputs before building them. Published releases
-provide a `roc-star-examples-VERSION.zip` download containing complete runnable
-applications pinned to that release's content-addressed platform URL. Neither
-the platform nor an archived example pins a compiler: a daily compatibility
-check runs the latest release's archived examples, unchanged, on the newest
-Roc nightly.
+For runnable examples, download `roc-star-examples-VERSION.zip` from
+https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases].
+Each application names that release's platform URL. The examples in the
+repository use the local platform and require the
+xref:development.adoc#toolchain[development toolchain] and native inputs.

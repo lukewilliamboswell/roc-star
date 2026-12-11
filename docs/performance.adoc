@@ -138,25 +138,20 @@ probes (re-measuring individual cases or selected saved inputs) and store those
 probes in the same database while keeping the original measurements intact for
 comparison.
 
-When an interactive `suite` run finishes, it prints a one-line footer per
-target drawn from `v_assurance_summary` (for example `[verified] solve ...` or
-`[verified/caveat] model_explore ...`) showing each target's status, any trust
-caveat, and headline assurance evidence before printing the database path. The
-`--agent` and `TARGET report` views organize the same database into a
-prioritized repair queue, a `Limits` section flagging uncertified claims,
-`vacuity: Ignore`, standalone `Solve` targets without concrete fuzz
-cross-checking, `Fingerprint128`, and `verify: NewStates`, and a `Passed`
-section carrying each passed target's evidence summary.
+The interactive footer shows one row per target from
+`v_assurance_summary`. In the Markdown report, read the findings and
+`Limits` before the `Passed` section. A proof may have an unchecked premise
+or a skipped necessity check even when the solver found no counterexample.
+See xref:quality.adoc#coverage-limits[Coverage limits] for how to interpret
+these results.
 
-Open `results.sqlite` in the browser with `TARGET serve results.sqlite`:
+Open the browser report with `TARGET serve results.sqlite`.
 
-* *Suite overview*: groups targets into `Needs attention`, `In progress`,
-  `Passed with caveats`, and `Passed`. Each row shows the target's evidence
-  summary plus up to three inline assurance chips: positive signals (`DRUP`,
-  `Exhausted`, `Cross-checked`, `Mutants 100%`), caveats (`Bounded`,
-  `Fingerprint128`, `Vacuity ignored`, `Dead events`, `Budget >=75%`,
-  `Low accept`, `Mutants <100%`), and search context (`Uncertified`, `Exact`,
-  `Key-only`, `EveryStep`, `POR on`).
+* *Suite overview* groups targets by status. Look for `Vacuous`,
+  `Vacuity incomplete` and `Necessity skipped` on proof groups. A
+  `Conditional` model needs review of its reduction assumptions.
+  `Paired fuzz passed` means the linked fuzz target passed on the inputs
+  it exercised.
 * *`Solve`, `Model`, and `Fuzz` views*: open with a persistent Evidence & Trust
   Boundary strip at the top showing certification, vacuity, search extent,
   deduplication, acceptance, and clickable links to paired targets (`Proof`,

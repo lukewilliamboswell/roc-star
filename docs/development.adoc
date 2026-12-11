@@ -50,33 +50,18 @@ Use the https://lukewilliamboswell.github.io/roc-automation/documentation.html#w
 
 == Toolchain
 
-roc-star follows the
-https://lukewilliamboswell.github.io/roc-automation/[roc-automation manual].
-Two Roc compilers are involved, and they are not interchangeable:
+Install https://nixos.org/download[Nix] and the release of
+https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] named
+in the platform URL at the top of `Blueprint.roc`. For example, run
+`nix profile install github:lukewilliamboswell/roc-blueprint/0.15.0`
+or verify the prebuilt binary against its published SHA-256.
 
-* `roc-stable` runs the scripts under `scripts/` and nothing else. It is a
-  pinned numbered release (`0.1.0`) declared in `Blueprint.roc` and repeated in
-  the `roc` field of every script header. It changes only through a reviewed
-  pull request.
-* `roc` checks, tests, builds and bundles the platform and every application
-  that depends on it. It is the latest published nightly and is not pinned
-  anywhere: the platform, the examples and the test targets carry no `roc`
-  field. Users install the newest compiler, so that is the one the platform has
-  to work with.
-
-`Blueprint.roc` declares the tooling environment and `Blueprint.lock` pins it:
-`roc-stable`, fetched tools (`zig`, `roc-docs`, `roc-policy`, and
-`release-package`), the Roc bundles the scripts depend on, and Nix tools
-(including `curl`, `gh`, `git`, `jq`, and `llvm`).
-https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] fetches the
-release archives and uses Nix for the remaining tools, the same way on a
-contributor's machine and on every CI runner. To work on roc-star you need:
-
-* https://nixos.org/download[Nix];
-* the `blueprint` command, from the roc-blueprint release that the platform URL
-  in `Blueprint.roc` names: `nix profile install github:lukewilliamboswell/roc-blueprint/VERSION`,
-  or the release's prebuilt binary checked against its published SHA-256;
-* a current Roc nightly installed as `roc`.
+Blueprint supplies *Roc 0.1.0* under two command names. Script shebangs
+use `roc-stable`. The platform, examples, tests and documentation use
+`roc`. Both commands use the same release archive on each host.
+`Blueprint.lock` records the digests for Linux x86-64, Linux arm64 and
+Apple Silicon macOS. Enter `blueprint shell` before running `roc` directly
+to avoid picking up a different compiler from your usual shell.
 
 Blueprint fetches Zig from the official release archive in `Blueprint.roc`
 and verifies it against `Blueprint.lock`. Zig builds the host and linker
@@ -89,12 +74,13 @@ blueprint tasks          # list the declared tasks
 blueprint run check      # repository checks and Roc tests
 blueprint run lean       # type-check the foundational theorems
 blueprint run z3         # compare solver results and generated clauses
+blueprint run graph      # compare temporal verdicts on small graphs
 blueprint shell          # enter the environment and run scripts/*.roc directly
 ----
 
-Run `blueprint` from an ordinary shell. Inside the environment `roc-stable` is
-the pinned compiler and your own `roc` remains visible. Arguments to a
-task follow `--`, for example `+blueprint run build-platform -- --target x64musl+`.
+Pass task arguments after `--`, as in
+`+blueprint run build-platform -- --target x64musl+`. To see which
+compiler a task uses, run `blueprint run roc-path`.
 
 Linker inputs have an independent, content-addressed release cycle;
 `libhost.a` is deliberately outside that cycle and is built with each platform
@@ -132,7 +118,13 @@ Use `blueprint run z3` after changing arithmetic, elaboration or SAT
 lowering. The task runs a native signed remainder probe, compares generated
 clauses with integer arithmetic, and checks solver verdicts and models
 against SMT queries. An unknown answer or budget exit fails this task.
-The formal checks use the separate `formal` environment in `Blueprint.roc`.
+
+Run `blueprint run graph` when changing explicit temporal search. The
+reference test enumerates all 4,096 partial transition graphs with three
+states and two events. It compares three verdicts under fixed fairness
+rules. Keep separate tests for trace reconstruction and reductions.
+
+The `formal` environment extends `dev` with Lean, Python and Z3.
 Platform users need neither Lean nor Z3.
 
 === Maintain the tooling
@@ -151,10 +143,12 @@ the published examples after the upgrade reaches `trunk`.
 
 Update the lock:: Run `blueprint update`, or `blueprint update INPUT` to move
 one input, then `blueprint run check`.
-Change the tooling compiler:: Change the version in `Fetch("roc-stable", ...)`
-in `Blueprint.roc` and the `roc` field of every script to match. The check
-script fails until they match. Run `blueprint update roc-stable` to lock the
-compiler archives for every supported development host.
+Change the Roc release:: Update the `roc` and `roc-stable` fetches in
+`Blueprint.roc`, every script's `roc` field and `ROC_RELEASE_VERSION` in
+`.github/workflows/release.yml`. Run `blueprint update roc` and
+`blueprint update roc-stable`. Check that both lock entries use identical
+archives on each host. Run `blueprint run check-glue` and review the
+xref:development.adoc#host-bindings[host bindings] before merging.
 Upgrade Blueprint:: Change the platform URL in the `Blueprint.roc` header, run
 `blueprint check` and then a full `blueprint update`, and review the new lock.
 No workflow names the version: `actions/setup-blueprint` reads it from
@@ -192,9 +186,8 @@ Every entry point starts with the `#!/usr/bin/env roc-stable` shebang, is
 committed as executable, and is declared as a `Task` in `Blueprint.roc`. CI
 calls tasks, never script paths, so a workflow and a contributor run the same
 command. A script starts another script through `Script.roc_stable!` and runs
-package work through `Script.roc!`, which is the `roc` on `PATH`. Never use
-`roc-stable` to check, test or bundle the platform. A successful script must
-return zero, and a failed script must remain a failure.
+package work through `Script.roc!`. Return zero on success and propagate
+the exit status of failed commands.
 
 A script references every dependency by immutable release URL, and the same URL
 is listed under `RocPackages` in `Blueprint.roc`. `scripts/check_supply_chain.roc`
@@ -214,11 +207,8 @@ within a size limit: a link, a device, a duplicate or unsafe name, or a damaged
 or truncated archive refuses the whole archive before anything is written, and
 the script writes each file itself. Packing gives the same bytes for the same
 files: each member has mode 0644, owner 0 with no names, and the time
-1980-01-01 00:00 UTC. Under the script compiler's default backend, decompression
-is the slow part: unpacking `src/glue` from a nightly's 33 MB source archive
-takes about six seconds, and packing the documentation site about eight.
-Pinned external tools and shared actions remain external dependencies; the
-shared documentation renderer (`roc-docs`) runs as a standalone Roc binary.
+1980-01-01 00:00 UTC. The shared documentation renderer (`roc-docs`) runs
+as a standalone Roc binary.
 
 Pure regression checks belong in shared-module `expect`s imported by
 `scripts/tooling_tests.roc`. Filesystem and process checks belong in
@@ -389,25 +379,22 @@ generates from `platform/main.roc`. The file is committed. The host build reads
 it and never generates it, so the host builds the same way on every runner and
 a change to the interface is reviewed as a diff.
 
-The compiler generates the bindings, so a new nightly can change them when
-nothing in this repository changed. The `Host bindings` job of `ci.yml`
-regenerates them with the nightly the run resolved and fails when the committed
-file differs. Run the same check locally with:
+The `Host bindings` job regenerates the file with the pinned compiler and
+fails if the output differs. Run the same check locally.
 
 [source,sh]
 ----
 blueprint run check-glue
 ----
 
-The glue specification comes from the source archive attached to that nightly's
-release, verified against the SHA-256 that GitHub records for the asset. For a
-compiler built from source, name its checkout with `-- --roc-source DIR`.
+The check downloads the matching source archive from the Roc release,
+verifies the SHA-256 recorded by GitHub and extracts the glue specification.
+To use a local Roc checkout, pass `-- --roc-source DIR`.
 
-When the check fails and the change did not touch `platform/`, the compiler
-changed the interface. Upgrading is a manual task, because a changed layout or
-signature usually needs a matching host change:
+When the platform interface or compiler changes, update the bindings
+together with the host.
 
-. Run `+blueprint run check-glue -- --update+` with the latest nightly as `roc`.
+. Run `+blueprint run check-glue -- --update+`.
 . Review the diff and change the host where a layout or signature changed.
 . Build the host for every target and run the targets.
 . Open one pull request with the bindings and the host change.
@@ -517,10 +504,9 @@ compile-time checks under `tests/compiler-contracts/`, are declared in
 `release-package check-compiler-contracts` (run standalone with
 `blueprint run compiler-contracts`, and as part of `blueprint run check`).
 
-Four workflows each answer one question:
-
-`ci.yml`:: Does this change work with today's compiler? One job runs
-`blueprint run check` and audits the API reference. One job regenerates the
+`ci.yml`:: Does the change work on the pinned compiler? The repository
+job runs `blueprint run check`, the Lean proofs, the Z3 and graph
+comparisons, and the API audit. Another job regenerates the
 host bindings and compares them with the committed file. One builder
 cross-compiles the host for both targets around the locked inputs and
 assembles a single bundle, and a job on each
@@ -532,19 +518,15 @@ the SBOM, the documentation archive and the release notes, and tests the
 archive against the bundle on both targets. `Release required` aggregates it.
 `nightly.yml`:: Does the latest release still work with today's compiler? It
 runs daily; see xref:development.adoc#release-bundle[Release bundle].
-`fuzz.yml`:: Has today's compiler broken a builtin? Once a day, and only on
-`trunk`, it fuzzes every builtin target in `tests/targets.json` on the latest
-nightly for a few seconds each, about ten minutes in all. It runs
+`fuzz.yml`:: Can a longer search find a failing builtin input? Once a day
+on `trunk`, the job fuzzes each builtin in `tests/targets.json` for a few
+seconds with the pinned compiler. It runs
 `blueprint run test-targets -- --operation fuzz --campaign-dir DIR --path-prefix tests/targets/builtins/`. The corpus
 under `DIR/corpus/` carries over between runs through the Actions cache. Each
 target's failing inputs are kept under `DIR/failures/` and uploaded as the
 `fuzz-failures` artifact. Every target runs before the job fails. Reproduce a
 failure with the target's `replay` command and the kept input, then report it
 upstream if it is the compiler's.
-
-A new nightly can fail an untouched pull request. Compare with the latest
-`Nightly compatibility` run and with `trunk` before treating a failure as a
-regression in the change.
 
 Linux CI also rebuilds the checksum-pinned libFuzzer sources with
 AddressSanitizer and runs a short native smoke campaign. This detects heap,
@@ -702,8 +684,7 @@ put a `roc` field in that header. The build job fills both in after it has made
 the bundle, translates the note's headings and source blocks to GitHub Markdown
 with `scripts/render_release_notes.roc`, and appends links to the bundle's SBOM
 documents and, under *Compilers*, the output of `roc version` and
-`roc-stable version`. Final release notes also name the numbered Roc compiler
-that passed the release examples. Notes that never use `+{platform-url}+`, or that leave a
+`roc-stable version`. Notes that omit `+{platform-url}+` or leave a
 placeholder unresolved, fail the build.
 
 The committed file keeps its placeholders and is never rewritten after the
@@ -724,10 +705,9 @@ version. The workflow:
   cannot go out as a patch;
 . builds the examples archive with the real release URL, the SBOM, the
   documentation archive, the manual and the rendered notes;
-. on each target, serves the bundle on a loopback address and runs the archived
-  examples against it with the latest Roc nightly and Roc 0.1.0 in separate
-  jobs with fresh package caches. Both jobs must pass before publishing a final
-  release. Pull requests exercise both compilers as part of the dry run;
+. serves the bundle on a loopback address on each target and runs the
+  archived examples with Roc 0.1.0 in a fresh package cache. Pull requests
+  run the same checks on the dry-run artifacts;
 . attests the tested bundle, its SBOM documents and the examples archive; and
 . publishes from a job that checks out nothing and runs no repository script.
   roc-automation's `actions/publish-release` stages a draft release at the

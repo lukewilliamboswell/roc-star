@@ -134,6 +134,9 @@ Solve := [].{
 	## Solve.find(Solve.map(Solve.u8, |x| { x: x }), |v| (v.x * 3).eq(51)) == Ok(Found({ x: 17 }))
 	## ```
 	Uint :: Term.{
+
+		## Preserve the integer expression and its width when deriving the shape
+		## of a symbolic state or event.
 		encoder_for : SymbolicShape.Format -> (Uint, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
 		encoder_for = |_| |Uint.(term), out| Ok(out.append(Word(term)))
 
@@ -496,6 +499,9 @@ Solve := [].{
 	## the rest. A claim is what `find` and `prove` take, and a free variable
 	## declared with `Solve.bool` is one too.
 	Claim :: Term.{
+
+		## Preserve a Boolean expression when deriving the shape of a symbolic
+		## state or event.
 		encoder_for : SymbolicShape.Format -> (Claim, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
 		encoder_for = |_| |Claim.(term), out| Ok(out.append(Bit(term)))
 
@@ -708,6 +714,9 @@ Solve := [].{
 		successor : Uint, List(v), v -> Claim,
 	}
 
+	## Derive membership, equality and successor checks from a declaration.
+	## Check `valid` before using them. A declaration that transforms, duplicates
+	## or drops a free variable cannot describe a structural model domain.
 	domain : Vars(v) -> Domain(v) where [v.Symbolic]
 	domain = |Vars.(declare)| {
 		built = declare(symbolic)

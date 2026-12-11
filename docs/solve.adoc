@@ -390,13 +390,11 @@ report:
 ./arith-suite serve solve.sqlite
 ----
 
-Suite proof targets enable *automatic DRUP proof certification*
-(`certify: Auto`) by default: whenever a claim's formula fits within
-`Solve.auto_certify_max_clauses` (20,000 clauses), roc-star verifies the
-solver's UNSAT proof independently in Roc and records the proof step count in
-the report. Suite proof targets check structural premise paths by default
-(`vacuity: Check`). If the check cannot cover them all, the verdict is
-`Incomplete`.
+Suite proof targets use `certify: Auto`. The report records whether the
+checker verified a DRUP certificate and how many proof steps it checked.
+A formula can pass while the premise check remains incomplete. With the
+default `vacuity: Check`, inspect `Incomplete` results for paths the
+checker could not cover.
 
 To audit premises and minimal UNSAT cores, control DRUP certification, bind
 symbolic proofs to compiled Roc code, split large proofs into checked lemma

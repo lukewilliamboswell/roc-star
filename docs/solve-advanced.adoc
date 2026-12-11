@@ -22,9 +22,9 @@ for it.
 In boolean logic, `False => anything` is true. Suppose you tighten a guard and
 accidentally write `v.x.lt(5).both(v.x.gt(10)).implies(v.x.eq(99))`. Plain
 `Solve.prove` checks whether any assignment makes the implication false, finds
-none, and returns `Ok(Proved)` for a completely bogus conclusion.
+none, and returns `Ok(Proved)`. No input can satisfy both bounds.
 
-Three APIs guard against vacuous proofs:
+Choose a check based on how you wrote the claim.
 
 `Solve.prove_when` / `Solve.prove_when_target`:: Separate the precondition
 (`given`) from the conclusion (`claim`). The engine proves `given => claim`,
@@ -55,7 +55,7 @@ expect match Solve.prove_when({
     given: |v| v.x.lt(5).both(v.x.gt(10)),
     claim: |v| v.x.eq(99),
 }) {
-    Ok(Vacuous(_)) => Bool.True # caught before a false proof can ship
+    Ok(Vacuous(_)) => Bool.True
     _ => Bool.False
 }
 ----
@@ -121,7 +121,7 @@ Certification is controlled by `Solve.Certify`:
 `find_target`, `ask_target`, `prove_and_check*`, `lemmas_target`) and symbolic
 `Model` suite targets. Certifies automatically when the CNF stays within
 `Solve.auto_certify_max_clauses` (`20_000`) and, for post-hoc certification of
-unexpected UNSAT `find` / `ask` results, within
+UNSAT `find` / `ask` results and the winning k-induction step, within
 `Solve.auto_certify_max_conflicts` (`5_000`). If a claim exceeds an `Auto` cap,
 the suite emits an info note (`solve_auto_certify_skipped`) showing the count
 and how to force certification.

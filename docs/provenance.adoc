@@ -49,13 +49,15 @@ roc-blueprint's SBOM tool writes them through roc-automation's
 checks that file against `Blueprint.roc` and `Blueprint.lock`: every input of
 the environment is either a component or excluded with a reason. It lists
 every member of the archive by digest and binds the documents to the bundle's
-final bytes. The bundle contains the platform itself together with SQLite,
-libFuzzer, the Zig runtime, musl, and the LLVM runtime code in the native
-inputs; `rocsat` is declared as a runtime Roc package dependency (fetched by
-Roc when an application builds against the platform with `Solve`, rather than
-shipped inside the bundle), and Zig and the `llvm-objcopy` that removes the
-host's debug information are build dependencies. What the documents do not
-establish is stated as incomplete coverage, not left out.
+final bytes. The bundle contains the platform, SQLite, libFuzzer, the Zig
+runtime, musl and LLVM runtime code. Roc fetches the `rocsat` package
+when an application builds against the platform. The SBOM records it as
+a runtime dependency.
+
+Roc 0.1.0 creates the bundle, Zig compiles the host and `llvm-objcopy`
+removes debug information. The SBOM lists these as build dependencies.
+It identifies upstream sources at library level. The mapping to individual
+object files remains incomplete.
 
 The build pins the Zig release and the SHA-256 of the `libfuzzer-sys` source
 archive that `scripts/native-deps.json` names. Both targets are compiled against the headers Zig bundles; the

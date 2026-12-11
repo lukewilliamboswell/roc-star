@@ -11,11 +11,11 @@ automated test for bug fixes and significant new behavior, and update public
 examples or interface documentation when behavior changes. Follow
 [SECURITY.md](SECURITY.md) for suspected vulnerabilities.
 
-Build the manual and generated API reference locally with:
+Install Nix and the Blueprint version named in [Blueprint.roc](Blueprint.roc).
+Blueprint provides Roc 0.1.0 and the documentation renderer. Run the repository
+checks and build the manual and API reference with the same tools as CI.
 
 ```sh
+blueprint run check
 blueprint run docs
 ```
-
-Use the Blueprint release declared by the repository and a current Roc nightly
-as `roc`. Blueprint provisions the reviewed documentation renderer and tooling.
