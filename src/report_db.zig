@@ -890,7 +890,7 @@ test "v_assurance_summary summarizes all four disciplines and paired links in on
     try std.testing.expectEqual(@as(i64, 3), stmt.column(3).integer);
     try std.testing.expectEqual(@as(f64, 4.0), stmt.column(4).real);
     try std.testing.expectEqualStrings("arith_fuzz", stmt.column(5).text);
-    try std.testing.expectEqualStrings("3/3 proved · DRUP certified · vacuity witnessed · premises necessary · cross-checked · 4% budget", stmt.column(8).text);
+    try std.testing.expectEqualStrings("3/3 proved · DRUP certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget", stmt.column(8).text);
 
     // 2. Fuzz target
     try std.testing.expectEqual(.row, try stmt.step());

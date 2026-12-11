@@ -336,6 +336,33 @@ SuiteView := [].{
 			Err(_) => Decode.number(assurance, "paired_mutation_score_pct")
 		}
 		caution = [
+			if Decode.uint(assurance, "vacuous_claims") > 0 {
+				[{ label: "Vacuous", tone: "warn" }]
+			} else {
+				[]
+			},
+			if Decode.uint(assurance, "vacuity_incomplete_claims") > 0 or Decode.uint(assurance, "capped") > 0 {
+				[{ label: "Vacuity incomplete", tone: "warn" }]
+			} else {
+				[]
+			},
+			if Decode.uint(assurance, "necessity_skipped_claims") > 0 {
+				[{ label: "Necessity skipped", tone: "warn" }]
+			} else {
+				[]
+			},
+			if Decode.uint(assurance, "disabled_claims") > 0 {
+				[{ label: "Disabled premise", tone: "warn" }]
+			} else {
+				[]
+			},
+			if Decode.uint(assurance, "conditional_bridge") > 0 { [{ label: "Conditional bridge", tone: "warn" }] } else { [] },
+			if Decode.uint(assurance, "enumeration_limit") > 0 { [{ label: "Enumeration limit", tone: "warn" }] } else { [] },
+			if extent == "Conditional" {
+				[{ label: "Conditional", tone: "warn" }]
+			} else {
+				[]
+			},
 			if vac_ignored > 0 { [{ label: "Vacuity ignored", tone: "warn" }] } else { [] },
 			if max_budget >= 75.0 { [{ label: "Budget >=75%", tone: "warn" }] } else { [] },
 			if extent == "Bounded" { [{ label: "Bounded", tone: "warn" }] } else { [] },
@@ -347,17 +374,18 @@ SuiteView := [].{
 		positive = [
 			if certifiable > 0 and certified >= certifiable { [{ label: "DRUP", tone: "ok" }] } else { [] },
 			if extent == "Exhausted" { [{ label: "Exhausted", tone: "ok" }] } else { [] },
-			if (!paired_fuzz_id.is_empty() and ["verified", "improved", "passed_bounded"].contains(paired_fuzz_status)) or (kind == "fuzz" and !paired_spec_id.is_empty()) { [{ label: "Cross-checked", tone: "ok" }] } else { [] },
+			if !paired_fuzz_id.is_empty() and ["verified", "improved", "passed_bounded"].contains(paired_fuzz_status) { [{ label: "Paired fuzz passed", tone: "ok" }] } else { [] },
 			if (match mut_score { Ok(pct) => pct >= 100.0, Err(_) => False }) { [{ label: "Mutants 100%", tone: "ok" }] } else { [] },
 		].fold([], |acc, xs| acc.concat(xs))
 		neutral = [
+			if kind == "fuzz" and !paired_spec_id.is_empty() { [{ label: "Paired", tone: "" }] } else { [] },
 			if certifiable > 0 and certified < certifiable and (kind == "solve" or model_mode.starts_with("symbolic_")) { [{ label: "Uncertified", tone: "" }] } else { [] },
 			if dedup == "Exact" { [{ label: "Exact", tone: "" }] } else { [] },
 			if dedup == "KeyOnly" or dedup == "Key-only" { [{ label: "Key-only", tone: "" }] } else { [] },
 			if verify == "EveryStep" { [{ label: "EveryStep", tone: "" }] } else { [] },
 			if por == "active" { [{ label: "POR on", tone: "" }] } else { [] },
 		].fold([], |acc, xs| acc.concat(xs))
-		caution.concat(positive).concat(neutral).take_first(3)
+		if caution.len() >= 3 { caution } else { caution.concat(positive).concat(neutral).take_first(3) }
 	}
 
 	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str) -> Elem(ctx)

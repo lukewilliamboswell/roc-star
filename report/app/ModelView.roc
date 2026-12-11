@@ -222,12 +222,14 @@ ModelView := [].{
 				"Stuck" => "Deadlock candidate in inductive step · verify reachability from init"
 				"StepCrashes" | "InductiveCrashes" | "BaseCrashes" => "Transition crashes under symbolic assignment"
 				"WeakProgressWitness" => "Parameterized progress witness missed a valid step"
-				"VacuousAction" => "An action guard was unsatisfiable across reachable states"
+				"VacuousAction" => "An action guard was unsatisfiable under the model invariants"
 				"InvalidProof" => "DRUP proof certificate failed independent verification"
 				"Disagreement" => "Concrete evaluator disagreed with symbolic assignment"
 				"GaveUp" => "Symbolic solver reached its conflict budget"
 				_ => "${mode.replace_each("_", " ")} · ${verdict_}"
 			}
+		} else if verdict_ == "KeyCollision" {
+			"Different states shared a key. Review the equivalence or use the full state."
 		} else if verdict_ == "Unfulfilled" {
 			if cycle_start.is_empty() {
 				"Unfulfilled liveness · ${states} unique states · finite halting trace"
@@ -236,6 +238,7 @@ ModelView := [].{
 			}
 		} else {
 			match extent {
+				"Conditional" => "Search depends on reduction assumptions · review the verification notes"
 				"Exhausted" => "Exhausted · no open states · ${states} unique states"
 				"Bounded" => "Bounded at depth ${depth_lim} · ${states} unique states · the search made no claim beyond this depth"
 				_ => verdict_
@@ -285,7 +288,9 @@ ModelView := [].{
 		verify = pick(Decode.text(run, "verify_mode"), Decode.text(assurance, "verify_mode"))
 		por = pick(Decode.text(run, "por_mode"), Decode.text(assurance, "por_mode"))
 		por_why = pick(Decode.text(run, "por_disabled_reason"), Decode.text(assurance, "por_disabled_reason"))
-		cov_items = if extent == "Exhausted" {
+		cov_items = if extent == "Conditional" or Decode.uint(assurance, "assumed_symmetry") > 0 {
+			[{ label: "Coverage", value: "Conditional", tone: Caution }]
+		} else if extent == "Exhausted" {
 			[{ label: "Coverage", value: "Exhausted", tone: Good }]
 		} else if extent == "Bounded" {
 			[{ label: "Coverage", value: "Bounded", tone: Caution }]
@@ -326,8 +331,10 @@ ModelView := [].{
 		} else {
 			[{ label: "Verify", value: verify, tone: Neutral }]
 		}
-		por_items = if por == "active" {
-			[{ label: "POR", value: "Active", tone: Neutral }]
+		por_items = if Decode.uint(assurance, "validated_por") > 0 {
+			[{ label: "POR", value: "Validated", tone: Good }]
+		} else if por == "active" {
+			[{ label: "POR", value: "Conditional", tone: Caution }]
 		} else if por == "auto_disabled" or (!por_why.is_empty() and por != "active") {
 			val = if por_why.is_empty() { "Auto-disabled" } else { "Auto-disabled (${por_why})" }
 			[{ label: "POR", value: val, tone: Caution }]

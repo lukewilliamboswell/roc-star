@@ -200,13 +200,22 @@ Inspect attempted, accepted, and rejected execution counts to confirm the
 property exercised useful inputs, because a campaign that rejects every input
 provides no passing evidence.
 
-`Model.Options` defaults to `verify: EveryStep`, checking state rules on every
-transition so a custom `key` cannot silently mask broken states. CI treats
-unreached goals (`inconclusive`), zero accepted inputs, vacuous implications
-(`Solve.prove_target`, `Solve.prove_when_target`), `UnreferencedSymbolic`
-mismatches (`Solve.prove_and_check*`), `VacuousAction` in symbolic models,
-`PorUnsound` in partial-order reduction, and surviving mutants
-(`Model.mutants_target`, `Fuzz.mutants_target`) as verification failures rather
-than silent passes. Combining `Solve` proofs and `Model` searches with concrete
-fuzzing, runtime observations, and `Bench` workloads on the same sub-system
-checks both the specification and the compiled executable.
+Check each claim in `solve_claims` before relying on a group result.
+`v_assurance_summary` counts witnessed, vacuous, disabled and incomplete
+checks separately. A skipped necessity check leaves the usefulness of the
+whole `given` unresolved. A conditional bridge covers related pairs only.
+A listed assignment is one solution, and reaching the enumeration limit
+leaves open whether more exist. DRUP checks the submitted refutation.
+Use concrete replay and independent comparisons to check its connection
+to the program.
+
+For a finite reference run, use whole states, exact equality, `EveryStep`
+and no reduction. Check for `Exhausted` and inspect each goal and fairness
+condition. `EveryStep` alone cannot recover successors lost when two states
+are merged. Investigate `KeyCollision` and `PorUnsound` before trusting a
+reduced search. Review any `Conditional` result against the reference run
+and the assumptions recorded in the report.
+
+Read `mutant_results` alongside the mutation score. A bounded miss can
+disappear at a greater depth. A timeout leaves the result unknown, and an
+invalid reduction calls for a fresh search. None establishes a kill.

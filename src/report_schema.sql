@@ -862,7 +862,7 @@ SELECT CASE t.status
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind = 'solve' AND (
                EXISTS (
-                   SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict = 'GaveUp'
+                   SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND (s.verdict IN ('GaveUp','Incomplete') OR s.necessity_status = 'budget_skipped')
                ) OR EXISTS (
                    SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('solve_vacuity_check_capped', 'solve_necessity_check_gave_up')
                ) OR EXISTS (
@@ -875,12 +875,18 @@ SELECT CASE t.status
                SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'solve_certify_budget_exceeded'
            ) THEN 'artifact_or_environment_drift'
            WHEN t.kind = 'solve' THEN 'code_defect'
+           WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
+               SELECT 1 FROM mutant_results r WHERE r.target_id = t.target_id AND r.outcome = 'InvalidReduction'
+           ) THEN 'spec_or_invariant_defect'
+           WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
+               SELECT 1 FROM mutant_results r WHERE r.target_id = t.target_id AND r.outcome IN ('TimedOut','BoundedMiss')
+           ) THEN 'resource_or_horizon_ceiling'
            WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND t.status = 'finding' THEN 'spec_or_invariant_defect'
            WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
                SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'fuzz_build_required_for_mutant_exploration'
            ) THEN 'artifact_or_environment_drift'
            WHEN t.kind = 'model_explore' AND EXISTS (
-               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict IN ('Broken', 'Stuck', 'WeakProgressWitness', 'VacuousAction', 'PorUnsound')
+               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict IN ('Broken', 'Stuck', 'WeakProgressWitness', 'VacuousAction', 'PorUnsound', 'KeyCollision')
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' AND EXISTS (
                SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict = 'GaveUp'
@@ -971,13 +977,27 @@ WITH base AS (
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.verdict = 'Proved') AS proved_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.query_kind IN ('prove', 'prove_when')) AS prove_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict IN ('Proved', 'Found', 'Listed') OR (c.verdict = 'None' AND coalesce(c.expect_mode, '') <> 'Satisfiable')) AND c.vacuous = 0) AS ok_claims,
-           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.certified = 1) AS certified_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.certified = 1 AND c.verdict IN ('Proved','None') AND c.vacuous = 0) AS certified_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.certify_requested = 1) AS certify_requested_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.vacuity_status IN ('checked_witnessed', 'checked_sat')) AS vacuity_checked_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.vacuity_status = 'ignored') AS vacuity_ignored_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.vacuous = 1 OR c.verdict = 'Vacuous' OR c.vacuity_status = 'vacuous')) AS vacuous_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict = 'Disabled' OR c.vacuity_status = 'skipped_literal_false')) AS disabled_claims,
-           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.necessity_status IN ('necessary', 'redundant', 'budget_skipped')) AS necessity_checked_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict = 'Incomplete' OR c.vacuity_status = 'incomplete')) AS vacuity_incomplete_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.necessity_status = 'budget_skipped') AS necessity_skipped_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.necessity_status = 'necessary') AS necessary_claims,
+           (EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'solve_vacuity_check_capped')
+             OR EXISTS (SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'solve_vacuity_check_capped')) AS capped,
+           (EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'solve_conditional_bridge')
+             OR EXISTS (SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'solve_conditional_bridge')) AS conditional_bridge,
+           (EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'solve_enumeration_limit')
+             OR EXISTS (SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'solve_enumeration_limit')) AS enumeration_limit,
+           EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'symmetry_assumed') AS assumed_symmetry,
+           EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'por_validated') AS validated_por,
+           (SELECT count(*) FROM mutant_results r WHERE r.target_id = t.target_id AND r.outcome = 'TimedOut') AS timeouts,
+           (SELECT count(*) FROM mutant_results r WHERE r.target_id = t.target_id AND r.outcome = 'InvalidReduction') AS invalid_reductions,
+           (SELECT count(*) FROM mutant_results r WHERE r.target_id = t.target_id AND r.outcome = 'BoundedMiss') AS bounded_misses,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.necessity_status IN ('necessary', 'redundant')) AS necessity_checked_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.necessity_status = 'redundant' OR (c.dropped_hypotheses_json IS NOT NULL AND c.dropped_hypotheses_json NOT IN ('[]', 'null', '')))) AS redundant_hypotheses_claims,
            (SELECT MAX(ROUND(100.0 * c.conflicts / NULLIF(CAST(c.conflict_budget AS REAL), 0), 1)) FROM solve_claims c WHERE c.target_id = t.target_id AND c.conflicts IS NOT NULL) AS max_budget_pct,
            CASE WHEN t.kind = 'model_explore' THEN m.mode ELSE NULL END AS model_mode,
@@ -1108,6 +1128,19 @@ SELECT j.target_id,
        j.vacuity_checked_claims,
        j.vacuity_ignored_claims,
        j.necessity_checked_claims,
+       j.necessity_skipped_claims,
+       j.necessary_claims,
+       j.vacuous_claims,
+       j.disabled_claims,
+       j.vacuity_incomplete_claims,
+       j.capped,
+       j.conditional_bridge,
+       j.enumeration_limit,
+       j.assumed_symmetry,
+       j.validated_por,
+       j.timeouts,
+       j.invalid_reductions,
+       j.bounded_misses,
        j.redundant_hypotheses_claims,
        j.max_budget_pct,
        j.model_mode,
@@ -1160,21 +1193,28 @@ SELECT j.target_id,
                                WHEN j.certifiable_claims > 0 THEN ' · uncertified'
                                ELSE ''
                            END ||
+                           CASE WHEN j.conditional_bridge THEN ' · conditional bridge' ELSE '' END ||
+                           CASE WHEN j.enumeration_limit THEN ' · enumeration limit reached' ELSE '' END ||
+                           CASE WHEN j.vacuous_claims > 0 THEN ' · vacuous' ELSE '' END ||
+                           CASE WHEN j.disabled_claims > 0 THEN ' · disabled premise' ELSE '' END ||
+                           CASE WHEN j.vacuity_incomplete_claims > 0 OR j.capped THEN ' · vacuity incomplete' ELSE '' END ||
+                           CASE WHEN j.vacuity_ignored_claims > 0 THEN ' · vacuity ignored' ELSE '' END ||
                            CASE
-                               WHEN j.vacuity_ignored_claims > 0 THEN ' · vacuity ignored'
-                               WHEN j.vacuity_checked_claims > 0 THEN ' · vacuity witnessed'
-                               WHEN j.vacuous_claims > 0 THEN ' · vacuous'
-                               WHEN j.disabled_claims > 0 THEN ' · disabled premise'
+                               WHEN j.capped THEN ''
+                               WHEN j.vacuity_checked_claims = j.claim_count AND j.claim_count > 0 THEN ' · vacuity witnessed'
+                               WHEN j.vacuity_checked_claims > 0 THEN ' · vacuity checked ' || j.vacuity_checked_claims || '/' || j.claim_count
+                               ELSE ''
+                           END ||
+                           CASE WHEN j.necessity_skipped_claims > 0 THEN ' · necessity budget skipped' ELSE '' END ||
+                           CASE WHEN j.redundant_hypotheses_claims > 0 OR j.has_redundant_note = 1 THEN ' · redundant premise' ELSE '' END ||
+                           CASE
+                               WHEN j.necessary_claims = j.claim_count AND j.claim_count > 0 THEN ' · premises necessary'
+                               WHEN j.necessary_claims > 0 THEN ' · premises necessary ' || j.necessary_claims || '/' || j.claim_count
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.redundant_hypotheses_claims > 0 OR j.has_redundant_note = 1 THEN ' · redundant premise'
-                               WHEN j.necessity_checked_claims > 0 THEN ' · premises necessary'
-                               ELSE ''
-                           END ||
-                           CASE
-                               WHEN j.paired_fuzz_id IS NOT NULL AND j.paired_fuzz_status IN ('verified', 'improved', 'passed_bounded') THEN ' · cross-checked'
-                               WHEN j.paired_fuzz_id IS NOT NULL THEN ' · cross-check ' || coalesce(j.paired_fuzz_status, 'paired')
+                               WHEN j.paired_fuzz_id IS NOT NULL AND j.paired_fuzz_status IN ('verified', 'improved', 'passed_bounded') THEN ' · paired fuzz passed'
+                               WHEN j.paired_fuzz_id IS NOT NULL THEN ' · paired fuzz ' || coalesce(j.paired_fuzz_status, 'paired')
                                ELSE ''
                            END ||
                            CASE
@@ -1196,10 +1236,13 @@ SELECT j.target_id,
                                WHEN j.model_mode LIKE 'symbolic_%' AND j.certifiable_claims > 0 THEN ' · uncertified'
                                ELSE ''
                            END ||
+                           CASE WHEN j.assumed_symmetry THEN ' · assumed symmetry' ELSE '' END ||
+                           CASE WHEN j.bounded_reason IS NOT NULL AND j.bounded_reason <> '' THEN ' · limit ' || j.bounded_reason ELSE '' END ||
                            CASE WHEN j.dedup_mode IS NOT NULL AND j.dedup_mode <> '' THEN ' · ' || j.dedup_mode ELSE '' END ||
                            CASE WHEN j.verify_mode IS NOT NULL AND j.verify_mode <> '' THEN ' · ' || j.verify_mode ELSE '' END ||
                            CASE
-                               WHEN j.por_mode = 'active' THEN ' · POR active'
+                               WHEN j.validated_por THEN ' · POR validated'
+                               WHEN j.por_mode = 'active' THEN ' · POR conditional'
                                WHEN j.por_mode = 'auto_disabled' THEN ' · POR auto-disabled'
                                ELSE ''
                            END ||
@@ -1217,7 +1260,7 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.paired_mutation_score_pct IS NOT NULL THEN ' · mutants ' || CAST(ROUND(j.paired_mutation_score_pct, 0) AS INTEGER) || '%'
+                               WHEN j.paired_mutation_score_pct IS NOT NULL THEN ' · mutants ' || CAST(j.paired_mutation_score_pct AS INTEGER) || '%'
                                ELSE ''
                            END ||
                            CASE
@@ -1243,15 +1286,18 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.paired_mutation_score_pct IS NOT NULL THEN ' · mutants ' || CAST(ROUND(j.paired_mutation_score_pct, 0) AS INTEGER) || '%'
+                               WHEN j.paired_mutation_score_pct IS NOT NULL THEN ' · mutants ' || CAST(j.paired_mutation_score_pct AS INTEGER) || '%'
                                ELSE ''
                            END
                        WHEN j.kind IN ('model_mutants', 'fuzz_mutants') THEN
                            CASE
                                WHEN j.total_mutants IS NOT NULL THEN
                                    ' · ' || j.killed_mutants || '/' || j.total_mutants || ' killed' ||
-                                   CASE WHEN j.mutation_score_pct IS NOT NULL THEN ' (' || CAST(ROUND(j.mutation_score_pct, 0) AS INTEGER) || '%)' ELSE '' END ||
-                                   CASE WHEN j.survived_mutants > 0 THEN ' · ' || j.survived_mutants || ' survived' ELSE '' END
+                                   CASE WHEN j.mutation_score_pct IS NOT NULL THEN ' (' || CAST(j.mutation_score_pct AS INTEGER) || '%)' ELSE '' END ||
+                                   CASE WHEN j.survived_mutants > 0 THEN ' · ' || j.survived_mutants || ' survived' ELSE '' END ||
+                                   CASE WHEN j.timeouts > 0 THEN ' · ' || j.timeouts || ' timed out' ELSE '' END ||
+                                   CASE WHEN j.invalid_reductions > 0 THEN ' · ' || j.invalid_reductions || ' invalid reductions' ELSE '' END ||
+                                   CASE WHEN j.bounded_misses > 0 THEN ' · ' || j.bounded_misses || ' bounded misses' ELSE '' END
                                ELSE ''
                            END
                        ELSE ''

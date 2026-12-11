@@ -299,7 +299,7 @@ SolveView := [].{
 				"Vacuous" => 4
 				"InvalidProof" => 4
 				"Disagreement" => 4
-				"GaveUp" => 3
+				"GaveUp" | "Incomplete" => 3
 				_ => 2
 			}
 			{
@@ -381,7 +381,17 @@ SolveView := [].{
 			"InvalidProof" => "The DRUP proof certificate failed independent verification. Treat this result as a solver defect."
 			"Disagreement" => "The concrete evaluator rejected the solver’s model. Treat this result as a tool defect."
 			"Problem" => "The solver could not construct this query."
-			_ => "The solver found a concrete assignment."
+			"Incomplete" => "Some premise paths could not be checked. Review the recorded limits."
+			"Listed" => {
+				detail = Decode.object_text(Decode.text(r, "diagnostic_json"))
+				match Decode.text(detail, "exhausted") {
+					"true" => "Enumeration exhausted the satisfying assignments."
+					"false" => "Enumeration reached the assignment limit. More solutions may exist."
+					_ => "Enumeration returned assignments within the requested limit."
+				}
+			}
+			"Found" => "The solver found a concrete assignment."
+			_ => "No recognized solver verdict."
 		}
 	}
 
@@ -417,7 +427,7 @@ SolveView := [].{
 				{ label: "Certification", value: "Uncertified", tone: Neutral }
 			}
 		} else {
-			total = Decode.uint(assurance, "claim_count")
+			total = Decode.uint(assurance, "certifiable_claims")
 			cert = Decode.uint(assurance, "certified_claims")
 			if total > 0 and cert == total {
 				{ label: "Certification", value: "DRUP", tone: Good }
@@ -425,23 +435,21 @@ SolveView := [].{
 				{ label: "Certification", value: "Uncertified", tone: Neutral }
 			}
 		}
-		vac_item = match Decode.text(claim, "vacuity_status") {
+		vac_item = if Decode.text(claim, "verdict") == "Vacuous" or Decode.text(claim, "vacuous") == "1" {
+			{ label: "Vacuity", value: "Vacuous", tone: Problem }
+		} else if Decode.text(claim, "verdict") == "Incomplete" or Decode.text(claim, "vacuity_status") == "incomplete" or (Decode.uint(assurance, "capped") > 0 and Decode.uint(assurance, "vacuity_incomplete_claims") == 0) {
+			{ label: "Vacuity", value: "Incomplete", tone: Caution }
+		} else match Decode.text(claim, "vacuity_status") {
 			"checked_witnessed" => { label: "Vacuity", value: "Witnessed", tone: Good }
 			"checked_sat" => { label: "Vacuity", value: "Checked", tone: Good }
 			"ignored" => { label: "Vacuity", value: "Ignored", tone: Caution }
 			"vacuous" => { label: "Vacuity", value: "Vacuous", tone: Problem }
 			"skipped_literal_false" => { label: "Vacuity", value: "Disabled", tone: Caution }
 			"not_applicable" => { label: "Vacuity", value: "N/A", tone: Neutral }
-			_ => if Decode.text(claim, "vacuous") == "1" or Decode.text(claim, "verdict") == "Vacuous" {
-				{ label: "Vacuity", value: "Vacuous", tone: Problem }
-			} else if Decode.text(claim, "verdict") == "Disabled" {
+			_ => if Decode.text(claim, "verdict") == "Disabled" {
 				{ label: "Vacuity", value: "Disabled", tone: Caution }
-			} else if Decode.uint(assurance, "vacuity_ignored_claims") > 0 {
-				{ label: "Vacuity", value: "Ignored", tone: Caution }
-			} else if Decode.uint(assurance, "vacuity_checked_claims") > 0 {
-				{ label: "Vacuity", value: "Witnessed", tone: Good }
 			} else {
-				{ label: "Vacuity", value: "—", tone: Neutral }
+				{ label: "Vacuity", value: "Unknown", tone: Neutral }
 			}
 		}
 		dropped = Decode.text(claim, "dropped_hypotheses_json")
@@ -450,11 +458,8 @@ SolveView := [].{
 			"necessary" => { label: "Necessity", value: "Necessary", tone: Good }
 			"redundant" => { label: "Necessity", value: "Redundant", tone: Caution }
 			"budget_skipped" => { label: "Necessity", value: "Budget skipped", tone: Caution }
-			"not_checked" => if has_dropped { { label: "Necessity", value: "Redundant", tone: Caution } } else { { label: "Necessity", value: "Not checked", tone: Neutral } }
-			_ => if has_dropped or Decode.uint(assurance, "redundant_hypotheses_claims") > 0 {
+			_ => if has_dropped {
 				{ label: "Necessity", value: "Redundant", tone: Caution }
-			} else if Decode.uint(assurance, "necessity_checked_claims") > 0 {
-				{ label: "Necessity", value: "Necessary", tone: Good }
 			} else {
 				{ label: "Necessity", value: "Not checked", tone: Neutral }
 			}
@@ -682,6 +687,23 @@ SolveView := [].{
 			expanded = if expand_ids.contains(id) or depth < 2 { " open" } else { "" }
 			"<li><details${expanded}><summary>${label}</summary><ul>${Str.join_with(children.map(|r| SolveView.expression(r, groups, expand_ids, depth + 1)), "")}</ul></details></li>"
 		}
+	}
+
+	expect {
+		limited = [("verdict", "Listed"), ("diagnostic_json", "{\"exhausted\":false}")]
+		full = [("verdict", "Listed"), ("diagnostic_json", "{\"exhausted\":true}")]
+		SolveView.verdict(limited).contains("limit") and SolveView.verdict(full).contains("exhausted")
+	}
+
+	# A sibling result cannot supply evidence for the selected claim.
+	expect {
+		group = [("vacuity_checked_claims", "1"), ("necessity_checked_claims", "1")]
+		missing = SolveView.evidence_items([("verdict", "Proved")], group)
+		partial = SolveView.evidence_items([("verdict", "Incomplete"), ("necessity_status", "budget_skipped")], group)
+		witnessed = SolveView.evidence_items([("vacuity_status", "checked_witnessed")], [("capped", "1"), ("vacuity_incomplete_claims", "1")])
+		witnessed.any(|i| i.value == "Witnessed")
+			and missing.map(|i| i.value) == ["Uncertified", "Unknown", "Not checked", "—"]
+			and partial.map(|i| i.value) == ["Uncertified", "Incomplete", "Budget skipped", "—"]
 	}
 
 	expect SolveView.hex(0, 32) == "0x00000000"

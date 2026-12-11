@@ -8,7 +8,7 @@
     (expect-visible (text "DRUP · 180 steps"))
     (expect-visible (text "Exact"))
     (expect-visible (text "EveryStep"))
-    (expect-visible (text "Active"))
+    (expect-visible (text "Conditional"))
     (expect-visible (text "1/2 · 1 dead event"))
     (expect-visible (text "Fuzz: LedgerFuzz"))
     (expect-visible (text "Mutants: LedgerMutants · 100%"))

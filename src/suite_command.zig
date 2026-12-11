@@ -2078,6 +2078,10 @@ const AssuranceRow = struct {
     vacuity_checked_claims: i64 = 0,
     vacuity_ignored_claims: i64 = 0,
     necessity_checked_claims: i64 = 0,
+    necessity_skipped_claims: usize = 0,
+    vacuity_incomplete_claims: usize = 0,
+    vacuous_claims: usize = 0,
+    disabled_claims: usize = 0,
     redundant_hypotheses_claims: i64 = 0,
     max_budget_pct: ?f64 = null,
     model_mode: ?[]const u8 = null,
@@ -2675,6 +2679,20 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
         }
     }
 
+    // Derive the extra counters from per-claim evidence so older /2 reports
+    // can still be opened without querying newly added view columns.
+    if (t.assurance) |*summary| {
+        summary.necessity_checked_claims = 0;
+        for (t.solve_claims) |c| {
+            const nec = c.necessity_status orelse "";
+            const vac = c.vacuity_status orelse "";
+            if (std.mem.eql(u8, nec, "necessary") or std.mem.eql(u8, nec, "redundant")) summary.necessity_checked_claims += 1;
+            if (std.mem.eql(u8, nec, "budget_skipped")) summary.necessity_skipped_claims += 1;
+            if (std.mem.eql(u8, vac, "incomplete") or std.mem.eql(u8, c.verdict, "Incomplete")) summary.vacuity_incomplete_claims += 1;
+            if (c.vacuous or std.mem.eql(u8, vac, "vacuous") or std.mem.eql(u8, c.verdict, "Vacuous")) summary.vacuous_claims += 1;
+            if (std.mem.eql(u8, vac, "skipped_literal_false") or std.mem.eql(u8, c.verdict, "Disabled")) summary.disabled_claims += 1;
+        }
+    }
     try classifyTarget(a, &t);
     return t;
 }
@@ -2723,7 +2741,7 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             if (std.mem.eql(u8, c.verdict, "Disagreement") or std.mem.eql(u8, c.verdict, "InvalidProof")) has_platform = true;
             if (c.vacuous or std.mem.eql(u8, c.verdict, "Vacuous") or std.mem.eql(u8, c.verdict, "Problem") or std.mem.eql(u8, c.verdict, "Disabled") or
                 (std.mem.eql(u8, c.verdict, "None") and std.mem.eql(u8, c.expect_mode orelse "", "Satisfiable"))) has_spec = true;
-            if (std.mem.eql(u8, c.verdict, "GaveUp")) has_gave_up = true;
+            if (std.mem.eql(u8, c.verdict, "GaveUp") or std.mem.eql(u8, c.verdict, "Incomplete") or std.mem.eql(u8, c.necessity_status orelse "", "budget_skipped")) has_gave_up = true;
         }
         if (caveatHasCode(caveats.items, "solve_redundant_given") or
             caveatHasCode(caveats.items, "solve_disabled_by_truth_false") or
@@ -2751,6 +2769,15 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
     }
 
     if (std.mem.eql(u8, t.kind, "model_mutants") or std.mem.eql(u8, t.kind, "fuzz_mutants")) {
+        // A broken reduction invalidates the result even if another worker timed out.
+        for ([_][]const u8{ "InvalidReduction", "TimedOut", "BoundedMiss" }) |outcome| {
+            for (t.mutant_results) |r| {
+                if (!std.mem.eql(u8, r.outcome, outcome)) continue;
+                t.failure_mode = outcome;
+                t.repair_class = if (std.mem.eql(u8, outcome, "InvalidReduction")) "spec_or_invariant_defect" else "resource_or_horizon_ceiling";
+                return;
+            }
+        }
         const survived = if (t.mutant_summary) |ms| ms.survived_mutants > 0 else std.mem.eql(u8, t.status, "finding");
         t.failure_mode = if (t.mutant_summary) |ms| (if (!ms.baseline_ok) "baseline_failed" else if (ms.survived_mutants > 0) "survived_mutants" else t.status) else t.status;
         t.repair_class = if (survived or std.mem.eql(u8, t.status, "finding") or std.mem.eql(u8, t.status, "inconclusive"))
@@ -2772,7 +2799,7 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
         }
         if (has_platform) {
             t.repair_class = "platform_defect";
-        } else if (std.mem.eql(u8, mv, "Broken") or std.mem.eql(u8, mv, "Stuck") or std.mem.eql(u8, mv, "WeakProgressWitness") or std.mem.eql(u8, mv, "VacuousAction") or std.mem.eql(u8, mv, "PorUnsound")) {
+        } else if (std.mem.eql(u8, mv, "Broken") or std.mem.eql(u8, mv, "Stuck") or std.mem.eql(u8, mv, "WeakProgressWitness") or std.mem.eql(u8, mv, "VacuousAction") or std.mem.eql(u8, mv, "PorUnsound") or std.mem.eql(u8, mv, "KeyCollision")) {
             t.repair_class = "spec_or_invariant_defect";
         } else if (std.mem.eql(u8, t.status, "inconclusive") and std.mem.eql(u8, mv, "GaveUp")) {
             t.repair_class = "resource_or_horizon_ceiling";
@@ -3075,9 +3102,7 @@ fn renderMutantFindings(doc: *agent.Doc, ms_opt: ?MutantSummaryRow, rows: []cons
     }
     var killed_preview: usize = 0;
     for (rows) |r| {
-        const survived = std.mem.eql(u8, r.outcome, "Survived");
-        const err_or_inc = std.mem.eql(u8, r.outcome, "Error") or std.mem.eql(u8, r.outcome, "Inconclusive");
-        if (survived or err_or_inc) {
+        if (!std.mem.eql(u8, r.outcome, "Killed") and !std.mem.eql(u8, r.outcome, "KilledByCrash")) {
             doc.p("- mutant #{d} `{s}`: **{s}** (phase={s})", .{ r.slot, r.name, r.outcome, r.phase orelse "?" });
             if (r.error_message) |em| doc.p(" — {s}", .{agent.cut(em, 160)});
             doc.raw("\n");
@@ -3178,6 +3203,9 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     var uncertified_claims: usize = 0;
     var uncertified_targets: usize = 0;
     var vacuity_ignored_claims: usize = 0;
+    var necessity_skipped_claims: usize = 0;
+    var vacuity_incomplete_claims: usize = 0;
+    var conditional_models: usize = 0;
     var standalone_solve_targets: usize = 0;
     var fingerprint128_models: usize = 0;
     var new_states_models: usize = 0;
@@ -3199,6 +3227,13 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
             if (!caveatHasCode(trust_codes.items, cc)) try trust_codes.append(a, cc);
         }
 
+        for (t.solve_claims) |c| {
+            if (std.mem.eql(u8, c.necessity_status orelse "", "budget_skipped")) necessity_skipped_claims += 1;
+            if (std.mem.eql(u8, c.vacuity_status orelse "", "incomplete") or std.mem.eql(u8, c.verdict, "Incomplete")) vacuity_incomplete_claims += 1;
+        }
+        if (t.model_run) |mr| if (std.mem.eql(u8, mr.extent orelse "", "Conditional")) {
+            conditional_models += 1;
+        };
         if (t.assurance) |as| {
             if (as.certifiable_claims > as.certified_claims) {
                 uncertified_claims += @intCast(as.certifiable_claims - as.certified_claims);
@@ -3280,6 +3315,9 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
                 .uncertified_claims = uncertified_claims,
                 .uncertified_targets = uncertified_targets,
                 .vacuity_ignored_claims = vacuity_ignored_claims,
+                .necessity_skipped_claims = necessity_skipped_claims,
+                .vacuity_incomplete_claims = vacuity_incomplete_claims,
+                .conditional_models = conditional_models,
                 .standalone_solve_targets = standalone_solve_targets,
                 .fingerprint128_models = fingerprint128_models,
                 .new_states_models = new_states_models,
@@ -3443,6 +3481,18 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     if (vacuity_ignored_claims > 0) {
         any_limit = true;
         doc.p("- {d} claim(s) ran with `vacuity: Ignore`: premise satisfiability was not checked\n", .{vacuity_ignored_claims});
+    }
+    if (necessity_skipped_claims > 0) {
+        any_limit = true;
+        doc.p("- {d} claim(s) skipped premise necessity after reaching the conflict budget\n", .{necessity_skipped_claims});
+    }
+    if (vacuity_incomplete_claims > 0) {
+        any_limit = true;
+        doc.p("- {d} claim(s) have incomplete premise checks\n", .{vacuity_incomplete_claims});
+    }
+    if (conditional_models > 0) {
+        any_limit = true;
+        doc.p("- {d} search(es) depend on reduction assumptions. Inspect the key, fingerprint and independence notes.\n", .{conditional_models});
     }
     if (standalone_solve_targets > 0) {
         any_limit = true;
@@ -3879,7 +3929,7 @@ test "parse accepts --certify and report enriches Passed, Limits, JSON assurance
 
     const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
     // Passed line uses evidence_summary rather than bare ": verified".
-    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): 1/1 proved · DRUP certified · vacuity witnessed · premises necessary · cross-checked · 4% budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): 1/1 proved · DRUP certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): verified\n") == null);
     // Limits includes uncertified, vacuity: Ignore, standalone, Fingerprint128, and NewStates counts.
     try std.testing.expect(std.mem.indexOf(u8, md, "uncertified claim(s)") != null);
@@ -3907,4 +3957,54 @@ test "parse accepts --certify and report enriches Passed, Limits, JSON assurance
     const footer = try renderInteractiveFooter(a, ro);
     try std.testing.expect(std.mem.indexOf(u8, footer, "[verified] solve checked_solve: 1/1 proved · DRUP certified") != null);
     try std.testing.expect(std.mem.indexOf(u8, footer, "[verified/caveat] solve redundant_solve:") != null);
+}
+
+test "Skipped, mixed and incomplete evidence remains visible in SQL, footer, Markdown and JSON" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try testSuiteDbPath(dir, "limits.sqlite");
+    defer std.testing.allocator.free(path);
+    {
+        var writer = try db.Database.create(path);
+        defer writer.close();
+        try writer.exec(
+            \\UPDATE run_meta SET status='completed', executable='./suite', instrumented=1 WHERE id=1;
+            \\INSERT INTO targets(target_id,seq_order,name,kind,status,trust_level) VALUES
+            \\ (1,1,'budget','solve','verified','caveat'),(2,2,'mixed','solve','finding','caveat'),
+            \\ (3,3,'partial','solve','inconclusive','caveat'),(4,4,'reduced','model_explore','inconclusive','caveat'),
+            \\ (5,5,'mutants','model_mutants','error','degraded');
+            \\INSERT INTO solve_claims(target_id,name,query_kind,verdict,conflict_budget,vacuous,vacuity_status,necessity_status) VALUES
+            \\ (1,'hard','prove_when','Proved',15,0,'checked_witnessed','budget_skipped'),
+            \\ (2,'one','prove_when','Proved',10,0,'checked_witnessed','not_checked'),
+            \\ (2,'two','prove_when','Vacuous',10,1,'vacuous','not_checked'),
+            \\ (3,'cap','prove','Incomplete',10,0,'incomplete','not_checked');
+            \\INSERT INTO worker_notes(target_id,code,message) VALUES (1,'solve_enumeration_limit','limit');
+            \\INSERT INTO notes(target_id,severity,code,message) VALUES (2,'caveat','solve_conditional_bridge','conditional');
+            \\INSERT INTO model_runs(target_id,mode,verdict,extent) VALUES (4,'bfs_search','Holds','Conditional');
+            \\INSERT INTO mutant_summaries(target_id,mode,baseline_ok,total_mutants,killed_mutants,survived_mutants)
+            \\ VALUES (5,'model_mutants',1,3,0,0);
+            \\INSERT INTO mutant_results(target_id,slot,name,outcome) VALUES
+            \\ (5,1,'slow','TimedOut'),(5,2,'bad','InvalidReduction'),(5,3,'late','BoundedMiss');
+        );
+        try writer.finish();
+    }
+    var ro = try db.Database.openReadOnly(path);
+    defer ro.close();
+    const footer = try renderInteractiveFooter(a, ro);
+    for ([_][]const u8{ "necessity budget skipped", "vacuous · vacuity checked 1/2", "vacuity incomplete", "Conditional", "1 timed out", "1 invalid reductions", "1 bounded misses", "conditional bridge", "enumeration limit reached" }) |label| {
+        try std.testing.expect(std.mem.indexOf(u8, footer, label) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, footer, "premises necessary") == null);
+    const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
+    try std.testing.expect(std.mem.indexOf(u8, md, "skipped premise necessity") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "incomplete premise checks") != null);
+    const json = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .json });
+    const data = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const summary = data.object.get("assurance").?.object;
+    for ([_][]const u8{ "necessity_skipped_claims", "vacuity_incomplete_claims", "conditional_models" }) |key| {
+        try std.testing.expectEqual(@as(i64, 1), summary.get(key).?.integer);
+    }
 }
