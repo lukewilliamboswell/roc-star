@@ -42,8 +42,11 @@ main! = |data| {
 		},
 	)
 
-	# The same inserts with a second reference held across them.
-	base = Dict.with_capacity(n)
+	# The same inserts with a second reference held across them. Seed `base`
+	# with one runtime-dependent entry so `alias` owns a non-empty backing store
+	# whose contents must stay live across the measured region (reading only
+	# `Dict.len(alias)` lets the compiler drop the backing buffer early).
+	base = Dict.with_capacity(n + 1) |> Dict.insert(n, n)
 	alias = base
 	# An empty input inserts nothing, so there is nothing to copy.
 	shared = Star.expect_allocs_at_least!(
@@ -60,11 +63,13 @@ main! = |data| {
 	)
 
 	# Use every dict after the measured regions so none can be optimised away,
-	# and so the alias is genuinely still live across the inserts above.
-	if Dict.len(unique) != n or Dict.len(shared) != n {
+	# and read `alias`'s backing store through a key computed from `shared` so
+	# the lookup cannot be hoisted ahead of the inserts above.
+	if Dict.len(unique) != n or Dict.len(shared) != n + 1 {
 		crash "a dict did not contain every inserted key"
 	}
-	if Dict.len(alias) != 0 {
+	sentinel = Dict.len(shared) - 1
+	if Dict.len(alias) != 1 or Dict.get(alias, sentinel) != Ok(n) or (n > 0 and Dict.contains(alias, 0)) {
 		crash "the retained alias observed the inserts made through its copy"
 	}
 
