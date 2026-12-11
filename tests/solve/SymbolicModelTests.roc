@@ -546,7 +546,7 @@ expect {
 
 	mul_machine = {
 		vars: { a: Solve.uint(10), b: Solve.uint(10) }.Solve,
-		init: { a: Solve.Uint.from_u16(0), b: Solve.Uint.from_u16(0) },
+		init: { a: Solve.Uint.of_width(0, 10), b: Solve.Uint.of_width(0, 10) },
 		same: |x, y| x.a.eq(y.a).both(x.b.eq(y.b)),
 		choose: |c, x, y| { a: Solve.if_else(c, x.a, y.a), b: Solve.if_else(c, x.b, y.b) },
 		share: |x| { a: x.a.shared(), b: x.b.shared() },
@@ -574,7 +574,7 @@ expect {
 					Noop => Solve.truth(Bool.False)
 				},
 				step: |s, _| s.plus_wrap(1),
-				progress_witness: Witness(|_| Pair(Solve.Uint.from_u16(0), Solve.Uint.from_u16(0))),
+				progress_witness: Witness(|_| Pair(Solve.Uint.of_width(0, 10), Solve.Uint.of_width(0, 10))),
 			}),
 		],
 		rules: [Model.at_rest("never rests", |_| Solve.truth(Bool.False))],
@@ -1132,7 +1132,7 @@ expect {
 		\\explore_exhausted: Agreed({ extent: Exhausted, states: 4, steps: 4 })
 		\\explore_capped: Agreed({ extent: Bounded, states: 2, steps: 2 })
 		\\replayed: Agreed({ extent: Trace, states: 5, steps: 4 })
-		\\pipe_checked: Agreed({ extent: Exhausted, states: 9, steps: 27 })
+		\\pipe_checked: Agreed({ extent: Probed, states: 9, steps: 27 })
 		\\targets: (Property, "counter_ind", Property, "counter_ind")
 
 	actual == expected

@@ -1260,7 +1260,15 @@ Model := [].{
 	GoalOptions : SymbolicModel.GoalOptions
 
 	## Symbolic state machine sharing `Rule(state, event, Solve.Claim)` with
-	## concrete `Model` machines.
+	## concrete `Model` machines. Declare each numeric and Boolean field once
+	## in `vars` and in each action's event builder. Use fixed constructors,
+	## records, tuples, or fixed-length lists to assemble the fields. Rules
+	## need unique names. Proofs derive exact equality from these fields.
+	## Cross-checks also test your `same`, `choose` and `share` helpers.
+	##
+	## With `check_goals: CheckWithin(d)`, compact safety APIs return
+	## `Err(UnreachedGoal(..))` or `Err(GaveUp(..))` when goal checking fails.
+	## Use the detailed APIs for separate safety and goal verdicts.
 	SymbolicMachine(state, event) : {
 		vars : Solve.Vars(state),
 		init : state,
@@ -1358,6 +1366,7 @@ Model := [].{
 	## Prove `always`, `step_always`, and `at_rest` rules by 1-step induction across
 	## the full symbolic state space within a total conflict `budget`.
 	prove_inductive : SymbolicMachine(state, event), InductiveOptions -> Try(InductionVerdict(state, event), SymbolicProblem)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	prove_inductive = |machine, cfg| SymbolicModel.prove_inductive(lower_machine(machine), cfg)
 
 	## Like [`prove_inductive`](#Model.prove_inductive), also returning per-claim
@@ -1372,6 +1381,7 @@ Model := [].{
 		},
 		SymbolicProblem,
 	)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	prove_inductive_detailed = |machine, cfg| {
 		res = SymbolicModel.prove_inductive_with_metrics(lower_machine(machine), cfg)?
 		Ok({ verdict: res.verdict, claims: res.claims, action_vacuity: res.action_vacuity, goals: res.goals })
@@ -1379,6 +1389,7 @@ Model := [].{
 
 	## Bounded model checking from `init` up to `depth` symbolic steps within a total conflict `budget`.
 	bmc : SymbolicMachine(state, event), BmcOptions -> Try(BmcVerdict(state, event), SymbolicProblem)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	bmc = |machine, cfg| SymbolicModel.bmc(lower_machine(machine), cfg)
 
 	## Like [`bmc`](#Model.bmc), also returning per-claim certification metrics and checked goals.
@@ -1391,10 +1402,12 @@ Model := [].{
 		},
 		SymbolicProblem,
 	)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	bmc_detailed = |machine, cfg| SymbolicModel.bmc_with_metrics(lower_machine(machine), cfg)
 
 	## Prove safety and `at_rest` by k-step simple-path induction for `k = 1..=max_k`.
 	prove_k_inductive : SymbolicMachine(state, event), KInductiveOptions -> Try(KInductionVerdict(state, event), SymbolicProblem)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	prove_k_inductive = |machine, cfg| SymbolicModel.prove_k_inductive(lower_machine(machine), cfg)
 
 	## Like [`prove_k_inductive`](#Model.prove_k_inductive), also returning per-claim
@@ -1409,11 +1422,13 @@ Model := [].{
 		},
 		SymbolicProblem,
 	)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	prove_k_inductive_detailed = |machine, cfg| SymbolicModel.prove_k_inductive_with_metrics(lower_machine(machine), cfg)
 
 	## Find a shortest concrete trace up to `depth` reaching the named `sometimes`
 	## or `step_sometimes` goal.
 	find_goal : SymbolicMachine(state, event), Str, GoalOptions -> Try(GoalVerdict(state, event), SymbolicProblem)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	find_goal = |machine, goal_name, cfg| SymbolicModel.find_goal(lower_machine(machine), goal_name, cfg)
 
 	## Like [`find_goal`](#Model.find_goal), also returning per-claim certification metrics and effort.
@@ -1427,6 +1442,7 @@ Model := [].{
 		},
 		SymbolicProblem,
 	)
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	find_goal_detailed = |machine, goal_name, cfg| SymbolicModel.find_goal_with_metrics(lower_machine(machine), goal_name, cfg)
 
 	## Configuration for [`prove_inductive_target`](#Model.prove_inductive_target).
@@ -1474,6 +1490,7 @@ Model := [].{
 
 	## Run symbolic 1-step induction as a suite verification target.
 	prove_inductive_target : ProveInductiveTarget(state, event) -> Target
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	prove_inductive_target = |config| Target.new_verification_with({
 		name: config.name,
 		kind: ModelExplore,
@@ -1483,6 +1500,7 @@ Model := [].{
 	## Run symbolic bounded model checking as a suite verification target.
 	## Passing within `depth` exits with status `4` (`passed_bounded`).
 	bmc_target : BmcTarget(state, event) -> Target
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	bmc_target = |config| Target.new_verification_with({
 		name: config.name,
 		kind: ModelExplore,
@@ -1491,6 +1509,7 @@ Model := [].{
 
 	## Run k-step simple-path induction as a suite verification target.
 	prove_k_inductive_target : ProveKInductiveTarget(state, event) -> Target
+		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	prove_k_inductive_target = |config| Target.new_verification_with({
 		name: config.name,
 		kind: ModelExplore,
@@ -1542,6 +1561,8 @@ Model := [].{
 	## One concrete-vs-symbolic discrepancy found during zero-SAT cross-checking.
 	Discrepancy(c_state, c_event) : [
 		InitMismatch({ concrete : c_state }),
+		StateOutsideDomain({ state : c_state }),
+		EventOutsideDomain({ state : c_state, event : c_event, index : U64 }),
 		HelperMismatch({ helper : [Same, Share, Choose], state : c_state }),
 		InvalidActionIndex({ state : c_state, event : c_event, index : U64, action_count : U64 }),
 		GuardMismatch({ state : c_state, event : c_event, concrete_enabled : Bool, symbolic_enabled : Bool }),
@@ -1554,8 +1575,11 @@ Model := [].{
 	]
 
 	## Result of differential cross-checking between a concrete `Machine` and a `SymbolicMachine`.
+	## `Probed` means concrete exploration finished but guard probes cannot
+	## establish coverage of every symbolic action and payload, or the key
+	## merged distinct concrete states.
 	CrossCheckVerdict(c_state, c_event) : [
-		Agreed({ states : U64, steps : U64, extent : [Trace, Exhausted, Bounded] }),
+		Agreed({ states : U64, steps : U64, extent : [Trace, Exhausted, Bounded, Probed] }),
 		Disagreed({ trace : List(c_event), discrepancy : Discrepancy(c_state, c_event) }),
 		Disabled({ at : U64, trace : List(c_event) }),
 	]
@@ -1599,7 +1623,7 @@ Model := [].{
 		bridge : CrossCheckBridge(c_state, c_event, s_state, s_event),
 		trace : List(c_event),
 	} -> CrossCheckVerdict(c_state, c_event)
-		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+		where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
 	cross_check_trace = |{ concrete, symbolic, bridge, trace }|
 		run_cross_check_trace(concrete, symbolic, bridge, trace)
 
@@ -1607,7 +1631,7 @@ Model := [].{
 	## visited state and transition against `symbolic` with zero SAT calls,
 	## returning a shortest discrepancy trace if the two models diverge.
 	cross_check_explore : CrossCheckExploreConfig(c_state, c_event, s_state, s_event, key) -> CrossCheckVerdict(c_state, c_event)
-		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+		where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 	cross_check_explore = |config|
 		run_cross_check_explore(config)
 
@@ -1621,14 +1645,14 @@ Model := [].{
 		lower_event : s_event -> c_event,
 		trace : List(s_event),
 	} -> CrossCheckVerdict(c_state, c_event)
-		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+		where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
 	replay_symbolic_trace = |{ concrete, symbolic, bridge, lower_event, trace }|
 		run_cross_check_trace(concrete, symbolic, bridge, trace.map(lower_event))
 
 	## Fuzz target driving random walks on `concrete` and differentially
 	## checking every step against `symbolic` with zero SAT calls.
 	cross_check_walk_target : CrossCheckWalkTarget(c_state, c_event, s_state, s_event) -> Target
-		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+		where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
 	cross_check_walk_target = |config| {
 		concrete = config.concrete
 		symbolic = config.symbolic
@@ -1656,7 +1680,7 @@ Model := [].{
 	## checking guards, transitions, helpers, and rules against `symbolic` with
 	## zero SAT calls.
 	cross_check_apply_target : CrossCheckApplyTarget(c_state, c_event, s_state, s_event) -> Target
-		where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+		where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
 	cross_check_apply_target = |config| {
 		concrete = config.concrete
 		symbolic = config.symbolic
@@ -4795,14 +4819,20 @@ no_probe_events : state -> List(event)
 no_probe_events = |_| []
 
 lower_machine : Model.SymbolicMachine(state, event) -> SymbolicModel.Machine(state, event)
+	where [state.Solve.Symbolic, event.Solve.Symbolic]
 lower_machine = |machine| {
-	vars: machine.vars,
-	init: machine.init,
-	same: machine.same,
-	choose: machine.choose,
-	share: machine.share,
-	actions: machine.actions,
-	rules: Model.sort_rules(machine.rules),
+	state_domain = Solve.domain(machine.vars)
+	{
+		state_domain,
+		event_domains: machine.actions.map(|a| Solve.domain(a.event)),
+		vars: machine.vars,
+		init: machine.init,
+		same: state_domain.equal,
+		choose: machine.choose,
+		share: machine.share,
+		actions: machine.actions,
+		rules: Model.sort_rules(machine.rules),
+	}
 }
 
 effective_symbolic_certify : Solve.Certify, [Forced, Default] -> Solve.Certify
@@ -4902,6 +4932,7 @@ plan_symbolic_goals = |{ base_verdict, base_status, safety_held, check_goals, go
 }
 
 run_prove_inductive_target! : Model.ProveInductiveTarget(state, event), [Forced, Default] => U8
+	where [state.Solve.Symbolic, event.Solve.Symbolic]
 run_prove_inductive_target! = |config, certify_override| {
 	lowered = lower_machine(config.machine)
 	goal_count = lowered.rules.goals.len() + lowered.rules.step_goals.len()
@@ -4967,7 +4998,7 @@ run_prove_inductive_target! = |config, certify_override| {
 				check_goals: config.check_goals,
 				goal_count,
 				goals: res.goals,
-				same: config.machine.same,
+				same: lowered.same,
 				show_state: config.show_state,
 				show_event: config.show_event,
 				state_fields: config.state_fields,
@@ -4977,6 +5008,7 @@ run_prove_inductive_target! = |config, certify_override| {
 }
 
 run_bmc_target! : Model.BmcTarget(state, event), [Forced, Default] => U8
+	where [state.Solve.Symbolic, event.Solve.Symbolic]
 run_bmc_target! = |config, certify_override| {
 	lowered = lower_machine(config.machine)
 	goal_count = lowered.rules.goals.len() + lowered.rules.step_goals.len()
@@ -5022,7 +5054,7 @@ run_bmc_target! = |config, certify_override| {
 				check_goals: config.check_goals,
 				goal_count,
 				goals: res.goals,
-				same: config.machine.same,
+				same: lowered.same,
 				show_state: config.show_state,
 				show_event: config.show_event,
 				state_fields: config.state_fields,
@@ -5032,6 +5064,7 @@ run_bmc_target! = |config, certify_override| {
 }
 
 run_prove_k_inductive_target! : Model.ProveKInductiveTarget(state, event), [Forced, Default] => U8
+	where [state.Solve.Symbolic, event.Solve.Symbolic]
 run_prove_k_inductive_target! = |config, certify_override| {
 	lowered = lower_machine(config.machine)
 	goal_count = lowered.rules.goals.len() + lowered.rules.step_goals.len()
@@ -5082,7 +5115,7 @@ run_prove_k_inductive_target! = |config, certify_override| {
 				check_goals: config.check_goals,
 				goal_count,
 				goals: res.goals,
-				same: config.machine.same,
+				same: lowered.same,
 				show_state: config.show_state,
 				show_event: config.show_event,
 				state_fields: config.state_fields,
@@ -5390,10 +5423,15 @@ CrossCheckCtx(c_state, c_event, s_state, s_event) : {
 }
 
 prepare_cross_check : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event) -> Try(CrossCheckCtx(c_state, c_event, s_state, s_event), Model.Discrepancy(c_state, c_event))
+	where [s_state.Solve.Symbolic, s_event.Solve.Symbolic]
 prepare_cross_check = |concrete, symbolic, bridge| {
 	conc_rules = sorted(concrete.rules)
 	sym_rules = Model.sort_rules(symbolic.rules)
 	lowered = lower_machine(symbolic)
+	match SymbolicModel.validate_domains(lowered) {
+		Err(problem) => return Err(SymbolicCrashed({ context: "symbolic domain", state: concrete.init, problem }))
+		Ok(_) => {}
+	}
 
 	if bridge.require_matching_rules {
 		match check_rule_inventory(conc_rules, sym_rules) {
@@ -5482,21 +5520,32 @@ check_rule_inventory = |conc, sym| {
 	check_rule_bucket_inventory("step_sometimes", conc.step_goals, sym.step_goals)
 }
 
-check_state_helpers : Model.SymbolicMachine(s_state, s_event), c_state, s_state -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
-check_state_helpers = |symbolic, c_state, s_state| {
+check_state_helpers : CrossCheckCtx(c_state, c_event, s_state, s_event), c_state, s_state -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+check_state_helpers = |ctx, c_state, s_state| {
+	symbolic = ctx.symbolic
+	# Nonadjacent comparisons catch aliases which are invisible on each
+	# transition (e.g. equality by parity on a counter).
+	expected = (ctx.lowered.same)(s_state, symbolic.init)
+	for got in [(symbolic.same)(s_state, symbolic.init), (symbolic.same)(symbolic.init, s_state)] {
+		match got.iff(expected).eval() {
+			Ok(Bool.True) => {}
+			Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Same, state: c_state }))
+			Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:same_init", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+		}
+	}
 	match (symbolic.same)(s_state, s_state).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Same, state: c_state }))
 		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:same", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
 	}
 	shared = (symbolic.share)(s_state)
-	match (symbolic.same)(shared, s_state).eval() {
+	match (ctx.lowered.same)(shared, s_state).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Share, state: c_state }))
 		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:share", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
 	}
 	chosen = (symbolic.choose)(Solve.truth(Bool.True), s_state, s_state)
-	match (symbolic.same)(chosen, s_state).eval() {
+	match (ctx.lowered.same)(chosen, s_state).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Choose, state: c_state }))
 		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:choose", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
@@ -5504,10 +5553,11 @@ check_state_helpers = |symbolic, c_state, s_state| {
 	OkCheck
 }
 
-check_transition_helpers : Model.SymbolicMachine(s_state, s_event), c_state, c_state, s_state, s_state -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
+check_transition_helpers : CrossCheckCtx(c_state, c_event, s_state, s_event), c_state, c_state, s_state, s_state -> [OkCheck, BadCheck(Model.Discrepancy(c_state, c_event))]
 	where [c_state.is_eq : c_state, c_state -> Bool]
-check_transition_helpers = |symbolic, c_before, c_after, s_before, s_after| {
-	match check_state_helpers(symbolic, c_after, s_after) {
+check_transition_helpers = |ctx, c_before, c_after, s_before, s_after| {
+	symbolic = ctx.symbolic
+	match check_state_helpers(ctx, c_after, s_after) {
 		BadCheck(d) => return BadCheck(d)
 		OkCheck => {}
 	}
@@ -5519,17 +5569,21 @@ check_transition_helpers = |symbolic, c_before, c_after, s_before, s_after| {
 		Ok(v) => v
 		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:same_ba", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
 	}
-	if ab != ba or ab != (c_before == c_after) {
+	exact = match (ctx.lowered.same)(s_before, s_after).eval() {
+		Ok(v) => v
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "state equality", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	if ab != ba or ab != exact or ab != (c_before == c_after) {
 		return BadCheck(HelperMismatch({ helper: Same, state: c_after }))
 	}
 	choose_left = (symbolic.choose)(Solve.truth(Bool.True), s_before, s_after)
-	match (symbolic.same)(choose_left, s_before).eval() {
+	match (ctx.lowered.same)(choose_left, s_before).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Choose, state: c_after }))
 		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:choose_true", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
 	}
 	choose_right = (symbolic.choose)(Solve.truth(Bool.False), s_before, s_after)
-	match (symbolic.same)(choose_right, s_after).eval() {
+	match (ctx.lowered.same)(choose_right, s_after).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadCheck(HelperMismatch({ helper: Choose, state: c_after }))
 		Err(prob) => return BadCheck(SymbolicCrashed({ context: "helper:choose_false", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
@@ -5593,6 +5647,16 @@ check_event_guard = |ctx, c_state, s_state, c_event, concrete_enabled| {
 		Err(_) => return BadCheck(InvalidActionIndex({ state: c_state, event: c_event, index: idx, action_count: ctx.symbolic.actions.len() }))
 	}
 	s_ev = (ctx.bridge.lift_event)(c_event)
+	domain = ctx.lowered.event_domains.get(idx) ?? crash "one domain per action"
+	match (domain.member)(s_ev).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => if concrete_enabled {
+			return BadCheck(EventOutsideDomain({ state: c_state, event: c_event, index: idx }))
+		} else {
+			return OkCheck
+		}
+		Err(prob) => return BadCheck(SymbolicCrashed({ context: "event domain", state: c_state, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
 	match (act.guard)(s_state, s_ev).eval() {
 		Ok(symbolic_enabled) => if symbolic_enabled != concrete_enabled {
 			BadCheck(GuardMismatch({ state: c_state, event: c_event, concrete_enabled, symbolic_enabled }))
@@ -5645,17 +5709,22 @@ check_init_state : CrossCheckCtx(c_state, c_event, s_state, s_event) -> [OkInit(
 check_init_state = |ctx| {
 	c_init = ctx.concrete.init
 	s_init_lifted = (ctx.bridge.lift_state)(c_init)
+	match (ctx.lowered.state_domain.member)(s_init_lifted).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadInit(StateOutsideDomain({ state: c_init }))
+		Err(prob) => return BadInit(SymbolicCrashed({ context: "initial state domain", state: c_init, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
 	if ctx.bridge.check_helpers {
-		match check_state_helpers(ctx.symbolic, c_init, ctx.symbolic.init) {
+		match check_state_helpers(ctx, c_init, ctx.symbolic.init) {
 			BadCheck(d) => return BadInit(d)
 			OkCheck => {}
 		}
-		match check_state_helpers(ctx.symbolic, c_init, s_init_lifted) {
+		match check_state_helpers(ctx, c_init, s_init_lifted) {
 			BadCheck(d) => return BadInit(d)
 			OkCheck => {}
 		}
 	}
-	match (ctx.symbolic.same)(s_init_lifted, ctx.symbolic.init).eval() {
+	match (ctx.lowered.same)(s_init_lifted, ctx.symbolic.init).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadInit(InitMismatch({ concrete: c_init }))
 		Err(prob) => return BadInit(SymbolicCrashed({ context: "init", state: c_init, problem: SymbolicModel.map_solve_problem(prob) }))
@@ -5679,13 +5748,18 @@ check_transition_step = |ctx, c_before, s_before, c_ev| {
 	c_after = (ctx.concrete.step)(c_before, c_ev)
 	s_after_lifted = (ctx.bridge.lift_state)(c_after)
 	s_after_step = (act.step)(s_before, s_ev)
-	match (ctx.symbolic.same)(s_after_lifted, s_after_step).eval() {
+	match (ctx.lowered.state_domain.member)(s_after_lifted).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadStep(StateOutsideDomain({ state: c_after }))
+		Err(prob) => return BadStep(SymbolicCrashed({ context: "state domain", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
+	match (ctx.lowered.same)(s_after_lifted, s_after_step).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadStep(StepMismatch({ state: c_before, event: c_ev, concrete_after: c_after }))
 		Err(prob) => return BadStep(SymbolicCrashed({ context: "step:${idx.to_str()}", state: c_before, problem: SymbolicModel.map_solve_problem(prob) }))
 	}
 	if ctx.bridge.check_helpers {
-		match check_transition_helpers(ctx.symbolic, c_before, c_after, s_before, s_after_lifted) {
+		match check_transition_helpers(ctx, c_before, c_after, s_before, s_after_lifted) {
 			BadCheck(d) => return BadStep(d)
 			OkCheck => {}
 		}
@@ -5702,7 +5776,7 @@ check_transition_step = |ctx, c_before, s_before, c_ev| {
 }
 
 run_cross_check_trace : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(c_event) -> Model.CrossCheckVerdict(c_state, c_event)
-	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+	where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
 run_cross_check_trace = |concrete, symbolic, bridge, trace| {
 	ctx = match prepare_cross_check(concrete, symbolic, bridge) {
 		Ok(c) => c
@@ -5747,7 +5821,7 @@ run_cross_check_trace = |concrete, symbolic, bridge, trace| {
 }
 
 run_cross_check_walk_bytes : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(U8) -> Model.CrossCheckVerdict(c_state, c_event)
-	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+	where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
 run_cross_check_walk_bytes = |concrete, symbolic, bridge, bytes| {
 	ctx = match prepare_cross_check(concrete, symbolic, bridge) {
 		Ok(c) => c
@@ -5792,7 +5866,7 @@ run_cross_check_walk_bytes = |concrete, symbolic, bridge, bytes| {
 }
 
 run_cross_check_applied : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(c_event) -> Model.CrossCheckVerdict(c_state, c_event)
-	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
+	where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
 run_cross_check_applied = |concrete, symbolic, bridge, events| {
 	ctx = match prepare_cross_check(concrete, symbolic, bridge) {
 		Ok(c) => c
@@ -5834,8 +5908,23 @@ run_cross_check_applied = |concrete, symbolic, bridge, events| {
 	Agreed({ states: $taken.len() + 1, steps: $taken.len(), extent: Trace })
 }
 
+# A disabled probe may lift to a different event tag. Only count it as
+# coverage when it belongs to the indicated action's domain.
+covers_unit_actions : CrossCheckCtx(c_state, c_event, s_state, s_event), c_state, List(c_event) -> Bool
+covers_unit_actions = |ctx, state, enabled| {
+	events = enabled.concat((ctx.bridge.probe_events)(state))
+	var $idx = 0.U64
+	for domain in ctx.lowered.event_domains {
+		if !events.any(|e| (ctx.bridge.action_index)(e) == $idx and (domain.member)((ctx.bridge.lift_event)(e)).eval() == Ok(Bool.True)) {
+			return Bool.False
+		}
+		$idx = $idx + 1
+	}
+	Bool.True
+}
+
 run_cross_check_explore : Model.CrossCheckExploreConfig(c_state, c_event, s_state, s_event, key) -> Model.CrossCheckVerdict(c_state, c_event)
-	where [c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+	where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 run_cross_check_explore = |config| {
 	ctx = match prepare_cross_check(config.concrete, config.symbolic, config.bridge) {
 		Ok(c) => c
@@ -5845,7 +5934,8 @@ run_cross_check_explore = |config| {
 		OkInit(s) => s
 		BadInit(discrepancy) => return Disagreed({ trace: [], discrepancy })
 	}
-	var $seen = Set.empty().insert((config.key)(config.concrete.init))
+	var $seen = Dict.empty().insert((config.key)(config.concrete.init), config.concrete.init)
+	var $probed = config.symbolic.actions.any(|a| !a.is_unit)
 	var $frontier = [{ c_state: config.concrete.init, s_state: s_init, trace: [] }]
 	var $level = 0.U64
 	var $steps = 0.U64
@@ -5855,6 +5945,9 @@ run_cross_check_explore = |config| {
 		var $next = []
 		for node in $frontier {
 			enabled = (config.concrete.enabled)(node.c_state)
+			if !$probed and !covers_unit_actions(ctx, node.c_state, enabled) {
+				$probed = Bool.True
+			}
 			match check_state_guards_and_rest(ctx, node.c_state, node.s_state, enabled) {
 				BadCheck(discrepancy) => return Disagreed({ trace: node.trace, discrepancy })
 				OkCheck => {}
@@ -5866,11 +5959,15 @@ run_cross_check_explore = |config| {
 					OkStep({ c_after, s_after }) => {
 						$steps = $steps + 1
 						k = (config.key)(c_after)
-						if !$seen.contains(k) {
+						if $seen.contains(k) {
+							if ($seen.get(k) ?? c_after) != c_after {
+								$probed = Bool.True
+							}
+						} else {
 							if $seen.len() >= config.max_states {
 								$budget_stopped = Bool.True
 							} else {
-								$seen = $seen.insert(k)
+								$seen = $seen.insert(k, c_after)
 								$next = $next.append({ c_state: c_after, s_state: s_after, trace: next_trace })
 							}
 						}
@@ -5890,6 +5987,9 @@ run_cross_check_explore = |config| {
 	if !$budget_stopped {
 		for node in $frontier {
 			enabled = (config.concrete.enabled)(node.c_state)
+			if !$probed and !covers_unit_actions(ctx, node.c_state, enabled) {
+				$probed = Bool.True
+			}
 			match check_state_guards_and_rest(ctx, node.c_state, node.s_state, enabled) {
 				BadCheck(discrepancy) => return Disagreed({ trace: node.trace, discrepancy })
 				OkCheck => {}
@@ -5899,6 +5999,8 @@ run_cross_check_explore = |config| {
 
 	extent = if $budget_stopped or !$frontier.is_empty() {
 		Bounded
+	} else if $probed {
+		Probed
 	} else {
 		Exhausted
 	}

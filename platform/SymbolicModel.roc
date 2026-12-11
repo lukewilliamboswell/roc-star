@@ -30,6 +30,8 @@ SymbolicModel := [].{
 	}
 
 	Machine(state, event) : {
+		state_domain : Solve.Domain(state),
+		event_domains : List(Solve.Domain(event)),
 		vars : Solve.Vars(state),
 		init : state,
 		same : state, state -> Solve.Claim,
@@ -41,6 +43,11 @@ SymbolicModel := [].{
 
 	Problem : [
 		UnsupportedRule({ name : Str, kind : Str }),
+		DuplicateRule(Str),
+		UnsupportedStateDomain,
+		UnsupportedEventDomain(U64),
+		InitialStateOutsideDomain,
+		UnreachedGoal({ name : Str, depth : U64 }),
 		ParameterizedAtRest(U64),
 		ParameterizedBoundedEvent(U64),
 		TooManyActions(U64),
@@ -192,6 +199,7 @@ SymbolicModel := [].{
 	prove_inductive : Machine(state, event), InductiveOptions -> Try(InductionVerdict(state, event), Problem)
 	prove_inductive = |machine, cfg| {
 		res = prove_inductive_with_metrics(machine, cfg)?
+		require_goals(res.goals)?
 		Ok(res.verdict)
 	}
 
@@ -275,6 +283,7 @@ SymbolicModel := [].{
 				after = (act.step)(v.state, v.event)
 				premise = Solve.all([all_always(rules.always, v.state), (act.guard)(v.state, v.event)])
 				conclusion = Solve.all([
+					(machine.state_domain.member)(after),
 					all_always(rules.always, after),
 					all_step_always(rules.step_always, { before: v.state, event: v.event, after }),
 				])
@@ -289,7 +298,9 @@ SymbolicModel := [].{
 				GaveUp(_) => return Ok({ verdict: GaveUp({ phase: Step($checked), effort: $tracker.effort }), claims: $tracker.claims, counterexample: NoCounterexample, action_vacuity: [], goals: [] })
 				Refuted(v) => {
 					after = (act.step)(v.state, v.event)
-					rule = match first_broken_always(rules.always, after) {
+					rule = if (machine.state_domain.member)(after).eval() == Ok(Bool.False) {
+						"state domain"
+					} else match first_broken_always(rules.always, after) {
 						Broken(name) => name
 						_ => match first_broken_step(rules.step_always, { before: v.state, event: v.event, after }) {
 							Broken(name) => name
@@ -395,6 +406,7 @@ SymbolicModel := [].{
 	bmc : Machine(state, event), BmcOptions -> Try(BmcVerdict(state, event), Problem)
 	bmc = |machine, cfg| {
 		res = bmc_with_metrics(machine, cfg)?
+		require_goals(res.goals)?
 		Ok(res.verdict)
 	}
 
@@ -455,6 +467,7 @@ SymbolicModel := [].{
 	prove_k_inductive : Machine(state, event), KInductiveOptions -> Try(KInductionVerdict(state, event), Problem)
 	prove_k_inductive = |machine, cfg| {
 		res = prove_k_inductive_with_metrics(machine, cfg)?
+		require_goals(res.goals)?
 		Ok(res.verdict)
 	}
 
@@ -540,6 +553,7 @@ SymbolicModel := [].{
 					$premises = $premises.append(chosen_guard(machine.actions, $cur, choice))
 					next = chosen_step(machine, $cur, choice)
 					if $t + 1 < $k {
+						$premises = $premises.append(checked_successor(machine, $cur, choice, next))
 						$premises = $premises.append(all_always(rules.always, next))
 						$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
 						for earlier in $visited {
@@ -553,6 +567,7 @@ SymbolicModel := [].{
 					$t = $t + 1
 				}
 				conclusion = Solve.all([
+					checked_successor(machine, $prev, $last_choice, $cur),
 					all_always(rules.always, $cur),
 					chosen_step_always(machine.actions, rules.step_always, $prev, $last_choice, $cur),
 				])
@@ -570,7 +585,7 @@ SymbolicModel := [].{
 				Refuted(v) => {
 					$tracker = record_prove_result($tracker, step_name, "symbolic_k_inductive", step_vac_status, step_budget, Off, step_probe)
 					rebuilt = reconstruct_trace(machine, v.start, v.choices)
-					rule = blame_trace(rules, rebuilt.states, rebuilt.trace)
+					rule = blame_trace(machine, rebuilt.states, rebuilt.trace)
 					$last_step_fail = Refuted({ rule, trace: rebuilt.trace, states: rebuilt.states })
 				}
 				Crashes(v) => {
@@ -605,6 +620,7 @@ SymbolicModel := [].{
 							for choice in v.choices {
 								$premises = $premises.append(chosen_guard(machine.actions, $cur, choice))
 								next = chosen_step(machine, $cur, choice)
+								$premises = $premises.append(checked_successor(machine, $cur, choice, next))
 								$premises = $premises.append(all_always(rules.always, next))
 								$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
 								if $t + 1 < $k {
@@ -686,7 +702,7 @@ SymbolicModel := [].{
 			Crashed(f) => InductiveCrashes({ k: max_k, trace: f.trace, states: f.states })
 			RestStuck(f) => Stuck({ k: max_k, rule: f.rule, trace: f.trace, states: f.states })
 			WeakWitness(f) => WeakProgressWitness({ k: max_k, phase: Step, action_index: f.action_index, trace: f.trace, states: f.states, missed_event: f.missed_event })
-			None => Proved({ k: max_k, effort: $tracker.effort })
+			None => return Err(Malformed)
 		}
 		Ok({ verdict, claims: $tracker.claims, action_vacuity: [], goals: [] })
 	}
@@ -703,6 +719,40 @@ SymbolicModel := [].{
 		tracker0 = init_tracker(cfg.budget, cfg.certify)
 		res = find_goal_with_tracker(machine, goal_name, cfg.depth, tracker0)?
 		Ok({ verdict: res.verdict, claims: res.tracker.claims, effort: res.tracker.effort })
+	}
+
+	## Validate structural domains and rule identity without solving.
+	validate_domains : Machine(state, event) -> Try({}, Problem)
+	validate_domains = |machine| {
+		rules = machine.rules
+		names = rules.always.map(|r| r.name).concat(rules.step_always.map(|r| r.name)).concat(rules.rest.map(|r| r.name)).concat(ordered_goal_names(rules))
+		var $seen = Set.empty()
+		for name in names {
+			if $seen.contains(name) {
+				return Err(DuplicateRule(name))
+			}
+			$seen = $seen.insert(name)
+		}
+		_ = Solve.size(machine.vars, |_| Solve.truth(Bool.True)).map_err(map_problem)?
+		if !machine.state_domain.valid {
+			return Err(UnsupportedStateDomain)
+		}
+		if !(machine.state_domain.member)(machine.init).eval().map_err(map_problem)? {
+			return Err(InitialStateOutsideDomain)
+		}
+		var $idx = 0.U64
+		for act in machine.actions {
+			sz = Solve.size(act.event, |_| Solve.truth(Bool.True)).map_err(map_problem)?
+			if act.is_unit and sz.free_variables > 0 {
+				return Err(ParameterizedAtRest($idx))
+			}
+			domain = machine.event_domains.get($idx) ?? crash "one domain per action"
+			if !domain.valid {
+				return Err(UnsupportedEventDomain($idx))
+			}
+			$idx = $idx + 1
+		}
+		Ok({})
 	}
 
 	map_solve_problem : Solve.Problem -> Problem
@@ -1131,6 +1181,21 @@ ordered_goal_names = |rules| {
 	$names
 }
 
+## A compact verdict has nowhere to carry the second (goal) result. Never
+## discard an inconclusive or negative result explicitly requested by the caller.
+require_goals : List(SymbolicModel.GoalCheck(state, event)) -> Try({}, SymbolicModel.Problem)
+require_goals = |goals| {
+	for goal in goals {
+		match goal.verdict {
+			Reached(_) => {}
+			Unreached({ depth }) => return Err(UnreachedGoal({ name: goal.name, depth }))
+			GaveUp({ effort, .. }) => return Err(GaveUp(effort))
+			NoSuchGoal => return Err(Malformed)
+		}
+	}
+	Ok({})
+}
+
 maybe_check_goals : SymbolicModel.Machine(state, event), [Ignore, CheckWithin(U64)], Tracker -> Try({ goals : List(SymbolicModel.GoalCheck(state, event)), tracker : Tracker }, SymbolicModel.Problem)
 maybe_check_goals = |machine, check_goals, tracker| match check_goals {
 	Ignore => Ok({ goals: [], tracker })
@@ -1190,6 +1255,7 @@ find_goal_with_tracker = |machine, goal_name, depth, tracker| {
 			for choice in choices {
 				$conds = $conds.append(chosen_guard(machine.actions, $cur, choice))
 				next = chosen_step(machine, $cur, choice)
+				$conds = $conds.append(checked_successor(machine, $cur, choice, next))
 				$prev = $cur
 				$cur = next
 				$last_choice = choice
@@ -1247,16 +1313,12 @@ validate_machine = |machine| {
 	if machine.actions.len() > 256 {
 		return Err(TooManyActions(machine.actions.len()))
 	}
-	_ = Solve.size(machine.vars, |_| Solve.truth(Bool.True)).map_err(map_problem)?
+	SymbolicModel.validate_domains(machine)?
 	check_rest = !machine.rules.rest.is_empty()
 	var $unit_events = List.with_capacity(machine.actions.len())
 	var $idx = 0
 	for act in machine.actions {
-		sz = Solve.size(act.event, |_| Solve.truth(Bool.True)).map_err(map_problem)?
 		if act.is_unit {
-			if sz.free_variables > 0 {
-				return Err(ParameterizedAtRest($idx))
-			}
 			ev = solve_extract_pure(act.event).map_err(map_problem)?
 			$unit_events = $unit_events.append(Unit(ev))
 		} else {
@@ -1307,7 +1369,10 @@ is_at_rest_claim = |machine, unit_events, state| {
 			}
 		}
 		after = (act.step)(state, ev)
-		$clauses = $clauses.append((act.guard)(state, ev).implies((machine.same)(after, state)))
+		# A move outside the image of event cannot establish progress.
+		domain = machine.event_domains.get($idx) ?? crash "one domain per action"
+		enabled = (domain.member)(ev).both((act.guard)(state, ev))
+		$clauses = $clauses.append(enabled.implies((machine.same)(after, state)))
 		$idx = $idx + 1
 	}
 	Solve.all($clauses)
@@ -1440,6 +1505,23 @@ chosen_step = |machine, state, choice| {
 	(machine.share)($result)
 }
 
+## Do not trust a user-supplied choose/share to preserve transition semantics.
+## Require exact equality to the selected action and definedness of all fields,
+## even those omitted by every user rule. Guarding each comparison keeps
+## operations in unselected actions lazy.
+checked_successor : SymbolicModel.Machine(state, event), state, StepChoice(event), state -> Solve.Claim
+checked_successor = |machine, before, choice, after| {
+	var $checks = [(machine.state_domain.member)(after)]
+	var $i = 0.U64
+	for act in machine.actions {
+		ev = choice.events.get($i) ?? crash "choice.events matches actions"
+		direct = (act.step)(before, ev)
+		$checks = $checks.append(choice.tag.eq(Solve.num($i)).implies((machine.same)(direct, after)))
+		$i = $i + 1
+	}
+	Solve.all($checks)
+}
+
 chosen_step_always : List(SymbolicModel.Action(state, event)), List(SymbolicModel.NamedRule(SymbolicModel.Transition(state, event), Solve.Claim)), state, StepChoice(event), state -> Solve.Claim
 chosen_step_always = |actions, step_rules, before, choice, after| {
 	if step_rules.is_empty() {
@@ -1484,10 +1566,13 @@ reconstruct_trace = |machine, start, choices| {
 	{ trace: $trace, states: $states }
 }
 
-blame_trace : SymbolicModel.SortedRules(state, event, Solve.Claim), List(state), List(event) -> Str
-blame_trace = |rules, states, trace| {
+blame_trace : SymbolicModel.Machine(state, event), List(state), List(event) -> Str
+blame_trace = |machine, states, trace| {
+	rules = machine.rules
 	match states.last() {
-		Ok(last_state) => match first_broken_always(rules.always, last_state) {
+		Ok(last_state) => if (machine.state_domain.member)(last_state).eval() == Ok(Bool.False) {
+			return "state domain"
+		} else match first_broken_always(rules.always, last_state) {
 			Broken(name) => return name
 			_ => {}
 		}
@@ -1502,7 +1587,7 @@ blame_trace = |rules, states, trace| {
 			_ => {}
 		}
 	}
-	"unknown"
+	"symbolic choose/share"
 }
 
 # -- Shared BMC depth helpers ------------------------------------------------
@@ -1586,6 +1671,7 @@ bmc_at_depth = |machine, rules, unit_events, depth, tracker, query_kind| {
 			$premises = $premises.append(chosen_guard(machine.actions, $cur, choice))
 			next = chosen_step(machine, $cur, choice)
 			if $step_idx + 1 < depth {
+				$premises = $premises.append(checked_successor(machine, $cur, choice, next))
 				$premises = $premises.append(all_always(rules.always, next))
 				$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
 			}
@@ -1595,6 +1681,7 @@ bmc_at_depth = |machine, rules, unit_events, depth, tracker, query_kind| {
 			$step_idx = $step_idx + 1
 		}
 		conclusion = Solve.all([
+			checked_successor(machine, $prev, $last_choice, $cur),
 			all_always(rules.always, $cur),
 			chosen_step_always(machine.actions, rules.step_always, $prev, $last_choice, $cur),
 		])
@@ -1607,7 +1694,7 @@ bmc_at_depth = |machine, rules, unit_events, depth, tracker, query_kind| {
 		GaveUp(_) => return Ok({ result: GaveUpDepth(Step), tracker: $tracker })
 		Refuted(choices) => {
 			rebuilt = reconstruct_trace(machine, machine.init, choices)
-			rule = blame_trace(rules, rebuilt.states, rebuilt.trace)
+			rule = blame_trace(machine, rebuilt.states, rebuilt.trace)
 			return Ok({ result: ViolatedDepth({ depth, rule, trace: rebuilt.trace, states: rebuilt.states }), tracker: $tracker })
 		}
 		Crashes(choices) => {
@@ -1626,6 +1713,7 @@ bmc_at_depth = |machine, rules, unit_events, depth, tracker, query_kind| {
 			for choice in choices {
 				$premises = $premises.append(chosen_guard(machine.actions, $cur, choice))
 				next = chosen_step(machine, $cur, choice)
+				$premises = $premises.append(checked_successor(machine, $cur, choice, next))
 				$premises = $premises.append(all_always(rules.always, next))
 				$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
 				$cur = next
