@@ -20,9 +20,14 @@ Match the CI command to each kind of target:
   `max_growth` limits.
 * *Unified multi-discipline suite*: put `Solve`, `Model`, `Fuzz`, and `Bench`
   targets in one `Star.suite` and run `TARGET suite --db=results.sqlite`.
-  Upload `results.sqlite` as a single CI artifact that any developer can open
-  locally with `TARGET serve results.sqlite`; see
-  xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
+  `Solve` and symbolic `Model` suite targets default to `certify: Auto`
+  (checking DRUP proofs automatically up to 20,000 CNF clauses); pass
+  `--certify` (or set `ROC_STAR_SOLVE_CERTIFY=1`) when CI should require DRUP
+  certification on every proof regardless of size. Upload `results.sqlite` as a
+  single CI artifact that any developer can open locally with
+  `TARGET serve results.sqlite`, or triage directly in CI logs with `--agent`
+  (`TARGET report results.sqlite`) and SQL queries over `v_assurance_summary`;
+  see xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
 
 == Run a bounded campaign in CI
 
@@ -157,11 +162,11 @@ and upload the resulting SQLite reports as CI artifacts:
 - name: Run correctness suite with fuzz exploration
   run: |
     roc build --fuzz --debug quality/main.roc --output=quality-fuzz
-    ./quality-fuzz suite --only=solve,model,fuzz --time=60 --db=verify.sqlite
+    ./quality-fuzz suite --only=solve,model,fuzz --certify --time=60 --db=verify.sqlite --agent
 - name: Run undistorted profile and bench suite
   run: |
     roc build --debug quality/main.roc --output=quality-bench
-    ./quality-bench suite --only=profile,bench --db=perf.sqlite
+    ./quality-bench suite --only=profile,bench --db=perf.sqlite --agent
 - name: Preserve suite evidence
   if: always()
   uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -173,10 +178,17 @@ and upload the resulting SQLite reports as CI artifacts:
     if-no-files-found: error
 ----
 
-Any developer can download `verify.sqlite` or `perf.sqlite` from the failed or
-passing workflow run and inspect every proof, model search, property finding,
-profile, and benchmark chart locally with `./quality-bench serve verify.sqlite`
-or `./quality-bench serve perf.sqlite`.
+Pass `--certify` (or set `ROC_STAR_SOLVE_CERTIFY=1`) when you want CI to force
+DRUP verification on every `Solve` and symbolic `Model` proof, even above the
+default `certify: Auto` clause cap. Passing `--agent` prints a compact Markdown
+summary (prioritized findings, `Limits`, and passed target evidence) directly
+to the job log; you can also query `v_assurance_summary` in `verify.sqlite`
+with `sqlite3 -readonly` or run `./quality-bench report verify.sqlite`
+(including `--format=json`) for scripted triage. Any developer can download
+`verify.sqlite` or `perf.sqlite` from the failed or passing workflow run and
+inspect every proof, model search, property finding, profile, and benchmark
+chart locally with `./quality-bench serve verify.sqlite` or
+`./quality-bench serve perf.sqlite`.
 
 == Coverage limits
 
@@ -188,9 +200,13 @@ Inspect attempted, accepted, and rejected execution counts to confirm the
 property exercised useful inputs, because a campaign that rejects every input
 provides no passing evidence.
 
-CI treats unreached goals (`inconclusive`), zero accepted inputs, vacuous
-implications (`Solve.prove_target` / `Solve.prove_when_target`), and surviving
-mutants (`Model.mutants_target`, `Fuzz.mutants_target`) as verification
-failures rather than silent passes. Combining `Solve` proofs and `Model`
-searches with concrete fuzzing, runtime observations, and `Bench` workloads on
-the same sub-system checks both the specification and the compiled executable.
+`Model.Options` defaults to `verify: EveryStep`, checking state rules on every
+transition so a custom `key` cannot silently mask broken states. CI treats
+unreached goals (`inconclusive`), zero accepted inputs, vacuous implications
+(`Solve.prove_target`, `Solve.prove_when_target`), `UnreferencedSymbolic`
+mismatches (`Solve.prove_and_check*`), `VacuousAction` in symbolic models,
+`PorUnsound` in partial-order reduction, and surviving mutants
+(`Model.mutants_target`, `Fuzz.mutants_target`) as verification failures rather
+than silent passes. Combining `Solve` proofs and `Model` searches with concrete
+fuzzing, runtime observations, and `Bench` workloads on the same sub-system
+checks both the specification and the compiled executable.

@@ -1,0 +1,360 @@
+[#spec-quality-proof-chains-and-steering]
+= Specification quality, proof chains, and solver-steered fuzzing
+
+Writing a proof that returns `Proved` is only half the job. Five subtle
+problems show up in real verification work:
+
+* Your preconditions contradict each other, so an implication passes vacuously.
+* You want to verify the SAT solver's own UNSAT proof instead of trusting it.
+* The compiled Roc function drifted from the symbolic formula you proved.
+* A multi-step parser or allocator calculation is too big for one proof, and
+  splitting it by hand risks mismatches between stages.
+* Your fuzz target needs rare valid inputs (such as a sliding window straddling
+  a 16-bit wraparound) that random bytes almost never hit.
+
+Each section below addresses one of those problems with the `Solve` tools built
+for it.
+
+== Make sure a proof is not vacuous or over-constrained
+
+=== Catching impossible premises
+
+In boolean logic, `False => anything` is true. Suppose you tighten a guard and
+accidentally write `v.x.lt(5).both(v.x.gt(10)).implies(v.x.eq(99))`. Plain
+`Solve.prove` checks whether any assignment makes the implication false, finds
+none, and returns `Ok(Proved)` for a completely bogus conclusion.
+
+Three APIs guard against vacuous proofs:
+
+`Solve.prove_when` / `Solve.prove_when_target`:: Separate the precondition
+(`given`) from the conclusion (`claim`). The engine proves `given => claim`,
+then solves for a concrete witness satisfying `given`. If `given` is
+unsatisfiable, it returns `Vacuous` instead of `Proved`; otherwise it returns
+`Proved({ witness, effort })`.
+`Solve.prove_checked`:: Works on any claim without splitting out `given`. After
+proving `claim`, it walks positive-position implications and degenerate
+`if_else_claim` branches (where one branch is literal `True`), checks that
+every premise path is satisfiable, and flags top-level literal `False` premises
+as `Vacuous`.
+`Solve.prove_target`:: Runs that exact structural vacuity check automatically
+(`vacuity: Check` by default). Set `vacuity: Ignore` only when a claim
+intentionally contains a disabled branch.
+
+[source,roc]
+----
+expect match Solve.prove_when({
+    vars: { x: Solve.u8 }.Solve,
+    given: |v| v.x.lt(5).both(v.x.gt(10)),
+    claim: |v| v.x.eq(99),
+}) {
+    Ok(Vacuous(_)) => Bool.True # caught before a false proof can ship
+    _ => Bool.False
+}
+----
+
+=== Finding unneeded hypotheses and minimal UNSAT cores
+
+A second mistake is over-constraining a proof: adding five preconditions until
+the proof passes, without noticing that two of them were never needed (meaning
+a stronger fact is actually true) or that two rules secretly conflict.
+
+`check_necessity: Bool.True` on `Solve.prove_when_target`:: After proving
+`given => claim`, tests whether `claim` already held without `given` and flags
+unnecessary preconditions in the suite report.
+`Solve.audit_hypotheses`:: Takes a list of `NamedRule` hypotheses and a
+`claim`, proves `all(hypotheses) => claim`, and classifies every hypothesis:
+* On `Vacuous`, returns the minimal `conflicting` subset of rule names that
+  contradict each other.
+* On `Proved`, returns a concrete `witness` plus a minimal `used` list and the
+  redundant `unused` list. Because it switches hypotheses with crash-sound
+  short-circuiting selectors, a guard protecting a partial operation (such as
+  `v.d.neq(0)` before `v.a // v.d`) is kept in `used` and never falsely marked
+  redundant.
+`Solve.find_or_core`:: Given a `base` claim and a list of `NamedRule`
+constraints, returns either `Satisfiable(v)` or
+`UnsatCore({ core, core_indices, calls, effort })` with a minimal unsatisfiable
+subset (MUS) found via QuickXplain within one shared conflict budget.
+
+[source,roc]
+----
+audit = Solve.audit_hypotheses({
+    vars: { a: Solve.u8, b: Solve.u8 }.Solve,
+    hypotheses: [
+        { name: "b nonzero", rule: |v| v.b.neq(0) },
+        { name: "a bounded", rule: |v| v.a.lt(100) },
+    ],
+    claim: |v| (v.a // v.b).lte(v.a),
+})
+# Proved with used: ["b nonzero"], unused: ["a bounded"]
+----
+
+== Check the solver itself with DRUP certification
+
+Every counterexample (`Refuted`, `Crashes`, and `Found`) is already verified by
+running the returned numbers through a plain, non-solver evaluator: a bug in
+the SAT solver cannot forge a bad counterexample.
+
+An uncertified `Proved` or `None` answer is different: the solver is claiming
+that *no* bit assignment exists out of billions. To check that claim without
+trusting the SAT solver, `Solve` supports *DRUP proof certification*. The SAT
+solver (`rocsat`) emits a step-by-step unsatisfiability derivation, and an
+independent proof checker written in Roc replays every step against the exact
+bit-blasted CNF clauses. If any step fails validation, `Solve` aborts with
+`Err(InvalidProof(step_index))`.
+
+Certification is controlled by `Solve.Certify`:
+
+[cols="1,3",options="header"]
+|===
+|Policy |Behavior
+
+|`Auto`
+|Default on `Solve` suite targets (`prove_target`, `prove_when_target`,
+`find_target`, `ask_target`, `prove_and_check*`, `lemmas_target`) and symbolic
+`Model` suite targets. Certifies automatically when the CNF stays within
+`Solve.auto_certify_max_clauses` (`20_000`) and, for post-hoc certification of
+unexpected UNSAT `find` / `ask` results, within
+`Solve.auto_certify_max_conflicts` (`5_000`). If a claim exceeds an `Auto` cap,
+the suite emits an info note (`solve_auto_certify_skipped`) showing the count
+and how to force certification.
+
+|`Always`
+|Always logs and checks a DRUP proof on UNSAT regardless of formula size.
+Also activated across an entire suite run by passing `--certify` to
+`TARGET suite` or setting `ROC_STAR_SOLVE_CERTIFY=1`.
+
+|`Off`
+|Skips DRUP logging and checking. Default on direct pure helpers such as
+`Solve.prove_detailed_with` and `Solve.find_detailed_with` unless you pass
+`certify: Auto` or `certify: Always`.
+|===
+
+For standalone `expect` tests, call `Solve.prove_certified({ vars, claim })`,
+which returns `Ok(Proved({ proof_steps }))` when the proof checks out.
+
+=== What remains in the trusted computing base
+
+DRUP certification removes the SAT solver (`rocsat`) from the trusted computing
+base. What remains trusted is the front end that turns your Roc code into CNF:
+`SolveDsl`, term elaboration, and bit-blasting (plus the small DRUP checker
+itself). roc-star validates those front-end layers with exhaustive brute-force
+tests at small bit widths and a Z3 differential validation suite.
+
+== Tie symbolic proofs to compiled code
+
+A proof only checks the symbolic expression inside `claim`. If you optimize
+your compiled Roc function later (or write a separate symbolic translation by
+hand), the compiled code can silently diverge from what you proved. A subtler
+bug happens when a wrapper target cross-checks `symbolic` against `concrete`,
+yet `claim` accidentally restates a different expression and never calls
+`symbolic`.
+
+`Solve.prove_and_check` (for `U64`), `Solve.prove_and_check_signed` (for
+`I64`), and `Solve.prove_and_check_claim` (for `Bool`) close both gaps at once.
+They build a paired suite target (one conditional `Solve` proof and one
+differential `Fuzz` cross-check linked in the suite report) with one structural
+guarantee:
+
+* `claim` has signature `v, Uint -> Claim` (or `v, Claim -> Claim` for
+  `prove_and_check_claim`). The engine evaluates `symbolic(v)` once and passes
+  it in as the second argument.
+* If `claim` ignores that bound symbolic output, compilation fails with
+  `Err(UnreferencedSymbolic)`, making it impossible to prove one formula while
+  cross-checking another.
+* Setting `seed: Seeded(lower)` lazily mints a valid starting `Fuzz.Example`
+  from `given` and the bound claim so the fuzz target starts from a known-good
+  witness.
+* `certify` defaults to `Auto`, and `check_necessity: Bool.True` checks whether
+  `given` was actually needed.
+
+Here is the paired midpoint target from `examples/midpoint.roc`:
+
+[source,roc]
+----
+midpoint_pair = Solve.prove_and_check({
+    name: "midpoint",
+    vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
+    given: |v| v.lo.lte(v.hi),
+    symbolic: |v| careful(v.lo, v.hi),
+    claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
+    generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
+    lift: |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) },
+    concrete: |{ lo, hi }| careful(lo, hi).to_u64(),
+    show: Str.inspect,
+    seed: Seeded(|v| { lo: v.lo.value().to_u32_wrap(), hi: v.hi.value().to_u32_wrap() }),
+})
+----
+
+If you already have a separate proof and only want concrete differential
+checking, use the standalone `Solve.cross_check`, `Solve.cross_check_signed`,
+and `Solve.cross_check_claim` functions (for `roc test`) or their
+`cross_check*_target` suite wrappers.
+
+== Split large proofs into checked stages
+
+Proving an entire binary parser or multi-stage allocator in one monolithic
+claim mixes header validation, stride multiplication, and final buffer bounds
+into one slow formula. Splitting it into separate `prove_target` calls helps
+speed, but introduces a manual bookkeeping hazard: if you weaken Stage 1's
+postcondition later and forget to update Stage 2's precondition, both proofs
+keep passing even though the chain is broken.
+
+`Solve.LemmaChain` prevents stage handoffs from drifting. The chain carries the
+current stage's variable space (`vars`) and its proved frontier predicate
+(`current`) inside an opaque value. Each new stage automatically assumes the
+exact frontier proved by the stage before it, and every stage runs with
+non-vacuity checking and `certify: Auto` by default.
+
+Four combinators build a `LemmaChain`, and `Solve.lemmas_target` packages it as
+a suite target:
+
+[cols="1,3",options="header"]
+|===
+|Function |What it proves
+
+|`Solve.start_lemma`
+|Starts a chain by proving `assumes(v) => proves(v)` over `vars`.
+
+|`Solve.then_lemma`
+|Extends the chain over the same variable record, proving
+`prev_frontier(v) => proves(v)`.
+
+|`Solve.bridge`
+|Moves to a new variable record `vb` using a relational `link : va, vb -> Claim`,
+proving `prev_frontier(a) and link(a, b) => proves(b)`. Use this when the new
+stage introduces bounded ranges (`u16_in`, etc.) or non-functional relations.
+
+|`Solve.transfer`
+|Moves to a new *unbounded* variable record `vb` via a pure function
+`map : va -> vb`, proving `prev_frontier(a) => proves(map(a))` without doubling
+SAT variables. Fails with `Err(Malformed)` if `vars` declares bounded ranges
+(switch to `Solve.bridge` in that case).
+
+|`Solve.lemmas_target(name, chain)`
+|Turns the chain into a single `Star.suite` member running every stage in
+order.
+|===
+
+Here is a four-stage bounds proof for a binary header followed by fixed-stride
+12-byte entries:
+
+[source,roc]
+----
+header_ok = Solve.start_lemma({
+    name: "header-fits",
+    vars: { start: Solve.u16, len: Solve.u16 }.Solve,
+    assumes: |v| v.start.plus_overflows(6).not().both((v.start + 6).lte(v.len)),
+    proves: |v| v.len.gte(6),
+    variable_names: ["start", "len"],
+})
+
+entries_bridged = Solve.bridge(
+    header_ok,
+    {
+        name: "header-to-entries",
+        vars: { base: Solve.u16_in(0, 1000), count: Solve.u16_in(0, 10) }.Solve,
+        link: |a, b| a.len.gte(b.base),
+        proves: |b| b.base.lte(1000).both(b.count.lte(10)),
+        variable_names: ["base", "count"],
+    },
+)
+
+entries_checked = Solve.then_lemma(
+    entries_bridged,
+    {
+        name: "entries-span",
+        proves: |b| (b.base + b.count * 12).lte(1120),
+    },
+)
+
+end_checked = Solve.transfer(
+    entries_checked,
+    {
+        name: "entries-to-end-offset",
+        vars: Solve.u16,
+        map: |b| b.base + b.count * 12,
+        proves: |end_pos| end_pos.lte(1120),
+        variable_names: ["end_pos"],
+    },
+)
+
+target = Solve.lemmas_target("packet-bounds-pipeline", end_checked)
+----
+
+Each stage stays small, and the compiler enforces that every handoff uses the
+exact proved frontier from the stage before it.
+
+== Generate rare valid inputs for fuzzing
+
+Suppose you are fuzzing a sliding-window protocol with three 64-bit counters
+obeying `acked <= got <= sent <= acked + 8`, and you want inputs where the
+window straddles the 16-bit wire wraparound at `65_536`. Almost no random
+triple satisfies the ordering invariant at all, and only about 1 in 12,000 valid
+states crosses the 16-bit wrap.
+
+`Solve` can construct valid inputs directly from the constraint claim:
+
+`Solve.find(vars, claim)`:: Returns `Ok(Found(v))` for one satisfying
+assignment, or `Ok(None)` if none exists.
+`Solve.enumerate(vars, claim, limit)`:: Returns up to `limit` distinct
+satisfying assignments.
+`Solve.find_near(vars, claim, proposed)`:: Takes one proposed `U64` per free
+variable in declaration order and returns the satisfying assignment closest to
+those proposals under a deterministic bit-priority rule: earlier free variables
+win, and within each number higher bits win (minimizing `value xor proposal`).
+Any proposal that already satisfies the claim comes back unchanged, and
+proposing all zeros returns the smallest solution whenever the declared ranges
+start at zero.
+
+=== Precompiling formulas for fuzz targets (`prepare` and `ask`)
+
+Building a CNF formula from scratch on every fuzz input wastes time. Compile
+the claim once in a top-level constant and query it per input with `Solve.ask`:
+
+* `Solve.prepare(vars, claim)` compiles one base claim.
+* `Solve.prepare_with(vars, claim, extras)` compiles the base claim plus a list
+  of optional extra claims that cost nothing until a `Query` activates them by
+  index in `assuming`.
+* `Solve.ask(prepared, { near, assuming, within })` solves against the compiled
+  formula cleanly on every call; earlier `ask` calls never leak state into
+  later ones.
+
+In `examples/slidingWindow.roc`, the base claim states the window invariant and
+extra claim `0` forces the window across the 16-bit wire wrap. Raw fuzzer bytes
+propose counter values, and `Solve.ask` repairs them into valid wrapping states
+immediately.
+
+=== Minting lazy goal seeds (`prepare_named` and `mint_examples`)
+
+If you do not want solver overhead on every fuzz input, use `Solve` only to
+mint targeted corner-case seeds that load into the fuzzer's starting corpus:
+
+. Compile the constraints with `Solve.prepare_named(vars, base, named_rules)`.
+. Pass that prepared formula and a list of `GoalSeedSpec` records to
+  `Solve.mint_examples`.
+
+Solving runs lazily inside each `Fuzz.Example`'s `make` thunk. If a seed's
+requested assumptions turn out to be impossible (`None`), `mint_examples`
+automatically runs QuickXplain and crashes with the human-readable names of the
+conflicting constraints. In a `Star.suite`, you can also set
+`expect_mode: Satisfiable` on `Solve.find_target` or `Solve.ask_target` so an
+unexpected `None` is reported as a finding with an UNSAT diagnostic.
+
+=== Throughput trade-offs
+
+Every `Solve.ask` call invokes the SAT solver, so solver-steered fuzz
+generators are much slower than hand-written constructive generators. On an
+Apple Silicon Mac:
+
+* `examples/slidingWindow.roc` (three counters plus one optional wrap claim)
+  runs at roughly 200 inputs per second.
+* A larger full-link state with frames and acknowledgements ran at 15 to 23
+  inputs per second via `Solve`, compared to around 138,000 inputs per second
+  with a hand-written constructive generator.
+
+Use `Solve.mint_examples` to seed rare corner cases for a fast constructive
+generator, or use `Solve.ask` directly while prototyping when the validity
+constraints are already written as a `Solve.Claim`.
+
+The link:api/Solve/index.html[`Solve` API reference] documents every type and
+function.

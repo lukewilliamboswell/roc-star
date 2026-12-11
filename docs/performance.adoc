@@ -13,19 +13,23 @@ pathological shapes. Pull a pure sub-system (a parser, queue, encoder, or
 layout pass) out of your codebase and pick the performance tool that answers
 your current question.
 
-Every tool in this chapter builds on three core measurements:
+Every tool in this chapter builds on three core measurements. You do not need
+prior experience with `perf` or hardware counters to read them:
 
-Retired instructions:: The number of machine instructions the CPU actually
-executed to completion during an operation. Instruction counts repeat almost
-identically from run to run on the same machine, making them the most reliable
-figure for comparing before and after a change.
-Wall time:: The elapsed clock time a caller actually waits for. It reflects
-memory latency, cache behavior, and CPU speed, so use it to confirm that fewer
-instructions translate into real speedup, while expecting a few percent of noise
-from whatever else the machine is doing.
-Exact allocations, requested bytes, and peak live bytes:: Tracked directly by
-the platform's allocator on every run. They expose hidden copies, reallocation
-churn, and memory retention that instruction counts alone can mask.
+Retired instructions:: How many basic work steps the CPU completed during one
+run. Think of it like counting steps walked on a route instead of watching a
+stopwatch: background apps can slow down the clock, but the step count repeats
+almost identically from run to run on the same machine. Compare instructions
+first when judging whether a change did less work.
+Wall time:: The stopwatch time a caller actually waits for. It captures memory
+latency, cache misses, and CPU clock speed, so use it to confirm that fewer
+instructions deliver real speedup, while expecting a few percent of noise from
+other activity on the machine.
+Exact allocations, requested bytes, and peak live bytes:: Counted directly by
+the platform's allocator on every run. They show how many times your code asked
+for heap memory, how many total bytes it churned through, and the highest
+amount held at once, catching hidden copies and reallocation churn that CPU
+numbers alone can mask.
 
 Match the tool to the question you are asking:
 
@@ -111,6 +115,9 @@ Common `suite` options:
 `--target=NAME`:: Run only one named target from the suite.
 `--time=SECONDS`:: Set the duration of each fuzz campaign.
 `--timeout=SECONDS`:: Bound each target's execution time.
+`--certify`:: Force independent DRUP proof checking for every `Solve` and
+symbolic `Model` claim in the suite, including proofs above the default
+`certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
 `--sentinel`:: Remeasure the smallest benchmark case at the end of a sweep to
 check for machine timing drift.
 `--source-dir=DIR`:: Add a source lookup root for the `Bench` and `Profile`
@@ -120,33 +127,69 @@ campaign failure and save a smaller witness when it reproduces the same kind of
 finding.
 `--db=PATH`:: Choose a new database path for each report. Without `--db`, the
 executable names the file for you in the working directory.
+`--agent`:: Print one compact Markdown repair report on standard output instead
+of the interactive progress lines (also `ROC_STAR_AGENT=1`). You can render
+the same report later from any saved database with
+`TARGET report results.sqlite` (or `--format=json`).
 `--serve`:: Open the interactive report while the suite is running. Once the
 suite finishes, the live `Bench` and `Profile` views let you run follow-up
 probes (re-measuring individual cases or selected saved inputs) and store those
 probes in the same database while keeping the original measurements intact for
 comparison.
 
-Start on the suite overview page to see what finished, what failed, and which
-measurements carry caveats, then open any target to inspect its evidence.
+When an interactive `suite` run finishes, it prints a one-line footer per
+target drawn from `v_assurance_summary` (for example `[verified] solve ...` or
+`[verified/caveat] model_explore ...`) showing each target's status, any trust
+caveat, and headline assurance evidence before printing the database path. The
+`--agent` and `TARGET report` views organize the same database into a
+prioritized repair queue, a `Limits` section flagging uncertified claims,
+`vacuity: Ignore`, standalone `Solve` targets without concrete fuzz
+cross-checking, `Fingerprint128`, and `verify: NewStates`, and a `Passed`
+section carrying each passed target's evidence summary.
+
+Open `results.sqlite` in the browser with `TARGET serve results.sqlite`:
+
+* *Suite overview*: groups targets into `Needs attention`, `In progress`,
+  `Passed with caveats`, and `Passed`. Each row shows the target's evidence
+  summary plus up to three inline assurance chips: positive signals (`DRUP`,
+  `Exhausted`, `Cross-checked`, `Mutants 100%`), caveats (`Bounded`,
+  `Fingerprint128`, `Vacuity ignored`, `Dead events`, `Budget >=75%`,
+  `Low accept`, `Mutants <100%`), and search context (`Uncertified`, `Exact`,
+  `Key-only`, `EveryStep`, `POR on`).
+* *`Solve`, `Model`, and `Fuzz` views*: open with a persistent Evidence & Trust
+  Boundary strip at the top showing certification, vacuity, search extent,
+  deduplication, acceptance, and clickable links to paired targets (`Proof`,
+  `Model`, `Symbolic`, `Fuzz`, `Mutants`). Symbolic `Model` views also display
+  the DRUP claims table and certificate badge. The "Measurement and execution
+  notes" panel opens automatically whenever a target carries a `caveat`,
+  `warning`, or `error` note and stays collapsed for info-only notes.
+* *SQL tab*: runs read-only `SELECT` queries against the database and includes
+  clickable starter presets (`Suite overview`, `Assurance summary`,
+  `Repair queue`, `Mutation scores`, `CPU speed & IPC health`,
+  `Bench case summary`, `Missed fuzz goals`, `Solver effort`, and
+  `List all tables`).
+
 Instruction counts use a process-wide hardware counter on macOS and a
 user-space thread counter on Linux; the report falls back to wall time where
 hardware counters are unavailable. A single measurement has unknown dispersion.
 
 The finished `results.sqlite` is a self-contained, shareable artifact that
 includes captured inputs and source text. Open it later with `TARGET serve`, or
-query it directly with SQL:
+query `v_assurance_summary` directly with SQL:
 
 [source,sql]
 ----
-SELECT seq_order, kind, name, status, trust_level, duration_ms
-FROM v_suite_overview
+SELECT seq_order, kind, name, status, trust_level, evidence_summary
+FROM v_assurance_summary
 ORDER BY seq_order;
 ----
 
 Run the query with `sqlite3 -readonly results.sqlite` or inside the report's
-SQL tab. Finished targets remain recorded in the database even if a later
-worker crashes. The server listens on `127.0.0.1` only; pass `--port=N` to pick
-a port and `--no-open` to print the URL without launching a browser.
+SQL tab (use `v_suite_overview` for timing columns such as `duration_ms` and
+`v_repair_queue` for prioritized findings). Finished targets remain recorded in
+the database even if a later worker crashes. The server listens on `127.0.0.1`
+only; pass `--port=N` to pick a port and `--no-open` to print the URL without
+launching a browser.
 
 == Write a workload
 
@@ -425,9 +468,17 @@ platform.
 
 === Read the growth and the findings
 
-`growth` separates each metric into a fixed overhead (paid regardless of size)
-and a growing part, then names the simplest shape that fits the measurements:
-`constant`, `log n`, `linear`, `n log n`, `quadratic`, or `cubic`. For example,
+Growth curves answer a practical question: when you double the input size, how
+much does the work grow? If cost stays flat, it is `constant`; if it adds a
+small fixed amount per doubling, it is `log n`; if it doubles, it is `linear`;
+if it grows slightly faster than double (typical of sorting), it is `n log n`;
+if it quadruples, it is `quadratic`; and if it grows eightfold, it is `cubic`.
+Real code also pays a fixed startup fee regardless of input size, which can
+make a quadratic loop look flat on tiny inputs.
+
+`growth` splits each metric into that fixed overhead and the growing part, then
+names the simplest shape that fits the measurements: `constant`, `log n`,
+`linear`, `n log n`, `quadratic`, or `cubic`. For example,
 `linear: 10.5 M fixed + 510 k per unit of size` means 10.5 M at size 0 plus
 510 k per unit; other shapes show the growing share at the largest size.
 Fitting requires at least three sizes spanning a factor of four.

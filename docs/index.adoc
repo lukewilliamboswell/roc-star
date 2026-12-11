@@ -12,23 +12,23 @@
 
 [.lead]
 roc-star is a correctness and performance toolbox for pure Roc code, built as a
-Roc platform. Slice pure sub-systems out of your application, pick or combine
-the tools each slice needs, and run them with the `roc` toolchain you already
+Roc platform. Carve pure sub-systems out of your application, pick or combine
+the checks each slice needs, and run them with the `roc` toolchain you already
 have.
 
-Each tool answers a distinct question and feeds results into the others. `Fuzz`
-checks correctness oracles over typed, generated inputs guided by seeds and
-coverage feedback, while `Star` observations check what a passing run actually
+Each tool answers a specific question and feeds results into the others. `Fuzz`
+checks rules written in ordinary Roc over generated inputs guided by seeds and
+branch coverage, while `Star` observations confirm what a passing run actually
 reached using goals, trace rules, and allocation baselines. `Model` checks
-stateful components by searching small worlds exhaustively, proving symbolic
-invariants, testing specification strength with mutants, and fuzzing larger
-worlds. `Solve` proves or refutes claims about fixed-width integer arithmetic
-for every value at once. For performance, `Bench`, `Target.with_budget`, `cost`,
-and `profile` measure scaling, enforce per-input cost ceilings, search for
-worst-case inputs, and attribute CPU time and allocations to source lines.
-`Star.suite` combines any of these targets into one self-contained executable
-whose `suite` and `serve` commands keep correctness and performance evidence in
-a single SQLite report.
+stateful components by exploring every sequence in a small world, proving
+properties across unbounded steps, auditing specs with mutants, and fuzzing
+larger worlds. `Solve` checks fixed-width integer formulas for every possible
+value at once and certifies proofs automatically with DRUP certificates. For
+performance, `Bench`, `Target.with_budget`, `cost`, and `profile` measure how
+work grows with input size, enforce per-input ceilings, hunt for slow inputs,
+and point to the hot Roc functions and lines. `Star.suite` packages any mix of
+these targets into one executable whose `suite`, `report`, and `serve` commands
+keep correctness and performance evidence together in a single SQLite database.
 
 ifdef::backend-html5[]
 link:api/index.html[Browse the generated API reference] ·
@@ -38,34 +38,38 @@ endif::[]
 
 .How to use this manual
 ****
-New to roc-star:: Start with <<why-fuzz-a-roc-application>> to learn how to
-slice a codebase into sub-systems, move beyond golden test tables, match each
-tool to the question you are asking, and know where each tool stops.
-Ready to try it:: Follow <<fuzz-your-first-function>> to test a small Roc
-module with a correctness oracle and seeds, work through a real failure, and
-evolve it into a suite with a performance workload.
-Writing targets:: Read <<design-effective-targets>> for correctness oracles,
-typed generators, purposeful seeds, organizing and naming `Star.suite`
-applications, and choosing `--fuzz` vs. `--debug` builds; then read
-<<check-what-passing-does-not-show>> for goals, trace rules, and allocation
-baselines.
-Stateful code:: Read <<model-a-component-and-check-it>> to describe a component
-as a state machine, search every sequence in a small world, and fuzz the same
-machine over a larger one.
-Integer arithmetic:: Read <<prove-facts-about-integer-arithmetic>> to prove a
-claim about fixed-width integers for every value, or get the exact values that
-break it.
-Performance:: Read <<measure-and-profile-performance>> to measure scaling with
-`Bench` workloads and `max_growth`, enforce per-input budgets with
-`Target.with_budget`, search for expensive inputs, and profile CPU and
-allocations.
-Suite reports:: Follow <<inspect-a-suite-report>> to run proofs, models, fuzz
-targets, profiles, and workloads together in one SQLite report and inspect it
-in the browser.
+New to roc-star:: Start with <<why-fuzz-a-roc-application>> to slice a codebase
+into pure sub-systems, move past hardcoded test tables, match each tool to the
+question in front of you, and learn where each tool stops.
+First walkthrough:: Follow <<fuzz-your-first-function>> to test a small Roc
+module with rules and seeds, fix a real failure, and grow it into a suite with a
+benchmark workload.
+Fuzz targets and observations:: Read <<design-effective-targets>> for properties,
+typed generators, seeds, `Star.suite` layout, and `--fuzz` vs. `--debug` builds;
+then read <<check-what-passing-does-not-show>> for goals, trace rules, and
+allocation ratchets.
+Stateful code (fundamentals):: Read <<model-a-component-and-check-it>> to
+describe a component as a state machine, search every sequence in a small world,
+and fuzz the same machine over a larger one.
+Stateful code (deep models and proofs):: Continue with
+<<deep-states-liveness-and-symbolic-models>> for larger state spaces, recovery
+and liveness rules, mutation checks, partial-order reduction, and symbolic
+models cross-checked against concrete code.
+Integer proofs (fundamentals):: Read <<prove-facts-about-integer-arithmetic>> to
+check a claim about fixed-width integers for every value at once, or get exact
+values that break it.
+Integer proofs (spec quality and chains):: Continue with
+<<spec-quality-proof-chains-and-steering>> for vacuity and premise checks, DRUP
+proof certificates, multi-stage `LemmaChain` proofs, concrete cross-checking,
+and solver steering.
+Performance and suite reports:: Read <<measure-and-profile-performance>> for
+`Bench` workloads, `max_growth` ceilings, `Target.with_budget`, worst-case cost
+search, and CPU/allocation profiling; follow <<inspect-a-suite-report>> for
+unified SQLite suite reports, `v_assurance_summary`, and the browser UI.
 Running campaigns:: Continue with <<run-and-maintain-fuzzing-campaigns>> for
 bounds, corpora, status output, failure diagnosis, and the command reference.
-CI maintainer:: Read <<add-fuzzing-to-ci>> for a bounded GitHub Actions
-pattern and the report it leaves.
+CI maintainer:: Read <<add-fuzzing-to-ci>> for bounded GitHub Actions jobs,
+forced `--certify` suites, and fast triage from SQLite and `--agent` reports.
 How it works:: Read <<understand-roc-star-internals-and-advanced-features>> for
 the runtime model, generator dispatch, binary input format, and raw engine
 options.
@@ -84,7 +88,11 @@ include::observations.adoc[leveloffset=+1]
 
 include::modelling.adoc[leveloffset=+1]
 
+include::modelling-advanced.adoc[leveloffset=+1]
+
 include::solve.adoc[leveloffset=+1]
+
+include::solve-advanced.adoc[leveloffset=+1]
 
 include::performance.adoc[leveloffset=+1]
 

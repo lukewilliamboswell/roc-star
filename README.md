@@ -37,22 +37,28 @@ roc-star helps Roc programmers verify correctness and performance together.
   baselines: a rise fails CI, while a fall passes and can be accepted to
   tighten the baseline.
 - **State-machine models (`Model`)** describe a stateful component once, search
-  every sequence in a small world under `roc test`, check specification strength
-  with mutants, prove bitvector invariants symbolically, and fuzz the same
-  machine over a large world.
-- **Integer proofs (`Solve`)** prove a claim about fixed-width integer
-  arithmetic for every value at once (with vacuity checks, hypothesis auditing,
-  concrete cross-checking, and optional DRUP proof verification), or return
-  exact values that break or crash it.
+  every sequence in a small world under `roc test` (with `verify: EveryStep` by
+  default and partial-order reduction spot-checking), audit spec strength with
+  mutants, prove bitvector invariants with `SymbolicMachine` cross-checked
+  against concrete models (`Model.cross_check*`), and fuzz the same machine
+  over a large world.
+- **Integer proofs (`Solve`)** prove claims about fixed-width integer
+  arithmetic for every value at once, chain multi-stage proofs with
+  `LemmaChain`, check vacuity and hypothesis necessity, cross-check against
+  compiled Roc, and run automatic DRUP proof certification (`certify: Auto`, or
+  `--certify` to force it everywhere), or return exact values that break or
+  crash a claim.
 - **Performance workloads, budgets, cost search, and profiling (`Bench`,
   `Target.with_budget`, `cost`, `profile`)** measure how instructions, time,
   and allocations scale against `max_growth` ceilings, fail inputs that exceed
   per-input budgets, search for worst-case inputs, and attribute CPU and
   allocation profiles to Roc functions and source lines.
-- **Suites and SQLite reports (`Star.suite`, `suite`, `serve`)** combine any of
-  these targets into one executable, run them in sequence, and store all
-  verification and performance evidence in one shareable SQLite database that
-  opens in the browser or answers SQL queries.
+- **Suites and SQLite reports (`Star.suite`, `suite`, `report`, `serve`)**
+  combine any of these targets into one executable, run them in sequence, and
+  store all verification and performance evidence in one shareable SQLite
+  database with unified assurance summaries (`v_assurance_summary`, interactive
+  footer, `--agent` reports, and a browser UI with Evidence & Trust Boundary
+  strips).
 
 Proofs and small-world searches check the claim you wrote under the model's
 assumptions, not the compiler or unmodeled code. Pairing them with fuzz targets
@@ -111,9 +117,11 @@ target = Fuzz.target_with({
 ```
 
 The [roc-star manual](https://lukewilliamboswell.github.io/roc-star/) starts
-from first principles in [the introduction](docs/overview.adoc) and covers
-target design, observations, models, proofs, performance workloads and suite
-reports, campaigns, CI evidence, release verification, and platform development.
+from first principles in [the introduction](docs/overview.adoc) and progresses
+through target design, observations, state-machine models (fundamentals and
+deep/symbolic models), integer proofs (fundamentals and spec quality,
+`LemmaChain`, and steering), performance workloads and suite reports,
+campaigns, CI evidence, release verification, and platform development.
 The site also provides the
 [generated API reference](https://lukewilliamboswell.github.io/roc-star/api/)
 and a downloadable PDF manual.

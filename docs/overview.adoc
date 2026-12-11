@@ -9,12 +9,23 @@ wall. Correctness is also only half of software quality: a function that returns
 the right answer while slowing down quadratically on larger inputs, or
 allocating far more memory than expected, still hurts real users.
 
-`roc-star` is a correctness and performance toolbox for pure Roc code. You do
-not need prior experience with fuzzing, formal methods, state-machine models,
-SAT solvers, or hardware performance counters to use it. This chapter builds
-each idea from first principles so you can choose the right tool for the
-question in front of you, understand where each tool stops, and combine tools
-on the same code.
+`roc-star` is a correctness and performance toolbox for pure Roc code. It is
+written for working Roc developers: you do not need an applied-math or
+CS-theory background, nor prior experience with fuzzers, model checkers, SAT
+solvers, or hardware counters. Every idea in this manual starts from a concrete
+programming question and builds up in plain Roc:
+
+. Carve a pure sub-system (a parser, cache, index math, or protocol state) out
+  of your application.
+. Start with plain rules in ordinary Roc and a handful of deliberate seed
+  inputs.
+. Validate both your code and your specification using reachability goals,
+  trace rules, vacuity checks, and mutants.
+. Bring in state-machine models (`Model`) or integer proofs (`Solve`) where a
+  slice needs exhaustive sequence or arithmetic checks.
+. Measure scaling and per-input costs (`Bench`, budgets, and `profile`) in the
+  same file as your correctness checks.
+. Inspect unified assurance evidence across every check in one SQLite report.
 
 == Beyond golden test tables: rules, oracles, and seeds
 
@@ -95,17 +106,22 @@ rules within one run), and measured allocation regions
 failures; a per-example allocation baseline that tightens like a ratchet
 
 |Does a stateful component hold up across arbitrary sequences of calls?
-|A xref:modelling.adoc#describe-the-machine[state-machine model] (`Model`)
+|A xref:modelling.adoc#describe-the-machine[state-machine model] (`Model`),
+extending to
+xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[deep states, liveness, and symbolic models]
 |A *state machine* (initial state, enabled events, step function, and rules)
 |Exhaustive search verdict plus a shortest breaking trace in a small world; a
-fuzz target over the same machine for a large world
+fuzz target over the same machine for a large world; optional symbolic proofs
+and mutant checks
 
 |Does this fixed-width integer calculation hold for every possible value?
-|An xref:solve.adoc#declare-free-variables-and-a-claim[integer proof] (`Solve`)
+|An xref:solve.adoc#declare-free-variables-and-a-claim[integer proof] (`Solve`),
+extending to
+xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[spec quality, proof chains, and steering]
 |*Free variables* (unspecified fixed-width integers) and a logical claim about
 them
-|`Proved` for all values at once, or exact values that refute the claim or
-cause an overflow/crash
+|`Proved` for all values at once (with automatic DRUP certification on suite
+targets), or exact values that refute the claim or cause an overflow/crash
 
 |How does cost grow as inputs get larger, and which functions carry that cost?
 |xref:performance.adoc#measure-and-profile-performance[Workloads and growth ceilings] (`Bench`)
@@ -158,17 +174,42 @@ mutation checks (`Model.check_mutants`, `Model.mutants_target`, and
   unreached, which is why roc-star reports an unreached goal as `inconclusive`
   instead of passed.
 * *Model search* checks every reachable state only within the small world and
-  depth you specify. Fuzzing the same model (`walk_target`, `apply_target`)
-  explores much larger worlds without a completeness guarantee, and symbolic
-  checks (`Model.SymbolicMachine`) verify a separate symbolic encoding that
-  should still be checked against concrete behavior.
+  depth you specify (see
+  xref:modelling.adoc#model-a-component-and-check-it[Model a component and check it]
+  and
+  xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Deep states, liveness, and symbolic models]).
+  `Model.Options` defaults to `verify: EveryStep`, checking state rules on every
+  transition so a custom `key` cannot silently mask broken states (`verify:
+  NewStates` is opt-in and flagged as a caveat with custom keys). Partial-order
+  reduction (`independent`) includes inline diamond spot-checking (failing with
+  `PorUnsound` if an assumed commutation breaks), and
+  `Model.check_independence` validates the predicate exhaustively. Fuzzing the
+  same model (`walk_target`, `apply_target`) explores larger worlds without a
+  completeness guarantee. Symbolic checks (`Model.SymbolicMachine`) verify a
+  separate symbolic encoding, so tie them back to your concrete `Model.Machine`
+  with `Model.cross_check_trace`, `Model.cross_check_explore`,
+  `Model.cross_check_walk_target`, or `Model.cross_check_apply_target`.
 * *`Solve`* operates on fixed-width integers of 1 to 64 bits and checks only
-  the claim you wrote. Multiplying free variables makes solving sharply harder
-  with each bit. Plain `Proved` trusts the SAT solver (use
-  `Solve.prove_certified` or `certify: Bool.True` to verify the solver's UNSAT
-  proof against the bit-blasted CNF, while term elaboration and bit-blasting
-  remain trusted). Using `Solve` as a fuzz generator is orders of magnitude
-  slower than a typed `Fuzz` generator.
+  the claim you wrote (see
+  xref:solve.adoc#prove-facts-about-integer-arithmetic[Prove facts about integer arithmetic]
+  and
+  xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Spec quality, proof chains, and steering]).
+  Multiplying free variables makes solving sharply harder with each bit. Suite
+  proof targets (`Solve.prove_target`, `Solve.prove_when_target`,
+  `Solve.lemmas_target`, `Solve.prove_and_check*`) and symbolic `Model` suite
+  targets (`Model.prove_inductive_target`, `Model.bmc_target`,
+  `Model.prove_k_inductive_target`) default to `certify: Auto`, which
+  automatically verifies every UNSAT proof up to 20,000 CNF clauses with an
+  independent DRUP certificate and removes the SAT solver (`rocsat`) from the
+  trusted computing base for everyday proofs. Set `certify: Always` on a target
+  or pass `--certify` to `TARGET suite` to require DRUP checking regardless of
+  size. Direct `roc test` calls (`Solve.prove`, `Solve.prove_within`) skip DRUP
+  checking unless you call `Solve.prove_certified` or pass `certify: Auto` /
+  `Always` to `Solve.prove_detailed_with` or `Solve.prove_checked`. `SolveDsl`,
+  term elaboration, and bit-blasting remain trusted, so pair proofs with
+  concrete cross-checking (`Solve.cross_check*`, `Solve.prove_and_check*`).
+  Using `Solve` as a fuzz generator is orders of magnitude slower than a typed
+  `Fuzz` generator.
 * *`Bench` and `profile`* describe the sizes, input shapes, and machine you
   measured. They cannot predict behavior on a different input shape or a
   dramatically larger scale, and accurate function/line attribution requires
