@@ -5753,6 +5753,11 @@ check_transition_step = |ctx, c_before, s_before, c_ev| {
 		Ok(Bool.False) => return BadStep(StateOutsideDomain({ state: c_after }))
 		Err(prob) => return BadStep(SymbolicCrashed({ context: "state domain", state: c_after, problem: SymbolicModel.map_solve_problem(prob) }))
 	}
+	match (ctx.lowered.state_domain.member)(s_after_step).eval() {
+		Ok(Bool.True) => {}
+		Ok(Bool.False) => return BadStep(StepMismatch({ state: c_before, event: c_ev, concrete_after: c_after }))
+		Err(prob) => return BadStep(SymbolicCrashed({ context: "step:${idx.to_str()}", state: c_before, problem: SymbolicModel.map_solve_problem(prob) }))
+	}
 	match (ctx.lowered.same)(s_after_lifted, s_after_step).eval() {
 		Ok(Bool.True) => {}
 		Ok(Bool.False) => return BadStep(StepMismatch({ state: c_before, event: c_ev, concrete_after: c_after }))

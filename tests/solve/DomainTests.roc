@@ -288,3 +288,18 @@ expect {
 		_ => Bool.False
 	}
 }
+
+## An untyped action must not borrow its sibling's width. A noncanonical
+## choose that is semantically correct still passes the guarded check.
+expect {
+	typed = Model.symbolic_action(Tick, |s| s.eq(0), |s| s + 1)
+	untyped = Model.symbolic_action(Tick, |s| s.eq(0), |_| Solve.num(0))
+	mixed = { ..machine, actions: [typed, untyped] }
+	reset = Model.symbolic_action(Tick, |s| s.eq(0), |_| Solve.Uint.from_u8(0))
+	valid = { ..machine, actions: [typed, reset], choose: |c, a, b| Solve.if_else(c.not(), b, a) }
+	bad = { ..valid, choose: |_, a, _| a }
+	match (Model.bmc(mixed, { depth: 1 }), Model.bmc(valid, { depth: 1 }), Model.bmc(bad, { depth: 1 })) {
+		(Ok(Violated({ rule: "state domain", .. })), Ok(Holds(_)), Ok(Violated({ rule: "symbolic choose/share", .. }))) => Bool.True
+		_ => Bool.False
+	}
+}

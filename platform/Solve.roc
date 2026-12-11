@@ -701,6 +701,7 @@ Solve := [].{
 		valid : Bool,
 		member : v -> Claim,
 		equal : v, v -> Claim,
+		successor : Uint, List(v), v -> Claim,
 	}
 
 	domain : Vars(v) -> Domain(v) where [v.Symbolic]
@@ -712,6 +713,7 @@ Solve := [].{
 			valid: SymbolicShape.canonical(schema, decls.len()),
 			member: |v| Claim.(SymbolicShape.member(schema, decls, encode_symbolic(v))),
 			equal: |a, b| Claim.(SymbolicShape.equal(encode_symbolic(a), encode_symbolic(b))),
+			successor: |Uint.(tag), branches, result| Claim.(SymbolicShape.successor(schema, decls, tag, branches.map(encode_symbolic), encode_symbolic(result))),
 		}
 	}
 

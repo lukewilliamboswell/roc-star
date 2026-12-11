@@ -1511,15 +1511,8 @@ chosen_step = |machine, state, choice| {
 ## operations in unselected actions lazy.
 checked_successor : SymbolicModel.Machine(state, event), state, StepChoice(event), state -> Solve.Claim
 checked_successor = |machine, before, choice, after| {
-	var $checks = [(machine.state_domain.member)(after)]
-	var $i = 0.U64
-	for act in machine.actions {
-		ev = choice.events.get($i) ?? crash "choice.events matches actions"
-		direct = (act.step)(before, ev)
-		$checks = $checks.append(choice.tag.eq(Solve.num($i)).implies((machine.same)(direct, after)))
-		$i = $i + 1
-	}
-	Solve.all($checks)
+	branches = List.map2(machine.actions, choice.events, |act, ev| (act.step)(before, ev))
+	(machine.state_domain.successor)(choice.tag, branches, after)
 }
 
 chosen_step_always : List(SymbolicModel.Action(state, event)), List(SymbolicModel.NamedRule(SymbolicModel.Transition(state, event), Solve.Claim)), state, StepChoice(event), state -> Solve.Claim
