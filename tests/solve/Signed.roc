@@ -129,3 +129,15 @@ expect {
 		),
 	)
 }
+
+# Remainder has its own definedness even when the quotient is unrepresentable.
+expect {
+	min_rem = |x, y| x % y
+	min_rem(I8.lowest, -1.I8) == 0
+		and min_rem(I16.lowest, -1.I16) == 0
+		and min_rem(I32.lowest, -1.I32) == 0
+		and min_rem(I64.lowest, -1.I64) == 0
+		and Solve.find(Solve.u8, |x| x.eq(128).both(x.rem_signed(255).eq(0))) == Ok(Found(128))
+		and Solve.prove(Solve.u8, |x| x.rem_signed(255).eq(0)) == Ok(Proved)
+		and Solve.prove(Solve.u8, |x| x.div_signed(255).eq(0).either(x.neq(0))) == Ok(Crashes(128))
+}

@@ -174,8 +174,8 @@ instead.
 
 |`plus_signed`, `minus_signed`, `times_signed`, `div_signed`, `rem_signed`, `lt_signed`, `lte_signed`, `gt_signed`, `gte_signed`, `to_width_signed`, `plus_overflows_signed`, `minus_overflows_signed`, `times_overflows_signed`
 |Interpret the same bits as a two's-complement signed integer (matching `I8`
-through `I64`), crashing on signed overflow, zero divisors, and `INT_MIN // -1`
-or `INT_MIN % -1`.
+through `I64`), crashing on signed overflow and zero divisors.
+`INT_MIN // -1` overflows. The remainder `INT_MIN % -1` is zero.
 |===
 
 Because `implies`, `Solve.all`, `Solve.any`, and `Solve.if_else` evaluate left

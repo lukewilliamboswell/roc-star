@@ -1668,7 +1668,7 @@ Term := [
 			(x, y, width) = words(a, b, env, frame)?
 			if y == 0 {
 				Err(DivByZero)
-			} else if x == sign_bit(width) and y == mask(width) {
+			} else if op == Div and x == sign_bit(width) and y == mask(width) {
 				Err(Overflow)
 			} else {
 				ax = magnitude(x, width)
@@ -2208,7 +2208,9 @@ expect {
 		and Term.eval(SignedDiv(Rem, Const(256 - 7, 8), Const(2, 8)), []) == Ok(Word(256 - 1, 8))
 		and Term.eval(SignedDiv(Rem, Const(7, 8), Const(256 - 2, 8)), []) == Ok(Word(1, 8))
 		and Term.eval(SignedDiv(Div, Const(128, 8), Const(255, 8)), []) == Err(Overflow)
-		and Term.eval(SignedDiv(Rem, Const(128, 8), Const(255, 8)), []) == Err(Overflow)
+		and Term.eval(SignedDiv(Rem, Const(128, 8), Const(255, 8)), []) == Ok(Word(0, 8))
+		and Term.eval(SignedDiv(Rem, Const(1, 1), Const(1, 1)), []) == Ok(Word(0, 1))
+		and Term.eval(SignedDiv(Rem, Const(1, 8), Const(0, 8)), []) == Err(DivByZero)
 		and Term.eval(SignedDiv(Div, Const(1, 8), Const(0, 8)), []) == Err(DivByZero)
 		and Term.eval(SignedDiv(Div, Const(1, 1), Const(1, 1)), []) == Err(Overflow)
 }

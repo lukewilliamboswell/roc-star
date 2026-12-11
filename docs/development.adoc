@@ -86,7 +86,9 @@ installed version with the native recipe in `scripts/native-deps.json`.
 [source,sh]
 ----
 blueprint tasks          # list the declared tasks
-blueprint run check      # everything a pull request must pass that needs no host
+blueprint run check      # repository checks and Roc tests
+blueprint run lean       # type-check the foundational theorems
+blueprint run z3         # compare solver results and generated clauses
 blueprint shell          # enter the environment and run scripts/*.roc directly
 ----
 
@@ -117,6 +119,21 @@ supporting modules, the cases that describe them, and that release's exact
 platform URL. Nothing else in an archived example differs from the repository.
 The `Nightly compatibility` workflow runs the latest release's archive, exactly
 as published, on the latest nightly every day.
+
+=== Check proof obligations
+
+Use `blueprint run lean` after changing a proof rule. Match the premises
+in `proofs/Assurance.lean` to the generated queries using the checklist in
+`proofs/README.md`. Add a failing example for an omitted premise and a
+passing example with the premise satisfied. Lean checks the logical
+arguments. The Roc tests exercise the functions that construct the queries.
+
+Use `blueprint run z3` after changing arithmetic, elaboration or SAT
+lowering. The task runs a native signed remainder probe, compares generated
+clauses with integer arithmetic, and checks solver verdicts and models
+against SMT queries. An unknown answer or budget exit fails this task.
+The formal checks use the separate `formal` environment in `Blueprint.roc`.
+Platform users need neither Lean nor Z3.
 
 === Maintain the tooling
 

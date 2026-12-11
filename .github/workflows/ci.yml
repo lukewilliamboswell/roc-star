@@ -115,6 +115,12 @@ jobs:
       - name: Check the scripts, the platform and every target
         run: blueprint run check
 
+      - name: Check foundational obligations with Lean 4
+        run: blueprint run lean
+
+      - name: Cross-check the solver and generated clauses with Z3
+        run: blueprint run z3
+
       - name: Generate and audit the API reference
         env:
           ROC_DOCS_URL_ROOT: /roc-star/main

@@ -481,7 +481,7 @@ Solve := [].{
 		div_signed = |Uint.(a), Uint.(b)| Uint.(SignedDiv(Div, a, b))
 
 		## Signed remainder (matching Roc `I8`..`I64`). Crashes on zero divisor
-		## (`DivByZero`) and `I_MIN % -1` (`Overflow`).
+		## (`DivByZero`). The remainder `I_MIN % -1` is zero.
 		rem_signed : Uint, Uint -> Uint
 		rem_signed = |Uint.(a), Uint.(b)| Uint.(SignedDiv(Rem, a, b))
 	}

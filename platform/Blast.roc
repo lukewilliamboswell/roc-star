@@ -439,12 +439,12 @@ Blast := [].{
 		}
 		SignedDiv(op, a, b) => {
 			(net1, xs, ys, both) = words(net, scope, a, b)?
-			(net2, q, r, valid) = Circuit.divide_signed(net1, xs, ys)
-			(net3, defined) = Circuit.and_gate(net2, both, valid)
-			out = match op {
-				Div => q
-				Rem => r
+			(net2, q, r, q_valid, r_valid) = Circuit.divide_signed(net1, xs, ys)
+			(out, valid) = match op {
+				Div => (q, q_valid)
+				Rem => (r, r_valid)
 			}
+			(net3, defined) = Circuit.and_gate(net2, both, valid)
 			Ok((net3, Word(out), defined))
 		}
 	}

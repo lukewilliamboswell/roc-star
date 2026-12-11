@@ -50,6 +50,10 @@ config = [
 		],
 	),
 	Shell("default", [Use("dev")]),
+	# Only the proof checks need these independent oracles.
+	Environment("formal", [Tools(["nix#lean4", "nix#python3", "nix#z3"])]),
+	Task("lean", [Use("formal"), Run(["lean", "-DwarningAsError=true", "proofs/Assurance.lean"])]),
+	Task("z3", [Use("formal"), Run(["python3", "tests/solve/validate/run_z3_diff.py", "--strict"])]),
 	# Everything a pull request must pass that does not depend on the target.
 	Task("check", [Use("dev"), Run(["scripts/check_all.roc"])]),
 	Task("compiler-contracts", [Use("dev"), Run(["release-package", "check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])]),

@@ -605,7 +605,11 @@ SmtValidate := [].{
 			}
 			neg_one = "(bvnot ${bv_const(0, w)})"
 			zero = bv_const(0, w)
-			def_e = "(and ${da} ${db} (not (= ${vb} ${zero})) (not (and (= ${va} ${i_min}) (= ${vb} ${neg_one}))))"
+			defined_args = "(and ${da} ${db} (not (= ${vb} ${zero})))"
+			def_e = match op {
+				Div => "(and ${defined_args} (not (and (= ${va} ${i_min}) (= ${vb} ${neg_one}))))"
+				Rem => defined_args
+			}
 			val_e = match op {
 				Div => "(bvsdiv ${va} ${vb})"
 				Rem => "(bvsrem ${va} ${vb})"
@@ -1157,7 +1161,7 @@ SmtValidate := [].{
 				allow_gave_up: Bool.False,
 			},
 			{
-				name: "signed_rem_imin_neg1_crashes",
+				name: "signed_rem_imin_neg1_zero",
 				width: w,
 				decls: d1,
 				term: Compare(Eq, SignedDiv(Rem, x, Const(top, w)), Const(0, w)),
