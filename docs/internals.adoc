@@ -22,6 +22,7 @@ Compiling an application links your pure Roc code directly with roc-star's
 native host (`libhost.a`) and embedded libraries, producing one self-contained
 executable with no external daemon or runtime dependencies:
 
+.Platform executable architecture
 [mermaid]
 ....
 flowchart TD
@@ -121,6 +122,7 @@ Use `Fuzz.target` when generation belongs to a reusable nominal input type. Use
 `Fuzz.target_with` with an explicit `Generator(a)` for a local structural input
 or when selecting between different generators for the same type across targets.
 
+[#binary-inputs-and-witness-identity]
 == Binary inputs and witness identity
 
 Structural values use roc-star's binary format through Roc's `encoder_for` and

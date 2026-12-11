@@ -1,0 +1,39 @@
+= roc-star {version}
+
+// Copy this template to docs/releases/<version>.adoc, replace {version}, and
+// remove all comment prompts and unused sections before review. Keep
+// {platform-url} and {manual-url} as placeholders; scripts/render_release_notes.roc
+// fills them in and appends the examples archive, Software bill of materials,
+// and Compilers sections.
+
+// Open with one or two sentences stating what users gain or need to do
+// differently. For a fix, name the symptom a user would recognize.
+
+== Use this release
+
+[source,roc]
+----
+app [target] { star: platform "{platform-url}" }
+
+import star.Fuzz
+import star.Star
+----
+
+// Give a copyable first command (for example `roc build --debug` and running
+// the built target with `check` or `suite`) and its expected result.
+
+== Highlights
+
+// Describe the user-visible changes, grouped by what users do. Omit this
+// section if the opening summary already covers a small fix release.
+
+== Upgrade and migration
+
+// List breaking changes, renamed APIs, or baseline/report format updates only
+// when an upgrade requires action. Remove this section when no migration steps
+// are needed.
+
+The supported hosts are Apple Silicon macOS and Linux x86-64. See
+[the manual]({manual-url}) for the full workflow and report options. Mention
+compiler version compatibility here if it affects adoption; the release workflow
+appends the tested compiler versions and SBOM links automatically.

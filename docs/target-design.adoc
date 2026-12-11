@@ -55,7 +55,7 @@ question:
   value (bounds, wrap-around, bit manipulation) rather than sampled search.
 
 You can combine all of these, along with performance benchmarks, for the same
-sub-system in one executable using <<combine-tools-with-suite,`Star.suite`>>.
+sub-system in one executable using xref:target-design.adoc#combine-tools-with-suite[`Star.suite`].
 
 == Seeds and generators instead of golden tables
 

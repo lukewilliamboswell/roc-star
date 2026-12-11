@@ -135,5 +135,9 @@ whose applications name that release's platform URL. Compiler and builtin
 regression targets live under [`tests/targets/`](tests/targets/). The
 [trophy case](trophy-case/README.md) records bugs found through fuzzing.
 
-Repository development begins in [the contributor guide](CONTRIBUTING.md).
-Security reports follow [the private reporting policy](SECURITY.md).
+Published bundles, examples archives, checksums, provenance, and release notes
+live on [GitHub Releases](https://github.com/lukewilliamboswell/roc-star/releases).
+Repository development begins in [the contributor guide](CONTRIBUTING.md), and
+security reports follow [the private reporting policy](SECURITY.md). roc-star
+is released under the [MIT License](LICENSE); bundled native software notices
+live in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

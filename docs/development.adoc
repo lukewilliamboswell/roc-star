@@ -1,3 +1,4 @@
+[#contributing-to-roc-star]
 = Contributing to roc-star
 
 == Project goals
@@ -53,9 +54,10 @@ roc-star follows the
 https://lukewilliamboswell.github.io/roc-automation/[roc-automation manual].
 Two Roc compilers are involved, and they are not interchangeable:
 
-* `roc-stable` runs the scripts under `scripts/` and nothing else. It is one
-  nightly release, named in `Blueprint.roc` and repeated in the `roc` field of
-  every script header. It changes only through a reviewed pull request.
+* `roc-stable` runs the scripts under `scripts/` and nothing else. It is a
+  pinned numbered release (`0.1.0`) declared in `Blueprint.roc` and repeated in
+  the `roc` field of every script header. It changes only through a reviewed
+  pull request.
 * `roc` checks, tests, builds and bundles the platform and every application
   that depends on it. It is the latest published nightly and is not pinned
   anywhere: the platform, the examples and the test targets carry no `roc`
@@ -63,10 +65,12 @@ Two Roc compilers are involved, and they are not interchangeable:
   to work with.
 
 `Blueprint.roc` declares the tooling environment and `Blueprint.lock` pins it:
-`roc-stable`, the Roc bundles the scripts depend on, and the programs they
-start. https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint]
-fetches the compiler archives and uses Nix for the other tools, the same way on
-a contributor's machine and on every CI runner. To work on roc-star you need:
+`roc-stable`, fetched tools (`zig`, `roc-docs`, and `roc-policy`), the Roc
+bundles the scripts depend on, and Nix tools (including `curl`, `gh`, `git`,
+`jq`, and `llvm`).
+https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] fetches the
+release archives and uses Nix for the remaining tools, the same way on a
+contributor's machine and on every CI runner. To work on roc-star you need:
 
 * https://nixos.org/download[Nix];
 * the `blueprint` command, from the roc-blueprint release that the platform URL
@@ -131,8 +135,8 @@ hosts, then build the manual with `blueprint run docs`.
 
 Update the lock:: Run `blueprint update`, or `blueprint update INPUT` to move
 one input, then `blueprint run check`.
-Change the tooling compiler:: Change the tag in `Fetch("roc-stable", ...)` in
-`Blueprint.roc` and the `roc` field of every script to the same tag. The check
+Change the tooling compiler:: Change the version in `Fetch("roc-stable", ...)`
+in `Blueprint.roc` and the `roc` field of every script to match. The check
 script fails until they match. Run `blueprint update roc-stable` to lock the
 compiler archives for every supported development host.
 Upgrade Blueprint:: Change the platform URL in the `Blueprint.roc` header, run
@@ -157,7 +161,7 @@ and task) a disposition. A new task or tool needs an entry there too, or the
 release dry run's SBOM step refuses the composition. A change to what the
 native inputs contain, such as a new library or a new Zig release, changes its
 components.
-Regenerate the host bindings:: See <<host-bindings>>.
+Regenerate the host bindings:: See xref:development.adoc#host-bindings[Host bindings].
 
 == Repository scripting convention
 
@@ -197,14 +201,14 @@ files: each member has mode 0644, owner 0 with no names, and the time
 1980-01-01 00:00 UTC. Under the script compiler's default backend, decompression
 is the slow part: unpacking `src/glue` from a nightly's 33 MB source archive
 takes about six seconds, and packing the documentation site about eight.
-Pinned external tools and shared actions remain external dependencies;
-for example, the shared documentation builder currently uses Python internally.
-That does not justify adding repository-owned Python orchestration.
+Pinned external tools and shared actions remain external dependencies; the
+shared documentation renderer (`roc-docs`) runs as a standalone Roc binary.
 
 Pure regression checks belong in shared-module `expect`s imported by
 `scripts/tooling_tests.roc`. Filesystem and process checks belong in
 `scripts/tooling_integration_tests.roc`; both run from `scripts/check_all.roc`.
 
+[#generate-platform-inputs]
 == Generate platform inputs
 
 Generate the current host's ignored inputs with:
@@ -271,7 +275,7 @@ files and compares the result with the `input_fingerprint` the lock records;
 * `scripts/native-deps.json`: the Zig release, the libFuzzer source, and the
   recipe revision;
 * the macOS libFuzzer adapter and the stand-in header it is compiled with; and
-* the licence files packed beside the libraries.
+* the license files packed beside the libraries.
 
 No script, workflow or lock file is in it, so editing tooling never demands a
 release. The recipe itself lives in scripts, and that is what the recipe
@@ -360,6 +364,7 @@ repository-owned platform glue covered by the project license; the
 native build, `show`/replay, fuzz, failure-artifact, and packaged-bundle
 smoke tests exercise them on Apple Silicon.
 
+[#host-bindings]
 == Host bindings
 
 The host is compiled against `src/roc_platform_abi.zig`, which `roc glue`
@@ -437,7 +442,7 @@ milliseconds. A failed step does not stop the run: the case's later stages are
 skipped and every other case carries on. The run ends with each failure and the
 end of its output, each skip with its note, the counts, the total time and the
 slowest steps, and exits non-zero if anything failed. A command's output is
-shown only when its step fails; `--verbose` shows all of it as it runs. Colour
+shown only when its step fails; `--verbose` shows all of it as it runs. Color
 is used only on a terminal and never when `NO_COLOR` is set. `--target NAME`
 and `--path-prefix PREFIX` narrow the selection.
 Checked-in examples and test targets use the local platform. The nightly
@@ -502,7 +507,7 @@ under the version `0.0.1-dryrun`: it builds the bundle, the examples archive,
 the SBOM, the documentation archive and the release notes, and tests the
 archive against the bundle on both targets. `Release required` aggregates it.
 `nightly.yml`:: Does the latest release still work with today's compiler? It
-runs daily; see <<release-bundle>>.
+runs daily; see xref:development.adoc#release-bundle[Release bundle].
 `fuzz.yml`:: Has today's compiler broken a builtin? Once a day, and only on
 `trunk`, it fuzzes every builtin target in `tests/targets.json` on the latest
 nightly for a few seconds each, about ten minutes in all. It runs
@@ -522,9 +527,9 @@ AddressSanitizer and runs a short native smoke campaign. This detects heap,
 stack, use-after-free, and leak errors in the embedded C++ fuzzing engine on
 every pull request, every `trunk` update, and before release publication. Run
 the same check locally with
-`blueprint run native-sanitizers`; it requires Clang,
-`curl`, and `tar`. The sanitizer executable is CI-only and does not change the
-static release artifacts.
+`blueprint run native-sanitizers`; it requires Clang and `curl` (the script
+unpacks archives in pure Roc). The sanitizer executable is CI-only and does not
+change the static release artifacts.
 
 The Roc driver runs on Linux and Apple Silicon without platform skips. Scripts
 execute directly with the fixed tooling compiler; compilation errors, warnings,
@@ -606,6 +611,7 @@ Use the normal runner's `show`, `replay`, and `minimize` commands to investigate
 saved failures, as
 xref:campaigns.adoc#diagnose-an-unstable-failure[the campaign chapter] describes.
 
+[#release-bundle]
 == Release bundle
 
 Create a Roc platform bundle after generating both target input sets
@@ -646,7 +652,7 @@ One immutable GitHub release per version holds:
 | `roc-star-VERSION.pdf`
 | The manual.
 
-| `<bundle>.spdx.json`, `<bundle>.cdx.json`
+| `<bundle>.spdx.json`, `<bundle>.spdx-2.3.json`, `<bundle>.cdx.json`
 | The bundle's SBOM, in SPDX and CycloneDX, written from `sbom/composition.json`.
 
 | `<bundle>.sbom-manifest.json`
@@ -658,10 +664,10 @@ One immutable GitHub release per version holds:
 
 === Write the release notes
 
-Before dispatching a release, commit a non-empty `docs/releases/X.Y.Z.adoc`, or
-`docs/releases/X.Y.Z-rcN.adoc` for a release candidate. Keep these publisher
-inputs out of the manual's reading path. The first heading
-must be `= roc-star VERSION`. Release notes are reviewed as documentation and
+Before dispatching a release, copy `docs/releases/template.adoc` to a non-empty
+`docs/releases/X.Y.Z.adoc`, or `docs/releases/X.Y.Z-rcN.adoc` for a release
+candidate. Keep these publisher inputs out of the manual's reading path. The
+first heading must be `= roc-star VERSION`. Release notes are reviewed as documentation and
 should explain the release to users: lead with the theme, show notable features
 and compatibility changes, name the supported hosts, link to
 verification material, and give upgrade or feedback guidance.
@@ -723,9 +729,10 @@ publish `-rc2`; a candidate is immutable like any other release.
 
 === When a new compiler breaks the latest release
 
-`Nightly compatibility` runs every day. It selects the latest Roc nightly and
-the latest stable platform release, and runs that release's examples archive,
-unchanged, on both targets with `trunk`'s scripts. Its report job keeps one
+`Nightly compatibility` runs every day through the shared `roc-automation`
+`nightly-compatibility.yml` workflow. It selects the latest Roc nightly and the
+latest stable platform release and tests that release's examples archive,
+unchanged, on both targets. Its report job keeps one
 issue, titled "The latest release fails on the latest Roc nightly": opened by
 the first failure, commented on by each later one, and closed by the next pass.
 A run in which setup failed before any example ran fails without touching the
@@ -739,12 +746,13 @@ workflow with a `nightly-tag` and a `release-version`.
 
 === Recover an interrupted publication
 
-Inspect exactly what exists before retrying. An unfinished draft can be
-completed from the same run's artifacts: upload what is missing, verify the
-complete inventory, then publish. A published release that is incomplete cannot
-be repaired; publish a new version. Changed bytes are always a new version.
-Never replace an existing tag or asset, and never rebuild a release from a
-moving branch.
+Inspect exactly what exists before retrying. `actions/publish-release` never
+adopts an existing draft release. If publication failed while a draft remained,
+delete that unfinished draft release first and re-run the failed publish job
+from the same workflow run. A published release that is incomplete cannot be
+repaired; publish a new version instead. Changed bytes always require a new
+version. Never replace an existing tag or asset, and never rebuild a release
+from a moving branch.
 
 == Design constraints
 

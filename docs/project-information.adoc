@@ -6,7 +6,7 @@ Use https://github.com/lukewilliamboswell/roc-star/issues[GitHub issues] for
 reproducible bugs and enhancement requests. Include the roc-star release, Roc
 compiler version, operating system and architecture, target source or a minimal
 reproduction, and the relevant command output. Proposed changes use pull
-requests and follow the xref:development.adoc[contributor guide].
+requests and follow the xref:development.adoc#contributing-to-roc-star[contributor guide].
 
 Suspected vulnerabilities follow the
 https://github.com/lukewilliamboswell/roc-star/blob/trunk/SECURITY.md[private
@@ -14,6 +14,11 @@ security reporting process] and must not be disclosed in a public issue.
 Published bundles, PDF manuals, documentation archives, checksums, provenance,
 and human-readable release notes are available from
 https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases].
+
+roc-star is released under the
+https://github.com/lukewilliamboswell/roc-star/blob/trunk/LICENSE[MIT License];
+https://github.com/lukewilliamboswell/roc-star/blob/trunk/THIRD_PARTY_LICENSES.md[third-party
+licenses] covers the native software bundled into platform releases.
 
 == Origins and acknowledgments
 

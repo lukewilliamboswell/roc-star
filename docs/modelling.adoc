@@ -10,14 +10,15 @@ index.
 Slice the pure stateful component out of your application and describe it once
 as a `Model.Machine`. That single definition drives four complementary checks:
 
+.Four checks driven by one `Model.Machine`
 [mermaid]
 ....
 flowchart LR
-    Machine["Model.Machine<br/>init, enabled, step, rules"]
-    Machine --> Search["Exhaustive search (small world)<br/>Model.check / Model.explore"]
-    Machine --> Suite["Suite report (traces and diffs)<br/>Model.explore_exact_target / explore_target"]
-    Machine --> Fuzz["Long paths and full-width inputs<br/>Model.walk_target / apply_target"]
-    Machine --> Mutants["Specification strength<br/>Model.check_mutants / mutants_target"]
+    Machine["Model.Machine: init, enabled, step, rules"]
+    Machine --> Search["Exhaustive search (small world): Model.check / Model.explore"]
+    Machine --> Suite["Suite report (traces and diffs): Model.explore_exact_target / explore_target"]
+    Machine --> Fuzz["Long paths and full-width inputs: Model.walk_target / apply_target"]
+    Machine --> Mutants["Specification strength: Model.check_mutants / mutants_target"]
 ....
 
 In practice, models grow in small steps as you learn the domain:

@@ -62,14 +62,13 @@ a stronger fact is actually true) or that two rules secretly conflict.
 `given => claim`, tests whether `claim` already held without `given` and flags
 unnecessary preconditions in the suite report.
 `Solve.audit_hypotheses`:: Takes a list of `NamedRule` hypotheses and a
-`claim`, proves `all(hypotheses) => claim`, and classifies every hypothesis:
-* On `Vacuous`, returns the minimal `conflicting` subset of rule names that
-  contradict each other.
-* On `Proved`, returns a concrete `witness` plus a minimal `used` list and the
-  redundant `unused` list. Because it switches hypotheses with crash-sound
-  short-circuiting selectors, a guard protecting a partial operation (such as
-  `v.d.neq(0)` before `v.a // v.d`) is kept in `used` and never falsely marked
-  redundant.
+`claim`, proves `all(hypotheses) => claim`, and classifies every hypothesis. On
+`Vacuous`, it returns the minimal `conflicting` subset of rule names that
+contradict each other. On `Proved`, it returns a concrete `witness`, a minimal
+`used` list, and the redundant `unused` list. Because it switches hypotheses
+with crash-sound short-circuiting selectors, a guard protecting a partial
+operation (such as `v.d.neq(0)` before `v.a // v.d`) stays in `used` and is
+never falsely marked redundant.
 `Solve.find_or_core`:: Given a `base` claim and a list of `NamedRule`
 constraints, returns either `Satisfiable(v)` or
 `UnsatCore({ core, core_indices, calls, effort })` with a minimal unsatisfiable
@@ -285,6 +284,7 @@ target = Solve.lemmas_target("packet-bounds-pipeline", end_checked)
 Each stage stays small, and the compiler enforces that every handoff uses the
 exact proved frontier from the stage before it.
 
+[#generate-rare-valid-inputs-for-fuzzing]
 == Generate rare valid inputs for fuzzing
 
 Suppose you are fuzzing a sliding-window protocol with three 64-bit counters

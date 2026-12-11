@@ -64,7 +64,7 @@ any input executes, so it can report every goal that no input ever reached.
 An input reaches a goal whenever an event with that name occurs in the
 property, either through `Star.mark!` or when a `Star.measure!` region of that
 name completes. Because a goal mark is an ordinary event,
-<<declare-logical-trace-rules,trace rules>> apply to it in its region. Only a
+xref:observations.adoc#declare-logical-trace-rules[trace rules] apply to it in its region. Only a
 *kept* input counts: an input that marks a goal and then returns `Fuzz.reject`,
 or fails, reaches nothing.
 

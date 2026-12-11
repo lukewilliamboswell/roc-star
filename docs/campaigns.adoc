@@ -6,7 +6,7 @@ holds a single fuzz property, a `Model` fuzz target, a `Bench` workload, or a
 multi-discipline `Star.suite`. Use this chapter to bound exploration runs,
 manage seeds and corpora, understand every failure mode, diagnose unstable
 failures, hand results to coding agents, and look up any command or flag. The
-xref:internals.adoc[internals chapter] covers the embedded engine and its raw
+xref:internals.adoc#understand-roc-star-internals-and-advanced-features[internals chapter] covers the embedded engine and its raw
 libFuzzer escape hatch.
 
 [#tune-a-run]
@@ -234,7 +234,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |Flag |Meaning
 |`--target=NAME` |Select one named target from a `Star.suite` executable.
 |`--list-targets` |List every independently selectable target and its kind.
-|`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see <<hand-the-results-to-a-coding-agent>>.
+|`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
 |`--help`, `-h` |Print usage information for the executable or a subcommand (`TARGET bench --help`, `TARGET suite --help`, `TARGET profile --help`).
 |===
 

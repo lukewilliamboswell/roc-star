@@ -60,13 +60,14 @@ Match the tool to the question you are asking:
 
 The tools feed directly into one another as you learn the domain:
 
+.Performance investigation and regression workflow
 [mermaid]
 ....
 flowchart LR
-  hunt["Hunt worst-case inputs<br/>(explore --maximize)"] --> shrink["Shrink and measure<br/>(minimize --keep-cost, cost)"]
-  shrink --> prof["Locate hot lines<br/>(TARGET profile)"]
-  prof --> fix["Fix and check invariants<br/>(TARGET check / suite)"]
-  fix --> lock["Lock in regressions<br/>(Bench max_growth and Target.with_budget)"]
+  hunt["Hunt worst-case inputs (explore --maximize)"] --> shrink["Shrink and measure (minimize --keep-cost, cost)"]
+  shrink --> prof["Locate hot lines (TARGET profile)"]
+  prof --> fix["Fix and check invariants (TARGET check / suite)"]
+  fix --> lock["Lock in regressions (Bench max_growth and Target.with_budget)"]
 ....
 
 Every tool prints a console summary by default, supports `--agent` for compact
@@ -545,7 +546,7 @@ points straight at excessive copying.
 === Open the report
 
 For a shareable interactive report, run `TARGET suite --only=bench` and open
-the resulting SQLite file with `TARGET serve` (see <<inspect-a-suite-report>>).
+the resulting SQLite file with `TARGET serve` (see xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report]).
 The standalone `bench` command writes machine-readable files under
 `.roc-star/bench` (or `--output=DIR`):
 
@@ -840,7 +841,7 @@ Use `profile` to see where a *specific* input spends time and memory (the
 witness of a performance budget, a worst-case input from `--maximize`, or the
 slowest entry in a corpus). A corpus as a whole is a weak scaling benchmark:
 most corpus entries are tiny, so its scaling summary describes that mix of
-inputs rather than worst-case growth. Use <<worst-case-cost-search>> to discover
+inputs rather than worst-case growth. Use xref:performance.adoc#worst-case-cost-search[worst-case cost search] to discover
 adversarial inputs, and a `Bench.workload` when the question is how cost grows
 with size.
 

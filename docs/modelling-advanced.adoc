@@ -169,7 +169,7 @@ invariant of the design.
 Generating valid states:: Because `Outside` states are rejected, watch the
 campaign report's rejected count. Put boundary states in `examples`, write a
 constructive generator, or use
-xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[`Solve` steering]
+xref:solve-advanced.adoc#generate-rare-valid-inputs-for-fuzzing[`Solve` steering]
 to repair proposals that must satisfy tight arithmetic relationships.
 
 == Prove unbounded bitvector models symbolically

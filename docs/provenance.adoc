@@ -7,9 +7,9 @@ lets you inspect an exact inventory of every third-party library it contains or
 depends on.
 
 roc-star does not store native archives or objects in Git. The independent
-`link-inputs.yml` producer builds x64-musl and Apple
-Silicon inputs on native GitHub-hosted runners, packages them without
-`libhost.a`, and tests the exact archives with fresh hosts and final bundles. It
+`link-inputs.yml` producer cross-compiles both x64-musl and Apple Silicon
+inputs on a Linux GitHub-hosted runner, packages them without `libhost.a`, and
+tests the exact archives with fresh hosts and final bundles on both targets. It
 attests a canonical manifest and each archive but cannot publish. The trusted
 default-branch publisher verifies that evidence for the exact same-repository
 pull-request ref and SHA before creating an immutable release.
@@ -31,10 +31,11 @@ and records it in the repository attestations API. No long-lived signing
 key is stored in the repository.
 
 Each release also publishes `<bundle>.intoto.jsonl` for offline
-attestation verification, and three files beside the bundle that describe
+attestation verification, and four files beside the bundle that describe
 what it holds:
 
 * `<bundle>.spdx.json`, an SPDX software bill of materials;
+* `<bundle>.spdx-2.3.json`, the same software bill of materials in SPDX 2.3 format;
 * `<bundle>.cdx.json`, the same graph in CycloneDX;
 * `<bundle>.sbom-manifest.json`, the evidence manifest that names the bundle
   and each SBOM by size and SHA-256.
@@ -62,11 +63,12 @@ independent versions.
 
 == Verify a release
 
-Download a bundle from the GitHub release, then run:
+Download a bundle from the GitHub release (named by its content hash,
+`<bundle>.tar.zst`), then run:
 
 [source,console]
 ----
-gh attestation verify roc-star-<version>.tar.zst \
+gh attestation verify <bundle>.tar.zst \
   --repo lukewilliamboswell/roc-star
 ----
 
@@ -80,8 +82,8 @@ For offline or archived verification, download the matching
 
 [source,console]
 ----
-gh attestation verify roc-star-<version>.tar.zst \
-  --bundle roc-star-<version>.tar.zst.intoto.jsonl \
+gh attestation verify <bundle>.tar.zst \
+  --bundle <bundle>.tar.zst.intoto.jsonl \
   --repo lukewilliamboswell/roc-star
 ----
 
