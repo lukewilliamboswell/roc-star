@@ -412,14 +412,16 @@ Solve := [].{
 			}
 		}
 
-		## Two terms are equal when they are the same term. A solved number
-		## equals a literal of the same value, so an expected answer can be
-		## written `Ok(Refuted({ awaited: 65_536, frame: 0 }))`.
+		## Use `==` only on solved values. Comparing syntax to a literal while
+		## building a formula would silently choose a concrete branch.
 		is_eq : Uint, Uint -> Bool
-		is_eq = |Uint.(a), Uint.(b)| match (a, b) {
-			(Const(x, _), Lit(y)) => x == y
-			(Lit(x), Const(y, _)) => x == y
-			_ => a == b
+		is_eq = |Uint.(a), Uint.(b)| {
+			reject_open_equality(a, b)
+			match (a, b) {
+				(Const(x, _), Lit(y)) => x == y
+				(Lit(x), Const(y, _)) => x == y
+				_ => a == b
+			}
 		}
 
 		## How `Str.inspect` and a failing `expect` show a term: a solved
@@ -506,10 +508,12 @@ Solve := [].{
 			Err(msg) => Err(InvalidInterpolation(msg))
 		}
 
-		## Two claims are equal when they are the same term. A solved truth
-		## value equals `Solve.truth` of the same `Bool`.
+		## Equality of closed claims. Use `iff` on free variables.
 		is_eq : Claim, Claim -> Bool
-		is_eq = |Claim.(a), Claim.(b)| a == b
+		is_eq = |Claim.(a), Claim.(b)| {
+			reject_open_equality(a, b)
+			a == b
+		}
 
 		## `!a`.
 		not : Claim -> Claim
@@ -1118,12 +1122,14 @@ Solve := [].{
 		certify : Certify ?? Off,
 	}
 
-	## Prove `claim` and run the positive-position structural vacuity check on
-	## any implication or degenerate `if_else_claim` premises inside it.
+	## Prove `claim` and witness up to 32 distinct structural premise paths.
+	## `Incomplete` reports the count checked and any cap, unsupported
+	## positions or disabled sibling that prevented a complete check.
 	prove_checked : ProveCheckedSpec(v) -> Try(
 		[
-			Proved({ witness : [Witness(v), NoPremises], effort : Effort, certified : Bool, proof_steps : Try(U64, [NotCertified]) }),
+			Proved({ witness : [Witness(v), NoPremises], checked_paths : U64, effort : Effort, certified : Bool, proof_steps : Try(U64, [NotCertified]) }),
 			Vacuous({ effort : Effort }),
+			Incomplete({ effort : Effort, checked_paths : U64, capped : Bool, unsupported : List(Str), disabled : Bool }),
 			Refuted(v),
 			Crashes(v),
 			GaveUp(Effort),
@@ -1155,12 +1161,15 @@ Solve := [].{
 				match check_structural_vacuity(compiled, budget, proof_effort)? {
 					VacuityVacuous(tot_eff) => Ok(Vacuous({ effort: tot_eff }))
 					VacuityGaveUp(tot_eff) => Ok(GaveUp(tot_eff))
-					VacuityOk({ effort: tot_eff, witness, .. }) => {
+					VacuityOk({ effort: tot_eff, witness, capped, unsupported, disabled_in_conjunction, checked_paths, .. }) => {
+						if capped or !unsupported.is_empty() or disabled_in_conjunction {
+							return Ok(Incomplete({ effort: tot_eff, checked_paths, capped, unsupported, disabled: disabled_in_conjunction }))
+						}
 						typed_witness = match witness {
 							FoundWitness(vals) => Witness(fill(vars, vals))
 							NoWitness => NoPremises
 						}
-						Ok(Proved({ witness: typed_witness, effort: tot_eff, certified: run_certified, proof_steps }))
+						Ok(Proved({ witness: typed_witness, checked_paths, effort: tot_eff, certified: run_certified, proof_steps }))
 					}
 				}
 			}
@@ -1276,8 +1285,8 @@ Solve := [].{
 						Nothing => Ok(UnsatCore({ core: [], core_indices: [], calls: 2, effort: sess2.spent }))
 						GaveUp(_) => Ok(GaveUp({ calls: 2, effort: sess2.spent }))
 						Values(_) => match qx_session(sess2, |sub| { assumed: sub, flags: [] }, [], [], all_indices, budget, 2)? {
-							QxAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
-							QxCore({ session, indices, calls }) => Ok(
+							CoreAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
+							MinimalCore({ session, indices, calls }) => Ok(
 								UnsatCore({
 									core: names_at(names, indices),
 									core_indices: indices,
@@ -1356,14 +1365,10 @@ Solve := [].{
 					GaveUp(_) => Ok(GaveUp({ calls: 2, effort: sess_v1.spent }))
 					Nothing => {
 						# Vacuous hypotheses: extract minimal conflicting core using Failing(Not(premise(sel))).
-						vac_qx = if hypotheses.is_empty() {
-							QxCore({ session: sess_v1, indices: [], calls: 2 })
-						} else {
-							qx_session(sess_v1, |sub| { assumed: [], flags: selector_flags(q_vac.selector_ids, sub) }, [], [], all_indices, budget, 2)?
-						}
-						match vac_qx {
-							QxAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
-							QxCore({ session: sess_vend, indices: core_idx, calls: c_vac }) => {
+						vac_core = ordered_core(sess_v1, q_vac.selector_ids, budget, 2)?
+						match vac_core {
+							CoreAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
+							MinimalCore({ session: sess_vend, indices: core_idx, calls: c_vac }) => {
 								rem_sanity = remaining_conflict_budget(budget, sess_vend.spent)
 								if budget != no_limit and rem_sanity == 0 {
 									return Ok(GaveUp({ calls: c_vac, effort: sess_vend.spent }))
@@ -1401,9 +1406,9 @@ Solve := [].{
 						match ans3 {
 							GaveUp(_) => Ok(GaveUp({ calls: 3, effort: sess_p2.spent }))
 							Nothing => Ok(Proved({ witness, used: [], unused: names, calls: 3, effort: sess_p2.spent }))
-							Values(_) => match qx_session(sess_p2, |sub| { assumed: [], flags: selector_flags(q_proof.selector_ids, sub) }, [], [], all_indices, budget, 3)? {
-								QxAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
-								QxCore({ session: sess_pend, indices: used_idx, calls: c_used }) => {
+							Values(_) => match ordered_core(sess_p2, q_proof.selector_ids, budget, 3)? {
+								CoreAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
+								MinimalCore({ session: sess_pend, indices: used_idx, calls: c_used }) => {
 									rem_sanity = remaining_conflict_budget(budget, sess_pend.spent)
 									if budget != no_limit and rem_sanity == 0 {
 										return Ok(GaveUp({ calls: c_used, effort: sess_pend.spent }))
@@ -1437,38 +1442,40 @@ Solve := [].{
 	## Differential outcome comparing a symbolic expression against compiled Roc code.
 	CrossCheckOutcome(input, out) : [
 		Agreed({ checked : U64, rejected : U64 }),
+		InvalidAssignment(input),
 		Disagreed({ input : input, symbolic : out, concrete : out }),
 		SymbolicCrashed({ input : input, problem : Problem }),
 		GivenCrashed({ input : input, problem : Problem }),
 		AllRejected({ rejected : U64 }),
 	]
 
-	## Differentially check a symbolic `Uint` expression against compiled `U64` code.
-	cross_check : { given : v -> Claim, symbolic : v -> Uint, lift : input -> v, concrete : input -> U64, inputs : List(input) } -> CrossCheckOutcome(input, U64)
-	cross_check = |{ given, symbolic: sym, lift, concrete, inputs }| cross_check_with(
-		given,
-		|v| sym(v).eval(),
-		lift,
+	## Evaluate the symbolic term and premise built over `vars` on each
+	## assignment, one raw value per variable in declaration order.
+	cross_check : { vars : Vars(v), given : v -> Claim, symbolic : v -> Uint, assignment : input -> List(U64), concrete : input -> U64, inputs : List(input) } -> CrossCheckOutcome(input, U64)
+	cross_check = |{ vars, given, symbolic: sym, assignment, concrete, inputs }| cross_check_with(
+		freeze(vars, given, |v| uint_term(sym(v))),
+		read_unsigned,
+		assignment,
 		concrete,
 		inputs,
 	)
 
-	## Differentially check a symbolic `Uint` expression against compiled `I64` code.
-	cross_check_signed : { given : v -> Claim, symbolic : v -> Uint, lift : input -> v, concrete : input -> I64, inputs : List(input) } -> CrossCheckOutcome(input, I64)
-	cross_check_signed = |{ given, symbolic: sym, lift, concrete, inputs }| cross_check_with(
-		given,
-		|v| sym(v).eval_signed(),
-		lift,
+	## Signed differential check. Supply the two's complement bits of each input.
+	cross_check_signed : { vars : Vars(v), given : v -> Claim, symbolic : v -> Uint, assignment : input -> List(U64), concrete : input -> I64, inputs : List(input) } -> CrossCheckOutcome(input, I64)
+	cross_check_signed = |{ vars, given, symbolic: sym, assignment, concrete, inputs }| cross_check_with(
+		freeze(vars, given, |v| uint_term(sym(v))),
+		read_signed,
+		assignment,
 		concrete,
 		inputs,
 	)
 
-	## Differentially check a symbolic `Claim` against a compiled `Bool` predicate.
-	cross_check_claim : { given : v -> Claim, symbolic : v -> Claim, lift : input -> v, concrete : input -> Bool, inputs : List(input) } -> CrossCheckOutcome(input, Bool)
-	cross_check_claim = |{ given, symbolic: sym, lift, concrete, inputs }| cross_check_with(
-		given,
-		|v| sym(v).eval(),
-		lift,
+	## Differentially check a symbolic `Claim` against a concrete `Bool` predicate.
+	cross_check_claim : { vars : Vars(v), given : v -> Claim, symbolic : v -> Claim, assignment : input -> List(U64), concrete : input -> Bool, inputs : List(input) } -> CrossCheckOutcome(input, Bool)
+	cross_check_claim = |{ vars, given, symbolic: sym, assignment, concrete, inputs }| cross_check_with(
+		freeze(vars, given, |v| claim_term(sym(v))),
+		read_bit,
+		assignment,
 		concrete,
 		inputs,
 	)
@@ -1506,8 +1513,9 @@ Solve := [].{
 		Ok(diagnose_compiled(compiled, question))
 	}
 
-	## Up to `limit` different sets of values that make the claim hold. Fewer
-	## than `limit` means these are all there are.
+	## Up to `limit` different assignments that make the claim hold. Fewer
+	## than `limit` means these are all there are. A mapped builder can
+	## return the same value for several different assignments.
 	##
 	## ```roc
 	## Solve.enumerate({ x: Solve.uint(4), y: Solve.uint(4) }.Solve, |v| (v.x * v.y).eq(12), 100)
@@ -1521,6 +1529,24 @@ Solve := [].{
 		GaveUp(_, spent) => Err(GaveUp(spent))
 	}
 
+	## Distinctness refers to assignments before applying `map` or `map2`.
+	## Keep the raw assignments and distinguish reaching the limit from exhaustion.
+	enumerate_detailed : Vars(v), (v -> Claim), U64, U64 -> Try({ assignments : List(List(U64)), values : List(v), stopped : [Exhausted, Limit, GaveUp(Effort)], effort : Effort }, Problem)
+	enumerate_detailed = |vars, claim, limit, budget| {
+		compiled = compile(vars, claim, |_| [])?
+		result = Engine.many_within(compiled, Holding, limit, budget)?
+		Ok({
+			assignments: result.found,
+			values: result.found.map(|values| fill(vars, values)),
+			stopped: match result.stopped {
+				Finished => Exhausted
+				Limit => Limit
+				GaveUp(spent) => GaveUp(spent)
+			},
+			effort: result.spent,
+		})
+	}
+
 	## `enumerate` within a budget of conflicts for the whole list. `GaveUp`
 	## carries the sets found before the budget ran out, which may not be all.
 	enumerate_within : Vars(v), (v -> Claim), U64, U64 -> Try([Listed(List(v)), GaveUp(List(v), Effort)], Problem)
@@ -1529,7 +1555,7 @@ Solve := [].{
 		listed = Engine.many_within(compiled, Holding, limit, budget)?
 		found = listed.found.map(|values| fill(vars, values))
 		match listed.stopped {
-			Finished => Ok(Listed(found))
+			Finished | Limit => Ok(Listed(found))
 			GaveUp(spent) => Ok(GaveUp(found, spent))
 		}
 	}
@@ -1638,6 +1664,7 @@ Solve := [].{
 		name : Str,
 		vars : Vars(vb),
 		link : va, vb -> Claim,
+		coverage : [Conditional, Total(va -> List(Uint))] ?? Conditional,
 		proves : vb -> Claim,
 		budget : U64 ?? default_budget,
 		variable_names : List(Str) ?? [],
@@ -1709,7 +1736,10 @@ Solve := [].{
 
 	## Transition a `LemmaChain` to a new variable space `vb` via a relational
 	## bridge `link(a, b)`, proving `prev(a) & link(a, b) => proves(b)` over
-	## `(va, vb)` with non-vacuity checking.
+	## `(va, vb)` with non-vacuity checking. The default `Conditional` makes
+	## no coverage claim. `Total(witness)` also proves the link for a legal
+	## target assignment for every previous frontier value. Supply one
+	## `Uint` term per target variable, in declaration order (one bit per flag).
 	bridge : LemmaChain(va), BridgeSpec(va, vb) -> LemmaChain(vb)
 	bridge = |LemmaChain.(chain), spec| {
 		prev = chain.current
@@ -1732,19 +1762,38 @@ Solve := [].{
 			variable_names: bridge_names,
 			certify: spec.certify,
 		})
+		steps = match spec.coverage {
+			Conditional => chain.specs.append(conditional_bridge(step))
+			Total(witness) => {
+				Vars.(declare_target) = spec.vars
+				decls = declare_target(symbolic).source.decls
+				offset = var_decl_count(chain.vars)
+				coverage = prove_when_spec({
+					name: "${spec.name} (link coverage)",
+					vars: pair_vars,
+					given: |(a, _)| prev(a),
+					claim: |(a, b)| check_link_witness(decls, offset, witness(a), rel(a, b)),
+					budget: spec.budget,
+					variable_names: bridge_names,
+					certify: spec.certify,
+				})
+				chain.specs.append(coverage).append(step)
+			}
+		}
 		LemmaChain.(
 			{
 				vars: spec.vars,
 				current: next_proves,
 				variable_names: spec.variable_names,
-				specs: chain.specs.append(step),
+				specs: steps,
 			},
 		)
 	}
 
-	## Transition a `LemmaChain` to an unbounded variable space `vb` via a pure
-	## mapping `map(a) -> b` without doubling SAT variables. Fails with
-	## `Err(Malformed)` if `spec.vars` declares bounded ranges (`has_bounded_decls`).
+	## Preserve the exact symbolic image `map(a)` for every subsequent stage,
+	## including non-surjective mappings. The `vars` declaration remains a
+	## bounds check for existing callers. Use a bridge to quantify fresh
+	## variables or to restrict their domain.
 	transfer : LemmaChain(va), TransferSpec(va, vb) -> LemmaChain(vb)
 	transfer = |LemmaChain.(chain), spec| {
 		prev = chain.current
@@ -1770,9 +1819,9 @@ Solve := [].{
 		}
 		LemmaChain.(
 			{
-				vars: spec.vars,
+				vars: map(chain.vars, mapper),
 				current: next_proves,
-				variable_names: spec.variable_names,
+				variable_names: chain.variable_names,
 				specs: chain.specs.append(step),
 			},
 		)
@@ -1928,10 +1977,11 @@ Solve := [].{
 	## Configuration for [`cross_check_target`](#Solve.cross_check_target).
 	CrossCheckTarget(input, v) := {
 		name : Str,
+		vars : Vars(v),
 		given : v -> Claim,
 		symbolic : v -> Uint,
 		generator : Fuzz.Generator(input),
-		lift : input -> v,
+		assignment : input -> List(U64),
 		concrete : input -> U64,
 		examples : List(Fuzz.Example(input)) ?? [],
 		show : input -> Str,
@@ -1941,10 +1991,11 @@ Solve := [].{
 	## Configuration for [`cross_check_signed_target`](#Solve.cross_check_signed_target).
 	CrossCheckSignedTarget(input, v) := {
 		name : Str,
+		vars : Vars(v),
 		given : v -> Claim,
 		symbolic : v -> Uint,
 		generator : Fuzz.Generator(input),
-		lift : input -> v,
+		assignment : input -> List(U64),
 		concrete : input -> I64,
 		examples : List(Fuzz.Example(input)) ?? [],
 		show : input -> Str,
@@ -1954,10 +2005,11 @@ Solve := [].{
 	## Configuration for [`cross_check_claim_target`](#Solve.cross_check_claim_target).
 	CrossCheckClaimTarget(input, v) := {
 		name : Str,
+		vars : Vars(v),
 		given : v -> Claim,
 		symbolic : v -> Claim,
 		generator : Fuzz.Generator(input),
-		lift : input -> v,
+		assignment : input -> List(U64),
 		concrete : input -> Bool,
 		examples : List(Fuzz.Example(input)) ?? [],
 		show : input -> Str,
@@ -1972,11 +2024,11 @@ Solve := [].{
 		sym = config.symbolic
 		cross_check_target_with({
 			name: config.name,
-			given: config.given,
-			eval_sym: |v| sym(v).eval(),
+			frozen: freeze(config.vars, config.given, |v| uint_term(sym(v))),
+			read: read_unsigned,
 			show_out: U64.to_str,
 			generator: config.generator,
-			lift: config.lift,
+			assignment: config.assignment,
 			concrete: config.concrete,
 			examples: config.examples,
 			show: config.show,
@@ -1992,11 +2044,11 @@ Solve := [].{
 		sym = config.symbolic
 		cross_check_target_with({
 			name: config.name,
-			given: config.given,
-			eval_sym: |v| sym(v).eval_signed(),
+			frozen: freeze(config.vars, config.given, |v| uint_term(sym(v))),
+			read: read_signed,
 			show_out: I64.to_str,
 			generator: config.generator,
-			lift: config.lift,
+			assignment: config.assignment,
 			concrete: config.concrete,
 			examples: config.examples,
 			show: config.show,
@@ -2012,15 +2064,15 @@ Solve := [].{
 		sym = config.symbolic
 		cross_check_target_with({
 			name: config.name,
-			given: config.given,
-			eval_sym: |v| sym(v).eval(),
+			frozen: freeze(config.vars, config.given, |v| claim_term(sym(v))),
+			read: read_bit,
 			show_out: |b| if b {
 				"True"
 			} else {
 				"False"
 			},
 			generator: config.generator,
-			lift: config.lift,
+			assignment: config.assignment,
 			concrete: config.concrete,
 			examples: config.examples,
 			show: config.show,
@@ -2036,7 +2088,7 @@ Solve := [].{
 		symbolic : v -> Uint,
 		claim : v, Uint -> Claim,
 		generator : Fuzz.Generator(input),
-		lift : input -> v,
+		assignment : input -> List(U64),
 		concrete : input -> U64,
 		examples : List(Fuzz.Example(input)) ?? [],
 		show : input -> Str,
@@ -2055,7 +2107,7 @@ Solve := [].{
 		symbolic : v -> Uint,
 		claim : v, Uint -> Claim,
 		generator : Fuzz.Generator(input),
-		lift : input -> v,
+		assignment : input -> List(U64),
 		concrete : input -> I64,
 		examples : List(Fuzz.Example(input)) ?? [],
 		show : input -> Str,
@@ -2074,7 +2126,7 @@ Solve := [].{
 		symbolic : v -> Claim,
 		claim : v, Claim -> Claim,
 		generator : Fuzz.Generator(input),
-		lift : input -> v,
+		assignment : input -> List(U64),
 		concrete : input -> Bool,
 		examples : List(Fuzz.Example(input)) ?? [],
 		show : input -> Str,
@@ -2088,7 +2140,9 @@ Solve := [].{
 	## Construct a paired conditional proof and differential fuzz cross-check
 	## target linked via `solve_to_fuzz`, structurally binding `symbolic(v)`
 	## into `claim(v, out)`. Fails with `Err(UnreferencedSymbolic)` if `claim`
-	## ignores `out`. When `seed` is `Seeded(lower)`, lazily mints a starting
+	## ignores `out`. Occurrence alone cannot show logical relevance. The
+	## `assignment` supplies one raw U64 per variable in declaration order.
+	## When `seed` is `Seeded(lower)`, lazily mints a starting
 	## `Fuzz.Example` witness from `given` and the bound claim.
 	prove_and_check : ProveAndCheckTarget(input, v) -> Target
 		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
@@ -2104,10 +2158,10 @@ Solve := [].{
 				t
 			},
 			bind_claim: |v, t| user_claim(v, Uint.(t)),
-			eval_sym: |v| sym(v).eval(),
+			read: read_unsigned,
 			show_out: U64.to_str,
 			generator: config.generator,
-			lift: config.lift,
+			assignment: config.assignment,
 			concrete: config.concrete,
 			examples: config.examples,
 			show: config.show,
@@ -2134,10 +2188,10 @@ Solve := [].{
 				t
 			},
 			bind_claim: |v, t| user_claim(v, Uint.(t)),
-			eval_sym: |v| sym(v).eval_signed(),
+			read: read_signed,
 			show_out: I64.to_str,
 			generator: config.generator,
-			lift: config.lift,
+			assignment: config.assignment,
 			concrete: config.concrete,
 			examples: config.examples,
 			show: config.show,
@@ -2164,14 +2218,14 @@ Solve := [].{
 				t
 			},
 			bind_claim: |v, t| user_claim(v, Claim.(t)),
-			eval_sym: |v| sym(v).eval(),
+			read: read_bit,
 			show_out: |b| if b {
 				"True"
 			} else {
 				"False"
 			},
 			generator: config.generator,
-			lift: config.lift,
+			assignment: config.assignment,
 			concrete: config.concrete,
 			examples: config.examples,
 			show: config.show,
@@ -2366,6 +2420,21 @@ compile = |Solve.Vars.(vars), claim, extras| {
 	Ok(compiled)
 }
 
+has_free_variable : Term -> Bool
+has_free_variable = |term| match term {
+	Var(_, _) | Flag(_) => Bool.True
+	Const(_, _) | Lit(_) | Truth(_) => Bool.False
+	Given(defs, body) => defs.any(has_free_variable) or has_free_variable(body)
+	_ => Term.operation(term).args.any(has_free_variable)
+}
+
+reject_open_equality : Term, Term -> {}
+reject_open_equality = |a, b| {
+	if has_free_variable(a) or has_free_variable(b) {
+		crash "Solve: == and != require closed terms. Use .eq, .neq or .iff with Solve.if_else for symbolic control flow."
+	}
+}
+
 is_atomic_term : Term -> Bool
 is_atomic_term = |term| match term {
 	Lit(_) | Const(_, _) | Var(_, _) | Flag(_) | Truth(_) | Ref(_) => Bool.True
@@ -2377,6 +2446,12 @@ share_non_atomic = |term| if is_atomic_term(term) {
 	term
 } else {
 	Term.shared(term)
+}
+
+uses_output : Term, Term -> Bool
+uses_output = |claim, marker| match marker {
+	Shared(_, Shared(_, _)) => term_contains(claim, marker)
+	_ => Bool.False
 }
 
 ## Does `term` reference `target` anywhere reachable from its body?
@@ -2544,41 +2619,75 @@ dedup_u64 = |items| {
 	$out
 }
 
-QxSessionResult : [
-	QxCore({ session : Engine.Session, indices : List(U64), calls : U64 }),
-	QxAborted({ session : Engine.Session, calls : U64 }),
+CoreResult : [
+	MinimalCore({ session : Engine.Session, indices : List(U64), calls : U64 }),
+	CoreAborted({ session : Engine.Session, calls : U64 }),
 ]
 
-qx_session : Engine.Session, (List(U64) -> { assumed : List(U64), flags : List(Engine.FlagAssumption) }), List(U64), List(U64), List(U64), U64, U64 -> Try(QxSessionResult, Solve.Problem)
+# Ordered conjunction is not monotone in the presence of crashes. Remove
+# selectors from right to left. Each retained selector has a counterexample
+# to its removal. All earlier tests passed on that input (otherwise removal
+# could not change the result), so deleting any earlier ones preserves that
+# counterexample. For any strict subset, take its last missing selector.
+# This proves inclusion minimality, including crash-only dependencies.
+ordered_core : Engine.Session, List(U64), U64, U64 -> Try(CoreResult, Solve.Problem)
+ordered_core = |initial, selectors, budget, initial_calls| {
+	var $session = initial
+	var $calls = initial_calls
+	var $active = range_u64(0, selectors.len())
+	var $i = selectors.len()
+	while $i > 0 {
+		$i = $i - 1
+		rem = remaining_conflict_budget(budget, $session.spent)
+		if budget != Engine.no_limit and rem == 0 {
+			return Ok(CoreAborted({ session: $session, calls: $calls }))
+		}
+		index = $i
+		trial = $active.keep_if(|id| id != index)
+		(updated, result, _) = Engine.run_session($session, { proposed: [], assumed: [], flags: selector_flags(selectors, trial), budget: rem })?
+		$session = updated
+		$calls = $calls + 1
+		match result {
+			Nothing => {
+				$active = trial
+			}
+			GaveUp(_) => return Ok(CoreAborted({ session: $session, calls: $calls }))
+			Values(_) => {}
+		}
+	}
+	Ok(MinimalCore({ session: $session, calls: $calls, indices: $active }))
+}
+
+qx_session : Engine.Session, (List(U64) -> { assumed : List(U64), flags : List(Engine.FlagAssumption) }), List(U64), List(U64), List(U64), U64, U64 -> Try(CoreResult, Solve.Problem)
 qx_session = |sess, to_query, background, delta, candidates, total_budget, calls0| {
 	var $sess = sess
 	var $calls = calls0
 	if !delta.is_empty() {
 		rem = remaining_conflict_budget(total_budget, $sess.spent)
 		if total_budget != Engine.no_limit and rem == 0 {
-			return Ok(QxAborted({ session: $sess, calls: $calls }))
+			return Ok(CoreAborted({ session: $sess, calls: $calls }))
 		}
 		q = to_query(background)
 		(next_sess, ans, _) = Engine.run_session($sess, { proposed: [], assumed: q.assumed, flags: q.flags, budget: rem })?
 		$sess = next_sess
 		$calls = $calls + 1
 		match ans {
-			Nothing => return Ok(QxCore({ session: $sess, indices: [], calls: $calls }))
-			GaveUp(_) => return Ok(QxAborted({ session: $sess, calls: $calls }))
+			Nothing => return Ok(MinimalCore({ session: $sess, indices: [], calls: $calls }))
+			GaveUp(_) => return Ok(CoreAborted({ session: $sess, calls: $calls }))
 			Values(_) => {}
 		}
 	}
 	if candidates.len() <= 1 {
-		return Ok(QxCore({ session: $sess, indices: candidates, calls: $calls }))
+		return Ok(MinimalCore({ session: $sess, indices: candidates, calls: $calls }))
 	}
 	mid = candidates.len() // 2
 	left = candidates.take_first(mid)
 	right = candidates.drop_first(mid)
 	match qx_session($sess, to_query, background.concat(left), left, right, total_budget, $calls)? {
-		QxAborted(ab) => Ok(QxAborted(ab))
-		QxCore({ session: s1, indices: d2, calls: c1 }) => match qx_session(s1, to_query, background.concat(d2), d2, left, total_budget, c1)? {
-			QxAborted(ab) => Ok(QxAborted(ab))
-			QxCore({ session: s2, indices: d1, calls: c2 }) => Ok(QxCore({ session: s2, indices: d1.concat(d2), calls: c2 }))
+		CoreAborted(ab) => Ok(CoreAborted(ab))
+		MinimalCore({ session: s1, indices: d2, calls: c1 }) => match qx_session(s1, to_query, background.concat(d2), d2, left, total_budget, c1)? {
+			CoreAborted(ab) => Ok(CoreAborted(ab))
+			MinimalCore({ session: s2, indices: d1, calls: c2 }) => Ok(MinimalCore({ session: s2, indices: d1.concat(d2), calls: c2 }))
 		}
 	}
 }
@@ -2596,27 +2705,78 @@ extract_session_core = |sess0, assuming, budget| {
 		Nothing => Ok(SessionCore([]))
 		GaveUp(_) => Ok(SessionCoreGaveUp)
 		Values(_) => match qx_session(sess1, |sub| { assumed: sub, flags: [] }, [], [], unique, budget, 1)? {
-			QxAborted(_) => Ok(SessionCoreGaveUp)
-			QxCore({ indices, .. }) => Ok(SessionCore(indices))
+			CoreAborted(_) => Ok(SessionCoreGaveUp)
+			MinimalCore({ indices, .. }) => Ok(SessionCore(indices))
 		}
 	}
 }
 
-cross_check_with : (v -> Solve.Claim), (v -> Try(out, Solve.Problem)), (input -> v), (input -> out), List(input) -> Solve.CrossCheckOutcome(input, out)
+uint_term : Solve.Uint -> Term
+uint_term = |Solve.Uint.(t)| t
+
+claim_term : Solve.Claim -> Term
+claim_term = |Solve.Claim.(t)| t
+
+Frozen : {
+	decls : List(Engine.Decl),
+	given : Try(Term, Term.Fault),
+	output : Try(Term, Term.Fault),
+}
+
+freeze : Solve.Vars(v), (v -> Solve.Claim), (v -> Term) -> Frozen
+freeze = |Solve.Vars.(declare), given, output| {
+	d = declare(symbolic)
+	{ decls: d.source.decls, given: Term.elaborate(claim_term(given(d.value))), output: Term.elaborate(output(d.value)) }
+}
+
+read_unsigned : Term.Value -> Try(U64, Solve.Problem)
+read_unsigned = |value| match value {
+	Word(x, _) => Ok(x)
+	Bit(_) => Err(Malformed)
+}
+
+read_signed : Term.Value -> Try(I64, Solve.Problem)
+read_signed = |value| match value {
+	Word(x, w) => Ok(signed_number(x, w))
+	Bit(_) => Err(Malformed)
+}
+
+read_bit : Term.Value -> Try(Bool, Solve.Problem)
+read_bit = |value| match value {
+	Bit(x) => Ok(x)
+	Word(_, _) => Err(Malformed)
+}
+
+eval_given : Frozen, List(U64) -> Try(Bool, Solve.Problem)
+eval_given = |frozen, values| {
+	t = frozen.given?
+	Ok(Term.holds(t, values)?)
+}
+
+eval_output : Frozen, List(U64), (Term.Value -> Try(out, Solve.Problem)) -> Try(out, Solve.Problem)
+eval_output = |frozen, values, read| {
+	t = frozen.output?
+	read(Term.eval(t, values)?)
+}
+
+cross_check_with : Frozen, (Term.Value -> Try(out, Solve.Problem)), (input -> List(U64)), (input -> out), List(input) -> Solve.CrossCheckOutcome(input, out)
 	where [out.is_eq : out, out -> Bool]
-cross_check_with = |given, eval_sym, lift, concrete, inputs| {
+cross_check_with = |frozen, read, assignment, concrete, inputs| {
 	var $checked = 0.U64
 	var $rejected = 0.U64
 	for input in inputs {
-		lifted = lift(input)
-		match given(lifted).eval() {
+		values = assignment(input)
+		if !Engine.inside(frozen.decls, values) {
+			return InvalidAssignment(input)
+		}
+		match eval_given(frozen, values) {
 			Ok(Bool.False) => {
 				$rejected = $rejected + 1
 			}
 			Err(problem) => return GivenCrashed({ input, problem })
 			Ok(Bool.True) => {
 				actual = concrete(input)
-				match eval_sym(lifted) {
+				match eval_output(frozen, values, read) {
 					Ok(expected) => if expected != actual {
 						return Disagreed({ input, symbolic: expected, concrete: actual })
 					} else {
@@ -2634,26 +2794,26 @@ cross_check_with = |given, eval_sym, lift, concrete, inputs| {
 	}
 }
 
-CrossCheckTargetInternal(input, v, out) : {
+CrossCheckTargetInternal(input, out) : {
 	name : Str,
-	given : v -> Solve.Claim,
-	eval_sym : v -> Try(out, Solve.Problem),
+	frozen : Frozen,
+	read : Term.Value -> Try(out, Solve.Problem),
 	show_out : out -> Str,
 	generator : Fuzz.Generator(input),
-	lift : input -> v,
+	assignment : input -> List(U64),
 	concrete : input -> out,
 	examples : List(Fuzz.Example(input)),
 	show : input -> Str,
 	paired_target_name : Str,
 }
 
-cross_check_target_with : CrossCheckTargetInternal(input, v, out) -> Target
+cross_check_target_with : CrossCheckTargetInternal(input, out) -> Target
 	where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs), out.is_eq : out, out -> Bool]
 cross_check_target_with = |config| {
-	given = config.given
-	eval_sym = config.eval_sym
+	frozen = config.frozen
+	read = config.read
 	show_out = config.show_out
-	lift = config.lift
+	assignment = config.assignment
 	concrete = config.concrete
 	show = config.show
 	Fuzz.target_with!({
@@ -2661,14 +2821,17 @@ cross_check_target_with = |config| {
 		examples: config.examples,
 		generator: config.generator,
 		test!: |input| {
-			lifted = lift(input)
-			match given(lifted).eval() {
+			values = assignment(input)
+			if !Engine.inside(frozen.decls, values) {
+				crash "Solve.cross_check_target: assignment outside the declared domain on ${show(input)}"
+			}
+			match eval_given(frozen, values) {
 				Ok(Bool.False) => Fuzz.reject
 				Err(problem) => crash "Solve.cross_check_target: precondition crashed (${Str.inspect(problem)}) on ${show(input)}"
 				Ok(Bool.True) => {
 					Star.mark!("precondition satisfied")
 					actual = concrete(input)
-					match eval_sym(lifted) {
+					match eval_output(frozen, values, read) {
 						Ok(expected) => {
 							if expected != actual {
 								crash "Solve.cross_check_target: symbolic (${show_out(expected)}) disagreed with compiled code (${show_out(actual)}) on ${show(input)}"
@@ -2692,10 +2855,10 @@ ProveAndCheckInternal(input, v, out) : {
 	given : v -> Solve.Claim,
 	sym_term : v -> Term,
 	bind_claim : v, Term -> Solve.Claim,
-	eval_sym : v -> Try(out, Solve.Problem),
+	read : Term.Value -> Try(out, Solve.Problem),
 	show_out : out -> Str,
 	generator : Fuzz.Generator(input),
-	lift : input -> v,
+	assignment : input -> List(U64),
 	concrete : input -> out,
 	examples : List(Fuzz.Example(input)),
 	show : input -> Str,
@@ -2706,19 +2869,32 @@ ProveAndCheckInternal(input, v, out) : {
 	check_necessity : Bool,
 }
 
+# Term.shared is idempotent. A nested pair of Shared nodes can only be
+# constructed here, never by calling .shared() on an unrelated equal term.
+mark_output : Term -> Term
+mark_output = |term| Shared(Term.fingerprint128(term), Term.shared(term))
+
 prove_and_check_with : ProveAndCheckInternal(input, v, out) -> Target
 	where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs), out.is_eq : out, out -> Bool]
 prove_and_check_with = |config| {
 	proof_name = "${config.name}-proof"
 	check_name = "${config.name}-check"
-	sym_term = config.sym_term
-	bind_claim = config.bind_claim
-	shared_sym = |v| share_non_atomic(sym_term(v))
-	bound_claim = |v| bind_claim(v, shared_sym(v))
+	# Build both callbacks once over the declared symbolic environment. Reuse
+	# the same terms for the proof, seed and differential evaluator.
+	Solve.Vars.(declare) = config.vars
+	d = declare(symbolic)
+	g = (config.given)(d.value)
+	raw = (config.sym_term)(d.value)
+	frozen = { decls: d.source.decls, given: Term.elaborate(claim_term(g)), output: Term.elaborate(raw) }
+	out = mark_output(frozen.output ?? raw)
+	bound = (config.bind_claim)(d.value, out)
+	shared_sym = |_| out
+	bound_claim = |_| bound
+	premise = |_| g
 	proof_spec = make_claim_spec({
 		name: proof_name,
 		vars: config.vars,
-		claim: |v| (config.given)(v).implies(bound_claim(v)),
+		claim: |_| g.implies(bound),
 		extras: |_| [],
 		budget: config.budget,
 		variable_names: config.variable_names,
@@ -2728,7 +2904,7 @@ prove_and_check_with = |config| {
 		vacuity: Check,
 		extra_names: [],
 		check_necessity: config.check_necessity,
-		given_pair: Pair(config.given, bound_claim),
+		given_pair: Pair(premise, bound_claim),
 		required_symbolic: Required(shared_sym),
 	})
 	proof_target = Solve.group(proof_name, [proof_spec])
@@ -2736,7 +2912,7 @@ prove_and_check_with = |config| {
 		Unseeded => config.examples
 		Seeded(lower) => {
 			vars = config.vars
-			given = config.given
+			given = premise
 			budget = config.budget
 			label = config.name
 			seeded = Fuzz.example({
@@ -2760,11 +2936,11 @@ prove_and_check_with = |config| {
 	}
 	check_target = cross_check_target_with({
 		name: check_name,
-		given: config.given,
-		eval_sym: config.eval_sym,
+		frozen,
+		read: config.read,
 		show_out: config.show_out,
 		generator: config.generator,
-		lift: config.lift,
+		assignment: config.assignment,
 		concrete: config.concrete,
 		examples,
 		show: config.show,
@@ -2778,7 +2954,7 @@ validate_bound_claim = |Solve.Vars.(declare), mk_sym, mk_claim| {
 	declared = declare(symbolic)
 	sym_t = mk_sym(declared.value)
 	Solve.Claim.(claim_t) = mk_claim(declared.value)
-	if term_contains(claim_t, sym_t) {
+	if uses_output(claim_t, sym_t) {
 		Ok({})
 	} else {
 		Err(UnreferencedSymbolic)
@@ -2956,11 +3132,12 @@ gave_up_diagnostic_json = |diag| {
 
 SuiteQuery : [Prove, ProveWhen, Find(List(U64)), Enumerate(U64), Ask(List(U64), List(U64))]
 
-VacuityStatus : [CheckedWitnessed, CheckedSat, Vacuous, SkippedLiteralFalse, Ignored, NotApplicable]
+VacuityStatus : [CheckedWitnessed, CheckedSat, Incomplete, Vacuous, SkippedLiteralFalse, Ignored, NotApplicable]
 
 vacuity_status_str : VacuityStatus -> Str
 vacuity_status_str = |status| match status {
 	CheckedWitnessed => "checked_witnessed"
+	Incomplete => "incomplete"
 	CheckedSat => "checked_sat"
 	Vacuous => "vacuous"
 	SkippedLiteralFalse => "skipped_literal_false"
@@ -3027,6 +3204,66 @@ make_claim_spec = |config| Solve.ClaimSpec.(
 		evaluate: |certify_override| evaluate_claim_config(config, certify_override),
 	},
 )
+
+# Every legal target assignment is universally quantified in this query.
+# Range checking the raw witness establishes that a matching assignment
+# exists even when the target builder maps many assignments to one value.
+check_link_witness : List(Engine.Decl), U64, List(Solve.Uint), Solve.Claim -> Solve.Claim
+check_link_witness = |decls, offset, witness, relation| {
+	if witness.len() != decls.len() {
+		return Solve.truth(Bool.False)
+	}
+	var $bounds = []
+	var $matches = []
+	var $i = 0.U64
+	for decl in decls {
+		value = witness.get($i) ?? Solve.num(0)
+		id = offset + $i
+		(target, width) = match decl.sort {
+			Number(w) => (Solve.Uint.(Var(id, w)), w)
+			Flag => (Solve.Uint.(Choose(Flag(id), Const(1, 1), Const(0, 1))), 1)
+		}
+		# Force the same width here and in target.eq(value), even when the
+		# witness contains only literals and width-dependent arithmetic.
+		lo = Solve.Uint.(Const(decl.lo, width))
+		hi = Solve.Uint.(Const(decl.hi, width))
+		$bounds = $bounds.append(value.gte(lo)).append(value.lte(hi))
+		$matches = $matches.append(target.eq(value))
+		$i = $i + 1
+	}
+	Solve.all($bounds).both(Solve.all($matches).implies(relation))
+}
+
+conditional_bridge : Solve.ClaimSpec -> Solve.ClaimSpec
+conditional_bridge = |Solve.ClaimSpec.(spec)| {
+	note = {
+		severity: "caveat",
+		code: "solve_conditional_bridge",
+		trust_level: "caveat",
+		message: "Bridge '${spec.name}' applies only to linked pairs. Enable Total(witness) to check coverage of the previous frontier.",
+	}
+	Solve.ClaimSpec.(
+		{
+			name: spec.name,
+			run!: |options| {
+				Telemetry.row!(
+					29,
+					[
+						("severity", Telemetry.string(note.severity)),
+						("code", Telemetry.string(note.code)),
+						("trust_level", Telemetry.string(note.trust_level)),
+						("message", Telemetry.string(note.message)),
+					],
+				)
+				(spec.run!)(options)
+			},
+			evaluate: |mode| {
+				r = (spec.evaluate)(mode)?
+				Ok({ ..r, notes: r.notes.append(note) })
+			},
+		},
+	)
+}
 
 failing_claim_spec : Str, U64, Solve.Problem, Str -> Solve.ClaimSpec
 failing_claim_spec = |name, budget, problem, message| Solve.ClaimSpec.(
@@ -3105,6 +3342,28 @@ CollectedPaths : {
 	has_top_level_literal_false : Bool,
 	disabled_in_conjunction : Bool,
 	capped : Bool,
+	unsupported : List(Str),
+	def_premises : List(Bool),
+}
+
+# Record the presence of premise-bearing subtrees even in positions
+# where we do not know how to compute a meaningful witness path. Compute
+# once for each definition so a shared DAG does not expand into a tree.
+has_premise : Term, List(Term), List(Bool) -> Bool
+has_premise = |node, defs, marks| match node {
+	Implies(_, _) => Bool.True
+	Ref(id) => marks.get(id) ?? Bool.True
+	Choose(cond, left, right) =>
+		is_literal_true(left, defs, defs.len() + 1) or is_literal_true(right, defs, defs.len() + 1)
+			or [cond, left, right].any(|arg| has_premise(arg, defs, marks))
+	_ => Term.operation(node).args.any(|arg| has_premise(arg, defs, marks))
+}
+
+mark_unsupported : Term, Str, CollectedPaths -> CollectedPaths
+mark_unsupported = |node, position, state| if state.unsupported.contains(position) or !has_premise(node, state.defs, state.def_premises) {
+	state
+} else {
+	{ ..state, unsupported: state.unsupported.append(position) }
 }
 
 ## Collect maximal positive-position premise paths across `Given`, `Ref`,
@@ -3116,6 +3375,10 @@ collect_premise_paths = |term| {
 		Given(d, b) => (d, b)
 		other => ([], other)
 	}
+	var $marks = []
+	for def in defs {
+		$marks = $marks.append(has_premise(def, defs, $marks))
+	}
 	init : CollectedPaths
 	init = {
 		defs,
@@ -3124,6 +3387,8 @@ collect_premise_paths = |term| {
 		has_top_level_literal_false: Bool.False,
 		disabled_in_conjunction: Bool.False,
 		capped: Bool.False,
+		unsupported: [],
+		def_premises: $marks,
 	}
 	walk_premise_paths(body, defs, defs.len() + 1, [], Bool.False, init)
 }
@@ -3139,15 +3404,15 @@ walk_premise_paths = |node, defs, fuel, prefix, in_conjunction, state| match nod
 			Err(_) => record_leaf_path(defs, prefix, in_conjunction, state)
 		}
 	}
-	Implies(premise, rest) => walk_premise_paths(rest, defs, fuel, prefix.append(premise), in_conjunction, state)
+	Implies(premise, rest) => walk_premise_paths(rest, defs, fuel, prefix.append(premise), in_conjunction, mark_unsupported(premise, "implication antecedent", state))
 	Choose(cond, then_branch, else_branch) => {
 		lit_fuel = defs.len() + 1
 		if is_literal_true(else_branch, defs, lit_fuel) {
-			walk_premise_paths(then_branch, defs, fuel, prefix.append(cond), in_conjunction, state)
+			walk_premise_paths(then_branch, defs, fuel, prefix.append(cond), in_conjunction, mark_unsupported(cond, "conditional guard", state))
 		} else if is_literal_true(then_branch, defs, lit_fuel) {
-			walk_premise_paths(else_branch, defs, fuel, prefix.append(Not(cond)), in_conjunction, state)
+			walk_premise_paths(else_branch, defs, fuel, prefix.append(Not(cond)), in_conjunction, mark_unsupported(cond, "conditional guard", state))
 		} else {
-			record_leaf_path(defs, prefix, in_conjunction, state)
+			record_leaf_path(defs, prefix, in_conjunction, mark_unsupported(node, Term.operation(node).name, state))
 		}
 	}
 	All(items) => match items {
@@ -3161,7 +3426,7 @@ walk_premise_paths = |node, defs, fuel, prefix, in_conjunction, state| match nod
 			$cur
 		}
 	}
-	_ => record_leaf_path(defs, prefix, in_conjunction, state)
+	_ => record_leaf_path(defs, prefix, in_conjunction, mark_unsupported(node, Term.operation(node).name, state))
 }
 
 record_leaf_path : List(Term), List(Term), Bool, CollectedPaths -> CollectedPaths
@@ -3191,6 +3456,8 @@ StructuralVacuityResult : [
 			vacuity_status : VacuityStatus,
 			disabled_in_conjunction : Bool,
 			capped : Bool,
+			unsupported : List(Str),
+			checked_paths : U64,
 		},
 	),
 ]
@@ -3201,28 +3468,6 @@ check_structural_vacuity = |compiled, budget, initial_effort| {
 	has_real_obligation = collected.has_unconditional or !collected.paths.is_empty()
 	if !has_real_obligation and (collected.has_top_level_literal_false or collected.disabled_in_conjunction) {
 		return Ok(VacuityVacuous(initial_effort))
-	}
-	if collected.paths.is_empty() {
-		if collected.disabled_in_conjunction {
-			return Ok(
-				VacuityOk({
-					effort: initial_effort,
-					witness: NoWitness,
-					vacuity_status: SkippedLiteralFalse,
-					disabled_in_conjunction: Bool.True,
-					capped: collected.capped,
-				}),
-			)
-		}
-		return Ok(
-			VacuityOk({
-				effort: initial_effort,
-				witness: NoWitness,
-				vacuity_status: NotApplicable,
-				disabled_in_conjunction: Bool.False,
-				capped: Bool.False,
-			}),
-		)
 	}
 	var $tot_eff = initial_effort
 	var $first_witness = NoWitness
@@ -3255,8 +3500,12 @@ check_structural_vacuity = |compiled, budget, initial_effort| {
 			}
 		}
 	}
-	status = if collected.disabled_in_conjunction {
+	status = if collected.capped or !collected.unsupported.is_empty() {
+		Incomplete
+	} else if collected.disabled_in_conjunction {
 		SkippedLiteralFalse
+	} else if collected.paths.is_empty() {
+		NotApplicable
 	} else {
 		CheckedWitnessed
 	}
@@ -3267,6 +3516,8 @@ check_structural_vacuity = |compiled, budget, initial_effort| {
 			vacuity_status: status,
 			disabled_in_conjunction: collected.disabled_in_conjunction,
 			capped: collected.capped,
+			unsupported: collected.unsupported,
+			checked_paths: collected.paths.len(),
 		}),
 	)
 }
@@ -3293,7 +3544,7 @@ compile_claim_config = |config| {
 				Terms(_, concl_term) => concl_term
 				None => raw
 			}
-			if !term_contains(target_term, sym_term) {
+			if !uses_output(target_term, sym_term) {
 				return Err(UnreferencedSymbolic)
 			}
 		}
@@ -3484,7 +3735,7 @@ evaluate_claim_plan = |compiled, given_terms, config, certify_override| {
 			result = Engine.many_within(compiled, Holding, limit, config.budget)?
 			Ok(
 				match result.stopped {
-					Finished => {
+					Finished | Limit => {
 						verdict: "Listed",
 						status: 0,
 						effort: result.spent,
@@ -3497,8 +3748,24 @@ evaluate_claim_plan = |compiled, given_terms, config, certify_override| {
 						proof_steps: Err(NotCertified),
 						unsat_core: Err(NoCore),
 						dropped_hypotheses: Err(NoDropped),
-						diagnostic_json: "null",
-						notes: [],
+						diagnostic_json: Telemetry.object([
+							("kind", Telemetry.string("enumeration")),
+							("limit", limit.to_str()),
+							("assignment_count", result.found.len().to_str()),
+							("exhausted", Telemetry.boolean(result.stopped == Finished)),
+						]),
+						notes: if result.stopped == Limit {
+							[
+								{
+									severity: "info",
+									code: "solve_enumeration_limit",
+									trust_level: "full",
+									message: "Enumeration '${config.name}' reached its limit of ${limit.to_str()} raw assignments. More may exist.",
+								},
+							]
+						} else {
+							[]
+						},
 					}
 					GaveUp(_) => {
 						verdict: "GaveUp",
@@ -3637,14 +3904,22 @@ eval_prove = |compiled, name, budget, certify_mode, vacuity| {
 						diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Prove)),
 						notes: [],
 					})
-					VacuityOk({ effort: tot_eff, witness, vacuity_status, disabled_in_conjunction, capped }) => {
+					VacuityOk({ effort: tot_eff, witness, vacuity_status, disabled_in_conjunction, capped, unsupported, checked_paths }) => {
 						var $extra_notes = []
 						if disabled_in_conjunction {
 							$extra_notes = $extra_notes.append({
 								severity: "caveat",
 								code: "solve_disabled_by_truth_false",
 								trust_level: "caveat",
-								message: "A conjunct branch in '${name}' has a literal-False implication premise and was skipped; sibling conjuncts were proved.",
+								message: "Skipped a literal-false implication premise in '${name}'. Checked ${checked_paths.to_str()} distinct paths.",
+							})
+						}
+						if !unsupported.is_empty() {
+							$extra_notes = $extra_notes.append({
+								severity: "caveat",
+								code: "solve_vacuity_unsupported",
+								trust_level: "caveat",
+								message: "A premise in '${name}' occurs in an unsupported position (${Str.join_with(unsupported, ", ")}). Checked ${checked_paths.to_str()} distinct paths.",
 							})
 						}
 						if capped {
@@ -3652,14 +3927,33 @@ eval_prove = |compiled, name, budget, certify_mode, vacuity| {
 								severity: "caveat",
 								code: "solve_vacuity_check_capped",
 								trust_level: "caveat",
-								message: "Structural vacuity check for '${name}' exceeded ${max_vacuity_paths.to_str()} distinct premise paths; remaining paths were not checked.",
+								message: "Structural vacuity check for '${name}' exceeded ${max_vacuity_paths.to_str()} distinct premise paths. Remaining paths were skipped.",
 							})
 						}
 						solutions = match witness {
 							FoundWitness(vals) => [vals]
 							NoWitness => []
 						}
-						Ok(proved_outcome(tot_eff, solutions, vacuity_status, $extra_notes))
+						outcome = proved_outcome(tot_eff, solutions, vacuity_status, $extra_notes)
+						if capped or !unsupported.is_empty() or disabled_in_conjunction {
+							Ok({
+								..outcome,
+								verdict: "Incomplete",
+								status: 1,
+								certified: Bool.False,
+								proof_steps: Err(NotCertified),
+								diagnostic_json: Telemetry.object([
+									("kind", Telemetry.string("incomplete_vacuity")),
+									("checked_paths", checked_paths.to_str()),
+									("capped", Telemetry.boolean(capped)),
+									("unsupported", Telemetry.boolean(!unsupported.is_empty())),
+									("unsupported_positions", Telemetry.array(unsupported.map(Telemetry.string))),
+									("disabled", Telemetry.boolean(disabled_in_conjunction)),
+								]),
+							})
+						} else {
+							Ok(outcome)
+						}
 					}
 				}
 			}
@@ -4137,8 +4431,8 @@ expect Solve.prove(
 ) == Ok(Proved)
 
 ## Structural vacuity catches top-level literal-False forms (`Truth(False)`,
-## `Not(Truth(True))`, `Any([])`, `Ref` chains), respects `Ignore`, and keeps
-## sibling conjuncts in `All([real, False => extra])` as `Proved` with caveat.
+## `Not(Truth(True))`, `Any([])`, `Ref` chains), respects `Ignore`, and
+## reports `Incomplete` for `All([real, False => extra])`.
 expect {
 	decls = [{ sort: Number(8), lo: 0, hi: 255 }]
 	x = Var(0, 8)
@@ -4178,7 +4472,7 @@ expect {
 				and d.verdict == "Vacuous" and d.vacuous and d.status == 2 and !d.certified
 				and e.verdict == "Vacuous" and e.vacuous and e.status == 2 and !e.certified
 				and f.verdict == "Vacuous" and f.vacuous and f.status == 2 and !f.certified
-				and g.verdict == "Proved" and !g.vacuous and g.status == 0 and g.certified
+				and g.verdict == "Incomplete" and !g.vacuous and g.status == 1 and !g.certified
 				and g.vacuity_status == SkippedLiteralFalse
 				and g.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_disabled_by_truth_false", "caveat", "caveat")]
 				and h.verdict == "Proved" and h.certified and h.certify_requested and h.vacuity_status == CheckedWitnessed and h.solutions.len() == 1
@@ -4202,9 +4496,9 @@ expect {
 	match Engine.compile_report(decls, All($branches), []) {
 		Ok(c) => match eval_prove(c, "many-paths", 10_000, Off, Check) {
 			Ok(r) =>
-				r.verdict == "Proved"
-					and r.status == 0
-					and r.vacuity_status == CheckedWitnessed
+				r.verdict == "Incomplete"
+					and r.status == 1
+					and r.vacuity_status == Incomplete
 					and r.solutions.len() == 1
 					and r.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_vacuity_check_capped", "caveat", "caveat")]
 			Err(_) => Bool.False
@@ -4332,7 +4626,7 @@ expect {
 	sym_div = |v| v.a // v.b
 	shared_div = |v| {
 		Solve.Uint.(t) = sym_div(v)
-		share_non_atomic(t)
+		mark_output(t)
 	}
 	good_bound = |v| {
 		q = Solve.Uint.(shared_div(v))
@@ -4359,9 +4653,24 @@ expect {
 	good_compiled = compile_claim_config(good_cfg)
 	good_eval = evaluate_claim_config(good_cfg, Default)
 	bad_eval = evaluate_claim_config(bad_cfg, Default)
-	match (good_compiled, good_eval, bad_eval) {
-		(Ok({ compiled, .. }), Ok(r), Err(UnreferencedSymbolic)) =>
-			compiled_stats(compiled).definitions == 1
+	# An occurrence of the same unmarked zero in the conclusion used to
+	# suffice when the ignored symbolic output was a literal zero.
+	ignored = |v, _out| v.a.gt(0)
+	premise = |v| v.a.gt(0)
+	required = |_| mark_output(Const(0, 64))
+	conclusion = |v| ignored(v, Solve.Uint.(required(v)))
+	incidental_eval = evaluate_claim_config(
+		{
+			..good_cfg,
+			claim: |v| premise(v).implies(conclusion(v)),
+			given_pair: Pair(premise, conclusion),
+			required_symbolic: Required(required),
+		},
+		Default,
+	)
+	match (good_compiled, good_eval, bad_eval, incidental_eval) {
+		(Ok({ compiled, .. }), Ok(r), Err(UnreferencedSymbolic), Err(UnreferencedSymbolic)) =>
+			compiled_stats(compiled).definitions >= 1
 				and r.verdict == "Proved"
 				and r.certified
 				and r.vacuity_status == CheckedWitnessed
@@ -4534,4 +4843,69 @@ expect {
 		Err(_) => Bool.False
 	}
 	ok_wit and ok_uncond and ok_vac and ok_pd and ok_fd and pure_ok and pure_err
+}
+
+## A receiving builder with the right widths but the wrong image cannot
+## shrink the transferred frontier. A later proof must see the identity at 1.
+expect {
+	first = Solve.start_lemma({ name: "one", vars: Solve.u8, assumes: |x| x.eq(1), proves: |x| x.eq(1) })
+	second = Solve.transfer(
+		first,
+		{
+			name: "copy",
+			vars: Solve.map(Solve.u8, |x| x.minus_wrap(x)),
+			map: |x| x,
+			proves: |x| x.lte(1),
+		},
+	)
+	third = Solve.then_lemma(second, { name: "zero", proves: |x| x.eq(0) })
+	Solve.LemmaChain.(chain) = third
+	match chain.specs.map(|Solve.ClaimSpec.(s)| (s.evaluate)(Forced)) {
+		[Ok(a), Ok(b), Ok(c)] => a.certified and b.certified and c.verdict == "Refuted" and c.solutions == [[1]]
+		_ => Bool.False
+	}
+}
+
+## Coverage requires both a legal raw assignment and a link for every source.
+expect {
+	first = Solve.start_lemma({ name: "start", vars: Solve.u8, assumes: |x| x.lt(3), proves: |x| x.lt(3) })
+	check = |selector, mode| {
+		next = Solve.bridge(
+			first,
+			{
+				name: "step",
+				vars: Solve.map(Solve.u8_in(0, 2), |x| x.plus_wrap(1)),
+				link: |a, b| a.plus_wrap(1).eq(b),
+				coverage: mode,
+				proves: |b| b.lte(3),
+			},
+		)
+		Solve.LemmaChain.(chain) = next
+		match (selector, chain.specs.map(|Solve.ClaimSpec.(s)| (s.evaluate)(Forced))) {
+			(Pass, [Ok(_), Ok(coverage), Ok(post)]) => coverage.certified and post.certified
+			(Fail, [Ok(_), Ok(coverage), Ok(post)]) => coverage.verdict == "Refuted" and post.certified
+			(Partial, [Ok(_), Ok(post)]) => post.certified and post.notes.any(|note| note.code == "solve_conditional_bridge")
+			_ => Bool.False
+		}
+	}
+	check(Pass, Total(|x| [x]))
+		and check(Fail, Total(|_| [Solve.Uint.from_u8(3)]))
+		and check(Fail, Total(|_| [Solve.Uint.from_u8(0)]))
+		and check(Fail, Total(|_| []))
+		and check(Partial, Conditional)
+}
+
+## Only the bound argument carries the internal marker. An incidental
+## literal, variable or reconstructed shared expression does not suffice.
+expect {
+	check = |term| {
+		marked = mark_output(term)
+		uses_output(Compare(Eq, marked, marked), marked)
+			and !uses_output(Compare(Eq, term, term), marked)
+			and !uses_output(Compare(Eq, Term.shared(term), term), marked)
+			and !uses_output(Given([marked], Truth(Bool.True)), marked)
+	}
+	check(Lit(0)) and check(Var(0, 8)) and check(Arith(Plus, Var(0, 8), Lit(1)))
+		and has_free_variable(Term.shared(Var(0, 8))) and has_free_variable(Not(Flag(0)))
+		and !has_free_variable(Truth(Bool.True))
 }

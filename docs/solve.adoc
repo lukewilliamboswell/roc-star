@@ -57,21 +57,21 @@ expect Solve.prove(
 ) == Ok(Crashes({ lo: 1, hi: 4_294_967_295 }))
 ----
 
-Inside a claim, expressions look like ordinary Roc with two differences:
+Use symbolic comparisons and control flow inside a claim.
 
 * `+`, `-`, `*`, `//`, `%`, and number literals work on `Solve.Uint` just as
   they do on `U32`.
-* Comparisons are methods (`eq`, `neq`, `lt`, `lte`, `gt`, `gte`), because
-  Roc's `<` operator must return a concrete `Bool`.
+* Compare numbers with `eq`, `neq`, `lt`, `lte`, `gt`, or `gte`, and compare
+  claims with `iff`. Roc's `==` and `!=` return a concrete `Bool`. Using either
+  on a term with free variables crashes while building the formula.
 * `Solve.all`, `Solve.any`, `implies`, `iff`, `both`, `either`, `not`, and
   `Solve.if_else` replace `and`, `or`, `!`, and `if`, and short-circuit left to
   right in the same way.
 
-Notice that `naive` has no type annotation. Because Roc operators desugar to
-method calls, the *same* function runs on concrete `U32` values in production
-and builds symbolic `Solve.Uint` terms inside `Solve.prove`. Leave fixed
-concrete type annotations off arithmetic helpers when you can, and the function
-you prove is the exact function you ship.
+The unannotated `naive` function works with both `U32` and `Solve.Uint`
+because Roc operators call methods on their operands. The proof covers the
+term built by the symbolic methods. Check its correspondence to compiled
+code separately, even when you share the function definition.
 
 The answer above covers all `2^64` pairs of `U32`s and pins down a crashing
 pair (`1 + 4_294_967_295`). Rewrite the body as `lo + (hi - lo) // 2`, and the
@@ -394,8 +394,9 @@ Suite proof targets enable *automatic DRUP proof certification*
 (`certify: Auto`) by default: whenever a claim's formula fits within
 `Solve.auto_certify_max_clauses` (20,000 clauses), roc-star verifies the
 solver's UNSAT proof independently in Roc and records the proof step count in
-the report. Suite targets also check implications for vacuous premises by
-default (`vacuity: Check`).
+the report. Suite proof targets check structural premise paths by default
+(`vacuity: Check`). If the check cannot cover them all, the verdict is
+`Incomplete`.
 
 To audit premises and minimal UNSAT cores, control DRUP certification, bind
 symbolic proofs to compiled Roc code, split large proofs into checked lemma
@@ -415,10 +416,9 @@ xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Specification qu
 * *The default compiler backend is slow for SAT search.* Expect 30 to 150 times
   the optimized runtime under plain `roc test`; use `--opt=speed` for heavier
   proofs.
-* *A separate term can drift from compiled code.* If a proof restates an
-  expression by hand instead of calling one unannotated Roc function, tie the
-  two together with `Solve.prove_and_check*`, `Solve.cross_check*`, or
-  `Solve.evaluate`.
+* *A term can drift from compiled code.* Compare the two with
+  `Solve.prove_and_check*`, `Solve.cross_check*`, or `Solve.evaluate`.
+  A passing cross-check covers only the accepted inputs you exercised.
 * *Plain `Solve.prove` does not check premise satisfiability.* Use
   `Solve.prove_when`, `Solve.prove_checked`, `Solve.prove_target`, or
   `Solve.prove_when_target` when claims carry preconditions.

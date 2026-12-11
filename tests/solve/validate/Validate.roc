@@ -1176,7 +1176,7 @@ Validate := [].{
 		for budget in [0, 1, 3, 8, 21, 55, 144, 1000] {
 			listed = Engine.many_within(compiled, Holding, limit, budget)?
 			match listed.stopped {
-				Finished => {
+				Finished | Limit => {
 					if listed.found == full {
 						$answered = $answered + 1
 					} else {

@@ -233,6 +233,8 @@ def main() -> int:
                 else:
                     stats_by_width[w]["z3_models_verified_by_term"] += 1
 
+        discrepancies.extend(check_open_equality(roc_bin))
+
         print("\n=== Z3 Differential Validation Summary ===")
         for w in sorted(stats_by_width.keys()):
             st = stats_by_width[w]
@@ -251,6 +253,25 @@ def main() -> int:
 
         print(f"\nPASS: 0 discrepancies across {len(cases)} cases ({len(cases) * 2} queries) at 8, 16, 32, and 64 bits!")
         return 0
+
+
+def check_open_equality(roc_bin: str) -> list[str]:
+    """Each fixture must fail only at the symbolic host comparison."""
+    errors = []
+    fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "open-equality")
+    for kind in ("uint", "claim"):
+        fixture = os.path.normpath(os.path.join(fixtures, kind, "main.roc"))
+        proc = subprocess.run([roc_bin, "test", fixture], text=True, capture_output=True)
+        output = proc.stdout + proc.stderr
+        if not (
+            proc.returncode == 1
+            and "Solve: == and != require closed terms." in output
+            and re.search(r"OpenEquality\.roc:\d+:\d+", output)
+            and re.search(r"(?m)^\s*1 failed\s*$", output)
+            and re.search(r"(?m)^\s*0 compiler errors\s*$", output)
+        ):
+            errors.append(f"Expected only an open {kind} comparison rejection in {fixture}, got exit {proc.returncode}: {output}")
+    return errors
 
 
 if __name__ == "__main__":

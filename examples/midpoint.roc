@@ -44,7 +44,7 @@ expect {
 		symbolic: |v| careful(v.lo, v.hi),
 		claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
 		generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
-		lift: |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) },
+		assignment: |{ lo, hi }| [lo.to_u64(), hi.to_u64()],
 		concrete: |{ lo, hi }| careful(lo, hi).to_u64(),
 		show: Str.inspect,
 		seed: Seeded(|v| { lo: v.lo.value().to_u32_wrap(), hi: v.hi.value().to_u32_wrap() }),
@@ -52,29 +52,19 @@ expect {
 	paired.count() == 2
 }
 
-## The proof is about the term. This target checks that the term means what
-## the compiled code does: on every pair the fuzzer tries, `careful` on `U32`s
-## and the plain evaluator on the same term give the same number.
-test : { lo : U32, hi : U32 } -> Fuzz.Outcome
-test = |{ lo, hi }| {
-	if lo > hi {
-		return Fuzz.reject
-	}
-	real : U32
-	real = careful(lo, hi)
-	if careful(Solve.Uint.from_u32(lo), Solve.Uint.from_u32(hi)).eval() != Ok(real.to_u64()) {
-		crash "the term and the code disagree about the midpoint"
-	}
-	Fuzz.keep
-}
-
-target = Fuzz.target_with({
+## Freeze the same symbolic computation over the declared variables, then
+## evaluate it on every accepted pair and compare with compiled U32 code.
+target = Solve.cross_check_target({
 	name: "midpoint",
+	vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
+	given: |v| v.lo.lte(v.hi),
+	symbolic: |v| careful(v.lo, v.hi),
+	assignment: |{ lo, hi }| [lo.to_u64(), hi.to_u64()],
+	concrete: |{ lo, hi }| careful(lo, hi).to_u64(),
 	examples: [
 		Fuzz.example({ name: "equal", revision: "1", make: || { lo: 7, hi: 7 } }),
 		Fuzz.example({ name: "top-of-range", revision: "1", make: || { lo: 1, hi: U32.highest } }),
 	],
 	generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
-	test,
 	show: Str.inspect,
 })

@@ -562,40 +562,45 @@ expect {
 }
 
 expect {
-	lift_u32 = |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) }
+	assign_u32 = |{ lo, hi }| [lo.to_u64(), hi.to_u64()]
 	samples = [{ lo: 0.U32, hi: 0.U32 }, { lo: 10, hi: 20 }, { lo: 9, hi: 3 }]
 	ok_u = Solve.cross_check({
+		vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
 		given: |v| v.lo.lte(v.hi),
 		symbolic: |v| CoresAndQualityTests.careful_mid(v.lo, v.hi),
-		lift: lift_u32,
+		assignment: assign_u32,
 		concrete: |{ lo, hi }| CoresAndQualityTests.careful_mid(lo, hi).to_u64(),
 		inputs: samples,
 	}) == Agreed({ checked: 2, rejected: 1 })
 	disagreed_u = Solve.cross_check({
+		vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
 		given: |v| v.lo.lte(v.hi),
 		symbolic: |v| CoresAndQualityTests.careful_mid(v.lo, v.hi),
-		lift: lift_u32,
+		assignment: assign_u32,
 		concrete: |{ lo, hi }| CoresAndQualityTests.drifted_mid(lo, hi).to_u64(),
 		inputs: samples,
 	}) == Disagreed({ input: { lo: 10, hi: 20 }, symbolic: 15, concrete: 16 })
 	all_rej = Solve.cross_check({
+		vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
 		given: |v| v.lo.gt(v.hi).both(v.lo.lt(v.hi)),
 		symbolic: |v| CoresAndQualityTests.careful_mid(v.lo, v.hi),
-		lift: lift_u32,
+		assignment: assign_u32,
 		concrete: |{ lo, hi }| CoresAndQualityTests.careful_mid(lo, hi).to_u64(),
 		inputs: samples,
 	}) == AllRejected({ rejected: 3 })
 	ok_s = Solve.cross_check_signed({
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
 		given: |_| Solve.truth(Bool.True),
 		symbolic: |v| v.a.plus_signed(v.b),
-		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		assignment: |{ a, b }| [a.to_u8_wrap().to_u64(), b.to_u8_wrap().to_u64()],
 		concrete: |{ a, b }| (a + b).to_i64(),
 		inputs: [{ a: 10.I8, b: -3.I8 }, { a: -5.I8, b: -7.I8 }],
 	}) == Agreed({ checked: 2, rejected: 0 })
 	ok_c = Solve.cross_check_claim({
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
 		given: |_| Solve.truth(Bool.True),
 		symbolic: |v| v.a.lt_signed(v.b),
-		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		assignment: |{ a, b }| [a.to_u8_wrap().to_u64(), b.to_u8_wrap().to_u64()],
 		concrete: |{ a, b }| a < b,
 		inputs: [{ a: -10.I8, b: 3.I8 }, { a: 5.I8, b: -2.I8 }],
 	}) == Agreed({ checked: 2, rejected: 0 })
@@ -613,7 +618,7 @@ expect {
 		symbolic: |v| CoresAndQualityTests.careful_mid(v.lo, v.hi),
 		claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
 		generator: { lo: CoresAndQualityTests.u32_gen, hi: CoresAndQualityTests.u32_gen }.Fuzz,
-		lift: |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) },
+		assignment: |{ lo, hi }| [lo.to_u64(), hi.to_u64()],
 		concrete: |{ lo, hi }| CoresAndQualityTests.careful_mid(lo, hi).to_u64(),
 		show: Str.inspect,
 		seed: Seeded(|v| { lo: v.lo.value().to_u32_wrap(), hi: v.hi.value().to_u32_wrap() }),
@@ -625,7 +630,7 @@ expect {
 		symbolic: |v| v.a // v.b,
 		claim: |v, q| q.lte(v.a),
 		generator: { a: Fuzz.u8, b: Fuzz.u8 }.Fuzz,
-		lift: |{ a, b }| { a: Solve.Uint.from_u8(a), b: Solve.Uint.from_u8(b) },
+		assignment: |{ a, b }| [a.to_u64(), b.to_u64()],
 		concrete: |{ a, b }| (a // b).to_u64(),
 		show: Str.inspect,
 		seed: Seeded(|v| { a: v.a.value().to_u8_wrap(), b: v.b.value().to_u8_wrap() }),
@@ -638,7 +643,7 @@ expect {
 		symbolic: |v| v.a.plus_signed(v.b),
 		claim: |v, sum| sum.eq(v.b.plus_signed(v.a)),
 		generator: { a: Fuzz.i8, b: Fuzz.i8 }.Fuzz,
-		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		assignment: |{ a, b }| [a.to_u8_wrap().to_u64(), b.to_u8_wrap().to_u64()],
 		concrete: |{ a, b }| (a + b).to_i64(),
 		show: Str.inspect,
 		certify: Always,
@@ -650,7 +655,7 @@ expect {
 		symbolic: |v| v.a.lt_signed(v.b),
 		claim: |_v, is_lt| is_lt,
 		generator: { a: Fuzz.i8, b: Fuzz.i8 }.Fuzz,
-		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		assignment: |{ a, b }| [a.to_u8_wrap().to_u64(), b.to_u8_wrap().to_u64()],
 		concrete: |{ a, b }| a < b,
 		show: Str.inspect,
 		certify: Auto,
@@ -783,47 +788,52 @@ expect {
 }
 
 expect {
-	lift_u8 = |{ x, y }| { x: Solve.Uint.from_u8(x), y: Solve.Uint.from_u8(y) }
+	assign_u8 = |{ x, y }| [x.to_u64(), y.to_u64()]
 	given_crash = Solve.cross_check({
+		vars: { x: Solve.u8, y: Solve.u8 }.Solve,
 		given: |v| (v.x // v.y).eq(1),
 		symbolic: |v| v.x + v.y,
-		lift: lift_u8,
+		assignment: assign_u8,
 		concrete: |{ x, y }| (x + y).to_u64(),
 		inputs: [{ x: 1.U8, y: 0.U8 }],
 	})
 	sym_crash = Solve.cross_check({
+		vars: { x: Solve.u8, y: Solve.u8 }.Solve,
 		given: |_| Solve.truth(Bool.True),
 		symbolic: |v| v.x // v.y,
-		lift: lift_u8,
+		assignment: assign_u8,
 		concrete: |{ x, y }| x.to_u64() + y.to_u64(),
 		inputs: [{ x: 1.U8, y: 0.U8 }],
 	})
 	unsigned_t = Solve.cross_check_target({
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
 		name: "unsigned-cc",
 		given: |_| Solve.truth(Bool.True),
 		symbolic: |v| v.a.plus_wrap(v.b),
 		generator: { a: Fuzz.u8, b: Fuzz.u8 }.Fuzz,
-		lift: |{ a, b }| { a: Solve.Uint.from_u8(a), b: Solve.Uint.from_u8(b) },
+		assignment: |{ a, b }| [a.to_u64(), b.to_u64()],
 		concrete: |{ a, b }| a.plus_wrap(b).to_u64(),
 		show: Str.inspect,
 		paired_target_name: "unsigned-proof",
 	})
 	signed_t = Solve.cross_check_signed_target({
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
 		name: "signed-cc",
 		given: |_| Solve.truth(Bool.True),
 		symbolic: |v| v.a.plus_signed(v.b),
 		generator: { a: Fuzz.i8, b: Fuzz.i8 }.Fuzz,
-		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		assignment: |{ a, b }| [a.to_u8_wrap().to_u64(), b.to_u8_wrap().to_u64()],
 		concrete: |{ a, b }| a.to_i64() + b.to_i64(),
 		show: Str.inspect,
 		paired_target_name: "signed-proof",
 	})
 	claim_t = Solve.cross_check_claim_target({
+		vars: { a: Solve.u8, b: Solve.u8 }.Solve,
 		name: "claim-cc",
 		given: |_| Solve.truth(Bool.True),
 		symbolic: |v| v.a.lt_signed(v.b),
 		generator: { a: Fuzz.i8, b: Fuzz.i8 }.Fuzz,
-		lift: |{ a, b }| { a: Solve.Uint.from_i8(a), b: Solve.Uint.from_i8(b) },
+		assignment: |{ a, b }| [a.to_u8_wrap().to_u64(), b.to_u8_wrap().to_u64()],
 		concrete: |{ a, b }| a < b,
 		show: Str.inspect,
 	})
@@ -862,7 +872,7 @@ expect {
 		symbolic: |v| CoresAndQualityTests.careful_mid(v.lo, v.hi),
 		claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
 		generator: { lo: CoresAndQualityTests.u32_gen, hi: CoresAndQualityTests.u32_gen }.Fuzz,
-		lift: |{ lo, hi }| { lo: Solve.Uint.from_u32(lo), hi: Solve.Uint.from_u32(hi) },
+		assignment: |{ lo, hi }| [lo.to_u64(), hi.to_u64()],
 		concrete: |{ lo, hi }| CoresAndQualityTests.careful_mid(lo, hi).to_u64(),
 		show: Str.inspect,
 		certify: Off,
@@ -956,4 +966,114 @@ expect {
 	ok_flags = Target.verification_certify([1]) == Forced
 		and Target.verification_certify([]) == Default
 	ok_checked and ok_vac and ok_top_false and ok_pd and ok_fd and ok_pure and ok_flags
+}
+
+## A symbolic callback inspecting a free variable through eval must never
+## be invoked a second time on constants while checking concrete inputs.
+expect {
+	branch = |v| match v.eval() {
+		Ok(0) => Solve.Uint.from_u8(1)
+		_ => v
+	}
+	out = Solve.cross_check({
+		vars: Solve.u8,
+		symbolic: branch,
+		given: |_| Solve.truth(Bool.True),
+		assignment: |x| [x.to_u64()],
+		concrete: |x| if x == 0 {
+			1
+		} else {
+			x.to_u64()
+		},
+		inputs: [0.U8],
+	})
+	premise = Solve.cross_check({
+		vars: Solve.u8,
+		symbolic: |v| v,
+		given: |v| Solve.truth(v.eval() != Ok(0)),
+		assignment: |x| [x.to_u64()],
+		concrete: |x| x.to_u64(),
+		inputs: [0.U8],
+	})
+	out == Disagreed({ input: 0, symbolic: 0, concrete: 1 })
+		and premise == Agreed({ checked: 1, rejected: 0 })
+}
+
+## Width, lower and upper bounds, flag and arity must match before
+## evaluating a premise, including a premise that rejects all inputs.
+expect {
+	check = |values| Solve.cross_check({
+		vars: { x: Solve.u8_in(1, 8), ready: Solve.bool }.Solve,
+		symbolic: |v| v.x,
+		given: |_| Solve.truth(Bool.False),
+		assignment: |_| values,
+		concrete: |x| x,
+		inputs: [0.U64],
+	})
+	check([1, 1]) == AllRejected({ rejected: 1 }) and [[0, 0], [9, 0], [1, 2], [1], [1, 0, 1], [256, 1]].all(|xs| check(xs) == InvalidAssignment(0))
+}
+
+## Disjunction and cap coverage cannot be reported as fully witnessed.
+expect {
+	check = |n| Solve.prove_checked({
+		vars: Solve.u8,
+		certify: Always,
+		claim: |x| {
+			var $i = 0.U64
+			var $paths = []
+			while $i < n {
+				h = x.eq(Solve.num($i))
+				$paths = $paths.append(h.implies(h))
+				$i = $i + 1
+			}
+			Solve.all($paths.append(x.neq(x).implies(x.neq(x))))
+		},
+	})
+	nested = Solve.prove_checked({
+		vars: Solve.u8,
+		claim: |x| Solve.any([x.neq(x).implies(x.neq(x)).shared(), x.eq(0)]),
+	})
+	match (check(31), check(32), nested) {
+		(Ok(Vacuous(_)), Ok(Incomplete({ checked_paths: 32, capped: Bool.True, .. })), Ok(Incomplete({ unsupported: ["any"], checked_paths: 0, .. }))) => Bool.True
+		_ => Bool.False
+	}
+}
+
+## Different raw assignments can map to identical values. Hitting the limit
+## cannot establish exhaustion, even when it equals the true model count.
+expect {
+	check = |limit| Solve.enumerate_detailed(Solve.map(Solve.uint(2), |x| x.minus_wrap(x)), |x| x.eq(0), limit, 10_000)
+	match (check(0), check(4), check(5)) {
+		(Ok({ stopped: Limit, .. }), Ok({ stopped: Limit, .. }), Ok({ stopped: Exhausted, assignments, values, .. })) =>
+			assignments.len() == 4 and [[0], [1], [2], [3]].all(|a| assignments.contains(a)) and values.all(|x| x.eval() == Ok(0))
+		_ => Bool.False
+	}
+}
+
+## The protected division can be removed even though removing the guard
+## alone introduces a crash. The guard is sufficient and is necessary.
+expect {
+	h = { name: "nonzero", rule: |x| x.neq(0) }
+	d = { name: "division", rule: |x| (x // x).eq(1) }
+	good = Solve.audit_hypotheses({ vars: Solve.u8, hypotheses: [h, d], claim: |x| x.neq(0) })
+	bad = Solve.audit_hypotheses({ vars: Solve.u8, hypotheses: [d, h], claim: |x| x.neq(0) })
+	match (good, bad) {
+		(Ok(Proved({ used: ["nonzero"], unused: ["division"], .. })), Ok(Crashes(_))) => Bool.True
+		_ => Bool.False
+	}
+}
+
+## Unused declarations still have to describe a legal assignment.
+expect {
+	check = |vars| Solve.cross_check({
+		vars,
+		symbolic: |_| Solve.Uint.from_u8(1),
+		given: |_| Solve.truth(Bool.True),
+		assignment: |_| [0],
+		concrete: |_| 1,
+		inputs: [0.U64],
+	})
+	check(Solve.u8_in(0, 256)) == InvalidAssignment(0)
+		and check(Solve.uint(0)) == InvalidAssignment(0)
+		and check(Solve.uint(65)) == InvalidAssignment(0)
 }
