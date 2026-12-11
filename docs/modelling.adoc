@@ -159,6 +159,14 @@ rule in this small world.
 |The `depth` (or `max_states`) limit stopped the search before exhausting the
 state space. Behavior beyond that frontier is unknown.
 
+|`Holds(Conditional)`
+|The result relies on a reduction assumption. Repeat with full-state keys
+and no reduction to confirm it. Check `bounded_reason` for additional limits.
+
+|`KeyCollision({ trace })`
+|The last state of this path shares a key with a different state. Fix the key
+before using the result.
+
 |`Violated({ rule, trace })`
 |An `always` or `step_always` rule failed. `trace` is a shortest
 counterexample.
@@ -168,7 +176,7 @@ counterexample.
 
 |`Unreached({ rule, extent })`
 |No invariant failed, and this goal was never hit. With `Exhausted`, the goal
-is unreachable in this model; with `Bounded`, it may lie deeper.
+is unreachable in this model. With `Bounded` or `Conditional`, it may still be reachable.
 
 |`Stranded`, `Unfulfilled`, `PorUnsound`
 |Returned when recovery, liveness, or partial-order reduction options fail; see
@@ -219,14 +227,15 @@ search = |subject| Model.explore(subject, {
 })
 ----
 
-`Model.Options.verify` defaults to `EveryStep`. Before checking whether a
-resulting state's key has been seen before, `explore` evaluates all `always`
-rules on that concrete state. A custom key that omits part of `State` (such as
-the implementation beside a reference) therefore cannot silently hide a broken
-state behind an equal key. Because `explore` still does not step onward from a
-deduplicated key, your rules must pin the omitted fields to the key. Only pass
-`verify: NewStates` when `key` distinguishes every state that `step` and
-`rules` inspect.
+Explicit search requires state equality (`is_eq`), including when the state
+has no hash. The default `key_mode: CheckIdentity` retains a representative for
+each exact key and reports `KeyCollision` on an unequal revisit. Equality must
+compare everything read by the machine and its rules.
+
+`verify: EveryStep` checks state invariants after each transition, even on
+revisits. `NewStates` checks once per new key. Neither setting explores beyond
+a merged state. See xref:modelling-advanced.adoc#symmetry-reduction[Symmetry
+reduction] for the conditions on deliberate merging.
 
 Over six keys chosen to diverge at bits 0, 1, 62, and 63, the radix tree search
 in `examples/indexModel/` visits 729 distinct states, checks all 13,122 steps,
@@ -296,9 +305,18 @@ Build the executable, run the model targets into SQLite, and open the report:
 ./queue-suite serve model.sqlite
 ----
 
-Always check whether a search finished as `Exhausted` or `Bounded` before
-reading an unreached goal: an unreached goal after `Exhausted` is impossible in
-that model, whereas a `Bounded` search might reach it at a greater depth.
+Only `Unreached` with extent `Exhausted` establishes impossibility in this model.
+Prefer unique names for rules. If rules share a name, explicit runs append
+` [rule N]` using the position in the rule list, starting at one. They append
+`#` as needed to avoid other labels. Use `Model.goals(machine)` to read the
+resulting goal names.
+
+State checks and goals include the reached frontier. `at_rest` also probes
+enabled transitions there for movement, without following them or counting
+them as checked steps. Step rules and temporal graph edges cover expanded
+states only. Use `Model.replay` for traces that must obey enabledness.
+`Model.apply` allows disabled events and stops at the first forbidden rest,
+including the initial state.
 
 == Scale beyond the small world with fuzz targets
 
@@ -387,14 +405,18 @@ machine alongside a list of deliberately broken variants (`Model.Mutant`).
 
 Each mutant is explored with the same search `options`:
 
-* If the baseline itself fails, the report marks `baseline_ok: Bool.False` so
-  you fix the baseline before trusting the mutation score.
-* A mutant that triggers `Violated`, `Deadlock`, `Stranded`, `Unfulfilled`, or
-  `Unreached` counts as `Killed`. Use `Model.mutant_trace(report, name)` to
-  pull the shortest counterexample trace that caught a mutant, and
-  `Model.explain_mutants(report)` for a plain-text summary.
-* Any mutant that returns `Holds` counts as `Survived`, pointing directly to an
-  untested branch or a weak invariant.
+* Require `Holds(Exhausted)` for the baseline. The suite skips mutants
+  otherwise. The pure API still returns each outcome for diagnosis.
+* A rule failure (`Violated`, `Deadlock`, `Stranded` or `Unfulfilled`) kills a
+  mutant. A missed goal kills it only with extent `Exhausted`. A
+  `BoundedMiss` means that the goal might still be reachable.
+* `Holds(Exhausted)` counts as `Survived`. Check the rules or whether the
+  variant actually changes any behavior. Other `Holds` results are
+  `Inconclusive`. A key collision or invalid independence relation makes
+  the reduction invalid.
+* Use `Model.mutant_trace(report, name)` to get a failing path, and
+  `Model.explain_mutants(report)` for a summary. `all_killed` requires a
+  successful baseline, at least one named mutant and a kill for every mutant.
 
 [source,roc]
 ----
@@ -412,8 +434,11 @@ expect report.all_killed
 
 In a `Star.suite`, `Model.mutants_target` runs the baseline first and executes
 each mutant in an isolated subprocess (default `seconds_per_mutant: 5`),
-recording the mutation score and counterexample traces alongside
-`paired_target_name`.
+subject to the earlier of that limit and the suite deadline. A recorded Roc
+crash counts as `KilledByCrash`. Inspect `mutant_results.outcome` for
+`InvalidReduction`, `TimedOut` and `Error` rows, which never earn kills.
+An unexpected signal or incomplete telemetry is a worker error. A snapshot
+alone cannot establish a crash.
 
 == Limits and next steps
 

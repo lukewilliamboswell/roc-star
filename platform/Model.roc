@@ -83,15 +83,11 @@ import Telemetry
 ##
 ## ## What a search remembers
 ##
-## A search keeps the states it has met and does not look at one twice. "The
-## same state" is decided by `==` and the hash ([`check`](#Model.check)) or by a key you
-## give ([`explore`](#Model.explore)). [`explore`](#Model.explore) defaults to
-## `verify: EveryStep`, which checks the state rules on every state a step
-## produces before asking whether its key was met before, so a custom key cannot
-## silently hide a broken state behind an equal key. [`check`](#Model.check) fixes
-## the whole state as its key and uses `verify: NewStates`, which checks each
-## distinct state once; write a state's `is_eq` by hand only if it compares
-## everything `step` and the rules read.
+## By default an exact key must distinguish states. A revisit is compared
+## with the stored state using `==`. Equality must include everything read by
+## the machine and its rules. `EveryStep` checks the result of each concrete
+## step, but cannot restore paths lost through deliberate symmetry reduction.
+## See [`Options`](#Model.Options) for the checks on reduced searches.
 ##
 ## ## When the code under test crashes
 ##
@@ -261,7 +257,8 @@ Model := [].{
 
 	## The names of a machine's goals, its `sometimes` and `step_sometimes`
 	## rules, in the order they are written: the inventory a fuzz target
-	## declares to the runner.
+	## declares to the runner. Repeated rule names are disambiguated by
+	## one-based rule position, with trailing `#` as needed.
 	##
 	## ```roc
 	## expect Model.goals(counter) == ["reaches three"]
@@ -274,15 +271,14 @@ Model := [].{
 
 	## How much a search covered.
 	##
-	## - `Exhausted`: the search ran out of new states. Every reachable state
-	##   was visited and every step from every one of them was taken, so the
-	##   answer is final for this machine, at this size.
-	## - `Bounded`: the depth limit stopped it. Every state within `depth`
-	##   events of `init` was visited, and every step of a trace of at most
-	##   `depth` events was taken. The states exactly `depth` events away were
-	##   visited and not stepped from, so whether anything lies beyond them, or
-	##   one of them is stuck, is not known.
-	Extent : [Exhausted, Bounded]
+	## - `Exhausted`: the search finished, including any required unreduced
+	##   independence validation.
+	## - `Bounded`: a depth or state limit stopped the search. State rules
+	##   and `at_rest` include the frontier. Step rules and graph edges
+	##   cover expanded states only.
+	## - `Conditional`: a reduction relies on an assumption. Check
+	##   `bounded_reason` for additional limits.
+	Extent : [Exhausted, Bounded, Conditional]
 
 	## Why a candidate sleep-set independence predicate failed validation.
 	##
@@ -292,7 +288,7 @@ Model := [].{
 	##   disabled `second`.
 	## - `NonCommuting`: `independent(a, b)` returned `Bool.True` and both stayed
 	##   enabled, but `key(step(step(s, first), second)) != key(step(step(s, second), first))`.
-	IndependenceFailureKind : [Reflexive, Asymmetric, DisablesPeer, NonCommuting]
+	IndependenceFailureKind : [Reflexive, Asymmetric, DisablesPeer, NonCommuting, KeyCollision]
 
 	## Witness to an unsound sleep-set independence predicate at the state
 	## reached by `trace` for the enabled event pair `(first, second)`.
@@ -335,7 +331,8 @@ Model := [].{
 	## - `Unreached`: no `always` rule failed, and no state visited or step
 	##   taken satisfied this `sometimes` rule. When the extent is `Exhausted`
 	##   none ever will.
-	## - `PorUnsound`: inline sleep-set partial-order validation detected that
+	## - `KeyCollision`: unequal states share a key. Use full-state keys.
+	## - `PorUnsound`: sleep-set partial-order validation detected that
 	##   `options.independent` violates irreflexivity, symmetry, enabledness
 	##   preservation, or key-commutativity at `trace`. The search stopped there.
 	Verdict(event) : [
@@ -345,6 +342,7 @@ Model := [].{
 		Stranded({ rule : Str, trace : List(event) }),
 		Unfulfilled({ rule : Str, stem : List(event), cycle : List(event) }),
 		Unreached({ rule : Str, extent : Extent }),
+		KeyCollision({ trace : List(event) }),
 		PorUnsound(IndependenceViolation(event)),
 	]
 
@@ -363,7 +361,7 @@ Model := [].{
 	## the state's `==` must not call two different states equal. See "What a
 	## search remembers" above, and [`explore`](#Model.explore) for the way out.
 	##
-	## A broken rule comes back with a shortest trace that breaks it:
+	## A broken safety rule comes back with a shortest trace that breaks it:
 	##
 	## ```roc
 	## expect {
@@ -374,20 +372,19 @@ Model := [].{
 	check : Machine(state, event), { depth : U64 } -> Search(event)
 		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	check = |machine, { depth }| {
-		report = explore(machine, { depth, key: itself, verify: NewStates })
+		report = explore_with(machine, { depth, key: itself, verify: NewStates }, ExactKey)
 		{ verdict: report.verdict, states: report.states, depth: report.depth }
 	}
 
 	## How to search. Only `depth` and `key` must be given.
 	##
 	## - `depth`: stop after this many events from `init`.
-	## - `key`: what the search remembers a state by. Two states with equal
-	##   keys are one state to the search: the second is not stepped from, and
-	##   a step from one to the other is no move at all to an `at_rest` rule.
-	##   Pass `|state| state` to remember the whole state, or a part of it when
-	##   the rest has no hash, such as a reference kept beside the real
-	##   structure. A key that leaves something out is only sound when the
-	##   rules pin the rest to it, and then only with `verify: EveryStep`.
+	## - `key`: a hashable identity for states. The state itself needs
+	##   equality even when it has no hash.
+	## - `key_mode`: `CheckIdentity` compares states on revisiting exact
+	##   keys. `AssumeSymmetry` permits merging states for safety checks,
+	##   returning `Conditional`. Temporal, recovery, resting-state and
+	##   active partial-order checks always compare states on revisits.
 	## - `verify`: defaults to `EveryStep`, checking state rules on the state
 	##   after every step before asking whether its key was met, so a broken
 	##   state cannot hide behind an equal key. `NewStates` checks state rules
@@ -402,22 +399,25 @@ Model := [].{
 	## - `max_states`: stop after reaching at least this many distinct states,
 	##   checked between complete node expansions so `Bounded` never leaves
 	##   partially-expanded states.
-	## - `independent`: opt-in sleep-set partial-order reduction. Requires an
+	## - `independent`: `Independent(fn)` checks all expanded pairs and leaves
+	##   the result conditional. `ValidateIndependent(fn)` additionally checks
+	##   the unreduced search first using the same bounds. Both require an
 	##   injective `key`, symmetry, irreflexivity, and global commutativity with
 	##   enabledness preservation on all reachable states; validate with
 	##   [`check_independence`](#Model.check_independence). Automatically disabled
 	##   when step rules, temporal/liveness rules, or `Fingerprint128` are used.
 	## - `dedup`: `Exact` stores full keys in `seen`, while `Fingerprint128(fp)`
 	##   stores 128-bit `(U64, U64)` fingerprints paired automatically with
-	##   `verify: EveryStep`.
+	##   `verify: EveryStep`. Fingerprint-only safety searches are conditional.
 	Options(state, event, key) := {
 		depth : U64,
 		key : state -> key,
 		verify : [NewStates, EveryStep] ?? EveryStep,
 		blame : [FirstRule, EveryRule] ?? FirstRule,
 		max_states : U64 ?? U64.highest,
-		independent : [None, Independent((event, event -> Bool))] ?? None,
+		independent : [None, Independent((event, event -> Bool)), ValidateIndependent((event, event -> Bool))] ?? None,
 		dedup : [Exact, Fingerprint128(key -> (U64, U64))] ?? Exact,
+		key_mode : [CheckIdentity, AssumeSymmetry] ?? CheckIdentity,
 	}
 
 	## Everything a search found.
@@ -456,35 +456,20 @@ Model := [].{
 	## report = Model.explore(machine, { depth: 100, key: |state| state.reference, verify: EveryStep })
 	## ```
 	##
-	## The state needs no `==` and no hash of its own, only its key does.
+	## Both the state and its key need equality. Only the key needs a hash.
 	explore : Machine(state, event), Options(state, event, key) -> Report(event)
-		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
-	explore = |machine, options| {
-		var $search = match seed_search(machine, options) {
-			Ok(search) => search
-			Err(report) => return report
-		}
-		while $search.level < options.depth and !$search.frontier.is_empty() and !$search.budget_stopped and dedup_len($search.seen) < options.max_states {
-			advanced = advance_search(machine, options, $search, empty_activity(options.dedup), Bool.False, |_| "", |_| "")
-			match advanced.result {
-				More(next) => {
-					$search = next
-				}
-				Done(report) => return report
-			}
-		}
-		finish_search(machine, options, $search)
-	}
+		where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	explore = |machine, options| explore_with(machine, options, CustomKey)
 
 	## Validate a candidate sleep-set independence predicate with a bounded
-	## non-POR breadth-first search. At every visited state `s` and enabled
+	## non-POR breadth-first search. At every expanded state `s` and enabled
 	## pair `(a, b)`, verifies irreflexivity (`!indep(a, a)`), symmetry
 	## (`indep(a, b) == indep(b, a)`), enabledness preservation, and
 	## key-commutativity (`key(step(step(s, a), b)) == key(step(step(s, b), a))`).
 	check_independence : Machine(state, event), IndependenceOptions(state, event, key) -> IndependenceVerdict(event)
-		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+		where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	check_independence = |machine, options| {
-		var $seen = Set.empty().insert((options.key)(machine.init))
+		var $seen = Dict.empty().insert((options.key)(machine.init), machine.init)
 		var $frontier = [{ state: machine.init, trace: [] }]
 		var $level = 0.U64
 		var $pairs_checked = 0.U64
@@ -516,9 +501,14 @@ Model := [].{
 						}
 					}
 					after_key = (options.key)(after)
-					if !$seen.contains(after_key) {
-						$seen = $seen.insert(after_key)
-						$next = $next.append({ state: after, trace: node.trace.append(event) })
+					match $seen.get(after_key) {
+						Ok(original) => if original != after {
+							return Unsound({ kind: KeyCollision, trace: node.trace, first: event, second: event })
+						}
+						Err(_) => {
+							$seen = $seen.insert(after_key, after)
+							$next = $next.append({ state: after, trace: node.trace.append(event) })
+						}
 					}
 				}
 			}
@@ -548,7 +538,7 @@ Model := [].{
 	## Search a model as a suite member, with coverage and the shortest witness
 	## for each reached goal. A depth-limited pass is reported as bounded.
 	explore_target : ExploreTarget(state, event, key) -> Target
-		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+		where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	explore_target = |config| Target.new_verification({
 		name: config.name,
 		kind: ModelExplore,
@@ -564,7 +554,7 @@ Model := [].{
 		depth : U64,
 		blame : [FirstRule, EveryRule] ?? FirstRule,
 		max_states : U64 ?? U64.highest,
-		independent : [None, Independent((event, event -> Bool))] ?? None,
+		independent : [None, Independent((event, event -> Bool)), ValidateIndependent((event, event -> Bool))] ?? None,
 		show_state : state -> Str,
 		show_event : event -> Str,
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
@@ -668,7 +658,7 @@ Model := [].{
 	## so what the verdict does and does not establish.
 	##
 	## ```roc
-	## expect Model.explain(Model.explore(counter, { depth: 10, key: |n| n })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 events from the start, and every step from each of them checked (6 steps). Goals reached: 1 of 1."
+	## expect Model.explain(Model.explore(counter, { depth: 10, key: |n| n })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 events from the start, with 6 steps checked. Goals reached: 1 of 1."
 	## ```
 	explain : Report(event) -> Str
 	explain = |report| {
@@ -677,11 +667,14 @@ Model := [].{
 		steps = report.steps.to_str()
 		total = (report.reached.len() + report.unreached.len()).to_str()
 		missed = "${report.unreached.len().to_str()} of ${total}"
-		exhausted = "The search ran out of new states: ${states} visited, the farthest ${depth} events from the start, and every step from each of them checked (${steps} steps)."
-		bounded = "The depth limit stopped the search: ${states} states visited, ${steps} steps checked, and the farthest states not stepped from."
+		exhausted = "The search ran out of new states: ${states} visited, the farthest ${depth} events from the start, with ${steps} steps checked."
+		bounded = "The depth limit stopped the search: ${states} states visited, ${steps} steps checked, and the frontier left unexpanded."
 		bounded_states = "The state budget stopped the search: ${states} states visited, ${steps} steps checked, and depth ${depth} incomplete."
 		stopped = "The search stopped there (states visited: ${states}, steps checked: ${steps})."
 		match report.verdict {
+			KeyCollision({ trace }) => "Invalid reduction. Different states share a key after ${trace.len().to_str()} events. Use full-state keys."
+			Holds(Conditional) => "No failure in the reduced search of ${states} states. Validate the reduction against an exact search."
+			Unreached({ extent: Conditional, .. }) => "Goals missed in the reduced search: ${quoted(report.unreached)}. Check reachability with an exact search."
 			Holds(Exhausted) => "Holds for every reachable state. ${exhausted} Goals reached: ${total} of ${total}."
 			Holds(Bounded) => match report.bounded_reason {
 				States => "Holds up to ${states} states visited (depth ${depth} incomplete), and nothing is known beyond that. ${bounded_states} Goals reached: ${total} of ${total}."
@@ -702,10 +695,11 @@ Model := [].{
 			}
 			PorUnsound({ kind, trace, first: _, second: _ }) => {
 				reason = match kind {
+					KeyCollision => "cannot be validated with a key that merges distinct states"
 					Reflexive => "marked an enabled event independent of itself"
 					Asymmetric => "gave asymmetric answers for an enabled event pair"
 					DisablesPeer => "marked an enabled pair independent even though one disables the other"
-					NonCommuting => "marked an enabled pair independent even though their keys do not commute"
+					NonCommuting => "marked an enabled pair independent even though the resulting states or keys do not commute"
 				}
 				"PorUnsound: the `independent` predicate ${reason} after a trace of length ${trace.len().to_str()}. ${stopped}"
 			}
@@ -1075,6 +1069,9 @@ Model := [].{
 		outcome : [
 			Killed(Kill(event)),
 			Survived({ extent : Extent, states : U64, depth : U64 }),
+			Inconclusive(Extent),
+			BoundedMiss({ rule : Str, extent : Extent }),
+			KeyCollision({ trace : List(event) }),
 			PorUnsound(IndependenceViolation(event)),
 		],
 		states : U64,
@@ -1082,8 +1079,9 @@ Model := [].{
 	}
 
 	## Summary of testing a specification against a list of named mutants.
-	## `all_killed` is `Bool.True` only when the baseline holds and every
-	## mutant is killed.
+	## `all_killed` requires an exhausted, successful baseline, a nonempty
+	## inventory and a kill for every mutant. A bounded or conditional
+	## goal miss is inconclusive.
 	MutantReport(event) : {
 		baseline : Report(event),
 		baseline_ok : Bool,
@@ -1097,11 +1095,12 @@ Model := [].{
 	## fails under the same search `options`, recording the shortest
 	## counterexample trace (and blamed rules) for each killed mutant.
 	check_mutants : Machine(state, event), List(Mutant(state, event)), Options(state, event, key) -> MutantReport(event)
-		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+		where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	check_mutants = |baseline, mutants, options| {
+		validate_mutant_names(mutants)
 		base_report = explore(baseline, options)
 		baseline_ok = match base_report.verdict {
-			Holds(_) => Bool.True
+			Holds(Exhausted) => Bool.True
 			_ => Bool.False
 		}
 		var $results = List.with_capacity(mutants.len())
@@ -1110,6 +1109,7 @@ Model := [].{
 		for mutant in mutants {
 			report = explore(mutant.machine, options)
 			outcome = match report.verdict {
+				Holds(extent) if extent != Exhausted => Inconclusive(extent)
 				Holds(extent) => {
 					$survived = $survived.append(mutant.name)
 					Survived({ extent, states: report.states, depth: report.depth })
@@ -1130,6 +1130,8 @@ Model := [].{
 					$killed = $killed + 1
 					Killed(Unfulfilled({ rule, stem, cycle, blamed: report.blamed }))
 				}
+				KeyCollision(details) => KeyCollision(details)
+				Unreached(details) if details.extent != Exhausted => BoundedMiss(details)
 				Unreached({ rule, extent }) => {
 					$killed = $killed + 1
 					Killed(GoalUnreached({ rule, extent }))
@@ -1149,13 +1151,13 @@ Model := [].{
 			results: $results,
 			killed: $killed,
 			survived: $survived,
-			all_killed: baseline_ok and $killed == mutants.len(),
+			all_killed: baseline_ok and !mutants.is_empty() and $killed == mutants.len(),
 		}
 	}
 
 	## The shortest counterexample trace that killed the named mutant, if it
 	## was killed by a safety, deadlock, reachability or liveness violation.
-	mutant_trace : MutantReport(event), Str -> Try(List(event), [NotFound, Survived, GoalOnly])
+	mutant_trace : MutantReport(event), Str -> Try(List(event), [NotFound, Survived, GoalOnly, InvalidReduction, Inconclusive])
 	mutant_trace = |report, name| match report.results.find_first(|entry| entry.name == name) {
 		Err(_) => Err(NotFound)
 		Ok(entry) => match entry.outcome {
@@ -1165,7 +1167,8 @@ Model := [].{
 			Killed(Stranded({ trace, .. })) => Ok(trace)
 			Killed(Unfulfilled({ stem, cycle, .. })) => Ok(stem.concat(cycle))
 			Killed(GoalUnreached(_)) => Err(GoalOnly)
-			PorUnsound({ trace, .. }) => Ok(trace)
+			PorUnsound(_) | KeyCollision(_) => Err(InvalidReduction)
+			Inconclusive(_) | BoundedMiss(_) => Err(Inconclusive)
 		}
 	}
 
@@ -1175,13 +1178,15 @@ Model := [].{
 		total = report.results.len().to_str()
 		killed = report.killed.to_str()
 		if !report.baseline_ok {
-			"Baseline failed before mutant validation could trust the spec (${explain(report.baseline)})."
-		} else if report.killed == report.results.len() {
+			"Baseline failed or was incomplete (${explain(report.baseline)})."
+		} else if report.results.is_empty() {
+			"No mutants supplied. Mutation validation is inconclusive."
+		} else if report.all_killed {
 			"All ${killed} of ${total} mutants killed. Baseline: ${explain(report.baseline)}"
 		} else if !report.survived.is_empty() {
 			"Spec quality failure: ${report.survived.len().to_str()} of ${total} mutants survived (${quoted(report.survived)}); ${killed} killed."
 		} else {
-			"Spec quality failure: partial-order independence failed on one or more mutants; ${killed} of ${total} killed."
+			"Mutation validation incomplete or reduction invalid, ${killed} of ${total} killed."
 		}
 	}
 
@@ -1202,7 +1207,7 @@ Model := [].{
 	## Suite target checking a model's oracle against named mutated machines,
 	## running the baseline first and each mutant in an isolated subtarget.
 	mutants_target : MutantsTarget(state, event, key) -> Target
-		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+		where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	mutants_target = |config| {
 		validate_mutant_names(config.mutants)
 		Target.new_mutants({
@@ -1708,7 +1713,12 @@ Model := [].{
 
 DedupId(key) : [ExactId(key), FpId((U64, U64))]
 
-Seen(key) : [ExactSeen(Set(key)), FpSeen(Set((U64, U64)))]
+Seen(state, key) : [
+	CheckedSeen(Dict(key, state)),
+	CheckedFpSeen(Dict((U64, U64), state)),
+	ExactSeen(Set(key)),
+	FpSeen(Set((U64, U64))),
+]
 
 Index(key) : [ExactIndex(Dict(key, U64)), FpIndex(Dict((U64, U64), U64))]
 
@@ -1732,10 +1742,7 @@ SpotCheckResult(event) : [
 ]
 
 effective_verify : Model.Options(state, event, key) -> [NewStates, EveryStep]
-effective_verify = |options| if (options.verify == EveryStep or is_fingerprint128(options.dedup)) EveryStep else NewStates
-
-is_spot_check_node : U64 -> Bool
-is_spot_check_node = |node_index| node_index < 64 or node_index % 64 == 0
+effective_verify = |options| if (options.verify == EveryStep or is_fingerprint128(options.dedup) or options.key_mode == AssumeSymmetry) EveryStep else NewStates
 
 independence_failure_name : Model.IndependenceFailureKind -> Str
 independence_failure_name = |kind| match kind {
@@ -1743,6 +1750,7 @@ independence_failure_name = |kind| match kind {
 	Asymmetric => "Asymmetric"
 	DisablesPeer => "DisablesPeer"
 	NonCommuting => "NonCommuting"
+	KeyCollision => "KeyCollision"
 }
 
 check_transition_independence : {
@@ -1754,7 +1762,7 @@ check_transition_independence : {
 	event : event,
 	after : state,
 } -> SpotCheckResult(event)
-	where [key.is_eq : key, key -> Bool, event.is_eq : event, event -> Bool]
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, event.is_eq : event, event -> Bool]
 check_transition_independence = |{ machine, key, independent, trace, peers, event, after }| {
 	if independent(event, event) {
 		return SpotUnsound({ kind: Reflexive, trace, first: event, second: event })
@@ -1782,9 +1790,9 @@ check_transition_independence = |{ machine, key, independent, trace, peers, even
 			if !list_contains(after_enabled, peer.event) {
 				return SpotUnsound({ kind: DisablesPeer, trace, first: event, second: peer.event })
 			}
-			ab_key = key((machine.step)(peer.after, event))
-			ba_key = key((machine.step)(after, peer.event))
-			if ab_key != ba_key {
+			ab_state = (machine.step)(peer.after, event)
+			ba_state = (machine.step)(after, peer.event)
+			if ab_state != ba_state or key(ab_state) != key(ba_state) {
 				return SpotUnsound({ kind: NonCommuting, trace, first: peer.event, second: event })
 			}
 		}
@@ -1826,7 +1834,7 @@ spot_check_transition : {
 	after : state,
 	rule_count : U64,
 } -> [ContinueSpot(NodeAcc(state, event)), DoneSpot(Advance(state, event, key))]
-	where [key.is_eq : key, key -> Bool, event.is_eq : event, event -> Bool]
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, event.is_eq : event, event -> Bool]
 spot_check_transition = |{ batch, nacc, machine, key, independent, trace, event, after, rule_count }| match nacc.spot_check {
 	SkipSpotCheck => ContinueSpot(nacc)
 	SpotCheck => match check_transition_independence({
@@ -1851,21 +1859,41 @@ SearchState(state, event, key) : {
 	found : List({ id : U64, rule : Str, trace : List(event) }),
 	state_goals : List(Held(state)),
 	step_goals : List(Held(Model.Transition(state, event))),
-	seen : Seen(key),
+	seen : Seen(state, key),
+	conditional : Bool,
 	sleep_info : Dict(key, SleepEntry(event)),
 	frontier : List(SearchNode(state, event, key)),
 	level : U64,
 	deepest : U64,
 	steps : U64,
-	expanded_nodes : U64,
 	budget_stopped : Bool,
 }
 
 SearchNode(state, event, key) : { state : state, id_key : DedupId(key), trace : List(event), id : U64, sleep : List(event) }
 
-seed_search : Model.Machine(state, event), Model.Options(state, event, key) -> Try(SearchState(state, event, key), Model.Report(event))
-	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
-seed_search = |machine, options| {
+explore_with : Model.Machine(state, event), Model.Options(state, event, key), KeyKind -> Model.Report(event)
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+explore_with = |machine, options, key_kind| {
+	var $search = match seed_search(machine, options, key_kind) {
+		Ok(search) => search
+		Err(report) => return report
+	}
+	while $search.level < options.depth and !$search.frontier.is_empty() and !$search.budget_stopped and dedup_len($search.seen) < options.max_states {
+		advanced = advance_search(machine, options, $search, empty_activity(options.dedup), Bool.False, |_| "", |_| "")
+		match advanced.result {
+			More(next) => {
+				$search = next
+			}
+			Done(report) => return report
+		}
+	}
+	(report, _) = finish_search(machine, options, $search, empty_activity(options.dedup))
+	report
+}
+
+seed_search : Model.Machine(state, event), Model.Options(state, event, key), KeyKind -> Try(SearchState(state, event, key), Model.Report(event))
+	where [state.is_eq : state, state -> Bool, event.is_eq : event, event -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+seed_search = |machine, options, key_kind| {
 	rules = sorted(machine.rules)
 	init = machine.init
 	match first_broken(rules.always, init) {
@@ -1912,6 +1940,16 @@ seed_search = |machine, options| {
 		Active(_) => Bool.True
 		_ => Bool.False
 	}
+	# Graph and resting-state checks cannot use a quotient that forgets
+	# labels or progress. Validate complete state equality on every revisit.
+	check_identity = tracking or !rules.rest.is_empty() or por_active or (options.key_mode == CheckIdentity and !is_fingerprint128(options.dedup))
+	preflight_ok = match (options.independent, por_active) {
+		(ValidateIndependent(independent), Bool.True) => match Model.check_independence(machine, { depth: options.depth, max_states: options.max_states, key: options.key, independent }) {
+			Unsound(e) => return Err({ verdict: PorUnsound(e), states: 1, depth: 0, steps: 0, blamed: [], reached: [], unreached: waiting(rules.goals, rules.step_goals), bounded_reason: None })
+			Valid({ extent, .. }) => extent == Exhausted
+		}
+		_ => !por_active
+	}
 	sleep_info = match (por_active, exact_init) {
 		(Bool.True, Ok(k)) => Dict.empty().insert(k, { id: 0, sleep: [], expanded: Bool.False })
 		_ => Dict.empty()
@@ -1926,13 +1964,13 @@ seed_search = |machine, options| {
 		found,
 		state_goals,
 		step_goals: rules.step_goals,
-		seen: dedup_insert(empty_seen(options.dedup), init_id),
+		seen: dedup_insert(empty_seen(options.dedup, check_identity and key_kind == CustomKey), init_id, init),
+		conditional: !check_identity or !preflight_ok,
 		sleep_info,
 		frontier: [{ state: init, id_key: init_id, trace: [], id: 0, sleep: [] }],
 		level: 0,
 		deepest: 0,
 		steps: 0,
-		expanded_nodes: 0,
 		budget_stopped: Bool.False,
 	})
 }
@@ -1957,11 +1995,11 @@ BatchAcc(state, event, key) : {
 	found : List({ id : U64, rule : Str, trace : List(event) }),
 	state_goals : List(Held(state)),
 	step_goals : List(Held(Model.Transition(state, event))),
-	seen : Seen(key),
+	seen : Seen(state, key),
+	conditional : Bool,
 	sleep_info : Dict(key, SleepEntry(event)),
 	deepest : U64,
 	steps : U64,
-	expanded_nodes : U64,
 	budget_stopped : Bool,
 	next : List(SearchNode(state, event, key)),
 }
@@ -1991,10 +2029,10 @@ init_batch_acc = |search, activity| {
 	state_goals: search.state_goals,
 	step_goals: search.step_goals,
 	seen: search.seen,
+	conditional: search.conditional,
 	sleep_info: search.sleep_info,
 	deepest: search.deepest,
 	steps: search.steps,
-	expanded_nodes: search.expanded_nodes,
 	budget_stopped: search.budget_stopped,
 	next: [],
 }
@@ -2021,9 +2059,9 @@ prepare_node = |batch, node, collect, por_active, wf_words, sf_words| {
 	} else {
 		batch.activity
 	}
-	spot_check = if (por_active and is_spot_check_node(batch.expanded_nodes)) SpotCheck else SkipSpotCheck
+	spot_check = if (por_active) SpotCheck else SkipSpotCheck
 	{
-		batch: { ..batch, activity: next_activity, sleep_info: next_sleep_info, expanded_nodes: batch.expanded_nodes + 1 },
+		batch: { ..batch, activity: next_activity, sleep_info: next_sleep_info },
 		nacc: {
 			moved: Bool.False,
 			out: [],
@@ -2055,7 +2093,7 @@ record_enabled_activity = |batch, enabled, show_event| {
 }
 
 process_transition : BatchAcc(state, event, key), NodeAcc(state, event), Model.Options(state, event, key), Sorted(state, event), SearchNode(state, event, key), event, state, U64, Bool, (state -> Str), (event -> Str), U64, Bool, Bool, Bool, Bool, (event, event -> Bool) -> [Continue({ batch : BatchAcc(state, event, key), nacc : NodeAcc(state, event) }), DoneAdvance(Advance(state, event, key))]
-	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 process_transition = |batch, nacc, options, rules, node, event, after, count, collect, show_state, show_event, search_level, every, track_reachable, track_liveness, por_active, indep_fn| {
 	next_steps = batch.steps + 1
 	(after_id, exact_after) = make_dedup_id(options.key, options.dedup, after)
@@ -2115,6 +2153,25 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 			})
 		}
 		Fine => {}
+	}
+	if !new and key_collision(batch.seen, after_id, after) {
+		return DoneAdvance({
+			activity: next_activity,
+			revisited: next_revisited,
+			self_loops: next_self_loops,
+			deadlocks: batch.deadlocks,
+			next_count: batch.next.len(),
+			result: Done({
+				verdict: KeyCollision({ trace: node.trace.append(event) }),
+				states: dedup_len(batch.seen),
+				depth: search_level + 1,
+				steps: next_steps,
+				blamed: [],
+				reached: witnesses(batch.found, count),
+				unreached: waiting(batch.state_goals, batch.step_goals),
+				bounded_reason: None,
+			}),
+		})
 	}
 	state_hits = if look {
 		(
@@ -2202,7 +2259,7 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 			Ok(ak) => {
 				if new {
 					id = dedup_len($seen)
-					$seen = dedup_insert($seen, after_id)
+					$seen = dedup_insert($seen, after_id, after)
 					$sleep_info = $sleep_info.insert(ak, { id, sleep: child_sleep, expanded: Bool.False })
 					$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: child_sleep })
 					$deepest = search_level + 1
@@ -2225,7 +2282,7 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 		}
 	} else if new {
 		id = dedup_len($seen)
-		$seen = dedup_insert($seen, after_id)
+		$seen = dedup_insert($seen, after_id, after)
 		$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: [] })
 		$deepest = search_level + 1
 	}
@@ -2242,10 +2299,10 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 			state_goals: $state_goals,
 			step_goals: $step_goals,
 			seen: $seen,
+			conditional: batch.conditional,
 			sleep_info: $sleep_info,
 			deepest: $deepest,
 			steps: next_steps,
-			expanded_nodes: batch.expanded_nodes,
 			budget_stopped: batch.budget_stopped,
 			next: $next,
 		},
@@ -2298,10 +2355,10 @@ finalize_node = |batch, nacc, node, tracking, track_reachable, track_liveness, c
 	{ ..batch, graph: $graph, liveness: $liveness, activity: next_activity }
 }
 
-check_node_rest : BatchAcc(state, event, key), NodeAcc(state, event), Sorted(state, event), Model.Options(state, event, key), SearchNode(state, event, key), U64 -> [ContinueRest(BatchAcc(state, event, key)), DoneRest(Advance(state, event, key))]
+check_node_rest : BatchAcc(state, event, key), Bool, Sorted(state, event), Model.Options(state, event, key), SearchNode(state, event, key), U64 -> [ContinueRest(BatchAcc(state, event, key)), DoneRest(Advance(state, event, key))]
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
-check_node_rest = |batch, nacc, rules, options, node, count| {
-	if !rules.rest.is_empty() and !nacc.moved {
+check_node_rest = |batch, moved, rules, options, node, count| {
+	if !rules.rest.is_empty() and !moved {
 		match first_broken(rules.rest, node.state) {
 			Broken(rule) => {
 				next_deadlocks = batch.deadlocks + 1
@@ -2334,6 +2391,27 @@ check_node_rest = |batch, nacc, rules, options, node, count| {
 	}
 }
 
+# A bounded search still owes at_rest on every state it has reached.
+# Inspect enabled successors for movement only, without enqueuing edges.
+check_boundary : Model.Machine(state, event), Model.Options(state, event, key), Sorted(state, event), List(SearchNode(state, event, key)), BatchAcc(state, event, key) -> [ContinueRest(BatchAcc(state, event, key)), DoneRest(Advance(state, event, key))]
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+check_boundary = |machine, options, rules, nodes, batch| {
+	var $current = batch
+	for node in nodes {
+		if resting(machine, node.state) {
+			if $current.activity.small and !$current.activity.states.is_empty() {
+				activity = $current.activity
+				$current = { ..$current, activity: { ..activity, resting: activity.resting.insert(node.id) } }
+			}
+			match check_node_rest($current, Bool.False, rules, options, node, machine.rules.len()) {
+				DoneRest(done) => return DoneRest(done)
+				ContinueRest(_) => {}
+			}
+		}
+	}
+	ContinueRest($current)
+}
+
 finish_advance : BatchAcc(state, event, key), Sorted(state, event), U64 -> Advance(state, event, key)
 finish_advance = |batch, rules, next_level| {
 	activity: batch.activity,
@@ -2350,18 +2428,18 @@ finish_advance = |batch, rules, next_level| {
 		state_goals: batch.state_goals,
 		step_goals: batch.step_goals,
 		seen: batch.seen,
+		conditional: batch.conditional,
 		sleep_info: batch.sleep_info,
 		frontier: batch.next,
 		level: next_level,
 		deepest: batch.deepest,
 		steps: batch.steps,
-		expanded_nodes: batch.expanded_nodes,
 		budget_stopped: batch.budget_stopped,
 	}),
 }
 
 advance_search : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key), Activity(key), Bool, (state -> Str), (event -> Str) -> Advance(state, event, key)
-	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 advance_search = |machine, options, search, activity, collect, show_state, show_event| {
 	rules = search.rules
 	count = machine.rules.len()
@@ -2377,11 +2455,21 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 		_ => (Bool.False, |_, _| Bool.False)
 	}
 	var $batch = init_batch_acc(search, activity)
+	var $processed = 0.U64
 	for node in search.frontier {
 		if dedup_len($batch.seen) >= options.max_states {
+			if rests {
+				match check_boundary(machine, options, rules, search.frontier.drop_first($processed), $batch) {
+					DoneRest(done) => return done
+					ContinueRest(updated) => {
+						$batch = updated
+					}
+				}
+			}
 			$batch = { ..$batch, budget_stopped: Bool.True }
 			break
 		}
+		$processed = $processed + 1
 		prepared = prepare_node($batch, node, collect, por_active, wf_words, sf_words)
 		$batch = prepared.batch
 		var $nacc = prepared.nacc
@@ -2429,7 +2517,7 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 			}
 		}
 		$batch = finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, collect)
-		match check_node_rest($batch, $nacc, rules, options, node, count) {
+		match check_node_rest($batch, $nacc.moved, rules, options, node, count) {
 			ContinueRest(updated) => {
 				$batch = updated
 			}
@@ -2442,7 +2530,7 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 ## Effectful BFS frontier step for suite exploration: writes tag-28 `"MSNP"`
 ## crash snapshots into shared memory immediately before user callbacks run.
 advance_search_report! : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key), Activity(key), (state -> Str), (event -> Str) => Advance(state, event, key)
-	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 advance_search_report! = |machine, options, search, activity, show_state, show_event| {
 	rules = search.rules
 	count = machine.rules.len()
@@ -2458,11 +2546,21 @@ advance_search_report! = |machine, options, search, activity, show_state, show_e
 		_ => (Bool.False, |_, _| Bool.False)
 	}
 	var $batch = init_batch_acc(search, activity)
+	var $processed = 0.U64
 	for node in search.frontier {
 		if dedup_len($batch.seen) >= options.max_states {
+			if rests {
+				match check_boundary(machine, options, rules, search.frontier.drop_first($processed), $batch) {
+					DoneRest(done) => return done
+					ContinueRest(updated) => {
+						$batch = updated
+					}
+				}
+			}
 			$batch = { ..$batch, budget_stopped: Bool.True }
 			break
 		}
+		$processed = $processed + 1
 		prepared = prepare_node($batch, node, Bool.True, por_active, wf_words, sf_words)
 		$batch = prepared.batch
 		var $nacc = prepared.nacc
@@ -2520,7 +2618,7 @@ advance_search_report! = |machine, options, search, activity, show_state, show_e
 		if rests and !$nacc.moved {
 			emit_msnp!(3, depth, state_str, "", trace_str)
 		}
-		match check_node_rest($batch, $nacc, rules, options, node, count) {
+		match check_node_rest($batch, $nacc.moved, rules, options, node, count) {
 			ContinueRest(updated) => {
 				$batch = updated
 			}
@@ -2530,14 +2628,30 @@ advance_search_report! = |machine, options, search, activity, show_state, show_e
 	finish_advance($batch, rules, search.level + 1)
 }
 
-finish_search : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key) -> Model.Report(event)
-finish_search = |machine, options, search| {
+finish_search : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key), Activity(key) -> (Model.Report(event), Activity(key))
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+finish_search = |machine, options, search, activity| {
 	rules = search.rules
+	final_activity = if !rules.rest.is_empty() and !search.frontier.is_empty() {
+		match check_boundary(machine, options, rules, search.frontier, init_batch_acc(search, activity)) {
+			DoneRest({ result: Done(report), activity: complete, .. }) => return (report, complete)
+			ContinueRest(updated) => updated.activity
+			_ => activity
+		}
+	} else {
+		activity
+	}
 	track_reachable = !rules.reachable.is_empty()
 	track_liveness = !rules.liveness.is_empty()
 	seen_count = dedup_len(search.seen)
 	is_bounded = search.budget_stopped or !search.frontier.is_empty()
-	extent = if (is_bounded) Bounded else Exhausted
+	extent = if search.conditional {
+		Conditional
+	} else if is_bounded {
+		Bounded
+	} else {
+		Exhausted
+	}
 	bounded_by_states = search.budget_stopped or (seen_count >= options.max_states and (search.level < options.depth or options.max_states == 0))
 	bounded_reason = if !is_bounded {
 		None
@@ -2570,7 +2684,7 @@ finish_search = |machine, options, search| {
 		(Err(_), Ok(_), EveryRule) => unfulfilled.map(|issue| issue.rule)
 		(Err(_), Err(_), _) => []
 	}
-	{ verdict, states: seen_count, depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached, bounded_reason }
+	({ verdict, states: seen_count, depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached, bounded_reason }, final_activity)
 }
 
 Activity(key) : {
@@ -2674,15 +2788,26 @@ record_goal_hits = |activity, name, hits| {
 no_fields : state -> List({ key : Str, value : Str })
 no_fields = |_| []
 
-emit_search_notes! : Model.Options(state, event, key), Sorted(state, event), KeyKind => {}
-emit_search_notes! = |options, rules, key_kind| {
+emit_search_notes! : Model.Options(state, event, key), Sorted(state, event), KeyKind, Bool => {}
+emit_search_notes! = |options, rules, key_kind, conditional| {
 	if is_fingerprint128(options.dedup) {
 		Telemetry.row!(
 			29,
 			[
 				("severity", Telemetry.string("caveat")),
 				("code", Telemetry.string("probabilistic_state_dedup")),
-				("message", Telemetry.string("Using 128-bit fingerprint state deduplication (`Fingerprint128`) paired with `verify: EveryStep`; distinct states have a ~2^-128 collision probability.")),
+				("message", Telemetry.string("Fingerprint128 can merge distinct states. EveryStep checks reached states only. Confirm with exact deduplication.")),
+				("trust_level", Telemetry.string("caveat")),
+			],
+		)
+	}
+	if key_kind == CustomKey and options.key_mode == AssumeSymmetry {
+		Telemetry.row!(
+			29,
+			[
+				("severity", Telemetry.string("caveat")),
+				("code", Telemetry.string("symmetry_assumed")),
+				("message", Telemetry.string("Symmetry requested. Validate the quotient against full-state search. Temporal, resting and POR checks still require state identity.")),
 				("trust_level", Telemetry.string("caveat")),
 			],
 		)
@@ -2699,14 +2824,23 @@ emit_search_notes! = |options, rules, key_kind| {
 		)
 	}
 	match resolve_por(options, rules) {
+		Active(_) if !conditional => Telemetry.row!(
+			29,
+			[
+				("severity", Telemetry.string("info")),
+				("code", Telemetry.string("por_validated")),
+				("message", Telemetry.string("Unreduced independence validation exhausted the reachable states.")),
+				("trust_level", Telemetry.string("full")),
+			],
+		)
 		Active(_) => {
 			Telemetry.row!(
 				29,
 				[
-					("severity", Telemetry.string("info")),
+					("severity", Telemetry.string("caveat")),
 					("code", Telemetry.string("por_active")),
-					("message", Telemetry.string("Sleep-set partial-order reduction (`independent`) is active with inline diamond spot-checking; run `Model.check_independence` to validate the predicate exhaustively.")),
-					("trust_level", Telemetry.string("full")),
+					("message", Telemetry.string("Sleep sets prune interleavings. Inline diamond checks cover expanded states. Exhaustive validation requires ValidateIndependent with sufficient bounds.")),
+					("trust_level", Telemetry.string("caveat")),
 				],
 			)
 		}
@@ -2727,21 +2861,21 @@ emit_search_notes! = |options, rules, key_kind| {
 }
 
 explore_report_with! : Model.ExploreTarget(state, event, key), KeyKind => U8
-	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 explore_report_with! = |config, key_kind| {
 	machine = config.machine
 	options = config.options
 	rules = sorted(machine.rules)
-	emit_search_notes!(options, rules, key_kind)
 	init_activity = empty_activity(options.dedup)
 	emit_msnp!(0, 0, (config.show_state)(machine.init), "", "")
-	var $search = match seed_search(machine, options) {
+	var $search = match seed_search(machine, options, key_kind) {
 		Ok(search) => search
 		Err(report) => {
 			frontier_row!(0, 1, 0, 0, 0)
 			return report_search!(config, report, init_activity, "null")
 		}
 	}
+	emit_search_notes!(options, rules, key_kind, $search.conditional)
 	var $initial_hits = Dict.empty()
 	for goal in $search.found {
 		$initial_hits = $initial_hits.insert(goal.id, 1)
@@ -2771,15 +2905,22 @@ explore_report_with! = |config, key_kind| {
 			}
 		}
 	}
+	(report, final_activity) = finish_search(machine, options, $search, $activity)
 	if !$search.frontier.is_empty() {
-		frontier_row!($search.level, $search.frontier.len(), 0, 0, 0)
+		deadlocks = match report.verdict {
+			Deadlock(_) => 1
+			_ => 0
+		}
+		frontier_row!($search.level, $search.frontier.len(), 0, 0, deadlocks)
 	}
-	report = finish_search(machine, options, $search)
-	extent = match report.bounded_reason {
-		None => "Exhausted"
-		Depth | States => "Bounded"
+
+	extent = match report.verdict {
+		Holds(value) => Telemetry.string(Str.inspect(value))
+		Unreached({ extent: value, .. }) => Telemetry.string(Str.inspect(value))
+		Stranded(_) | Unfulfilled(_) => Telemetry.string(if (report.bounded_reason == None) "Exhausted" else "Bounded")
+		_ => "null"
 	}
-	report_search!(config, report, $activity, Telemetry.string(extent))
+	report_search!(config, report, final_activity, extent)
 }
 
 frontier_row! : U64, U64, U64, U64, U64 => {}
@@ -2800,6 +2941,19 @@ report_search! = |config, report, activity, extent| {
 	(verdict, status, failure, cycle_start_step) = match report.verdict {
 		Holds(Exhausted) => ("Holds", 0, NoFailure, "null")
 		Holds(Bounded) => ("Holds", 4, NoFailure, "null")
+		Holds(Conditional) => ("Holds", 1, NoFailure, "null")
+		KeyCollision({ trace }) => {
+			Telemetry.row!(
+				29,
+				[
+					("severity", Telemetry.string("error")),
+					("code", Telemetry.string("model_key_collision")),
+					("message", Telemetry.string("Distinct states share a search key. Use full-state equality.")),
+					("trust_level", Telemetry.string("degraded")),
+				],
+			)
+			("KeyCollision", 3, Failure({ rule: "key collision", trace, stem_len: 0, is_lasso: Bool.False }), "null")
+		}
 		Unreached(_) => ("Unreached", 1, NoFailure, "null")
 		Violated(issue) => ("Violated", 2, Failure({ rule: issue.rule, trace: issue.trace, stem_len: 0, is_lasso: Bool.False }), "null")
 		Deadlock(issue) => ("Deadlock", 2, Failure({ rule: issue.rule, trace: issue.trace, stem_len: 0, is_lasso: Bool.False }), "null")
@@ -2823,7 +2977,7 @@ report_search! = |config, report, activity, extent| {
 				[
 					("severity", Telemetry.string("error")),
 					("code", Telemetry.string("por_unsound")),
-					("message", Telemetry.string("Sleep-set partial-order reduction (`independent`) failed inline diamond validation (${kind_str}) for (${first_str}, ${second_str}) after ${trace.len().to_str()} steps.")),
+					("message", Telemetry.string("Sleep-set partial-order reduction (`independent`) failed independence validation (${kind_str}) for (${first_str}, ${second_str}) after ${trace.len().to_str()} steps.")),
 					("trust_level", Telemetry.string("degraded")),
 				],
 			)
@@ -2916,8 +3070,10 @@ report_rules! = |config, report, failure, result, goal_hits| {
 	}
 	var $rule_index = 0
 	var $trace_index = 2.U64
+	names = rule_names(config.machine.rules)
 	for rule in config.machine.rules {
-		(kind, name, role) = rule_meta(rule)
+		name = names.get($rule_index) ?? ""
+		(kind, _, role) = rule_meta(rule)
 		blamed = report.blamed.contains(name)
 		(primary, failed) = match failure {
 			Failure(issue) => (issue.rule == name, Bool.True)
@@ -3314,6 +3470,35 @@ Sorted(state, event) : {
 	step_goals : List(Held(Model.Transition(state, event))),
 }
 
+# The public path and telemetry formats use names as identities. Reserve
+# every supplied name before allocating unique labels for duplicates.
+rule_names : List(Model.Rule(state, event, Bool)) -> List(Str)
+rule_names = |rules| {
+	var $reserved = Set.empty()
+	var $duplicates = Set.empty()
+	for rule in rules {
+		(_, raw, _) = rule_meta(rule)
+		if $reserved.contains(raw) {
+			$duplicates = $duplicates.insert(raw)
+		}
+		$reserved = $reserved.insert(raw)
+	}
+	var $names = []
+	for rule in rules {
+		(_, raw, _) = rule_meta(rule)
+		var $label = raw
+		if $duplicates.contains(raw) {
+			$label = "${raw} [rule ${($names.len() + 1).to_str()}]"
+			while $reserved.contains($label) {
+				$label = "${$label}#"
+			}
+			$reserved = $reserved.insert($label)
+		}
+		$names = $names.append($label)
+	}
+	$names
+}
+
 sorted : List(Model.Rule(state, event, Bool)) -> Sorted(state, event)
 sorted = |rules| {
 	var $always = []
@@ -3326,36 +3511,38 @@ sorted = |rules| {
 	var $step_always = []
 	var $step_goals = []
 	var $id = 0
+	names = rule_names(rules)
 	for rule in rules {
+		name = names.get($id) ?? ""
 		match rule {
-			Always(name, test) => {
+			Always(_, test) => {
 				$always = $always.append({ id: $id, name, test })
 			}
-			Sometimes(name, test) => {
+			Sometimes(_, test) => {
 				$goals = $goals.append({ id: $id, name, test })
 			}
-			AtRest(name, test) => {
+			AtRest(_, test) => {
 				$rest = $rest.append({ id: $id, name, test })
 			}
-			AlwaysReachable(name, test) => {
+			AlwaysReachable(_, test) => {
 				$reachable = $reachable.append({ id: $id, name, test })
 			}
-			Eventually(name, target) => {
+			Eventually(_, target) => {
 				$liveness = $liveness.append({ id: $id, name, kind: Eventually(target) })
 			}
-			LeadsTo(name, trigger, response) => {
+			LeadsTo(_, trigger, response) => {
 				$liveness = $liveness.append({ id: $id, name, kind: LeadsTo(trigger, response) })
 			}
-			WeaklyFair(name, matches) => {
+			WeaklyFair(_, matches) => {
 				$weakly_fair = $weakly_fair.append({ id: $id, name, test: matches })
 			}
-			StronglyFair(name, matches) => {
+			StronglyFair(_, matches) => {
 				$strongly_fair = $strongly_fair.append({ id: $id, name, test: matches })
 			}
-			StepAlways(name, test) => {
+			StepAlways(_, test) => {
 				$step_always = $step_always.append({ id: $id, name, test })
 			}
-			StepSometimes(name, test) => {
+			StepSometimes(_, test) => {
 				$step_goals = $step_goals.append({ id: $id, name, test })
 			}
 		}
@@ -3393,7 +3580,7 @@ is_fingerprint128 = |dedup| match dedup {
 resolve_por : Model.Options(state, event, key), Sorted(state, event) -> PorStatus(event)
 resolve_por = |options, rules| match options.independent {
 	None => Disabled
-	Independent(fn) => {
+	Independent(fn) | ValidateIndependent(fn) => {
 		var $reasons = []
 		if !rules.step_always.is_empty() or !rules.step_goals.is_empty() {
 			$reasons = $reasons.append("step rules (`step_always`/`step_sometimes`)")
@@ -3421,31 +3608,47 @@ make_dedup_id = |key_fn, dedup, state| {
 	}
 }
 
-empty_seen : [Exact, Fingerprint128(key -> (U64, U64))] -> Seen(key)
+empty_seen : [Exact, Fingerprint128(key -> (U64, U64))], Bool -> Seen(state, key)
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
-empty_seen = |dedup| match dedup {
-	Exact => ExactSeen(Set.empty())
-	Fingerprint128(_) => FpSeen(Set.empty())
+empty_seen = |dedup, checked| match (dedup, checked) {
+	(Exact, Bool.True) => CheckedSeen(Dict.empty())
+	(Fingerprint128(_), Bool.True) => CheckedFpSeen(Dict.empty())
+	(Exact, Bool.False) => ExactSeen(Set.empty())
+	(Fingerprint128(_), Bool.False) => FpSeen(Set.empty())
 }
 
-dedup_contains : Seen(key), DedupId(key) -> Bool
+key_collision : Seen(state, key), DedupId(key), state -> Bool
+	where [state.is_eq : state, state -> Bool, key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+key_collision = |seen, id_key, after| match (seen, id_key) {
+	(CheckedSeen(d), ExactId(k)) => (d.get(k) ?? after) != after
+	(CheckedFpSeen(d), FpId(fp)) => (d.get(fp) ?? after) != after
+	_ => Bool.False
+}
+
+dedup_contains : Seen(state, key), DedupId(key) -> Bool
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 dedup_contains = |seen, id_key| match (seen, id_key) {
+	(CheckedSeen(d), ExactId(k)) => d.contains(k)
+	(CheckedFpSeen(d), FpId(fp)) => d.contains(fp)
 	(ExactSeen(s), ExactId(k)) => s.contains(k)
 	(FpSeen(s), FpId(fp)) => s.contains(fp)
 	_ => Bool.False
 }
 
-dedup_insert : Seen(key), DedupId(key) -> Seen(key)
+dedup_insert : Seen(state, key), DedupId(key), state -> Seen(state, key)
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
-dedup_insert = |seen, id_key| match (seen, id_key) {
+dedup_insert = |seen, id_key, after| match (seen, id_key) {
+	(CheckedSeen(d), ExactId(k)) => CheckedSeen(d.insert(k, after))
+	(CheckedFpSeen(d), FpId(fp)) => CheckedFpSeen(d.insert(fp, after))
 	(ExactSeen(s), ExactId(k)) => ExactSeen(s.insert(k))
 	(FpSeen(s), FpId(fp)) => FpSeen(s.insert(fp))
 	_ => seen
 }
 
-dedup_len : Seen(key) -> U64
+dedup_len : Seen(state, key) -> U64
 dedup_len = |seen| match seen {
+	CheckedSeen(d) => d.len()
+	CheckedFpSeen(d) => d.len()
 	ExactSeen(s) => s.len()
 	FpSeen(s) => s.len()
 }
@@ -4496,6 +4699,14 @@ drive = |machine, choices, choose| {
 		}
 		Fine => {}
 	}
+	if !rules.rest.is_empty() and resting(machine, $state) {
+		match first_broken(rules.rest, $state) {
+			Broken(rule) => {
+				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing }
+			}
+			Fine => {}
+		}
+	}
 	for choice in choices {
 		match choose($state, choice, $trace.len()) {
 			Take({ event, listed }) => {
@@ -4517,6 +4728,14 @@ drive = |machine, choices, choose| {
 					Fine => {}
 				}
 				$reached = reached(rules.step_goals, step, reached(rules.goals, $state, $reached))
+				if !rules.rest.is_empty() and resting(machine, $state) {
+					match first_broken(rules.rest, $state) {
+						Broken(rule) => {
+							return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing }
+						}
+						Fine => {}
+					}
+				}
 			}
 			Refuse(at) => {
 				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: At(at) }
@@ -4526,15 +4745,7 @@ drive = |machine, choices, choose| {
 			}
 		}
 	}
-	# A stuck state can never be left, so if the path entered one it ended there.
-	if !rules.rest.is_empty() and resting(machine, $state) {
-		match first_broken(rules.rest, $state) {
-			Broken(rule) => {
-				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing }
-			}
-			Fine => {}
-		}
-	}
+
 	{ trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: Nothing }
 }
 
@@ -4635,10 +4846,10 @@ validate_mutant_names = |mutants| {
 	var $seen = Set.empty()
 	for mutant in mutants {
 		if mutant.name.is_empty() or mutant.name == "baseline" {
-			crash "Model.mutants_target: mutant names must be non-empty and cannot be \"baseline\""
+			crash "Model mutants: mutant names must be non-empty and cannot be \"baseline\""
 		}
 		if $seen.contains(mutant.name) {
-			crash "Model.mutants_target: duplicate mutant name \"${mutant.name}\""
+			crash "Model mutants: duplicate mutant name \"${mutant.name}\""
 		}
 		$seen = $seen.insert(mutant.name)
 	}
@@ -4731,6 +4942,31 @@ emit_msnp! = |phase, depth, state_text, event_text, trace_text| {
 	Telemetry.emit!(28, msnp_bytes(phase, depth, state_text, event_text, trace_text))
 }
 
+# Diagnostic replay must stop at the same forbidden rest as the normal walk.
+walk_rest_failure! : Model.Machine(state, event), List(Held(state)), state, U64, Str => [Fine, Broken(Str)]
+	where [state.is_eq : state, state -> Bool]
+walk_rest_failure! = |machine, rules, state, depth, trace_str| {
+	if !rules.is_empty() {
+		state_str = Str.inspect(state)
+		emit_msnp!(4, depth, state_str, "", trace_str)
+		options = (machine.enabled)(state)
+		var $moved = Bool.False
+		for ev in options {
+			ev_str = Str.inspect(ev)
+			emit_msnp!(4, depth, state_str, ev_str, trace_str)
+			if (machine.step)(state, ev) != state {
+				$moved = Bool.True
+				break
+			}
+		}
+		if !$moved {
+			emit_msnp!(4, depth, state_str, "", trace_str)
+			return first_broken(rules, state)
+		}
+	}
+	Fine
+}
+
 ## Execute `walk_target` either on the allocation-free hot loop (`diagnostic == Bool.False`)
 ## or emitting tag-28 `"MSNP"` (`phase = 4`) pre-step snapshots (`diagnostic == Bool.True`).
 walk_run_with_diagnostic! : Model.Machine(state, event), List(U8), Bool => Model.Run(state, event)
@@ -4748,6 +4984,15 @@ walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
 	match first_broken(rules.always, $state) {
 		Broken(rule) => {
 			return { trace: $trace, state: $state, reached: $reached, verdict: Violated({ rule: rule }) }
+		}
+		Fine => {}
+	}
+	match walk_rest_failure!(machine, rules.rest, $state, $trace.len(), $trace_str) {
+		Broken(rule) => return {
+			trace: $trace,
+			state: $state,
+			reached: $reached,
+			verdict: Deadlock({ rule: rule }),
 		}
 		Fine => {}
 	}
@@ -4785,29 +5030,14 @@ walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
 			Fine => {}
 		}
 		$reached = reached(rules.step_goals, step, reached(rules.goals, $state, $reached))
-	}
-	if !rules.rest.is_empty() {
-		state_str = Str.inspect($state)
-		depth = $trace.len()
-		emit_msnp!(4, depth, state_str, "", $trace_str)
-		options = (machine.enabled)($state)
-		var $moved = Bool.False
-		for ev in options {
-			ev_str = Str.inspect(ev)
-			emit_msnp!(4, depth, state_str, ev_str, $trace_str)
-			if (machine.step)($state, ev) != $state {
-				$moved = Bool.True
-				break
+		match walk_rest_failure!(machine, rules.rest, $state, $trace.len(), $trace_str) {
+			Broken(rule) => return {
+				trace: $trace,
+				state: $state,
+				reached: $reached,
+				verdict: Deadlock({ rule: rule }),
 			}
-		}
-		if !$moved {
-			emit_msnp!(4, depth, state_str, "", $trace_str)
-			match first_broken(rules.rest, $state) {
-				Broken(rule) => {
-					return { trace: $trace, state: $state, reached: $reached, verdict: Deadlock({ rule: rule }) }
-				}
-				Fine => {}
-			}
+			Fine => {}
 		}
 	}
 	{ trace: $trace, state: $state, reached: $reached, verdict: Completed }
