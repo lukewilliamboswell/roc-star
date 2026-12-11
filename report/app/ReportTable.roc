@@ -8,47 +8,63 @@ ReportTable := [].{
 	column : Str, Str -> ReportTable.Column
 	column = |key, label| { key, label }
 
-	## Page over the filtered rows. Any change in the source clamps the page
-	## before taking its window, including the end of a live run.
-	view : List(Str), Signal(ctx, List(List(Str))) -> Elem(ctx)
-	view = |headings, items| ReportTable.dynamic(Engine.const(headings), items)
+	Cell : { text : Str, placeholder : Bool }
 
-	dynamic : Signal(ctx, List(Str)), Signal(ctx, List(List(Str))) -> Elem(ctx)
-	dynamic = |headings, items| Engine.state(0.U64, |page| {
+	view : List(Str), Signal(ctx, List(List(Str))) -> Elem(ctx)
+	view = |headings, items| ReportTable.dynamic(Engine.const(headings), items, "No measurements recorded.", |value| {
+		text: if value.is_empty() { "—" } else { value },
+		placeholder: False,
+	})
+
+	## Keep the controls outside wide tables. Page indices may become stale
+	## when a live report changes, so clamp before computing row offsets.
+	dynamic : Signal(ctx, List(Str)), Signal(ctx, List(List(a))), Str, (a -> ReportTable.Cell) -> Elem(ctx)
+		where [a.is_eq : a, a -> Bool]
+	dynamic = |headings, items, empty, render| Engine.state(0.U64, |page| {
 		all = items.lift()
 		window = all.map2(page.signal(), |rs, i| {
 			last = if rs.is_empty() { 0 } else { (rs.len() - 1) // 30 }
 			valid = i.min(last)
-			{ display: rs.sublist({ start: valid * 30, len: 30 }), index: valid, total: last + 1 }
+			start = valid * 30
+			display = rs.sublist({ start, len: 30 })
+			{ display, index: valid, last, start, count: rs.len() }
 		})
-		Html.div("suite-table-wrap", [
-			Engine.element("table", [Engine.class("suite-table")], [
-				Engine.element("thead", [], [
-					Engine.element("tr", [], [
+		at_first = window.map(|w| w.index == 0)
+		at_last = window.map(|w| w.index == w.last)
+		Html.div("", [
+			Engine.when(window.map(|w| w.last > 0), || Html.div("toolbar", [
+				Html.action_button(Engine.const("First"), at_first, [], page.update(|_| 0)),
+				Html.action_button(Engine.const("Previous"), at_first, [], page.update_by(window, |_, w| w.index.max(1) - 1)),
+				Html.p_s(window.map(|w| "Rows ${(w.start + 1).to_str()}–${(w.start + w.display.len()).to_str()} of ${w.count.to_str()}"), [Engine.class("muted"), Engine.attr("role", "status")]),
+				Html.action_button(Engine.const("Next"), at_last, [], page.update_by(window, |_, w| (w.index + 1).min(w.last))),
+				Html.action_button(Engine.const("Last"), at_last, [], page.update_by(window, |_, w| w.last)),
+			]), || Engine.text("")),
+			Html.div("suite-table-wrap", [
+				Engine.element("table", [Engine.class("suite-table")], [
+					Engine.element("thead", [], [
+						Engine.element("tr", [], [
+							Engine.each(
+								headings.lift().map(|hs| Engine.Rows.distinct(hs.map_with_index(|label, i| { label, id: i.to_str() }), |h| h.id)),
+								|h| Engine.element("th", [Engine.attr("scope", "col")], [Engine.text_s(h.field(|v| v.label))]),
+							),
+						]),
+					]),
+					Engine.element("tbody", [], [
 						Engine.each(
-							headings.lift().map(|hs| Engine.Rows.distinct(hs.map_with_index(|label, i| { label, id: i.to_str() }), |h| h.id)),
-							|h| Engine.element("th", [Engine.attr("scope", "col")], [Engine.text_s(h.field(|v| v.label))]),
+							window.map(|w| Engine.Rows.distinct(w.display.map_with_index(|cells, i| { cells, id: i.to_str() }), |e| e.id)),
+							|entry| Engine.element("tr", [], [
+								Engine.each(
+									entry.field(|e| Engine.Rows.distinct(e.cells.map_with_index(|content, i| { content: render(content), id: i.to_str() }), |cell| cell.id)),
+									|cell| Engine.element("td", [
+										Engine.class_s(cell.field(|c| if c.content.placeholder { "muted mono" } else { "" })),
+									], [Engine.text_s(cell.field(|c| c.content.text))]),
+								),
+							]),
 						),
 					]),
 				]),
-				Engine.element("tbody", [], [
-					Engine.each(
-						window.map(|w| Engine.Rows.distinct(w.display.map_with_index(|cells, i| { cells, id: i.to_str() }), |e| e.id)),
-						|entry| Engine.element("tr", [], [
-							Engine.each(
-								entry.field(|e| Engine.Rows.distinct(e.cells.map_with_index(|content, i| { content, id: i.to_str() }), |cell| cell.id)),
-								|cell| Engine.element("td", [], [Engine.text_s(cell.field(|c| if c.content.is_empty() { "—" } else { c.content }))]),
-							),
-						]),
-					),
-				]),
 			]),
-			Engine.when(all.map(|rs| rs.is_empty()), || Html.p("No measurements recorded.", "muted"), || Engine.text("")),
-			Engine.when(window.map(|w| w.total > 1), || Html.div("toolbar", [
-				Html.action_button(Engine.const("Previous"), window.map(|w| w.index == 0), [], page.update_by(window, |_, w| if w.index == 0 { 0 } else { w.index - 1 })),
-				Html.p_s(window.map(|w| "${(w.index + 1).to_str()} of ${w.total.to_str()}"), [Engine.class("muted")]),
-				Html.action_button(Engine.const("Next"), window.map(|w| w.index + 1 >= w.total), [], page.update_by(window, |_, w| (w.index + 1).min(w.total - 1))),
-			]), || Engine.text("")),
+			Engine.when(all.map(|rs| rs.is_empty()), || Html.p(empty, "muted"), || Engine.text("")),
 		])
 	})
 

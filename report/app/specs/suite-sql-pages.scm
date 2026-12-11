@@ -1,0 +1,16 @@
+(test "SQL page ranges and truncation describe only the rows the server returned"
+  (setup (initial-location "/#/sql?token=abcd"))
+  (steps
+    (stub-http "query" :url "/api/sql" :status 200 :body "{\"columns\":[\"id\"],\"rows\":[[1],[2],[3],[4],[5],[6],[7],[8],[9],[10],[11],[12],[13],[14],[15],[16],[17],[18],[19],[20],[21],[22],[23],[24],[25],[26],[27],[28],[29],[30],[31]],\"elapsed_ms\":3,\"truncated\":true}")
+    (click (test-id "suite-sql-run"))
+    (run-effect 1)
+    (expect-visible (text "Results truncated. Select fewer columns or narrow the rows with WHERE."))
+    (expect-visible (text "Rows 1–30 of 31"))
+    (expect-disabled (role button :name "Previous") true)
+    (click (role button :name "Last"))
+    (expect-visible (text "Rows 31–31 of 31"))
+    (expect-visible (text "31"))
+    (expect-disabled (role button :name "Next") true)
+    (click (role button :name "First"))
+    (expect-visible (text "Rows 1–30 of 31"))
+    (expect-visible (text "30"))))
