@@ -150,7 +150,10 @@ main! = |_args| {
 	)
 }
 
-native_tests! = |_root, source, temp| {
+native_tests! = |root, source, temp| {
+	# The repository's committed schema-1 lock remains valid alongside schema 3.
+	committed_lock = LinkInputs.read_lock!(root)?
+	Script.require!(committed_lock.schema_version == 1 or committed_lock.schema_version == 3, "Committed native-libraries.lock.json must be schema 1 or 3")?
 	for target in Project.all_targets {
 		for name in LinkInputs.files(target) {
 			AutomationIO.write!(Path.join(target.dir(source), name), name.to_utf8())?
@@ -179,12 +182,37 @@ native_tests! = |_root, source, temp| {
 	producer = { repository: "owner/repo", sha: Str.repeat("b", 40), ref: "refs/heads/test", workflow: "owner/repo/.github/workflows/link-inputs.yml", input_fingerprint: "" }
 	LinkInputs.package!(source, cache, producer)?
 	manifest_path = Path.join(cache, "build-input-release.json")
-	manifest : LinkInputs.Manifest
-	manifest = Json.parse(Path.read_utf8!(manifest_path)?)?
+	manifest = LinkInputs.parse_manifest(Path.read_utf8!(manifest_path)?)?
+	Script.require!(manifest.schema_version == 3, "LinkInputs.package! must emit a schema-3 manifest")?
+	sidecars = match manifest.sbom_sidecars {
+		Present(value) => value
+		Absent => return Err(MissingExpectedSbomSidecars)
+	}
+	for target in Project.all_targets {
+		target_asset = LinkInputs.asset(manifest.assets, target)
+		entries = LinkInputs.sidecars_for(sidecars, target)
+		Script.require!(entries.len() == 4, "Each target must emit all 4 SBOM sidecars")?
+		for entry in entries {
+			sidecar_path = Path.join(cache, entry.asset)
+			bytes = Path.read_bytes!(sidecar_path)?
+			Script.require!(bytes.len() == entry.size and Integrity.digest_bytes(bytes) == entry.sha256, "Emitted sidecar ${entry.asset} must match manifest size and SHA-256")?
+			Script.require!(entry.subject == { target: target.name(), asset: target_asset.asset, sha256: target_asset.sha256 }, "Emitted sidecar ${entry.asset} must bind to the final target archive")?
+		}
+	}
 	digest = Integrity.digest!(manifest_path)?
 	lock : LinkInputs.Lock
-	lock = { schema_version: 1, kind: "link-inputs", repository: "owner/repo", release: "linker-inputs-sha256-${digest}", manifest: { asset: "build-input-release.json", sha256: digest }, source: manifest.source, artifacts: manifest.assets }
-	Path.write_utf8!(Path.join(source, "native-libraries.lock.json"), Str.replace_each(Json.to_str(lock), "\"artifacts\"", "\"targets\""))?
+	lock = {
+		schema_version: 3,
+		kind: "link-inputs",
+		repository: "owner/repo",
+		release: "linker-inputs-sha256-${digest}",
+		manifest: { asset: "build-input-release.json", sha256: digest },
+		source: manifest.source,
+		artifacts: manifest.assets,
+		sbom_sidecars: manifest.sbom_sidecars,
+	}
+	Script.require!(LinkInputs.validate_lock(lock, fingerprint) |> Try.is_ok, "Schema-3 lock produced from packaged manifest must validate")?
+	Path.write_utf8!(Path.join(source, "native-libraries.lock.json"), LinkInputs.encode_lock(lock)?)?
 	Script.require!(LinkInputs.validate_lock(lock, "different") |> Try.is_err, "Reject stale native locks")?
 	same = match LinkInputs.check_source!(source, cache)? {
 		SameBytes(_) => Bool.True
@@ -211,6 +239,11 @@ native_tests! = |_root, source, temp| {
 	Script.require!(LinkInputs.check_installed!(source) |> Try.is_err, "Reject incorrect installed provenance")?
 	second_cache = Path.join(temp, "native-again")
 	LinkInputs.package!(source, second_cache, producer)?
-	Script.require!(Integrity.digest!(manifest_path)? == Integrity.digest!(Path.join(second_cache, "build-input-release.json"))?, "Native archives must be deterministic")?
+	Script.require!(Integrity.digest!(manifest_path)? == Integrity.digest!(Path.join(second_cache, "build-input-release.json"))?, "Native archives and schema-3 manifest must be deterministic")?
+	for target in Project.all_targets {
+		for entry in LinkInputs.sidecars_for(sidecars, target) {
+			Script.require!(Integrity.digest!(Path.join(cache, entry.asset))? == Integrity.digest!(Path.join(second_cache, entry.asset))?, "SBOM sidecar ${entry.asset} must be deterministic")?
+		}
+	}
 	Ok({})
 }

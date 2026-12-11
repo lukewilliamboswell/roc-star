@@ -195,7 +195,7 @@ jobs:
         with:
           install-nix: 'true'
 
-      - name: Create deterministic target archives and canonical manifest
+      - name: Create deterministic target archives, SBOM sidecars and canonical manifest
         run: >-
           blueprint run link-inputs -- --operation package
           --output candidate
@@ -231,3 +231,6 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: candidate/link-inputs-*.tar
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: candidate/link-inputs-*.tar.*.json

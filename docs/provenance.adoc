@@ -10,9 +10,13 @@ roc-star does not store native archives or objects in Git. The independent
 `link-inputs.yml` producer cross-compiles both x64-musl and Apple Silicon
 inputs on a Linux GitHub-hosted runner, packages them without `libhost.a`, and
 tests the exact archives with fresh hosts and final bundles on both targets. It
-attests a canonical manifest and each archive but cannot publish. The trusted
-default-branch publisher verifies that evidence for the exact same-repository
-pull-request ref and SHA before creating an immutable release.
+emits a schema-3 canonical manifest with four artifact-bound SBOM sidecars per
+target (`.spdx.json`, `.spdx-2.3.json`, `.cdx.json`, and
+`.sbom-manifest.json`), and attests the manifest, each target `.tar` archive,
+and every sidecar without holding publication authority. The trusted
+default-branch publisher verifies those hashes, sidecar subject bindings, and
+attestations for the exact same-repository pull-request ref and SHA before
+creating an immutable release.
 
 Platform builds restore the reviewed `native-libraries.lock.json` manifest and
 archives, verify sizes and SHA-256 digests on downloads and cache hits, validate
