@@ -225,7 +225,10 @@ pub const Symbolizer = struct {
 // ---------------------------------------------------------------------------
 // Files and the running image
 
+extern const __ImageBase: u8;
+
 fn readWholeFile(gpa: Allocator, path: []const u8) ![]u8 {
+    if (builtin.os.tag == .windows) return std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, gpa, .unlimited);
     const path_z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(path_z);
     const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY });
@@ -247,6 +250,7 @@ fn readWholeFile(gpa: Allocator, path: []const u8) ![]u8 {
 }
 
 fn selfExePath(buf: *[4096]u8) ![]const u8 {
+    if (builtin.os.tag == .windows) return buf[0..try std.process.executablePath(std.Io.Threaded.global_single_threaded.io(), buf)];
     switch (builtin.os.tag) {
         .macos, .ios, .tvos, .watchos, .visionos => {
             var size: u32 = buf.len;
@@ -264,6 +268,7 @@ fn selfExePath(buf: *[4096]u8) ![]const u8 {
 
 /// Runtime address of the image minus its file (link-time) address.
 fn selfSlide(obj: *const ObjectFile) !usize {
+    if (builtin.os.tag == .windows) return @intFromPtr(&__ImageBase) -% obj.base_vmaddr;
     switch (builtin.os.tag) {
         .macos, .ios, .tvos, .watchos, .visionos => {
             // The image that contains this code is the executable (the host is
@@ -409,6 +414,7 @@ const ObjectFile = struct {
     fn parse(a: Allocator, bytes: []const u8) !ObjectFile {
         if (bytes.len < 8) return error.UnknownFileFormat;
         const magic = std.mem.readInt(u32, bytes[0..4], .little);
+        if (std.mem.eql(u8, bytes[0..2], "MZ")) return parsePE(a, bytes);
         if (magic == 0xfeedfacf) return parseMachO(a, bytes);
         if (std.mem.readInt(u32, bytes[0..4], .big) == 0xcafebabe) return parseFat(a, bytes);
         if (std.mem.eql(u8, bytes[0..4], "\x7fELF")) return parseElf(a, bytes);
@@ -645,6 +651,67 @@ fn parseMachO(a: Allocator, bytes: []const u8) !ObjectFile {
     return obj;
 }
 
+fn setDwarfSection(d: *DwarfSections, name: []const u8, data: []const u8) void {
+    if (std.mem.eql(u8, name, ".debug_info")) d.info = data //
+    else if (std.mem.eql(u8, name, ".debug_abbrev")) d.abbrev = data //
+    else if (std.mem.eql(u8, name, ".debug_str")) d.str = data //
+    else if (std.mem.eql(u8, name, ".debug_line")) d.line = data //
+    else if (std.mem.eql(u8, name, ".debug_ranges")) d.ranges = data //
+    else if (std.mem.eql(u8, name, ".debug_str_offsets")) d.str_offsets = data //
+    else if (std.mem.eql(u8, name, ".debug_addr")) d.addr = data //
+    else if (std.mem.eql(u8, name, ".debug_rnglists")) d.rnglists = data //
+    else if (std.mem.eql(u8, name, ".debug_line_str")) d.line_str = data;
+}
+
+// Roc's COFF linker keeps DWARF in named PE sections for --debug builds,
+// and keeps COFF function symbols in the symbol table when not stripped.
+fn parsePE(a: Allocator, bytes: []const u8) !ObjectFile {
+    const pe = try std.coff.Coff.init(bytes, false);
+    if (!pe.is_image or pe.getHeader().machine != .AMD64) return error.InvalidObjectFile;
+    const image_base = pe.getOptionalHeader64().image_base;
+    var obj: ObjectFile = .{ .base_vmaddr = image_base };
+    var code: std.ArrayList(CodeRange) = .empty;
+    const sections = pe.getSectionHeaders();
+    for (sections) |*section| {
+        if (section.isCode()) {
+            const lo = image_base + section.virtual_address;
+            const size = @max(section.virtual_size, section.size_of_raw_data);
+            try code.append(a, .{ .lo = lo, .hi = lo + size });
+        }
+        const name = try pe.getSectionName(section);
+        if (!std.mem.startsWith(u8, name, ".debug_")) continue;
+        if (@as(usize, section.pointer_to_raw_data) + section.size_of_raw_data > bytes.len) return error.InvalidObjectFile;
+        setDwarfSection(&obj.dwarf, name, pe.getSectionData(section));
+    }
+    var raw: std.ArrayList(RawSym) = .empty;
+    if (pe.getSymtab()) |symtab| {
+        const strtab = pe.getStrtab() catch null;
+        var idx: usize = 0;
+        const total = symtab.len();
+        while (idx < total) {
+            const sym = symtab.at(idx, .symbol).symbol;
+            idx += 1 + @as(usize, sym.number_of_aux_symbols);
+            const sec_num = @intFromEnum(sym.section_number);
+            if (sec_num <= 0 or @as(usize, @intCast(sec_num)) > sections.len) continue;
+            const sec = &sections[@intCast(sec_num - 1)];
+            if (!sec.isCode()) continue;
+            if (sym.storage_class != .EXTERNAL and sym.storage_class != .STATIC) continue;
+            if (sym.storage_class == .STATIC and sym.value == 0 and sym.number_of_aux_symbols > 0) continue; // section symbol
+            const name: []const u8 = if (sym.getName()) |short|
+                try a.dupe(u8, short)
+            else if (sym.getNameOffset()) |off|
+                if (strtab) |st| st.get(off) else continue
+            else
+                continue;
+            if (name.len == 0 or name[0] == '.') continue;
+            const addr = image_base + sec.virtual_address + sym.value;
+            try raw.append(a, .{ .addr = addr, .size = 0, .name = name, .ext = sym.storage_class == .EXTERNAL });
+        }
+    }
+    obj.syms = try buildSymEntries(a, raw.items, &.{}, code.items);
+    return obj;
+}
+
 fn parseElf(a: Allocator, bytes: []const u8) !ObjectFile {
     var obj: ObjectFile = .{};
     if (bytes.len < 64 or bytes[4] != 2 or bytes[5] != 1) return error.UnsupportedElf; // 64-bit LE only
@@ -703,16 +770,7 @@ fn parseElf(a: Allocator, bytes: []const u8) !ObjectFile {
         if (h.flags & 0x800 != 0) continue; // SHF_COMPRESSED: not supported, treat as missing
         if (h.offset + h.size > bytes.len) continue;
         const data = bytes[@intCast(h.offset)..][0..@intCast(h.size)];
-        const d = &obj.dwarf;
-        if (std.mem.eql(u8, name, ".debug_info")) d.info = data //
-        else if (std.mem.eql(u8, name, ".debug_abbrev")) d.abbrev = data //
-        else if (std.mem.eql(u8, name, ".debug_str")) d.str = data //
-        else if (std.mem.eql(u8, name, ".debug_line")) d.line = data //
-        else if (std.mem.eql(u8, name, ".debug_ranges")) d.ranges = data //
-        else if (std.mem.eql(u8, name, ".debug_str_offsets")) d.str_offsets = data //
-        else if (std.mem.eql(u8, name, ".debug_addr")) d.addr = data //
-        else if (std.mem.eql(u8, name, ".debug_rnglists")) d.rnglists = data //
-        else if (std.mem.eql(u8, name, ".debug_line_str")) d.line_str = data;
+        setDwarfSection(&obj.dwarf, name, data);
     }
 
     var raw: std.ArrayList(RawSym) = .empty;

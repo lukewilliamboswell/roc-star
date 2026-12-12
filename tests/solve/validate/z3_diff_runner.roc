@@ -20,6 +20,19 @@ main! = |raw_args| {
 			WindowsU16s(_) => ""
 		},
 	)
+	# Keep the divisor dynamic so the native backend must evaluate the operation.
+	if args.contains("--native-remainder") {
+		divisor = parse_str_flag(args, "--divisor") ?? crash "missing divisor"
+		a = I8.lowest % (I8.from_str(divisor) ?? crash "invalid divisor")
+		b = I16.lowest % (I16.from_str(divisor) ?? crash "invalid divisor")
+		c = I32.lowest % (I32.from_str(divisor) ?? crash "invalid divisor")
+		d = I64.lowest % (I64.from_str(divisor) ?? crash "invalid divisor")
+		Stdout.line!("[${a.to_str()},${b.to_str()},${c.to_str()},${d.to_str()}]")?
+		return Ok({})
+	}
+	if args.contains("--circuits") {
+		return run_circuits!()
+	}
 	per_width = parse_u64_flag(args, "--per-width", 15)
 	match parse_str_flag(args, "--eval") {
 		Ok(path_str) => run_eval!(path_str, per_width)
@@ -205,4 +218,51 @@ json_str = |s| {
 		$out = $out.concat(ch)
 	}
 	$out.concat("\"")
+}
+
+# Export the unasserted circuit so the external oracle can pin all raw
+# inputs and test either polarity independently of the solver and evaluator.
+run_circuits! = || {
+	for w in [1.U8, 3, 8, 16, 32, 64] {
+		mask = Term.mask(w)
+		x : Term
+		x = Var(0, w)
+		y = Var(1, w)
+		z = Var(2, w)
+		d = { sort: Number(w), lo: 0, hi: mask }
+		for (name, out) in [
+			("add", Arith(Plus, x, y)),
+			("sub", Arith(Minus, x, y)),
+			("mul", Arith(Times, x, y)),
+			("add_wrap", Arith(PlusWrap, x, y)),
+			("sub_wrap", Arith(MinusWrap, x, y)),
+			("mul_wrap", Arith(TimesWrap, x, y)),
+			("and", Arith(BitAnd, x, y)),
+			("or", Arith(BitOr, x, y)),
+			("xor", Arith(BitXor, x, y)),
+			("not", BitNot(x)),
+			("div", Arith(Div, x, y)),
+			("rem", Arith(Rem, x, y)),
+			("sadd", Signed(Plus, x, y)),
+			("ssub", Signed(Minus, x, y)),
+			("smul", Signed(Times, x, y)),
+			("sdiv", SignedDiv(Div, x, y)),
+			("srem", SignedDiv(Rem, x, y)),
+			("left", ShiftBy(Left, x, y)),
+			("right", ShiftBy(Right, x, y)),
+			("rol", ShiftBy(RotateLeft, x, y)),
+			("ror", ShiftBy(RotateRight, x, y)),
+			("clz", BitCount(Clz, x)),
+			("ctz", BitCount(Ctz, x)),
+			("pop", BitCount(Popcount, x)),
+			("guarded", Choose(Compare(Eq, y, Const(0, w)), x, Arith(Div, x, y))),
+		] {
+			c = match Engine.compile([d, d, d], Compare(Eq, out, z)) {
+				Ok(comp) => comp
+				Err(e) => crash "circuit ${name} rejected: ${Str.inspect(e)}"
+			}
+			Stdout.line!("${name}|${w.to_str()}|${Str.inspect(c.inputs)}|${c.domain.to_str()}|${c.holds.to_str()}|${Str.inspect(c.net.clauses)}")?
+		}
+	}
+	Ok({})
 }

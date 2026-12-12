@@ -20,22 +20,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # One run uses one compiler: the tag is resolved here and passed to every job.
-  resolve:
-    name: Resolve the latest Roc nightly
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      nightly-tag: ${{ steps.nightly.outputs.tag }}
-    steps:
-      - id: nightly
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "tag=$(gh api repos/roc-lang/nightlies/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: resolve
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -46,28 +31,32 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
+      - name: Use the compiler locked by Blueprint
+        run: |
+          compiler=$(blueprint run roc-path)
+          test -x "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
 
       - id: renderer
         name: Locate the roc-docs renderer Blueprint.lock pins
-        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           task: docs-path
-          label: roc-docs tools-0.12.0
+          label: roc-docs tools-0.14.0
 
       - id: docs
         name: Build the working tree's HTML, PDF, and API documentation
-        uses: lukewilliamboswell/roc-automation/actions/build-docs@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
+        uses: lukewilliamboswell/roc-automation/actions/build-docs@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           renderer-binary: ${{ steps.renderer.outputs.binary }}
           site-url: https://lukewilliamboswell.github.io/roc-star/unreleased/
+          repository-url: https://github.com/lukewilliamboswell/roc-star
           pdf-filename: roc-star.pdf
           docs-version: unreleased
           api-entrypoint: platform/main.roc
@@ -76,11 +65,75 @@ jobs:
       - name: Audit the generated API reference
         run: blueprint run check-docs -- "${{ steps.docs.outputs.site-directory }}/api"
 
-      - name: Assemble the site around the latest release
+      - id: restore-plan
+        name: Resolve the latest release documentation archive
         env:
           GH_TOKEN: ${{ github.token }}
           SITE: ${{ steps.docs.outputs.site-directory }}
-        run: blueprint run site -- --working-tree-site "$SITE" --output "$RUNNER_TEMP/pages"
+        run: |
+          set -euo pipefail
+          manifest=$(
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -sc \
+              --arg repo "$GITHUB_REPOSITORY" \
+              --arg site "$SITE" \
+              '
+                [ .[] | .[]
+                  | select(.draft == false and .prerelease == false)
+                  | select((.assets // []) | any(.name | endswith(".tar.zst")))
+                  | select(.tag_name | test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))
+                  | . + { semver: (.tag_name | split(".") | map(tonumber)) }
+                ]
+                | sort_by(.semver) | last // null
+                | if . == null then null
+                  else
+                    .tag_name as $tag
+                    | ((.assets // []) | map(select(.name == "roc-star-docs-\($tag).zip" or .name == "roc-fuzz-docs-\($tag).zip"))) as $docs
+                    | if ($docs | length) == 1 then { tag: $tag, asset: $docs[0].name } else null end
+                  end
+                | if . != null then
+                    {
+                      schema_version: 1,
+                      mounts: [
+                        {
+                          mount: ".",
+                          source: {
+                            type: "release",
+                            repository: $repo,
+                            tag: .tag,
+                            asset_name: .asset
+                          }
+                        }
+                      ],
+                      working_tree_mounts: [
+                        {
+                          mount: "unreleased",
+                          source_dir: $site
+                        }
+                      ]
+                    }
+                  else
+                    {
+                      schema_version: 1,
+                      mounts: [],
+                      working_tree_mounts: [
+                        {
+                          mount: ".",
+                          source_dir: $site
+                        }
+                      ]
+                    }
+                  end
+              '
+          )
+          echo "manifest-json=$manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble the site around the latest release
+        uses: lukewilliamboswell/roc-automation/actions/restore-release-docs@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          manifest-json: ${{ steps.restore-plan.outputs.manifest-json }}
+          destination: ${{ runner.temp }}/pages
+          inventory-out: ${{ runner.temp }}/restore-inventory.json
+          token: ${{ github.token }}
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5

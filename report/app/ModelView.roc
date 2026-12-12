@@ -12,29 +12,21 @@ import Fmt
 ModelView := [].{
 	col = ReportTable.column
 
-	view : Signal(ctx, Decode.Slice), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, active, event| {
+	view = |data, token, active, event| {
 		run = data.map(|d| Decode.first(d, "run"))
+		claims = data.map(|d| Decode.rows(d, "claims"))
+		links = data.map(ModelView.paired_links)
 		depth = data.map(|d| Decode.rows(d, "frontier"))
 		trace_steps = data.map(|d| Decode.rows(d, "traces"))
 		edges = data.map(|d| Decode.rows(d, "edges"))
 		rules = data.map(|d| Decode.rows(d, "rules"))
-		available = rules.map(|rs| rs.keep_if(|r| !Decode.text(r, "shortest_trace_id").is_empty()))
-		first = SliceUi.selected(available, "shortest_trace_id", active)
-		# The selected rule stores shortest_trace_id while step rows store trace_id.
-		selected_trace = trace_steps.map2(
-			first,
-			|steps, r| {
-				id = Decode.text(r, "shortest_trace_id")
-				wanted = if id.is_empty() {
-					Decode.text(steps.first() ?? [], "trace_id")
-				} else {
-					id
-				}
-				steps.keep_if(|s| Decode.text(s, "trace_id") == wanted)
-			},
-		)
+		available = trace_steps.map2(rules, ModelView.trace_options)
+		selected = SliceUi.selected(available, "trace_id", active)
+		selected_trace = SliceUi.selected_rows(data, selected, "traces", "trace_id")
+		goal = selected.map(|r| Decode.text(r, "trace_purpose") == "goal_witness")
+		failed = goal.map2(data, |is_goal, d| !is_goal and ["finding", "error"].contains(Decode.text(Decode.first(d, "target"), "status")))
 
 		frontier = depth.map2(run, DrawModel.frontier)
 		visible_edges = edges.map2(event.signal(), |rs, name| rs.keep_if(|r| name.is_empty() or Decode.text(r, "event_name") == name))
@@ -64,6 +56,14 @@ ModelView := [].{
 				Html.div(
 					"suite-discipline",
 					[
+						SliceUi.evidence_strip({
+							test_id: "model-evidence-strip",
+							items: document.map(ModelView.evidence_items),
+							links: links.lift(),
+							token: token.lift(),
+							empty_links_label: "",
+						}),
+						ModelView.claims_panel(claims.lift()),
 						SuiteLenses.bar(lenses, shown, lens, []),
 						Engine.switch(
 							shown,
@@ -77,8 +77,8 @@ ModelView := [].{
 										[
 											Html.h2_s(trace.map(|rs| "Shortest recorded trace (${(rs.len().max(1) - 1).to_str()} steps)"), []),
 											Html.p_s(run.lift().map(ModelView.horizon), [Engine.class("bench-section-note"), Engine.test_id("model-horizon")]),
-											SliceUi.pick(options, "shortest_trace_id", "name", "Rule witness", active),
-											ModelView.filmstrip(trace, document.map(|d| Decode.text(Decode.first(d, "target"), "status") == "finding"), run.lift()),
+											SliceUi.pick(options, "trace_id", "trace_label", "Rule witness", active),
+											ModelView.filmstrip(trace, failed.lift(), run.lift()),
 										],
 									),
 									|| Html.p("No witness trace was recorded.", "muted"),
@@ -179,6 +179,44 @@ ModelView := [].{
 		)
 	}
 
+	## A crash or key collision may have no rule reference. Select from
+	## recorded traces and put counterexamples ahead of reached goals.
+	trace_options : List(Decode.Row), List(Decode.Row) -> List(Decode.Row)
+	trace_options = |steps, rules| {
+		names = rules.fold(Dict.empty(), |acc, rule| {
+			id = Decode.text(rule, "shortest_trace_id")
+			if id.is_empty() or acc.contains(id) { acc } else { acc.insert(id, Decode.text(rule, "name")) }
+		})
+		choices = steps.fold({ seen: Set.empty(), issues: [], goals: [] }, |acc, step| {
+			id = Decode.text(step, "trace_id")
+			if acc.seen.contains(id) { return acc }
+			purpose = Decode.text(step, "trace_purpose")
+			rule_name = Decode.text(step, "rule_name")
+			name = if rule_name.is_empty() { names.get(id) ?? "Trace #${id}" } else { rule_name }
+			label = match purpose {
+				"goal_witness" => "Goal · ${name}"
+				"counterexample" | "lasso_stem" | "lasso_cycle" => "Counterexample · ${name}"
+				"crash_trace" => "Crash · ${name}"
+				_ => name
+			}
+			item = step.append(("trace_label", label))
+			if purpose == "goal_witness" {
+				{ ..acc, seen: acc.seen.insert(id), goals: acc.goals.append(item) }
+			} else {
+				{ ..acc, seen: acc.seen.insert(id), issues: acc.issues.append(item) }
+			}
+		})
+		choices.issues.concat(choices.goals)
+	}
+
+	## A goal declared first cannot hide an unlinked failure.
+	expect {
+		goal = [("trace_id", "2"), ("trace_purpose", "goal_witness")]
+		fault = [("trace_id", "3"), ("trace_purpose", "counterexample"), ("rule_name", "key collision")]
+		items = ModelView.trace_options([goal, goal, fault], [[("shortest_trace_id", "2"), ("name", "sent")]])
+		items.map(|r| Decode.text(r, "trace_label")) == ["Counterexample · key collision", "Goal · sent"]
+	}
+
 	horizon : Decode.Row -> Str
 	horizon = |run| {
 		states = Decode.text(run, "total_states")
@@ -212,9 +250,14 @@ ModelView := [].{
 				"Stuck" => "Deadlock candidate in inductive step · verify reachability from init"
 				"StepCrashes" | "InductiveCrashes" | "BaseCrashes" => "Transition crashes under symbolic assignment"
 				"WeakProgressWitness" => "Parameterized progress witness missed a valid step"
+				"VacuousAction" => "An action guard was unsatisfiable under the model invariants"
+				"InvalidProof" => "DRUP proof certificate failed independent verification"
+				"Disagreement" => "Concrete evaluator disagreed with symbolic assignment"
 				"GaveUp" => "Symbolic solver reached its conflict budget"
 				_ => "${mode.replace_each("_", " ")} · ${verdict_}"
 			}
+		} else if verdict_ == "KeyCollision" {
+			"Different states shared a key. Review the equivalence or use the full state."
 		} else if verdict_ == "Unfulfilled" {
 			if cycle_start.is_empty() {
 				"Unfulfilled liveness · ${states} unique states · finite halting trace"
@@ -223,6 +266,7 @@ ModelView := [].{
 			}
 		} else {
 			match extent {
+				"Conditional" => "Search depends on reduction assumptions · review the verification notes"
 				"Exhausted" => "Exhausted · no open states · ${states} unique states"
 				"Bounded" => "Bounded at depth ${depth_lim} · ${states} unique states · the search made no claim beyond this depth"
 				_ => verdict_
@@ -231,10 +275,181 @@ ModelView := [].{
 		if extras.is_empty() { base } else { "${base} · ${extras}" }
 	}
 
+	paired_links : Decode.Slice -> List(Decode.RelatedLink)
+	paired_links = |data| {
+		direct = Decode.related_links(data)
+		if !direct.is_empty() {
+			direct
+		} else {
+			comp = Decode.first(data, "companion")
+			if comp.is_empty() {
+				[]
+			} else {
+				[{
+					link_id: "companion",
+					link_kind: "model_to_fuzz",
+					direction: "outgoing",
+					note: "",
+					peer_target_id: Decode.uint(comp, "target_id"),
+					peer_name: Decode.text(comp, "name"),
+					peer_kind: Decode.text(comp, "kind"),
+					peer_status: Decode.text(comp, "status"),
+					peer_trust_level: Decode.text(comp, "trust_level"),
+					peer_mutation_score_pct: Err(Missing),
+				}]
+			}
+		}
+	}
+
+	evidence_items : Decode.Slice -> List(SliceUi.EvidenceItem)
+	evidence_items = |data| {
+		run = Decode.first(data, "run")
+		assurance = Decode.first(data, "assurance")
+		rules = Decode.rows(data, "rules")
+		events = Decode.rows(data, "events")
+		claims = Decode.rows(data, "claims")
+		pick = |a, b| if !a.is_empty() { a } else { b }
+		mode = pick(Decode.text(run, "mode"), Decode.text(assurance, "model_mode"))
+		verdict_ = pick(Decode.text(run, "verdict"), Decode.text(assurance, "model_verdict"))
+		extent = pick(Decode.text(run, "extent"), Decode.text(assurance, "model_extent"))
+		dedup = pick(Decode.text(run, "dedup_mode"), Decode.text(assurance, "dedup_mode"))
+		verify = pick(Decode.text(run, "verify_mode"), Decode.text(assurance, "verify_mode"))
+		por = pick(Decode.text(run, "por_mode"), Decode.text(assurance, "por_mode"))
+		por_why = pick(Decode.text(run, "por_disabled_reason"), Decode.text(assurance, "por_disabled_reason"))
+		cov_items = if extent == "Conditional" or Decode.uint(assurance, "assumed_symmetry") > 0 {
+			[{ label: "Coverage", value: "Conditional", tone: Caution }]
+		} else if extent == "Exhausted" {
+			[{ label: "Coverage", value: "Exhausted", tone: Good }]
+		} else if extent == "Bounded" {
+			[{ label: "Coverage", value: "Bounded", tone: Caution }]
+		} else if mode.starts_with("symbolic_") and verdict_ == "Proved" {
+			[{ label: "Coverage", value: "Proved", tone: Good }]
+		} else if !extent.is_empty() {
+			[{ label: "Coverage", value: extent, tone: if extent == "Inconclusive" { Caution } else { Neutral } }]
+		} else if !verdict_.is_empty() {
+			[{ label: "Coverage", value: verdict_, tone: Neutral }]
+		} else {
+			[]
+		}
+		cert_items = if claims.is_empty() {
+			[]
+		} else {
+			certifiable = claims.keep_if(|c| ["Proved", "None"].contains(Decode.text(c, "verdict")) and Decode.text(c, "vacuous") != "1")
+			if certifiable.is_empty() {
+				[]
+			} else {
+				cert_n = certifiable.keep_if(|c| Decode.text(c, "certified") == "1").len()
+				total_steps = certifiable.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
+				if cert_n >= certifiable.len() {
+					[{ label: "Certification", value: "DRUP · ${Fmt.grouped(total_steps)} steps", tone: Good }]
+				} else if cert_n > 0 {
+					[{ label: "Certification", value: "${cert_n.to_str()}/${certifiable.len().to_str()} DRUP", tone: Caution }]
+				} else {
+					[{ label: "Certification", value: "Uncertified", tone: Neutral }]
+				}
+			}
+		}
+		dedup_items = if dedup.is_empty() {
+			[]
+		} else {
+			[{ label: "Dedup", value: dedup, tone: if dedup == "Fingerprint128" { Caution } else { Neutral } }]
+		}
+		verify_items = if verify.is_empty() {
+			[]
+		} else {
+			[{ label: "Verify", value: verify, tone: Neutral }]
+		}
+		por_items = if Decode.uint(assurance, "validated_por") > 0 {
+			[{ label: "POR", value: "Validated", tone: Good }]
+		} else if por == "active" {
+			[{ label: "POR", value: "Conditional", tone: Caution }]
+		} else if por == "auto_disabled" or (!por_why.is_empty() and por != "active") {
+			val = if por_why.is_empty() { "Auto-disabled" } else { "Auto-disabled (${por_why})" }
+			[{ label: "POR", value: val, tone: Caution }]
+		} else if por == "disabled" {
+			[{ label: "POR", value: "Off", tone: Neutral }]
+		} else {
+			[]
+		}
+		goals_total = match Decode.uint_opt(assurance, "goals_total") {
+			Ok(n) => n
+			Err(_) => rules.keep_if(|r| ["sometimes", "step_sometimes"].contains(Decode.text(r, "rule_kind"))).len()
+		}
+		goals_reached = match Decode.uint_opt(assurance, "goals_reached") {
+			Ok(n) => n
+			Err(_) => rules.keep_if(|r| ["sometimes", "step_sometimes"].contains(Decode.text(r, "rule_kind")) and Decode.text(r, "verdict") == "reached").len()
+		}
+		dead_events = match Decode.uint_opt(assurance, "dead_events") {
+			Ok(n) => n
+			Err(_) => events.keep_if(|e| Decode.text(e, "times_enabled") == "0").len()
+		}
+		dead_txt = if dead_events > 0 { "${dead_events.to_str()} dead ${if dead_events == 1 { "event" } else { "events" }}" } else { "" }
+		goal_items = if goals_total > 0 and dead_events > 0 {
+			[{ label: "Goals", value: "${goals_reached.to_str()}/${goals_total.to_str()} · ${dead_txt}", tone: Caution }]
+		} else if goals_total > 0 {
+			[{ label: "Goals", value: "${goals_reached.to_str()}/${goals_total.to_str()}", tone: if goals_reached == goals_total { Good } else { Caution } }]
+		} else if dead_events > 0 {
+			[{ label: "Goals", value: dead_txt, tone: Caution }]
+		} else {
+			[]
+		}
+		cov_items.concat(cert_items).concat(dedup_items).concat(verify_items).concat(por_items).concat(goal_items)
+	}
+
+	claims_panel : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	claims_panel = |claims| {
+		summary_info = claims.map(|cs| {
+			total = cs.len()
+			certifiable = cs.keep_if(|c| ["Proved", "None"].contains(Decode.text(c, "verdict")) and Decode.text(c, "vacuous") != "1")
+			cert = certifiable.keep_if(|c| Decode.text(c, "certified") == "1").len()
+			steps = certifiable.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
+			(badge_txt, badge_cls) = if certifiable.is_empty() {
+				("SAT only", "suite-badge")
+			} else if cert >= certifiable.len() {
+				("✓ DRUP-certified · ${Fmt.grouped(steps)} steps", "suite-badge pass")
+			} else if cert > 0 {
+				("${cert.to_str()}/${certifiable.len().to_str()} DRUP-certified", "suite-badge caution")
+			} else {
+				("Uncertified", "suite-badge")
+			}
+			{ title: "Symbolic solver claims (${total.to_str()})", badge_txt, badge_cls }
+		})
+		table_rows = claims.map(|cs| cs.map(|c| {
+			verdict_c = Decode.text(c, "verdict")
+			cert_txt = if Decode.text(c, "certified") == "1" {
+				s = Decode.text(c, "proof_steps")
+				if s.is_empty() { "✓ DRUP" } else { "✓ DRUP (${Fmt.grouped(Decode.uint(c, "proof_steps"))})" }
+			} else if !["Proved", "None"].contains(verdict_c) or Decode.text(c, "vacuous") == "1" {
+				"—"
+			} else {
+				"Uncertified"
+			}
+			clauses = if Decode.text(c, "clauses").is_empty() { "—" } else { Fmt.grouped(Decode.uint(c, "clauses")) }
+			conflicts = Decode.uint(c, "conflicts")
+			budget = Decode.uint(c, "conflict_budget")
+			effort = if budget > 0 { "${Fmt.grouped(conflicts)} / ${Fmt.grouped(budget)}" } else if !Decode.text(c, "conflicts").is_empty() { Fmt.grouped(conflicts) } else { "—" }
+			wall = match Decode.number(c, "wall_ns") { Ok(ns) => Fmt.unit(ns, "ns"), Err(_) => "—" }
+			[Decode.text(c, "name"), Decode.text(c, "verdict"), cert_txt, clauses, effort, wall]
+		}))
+		Engine.when(
+			claims.map(|cs| !cs.is_empty()),
+			|| Engine.element("details", [Engine.class("suite-panel suite-claims-panel"), Engine.test_id("model-claims-details")], [
+				Engine.element("summary", [], [
+					Html.div("suite-title-row", [
+						Engine.text_s(summary_info.map(|s| s.title)),
+						Html.span_s(summary_info.map(|s| s.badge_txt), [Engine.class_s(summary_info.map(|s| s.badge_cls)), Engine.test_id("model-certified-badge")]),
+					]),
+				]),
+				ReportTable.view(["Claim", "Verdict", "DRUP", "Clauses", "Conflicts / Budget", "Wall time"], table_rows),
+			]),
+			|| Engine.text(""),
+		)
+	}
+
 	filmstrip : Signal(ctx, List(Decode.Row)), Signal(ctx, Bool), Signal(ctx, Decode.Row) -> Elem(ctx)
 	filmstrip = |steps, finding, run_row| Engine.remount_on(steps.map(|rs| Decode.text(rs.first() ?? [], "trace_id")), || Engine.state(U64.highest, |cursor| {
 		rows = steps.lift()
-		cycle_start_sig = run_row.lift().map(|r| Decode.uint(r, "cycle_start_step"))
+		cycle_start_sig = run_row.lift().map2(rows, |r, rs| if Decode.text(rs.first() ?? [], "trace_purpose") == "goal_witness" { 0 } else { Decode.uint(r, "cycle_start_step") })
 		position = { rows, finding: finding.lift(), picked: cursor.signal() }.Engine.Signal.map(|r| {
 			last = r.rows.len().max(1) - 1
 			index = if r.picked == U64.highest { if r.finding { last } else { 0 } } else { r.picked.min(last) }
@@ -287,7 +502,7 @@ ModelView := [].{
 				]),
 			]),
 			Html.div("suite-step-buttons suite-trace-cards", [
-				Engine.each(rows.map(|rs| rs.map_with_index(|entry, i| (i, entry))), |(i, _)| i.to_str(), |entry| {
+				Engine.each(rows.map(|rs| Engine.Rows.distinct(rs.map_with_index(|entry, i| (i, entry)), |(i, _)| i.to_str())), |entry| {
 					index = entry.field(|(i, _)| i)
 					current = position.lift_row().map2(index, |pos, i| pos.index == i)
 					transition = entry.field(|(_, r)| Decode.text(r, "event_name"))
@@ -297,9 +512,8 @@ ModelView := [].{
 					})
 					is_fault = { pos: position.lift_row(), fin: finding.lift().lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
 						(i, r) = x.item
-						deadlock = i > 0 and Decode.list_text(Decode.text(r, "enabled_events_json")).is_empty() and !Decode.text(r, "enabled_events_json").is_empty()
 						crashed = Decode.text(r, "trace_purpose") == "crash_trace" and Decode.text(r, "state_after_json") == "\"<crashed>\""
-						(x.fin and i == x.pos.last) or deadlock or crashed
+						(x.fin and i == x.pos.last) or crashed
 					})
 					card_cls = { selected: current, fault: is_fault, cycle: is_cycle }.Engine.Signal.map(|c| {
 						base_ = if c.selected and c.fault { "suite-trace-card active fault" }
@@ -334,7 +548,13 @@ ModelView := [].{
 									"initial state"
 								} else {
 									n_ch = ModelView.changes(r).len()
-									if n_ch == 0 { "state unchanged" } else { "${n_ch.to_str()} ${if n_ch == 1 { "field changed" } else { "fields changed" }}" }
+									if n_ch > 0 {
+										"${n_ch.to_str()} ${if n_ch == 1 { "field changed" } else { "fields changed" }}"
+									} else if Decode.text(r, "state_before_json") != Decode.text(r, "state_after_json") {
+										"state changed"
+									} else {
+										"no visible change"
+									}
 								}
 							}), [Engine.class("suite-trace-step-meta")]),
 							Engine.when(phase_label.map(|lbl| !lbl.is_empty()), || Html.span_s(phase_label, [Engine.class("suite-event-chip warn")]), || Engine.text("")),
@@ -389,7 +609,7 @@ ModelView := [].{
 		Html.h3("State after selected step", ""),
 		Html.div("suite-trace-state", [
 			Html.pre_s(step.map(|r| ModelView.summary(r, "state_after_json")), [Engine.class("suite-trace-code")]),
-			Engine.each(step.map(ModelView.changes), |change| change.field, |r| {
+			Engine.each(step.map(|s| Engine.Rows.distinct(ModelView.changes(s), |change| change.field)), |r| {
 				cl = r.field(|c| if c.before.is_empty() { "suite-added" } else if c.after.is_empty() { "suite-removed" } else { "suite-changed" })
 				Html.p_s(r.field(|c| {
 					before = if c.before.is_empty() { "—" } else { c.before }
@@ -413,7 +633,7 @@ ModelView := [].{
 				items.map(|xs| xs.is_empty()),
 				|| Html.p("None recorded", "muted"),
 				|| Html.div("suite-chip-row", [
-					Engine.each(items, |ev| ev, |ev| Html.span_s(ev.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
+					Engine.each(items.map(|xs| Engine.Rows.distinct(xs, |ev| ev)), |ev| Html.span_s(ev.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
 				]),
 			),
 		])

@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	deflate: "https://github.com/lukewilliamboswell/roc-deflate/releases/download/0.6.0-rc2/CQoQh2ycoMgMbrkSnQJdsEhWjp67fYrT7hWwgQXynEBy.tar.zst",
-	roc: "nightly-2026-11-27-f79ae91",
+	roc: "0.1.0",
 	tar: "https://github.com/lukewilliamboswell/roc-tar/releases/download/0.0.3-rc1/8egXmMy7h6TTkRzUmxWygp2GnPe4mBSNGy5Q2ZZYkppu.tar.zst",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 	zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc6/CxK9QaRb2VBQn2hKHAmSQ1zFYW2AGNC6XLuDXeHDamZY.tar.zst",
@@ -19,6 +19,7 @@ import src/Integrity
 import src/LinkInputs
 import src/Project
 import src/ReleaseExamples
+import src/RocSource
 import src/Script
 import src/TargetSuites
 
@@ -44,7 +45,7 @@ main! = |_args| {
 			AutomationIO.run!("git", ["init", "-q"], source)?
 			AutomationIO.run!("git", ["add", "."], source)?
 			manifest : ReleaseExamples.Manifest
-			manifest = { schema: 1, version: "1.2.3", source_sha: Str.repeat("a", 40), platform_url: "https://github.com/owner/repo/releases/download/1.2.3/hash.tar.zst", compiler: "nightly-2026-09-26-d6267b4" }
+			manifest = { schema: 1, version: "1.2.3", source_sha: Str.repeat("a", 40), platform_url: "https://github.com/owner/repo/releases/download/1.2.3/hash.tar.zst", compiler: "0.1.0" }
 			first = Path.join(temp, "one.zip")
 			second = Path.join(temp, "two.zip")
 			original = Path.read_utf8!(Path.join(source, "examples/nested/main.roc"))?
@@ -93,7 +94,9 @@ main! = |_args| {
 			Script.require!(actual == manifest, "Manifest must survive packaging")?
 			Script.require!(ReleaseExamples.unpack!(first, suite) |> Try.is_err, "Unpacking must require a fresh destination")?
 			Script.require!(Path.is_file!(Path.join(suite, "examples/shared/main.roc"))?, "Package must include the helper packages beside the examples")?
-			Script.require!(!Path.read_utf8!(Path.join(suite, "examples/nested/main.roc"))?.contains("roc: \"nightly"), "An archived example must not pin a compiler")?
+			archived = Path.read_utf8!(Path.join(suite, "examples/nested/main.roc"))?
+			header = RocSource.app_header(archived)?.first()?
+			Script.require!(!header.fields.any(|field| field.name == "roc"), "An archived example must not pin a compiler")?
 			ReleaseExamples.rewrite!(suite, "roc", "nightly-2026-09-29-7f11a82")?
 			Script.require!(ReleaseExamples.validate_release!(suite) |> Try.is_err, "Reject modified publication compiler")?
 			ReleaseExamples.rewrite!(suite, "roc", manifest.compiler)?
@@ -150,7 +153,10 @@ main! = |_args| {
 	)
 }
 
-native_tests! = |_root, source, temp| {
+native_tests! = |root, source, temp| {
+	# The repository's committed schema-1 lock remains valid alongside schema 3.
+	committed_lock = LinkInputs.read_lock!(root)?
+	Script.require!(committed_lock.schema_version == 1 or committed_lock.schema_version == 3, "Committed native-libraries.lock.json must be schema 1 or 3")?
 	for target in Project.all_targets {
 		for name in LinkInputs.files(target) {
 			AutomationIO.write!(Path.join(target.dir(source), name), name.to_utf8())?
@@ -179,12 +185,37 @@ native_tests! = |_root, source, temp| {
 	producer = { repository: "owner/repo", sha: Str.repeat("b", 40), ref: "refs/heads/test", workflow: "owner/repo/.github/workflows/link-inputs.yml", input_fingerprint: "" }
 	LinkInputs.package!(source, cache, producer)?
 	manifest_path = Path.join(cache, "build-input-release.json")
-	manifest : LinkInputs.Manifest
-	manifest = Json.parse(Path.read_utf8!(manifest_path)?)?
+	manifest = LinkInputs.parse_manifest(Path.read_utf8!(manifest_path)?)?
+	Script.require!(manifest.schema_version == 3, "LinkInputs.package! must emit a schema-3 manifest")?
+	sidecars = match manifest.sbom_sidecars {
+		Present(value) => value
+		Absent => return Err(MissingExpectedSbomSidecars)
+	}
+	for target in Project.all_targets {
+		target_asset = LinkInputs.asset(manifest.assets, target)
+		entries = LinkInputs.sidecars_for(sidecars, target)
+		Script.require!(entries.len() == 4, "Each target must emit all 4 SBOM sidecars")?
+		for entry in entries {
+			sidecar_path = Path.join(cache, entry.asset)
+			bytes = Path.read_bytes!(sidecar_path)?
+			Script.require!(bytes.len() == entry.size and Integrity.digest_bytes(bytes) == entry.sha256, "Emitted sidecar ${entry.asset} must match manifest size and SHA-256")?
+			Script.require!(entry.subject == { target: target.name(), asset: target_asset.asset, sha256: target_asset.sha256 }, "Emitted sidecar ${entry.asset} must bind to the final target archive")?
+		}
+	}
 	digest = Integrity.digest!(manifest_path)?
 	lock : LinkInputs.Lock
-	lock = { schema_version: 1, kind: "link-inputs", repository: "owner/repo", release: "linker-inputs-sha256-${digest}", manifest: { asset: "build-input-release.json", sha256: digest }, source: manifest.source, artifacts: manifest.assets }
-	Path.write_utf8!(Path.join(source, "native-libraries.lock.json"), Str.replace_each(Json.to_str(lock), "\"artifacts\"", "\"targets\""))?
+	lock = {
+		schema_version: 3,
+		kind: "link-inputs",
+		repository: "owner/repo",
+		release: "linker-inputs-sha256-${digest}",
+		manifest: { asset: "build-input-release.json", sha256: digest },
+		source: manifest.source,
+		artifacts: manifest.assets,
+		sbom_sidecars: manifest.sbom_sidecars,
+	}
+	Script.require!(LinkInputs.validate_lock(lock, fingerprint) |> Try.is_ok, "Schema-3 lock produced from packaged manifest must validate")?
+	Path.write_utf8!(Path.join(source, "native-libraries.lock.json"), LinkInputs.encode_lock(lock)?)?
 	Script.require!(LinkInputs.validate_lock(lock, "different") |> Try.is_err, "Reject stale native locks")?
 	same = match LinkInputs.check_source!(source, cache)? {
 		SameBytes(_) => Bool.True
@@ -211,6 +242,11 @@ native_tests! = |_root, source, temp| {
 	Script.require!(LinkInputs.check_installed!(source) |> Try.is_err, "Reject incorrect installed provenance")?
 	second_cache = Path.join(temp, "native-again")
 	LinkInputs.package!(source, second_cache, producer)?
-	Script.require!(Integrity.digest!(manifest_path)? == Integrity.digest!(Path.join(second_cache, "build-input-release.json"))?, "Native archives must be deterministic")?
+	Script.require!(Integrity.digest!(manifest_path)? == Integrity.digest!(Path.join(second_cache, "build-input-release.json"))?, "Native archives and schema-3 manifest must be deterministic")?
+	for target in Project.all_targets {
+		for entry in LinkInputs.sidecars_for(sidecars, target) {
+			Script.require!(Integrity.digest!(Path.join(cache, entry.asset))? == Integrity.digest!(Path.join(second_cache, entry.asset))?, "SBOM sidecar ${entry.asset} must be deterministic")?
+		}
+	}
 	Ok({})
 }

@@ -9,8 +9,8 @@ import star.Star
 ## Observed: exactly 1 allocation, regardless of `input`'s length.
 test! : List(U8) => Fuzz.Outcome
 test! = |input| {
-	combined = Star.expect_allocs_at_most!(1, || List.concat(input, input))
-	if List.len(combined) == List.len(input) * 2 {
+	combined = Star.expect_allocs_at_most!(1, || input.concat(input))
+	if combined.len() == input.len() * 2 {
 		Fuzz.keep
 	} else {
 		crash "concatenating a list did not double its length"
@@ -25,5 +25,5 @@ target = Fuzz.target_with!({
 	name: "list-concat-length",
 	generator: Fuzz.bytes,
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

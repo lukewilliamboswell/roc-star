@@ -44,20 +44,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # One run uses one compiler: the tag is resolved here and passed to every job.
-  resolve:
-    name: Resolve the latest Roc nightly
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      nightly-tag: ${{ steps.nightly.outputs.tag }}
-    steps:
-      - id: nightly
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "tag=$(gh api repos/roc-lang/nightlies/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
-
   validate-request:
     runs-on: ubuntu-24.04
     permissions: {}
@@ -74,11 +60,11 @@ jobs:
             test "$EXPECTED_SHA" = "$GITHUB_SHA"
           fi
 
-  # One Linux job cross-compiles the linker inputs and a host for both targets,
+  # One Linux job cross-compiles the linker inputs and a host for all targets,
   # and bundles them. The build is byte-reproducible, so where it runs does
   # not change what it makes.
   build:
-    needs: [resolve, validate-request]
+    needs: validate-request
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -89,26 +75,25 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
-
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
+          cache: 'true'
+          cache-workload: dev
 
       # Zig keys its cache by the content of every input, so a restored cache
       # can only supply what this build would have produced anyway.
       - name: Restore Zig's compilation cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/zig
+          path: |
+            ~/.cache/zig
+            .test-cache/zig-runtime-j1
           key: zig-${{ runner.os }}-${{ hashFiles('Blueprint.lock', 'scripts/native-deps.json', 'scripts/build_platform.roc', 'src/**') }}
           restore-keys: zig-${{ runner.os }}-
 
-      - name: Build both targets' linker inputs and hosts from source
-        run: blueprint run build-platform -- --target x64musl --target arm64mac --libraries source
+      - name: Build all targets' linker inputs and hosts from source
+        run: blueprint run build-platform -- --target x64musl --target arm64mac --target x64mingw --libraries source
 
       # The build is byte-reproducible. While the lock is current, what this
       # tree builds must be what the lock holds; a difference means the recipe
@@ -136,11 +121,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Compiling for a target shows only that the inputs compile. Each target
-  # links and runs every case against the candidate bundle.
+  # Linux and macOS link and run every case against the candidate bundle.
+  # The separate Windows job in ci.yml builds from source.
   test:
     name: test (${{ matrix.os }})
-    needs: [resolve, build]
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -155,14 +140,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
-
-      - name: Install the Roc nightly this run resolved
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
-        with:
-          nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
+          cache: 'true'
+          cache-workload: dev
 
       - name: Download the candidate bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -191,11 +173,13 @@ jobs:
           path: platform/targets
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@2b0ffc9c556f465759ca81055bb819c7e15624eb # 2b0ffc9
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
-      - name: Create deterministic target archives and canonical manifest
+      - name: Create deterministic target archives, SBOM sidecars and canonical manifest
         run: >-
           blueprint run link-inputs -- --operation package
           --output candidate
@@ -231,3 +215,6 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: candidate/link-inputs-*.tar
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: candidate/link-inputs-*.tar.*.json

@@ -9,13 +9,13 @@ app [target] { star: platform "../../platform/main.roc" }
 import star.Bench
 
 backslash : U8
-backslash = 92
+backslash = '\\'
 
 letter_u : U8
-letter_u = 117
+letter_u = 'u'
 
 hash : U8
-hash = 35
+hash = '#'
 
 comments_before : List(U8), U64 -> U64
 comments_before = |bytes, end| bytes.take_first(end).fold(0, |n, b| if (b == hash) n + 1 else n)
@@ -53,8 +53,8 @@ escapes = |pairs| {
 target = Bench.workload({
 	name: "scan escapes",
 	cases: [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384],
-	setup: |pairs| escapes(pairs),
-	run: |doc| scan(doc),
+	setup: escapes,
+	run: scan,
 	# A scan is one pass over the document. The planted bug makes it
 	# quadratic, so `bench` reports it over this ceiling and exits with 1.
 	max_growth: Linear,

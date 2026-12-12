@@ -99,7 +99,7 @@ expect {
 	}
 }
 
-expect Model.explain(Model.explore(documented, { depth: 10, key: whole })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 events from the start, and every step from each of them checked (6 steps). Goals reached: 1 of 1."
+expect Model.explain(Model.explore(documented, { depth: 10, key: whole })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 events from the start, with 6 steps checked. Goals reached: 1 of 1."
 
 # The examples in the doc comments of the exposed functions, word for word.
 expect Model.goals(documented) == ["reaches three"]
@@ -211,22 +211,25 @@ expect Model.explore(stepped(3, 12), { depth: 10, key: whole, blame: EveryRule }
 	bounded_reason: None,
 }
 
-# The trap, and the way out. A key of `n % 4` calls 0 and 4 the same state.
-# Under a limit of 4 the count 4 breaks the rule, and by default the search
-# drops it unseen and reports that all is well. Checking the rules on every
-# step catches it, by the same trace a faithful key gives.
+## A faithful key finds the violation at count 4.
 expect Model.explore(counter(9, 4), { depth: 10, key: whole }).verdict == Violated({ rule: "stays below the limit", trace: [Up, Up, Up, Up] })
-expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4) }).verdict == Holds(Exhausted)
+
+## `explore` defaults to `verify: EveryStep`, so even a lossy `n % 4` key catches count 4 before dropping it.
+expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4) }).verdict == Violated({ rule: "stays below the limit", trace: [Up, Up, Up, Up] })
+
+## Opting into `verify: NewStates` skips the state rule at count 4 but still detects a key collision.
+expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4), verify: NewStates }).verdict == KeyCollision({ trace: [Up, Up, Up, Up] })
+
+## Explicitly passing `verify: EveryStep` matches the default and catches count 4 on the same trace.
 expect Model.explore(counter(9, 4), { depth: 10, key: modulo(4), verify: EveryStep }).verdict == Violated({ rule: "stays below the limit", trace: [Up, Up, Up, Up] })
 
-# What that cannot do. Under a limit of 5 the count 4 is fine and 5 is not,
-# but 4 is still dropped, nothing is stepped from it, and 5 is never made.
-expect Model.explore(counter(9, 5), { depth: 10, key: modulo(4), verify: EveryStep }).verdict == Holds(Exhausted)
+## Under a limit of 5, count 4 is valid but the key collision prevents a false pass.
+expect Model.explore(counter(9, 5), { depth: 10, key: modulo(4), verify: EveryStep }).verdict == KeyCollision({ trace: [Up, Up, Up, Up] })
 
 # Each result in words.
-expect Model.explain(Model.explore(counter(9, 10), { depth: 5, key: whole })) == "Holds within 5 events of the start, and nothing is known beyond that. The depth limit stopped the search: 6 states visited, 9 steps checked, and the farthest states not stepped from. Goals reached: 1 of 1."
-expect Model.explain(Model.explore(stepped(3, 1), { depth: 10, key: whole })) == "No rule fails in any reachable state, and 1 of 3 goals can never be reached: \"goes up from five\". The search ran out of new states: 4 visited, the farthest 3 events from the start, and every step from each of them checked (6 steps)."
-expect Model.explain(Model.explore(counter(9, 10), { depth: 2, key: whole })) == "No rule fails within 2 events of the start, and 1 of 1 goals were not reached there: \"reaches three\". They may be reachable further on. The depth limit stopped the search: 3 states visited, 3 steps checked, and the farthest states not stepped from."
+expect Model.explain(Model.explore(counter(9, 10), { depth: 5, key: whole })) == "Holds within 5 events of the start, and nothing is known beyond that. The depth limit stopped the search: 6 states visited, 9 steps checked, and the frontier left unexpanded. Goals reached: 1 of 1."
+expect Model.explain(Model.explore(stepped(3, 1), { depth: 10, key: whole })) == "No rule fails in any reachable state, and 1 of 3 goals can never be reached: \"goes up from five\". The search ran out of new states: 4 visited, the farthest 3 events from the start, with 6 steps checked."
+expect Model.explain(Model.explore(counter(9, 10), { depth: 2, key: whole })) == "No rule fails within 2 events of the start, and 1 of 1 goals were not reached there: \"reaches three\". They may be reachable further on. The depth limit stopped the search: 3 states visited, 3 steps checked, and the frontier left unexpanded."
 expect Model.explain(Model.explore(stepped(3, 12), { depth: 10, key: whole, blame: EveryRule })) == "Violated: \"stays below ten\" fails at the end of a trace of length 1, and no shorter trace breaks an `always` rule. Rules broken there: \"stays below ten\", \"a step moves by one\". The search stopped there (states visited: 2, steps checked: 1)."
 expect Model.explain(Model.explore(lift, { depth: 10, key: whole })) == "Deadlock: a trace of length 2 leaves the machine at rest where \"the lift never jams\" forbids it, and no shorter trace breaks any rule. The search stopped there (states visited: 3, steps checked: 6)."
 
@@ -380,4 +383,296 @@ expect {
 	both = { ..caller(Bool.False), rules: (caller(Bool.False)).rules.append(Model.always_reachable("the caller can always be active again", |state| state.caller == Active)) }
 	report = Model.explore(both, { depth: 20, key: |state| state, blame: EveryRule })
 	report.verdict == Stranded({ rule: "the caller can always still finish", trace: [Cancel, Lose] }) and report.blamed == ["the caller can always still finish", "the caller can always be active again"]
+}
+
+# ---------------------------------------------------------------------------
+# Sleep-set POR validation (`check_independence` and inline spot-checking)
+# ---------------------------------------------------------------------------
+
+PairState : { a : Bool, b : Bool, order_flag : Bool }
+
+PairEvent : [DoA, DoB]
+
+commuting_pair : Model.Machine(PairState, PairEvent)
+commuting_pair = {
+	init: { a: Bool.False, b: Bool.False, order_flag: Bool.False },
+	enabled: |state| {
+		var $evs = []
+		if !state.a {
+			$evs = $evs.append(DoA)
+		}
+		if !state.b {
+			$evs = $evs.append(DoB)
+		}
+		$evs
+	},
+	step: |state, event| match event {
+		DoA => { ..state, a: Bool.True }
+		DoB => { ..state, b: Bool.True }
+	},
+	rules: [Model.always("no order bug", |state| !state.order_flag)],
+}
+
+## `check_independence` accepts a genuinely independent predicate and reports Exhausted.
+expect Model.check_independence(
+	commuting_pair,
+	{
+		depth: 10,
+		key: |state| state,
+		independent: |first, second| first != second,
+	},
+) == Valid({ states: 4, pairs_checked: 1, extent: Exhausted })
+
+## `check_independence` reports Bounded when stopped by `depth` or `max_states`.
+expect {
+	by_depth = Model.check_independence(
+		commuting_pair,
+		{
+			depth: 0,
+			key: |state| state,
+			independent: |first, second| first != second,
+		},
+	)
+	by_states = Model.check_independence(
+		commuting_pair,
+		{
+			depth: 10,
+			key: |state| state,
+			independent: |first, second| first != second,
+			max_states: 2,
+		},
+	)
+	by_depth == Valid({ states: 1, pairs_checked: 0, extent: Bounded })
+		and by_states == Valid({ states: 3, pairs_checked: 1, extent: Bounded })
+}
+
+## `check_independence` rejects a reflexive independence predicate (`indep(a, a) == True`).
+expect Model.check_independence(
+	commuting_pair,
+	{
+		depth: 10,
+		key: |state| state,
+		independent: |_, _| Bool.True,
+	},
+) == Unsound({ kind: Reflexive, trace: [], first: DoA, second: DoA })
+
+## `check_independence` rejects an asymmetric independence predicate.
+expect Model.check_independence(
+	commuting_pair,
+	{
+		depth: 10,
+		key: |state| state,
+		independent: |first, second| first == DoA and second == DoB,
+	},
+) == Unsound({ kind: Asymmetric, trace: [], first: DoA, second: DoB })
+
+## `check_independence` rejects a predicate when taking `first` disables `second` (or vice versa).
+expect {
+	first_disables = {
+		..commuting_pair,
+		enabled: |state| if state.a {
+			[]
+		} else if state.b {
+			[DoA]
+		} else {
+			[DoA, DoB]
+		},
+	}
+	second_disables = {
+		..commuting_pair,
+		enabled: |state| if state.b {
+			[]
+		} else if state.a {
+			[DoB]
+		} else {
+			[DoA, DoB]
+		},
+	}
+	r1 = Model.check_independence(first_disables, { depth: 10, key: |state| state, independent: |first, second| first != second })
+	r2 = Model.check_independence(second_disables, { depth: 10, key: |state| state, independent: |first, second| first != second })
+	r1 == Unsound({ kind: DisablesPeer, trace: [], first: DoA, second: DoB })
+		and r2 == Unsound({ kind: DisablesPeer, trace: [], first: DoB, second: DoA })
+}
+
+## `check_independence` rejects a predicate when enabled events do not commute under `key`.
+expect {
+	order_sensitive = {
+		..commuting_pair,
+		step: |state, event| match event {
+			DoA => { ..state, a: Bool.True }
+			DoB => { ..state, b: Bool.True, order_flag: state.a }
+		},
+	}
+	Model.check_independence(
+		order_sensitive,
+		{
+			depth: 10,
+			key: |state| state,
+			independent: |first, second| first != second,
+		},
+	) == Unsound({ kind: NonCommuting, trace: [], first: DoA, second: DoB })
+}
+
+## `check_independence` finds a non-empty shortest trace to a deeper state where commutativity breaks.
+expect {
+	deep_break : Model.Machine(U64, [Step, Left, Right])
+	deep_break = {
+		init: 0,
+		enabled: |n| if n < 2 {
+			[Step]
+		} else if n == 2 {
+			[Left, Right]
+		} else if n == 10 {
+			[Right]
+		} else if n == 20 {
+			[Left]
+		} else {
+			[]
+		},
+		step: |n, event| match (n, event) {
+			(0, Step) => 1
+			(1, Step) => 2
+			(2, Left) => 10
+			(2, Right) => 20
+			(10, Right) => 100
+			(20, Left) => 200
+			_ => n
+		},
+		rules: [],
+	}
+	Model.check_independence(
+		deep_break,
+		{
+			depth: 10,
+			key: |n| n,
+			independent: |first, second| (first == Left and second == Right) or (first == Right and second == Left),
+		},
+	) == Unsound({ kind: NonCommuting, trace: [Step, Step], first: Left, second: Right })
+}
+
+## Inline POR spot-checking fails loudly with `PorUnsound` instead of silently pruning a bug.
+expect {
+	order_sensitive = {
+		..commuting_pair,
+		step: |state, event| match event {
+			DoA => { ..state, a: Bool.True }
+			DoB => { ..state, b: Bool.True, order_flag: state.a }
+		},
+	}
+	report = Model.explore(
+		order_sensitive,
+		{
+			depth: 10,
+			key: |state| state,
+			independent: Independent(|first, second| first != second),
+		},
+	)
+	report.verdict == PorUnsound({ kind: NonCommuting, trace: [], first: DoA, second: DoB })
+		and Str.starts_with(Model.explain(report), "PorUnsound: the `independent` predicate marked an enabled pair independent even though the resulting states or keys do not commute after a trace of length 0.")
+}
+
+## Inline POR spot-checking catches Reflexive, Asymmetric, and DisablesPeer predicates during `explore`.
+expect {
+	refl = Model.explore(commuting_pair, { depth: 10, key: |state| state, independent: Independent(|_, _| Bool.True) })
+	asym = Model.explore(commuting_pair, { depth: 10, key: |state| state, independent: Independent(|first, second| first == DoA and second == DoB) })
+	disables = Model.explore(
+		{
+			..commuting_pair,
+			enabled: |state| if state.a {
+				[]
+			} else if state.b {
+				[DoA]
+			} else {
+				[DoA, DoB]
+			},
+		},
+		{ depth: 10, key: |state| state, independent: Independent(|first, second| first != second) },
+	)
+	refl.verdict == PorUnsound({ kind: Reflexive, trace: [], first: DoA, second: DoA })
+		and asym.verdict == PorUnsound({ kind: Asymmetric, trace: [], first: DoA, second: DoB })
+		and disables.verdict == PorUnsound({ kind: DisablesPeer, trace: [], first: DoA, second: DoB })
+}
+
+## Inline POR spot-checking samples 1-in-64 nodes after the first 64 expanded nodes (node index 64).
+expect {
+	late_break : Model.Machine(U64, [Next, BranchA, BranchB])
+	late_break = {
+		init: 0,
+		enabled: |n| if n < 64 {
+			[Next]
+		} else if n == 64 {
+			[BranchA, BranchB]
+		} else if n == 100 {
+			[BranchB]
+		} else if n == 200 {
+			[BranchA]
+		} else {
+			[]
+		},
+		step: |n, event| match (n, event) {
+			(64, BranchA) => 100
+			(64, BranchB) => 200
+			(100, BranchB) => 300
+			(200, BranchA) => 400
+			(_, Next) => n + 1
+			_ => n
+		},
+		rules: [],
+	}
+	report = Model.explore(
+		late_break,
+		{
+			depth: 70,
+			key: |n| n,
+			independent: Independent(|first, second| (first == BranchA and second == BranchB) or (first == BranchB and second == BranchA)),
+		},
+	)
+	match report.verdict {
+		PorUnsound({ kind: NonCommuting, trace, first: BranchA, second: BranchB }) => trace.len() == 64
+		_ => Bool.False
+	}
+}
+
+## Inline POR spot-checking catches non-commuting pairs even when one event is already in `cur_sleep`.
+expect {
+	slept_pair : Model.Machine([S0, SA, SB, SAB, SBC, SABC, SBCA], [EvA, EvB, EvC])
+	slept_pair = {
+		init: S0,
+		enabled: |state| match state {
+			S0 => [EvA, EvB]
+			SA => [EvB]
+			SB => [EvA, EvC]
+			SAB => [EvC]
+			SBC => [EvA]
+			SABC | SBCA => []
+		},
+		step: |state, event| match (state, event) {
+			(S0, EvA) => SA
+			(S0, EvB) => SB
+			(SA, EvB) => SAB
+			(SB, EvA) => SAB
+			(SB, EvC) => SBC
+			(SAB, EvC) => SABC
+			(SBC, EvA) => SBCA
+			_ => state
+		},
+		rules: [],
+	}
+	indep = |first, second|
+		(first == EvA and (second == EvB or second == EvC))
+			or (second == EvA and (first == EvB or first == EvC))
+	report = Model.explore(slept_pair, { depth: 10, key: |state| state, independent: Independent(indep) })
+	report.verdict == PorUnsound({ kind: NonCommuting, trace: [EvB], first: EvA, second: EvC })
+}
+
+## `explore_exact_target` constructs a `ModelExplore` suite target for full-state models.
+expect {
+	exact_target = Model.explore_exact_target({
+		name: "exact-counter",
+		machine: documented,
+		depth: 10,
+		show_state: |n| n.to_str(),
+		show_event: |event| Str.inspect(event),
+	})
+	exact_target.name() == "exact-counter"
 }

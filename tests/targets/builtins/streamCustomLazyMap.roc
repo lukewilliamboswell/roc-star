@@ -24,9 +24,9 @@ wrap = |stream, layers, effectful|
 	if layers == 0 {
 		stream
 	} else if effectful {
-		wrap(Stream.map(stream, |s| Str.concat(s, "!")), layers - 1, !effectful)
+		wrap(Stream.map(stream, |s| "${s}!"), layers - 1, !effectful)
 	} else {
-		wrap(Stream.map(stream, |s| Str.concat(s, "?")), layers - 1, !effectful)
+		wrap(Stream.map(stream, |s| "${s}?"), layers - 1, !effectful)
 	}
 
 suffix : U8, Bool -> Str
@@ -34,9 +34,9 @@ suffix = |layers, effectful|
 	if layers == 0 {
 		""
 	} else if effectful {
-		Str.concat("!", suffix(layers - 1, !effectful))
+		"!${suffix(layers - 1, !effectful)}"
 	} else {
-		Str.concat("?", suffix(layers - 1, !effectful))
+		"?${suffix(layers - 1, !effectful)}"
 	}
 
 test! : Case => Fuzz.Outcome
@@ -48,14 +48,14 @@ test! = |{ items, layers, pulls, known }| {
 		crash "len_if_known changed the probe hint"
 	}
 	_ = wrap(probe, layers, known)
-	_ = Stream.map(probe, |s| Str.concat(s, "#"))
+	_ = Stream.map(probe, |s| "${s}#")
 
 	hint = if (known) Ok(items.len()) else Err(Unknown)
 	indexed = Stream.custom(
 		0,
 		hint,
 		|index| match items.get(index) {
-			Ok(value) => Ok((Str.concat("${index.to_str()}:", value), index + 1))
+			Ok(value) => Ok(("${index.to_str()}:${value}", index + 1))
 			Err(_) => Err(NoMore)
 		},
 	)
@@ -72,7 +72,7 @@ test! = |{ items, layers, pulls, known }| {
 		match Stream.next!($rest) {
 			One({ item, rest }) => {
 				expected = match items.get($pulled) {
-					Ok(value) => Str.concat(Str.concat("${$pulled.to_str()}:", value), tail)
+					Ok(value) => "${$pulled.to_str()}:${value}${tail}"
 					Err(_) => {
 						crash "mapped stream produced more items than the source"
 					}
@@ -102,5 +102,5 @@ target = Fuzz.target_with!({
 	name: "streamCustomLazyMap",
 	generator: case_gen,
 	test!,
-	show: |c| Str.inspect(c),
+	show: Str.inspect,
 })

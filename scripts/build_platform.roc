@@ -4,7 +4,7 @@ app [main!] {
 	arg_path: "https://github.com/roc-lang/path/releases/download/4.0.0/7YfABZPwJAXtLBY2vm8FqMyGAtNxncCJ65HdNKHFGNnE.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	deflate: "https://github.com/lukewilliamboswell/roc-deflate/releases/download/0.6.0-rc2/CQoQh2ycoMgMbrkSnQJdsEhWjp67fYrT7hWwgQXynEBy.tar.zst",
-	roc: "nightly-2026-11-27-f79ae91",
+	roc: "0.1.0",
 	tar: "https://github.com/lukewilliamboswell/roc-tar/releases/download/0.0.3-rc1/8egXmMy7h6TTkRzUmxWygp2GnPe4mBSNGy5Q2ZZYkppu.tar.zst",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 	zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc6/CxK9QaRb2VBQn2hKHAmSQ1zFYW2AGNC6XLuDXeHDamZY.tar.zst",
@@ -240,8 +240,14 @@ build_libraries! = |root, zig, ar, source, work, spec| {
 	if Path.exists!(identity)? {
 		Path.delete!(identity)?
 	}
-	build_libfuzzer!(root, zig, ar, source, Path.join(directory, "libfuzzer.a"), work, spec)?
-	copy_zig_runtime!(root, zig, ar, directory, work, spec)
+	libfuzzer_name = if (spec.target == Project.Target.X64Mingw) "libfuzzer.lib" else "libfuzzer.a"
+	build_libfuzzer!(root, zig, ar, source, Path.join(directory, libfuzzer_name), work, spec)?
+	copy_zig_runtime!(zig, ar, directory, work, spec)?
+	if spec.target == Project.Target.X64Mingw {
+		build_windows_import_stubs!(zig, directory, work)
+	} else {
+		Ok({})
+	}
 }
 
 build_libfuzzer! : Path, Script.Command, Cmd.Command, Path, Path, Path, Project.TargetSpec => Try({}, _)
@@ -258,14 +264,14 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 	var $index = 0
 	for cpp in cpps {
 		object = Path.join(object_dir, "fuzzer-${$index.to_str()}.o")
-		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-fPIC", "-w", "-c", Path.to_os_str(cpp), "-o", Path.to_os_str(object)]))?
+		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(cpp), "-o", Path.to_os_str(object)]))?
 		$objects = $objects.append(object)
 		$index = $index + 1
 	}
 	all_objects = if spec.target == Project.Target.Arm64Mac {
 		adapter = Path.join(Path.join(root, "src"), "macos_fuzzer_ext_functions.cpp")
 		object = Path.join(object_dir, "macos_fuzzer_ext_functions.o")
-		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-I", Path.to_os_str(source), "-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-fPIC", "-w", "-c", Path.to_os_str(adapter), "-o", Path.to_os_str(object)]))?
+		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-I", Path.to_os_str(source), "-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(adapter), "-o", Path.to_os_str(object)]))?
 		$objects.append(object)
 	} else {
 		$objects
@@ -277,14 +283,18 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 }
 
 ## Every library is byte-reproducible: the same sources, Zig release and flags
-## give the same bytes on any machine, in any directory, at any time. Three
-## things would otherwise leak the build's surroundings into the output.
+## give the same bytes on any machine, in any directory, at any time.
+## Keep the build's surroundings out of the output:
 ##
 ## * Debug information records the absolute paths of Zig's installation, its
 ##   cache and the working directory, so nothing is compiled with it: `-g0` for
-##   C and C++ and `-s` for the link that makes Zig build its runtimes. The
+##   C and C++ and `-fstrip` for the runtime probe. The
 ##   host keeps its symbols and is built in a fixed directory instead; see
 ##   `build_host!`.
+## * Even with `-g0`, Clang writes Zig's random temporary object path into
+##   the COFF CodeView S_OBJNAME record. Clear it with `-object-file-name=`.
+## * Zig worker IDs affect private ELF and COFF symbols. Build the runtimes
+##   with one worker in a separate cache (see `copy_zig_runtime!`).
 ## * Zig names an archive member after its cache path, which holds a hash of
 ##   those same directories and, for the host, a random one. `flatten_archive!`
 ##   renames members to their file names.
@@ -293,25 +303,103 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 ## Zig also runs with a sealed environment; see `main!`.
 archive_flags = "rcsD"
 
-## The macOS target is compiled against the headers Zig bundles, on any host.
-## The build reads no installed Apple SDK. `src/macos_compat` supplies the one
-## header libFuzzer includes that Zig does not carry.
+## Target-specific C/C++ flags. The macOS target uses the headers Zig bundles
+## plus `src/macos_compat` (no Apple SDK). Windows `x64mingw` uses `-mcpu=baseline`
+## without ELF `-fPIC`.
 cxx_target_args : Path, Project.TargetSpec -> List(OsStr)
-cxx_target_args = |root, spec|
-	if spec.target == Project.Target.Arm64Mac {
-		["-isystem", Path.to_os_str(Path.join(root, "src/macos_compat"))]
-	} else {
-		[]
+cxx_target_args = |root, spec| match spec.target {
+	Arm64Mac => ["-isystem", Path.to_os_str(Path.join(root, "src/macos_compat")), "-fPIC"]
+	X64Musl => ["-fPIC"]
+	X64Mingw => ["-mcpu=baseline", "-object-file-name="]
+}
+
+windows_stub_dlls : List(Str)
+windows_stub_dlls = ["advapi32", "bcrypt", "kernel32", "ntdll", "psapi", "shell32", "user32", "ws2_32"]
+
+windows_stub_libs : List(Str)
+windows_stub_libs = windows_stub_dlls.map(|name| "${name}.lib")
+
+## Generate COFF DLL import stubs for the Windows system DLLs from Zig's
+## bundled MinGW-w64 definitions via `zig dlltool`.
+build_windows_import_stubs! : Script.Command, Path, Path => Try({}, _)
+build_windows_import_stubs! = |zig, directory, work| {
+	mingw = Path.join(Path.join(zig_lib_dir!(zig, work)?, "libc"), "mingw")
+	common = Path.join(mingw, "lib-common")
+	def_include = Path.join(mingw, "def-include")
+	stub_work = Path.join(work, "x64mingw-dll-stubs")
+	Path.create_all!(stub_work)?
+	for dll in windows_stub_dlls {
+		def_out = Path.join(stub_work, "${dll}.def")
+		def_in = Path.join(common, "${dll}.def.in")
+		def_plain = Path.join(common, "${dll}.def")
+		raw_def = if Path.is_file!(def_in)? {
+			zig.run!(["cc", "-target", "x86_64-windows-gnu", "-E", "-P", "-w", "-xc", "-D__x86_64__", "-I", Path.to_os_str(def_include), Path.to_os_str(def_in), "-o", Path.to_os_str(def_out)])?
+			Path.read_utf8!(def_out)?
+		} else if Path.is_file!(def_plain)? {
+			Path.read_utf8!(def_plain)?
+		} else {
+			return Err(MissingMinGwDefinition(dll))
+		}
+		Path.write_utf8!(def_out, strip_stdcall_suffixes(raw_def))?
+		lib_out = Path.join(directory, "${dll}.lib")
+		if Path.exists!(lib_out)? {
+			Path.delete!(lib_out)?
+		}
+		zig.run!(["dlltool", "-m", "i386:x86-64", "-d", Path.to_os_str(def_out), "-l", Path.to_os_str(lib_out)])?
 	}
+	Ok({})
+}
+
+## Strip 32-bit x86 stdcall `@N` suffixes from shared MinGW `.def` lines while
+## preserving space-separated ordinal exports (such as `ord_1000 @1000`).
+strip_stdcall_suffixes : Str -> Str
+strip_stdcall_suffixes = |text| {
+	bytes = text.to_utf8()
+	len = bytes.len()
+	var $out = []
+	var $i = 0
+	while $i < len {
+		byte = bytes.get($i) ?? 0
+		prev = if ($i > 0) (bytes.get($i - 1) ?? 0) else 0
+		is_attached_at = byte == '@' and $i > 0 and prev != ' ' and prev != '\t' and prev != '\n' and prev != '\r'
+		if is_attached_at {
+			var $j = $i + 1
+			while $j < len {
+				next = bytes.get($j) ?? 0
+				if next >= '0' and next <= '9' {
+					$j = $j + 1
+				} else {
+					break
+				}
+			}
+			after = if ($j < len) (bytes.get($j) ?? 0) else '\n'
+			ends_token = after == ' ' or after == '\t' or after == '\r' or after == '\n' or after == ';' or after == '='
+			if $j > $i + 1 and ends_token {
+				$i = $j
+			} else {
+				$out = $out.append(byte)
+				$i = $i + 1
+			}
+		} else {
+			$out = $out.append(byte)
+			$i = $i + 1
+		}
+	}
+	Str.from_utf8_lossy($out)
+}
+
+## strip_stdcall_suffixes removes x86 @N suffixes while keeping ordinal exports.
+expect strip_stdcall_suffixes("WSAPoll@12\nord_1000 @1000\nrecv@16\n") == "WSAPoll\nord_1000 @1000\nrecv\n"
 
 ## Rewrite an archive so that each member is named by its file name alone, in
 ## the original order. Members that share a file name keep it with a counter,
-## as `clone.2.o`; musl's `libc.a` has two `clone.o`.
+## as `clone.2.o`; musl's `libc.a` has two `clone.o`, and `libmingw32.lib` has
+## duplicate `.obj` members.
 flatten_archive! : Cmd.Command, Path, Path, Str => Try({}, _)
 flatten_archive! = |ar, archive, work, label| {
 	listed = Str.from_utf8_lossy(Script.run_capture!(ar, ["t", Path.to_os_str(archive)], work, [])?)
-	members = Str.split_on(listed, "\n").keep_if(|member| !member.is_empty())
-	if !members.any(|member| member.contains("/")) {
+	members = Str.split_on(listed, "\n").map(Script.trim).keep_if(|member| !member.is_empty())
+	if !members.any(|member| member.contains("/") or member.contains("\\")) {
 		return Ok({})
 	}
 	extracted = Path.join(work, "${label}-members")
@@ -320,11 +408,18 @@ flatten_archive! = |ar, archive, work, label| {
 	var $seen = []
 	var $flat = []
 	for member in members {
-		base = Str.split_on(member, "/").last().map_err(|_| EmptyArchiveMember(Path.display(archive)))?
+		normalized = Str.replace_each(member, "\\", "/")
+		base = Str.split_on(normalized, "/").last().map_err(|_| EmptyArchiveMember(Path.display(archive)))?
 		# `P` matches the full member name, which is what tells duplicates apart.
 		_ = Script.run_capture!(ar, ["xP", Path.to_os_str(archive), OsStr.from_str(member)], extracted, [])?
 		earlier = $seen.keep_if(|name| name == base).len()
-		name = if (earlier == 0) base else Str.replace_each(base, ".o", ".${(earlier + 1).to_str()}.o")
+		name = if earlier == 0 {
+			base
+		} else if Script.ends_with(base, ".obj") {
+			Str.replace_each(base, ".obj", ".${(earlier + 1).to_str()}.obj")
+		} else {
+			Str.replace_each(base, ".o", ".${(earlier + 1).to_str()}.o")
+		}
 		$seen = $seen.append(base)
 		Path.rename!(Path.join(extracted, base), Path.join(renamed, name))?
 		$flat = $flat.append(Path.join(renamed, name))
@@ -333,26 +428,49 @@ flatten_archive! = |ar, archive, work, label| {
 	ar.args([archive_flags, Path.to_os_str(archive)].concat($flat.map(Path.to_os_str))).call!()
 }
 
-copy_zig_runtime! : Path, Script.Command, Cmd.Command, Path, Path, Project.TargetSpec => Try({}, _)
-copy_zig_runtime! = |root, zig, ar, directory, work, spec| {
+copy_zig_runtime! : Script.Command, Cmd.Command, Path, Path, Project.TargetSpec => Try({}, _)
+copy_zig_runtime! = |zig, ar, directory, work, spec| {
 	probe = Path.join(work, "${Project.Target.name(spec.target)}-runtime_probe.cpp")
-	Path.write_utf8!(probe, "int main() { return 0; }\n")?
+	probe_src = if spec.target == Project.Target.X64Mingw {
+		"#include <iostream>\n#include <stdexcept>\nint main() { try { throw 42; } catch (int n) { return n == 42 ? 0 : 1; } }\n"
+	} else {
+		"int main() { return 0; }\n"
+	}
+	Path.write_utf8!(probe, probe_src)?
 	executable = Path.join(work, "${Project.Target.name(spec.target)}-runtime_probe")
-	args = ["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-s", "-v", "-fPIC", Path.to_os_str(probe)])
-	# Static PIE selects musl's self-relocating startup and PIC runtimes.
-	final_args = if (spec.target == Project.Target.X64Musl) args.concat(["-static", "-pie"]) else args
-	output = capture_combined!(zig.cmd(final_args.concat(["-o", Path.to_os_str(executable)])))?
-	wanted = spec.input_names.keep_if(|name| name != "libhost.a" and name != "libfuzzer.a")
+	# Parallel builds of Zig 0.17.1 assign worker-dependent __anon_ names
+	# in zigc and compiler_rt. Use build-exe for -j1 and a separate cache
+	# because the runtime cache key omits the worker count.
+	flags = match spec.target {
+		# Static PIE selects musl's self-relocating startup and PIC runtimes.
+		X64Musl => ["-fPIC", "-static", "-fPIE"]
+		Arm64Mac => ["-fPIC"]
+		X64Mingw => ["-mcpu=baseline"]
+	}
+	args = ["build-exe", "-j1", "-target", OsStr.from_str(spec.zig_target)].concat(flags).concat([
+		"-O",
+		"ReleaseFast",
+		"-fstrip",
+		"--verbose-link",
+		Path.to_os_str(probe),
+		"-lc++",
+		"-lc",
+		"--global-cache-dir",
+		".test-cache/zig-runtime-j1",
+		OsStr.from_str("-femit-bin=${Path.display(executable)}"),
+	])
+	output = capture_combined!(zig.cmd(args))?
+	wanted = spec.input_names.keep_if(|name| name != "libhost.a" and name != "host.lib" and name != "libfuzzer.a" and name != "libfuzzer.lib" and !(spec.target == Project.Target.X64Mingw and windows_stub_libs.contains(name)))
 	var $found = []
 	for token in Str.split_on(output, " ") {
 		clean = Script.trim(token)
-		match wanted.find_first(|name| Script.ends_with(clean, "/${name}")) {
+		match wanted.find_first(|name| Script.ends_with(clean, "/${name}") or Script.ends_with(clean, "\\${name}")) {
 			Ok(name) if !$found.contains(name) => {
 				path = Path.utf8(clean)
 				if Path.is_file!(path)? {
 					copied = Path.join(directory, name)
 					Path.copy!(path, copied)?
-					if Script.ends_with(name, ".a") {
+					if Script.ends_with(name, ".a") or Script.ends_with(name, ".lib") {
 						flatten_archive!(ar, copied, work, "${Project.Target.name(spec.target)}-${name}")?
 					}
 					$found = $found.append(name)
@@ -393,7 +511,8 @@ build_host! : Path, Script.Command, Cmd.Command, Path, Project.TargetSpec => Try
 build_host! = |root, zig, ar, work, spec| {
 	directory = Project.Target.dir(spec.target, root)
 	Path.create_all!(directory)?
-	host = Path.join(directory, "libhost.a")
+	host_name = if (spec.target == Project.Target.X64Mingw) "host.lib" else "libhost.a"
+	host = Path.join(directory, host_name)
 	fixed = Path.utf8(host_build_dir)
 	if Path.exists!(fixed)? {
 		Path.delete_all!(fixed)?
@@ -401,19 +520,26 @@ build_host! = |root, zig, ar, work, spec| {
 	Path.create_all!(fixed)?
 	Path.copy_dir!(Path.join(root, "src"), Path.join(fixed, "src"))?
 	Path.copy_dir!(zig_lib_dir!(zig, work)?, Path.join(fixed, "zig-lib"))?
-	raw = Path.join(fixed, "libhost.a")
+	raw = Path.join(fixed, host_name)
+	target_flags = if (spec.target == Project.Target.X64Mingw) ["-mcpu=baseline"] else ["-fPIC"]
 	# Run in the fixed directory: the debug information records the
-	# working directory too.
-	_ = zig.capture!(["build-lib", "src/main.zig", "-target", OsStr.from_str(spec.zig_target)].concat(["-O", "ReleaseFast", "-fPIC", "-fno-strip", OsStr.from_str("-femit-bin=${Path.display(raw)}"), "-fcompiler-rt", "-lc", "--zig-lib-dir", OsStr.from_str("${host_build_dir}/zig-lib"), "--cache-dir", OsStr.from_str("${host_build_dir}/cache"), "--global-cache-dir", OsStr.from_str("${host_build_dir}/global-cache")]), fixed, [])?
+	# working directory too. Use one worker here as well as in the runtime
+	# probe because -fcompiler-rt adds its own copy of compiler_rt to the host.
+	_ = zig.capture!(["build-lib", "-j1", "src/main.zig", "-target", OsStr.from_str(spec.zig_target)].concat(target_flags).concat(["-O", "ReleaseFast", "-fno-strip", OsStr.from_str("-femit-bin=${Path.display(raw)}"), "-fcompiler-rt", "-lc", "--zig-lib-dir", OsStr.from_str("${host_build_dir}/zig-lib"), "--cache-dir", OsStr.from_str("${host_build_dir}/cache"), "--global-cache-dir", OsStr.from_str("${host_build_dir}/global-cache")]), fixed, [])?
 	sqlite = Path.join(fixed, "report_sqlite.o")
-	_ = zig.capture!(["cc", "-target", OsStr.from_str(spec.zig_target), "-O2", "-g0", "-fPIC", "-c", "src/sqlite/report_sqlite.c", "-o", Path.to_os_str(sqlite)], fixed, [])?
+	_ = zig.capture!(["cc", "-target", OsStr.from_str(spec.zig_target)].concat(target_flags).concat(["-O2", "-g0", "-c", "src/sqlite/report_sqlite.c", "-o", Path.to_os_str(sqlite)]), fixed, [])?
 	ar.args([archive_flags, Path.to_os_str(raw), Path.to_os_str(sqlite)]).call!()?
 	if spec.target == Project.Target.Arm64Mac {
 		stack = Path.join(work, "macos_sancov.o")
-		zig.run!(["cc", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-g0", "-fPIC", "-c", Path.to_os_str(Path.join(Path.join(root, "src"), "macos_sancov.c")), "-o", Path.to_os_str(stack)]))?
+		zig.run!(["cc", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-g0", "-c", Path.to_os_str(Path.join(Path.join(root, "src"), "macos_sancov.c")), "-o", Path.to_os_str(stack)]))?
 		ar.args([archive_flags, Path.to_os_str(raw), Path.to_os_str(stack)]).call!()?
 	}
-	flatten_archive!(ar, raw, work, "${Project.Target.name(spec.target)}-libhost.a")?
+	if spec.target == Project.Target.X64Mingw {
+		windows_obj = Path.join(fixed, "windows.o")
+		_ = zig.capture!(["cc", "-target", OsStr.from_str(spec.zig_target), "-mcpu=baseline", "-fms-extensions", "-O2", "-g0", "-c", "src/windows.c", "-o", Path.to_os_str(windows_obj)], fixed, [])?
+		ar.args([archive_flags, Path.to_os_str(raw), Path.to_os_str(windows_obj)]).call!()?
+	}
+	flatten_archive!(ar, raw, work, "${Project.Target.name(spec.target)}-${host_name}")?
 	strip_debug_sections!(ar, raw, work)?
 	if Path.exists!(host)? {
 		Path.delete!(host)?
@@ -441,7 +567,7 @@ strip_debug_sections! = |ar, archive, work| {
 	}
 	Path.create_all!(members_dir)?
 	listed = Str.from_utf8_lossy(Script.run_capture!(ar, ["t", Path.to_os_str(archive)], work, [])?)
-	members = Str.split_on(listed, "\n").keep_if(|member| !member.is_empty())
+	members = Str.split_on(listed, "\n").map(Script.trim).keep_if(|member| !member.is_empty())
 	_ = Script.run_capture!(ar, ["x", Path.to_os_str(archive)], members_dir, [])?
 	for member in members {
 		object = Path.join(members_dir, member)

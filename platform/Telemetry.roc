@@ -22,33 +22,29 @@ Telemetry := [].{
 	## SQLite's INTEGER is signed. Preserve full unsigned ranges as exact decimal
 	## strings when SQLite cannot represent them as integers.
 	unsigned : U64 -> Str
-	unsigned = |value| if value > 9_223_372_036_854_775_807 {
-		string(value.to_str())
-	} else {
-		value.to_str()
-	}
+	unsigned = |value| if (value > 9_223_372_036_854_775_807) string(value.to_str()) else value.to_str()
 
 	string : Str -> Str
 	string = |value| {
-		var $encoded = List.with_capacity(Str.count_utf8_bytes(value) + 2).append(34)
+		var $encoded = List.with_capacity(value.count_utf8_bytes() + 2).append('"')
 		for byte in value.to_utf8() {
-			$encoded = if byte == 34 or byte == 92 {
-				$encoded.append(92).append(byte)
+			$encoded = if byte == '"' or byte == '\\' {
+				$encoded.append('\\').append(byte)
 			} else if byte < 32 {
-				$encoded.concat([92, 117, 48, 48, hex(byte // 16), hex(byte % 16)])
+				$encoded.concat(['\\', 'u', '0', '0', hex(byte // 16), hex(byte % 16)])
 			} else {
 				$encoded.append(byte)
 			}
 		}
-		Str.from_utf8_lossy($encoded.append(34))
+		match Str.from_utf8($encoded.append('"')) {
+			Ok(escaped) => escaped
+			Err(_) => crash "Telemetry.string: escaped UTF-8 was invalid"
+		}
 	}
 }
 
 hex : U8 -> U8
-hex = |digit| if digit < 10 {
-	digit + 48
-} else {
-	digit + 87
-}
+hex = |digit| if (digit < 10) digit + '0' else digit - 10 + 'a'
 
+## JSON string escaping encodes quotes, backslashes, and control bytes while preserving UTF-8.
 expect Telemetry.string("a\n\"\\é") == "\"a\\u000a\\\"\\\\é\""

@@ -37,7 +37,7 @@ import Target
 ## building is still measured running. The runner holds the input and the
 ## result of `run` until the measurement has stopped and releases them after
 ## it, so releasing them is not counted, and the work that produces the
-## result cannot be optimised away. Because the runner holds the input, `run`
+## result cannot be optimized away. Because the runner holds the input, `run`
 ## shares it, and a `run` that updates its input in place copies it first:
 ## use [`in_place`](#Bench.in_place) when updating the input is the
 ## operation.
@@ -198,7 +198,7 @@ Bench := [].{
 		Target.new_bench({
 			name: config.name,
 			kind: Scenario,
-			run!: |_| shared!(setup!(), Case, run!),
+			run!: |_encoded| shared!(setup!(), Case, run!),
 			plan: || { cases: [], max_growth: Unlimited, measure: Case },
 		})
 	}
@@ -251,7 +251,7 @@ Bench := [].{
 		# Built as an application's scenario is, and passed through the
 		# runner so the compiler cannot inline what it calls: the floor is
 		# what a workload's own region costs around an identity `run`.
-		empty = Box.unbox(Bench.input!(Box.box(Bench.scenario({ name: "empty", setup: || empty_input, run: |value| unchanged(value) }))))
+		empty = Box.unbox(Bench.input!(Box.box(Bench.scenario({ name: "empty", setup: || empty_input, run: |value| value }))))
 		empty.run!([])
 	}
 }
@@ -260,9 +260,6 @@ Bench := [].{
 # includes what sharing an input with `run` costs.
 empty_input : List(U8)
 empty_input = [1, 2, 3]
-
-unchanged : List(U8) -> List(U8)
-unchanged = |value| value
 
 kind_of : Bench.Measure(a, b) -> [Case, Input, Output]
 kind_of = |measure| match measure {
@@ -278,9 +275,9 @@ cases = |name, declared, max_growth, measure, case!| Target.new_bench({
 	kind: Workload,
 	run!: |encoded| match Binary.decode(encoded) {
 		Ok(case) => case!(case)
-		Err(_) => crash "the runner passed a case this workload cannot decode"
+		Err(_) => crash "Bench.cases: the runner passed a case this workload cannot decode"
 	},
-	plan: || { cases: declared.map(|c| Binary.encode(c)), max_growth, measure },
+	plan: || { cases: declared.map(Binary.encode), max_growth, measure },
 })
 
 report! : x, (x -> List(U8)) => {}
@@ -298,14 +295,14 @@ shared! = |input, measure, run!| {
 	value = Box.unbox(held)
 	match measure {
 		Input(size) => report!(value, size)
-		_ => {}
+		Case | Output(_) => {}
 	}
 	Bench.start!()
 	result = run!(value)
 	Bench.stop!()
 	match measure {
 		Output(size) => report!(result, size)
-		_ => {}
+		Case | Input(_) => {}
 	}
 	_ = Bench.done!(Box.box({ input: held, result }))
 	0
@@ -318,14 +315,14 @@ owned! = |input, measure, update!| {
 	value = Box.unbox(Bench.input!(Box.box(input)))
 	match measure {
 		Input(size) => report!(value, size)
-		_ => {}
+		Case | Output(_) => {}
 	}
 	Bench.start!()
 	result = update!(value)
 	Bench.stop!()
 	match measure {
 		Output(size) => report!(result, size)
-		_ => {}
+		Case | Input(_) => {}
 	}
 	_ = Bench.done!(Box.box(result))
 	0

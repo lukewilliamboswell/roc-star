@@ -9,6 +9,9 @@ Version := [].{
 	## in a package URL.
 	dry_run = "0.0.1-dryrun"
 
+	## Existing release archives can name a dated nightly.
+	compiler = |value| semantic(value) or nightly(value)
+
 	nightly = |value|
 		match Str.split_on(value, "-") {
 			["nightly", year, month, day, revision] =>
@@ -28,5 +31,14 @@ nonempty_digits = |value| !value.is_empty() and value.to_utf8().all(|byte| byte 
 
 lower_hex_digit = |byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')
 
+## Version.semantic rejects two-part version strings.
 expect !Version.semantic("1.2")
+
+## Version.nightly rejects non-dated nightly identifiers.
 expect !Version.nightly("nightly-main")
+
+## Release metadata accepts both numbered releases and dated nightlies.
+expect Version.compiler("0.1.0") and Version.compiler("nightly-2026-10-09-258ab27")
+
+## A partial version or a moving alias cannot identify a compiler.
+expect !Version.compiler("0.1") and !Version.compiler("latest")

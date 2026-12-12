@@ -3,6 +3,7 @@
 //! join coverage with the line table, fit cost scaling, and emit JSON.
 
 const std = @import("std");
+const native = @import("../native.zig");
 const capture = @import("capture.zig");
 const symbols = @import("symbols.zig");
 
@@ -888,7 +889,7 @@ fn joinDisplay(arena: std.mem.Allocator, dir: []const u8, name: []const u8) ![]c
 
 fn readSource(arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
     const path_z = arena.dupeSentinel(u8, path, 0) catch return null;
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return null;
+    const file = native.fopen(path_z.ptr, "rb") orelse return null;
     defer _ = std.c.fclose(file);
     var bytes: std.ArrayList(u8) = .empty;
     var chunk: [16384]u8 = undefined;

@@ -11,10 +11,10 @@ app [target] { star: platform "../../platform/main.roc" }
 import star.Fuzz
 
 open : U8
-open = 91
+open = '['
 
 close : U8
-close = 93
+close = ']'
 
 ## The depth of the bracket group at the start of `bytes`, and what follows it.
 group : List(U8) -> { depth : U64, rest : List(U8) }

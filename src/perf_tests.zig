@@ -7,4 +7,5 @@ test {
     _ = @import("perf/suite_serve.zig");
     _ = @import("report_db.zig");
     _ = @import("suite_ingest.zig");
+    _ = @import("suite_command.zig");
 }

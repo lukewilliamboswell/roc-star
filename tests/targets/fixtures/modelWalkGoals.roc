@@ -25,4 +25,5 @@ target = Model.walk_target({
 	examples: [Model.walk_example(counter, { name: "up to three and down", revision: "1", trace: [Up, Up, Up, Down] })],
 })
 
+## Walk target exposes the machine's declared goals in order.
 expect target.goals() == ["reaches three", "comes down from three"]

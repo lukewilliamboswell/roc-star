@@ -22,6 +22,7 @@ Compiling an application links your pure Roc code directly with roc-star's
 native host (`libhost.a`) and embedded libraries, producing one self-contained
 executable with no external daemon or runtime dependencies:
 
+.Platform executable architecture
 [mermaid]
 ....
 flowchart TD
@@ -87,10 +88,11 @@ important failure artifacts whenever exact historical reproduction matters.
 [#understand-generator-dispatch]
 == Understand generator dispatch
 
-`generator_for` uses Roc's ordinary static dispatch. It is a method associated
-with the target's input type — not a runtime interface, registry, or callback
-table. Package APIs can require their own methods with `where` clauses, so the
-method does not need to be a compiler-defined name.
+`generator_for` uses Roc's ordinary static dispatch. It is a method on the
+target's input type, resolved at compile time instead of through a runtime
+interface, registry, or callback table. Package APIs can require their own
+methods with `where` clauses, so the method does not need to be a
+compiler-defined name.
 
 The pattern mirrors `Json.parser_for`:
 
@@ -120,6 +122,7 @@ Use `Fuzz.target` when generation belongs to a reusable nominal input type. Use
 `Fuzz.target_with` with an explicit `Generator(a)` for a local structural input
 or when selecting between different generators for the same type across targets.
 
+[#binary-inputs-and-witness-identity]
 == Binary inputs and witness identity
 
 Structural values use roc-star's binary format through Roc's `encoder_for` and

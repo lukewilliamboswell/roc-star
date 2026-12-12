@@ -53,5 +53,5 @@ target = Fuzz.target_with!({
 	name: "listSortReversed",
 	generator: Fuzz.list(Fuzz.u64, 400),
 	test!,
-	show: |values| Str.inspect(values),
+	show: Str.inspect,
 })

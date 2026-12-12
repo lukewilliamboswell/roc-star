@@ -70,7 +70,7 @@ SourceView := [].{
 					Html.span_s(Engine.const("Alloc"), []),
 					Html.span_s(Engine.const("Source"), []),
 				]),
-				Engine.each(rows, |r| r.line.to_str(), |r| {
+				Engine.each(rows.map(|xs| Engine.Rows.distinct(xs, |r| r.line.to_str())), |r| {
 					line = r.field(|x| x.line)
 					heat = hot.lift_row().map2(line, |table, n| {
 						m = table.rs.find_first(|entry| Decode.uint(entry, "line") == n) ?? []

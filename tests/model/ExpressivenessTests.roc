@@ -71,9 +71,9 @@ lock_table = |n| {
 expect {
 	m = lock_table(6)
 	raw = Model.explore(m, { depth: 30, key: |s| s })
-	sym = Model.explore(m, { depth: 30, key: |s| Model.canonical_bag(s, 3, slot_idx) })
+	sym = Model.explore(m, { depth: 30, key_mode: AssumeSymmetry, key: |s| Model.canonical_bag(s, 3, slot_idx) })
 	raw.verdict == Holds(Exhausted)
-		and sym.verdict == Holds(Exhausted)
+		and sym.verdict == Holds(Conditional)
 		and raw.states == 256
 		and sym.states == 13
 		and sym.steps < raw.steps
@@ -122,8 +122,8 @@ expect {
 		(occupied, Model.renumber_ids(actors))
 	}
 	raw = Model.explore(m, { depth: 10, key: |s| s })
-	sym = Model.explore(m, { depth: 10, key: sym_key })
-	raw.states == 9 and sym.states == 5 and sym.verdict == Holds(Exhausted)
+	sym = Model.explore(m, { depth: 10, key_mode: AssumeSymmetry, key: sym_key })
+	raw.states == 9 and sym.states == 5 and sym.verdict == Holds(Conditional)
 }
 
 # ---------------------------------------------------------------------------
@@ -292,7 +292,7 @@ expect {
 	full = Model.explore(m, { depth: 10, key: |s| s })
 	por = Model.explore(m, { depth: 10, key: |s| s, independent: Independent(|a, b| a != b) })
 	full.verdict == Holds(Exhausted)
-		and por.verdict == Holds(Exhausted)
+		and por.verdict == Holds(Conditional)
 		and full.states == 8
 		and por.states == 8
 		and full.steps == 12
@@ -322,7 +322,7 @@ expect {
 		},
 		rules: [Model.at_rest("must finish both", |s| s.b0 and s.b1)],
 	}
-	por = Model.explore(m, { depth: 10, key: |s| s, independent: Independent(|a, b| a != b) })
+	por = Model.explore(m, { depth: 10, key: |s| s, independent: ValidateIndependent(|a, b| a != b) })
 	por.verdict == Holds(Exhausted) and por.states == 4 and por.steps == 3
 }
 
@@ -351,14 +351,51 @@ expect {
 	por.verdict == Violated({ rule: "never bad", trace: [ActA, ActB] })
 }
 
-# Sleep-set shrinking on expanded node wake-up:
-# Depth 0 (`CS0`) explores `EvA -> CSA`, `EvB -> CS3` (sleep `[EvA]`), `EvC -> CSD` (sleep `[]`).
-# Depth 1 expands `CS3` with sleep `[EvA]` (skipping `EvA -> CSBug`), while `CSD --EvD--> CS3`
-# arrives with `sleep = []`, shrinking `CS3`'s sleep set from `[EvA]` to `[]` and re-enqueuing `CS3`.
-# Depth 2 expands woken `CS3` and finds `EvA -> CSBug` via `[EvC, EvD, EvA]`!
-ConfState : [CS0, CSA, CSD, CS3, CSBug]
+# Sleep-set shrinking on expanded node wake-up (sound commuting diamond):
+# Depth 0 (`CS0`) explores `EvA -> CSA`, `EvB -> CSB` (sleep `[EvA]`), `EvC -> CSD` (sleep `[]`).
+# Depth 1 expands `CSA --EvB--> CSAB`, expands `CSB` with sleep `[EvA]` (skipping `EvA`),
+# while `CSD --EvD--> CSB` arrives with `sleep = []`, shrinking `CSB`'s sleep set from `[EvA]`
+# to `[]` and re-enqueuing `CSB`. Depth 2 re-expands woken `CSB` (`steps == 6`, not 5).
+SoundWakeState : [SW0, SWA, SWB, SWD, SWAB]
 
 ConfEvent : [EvA, EvB, EvC, EvD]
+
+sound_wakeup_machine : Model.Machine(SoundWakeState, ConfEvent)
+sound_wakeup_machine = {
+	init: SW0,
+	enabled: |s| match s {
+		SW0 => [EvA, EvB, EvC]
+		SWA => [EvB]
+		SWB => [EvA]
+		SWD => [EvD]
+		SWAB => []
+	},
+	step: |s, ev| match (s, ev) {
+		(SW0, EvA) => SWA
+		(SW0, EvB) => SWB
+		(SW0, EvC) => SWD
+		(SWA, EvB) => SWAB
+		(SWB, EvA) => SWAB
+		(SWD, EvD) => SWB
+		_ => s
+	},
+	rules: [Model.sometimes("reaches diamond join", |s| s == SWAB)],
+}
+
+## Sleep-set shrinking re-enqueues an already-expanded state when reached with a smaller sleep set.
+expect {
+	indep = |x, y| (x == EvA and y == EvB) or (x == EvB and y == EvA)
+	checked = Model.check_independence(sound_wakeup_machine, { depth: 10, key: |s| s, independent: indep })
+	report = Model.explore(sound_wakeup_machine, { depth: 10, key: |s| s, independent: ValidateIndependent(indep) })
+	checked == Valid({ states: 5, pairs_checked: 3, extent: Exhausted })
+		and report.verdict == Holds(Exhausted)
+		and report.states == 5
+		and report.steps == 6
+}
+
+# An unsound independence predicate where `EvA` disables `EvB` is caught immediately
+# by inline POR spot-checking instead of silently trusting the broken reduction.
+ConfState : [CS0, CSA, CSD, CS3, CSBug]
 
 confluence_machine : Model.Machine(ConfState, ConfEvent)
 confluence_machine = {
@@ -381,9 +418,10 @@ confluence_machine = {
 	rules: [Model.always("no bug", |s| s != CSBug)],
 }
 
+## Inline POR spot-checking rejects an unsound independence predicate where `EvA` disables `EvB`.
 expect {
 	indep = |x, y| (x == EvA and y == EvB) or (x == EvB and y == EvA)
-	Model.explore(confluence_machine, { depth: 10, key: |s| s, independent: Independent(indep) }).verdict == Violated({ rule: "no bug", trace: [EvC, EvD, EvA] })
+	Model.explore(confluence_machine, { depth: 10, key: |s| s, independent: Independent(indep) }).verdict == PorUnsound({ kind: DisablesPeer, trace: [], first: EvA, second: EvB })
 }
 
 # Auto-disable POR on `step_always`: bug happens ONLY on the edge `(0, True) --Set0--> (True, True)`
@@ -439,7 +477,7 @@ expect {
 			dedup: Fingerprint128(Model.blake3_fingerprint),
 		},
 	)
-	fp.verdict == Holds(Exhausted) and fp.states == 13
+	fp.verdict == Holds(Conditional) and fp.states == 13
 }
 
 # `Fingerprint128` automatically pairs with `verify: EveryStep` even when `verify: NewStates`
@@ -479,7 +517,7 @@ expect {
 			dedup: Fingerprint128(Model.blake3_fingerprint),
 		},
 	)
-	r.verdict == Holds(Exhausted) and r.states == 8 and r.steps == 12
+	r.verdict == Holds(Conditional) and r.states == 8 and r.steps == 12
 }
 
 # `Fingerprint128` works with `always_reachable` and `eventually` tracking graphs (`Index(key)`).

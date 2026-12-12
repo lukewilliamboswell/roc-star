@@ -25,10 +25,14 @@ test = |input| {
 	out = sort(input)
 	if out.len() != input.len() {
 		crash "sorting changed the length"
-	} else if out.first().ok_or(0) != input.fold(255, |least, x| if (x < least) x else least) and !input.is_empty() {
-		crash "the first element is not the smallest"
-	} else {
-		0
+	}
+	match out.first() {
+		Ok(first) => if first != input.fold(255, |least, x| if (x < least) x else least) {
+			crash "the first element is not the smallest"
+		} else {
+			0
+		}
+		Err(_) => 0
 	}
 }
 

@@ -27,6 +27,7 @@ Api := [].{
 		}
 		Err(Network(_)) => Err("Could not reach the report server.")
 		Err(Timeout) => Err("The report request timed out.")
+		Err(TooLarge) => Err("The report response exceeded the size limit.")
 		Err(Refused) => Err("The browser refused the report request.")
 	}
 

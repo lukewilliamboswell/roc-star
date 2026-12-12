@@ -142,5 +142,5 @@ target = Fuzz.target_with!({
 	name: "decIsApproxEq",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

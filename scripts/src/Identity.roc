@@ -30,6 +30,11 @@ is_lower_hex = |value, length| {
 	bytes.len() == length and bytes.all(|byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))
 }
 
+## Sha256.parse rejects non-hex inputs.
 expect Identity.Sha256.parse("xyz") |> Try.is_err
+
+## GitRevision.parse accepts a 40-char lowercase hex commit hash.
 expect Identity.GitRevision.parse("0123456789012345678901234567890123456789") |> Try.is_ok
+
+## Repository.parse rejects paths with more than two segments.
 expect Identity.Repository.parse("owner/project/extra") |> Try.is_err

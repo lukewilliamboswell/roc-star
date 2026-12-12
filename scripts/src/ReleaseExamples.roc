@@ -50,7 +50,7 @@ ReleaseExamples := [].{
 	validate_release! = |root| {
 		manifest : Manifest
 		manifest = Json.parse(Path.read_utf8!(Path.join(root, "release.json"))?)?
-		if manifest.schema != 1 or !valid_version(manifest.version) or !Integrity.is_hex(manifest.source_sha, 40) or !Version.nightly(manifest.compiler) or !Script.starts_with(manifest.platform_url, "https://github.com/") or !manifest.platform_url.contains("/releases/download/${manifest.version}/") or !Script.ends_with(manifest.platform_url, ".tar.zst") {
+		if manifest.schema != 1 or !valid_version(manifest.version) or !Integrity.is_hex(manifest.source_sha, 40) or !Version.compiler(manifest.compiler) or !Script.starts_with(manifest.platform_url, "https://github.com/") or !manifest.platform_url.contains("/releases/download/${manifest.version}/") or !Script.ends_with(manifest.platform_url, ".tar.zst") {
 			return Err(InvalidReleaseExamplesManifest)
 		}
 		ReleaseExamples.validate_suite!(root)?
@@ -72,7 +72,7 @@ ReleaseExamples := [].{
 		Ok(manifest)
 	}
 	rewrite! = |root, name, value| {
-		if name == "roc" and !Version.nightly(value) {
+		if name == "roc" and !Version.compiler(value) {
 			return Err(InvalidCompilerTag(value))
 		}
 		for path in Files.roc_files!(Path.join(root, "examples"))? {
@@ -179,7 +179,7 @@ ReleaseExamples := [].{
 	## stable platform release when `wanted` is empty.
 	resolve! : Str, Str, Str => Try(Selection, _)
 	resolve! = |repository, compiler, wanted| {
-		if !Files.safe_name(repository) or Str.split_on(repository, "/").len() != 2 or !Version.nightly(compiler) {
+		if !Files.safe_name(repository) or Str.split_on(repository, "/").len() != 2 or !Version.compiler(compiler) {
 			return Err(InvalidReleaseSelection)
 		}
 		releases = releases!(repository, 1, [])?
@@ -267,7 +267,7 @@ ReleaseExamples := [].{
 		if Path.exists!(destination)? {
 			return Err(SuiteDestinationMustBeFresh)
 		}
-		if selection.schema != 1 or !Integrity.is_hex(selection.source_sha, 40) or !Version.nightly(selection.compiler) {
+		if selection.schema != 1 or !Integrity.is_hex(selection.source_sha, 40) or !Version.compiler(selection.compiler) {
 			return Err(InvalidReleaseSelection)
 		}
 		Env.with_temp_dir!(
@@ -363,7 +363,10 @@ newer = |(a, b, c), (x, y, z)| a > x or (a == x and (b > y or (b == y and c > z)
 published_names : Str, Str -> List(Str)
 published_names = |kind, version| ["roc-star-${kind}-${version}.zip", "roc-fuzz-${kind}-${version}.zip"]
 
+## published_names includes legacy roc-fuzz names for docs archives.
 expect published_names("docs", "0.8.0").contains("roc-fuzz-docs-0.8.0.zip")
+
+## published_names does not mix docs names into examples archives.
 expect !published_names("examples", "0.8.0").contains("roc-star-docs-0.8.0.zip")
 
 legacy = |version| match semantic(version) {
@@ -377,14 +380,25 @@ valid_version = |version| if (version == Version.dry_run) Bool.True else match S
 	_ => Bool.False
 }
 
+## Versions at or below 0.4.1 classify as legacy.
 expect legacy("0.4.1")
+
+## Versions above 0.4.1 are not legacy.
 expect !legacy("0.4.2")
+
+## valid_version rejects leading zeros in numeric components.
 expect !valid_version("1.02.3")
+
+## valid_version accepts the dry-run release version.
 expect valid_version("0.0.1-dryrun")
+
+## valid_version rejects malformed prerelease suffixes.
 expect !valid_version("0.0.1-dry")
 
 fixture_release : Str, Bool, Bool -> ReleaseExamples.Release
 fixture_release = |version, draft, prerelease| { id: 1, tag_name: version, draft, prerelease, assets: [{ name: "hash.tar.zst", browser_download_url: "https://github.com/owner/repo/releases/download/1.0.0/hash.tar.zst", digest: "sha256:${Str.repeat("a", 64)}" }] }
+
+## select_release chooses the newest stable release over drafts, prereleases, and non-version tags.
 expect ReleaseExamples.select_release([fixture_release("1.2.0", Bool.False, Bool.False), fixture_release("1.10.0", Bool.False, Bool.False), fixture_release("9.0.0", Bool.True, Bool.False), fixture_release("2.0.0-rc1", Bool.False, Bool.True), fixture_release("linker-inputs-sha256-abc", Bool.False, Bool.False)]).map_ok(|release| release.tag_name) == Ok("1.10.0")
 
 shared_skip = |disabled, name, operation, notes| {
@@ -408,8 +422,15 @@ seed_bytes = |hex| {
 }
 
 seed_nibble = |byte| if (byte >= '0' and byte <= '9') Ok(byte - '0') else if (byte >= 'a' and byte <= 'f') Ok(byte - 'a' + 10) else Err(InvalidSeedHex)
+
+## seed_bytes decodes lowercase hex pairs into raw bytes.
 expect seed_bytes("00ff10") == Ok([0, 255, 16])
 
+## shared_skip returns Missing when the target operation is not disabled.
 expect shared_skip(Bool.False, "example", "seed", []) == Ok(Err(Missing))
+
+## shared_skip errors when a disabled operation lacks a matching skip note.
 expect shared_skip(Bool.True, "example", "seed", []) == Err(MissingSharedSkipNote("example"))
+
+## shared_skip returns the matching skip note when a disabled operation is documented.
 expect shared_skip(Bool.True, "example", "seed", [{ name: "example", operation: "seed", reason: "broken", issue: "https://github.com/o/r/issues/1" }]) == Ok(Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" }))

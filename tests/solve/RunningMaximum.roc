@@ -80,7 +80,7 @@ expect RunningMaximum.near([50, 200, 150, 12, 199, 240, 3, 230], 8) == Ok(Found(
 ## out would have 2^40 parts.
 expect Solve.size(RunningMaximum.free_variables(40), |list| RunningMaximum.in_order_claim(list, 8)) == Ok({ bits: 320, clauses: 11_748, free_variables: 40, solver_variables: 4028 })
 
-# The term against the real code: the same answer on lists in and out of order.
+## Symbolic running-maximum claim matches the concrete Roc check on concrete lists.
 expect {
 	lists = [[], [5], [5, 5], [10, 3], [10, 2], [1, 2, 3, 4], [100, 93, 200, 193, 192], [100, 93, 200, 192], [240, 233, 0]]
 	lists.all(|list| RunningMaximum.in_order_claim(list.map(|item| Solve.Uint.of_width(item, 8)), 8).eval() == Ok(RunningMaximum.in_order(list, 8)))

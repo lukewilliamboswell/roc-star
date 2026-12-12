@@ -90,11 +90,11 @@ RupCheck := [].{
 				$reading = Bool.False
 			}
 		}
-		if $digits == 0 or ($neg and $val == 0) {
+		if $digits == 0 or ($neg and $val == 0) or ($i < n and !is_ws(bytes.get($i) ?? 0)) {
 			Err(BadToken)
 		} else {
 			signed = if $neg {
-				-$val
+				0 - $val
 			} else {
 				$val
 			}
@@ -113,16 +113,48 @@ RupCheck := [].{
 		}
 	}
 
-	## Parse flat 0-terminated clause list into nested encoded clauses + max var.
-	decode_flat : List(I32) -> (U64, List(List(U64)))
+	## Sort and deduplicate encoded literals, dropping tautological clauses (`l` and `l ^ 1`).
+	normalize_clause : List(U64) -> [Tautology, Clause(List(U64))]
+	normalize_clause = |lits| {
+		sorted = lits.sort()
+		var $out = List.with_capacity(sorted.len())
+		var $state = Start
+		for lit in sorted {
+			match $state {
+				Start => {
+					$out = $out.append(lit)
+					$state = Prev(lit)
+				}
+				Prev(prev) => if (lit == prev) {
+					# Drop duplicate literal.
+				} else if prev.bitwise_xor(1) == lit {
+					return Tautology
+				} else {
+					$out = $out.append(lit)
+					$state = Prev(lit)
+				}
+			}
+		}
+		Clause($out)
+	}
+
+	## Parse flat 0-terminated clause list into normalized encoded clauses and max variable ID.
+	decode_flat : List(I32) -> Try({ max_var : U64, clauses : List(List(U64)) }, [BadLiteral])
 	decode_flat = |flat| {
 		var $clauses = []
 		var $cur = []
 		var $max_v = 0
 		for lit in flat {
 			if lit == 0 {
-				$clauses = $clauses.append($cur)
+				match normalize_clause($cur) {
+					Tautology => {}
+					Clause(norm) => {
+						$clauses = $clauses.append(norm)
+					}
+				}
 				$cur = []
+			} else if lit == I32.lowest {
+				return Err(BadLiteral)
 			} else {
 				v = lit.abs().to_u64_wrap()
 				if v > $max_v {
@@ -132,9 +164,14 @@ RupCheck := [].{
 			}
 		}
 		if !$cur.is_empty() {
-			$clauses = $clauses.append($cur)
+			match normalize_clause($cur) {
+				Tautology => {}
+				Clause(norm) => {
+					$clauses = $clauses.append(norm)
+				}
+			}
 		}
-		($max_v, $clauses)
+		Ok({ max_var: $max_v, clauses: $clauses })
 	}
 
 	## Order-independent 64-bit hash of a clause's literals for O(1) deletion lookup.
@@ -162,25 +199,28 @@ RupCheck := [].{
 	verify_drup_detail : List(I32), List(U8) -> Try(U64, [BadProof(U64), NotRup(U64), NoEmptyClause(U64)])
 	verify_drup_detail = |flat_cnf, proof_bytes| {
 		steps = parse_proof(proof_bytes)?
-		(max_v0, orig) = decode_flat(flat_cnf)
-		var $max_v = max_v0
+		{ max_var, clauses: orig } = match decode_flat(flat_cnf) {
+			Ok(decoded) => decoded
+			Err(BadLiteral) => return Err(BadProof(0))
+		}
+		var $check_idx = 0.U64
 		for step in steps {
 			lits = match step {
 				Add(ls) => ls
 				Del(ls) => ls
 			}
 			for l in lits {
-				v = l.abs().to_u64_wrap()
-				if v > $max_v {
-					$max_v = v
+				if l == 0 or l == I32.lowest or l.abs().to_u64_wrap() > max_var {
+					return Err(BadProof($check_idx))
 				}
 			}
+			$check_idx = $check_idx + 1
 		}
 
 		var $db = []
 		var $alive = []
 		var $units = []
-		var $watches = List.repeat([], 2 * $max_v)
+		var $watches = List.repeat([], 2 * max_var)
 		var $index = Dict.empty()
 		var $has_empty = Bool.False
 
@@ -216,7 +256,7 @@ RupCheck := [].{
 		}
 
 		# Value array: 0 = unassigned, 1 = true, 2 = false (indexed by encoded lit).
-		var $vals = List.repeat(0.U8, 2 * $max_v)
+		var $vals = List.repeat(0.U8, 2 * max_var)
 
 		check_rup = |db_in, alive, units, watches_in, has_empty, vals_in, clause| {
 			if has_empty {
@@ -333,43 +373,55 @@ RupCheck := [].{
 		for step in steps {
 			if !$derived_empty {
 				match step {
-					Add(signed_lits) => {
-						encoded = signed_lits.map(enc)
-						(d1, w1, v1, ok) = check_rup($db, $alive, $units, $watches, $has_empty, $vals, encoded)
-						$db = d1
-						$watches = w1
-						$vals = v1
-						if !ok {
-							return Err(NotRup($step_idx))
-						}
-						if encoded.is_empty() {
-							$derived_empty = Bool.True
-						} else {
-							(d2, a2, u2, w2, idx2, e2) = add_to_db($db, $alive, $units, $watches, $index, $has_empty, encoded)
-							$db = d2
-							$alive = a2
-							$units = u2
-							$watches = w2
-							$index = idx2
-							$has_empty = e2
+					Add(signed_lits) => match normalize_clause(signed_lits.map(enc)) {
+						Tautology => {}
+						Clause(encoded) => {
+							(d1, w1, v1, ok) = check_rup($db, $alive, $units, $watches, $has_empty, $vals, encoded)
+							$db = d1
+							$watches = w1
+							$vals = v1
+							if !ok {
+								return Err(NotRup($step_idx))
+							}
+							if encoded.is_empty() {
+								$derived_empty = Bool.True
+							} else {
+								(d2, a2, u2, w2, idx2, e2) = add_to_db($db, $alive, $units, $watches, $index, $has_empty, encoded)
+								$db = d2
+								$alive = a2
+								$units = u2
+								$watches = w2
+								$index = idx2
+								$has_empty = e2
+							}
 						}
 					}
-					Del(signed_lits) => {
-						encoded = signed_lits.map(enc)
-						h = clause_hash(encoded)
-						bucket = $index.get(h) ?? []
-						if !bucket.is_empty() {
-							target = encoded.sort()
-							var $j = bucket.len()
-							var $deleted = Bool.False
-							while $j > 0 and !$deleted {
-								$j = $j - 1
-								cid = bucket.get($j) ?? 0
-								if $alive.get(cid) ?? Bool.False {
-									cl = $db.get(cid) ?? []
-									if cl.len() == target.len() and cl.sort() == target {
-										$alive = $alive.set(cid, Bool.False) ?? $alive
-										$deleted = Bool.True
+					Del(signed_lits) => match normalize_clause(signed_lits.map(enc)) {
+						Tautology => {}
+						Clause(target) => {
+							h = clause_hash(target)
+							bucket = $index.get(h) ?? []
+							if !bucket.is_empty() {
+								var $j = bucket.len()
+								var $deleted = Bool.False
+								while $j > 0 and !$deleted {
+									$j = $j - 1
+									cid = bucket.get($j) ?? 0
+									if $alive.get(cid) ?? Bool.False {
+										cl = $db.get(cid) ?? []
+										if cl.len() == target.len() and cl.sort() == target {
+											$alive = $alive.set(cid, Bool.False) ?? $alive
+											$deleted = Bool.True
+										}
+									}
+								}
+								if $deleted {
+									kept_bucket = bucket.keep_if(|id| $alive.get(id) ?? Bool.False)
+									# Update the pruned bucket in place (`Dict.remove` on refcounted list
+									# values hangs under Roc's LLVM backend).
+									$index = $index.insert(h, kept_bucket)
+									if target.len() == 1 {
+										$units = $units.keep_if(|id| $alive.get(id) ?? Bool.False)
 									}
 								}
 							}
@@ -388,8 +440,8 @@ RupCheck := [].{
 	}
 }
 
-# 0-conflict level-0 UNSAT `"0\n"` is accepted when propagation derives a conflict,
-# and rejected on satisfiable clauses.
+## 0-conflict level-0 UNSAT `"0\n"` is accepted when propagation derives a conflict,
+## and rejected on satisfiable clauses.
 expect {
 	RupCheck.verify_drup([1, 0, -1, 0], "0\n".to_utf8()) == Ok(1)
 		and RupCheck.verify_drup([1, 2, 0, -1, 0, -2, 0], "0\n".to_utf8()) == Ok(1)
@@ -397,7 +449,7 @@ expect {
 		and RupCheck.verify([1, 2, 0], "0\n".to_utf8()) == Err(InvalidProof(0))
 }
 
-# Tampered proofs, missing empty clause, and malformed DRAT text are rejected.
+## Tampered proofs, missing empty clause, and malformed DRAT text are rejected.
 expect {
 	sat_cnf = [1, 2, 0, -1, 2, 0]
 	unsat_cnf = [1, 2, 0, -1, 2, 0, 1, -2, 0, -1, -2, 0]
@@ -409,7 +461,38 @@ expect {
 		and RupCheck.verify(unsat_cnf, "2 0\n".to_utf8()) == Err(InvalidProof(1))
 }
 
-# Real `Rocsat.new_with_proof` round-trip over a bit-blasted `Blast.holds` claim.
+## Duplicate-literal clauses normalize to unit clauses on ingest and in `Add` steps.
+expect {
+	dup_unit_cnf = [1, 1, 0, -1, 2, 0, -1, -2, 0]
+	unsat_cnf = [1, 2, 0, -1, 2, 0, 1, -2, 0, -1, -2, 0]
+	RupCheck.verify_drup(dup_unit_cnf, "0\n".to_utf8()) == Ok(1)
+		and RupCheck.verify_drup(unsat_cnf, "2 2 0\n0\n".to_utf8()) == Ok(2)
+		and RupCheck.verify_drup(unsat_cnf, "2 2 0\nd 2 0\n2 0\n0\n".to_utf8()) == Ok(4)
+}
+
+## Tautological clauses are dropped on ingest and accepted as trivially RUP in `Add` steps.
+expect {
+	taut_unsat = [1, -1, 0, 2, 0, -2, 0]
+	taut_only = [1, -1, 0]
+	RupCheck.verify_drup(taut_unsat, "0\n".to_utf8()) == Ok(1)
+		and RupCheck.verify_drup(taut_only, "0\n".to_utf8()) == Err(NotRup(0))
+		and RupCheck.verify_drup([1, 0, -1, 0], "1 -1 0\n0\n".to_utf8()) == Ok(2)
+		and RupCheck.verify_drup([1, 2, 0], "1 -1 0\n".to_utf8()) == Err(NoEmptyClause)
+}
+
+## Unseparated integer tokens, `I32.lowest` literals, and out-of-range proof variable IDs are rejected.
+expect {
+	unsat_cnf = [1, 0, -1, 0]
+	RupCheck.verify_drup(unsat_cnf, "1-2 0\n0\n".to_utf8()) == Err(BadProof)
+		and RupCheck.verify_drup(unsat_cnf, "1a 0\n0\n".to_utf8()) == Err(BadProof)
+		and RupCheck.verify_drup([I32.lowest, 0], "0\n".to_utf8()) == Err(BadProof)
+		and RupCheck.verify([I32.lowest, 0], "0\n".to_utf8()) == Err(InvalidProof(0))
+		and RupCheck.verify_drup(unsat_cnf, "999999999 0\n0\n".to_utf8()) == Err(BadProof)
+		and RupCheck.verify_drup(unsat_cnf, "d 2 0\n0\n".to_utf8()) == Err(BadProof)
+		and RupCheck.verify(unsat_cnf, "2 0\n0\n".to_utf8()) == Err(InvalidProof(0))
+}
+
+## Real `Rocsat.new_with_proof` round-trip over a bit-blasted `Blast.holds` claim.
 expect {
 	lo = Var(0, 8)
 	hi = Var(1, 8)
@@ -439,8 +522,8 @@ expect {
 	}
 }
 
-# Real `Rocsat.new_with_proof` zero-conflict level-0 UNSAT `"0\n"` and 0-conflict
-# bit-blasted UNSAT round-trips.
+## Real `Rocsat.new_with_proof` zero-conflict level-0 UNSAT `"0\n"` and 0-conflict
+## bit-blasted UNSAT round-trips.
 expect {
 	empty_flat = [0]
 	empty_ok = match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), empty_flat) {
@@ -475,7 +558,7 @@ expect {
 	empty_ok and blast_ok
 }
 
-# Real multi-hundred-conflict 5-bit `TimesWrap` commutativity DRUP proof (with deletions).
+## Real multi-hundred-conflict 5-bit `TimesWrap` commutativity DRUP proof (with deletions).
 expect {
 	net0 = Circuit.new({})
 	(net1, wa) = Circuit.input(net0, 5)

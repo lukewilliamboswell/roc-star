@@ -11,11 +11,9 @@ Input := { initial : List(U8), pushed : U8 }.{
 
 	generator_for : Fuzz.FuzzEncoding -> Fuzz.Generator(Input)
 	generator_for = |_| {
-		{
-			initial: Fuzz.list(Fuzz.u8, 64),
-			pushed: Fuzz.u8,
-		}.Fuzz
-	}
+		initial: Fuzz.list(Fuzz.u8, 64),
+		pushed: Fuzz.u8,
+	}.Fuzz
 }
 
 ## `push`/`pop` each perform at most one allocation.
@@ -50,5 +48,5 @@ target = Fuzz.target_with!({
 	name: "stack-model",
 	generator: Input.generator_for(Default),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

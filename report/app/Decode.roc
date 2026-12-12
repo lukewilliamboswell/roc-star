@@ -5,7 +5,21 @@ import Scan
 Decode := [].{
 	Row : List((Str, Str))
 	Slice : List((Str, List(Decode.Row)))
-	Sql : { columns : List(Str), rows : List(List(Str)), elapsed_ms : U64, truncated : Bool }
+	Sql : Decode.SqlResult(Str)
+	SqlCell : [Null, Value(Str)]
+	SqlResult(a) : { columns : List(Str), rows : List(List(a)), elapsed_ms : U64, truncated : Bool }
+	RelatedLink : {
+		link_id : Str,
+		link_kind : Str,
+		direction : Str,
+		note : Str,
+		peer_target_id : U64,
+		peer_name : Str,
+		peer_kind : Str,
+		peer_status : Str,
+		peer_trust_level : Str,
+		peer_mutation_score_pct : Try(F64, [Missing]),
+	}
 
 	text : Decode.Row, Str -> Str
 	text = |row, key| row.find_first(|(k, _)| k == key).map_ok(|(_, value)| value) ?? ""
@@ -16,11 +30,38 @@ Decode := [].{
 	uint : Decode.Row, Str -> U64
 	uint = |row, key| U64.from_str(Decode.text(row, key)) ?? 0
 
+	uint_opt : Decode.Row, Str -> Try(U64, [Missing])
+	uint_opt = |row, key| U64.from_str(Decode.text(row, key)).map_err(|_| Missing)
+
 	rows : Decode.Slice, Str -> List(Decode.Row)
 	rows = |data, key| data.find_first(|(k, _)| k == key).map_ok(|(_, list)| list) ?? []
 
 	first : Decode.Slice, Str -> Decode.Row
 	first = |data, key| Decode.rows(data, key).first() ?? []
+
+	assurance_for : Decode.Slice, Str -> Decode.Row
+	assurance_for = |data, target_id| {
+		entries = Decode.rows(data, "assurance")
+		if target_id.is_empty() {
+			entries.first() ?? []
+		} else {
+			entries.find_first(|r| Decode.text(r, "target_id") == target_id) ?? []
+		}
+	}
+
+	related_links : Decode.Slice -> List(Decode.RelatedLink)
+	related_links = |data| Decode.rows(data, "related_links").map(|row| {
+		link_id: Decode.text(row, "link_id"),
+		link_kind: Decode.text(row, "link_kind"),
+		direction: Decode.text(row, "direction"),
+		note: Decode.text(row, "note"),
+		peer_target_id: Decode.uint(row, "peer_target_id"),
+		peer_name: Decode.text(row, "peer_name"),
+		peer_kind: Decode.text(row, "peer_kind"),
+		peer_status: Decode.text(row, "peer_status"),
+		peer_trust_level: Decode.text(row, "peer_trust_level"),
+		peer_mutation_score_pct: Decode.number(row, "peer_mutation_score_pct"),
+	})
 
 	describe : Scan.Problem -> Str
 	describe = |Bad(at, why)| "Invalid response at byte ${at.to_str()}. ${why}."
@@ -65,20 +106,37 @@ Decode := [].{
 	object_text = |json| (Decode.read_row(json.to_utf8(), 0).map_ok(|r| r.value)) ?? []
 
 	sql : Str -> Try(Decode.Sql, Str)
-	sql = |body| {
-		blank : Decode.Sql
+	sql = |body| Decode.sql_with(body, |value, _| value)
+
+	## Only the query editor needs to distinguish a null from an empty string.
+	## Named report rows retain their usual empty-field convention.
+	sql_cells : Str -> Try(Decode.SqlResult(Decode.SqlCell), Str)
+	sql_cells = |body| Decode.sql_with(body, |value, is_null| if is_null { Null } else { Value(value) })
+
+	sql_with : Str, (Str, Bool -> a) -> Try(Decode.SqlResult(a), Str)
+	sql_with = |body, cell| {
 		blank = { columns: [], rows: [], elapsed_ms: 0, truncated: False }
 		read_field = |result, name, src, at| match name {
 			"columns" => Decode.values(src, at).map_ok(|v| { value: { ..result, columns: v.value }, at: v.at })
 			"rows" => Scan.array(src, at, [], |list, b, i| {
-				row_ = Decode.values(b, i)?
+				row_ = Scan.array(b, i, [], |cells, bytes, j| {
+					v = Decode.read_value(bytes, j)?
+					is_null = Scan.peek(bytes, Scan.ws(bytes, j)) == 'n'
+					Ok({ value: cells.append(cell(v.value, is_null)), at: v.at })
+				})?
 				Ok({ value: list.append(row_.value), at: row_.at })
 			}).map_ok(|v| { value: { ..result, rows: v.value }, at: v.at })
 			"elapsed_ms" => Scan.uint(src, at).map_ok(|v| { value: { ..result, elapsed_ms: v.value }, at: v.at })
 			"truncated" => Scan.bool(src, at).map_ok(|v| { value: { ..result, truncated: v.value }, at: v.at })
 			_ => Scan.skip(src, at).map_ok(|end| { value: result, at: end })
 		}
-		Scan.object(body.to_utf8(), 0, blank, read_field).map_ok(|decoded| decoded.value).map_err(Decode.describe)
+		decoded = Scan.object(body.to_utf8(), 0, blank, read_field).map_err(Decode.describe)?
+		data = decoded.value
+		if data.columns.is_empty() or data.rows.any(|row| row.len() != data.columns.len()) {
+			Err("The SQL response has missing or mismatched columns.")
+		} else {
+			Ok(data)
+		}
 	}
 
 	error_message : Str -> Str
@@ -93,4 +151,23 @@ Decode := [].{
 
 	expect Decode.slice("{\"t\":[{\"value\":\"18446744073709551615\",\"empty\":null}]}") == Ok([("t", [[("value", "18446744073709551615"), ("empty", "")]])])
 	expect Decode.sql("{\"columns\":[\"x\"],\"rows\":[[0]],\"elapsed_ms\":1,\"truncated\":true}") == Ok({ columns: ["x"], rows: [["0"]], elapsed_ms: 1, truncated: True })
+
+	## Keep database nulls separate from empty strings and literal text.
+	expect Decode.sql_cells("{\"columns\":[\"x\"],\"rows\":[[null],[\"\"],[\"NULL\"],[9223372036854775807]]}").map_ok(|d| d.rows) == Ok([[Null], [Value("")], [Value("NULL")], [Value("9223372036854775807")]])
+
+	## A missing column must never shift the values under the wrong headings.
+	expect Decode.sql_cells("{\"columns\":[\"x\",\"y\"],\"rows\":[[0]]}").is_err()
+
+	## Decodes assurance rows and bidirectional related links with optional mutation scores.
+	expect {
+		parsed = Decode.slice("{\"assurance\":[{\"target_id\":2,\"evidence_summary\":\"Exhausted (10 states)\"}],\"related_links\":[{\"link_id\":7,\"link_kind\":\"mutants_to_spec\",\"direction\":\"incoming\",\"note\":\"mutants\",\"peer_target_id\":6,\"peer_name\":\"SpecMutants\",\"peer_kind\":\"model_mutants\",\"peer_status\":\"verified\",\"peer_trust_level\":\"full\",\"peer_mutation_score_pct\":100.0}]}") ?? []
+		row = Decode.assurance_for(parsed, "2")
+		links = Decode.related_links(parsed)
+		first_link = links.first()
+		Decode.text(row, "evidence_summary") == "Exhausted (10 states)"
+			and match first_link {
+				Ok(lnk) => lnk.link_kind == "mutants_to_spec" and lnk.peer_target_id == 6 and lnk.peer_mutation_score_pct == Ok(100.0)
+				Err(_) => False
+			}
+	}
 }

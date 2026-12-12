@@ -14,6 +14,7 @@ import Detail
 import Live
 import Route
 import SuiteApp
+import SuiteView
 
 ## The roc-star report of a profile or a bench run. The page is served by
 ## the target itself (`TARGET profile --serve`, `TARGET bench --serve`), by
@@ -55,6 +56,7 @@ ReportApp := [Report].{
 			suite_active: Engine.cell(""),
 			suite_secondary: Engine.cell(""),
 			suite_focus: Engine.cell(""),
+			suite_panel: Engine.cell(SuiteView.initial),
 			suite_theme: Engine.cell("system"),
 			suite_welcome_dismissed: Engine.cell(False),
 			## The full profile while a re-profile of some inputs is shown.
@@ -124,7 +126,12 @@ ReportApp := [Report].{
 		{ storage_keys: [], max_inflight: 32 },
 		|boot| {
 			cells = ReportApp.cell_set
-			ReportApp.store.with_initial(cells.token, Live.token_of(boot.url)).with_initial(cells.suite_location, Route.parse(boot.url))
+			location = Route.parse(boot.url)
+			ReportApp.store
+				.with_initial(cells.token, Live.token_of(boot.url))
+				.with_initial(cells.suite_location, location)
+				.with_initial(cells.suite_active, Route.selection(location, "case"))
+				.with_initial(cells.suite_secondary, Route.selection(location, "diff_case"))
 		},
 		|boot| if Route.is_suite(boot.url) {
 			cells = ReportApp.cell_set
@@ -135,9 +142,10 @@ ReportApp := [Report].{
 				active: cells.suite_active,
 				secondary: cells.suite_secondary,
 				focus: cells.suite_focus,
+				panel: cells.suite_panel,
 				theme: cells.suite_theme,
 				welcome_dismissed: cells.suite_welcome_dismissed,
-			})
+			}, match boot.primary_modifier { Meta => "⌘+Enter", Ctrl => "Ctrl+Enter" })
 		} else {
 			ReportApp.view({})
 		},
@@ -514,8 +522,7 @@ ReportApp := [Report].{
 			[
 				Html.span_s(Engine.const("Profile"), [Engine.class("label")]),
 				Engine.each(
-					keys,
-					|k| k,
+					keys.map(|xs| Engine.Rows.distinct(xs, |k| k)),
 					|row| {
 						text = row.key()
 						Html.button_s(
@@ -730,15 +737,15 @@ ReportApp := [Report].{
 
 	# ------------------------------------------------------------ hot functions
 
-	hot_plan : ReportApp.HotQuery -> Engine.QueryPlan(U64, ReportApp.HotRow, (Order.Direction(I64), U64))
-	hot_plan = |q| Engine.sort_by({
+	hot_plan : ReportApp.HotQuery -> Engine.QueryPlan(U64, ReportApp.HotRow, Order.Direction(I64))
+	hot_plan = |q| {
 		keep: |_, r| ReportApp.hot_accepts(q, r),
 		sort: |_, r| match q.by {
 			BySelf => Order.directed(r.self.to_i64_wrap(), True)
 			ByTotal => Order.directed(r.total.to_i64_wrap(), True)
 			ByName => Order.directed(0, False)
 		},
-	})
+	}
 
 	hot_accepts : ReportApp.HotQuery, ReportApp.HotRow -> Bool
 	hot_accepts = |q, r| q.kind == "all" or Profile.kind_name(r.fn.kind) == q.kind
@@ -833,11 +840,11 @@ ReportApp := [Report].{
 		Err(_) => -1
 	}
 
-	input_plan : ReportApp.InputQuery -> Engine.QueryPlan(U64, ReportApp.InputRow, (Order.Direction(I64), U64))
-	input_plan = |q| Engine.sort_by({
+	input_plan : ReportApp.InputQuery -> Engine.QueryPlan(U64, ReportApp.InputRow, Order.Direction(I64))
+	input_plan = |q| {
 		keep: |_, r| ReportApp.input_accepts(q.show, r),
 		sort: |_, r| Order.directed(ReportApp.metric_i64(r.metrics, q.metric), q.desc),
-	})
+	}
 
 	input_accepts : [All, Accepted, Rejected], ReportApp.InputRow -> Bool
 	input_accepts = |mode, r| match mode {
@@ -891,7 +898,7 @@ ReportApp := [Report].{
 						Html.span_s(Engine.const("Input"), [Engine.class("th")]),
 						sort_button("size", "size"),
 						Html.span_s(Engine.const("ok"), [Engine.class("th")]),
-						Engine.each(cols, |k| k, |row| ReportApp.metric_head(row.key())),
+						Engine.each(cols.map(|xs| Engine.Rows.distinct(xs, |k| k)), |row| ReportApp.metric_head(row.key())),
 					],
 				),
 				ReportApp.scroller(
@@ -918,8 +925,7 @@ ReportApp := [Report].{
 									Html.span_s(r.map(|x| Fmt.unit(x.size.to_f64(), "bytes")), [Engine.class("td num")]),
 									Html.span_s(r.map(|x| if (x.accepted) "yes" else "no"), [Engine.class_s(r.map(|x| if (x.accepted) "td" else "td rejected"))]),
 									Engine.each(
-										r.map2(c, |x, keys| keys.map(|k| "${k}\t${ReportApp.cell_text(x.metrics, k)}")),
-										|s| ReportApp.series_key(s),
+										r.map2(c, |x, keys| Engine.Rows.distinct(keys.map(|k| "${k}\t${ReportApp.cell_text(x.metrics, k)}"), |s| ReportApp.series_key(s))),
 										|cell| Html.span_s(cell.field(ReportApp.after_tab), [Engine.class("td num")]),
 									),
 								],
@@ -979,8 +985,7 @@ ReportApp := [Report].{
 						[
 							ReportApp.h3_s(s.map(|x| "Costliest inputs by ${x.metric}")),
 							Engine.each(
-								s.map(|x| x.slowest),
-								|x| x.name,
+								s.map(|x| Engine.Rows.distinct(x.slowest, |item| item.name)),
 								|row| Html.button_s(
 									row.field(|x| "${Fmt.clip(Fmt.short_name(x.name), 36)}  ${x.text}"),
 									[Engine.class("slow-row mono")],
@@ -1043,8 +1048,7 @@ ReportApp := [Report].{
 					"never",
 					[
 						Engine.each(
-							cov.map(|c| c.functions.keep_if(|f| f.edges_hit == 0)),
-							|f| "${f.mod_name}.${f.name}:${f.line.to_str()}",
+							cov.map(|c| Engine.Rows.distinct(c.functions.keep_if(|f| f.edges_hit == 0), |f| "${f.mod_name}.${f.name}:${f.line.to_str()}")),
 							|row| Html.span_s(row.field(|f| "${f.name}  ${f.mod_name}:${f.line.to_str()}"), [Engine.class("chip never-chip mono")]),
 						),
 					],
@@ -1052,8 +1056,7 @@ ReportApp := [Report].{
 				ReportApp.h3_s(Engine.const("Per function, least covered first")),
 				Html.div("grid-head cov-cols", [Html.span_s(Engine.const("Function"), [Engine.class("th")]), Html.span_s(Engine.const("Module:line"), [Engine.class("th")]), Html.span_s(Engine.const("Edges hit"), [Engine.class("th num")]), Html.span_s(Engine.const("Coverage"), [Engine.class("th")])]),
 				Engine.each(
-					cov.map(|c| c.functions.sort_with(ReportApp.least_covered)),
-					|f| "${f.mod_name}.${f.name}:${f.line.to_str()}",
+					cov.map(|c| Engine.Rows.distinct(c.functions.sort_with(ReportApp.least_covered), |f| "${f.mod_name}.${f.name}:${f.line.to_str()}")),
 					|row| Html.div(
 						"grid-row cov-cols",
 						[
@@ -1089,6 +1092,7 @@ ReportApp := [Report].{
 		Network(why) => "network error (${why})"
 		Timeout => "timed out"
 		Status(code) => "HTTP ${code.to_str()}"
+		TooLarge => "response too large"
 		Refused => "refused"
 	}
 
@@ -1492,8 +1496,7 @@ ReportApp := [Report].{
 				"runs-bar",
 				[
 					Engine.each(
-						cells.runs.signal().map(|rs| Live.newest_first(rs).take_first(5)),
-						|r| r.id.to_str(),
+						cells.runs.signal().map(|rs| Engine.Rows.distinct(Live.newest_first(rs).take_first(5), |r| r.id.to_str())),
 						|row| {
 							r = row.item()
 							Html.div_attrs(
@@ -1633,7 +1636,7 @@ ReportApp := [Report].{
 				Engine.element(
 					"ul",
 					[Engine.class("findings"), Engine.test_id("bench-change")],
-					[Engine.each(s.map(|x| x.card.change.map_with_index(|f, i| "${i.to_str()}\t${f}")), |f| f, |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))],
+					[Engine.each(s.map(|x| Engine.Rows.distinct(x.card.change.map_with_index(|f, i| "${i.to_str()}\t${f}"), |f| f)), |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))],
 				),
 			],
 		),
@@ -1656,8 +1659,7 @@ ReportApp := [Report].{
 					"cards",
 					[
 						Engine.each(
-							p.map(|x| x.cards),
-							|c| c.idx.to_str(),
+							p.map(|x| Engine.Rows.distinct(x.cards, |c| c.idx.to_str())),
 							|row| {
 								c = row.item()
 								open = Engine.handle_by({ c, p: p.lift_row() }.Engine.Signal, |r, _| ReportApp.opened(r.p, r.c.idx))
@@ -1748,8 +1750,7 @@ ReportApp := [Report].{
 						[
 							Html.button("← All workloads", [Engine.test_id("bench-back")], Engine.does([cells.bench_at.set(Summary), cells.focus.set(""), cells.copy_status.set("")])),
 							Engine.each(
-								s.map(|x| x.p.cards.map(|c| { idx: c.idx, name: c.name, sev: c.severity })),
-								|c| c.idx.to_str(),
+								s.map(|x| Engine.Rows.distinct(x.p.cards.map(|c| { idx: c.idx, name: c.name, sev: c.severity }), |c| c.idx.to_str())),
 								|row| Html.button_s(
 									row.field(|c| c.name),
 									[Engine.class_s(row.field(|c| c.idx).map2(cells.bench_at.signal(), |i, a| if (a == Open(i)) "chip active" else "chip"))],
@@ -1773,7 +1774,7 @@ ReportApp := [Report].{
 							Engine.element(
 								"ul",
 								[Engine.class("findings"), Engine.test_id("bench-findings")],
-								[Engine.each(s.map(|x| x.card.findings.map_with_index(|f, i| "${i.to_str()}\t${f}")), |f| f, |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))],
+								[Engine.each(s.map(|x| Engine.Rows.distinct(x.card.findings.map_with_index(|f, i| "${i.to_str()}\t${f}"), |f| f)), |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))],
 							),
 							Engine.when(
 								s.map(|x| !x.card.failed.is_empty()),
@@ -1781,14 +1782,14 @@ ReportApp := [Report].{
 									[Engine.class("banner warn failed-cases"), Engine.test_id("failed-cases")],
 									[
 										Html.span_s(s.map(|x| "${x.card.failed.len().to_str()} case${if (x.card.failed.len() == 1) "" else "s"} failed and ${if (x.card.failed.len() == 1) "is" else "are"} left out of the growth fit and the charts:"), [Engine.class("strong")]),
-										Engine.element("ul", [], [Engine.each(s.map(|x| x.card.failed), |f| f, |row| Engine.element("li", [Engine.class("mono")], [Engine.text_s(row.key())]))]),
+										Engine.element("ul", [], [Engine.each(s.map(|x| Engine.Rows.distinct(x.card.failed, |f| f)), |row| Engine.element("li", [Engine.class("mono")], [Engine.text_s(row.key())]))]),
 									],
 								),
 								|| Engine.text(""),
 							),
 							Engine.when(
 								s.map(|x| !x.card.notes.is_empty()),
-								|| Engine.element("ul", [Engine.class("wl-notes muted")], [Engine.each(s.map(|x| x.card.notes.map_with_index(|n, i| "${i.to_str()}\t${n}")), |n| n, |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))]),
+								|| Engine.element("ul", [Engine.class("wl-notes muted")], [Engine.each(s.map(|x| Engine.Rows.distinct(x.card.notes.map_with_index(|n, i| "${i.to_str()}\t${n}"), |n| n)), |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))]),
 								|| Engine.text(""),
 							),
 							Html.div(
@@ -1849,8 +1850,7 @@ ReportApp := [Report].{
 			[
 				Html.span_s(Engine.const("Metric"), [Engine.class("label")]),
 				Engine.each(
-					keys,
-					|k| k,
+					keys.map(|xs| Engine.Rows.distinct(xs, |k| k)),
 					|row| Html.button_s(
 						row.key().map(Bench.metric_label),
 						[Engine.class_s(row.key().map2(cells.bench_metric.signal(), |k, m| if (k == m) "chip active" else "chip"))],
@@ -1886,7 +1886,7 @@ ReportApp := [Report].{
 										Html.span_s(Engine.const("● median, │ fastest to slowest run"), [Engine.class("key-case")]),
 										Html.span_s(Engine.const("╌ fitted cost, ┈ its fixed part"), [Engine.class("key-fit")]),
 										Html.span_s(Engine.const("⋯ n and n² from the smallest case"), [Engine.class("key-ref")]),
-										Engine.each(chart.map(|c| c.legend), |l| l.cls, |row| Html.span_s(row.field(|l| "— ${l.name}"), [Engine.class_s(row.field(|l| "key-fn ${l.cls}"))])),
+										Engine.each(chart.map(|c| Engine.Rows.distinct(c.legend, |l| l.cls)), |row| Html.span_s(row.field(|l| "— ${l.name}"), [Engine.class_s(row.field(|l| "key-fn ${l.cls}"))])),
 									],
 								),
 							],
@@ -1896,8 +1896,7 @@ ReportApp := [Report].{
 							[
 								Engine.element("h4", [], [Engine.text("Growth by metric")]),
 								Engine.each(
-									s.map(|x| x.card.metrics.keep_oks(|k| BenchView.growth_of(x.w, k).map_ok(|g| { key: k, text: if (g.model) g.class else "${BenchView.power(g.exponent)}  ${g.class}", r2: if (g.model) "${BenchView.power(g.exponent)}" else "R² ${Fmt.fixed(g.r2, 2)}", sev: BenchView.growth_severity(g) }))),
-									|g| g.key,
+									s.map(|x| Engine.Rows.distinct(x.card.metrics.keep_oks(|k| BenchView.growth_of(x.w, k).map_ok(|g| { key: k, text: if (g.model) g.class else "${BenchView.power(g.exponent)}  ${g.class}", r2: if (g.model) "${BenchView.power(g.exponent)}" else "R² ${Fmt.fixed(g.r2, 2)}", sev: BenchView.growth_severity(g) })), |g| g.key)),
 									|row| Html.button_s(
 										row.field(|g| "${Bench.metric_label(g.key)}\t${g.text}\t${g.r2}"),
 										[Engine.class_s(row.field(|g| g.key).map2(cells.bench_metric.signal(), |k, m| if (k == m) "growth-row active" else "growth-row"))],
@@ -1930,8 +1929,7 @@ ReportApp := [Report].{
 					[
 						Html.div("grid-head fn-cols", [head("Function", ""), head("Location", "opt"), head("Share of largest", ""), head("Growth", "num"), head("Class", "opt2"), head("Share per case", "opt")]),
 						Engine.each(
-							s.map(|x| x.card.rows),
-							|r| r.key,
+							s.map(|x| Engine.Rows.distinct(x.card.rows, |r| r.key)),
 							|row| {
 								r = row.item()
 								Html.div_attrs(
@@ -1991,8 +1989,7 @@ ReportApp := [Report].{
 					[
 						Html.span_s(s.map(|x| if (x.w.cases.len() > 1) "Case" else ""), [Engine.class("label")]),
 						Engine.each(
-							s.map(|x| ReportApp.case_choices(x.w)),
-							|c| c.key,
+							s.map(|x| Engine.Rows.distinct(ReportApp.case_choices(x.w), |c| c.key)),
 							|row| Html.button_s(
 								row.field(|c| c.label),
 								[Engine.class_s(row.field(|c| c.pick).map2(cells.bench_pick.signal(), |a, b| if (a == b) "chip active" else "chip"))],
@@ -2006,8 +2003,7 @@ ReportApp := [Report].{
 					[
 						Html.span_s(Engine.const("Profile"), [Engine.class("label")]),
 						Engine.each(
-							s.map(|x| BenchView.series_keys(x.w)),
-							|k| k,
+							s.map(|x| Engine.Rows.distinct(BenchView.series_keys(x.w), |k| k)),
 							|row| Html.button_s(
 								row.key().map(BenchView.series_label),
 								[Engine.class_s(row.key().map2(cells.bench_series.signal(), |a, b| if (a == b) "chip active" else "chip"))],
@@ -2159,8 +2155,7 @@ ReportApp := [Report].{
 				ReportApp.caveat_banner(s),
 				Html.div("grid-head hotb-cols", [head("Function", ""), head("Location", "opt"), head("Self", "num"), head("Total", "num")]),
 				Engine.each(
-					s.map(|x| BenchView.hot_rows(x.p, BenchView.series_of(x.w, One(0), "cpu"))),
-					|h| h.key,
+					s.map(|x| Engine.Rows.distinct(BenchView.hot_rows(x.p, BenchView.series_of(x.w, One(0), "cpu")), |h| h.key)),
 					|row| {
 						h = row.item()
 						Html.div_attrs(
@@ -2189,7 +2184,7 @@ ReportApp := [Report].{
 		"Notes",
 		"panel",
 		[
-			Engine.each(doc.map(|m| m.notes.map_with_index(|n, i| "${i.to_str()}\t${n}")), |n| n, |row| Html.p_s(row.key().map(ReportApp.after_tab), [Engine.class("note")])),
+			Engine.each(doc.map(|m| Engine.Rows.distinct(m.notes.map_with_index(|n, i| "${i.to_str()}\t${n}"), |n| n)), |row| Html.p_s(row.key().map(ReportApp.after_tab), [Engine.class("note")])),
 			Html.p_s(doc.map(|m| "schema ${m.schema} · ${Fmt.grouped(m.frames.len())} frames · ${Fmt.grouped(m.stacks.len())} stacks · ${Str.join_with(m.profiles.map(|p| "${p.key}: ${Fmt.grouped(p.weights.len())} weights"), ", ")}"), [Engine.class("muted")]),
 		],
 	)

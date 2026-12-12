@@ -57,5 +57,5 @@ target = Fuzz.target_with!({
 		)
 		Fuzz.keep
 	},
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

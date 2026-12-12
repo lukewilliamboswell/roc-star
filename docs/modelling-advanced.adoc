@@ -1,0 +1,505 @@
+[#deep-states-liveness-and-symbolic-models]
+= Deep states, liveness, and symbolic models
+
+The workflow in xref:modelling.adoc#model-a-component-and-check-it[Model a stateful component]
+catches safety bugs in small finite worlds and long random walks. Four harder
+questions come up once a component grows beyond that baseline:
+
+* Can a caller get permanently stuck while another part of the system keeps
+  running?
+* What if a bug sits four billion steps from `init`, right before a 32-bit
+  counter wraps?
+* Can you prove an invariant holds across *every* 64-bit state without
+  enumerating states?
+* How do you keep a large finite search fast without silently pruning real
+  bugs?
+
+Each section below starts with the bug class and introduces the `Model` engine
+built for it.
+
+[#can-always-recover]
+== Recovery, liveness, and fairness
+
+=== Spotting stranded states with `always_reachable`
+
+Suppose a caller cancels a request by sending a stop message. The network can
+drop that message, nothing retries it, and an unrelated keepalive link keeps
+flapping up and down. Nothing crashes, the machine never comes to rest (so
+`at_rest` never fires), and one lucky run delivers the stop message (so a
+`sometimes` goal still passes). Even so, once the stop message is dropped, the
+caller can never finish.
+
+Add `Model.always_reachable` to catch states with no way back to a target
+condition:
+
+[source,roc]
+----
+rules: [
+    Model.sometimes("a caller finishes", |state| state.caller == Done),
+    Model.at_rest("only a finished caller rests", |state| state.caller == Done),
+    Model.always_reachable("the caller can always still finish", |state| state.caller == Done),
+]
+----
+
+Without `always_reachable`, `Model.explore` answers `Holds(Exhausted)`. With
+it, the search answers:
+
+[source,text]
+----
+Stranded({ rule: "the caller can always still finish", trace: [Cancel, Lose] })
+----
+
+To check `always_reachable`, `explore` records transitions between visited
+states and walks backwards from every state matching the predicate. Any state
+sitting at the depth limit that the search did not expand is assumed still able
+to recover, so a `Stranded` verdict is final even when the search is `Bounded`:
+a bounded search may miss a stranded state, but it never reports a false one.
+Machines without `always_reachable` pay no extra memory cost.
+
+=== Catching livelock with `eventually` and `leads_to`
+
+Fixing the dropped stop message with a retry event removes the stranded state:
+from any state, a retry *can* succeed. Yet a bug in retry backoff or priority
+scheduling can still let the system spin forever without ever finishing the
+request. No state is stranded, because a path to `Done` still exists, but a
+live execution can loop forever avoiding it.
+
+Two temporal liveness rules catch runs that fail to make progress:
+
+`Model.eventually(name, target)`:: Along every complete run from `init`, some
+state must satisfy `target`.
+`Model.leads_to(name, trigger, response)`:: Whenever a reachable state
+satisfies `trigger`, every complete continuation from that state must later
+reach a state satisfying `response`.
+
+When a liveness rule fails, `Model.explore` returns
+`Unfulfilled({ rule, stem, cycle })`. This counterexample is a *lasso*: `stem`
+is a finite prefix from `init` into a bad state, and `cycle` is a repeating
+loop of events where the machine stays busy forever without ever satisfying the
+rule. If `cycle` is empty (`[]`), the machine halted at the end of `stem`
+without satisfying the rule. Suite reports display both the stem and the
+loop-back point.
+
+=== Ruling out unfair schedules with `weakly_fair` and `strongly_fair`
+
+As soon as you add `eventually` or `leads_to` to a model with background
+events, the checker will often hand back an unrealistic lasso: the keepalive
+link flaps forever and the retry event simply never gets scheduled. That loop
+is mathematically valid unless you tell the checker that certain actions
+actually get a turn.
+
+Add fairness rules to exclude starving loops:
+
+`Model.weakly_fair(name, matches)`:: If an event matching `matches` stays
+*continuously* enabled at every state of a cycle, that cycle must take it at
+least once. Use this for actions that stay ready until taken, such as a retry
+timer or a worker pulling from a non-empty queue.
+`Model.strongly_fair(name, matches)`:: If an event matching `matches` is
+enabled *infinitely often* along a cycle (even if other events temporarily
+disable and re-enable it), that cycle must take it at least once. Use this for
+contended locks or channels that open and close repeatedly.
+
+Only `Model.explore` (and `explore_target` / `explore_exact_target`) checks
+`always_reachable`, `eventually`, `leads_to`, `weakly_fair`, and
+`strongly_fair`. Single-path fuzz targets ignore temporal rules, and symbolic
+engines reject them with `Err(UnsupportedRule(..))`.
+
+== Check billions of steps away by induction
+
+Suppose a protocol carries a 32-bit sequence number and its send guard checks
+`sent < acked + 4`. Near zero everything works. One step before `U32.highest`,
+`acked + 4` overflows and crashes. Neither breadth-first search nor a random
+walk starting from `0` will ever take four billion steps to get there.
+
+*Induction* skips the four billion steps and checks the transition rule directly:
+
+. *Base case:* verify that `init` satisfies every `always` rule.
+. *Induction step:* pick *any* state that satisfies every `always` rule, take
+  each enabled event once, and verify that every resulting state and transition
+  still satisfies `always`, `step_always`, and `at_rest`.
+
+If both hold, no reachable state can ever break the rules, even billions of
+steps from `init`. An `always` rule set strong enough to pass this one-step
+check is an *inductive invariant*.
+
+`Model.step_from(machine, state)` tests one candidate state and returns a
+`Model.StepVerdict`:
+
+[cols="1,3",options="header"]
+|===
+|Verdict |Meaning
+
+|`Outside({ rule })`
+|`state` itself breaks an `always` rule, so this state tells you nothing about
+reachable states.
+
+|`Preserved({ events, reached })`
+|Every enabled event kept all `always` and `step_always` rules, and `reached`
+lists the goals hit.
+
+|`Broken({ rule, event })`
+|Starting from a rule-satisfying state, `event` broke an `always` or
+`step_always` rule.
+
+|`Stuck({ rule })`
+|`state` satisfies every `always` rule, yet is at rest where an `at_rest` rule
+forbids stopping.
+|===
+
+`Model.step_target` runs `step_from` as a fuzz target over a typed state
+generator, automatically rejecting `Outside` states:
+
+[source,roc]
+----
+target = Model.step_target({
+    name: "counter steps",
+    machine: counter,
+    generator: Fuzz.u64_in(0, 3),
+    examples: [Fuzz.example({ name: "at the top", revision: "1", make: || 3 })],
+})
+----
+
+Expect two iterations when using `step_target`:
+
+Strengthening invariants:: A `Broken` or `Stuck` result may be a real bug, or
+it may start from an *unreachable* state that your `always` rules forgot to
+forbid (for example, `got > sent` in a sliding window). Adding the missing
+relationship to `rules` rules out that bogus state and documents a real
+invariant of the design.
+Generating valid states:: Because `Outside` states are rejected, watch the
+campaign report's rejected count. Put boundary states in `examples`, write a
+constructive generator, or use
+xref:solve-advanced.adoc#generate-rare-valid-inputs-for-fuzzing[`Solve` steering]
+to repair proposals that must satisfy tight arithmetic relationships.
+
+== Prove unbounded bitvector models symbolically
+
+Fuzzing `step_target` samples deep states, yet a 64-bit sliding-window protocol
+with three counters (`acked`, `got`, `sent`) has `2^192` states. When a state
+machine's fields are fixed-width integers and booleans, you can express it as a
+`Model.SymbolicMachine` and ask `Solve` to prove invariants across *every*
+value at once.
+
+=== Define a `Model.SymbolicMachine`
+
+A `SymbolicMachine(state, event)` uses the same `Model.Rule` constructors as a
+concrete `Model.Machine`, except each rule returns a `Solve.Claim` instead of a
+`Bool`. Actions are declared with `Model.symbolic_action` (for unit events
+with no payload) or `Model.symbolic_action_with` (for events carrying symbolic
+parameters):
+
+[source,roc]
+----
+CounterEvent : [Tick, Clear]
+
+counter_sym : Model.SymbolicMachine(Solve.Uint, CounterEvent)
+counter_sym = {
+    vars: Solve.u64,
+    init: Solve.Uint.from_u64(0),
+    same: |a, b| a.eq(b),
+    choose: |cond, a, b| Solve.if_else(cond, a, b),
+    share: |s| s.shared(),
+    actions: [
+        Model.symbolic_action(Tick, |s| s.lt(1_000_000), |s| s + 1),
+        Model.symbolic_action(Clear, |s| s.eq(1_000_000), |_| Solve.Uint.from_u64(0)),
+    ],
+    rules: [
+        Model.always("stays within limit", |s| s.lte(1_000_000)),
+        Model.at_rest("never stalls", |_| Solve.truth(Bool.False)),
+        Model.sometimes("reaches limit", |s| s.eq(1_000_000)),
+    ],
+}
+----
+
+Give each rule a unique name, including goals. Reusing a name returns
+`Err(DuplicateRule(name))`.
+
+Declare each `Solve.Uint` or `Solve.Claim` field exactly once in `vars` or in
+the action's `event` builder. You can use records, tuples, fixed-length
+lists and fixed tag constructors. For example, `Solve.map(Solve.u8, |x| Put(x))`
+declares a byte payload. Keep arithmetic in guards and steps. Dropping,
+duplicating or transforming a free variable in a builder returns
+`UnsupportedStateDomain` or `UnsupportedEventDomain`. Use the compiler's
+structural encoder (`encoder_for : _` on nominal wrappers). A custom encoder
+is trusted to expose all fields and preserve their identity.
+
+Match `init` to the declared widths and ranges. Use typed constants such as
+`Solve.Uint.from_u8(0)` in states and progress witnesses. A bare
+`Solve.num(0)` takes its width from each use. A counter with
+`vars: Solve.u8_in(0, 1)` can start at `Solve.Uint.from_u8(0)` and increment
+under `s.lt(1)`. Changing that guard to `s.lt(2)` enables a transition
+outside the domain. The engine reports a failure of `state domain`. The
+safety checks require every field of an enabled successor to be defined,
+including fields that no rule reads.
+
+Supply `same` for differential checks. Proofs compare all state fields when
+checking for progress or pruning repeated states in k-induction. Use
+`choose` to branch and `share` to share terms across unrolled steps. Each
+unrolled step checks that the resulting state equals the selected action's
+successor. Build terms with symbolic operations such as `.eq` and
+`Solve.if_else`. Host-language inspection of term structure or branching on
+whether a term is concrete can produce different programs for proof and
+replay.
+
+For a parameterized action (`symbolic_action_with`) in an `at_rest` check,
+use full-width event declarations and supply
+`progress_witness: Witness(|state| ...)`. Only an event in the declared
+domain that satisfies the guard and changes state can demonstrate progress.
+The engine checks suspected deadlocks against the action's free variables
+and reports `WeakProgressWitness` if a legal event could still make progress.
+
+=== Symbolic engines and suite targets
+
+Four symbolic engines cover 1-step proofs, bounded bug hunting, multi-step
+induction, and goal witness synthesis. Every engine has a `*_detailed` variant
+returning per-claim solver metrics, action-vacuity outcomes, and goal checks,
+and the three verification engines have suite target wrappers:
+
+[cols="1,1,2",options="header"]
+|===
+|Pure API (`*_detailed`) |Suite target |What it checks
+
+|`Model.prove_inductive`
+|`Model.prove_inductive_target`
+|Checks `init`, proves domain closure and safety under each action guard
+and the `always` invariants, and checks `at_rest` over invariant states.
+
+|`Model.bmc`
+|`Model.bmc_target`
+|Bounded model checking from `init` up to `depth` steps. Finds shortest
+counterexamples (`Violated`, `Deadlock`, `Crashes`); passing exits with bounded
+status `passed_bounded`.
+
+|`Model.prove_k_inductive`
+|`Model.prove_k_inductive_target`
+|Automatically tries `k = 1..=max_k` simple-path induction. Handles properties
+that need `k` steps of history to become inductive (such as a two-stage
+pipeline where `stage2` only depends on what entered `stage1` one step earlier)
+without forcing you to invent extra auxiliary invariants.
+
+|`Model.find_goal`
+|(or `check_goals` on the targets above)
+|Synthesizes a shortest concrete trace up to `depth` reaching a named
+`sometimes` or `step_sometimes` goal.
+|===
+
+=== Certification, action-guard vacuity, and goal checking
+
+Three built-in checks keep symbolic proofs honest:
+
+Automatic DRUP certification (`certify`):: On `prove_inductive_target`,
+`bmc_target`, and `prove_k_inductive_target`, `certify` defaults to `Auto`:
+`prove_inductive_target` and `bmc_target` certify UNSAT proof claims directly
+up to `Solve.auto_certify_max_clauses` (20,000), while `prove_k_inductive_target`
+(winning `k` replay) and UNSAT `find` queries apply both the 20,000-clause and
+`Solve.auto_certify_max_conflicts` (5,000) caps. (Direct pure calls such as
+`Model.prove_inductive` default to `certify: Off` unless you pass `certify: Auto`
+or `certify: Always`.) Pass `--certify` to `TARGET suite` (or set
+`ROC_STAR_SOLVE_CERTIFY=1`) to force `Always` certification on every symbolic
+claim.
+Action-guard non-vacuity (`vacuity`):: A typo in a guard (such as `s.lt(0)` on
+an unsigned counter) disables an action completely; 1-step or `k`-step induction
+would then skip that action and still report `Proved`. Both `prove_inductive`
+and `prove_k_inductive` default to `vacuity: Check`. After safety and `at_rest`
+hold, the engine checks that each action's guard is satisfiable under the
+`always` invariants, returning `VacuousAction({ action_index, effort })` if an
+action can never fire. A satisfying assignment can be unreachable from
+`init`. Use a `step_sometimes` goal to request a reachable witness.
+Checking each action guard directly avoids false
+positives on deadlock-free `at_rest` rules and finite-diameter `k`-induction
+prefixes. Set `vacuity: Ignore` only if an intentionally dead action is
+expected.
+Checking declared goals (`check_goals`):: Safety induction proves nothing about
+`sometimes` or `step_sometimes` goals on its own. `check_goals` defaults to
+`Ignore`; if the machine declares goals and `check_goals` stays `Ignore`, suite
+targets emit a `symbolic_goals_unchecked` caveat in the report. Pass
+`check_goals: CheckWithin(depth)` to synthesize concrete witnesses for every
+declared goal up to `depth` under the remaining conflict budget. After
+safety succeeds, the detailed APIs report each goal separately. Compact
+`prove_inductive`, `prove_k_inductive` and `bmc` return
+`Err(UnreachedGoal({ name, depth }))` for a bounded miss or `Err(GaveUp(..))`
+when a goal query runs out of budget. A miss leaves deeper paths open.
+
+=== Close the encoding gap with zero-SAT differential cross-checking
+
+A `Model.SymbolicMachine` is a separate definition from your concrete
+`Model.Machine` (and compiled Roc implementation). Proving an invariant on
+`counter_sym` only proves it for the symbolic encoding: if you wrote `< 4` in
+the symbolic guard and `<= 4` in the concrete implementation, the proof can
+pass while production code fails.
+
+`Model` provides zero-SAT differential cross-checking that evaluates your
+symbolic machine on concrete values via `.eval()`, with no SAT calls at all. At
+every visited state and step, it checks:
+
+* `init` agreement (`InitMismatch`) and domain membership of lifted states
+  and concrete enabled events (`StateOutsideDomain`, `EventOutsideDomain`)
+* `same`, `choose`, and `share` helper sanity (`HelperMismatch`, enabled by
+  `check_helpers: Bool.True`)
+* agreement between `guard` and `enabled` for the enabled events and
+  additional legal probes (`GuardMismatch`)
+* `step` state equality (`StepMismatch`)
+* `at_rest` agreement (`AtRestMismatch`)
+* matching rules across `always`, `step_always`, `sometimes`, `step_sometimes`,
+  and `at_rest` (`RuleMismatch`), symbolic-only auxiliary invariants
+  (`SymbolicInvariantViolated`, enabled by `check_symbolic_only_rules: Bool.True`),
+  and optional exact rule-inventory equality (`require_matching_rules: Bool.True`,
+  reporting `RuleInventoryMismatch`)
+* symbolic crashes or out-of-range action indices (`SymbolicCrashed`,
+  `InvalidActionIndex`)
+
+When both machines share unit event tags, `Model.unit_bridge(symbolic, lift_state)`
+builds the `CrossCheckBridge` with zero boilerplate and automatically probes
+every unit event at every state. For parameterized events, write a
+`Model.CrossCheckBridge` record directly (`lift_state`, `lift_event`,
+`action_index`, and optional `probe_events`).
+
+Read the `extent` in an `Agreed` result. `Trace` covers only the visited
+trace. `Bounded` means a search limit stopped exploration. `Probed` means
+the concrete queue emptied, but parameterized actions, missing unit probes
+or collisions in the supplied state key limit coverage. `Exhausted`
+requires complete unit-action coverage and distinct keys for visited
+states. All of these checks rely on the bridge and the supplied concrete
+machine. Include disabled events in `probe_events` to catch guards that
+accept too much.
+
+[source,roc]
+----
+bridge = Model.unit_bridge(counter_sym, Solve.Uint.from_u64)
+
+# Cross-check the concrete machine against the symbolic encoding near init
+expect Model.cross_check_explore({
+    concrete: counter_conc,
+    symbolic: counter_sym,
+    bridge,
+    depth: 10,
+    key: |s| s,
+}) == Agreed({ states: 11, steps: 10, extent: Bounded })
+----
+
+Five entry points cover unit tests, counterexample replay, and fuzz campaigns:
+
+[cols="1,3",options="header"]
+|===
+|Function |Use
+
+|`Model.cross_check_trace`
+|Check one concrete event trace against the symbolic machine.
+
+|`Model.cross_check_explore`
+|Breadth-first explore the concrete machine up to `depth` (and `max_states`),
+returning a shortest `Disagreed({ trace, discrepancy })` if the models diverge.
+
+|`Model.replay_symbolic_trace`
+|Lower a symbolic counterexample or witness trace (from `bmc`,
+`prove_k_inductive`, or `find_goal`) via `lower_event` and run it through
+`cross_check_trace` to confirm it reproduces on the concrete machine.
+
+|`Model.cross_check_walk_target`
+|Suite fuzz target running random walks on `concrete` and checking every step
+against `symbolic`, linked via `paired_target_name`.
+
+|`Model.cross_check_apply_target`
+|Suite fuzz target decoding arbitrary concrete event lists (`decode`) and
+differentially checking them against `symbolic`.
+|===
+
+== Handle larger finite state spaces safely
+
+When a concrete model grows to multiple actors or deeper queues, plain
+breadth-first search can hit memory or time limits. Four options in
+`Model.Options` shrink or bound the search, with safeguards to keep the results
+trustworthy:
+
+=== Symmetry reduction
+
+If three worker replicas are interchangeable, visiting `(Idle, Busy, Idle)` and
+`(Busy, Idle, Idle)` explores the same behavior twice. Two helpers collapse
+equivalent states inside `options.key`:
+
+`Model.canonical_bag(items, tag_count, tag_index)`:: Counts how many actors sit
+in each finite state (`0 .. tag_count - 1`), returning a hashable `List(U64)`.
+`Model.renumber_ids(ids)`:: Renumbers opaque actor or key IDs in
+first-occurrence order (`0, 1, 2, ...`).
+
+To merge these states, choose `key_mode: AssumeSymmetry` explicitly.
+Check that the symmetry preserves the initial conditions, enabled transitions
+and rule labels. `EveryStep` checks concrete states reached by the reduced
+search. It cannot check paths lost after a merge. A clean reduced run returns
+`Holds(Conditional)`. Compare with full-state search on small instances.
+
+For temporal rules, distinct workers may have distinct fairness obligations.
+If two workers alternate who can finish, neither finish action stays enabled.
+Merging the states can make a finish look continuously enabled and hide a
+fair cycle. Temporal, recovery, resting-state and active partial-order checks
+therefore require equal states on every key revisit, even with
+`AssumeSymmetry`. A conflicting revisit returns `KeyCollision`.
+
+=== State budgets and compact fingerprints
+
+`options.max_states`:: Caps the number of distinct states visited. The limit is
+checked between complete node expansions, so a `Bounded` run (with
+`bounded_reason: States`) never leaves half-expanded states in the graph.
+`options.dedup: Fingerprint128(Model.blake3_fingerprint)`:: Stores 128-bit
+`(U64, U64)` BLAKE3 fingerprints instead of full keys, cutting memory use on
+large states. `explore` automatically enforces `verify: EveryStep` when
+fingerprinting is active. A clean safety search is `Conditional` because a
+collision may omit paths. Temporal, recovery and resting-state checks retain
+the full state for comparison, reducing the memory savings. Any key containing a `Dict` or `Set` must
+canonicalize entry order before hashing so equal states produce identical
+fingerprints.
+
+=== Sleep-set partial-order reduction (`options.independent`)
+
+When two enabled events do not affect each other (for instance, worker A
+updating slot 1 and worker B updating slot 2), taking `[A, B]` and `[B, A]`
+reaches the exact same state. Setting `options.independent: Independent(indep)`
+turns on sleep-set partial-order reduction so `explore` skips redundant
+interleavings of independent actions.
+
+An independence predicate is sound only when it satisfies four laws at every
+reachable state `s` and enabled pair `(a, b)`:
+
+. *Irreflexive:* `indep(a, a)` is `Bool.False`.
+. *Symmetric:* `indep(a, b) == indep(b, a)`.
+. *Preserves enabledness:* taking `a` does not disable `b`, and taking `b` does
+  not disable `a`.
+. *Commutes:* `key(step(step(s, a), b)) == key(step(step(s, b), a))`, with an
+  injective `key`.
+
+`Independent(indep)` checks every enabled pair at each expanded state,
+including slept transitions. A violation yields `PorUnsound` with the
+offending pair and trace. Pruned paths can contain additional states, so
+a clean result remains `Conditional`.
+
+Use `ValidateIndependent(indep)` to first search the same model without
+pruning. A bounded validation leaves the reduction conditional. Exhaustive
+validation permits `Exhausted` once the reduced search also finishes.
+For a separate diagnostic run use
+`Model.check_independence(machine, { depth, key, independent })`. Require
+`Valid({ extent: Exhausted, .. })` for the entire model. Both checks compare
+the final states and keys of each commuting pair.
+
+Partial-order reduction is automatically disabled (with a suite report note)
+when step rules (`step_always`, `step_sometimes`), temporal or liveness rules,
+or `Fingerprint128` deduplication are active.
+
+== Know the limits
+
+* *Temporal and liveness rules run only in `explore`.* Checking
+  `always_reachable`, `eventually`, `leads_to`, `weakly_fair`, and
+  `strongly_fair` stores the outgoing transitions of visited states. Fuzz
+  targets ignore them, and symbolic engines reject them with
+  `Err(UnsupportedRule(..))`.
+* *Symbolic models cover fixed-width bitvectors and fixed-length lists.* They
+  cannot quantify over dynamically sized collections or strings, and heavy
+  bitvector multiplication grows sharply with bit width.
+* *A `SymbolicMachine` proves properties of its symbolic encoding.* Always pair
+  symbolic proofs with `cross_check_explore` or `cross_check_walk_target` /
+  `cross_check_apply_target` to detect differences between the symbolic
+  encoding and concrete machine on the states and events checked.
+* *`Fingerprint128` trades exact equality for memory.* A 128-bit BLAKE3
+  fingerprint has negligible accidental collision probability, yet it still
+  relies on deterministic canonicalization of any `Dict` or `Set` inside `key`.
+The link:api/Model/index.html[`Model` API reference] documents every type and
+function.

@@ -5,14 +5,20 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from collections import defaultdict
 
 
-DEFAULT_ROC = "/Users/luke/roc-macos_apple_silicon-0.1.0/roc"
-DEFAULT_Z3 = "/opt/homebrew/bin/z3"
+def resolve_binary(cli_value: str | None, env_var: str, name: str) -> str:
+    candidate = cli_value or os.environ.get(env_var) or shutil.which(name)
+    if not candidate:
+        raise SystemExit(
+            f"error: could not find '{name}' on PATH; pass --{name} or set {env_var}"
+        )
+    return candidate
 
 
 def parse_smt_scalar(val_str: str) -> int:
@@ -92,12 +98,122 @@ def verify_roc_model_in_z3(z3_bin: str, smt_script: str, decls: list[dict], valu
     return status
 
 
+WIDTHS = (1, 3, 8, 16, 32, 64)
+OPERATIONS = (
+    "add sub mul add_wrap sub_wrap mul_wrap and or xor not div rem "
+    "sadd ssub smul sdiv srem left right rol ror clz ctz pop guarded"
+).split()
+
+
+def reference(op, w, x, y):
+    """Independent integer semantics. None means the operation should fault."""
+    top = 1 << w
+    mask = top - 1
+    signed = op.startswith("s") and op[1:] in {"add", "sub", "mul", "div", "rem"}
+    if signed:
+        op = op[1:]
+        x = x - top if x >= top // 2 else x
+        y = y - top if y >= top // 2 else y
+    if op in {"div", "rem", "guarded"}:
+        if not y:
+            return x if op == "guarded" else None
+        q = abs(x) // abs(y)
+        if (x < 0) != (y < 0):
+            q = -q
+        # Remainder stays representable even when the quotient overflows.
+        result = (x - q*y) if op == "rem" else q
+    elif op in {"add", "sub", "mul"}:
+        result = {"add": x + y, "sub": x - y, "mul": x * y}[op]
+    else:
+        n = y % w
+        return {
+            "add_wrap": x + y, "sub_wrap": x - y, "mul_wrap": x * y,
+            "and": x & y, "or": x | y, "xor": x ^ y, "not": ~x,
+            "left": x << n, "right": x >> n,
+            "rol": (x << n) | (x >> (w-n)), "ror": (x >> n) | (x << (w-n)),
+            "clz": w - x.bit_length(), "ctz": (x & -x).bit_length() - 1 if x else w,
+            "pop": x.bit_count(),
+        }[op] & mask
+    lo = -(top // 2) if signed else 0
+    return result & mask if lo <= result < lo + top else None
+
+
+def check_circuit(z3_bin, line):
+    """Check existence and exclude incorrect models of out(x,y)==z for selected x,y."""
+    op, width, wires, domain, holds, clauses = line.split("|")
+    w, inputs, flat = int(width), json.loads(wires), json.loads(clauses)
+    if len(inputs) != 3 or any(len(bits) != w for bits in inputs) or not flat or flat[-1]:
+        raise ValueError(f"invalid circuit for {op}/{w}")
+
+    def lit(i):
+        return f"v{i}" if i > 0 else f"(not v{-i})"
+
+    def pins(bits, value):
+        return "(and " + " ".join(lit(b if value & (1 << i) else -b)
+                                  for i, b in enumerate(bits)) + ")"
+
+    ids = {abs(i) for i in flat + sum(inputs, []) + [int(domain), int(holds)] if i}
+    script = ["(set-logic QF_BV)"] + [f"(declare-const v{i} Bool)" for i in sorted(ids)]
+    clause = []
+    for i in flat:
+        if i:
+            clause.append(lit(i))
+        else:
+            script.append("(assert (or " + " ".join(clause) + "))" if clause else "(assert false)")
+            clause = []
+    script.append(f"(assert {lit(int(domain))})")
+    top = 1 << w
+    points = range(top) if w <= 3 else sorted({
+        0, 1, 2, 3, w - 1, w, top // 2 - 1, top // 2, top // 2 + 1, top - 2, top - 1,
+    })
+    cases = []
+    for x in points:
+        for y in points:
+            expected = reference(op, w, x, y)
+            result = "false" if expected is None else pins(inputs[2], expected)
+            script.append(f"(push) (assert {pins(inputs[0], x)}) (assert {pins(inputs[1], y)})")
+            # Both output polarities must be possible for a defined word. An
+            # XOR check alone would miss a circuit with no models for an input.
+            script.append(f"(check-sat-assuming ({lit(int(holds))}))")
+            script.append(f"(check-sat-assuming ({lit(-int(holds))}))")
+            script.append(f"(assert (xor {lit(int(holds))} {result})) (check-sat) (pop)")
+            cases.append((x, y, expected))
+    proc = subprocess.run([z3_bin, "-in", "-smt2"], input="\n".join(script),
+                          text=True, capture_output=True, timeout=90, check=True)
+    answers = proc.stdout.splitlines()
+    if len(answers) != len(cases) * 3:
+        raise RuntimeError(f"missing Z3 answers on {op}/{w}: {proc.stderr}")
+    for i, (x, y, value) in enumerate(cases):
+        actual = answers[i*3:i*3+3]
+        expected = ["unsat" if value is None else "sat", "sat", "unsat"]
+        if actual != expected:
+            raise RuntimeError(f"{op}/{w}({x}, {y}) expected {value}, Z3 {actual} vs {expected}")
+    return (op, w), len(answers)
+
+
+def check_circuits(z3_bin, runner_bin):
+    todo = {(op, w) for op in OPERATIONS for w in WIDTHS}
+    count = 0
+    data = subprocess.check_output([runner_bin, "--circuits"], text=True, timeout=180)
+    for line in data.splitlines():
+        key, size = check_circuit(z3_bin, line)
+        todo.remove(key)
+        count += size
+    if todo:
+        raise RuntimeError(f"missing circuits: {sorted(todo)}")
+    print(f"Validated {len(OPERATIONS)} operators at {WIDTHS} bits with {count} Z3 queries.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run 8-64 bit Z3 differential checks against roc-star.")
-    parser.add_argument("--roc", default=DEFAULT_ROC, help="Path to roc compiler")
-    parser.add_argument("--z3", default=DEFAULT_Z3, help="Path to z3 binary")
+    parser.add_argument("--roc", default=None, help="Path to roc compiler (default: $ROC or 'roc' on PATH)")
+    parser.add_argument("--z3", default=None, help="Path to z3 binary (default: $Z3 or 'z3' on PATH)")
     parser.add_argument("--per-width", type=int, default=15, help="Random cases per width (8, 16, 32, 64)")
+    parser.add_argument("--strict", action="store_true", help="Check raw circuits and reject every unknown or budget exit")
     args = parser.parse_args()
+
+    roc_bin = resolve_binary(args.roc, "ROC", "roc")
+    z3_bin = resolve_binary(args.z3, "Z3", "z3")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     runner_roc = os.path.join(script_dir, "z3_diff_runner.roc")
@@ -106,7 +222,7 @@ def main() -> int:
         runner_bin = os.path.join(tmpdir, "z3_diff_runner")
         print(f"Building {runner_roc} (--opt=speed)...")
         build_proc = subprocess.run(
-            [args.roc, "build", "--opt=speed", runner_roc, f"--output={runner_bin}"],
+            [roc_bin, "build", "--opt=speed", runner_roc, f"--output={runner_bin}"],
             text=True,
             capture_output=True,
         )
@@ -114,6 +230,14 @@ def main() -> int:
             print(build_proc.stdout)
             print(build_proc.stderr, file=sys.stderr)
             return 1
+
+        if args.strict:
+            # Run this in its own process. A backend trap must fail the gate.
+            observed = json.loads(subprocess.check_output(
+                [runner_bin, "--native-remainder", "--divisor", "-1"], text=True, timeout=15))
+            if observed != [0, 0, 0, 0]:
+                raise RuntimeError(f"native signed minimum remainder by -1: {observed}")
+            check_circuits(z3_bin, runner_bin)
 
         print(f"Running roc-star solver corpus (per_width={args.per_width})...")
         dump_proc = subprocess.run(
@@ -128,6 +252,8 @@ def main() -> int:
         cases = [json.loads(line) for line in dump_proc.stdout.splitlines() if line.strip()]
         print(f"Loaded {len(cases)} cases across 8/16/32/64 bits ({len(cases) * 2} queries). Running Z3 differential checks...")
 
+        if not cases or {c["width"] for c in cases} != {8, 16, 32, 64}:
+            raise RuntimeError("Incomplete SMT corpus")
         discrepancies = []
         z3_models_to_eval = []
         stats_by_width = defaultdict(lambda: defaultdict(int))
@@ -137,12 +263,14 @@ def main() -> int:
             w = c["width"]
             name = c["name"]
             decls = c["decls"]
-            allow_gave_up = c["allow_gave_up"]
+            allow_gave_up = c["allow_gave_up"] and not args.strict
+            if c["roc_failing"]["status"] not in {"Proved", "Refuted", "Crashes", "GaveUp"} or c["roc_holding"]["status"] not in {"None", "Found", "GaveUp"}:
+                raise RuntimeError(f"unexpected status: {name}")
             stats_by_width[w]["cases"] += 1
 
             # 1. Check Failing query (`Proved` vs Z3 `unsat`, `Refuted`/`Crashes` vs Z3 `sat`)
             rf = c["roc_failing"]
-            zf_status, zf_model = run_z3(args.z3, c["smt_failing"], len(decls), want_model=True)
+            zf_status, zf_model = run_z3(z3_bin, c["smt_failing"], len(decls), want_model=True)
             stats_by_width[w][f"z3_failing_{zf_status}"] += 1
             if zf_status == "unknown":
                 stats_by_width[w]["z3_unknown"] += 1
@@ -157,7 +285,7 @@ def main() -> int:
                 if zf_status not in ("sat", "unknown"):
                     discrepancies.append(f"[{w}b] {name} (Failing): roc={rf['status']}, z3={zf_status}")
                 elif zf_status == "sat":
-                    pin_status = verify_roc_model_in_z3(args.z3, c["smt_failing"], decls, rf["values"])
+                    pin_status = verify_roc_model_in_z3(z3_bin, c["smt_failing"], decls, rf["values"])
                     if pin_status != "sat":
                         discrepancies.append(f"[{w}b] {name} (Failing model): roc={rf['values']} rejected by z3 ({pin_status})")
                     else:
@@ -171,7 +299,7 @@ def main() -> int:
 
             # 2. Check Holding query (`None` vs Z3 `unsat`, `Found` vs Z3 `sat`)
             rh = c["roc_holding"]
-            zh_status, zh_model = run_z3(args.z3, c["smt_holding"], len(decls), want_model=True)
+            zh_status, zh_model = run_z3(z3_bin, c["smt_holding"], len(decls), want_model=True)
             stats_by_width[w][f"z3_holding_{zh_status}"] += 1
             if zh_status == "unknown":
                 stats_by_width[w]["z3_unknown"] += 1
@@ -186,7 +314,7 @@ def main() -> int:
                 if zh_status not in ("sat", "unknown"):
                     discrepancies.append(f"[{w}b] {name} (Holding): roc=Found, z3={zh_status}")
                 elif zh_status == "sat":
-                    pin_status = verify_roc_model_in_z3(args.z3, c["smt_holding"], decls, rh["values"])
+                    pin_status = verify_roc_model_in_z3(z3_bin, c["smt_holding"], decls, rh["values"])
                     if pin_status != "sat":
                         discrepancies.append(f"[{w}b] {name} (Holding model): roc={rh['values']} rejected by z3 ({pin_status})")
                     else:
@@ -224,6 +352,8 @@ def main() -> int:
                 else:
                     stats_by_width[w]["z3_models_verified_by_term"] += 1
 
+        discrepancies.extend(check_open_equality(roc_bin))
+
         print("\n=== Z3 Differential Validation Summary ===")
         for w in sorted(stats_by_width.keys()):
             st = stats_by_width[w]
@@ -242,6 +372,25 @@ def main() -> int:
 
         print(f"\nPASS: 0 discrepancies across {len(cases)} cases ({len(cases) * 2} queries) at 8, 16, 32, and 64 bits!")
         return 0
+
+
+def check_open_equality(roc_bin: str) -> list[str]:
+    """Each fixture must fail only at the symbolic host comparison."""
+    errors = []
+    fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "open-equality")
+    for kind in ("uint", "claim"):
+        fixture = os.path.normpath(os.path.join(fixtures, kind, "main.roc"))
+        proc = subprocess.run([roc_bin, "test", fixture], text=True, capture_output=True)
+        output = proc.stdout + proc.stderr
+        if not (
+            proc.returncode == 1
+            and "Solve: == and != require closed terms." in output
+            and re.search(r"OpenEquality\.roc:\d+:\d+", output)
+            and re.search(r"(?m)^\s*1 failed\s*$", output)
+            and re.search(r"(?m)^\s*0 compiler errors\s*$", output)
+        ):
+            errors.append(f"Expected only an open {kind} comparison rejection in {fixture}, got exit {proc.returncode}: {output}")
+    return errors
 
 
 if __name__ == "__main__":

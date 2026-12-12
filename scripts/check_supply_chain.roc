@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	deflate: "https://github.com/lukewilliamboswell/roc-deflate/releases/download/0.6.0-rc2/CQoQh2ycoMgMbrkSnQJdsEhWjp67fYrT7hWwgQXynEBy.tar.zst",
-	roc: "nightly-2026-11-27-f79ae91",
+	roc: "0.1.0",
 	tar: "https://github.com/lukewilliamboswell/roc-tar/releases/download/0.0.3-rc1/8egXmMy7h6TTkRzUmxWygp2GnPe4mBSNGy5Q2ZZYkppu.tar.zst",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 	zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc6/CxK9QaRb2VBQn2hKHAmSQ1zFYW2AGNC6XLuDXeHDamZY.tar.zst",
@@ -50,6 +50,9 @@ main! = |raw_args| {
 validate_script_headers! = |root| {
 	blueprint = Path.read_utf8!(Path.join(root, "Blueprint.roc"))?
 	tooling_roc = Tooling.stable_tag(blueprint)?
+	if !blueprint.contains("Fetch(\"roc\", Recipes.roc_release(\"${tooling_roc}\"))") {
+		return Err(PlatformCompilerMustMatchToolingRelease(tooling_roc))
+	}
 	locked = Tooling.roc_packages(blueprint)?
 	scripts = Files.direct_files!(Path.join(root, "scripts"))?.keep_if(|path| Path.ext(path).map_ok(Path.display) == Ok("roc"))
 	for path in scripts {
@@ -157,11 +160,13 @@ validate_recipe_paths! = |root| {
 	Ok({})
 }
 
-## The platform, its targets and every other Roc file outside scripts/ float
-## on the latest nightly, so none of them may carry a compiler pin.
+## Keep the compiler choice in Blueprint. Applications remain usable with
+## other compilers for compatibility checks.
 validate_unpinned_sources! = |root| {
-	if Path.exists!(Path.join(root, ".roc-version"))? {
-		return Err(LegacyRocVersionFile)
+	for relative in legacy_pin_files {
+		if Path.exists!(Path.join(root, relative))? {
+			return Err(LegacyCompilerPinFile(relative))
+		}
 	}
 	for name in AutomationIO.tracked!(root, ["*.roc"])? {
 		if name != "Blueprint.roc" and !Script.starts_with(name, "scripts/") {
@@ -173,6 +178,11 @@ validate_unpinned_sources! = |root| {
 	}
 	Ok({})
 }
+
+legacy_pin_files = [".roc-version", ".github/roc-nightly.json"]
+
+## Both legacy compiler-pin files are rejected.
+expect legacy_pin_files.contains(".roc-version") and legacy_pin_files.contains(".github/roc-nightly.json")
 
 ## Every target depends on the working tree's platform by relative path, and
 ## every part of a case that is switched off says why.
@@ -198,12 +208,18 @@ pins_compiler = |source|
 		_ => Bool.False
 	}
 
+## pins_compiler detects pinned roc compiler tags in app headers.
 expect pins_compiler("app [main!] {\n\tpf: platform \"../platform/main.roc\",\n\troc: \"nightly-2026-09-29-7f11a82\",\n}\n")
+
+## pins_compiler ignores roc record fields outside the app header.
 expect !pins_compiler("app [target] { star: platform \"../platform/main.roc\" }\nvalue = { roc: \"body\" }\n")
 
 is_full_sha = |value| value.to_utf8().len() == 40 and value.to_utf8().all(|byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))
 
+## is_full_sha accepts 40-character lowercase hex commit SHAs.
 expect is_full_sha("0123456789abcdef0123456789abcdef01234567")
+
+## is_full_sha rejects short version tags.
 expect !is_full_sha("v7")
 
 cli_parser = Cli.assert_valid(

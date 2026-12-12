@@ -17,6 +17,7 @@
 //! `ROC_STAR_PERF` environment variable; see `configure`.
 
 const std = @import("std");
+const native = @import("../native.zig");
 const builtin = @import("builtin");
 const abi = @import("../roc_platform_abi.zig");
 const counters = @import("counters.zig");
@@ -104,6 +105,7 @@ extern threadlocal var __sancov_lowest_stack: usize;
 extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
 
 fn nowNs() u64 {
+    if (native.windows) return native.nowNs();
     if (builtin.os.tag == .macos) return clock_gettime_nsec_np(8);
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
@@ -198,6 +200,7 @@ extern "c" fn _dyld_get_image_header(image_index: u32) ?*const anyopaque;
 extern "c" fn getsectiondata(mhp: *const anyopaque, segname: [*:0]const u8, sectname: [*:0]const u8, size: *c_ulong) ?[*]u8;
 
 fn sancovCounters() []u8 {
+    if (native.windows) return @import("capture.zig").sancov().counters;
     if (builtin.os.tag != .macos) return &.{};
     const header = _dyld_get_image_header(0) orelse return &.{};
     var size: c_ulong = 0;
@@ -258,7 +261,7 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 fn writeFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }
@@ -432,7 +435,7 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 /// In the supervisor: let the exploration worker print search progress on
 /// this terminal rather than only into the campaign log.
 pub fn shareProgress() void {
-    if (spec_count == 0) return;
+    if (spec_count == 0 or native.windows) return;
     const fd = std.c.dup(2);
     if (fd < 0) return;
     const text = std.fmt.bufPrint(&progress_arg, "--progress-fd={d}", .{fd}) catch return;
@@ -501,7 +504,7 @@ pub fn prepareKeepCost(argc: c_int, argv: [*][*:0]u8) void {
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
+    const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
     defer _ = std.c.fclose(file);
     var bytes: std.ArrayList(u8) = .empty;
     var chunk: [65536]u8 = undefined;
@@ -517,15 +520,15 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 fn writeAtomic(path: []const u8, bytes: []const u8) void {
     var tmp_buffer: [4200]u8 = undefined;
     var path_buffer: [4200]u8 = undefined;
-    const tmp = std.fmt.bufPrintSentinel(&tmp_buffer, "{s}.tmp-{d}", .{ path, std.c.getpid() }, 0) catch return;
+    const tmp = std.fmt.bufPrintSentinel(&tmp_buffer, "{s}.tmp-{d}", .{ path, native.getpid() }, 0) catch return;
     const dest = std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0) catch return;
-    const file = std.c.fopen(tmp.ptr, "wb") orelse return;
+    const file = native.fopen(tmp.ptr, "wb") orelse return;
     const ok = std.c.fwrite(bytes.ptr, 1, bytes.len, file) == bytes.len;
     if (std.c.fclose(file) != 0 or !ok) {
-        _ = std.c.unlink(tmp.ptr);
+        _ = native.unlink(tmp.ptr);
         return;
     }
-    if (std.c.rename(tmp.ptr, dest.ptr) != 0) _ = std.c.unlink(tmp.ptr);
+    if (native.replace(tmp.ptr, dest.ptr) != 0) _ = native.unlink(tmp.ptr);
 }
 
 fn io() std.Io {

@@ -54,5 +54,5 @@ target = Fuzz.target_with!({
 	name: "listSortNumbers",
 	generator: Fuzz.list(Fuzz.u64, 400),
 	test!,
-	show: |values| Str.inspect(values),
+	show: Str.inspect,
 })

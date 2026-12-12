@@ -17,7 +17,7 @@ unsigned = Fuzz.target_with({
 
 signed = Fuzz.target_with({
 	name: "i64-roundtrip",
-	generator: Fuzz.map(Fuzz.u64, |raw| raw.to_i64_wrap()),
+	generator: Fuzz.i64,
 	test: |value| {
 		if I64.from_str(value.to_str()) != Ok(value) {
 			crash "signed decimal round trip failed"

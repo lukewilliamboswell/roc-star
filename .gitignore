@@ -14,6 +14,8 @@
 
 # Linker inputs are built only by the explicit producer or restored from the
 # content-hashed release cache. Keep target documentation, never payloads.
+/platform/targets/x64mingw/*.lib
+/platform/targets/x64mingw/*.obj
 /platform/targets/*/SHA256SUMS
 /platform/targets/*/NATIVE_LIBRARIES.json
 /examples/**/main
@@ -24,5 +26,6 @@ __pycache__/
 
 # Native unit-test build and lifecycle fixture scratch files.
 /.zig-cache
+/.tmp/
 # Data from before the rename to roc-star.
 .roc-fuzz/

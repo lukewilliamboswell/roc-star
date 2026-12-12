@@ -1,29 +1,28 @@
 [#add-fuzzing-to-ci]
 = Add roc-star to CI
 
-Every compiled roc-star executable contains its supervisor, baseline reader,
-benchmark runner, SQLite suite writer, and evidence writer. A CI job only needs
-Roc and the compiled binary.
+Build your targets with Roc 0.1.0. Choose the build flags for the check
+you want to run. Coverage instrumentation changes instruction counts and
+timings, so run benchmarks in a separate build.
 
-Testing does not have to be all-or-nothing. Slice pure sub-systems out of your
-application and add the CI checks that match each slice:
+Pure model searches and integer proofs::
+Run the file's `expect` checks with `roc test quality/main.roc`.
 
-* *State-machine searches and integer proofs*: run `roc test` (or
-  `roc test --opt=speed` for larger `Model.check` graphs and `Solve.prove`
-  claims). These are pure, deterministic checks and need no `--fuzz` build.
-* *Example inventories, baselines, and bounded fuzzing*: build with
-  `roc build --fuzz` and run `TARGET check` (declared examples and baselines
-  only) or `TARGET run` (examples, baselines, and bounded coverage-guided
-  exploration, plus any declared goals or performance budgets).
-* *Benchmark growth ceilings*: build without `--fuzz`, using
-  `roc build --debug`, and run `TARGET bench` so coverage instrumentation does
-  not distort instruction counts or timings while enforcing declared
-  `max_growth` limits.
-* *Unified multi-discipline suite*: put `Solve`, `Model`, `Fuzz`, and `Bench`
-  targets in one `Star.suite` and run `TARGET suite --db=results.sqlite`.
-  Upload `results.sqlite` as a single CI artifact that any developer can open
-  locally with `TARGET serve results.sqlite`; see
-  xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
+Examples, allocation baselines and fuzzing::
+Build with `roc build --fuzz quality/main.roc --output=verify`.
+Run `./verify check` for the saved cases and allocation baselines.
+Use `./verify run` to explore new inputs after those checks pass.
+
+Growth limits and profiling::
+Build with `roc build --debug quality/main.roc --output=measure`.
+Run `./measure bench` to check the declared growth limits.
+
+Suite reports::
+If your target is a `Star.suite`, use the fuzz build to run
+`./verify suite --only=solve,model,fuzz --db=results.sqlite`.
+Keep the SQLite file as a CI artifact. Open it locally with
+`./verify serve results.sqlite`. See
+xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
 
 == Run a bounded campaign in CI
 
@@ -146,10 +145,10 @@ For a single property target with `--report-dir`:
 
 For a project combining `roc test` checks, a multi-discipline `Star.suite`
 with fuzz exploration, and undistorted `Bench` growth checks, build the same
-suite entry point twice—once with `--fuzz --debug` for exploration and once
-with `--debug` for clean profiling and benchmarking (see
-xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both])—and
-upload the resulting SQLite reports as CI artifacts:
+suite entry point twice (once with `--fuzz --debug` for exploration and once
+with `--debug` for clean profiling and benchmarking; see
+xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both])
+and upload the resulting SQLite reports as CI artifacts:
 
 [source,yaml]
 ----
@@ -158,11 +157,11 @@ upload the resulting SQLite reports as CI artifacts:
 - name: Run correctness suite with fuzz exploration
   run: |
     roc build --fuzz --debug quality/main.roc --output=quality-fuzz
-    ./quality-fuzz suite --only=solve,model,fuzz --time=60 --db=verify.sqlite
+    ./quality-fuzz suite --only=solve,model,fuzz --certify --time=60 --db=verify.sqlite --agent
 - name: Run undistorted profile and bench suite
   run: |
     roc build --debug quality/main.roc --output=quality-bench
-    ./quality-bench suite --only=profile,bench --db=perf.sqlite
+    ./quality-bench suite --only=profile,bench --db=perf.sqlite --agent
 - name: Preserve suite evidence
   if: always()
   uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -174,10 +173,26 @@ upload the resulting SQLite reports as CI artifacts:
     if-no-files-found: error
 ----
 
-Any developer can download `verify.sqlite` or `perf.sqlite` from the failed or
-passing workflow run and inspect every proof, model search, property finding,
-profile, and benchmark chart locally with `./quality-bench serve verify.sqlite`
-or `./quality-bench serve perf.sqlite`.
+Suite proof targets use `certify: Auto`. To require DRUP checks above the
+automatic limits, pass `--certify` or set `ROC_STAR_SOLVE_CERTIFY=1`.
+See xref:solve-advanced.adoc#check-the-solver-itself-with-drup-certification[Check the solver with DRUP].
+
+Use `--agent` to print findings and limits in the job log. To review a
+saved run, use `./quality-bench report verify.sqlite --format=json`.
+This query lists targets with a failed or limited result, including
+targets where only part of the evidence needs review.
+
+[source,sql]
+----
+SELECT name, status, trust_level, evidence_summary
+FROM v_assurance_summary
+WHERE status NOT IN ('verified', 'improved')
+   OR trust_level <> 'full'
+   OR necessity_skipped_claims > 0
+   OR vacuity_incomplete_claims > 0
+   OR conditional_bridge OR enumeration_limit
+ORDER BY seq_order;
+----
 
 == Coverage limits
 
@@ -186,7 +201,25 @@ that every source branch ran. A retained corpus and a declared regression
 inventory serve different purposes: corpus reduction can drop redundant seeds,
 whereas source-declared examples still run independently on every `check`.
 Inspect attempted, accepted, and rejected execution counts to confirm the
-property exercised useful inputs — a campaign that rejects every input provides
-no passing evidence. Where an exhaustive answer matters, combine fuzzing with
-`Model` state-space searches, `Solve` bit-vector proofs, and `Bench` workloads
-on the same sub-system.
+property exercised useful inputs, because a campaign that rejects every input
+provides no passing evidence.
+
+Check each claim in `solve_claims` before relying on a group result.
+`v_assurance_summary` counts witnessed, vacuous, disabled and incomplete
+checks separately. A skipped necessity check leaves the usefulness of the
+whole `given` unresolved. A conditional bridge covers related pairs only.
+A listed assignment is one solution, and reaching the enumeration limit
+leaves open whether more exist. DRUP checks the submitted refutation.
+Use concrete replay and independent comparisons to check its connection
+to the program.
+
+For a finite reference run, use whole states, exact equality, `EveryStep`
+and no reduction. Check for `Exhausted` and inspect each goal and fairness
+condition. `EveryStep` alone cannot recover successors lost when two states
+are merged. Investigate `KeyCollision` and `PorUnsound` before trusting a
+reduced search. Review any `Conditional` result against the reference run
+and the assumptions recorded in the report.
+
+Read `mutant_results` alongside the mutation score. A bounded miss can
+disappear at a greater depth. A timeout leaves the result unknown, and an
+invalid reduction calls for a fresh search. None establishes a kill.

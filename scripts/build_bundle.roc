@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	arg_path: "https://github.com/roc-lang/path/releases/download/4.0.0/7YfABZPwJAXtLBY2vm8FqMyGAtNxncCJ65HdNKHFGNnE.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-27-f79ae91",
+	roc: "0.1.0",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 }
 
@@ -58,10 +58,17 @@ build_bundles! = |root, specs, output, compression, roc| {
 			# alone. No application can import it, so it is not released.
 			Path.delete!(Path.join(bundle_root, "solver.roc"))?
 
-			# Begin with the complete platform tree, then remove unselected targets.
-			for spec in Project.target_specs {
-				if !specs.any(|selected| selected.target == spec.target) {
-					Path.delete_all!(spec.target.dir(temporary))?
+			# Begin with the complete platform tree, then remove unselected targets
+			# and their declarations from the staged platform header.
+			for target in Project.all_known_targets {
+				if !specs.any(|selected| selected.target == target) {
+					target_dir = target.dir(temporary)
+					if Path.exists!(target_dir)? {
+						Path.delete_all!(target_dir)?
+					}
+					main_path = Path.join(bundle_root, "main.roc")
+					filtered = Str.split_on(Path.read_utf8!(main_path)?, "\n").keep_if(|line| !Script.starts_with(Script.trim(line), "${target.name()}:"))
+					Path.write_utf8!(main_path, Str.join_with(filtered, "\n"))?
 				}
 			}
 

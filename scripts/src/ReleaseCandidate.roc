@@ -22,5 +22,8 @@ valid_positive = |value| match U64.from_str(value) {
 	Err(_) => Bool.False
 }
 
+## ReleaseCandidate.parse accepts valid semantic release candidate versions.
 expect ReleaseCandidate.parse("1.2.3-rc4") |> Try.is_ok
+
+## ReleaseCandidate.parse rejects plain semantic versions without an rc suffix.
 expect ReleaseCandidate.parse("1.2.3") |> Try.is_err

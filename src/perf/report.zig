@@ -4,6 +4,7 @@
 //! profile was captured. The interactive view is the report app (assets.zig).
 
 const std = @import("std");
+const native = @import("../native.zig");
 const agent = @import("agent.zig");
 const Allocator = std.mem.Allocator;
 
@@ -17,7 +18,7 @@ fn io() std.Io {
 fn writeFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }
@@ -26,7 +27,7 @@ fn writeFd(fd: c_int, bytes: []const u8) void {
 fn writeFile(allocator: Allocator, path: []const u8, bytes: []const u8) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "wb") orelse return error.CannotCreateFile;
+    const file = native.fopen(path_z.ptr, "wb") orelse return error.CannotCreateFile;
     var open = true;
     defer if (open) {
         _ = std.c.fclose(file);
@@ -518,7 +519,7 @@ pub fn printSummary(profile_json: []const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const style = Style{ .color = std.c.isatty(1) != 0 and std.c.getenv("NO_COLOR") == null };
+    const style = Style{ .color = native.isatty(1) != 0 and std.c.getenv("NO_COLOR") == null };
     var out = Out{ .arena = arena };
     summarize(arena, &out, style, profile_json) catch |err| {
         out.print("roc-star: could not summarise the profile ({s})\n", .{@errorName(err)});

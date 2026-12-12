@@ -7,12 +7,17 @@ lets you inspect an exact inventory of every third-party library it contains or
 depends on.
 
 roc-star does not store native archives or objects in Git. The independent
-`link-inputs.yml` producer builds x64-musl and Apple
-Silicon inputs on native GitHub-hosted runners, packages them without
-`libhost.a`, and tests the exact archives with fresh hosts and final bundles. It
-attests a canonical manifest and each archive but cannot publish. The trusted
-default-branch publisher verifies that evidence for the exact same-repository
-pull-request ref and SHA before creating an immutable release.
+`link-inputs.yml` producer cross-compiles Linux x86-64, Apple Silicon macOS
+and Windows x64 inputs on a Linux GitHub-hosted runner. It packages the
+libraries without `libhost.a` or `host.lib` after the candidate bundle passes
+tests on Linux and macOS. Windows CI tests a separate native build. The producer
+emits a schema-3 canonical manifest with four artifact-bound SBOM sidecars per
+target (`.spdx.json`, `.spdx-2.3.json`, `.cdx.json`, and
+`.sbom-manifest.json`), and attests the manifest, each target `.tar` archive,
+and every sidecar without holding publication authority. The trusted
+default-branch publisher verifies those hashes, sidecar subject bindings, and
+attestations for the exact same-repository pull-request ref and SHA before
+creating an immutable release.
 
 Platform builds restore the reviewed `native-libraries.lock.json` manifest and
 archives, verify sizes and SHA-256 digests on downloads and cache hits, validate
@@ -31,10 +36,11 @@ and records it in the repository attestations API. No long-lived signing
 key is stored in the repository.
 
 Each release also publishes `<bundle>.intoto.jsonl` for offline
-attestation verification, and three files beside the bundle that describe
+attestation verification, and four files beside the bundle that describe
 what it holds:
 
 * `<bundle>.spdx.json`, an SPDX software bill of materials;
+* `<bundle>.spdx-2.3.json`, the same software bill of materials in SPDX 2.3 format;
 * `<bundle>.cdx.json`, the same graph in CycloneDX;
 * `<bundle>.sbom-manifest.json`, the evidence manifest that names the bundle
   and each SBOM by size and SHA-256.
@@ -44,13 +50,15 @@ roc-blueprint's SBOM tool writes them through roc-automation's
 checks that file against `Blueprint.roc` and `Blueprint.lock`: every input of
 the environment is either a component or excluded with a reason. It lists
 every member of the archive by digest and binds the documents to the bundle's
-final bytes. The bundle contains the platform itself together with SQLite,
-libFuzzer, the Zig runtime, musl, and the LLVM runtime code in the native
-inputs; `rocsat` is declared as a runtime Roc package dependency (fetched by
-Roc when an application builds against the platform with `Solve`, rather than
-shipped inside the bundle), and Zig and the `llvm-objcopy` that removes the
-host's debug information are build dependencies. What the documents do not
-establish is stated as incomplete coverage, not left out.
+final bytes. The bundle contains the platform, SQLite, libFuzzer, the Zig
+runtime, musl and LLVM runtime code. Roc fetches the `rocsat` package
+when an application builds against the platform. The SBOM records it as
+a runtime dependency.
+
+Roc 0.1.0 creates the bundle, Zig compiles the host and `llvm-objcopy`
+removes debug information. The SBOM lists these as build dependencies.
+It identifies upstream sources at library level. The mapping to individual
+object files remains incomplete.
 
 The build pins the Zig release and the SHA-256 of the `libfuzzer-sys` source
 archive that `scripts/native-deps.json` names. Both targets are compiled against the headers Zig bundles; the
@@ -62,11 +70,12 @@ independent versions.
 
 == Verify a release
 
-Download a bundle from the GitHub release, then run:
+Download a bundle from the GitHub release (named by its content hash,
+`<bundle>.tar.zst`), then run:
 
 [source,console]
 ----
-gh attestation verify roc-star-<version>.tar.zst \
+gh attestation verify <bundle>.tar.zst \
   --repo lukewilliamboswell/roc-star
 ----
 
@@ -80,8 +89,8 @@ For offline or archived verification, download the matching
 
 [source,console]
 ----
-gh attestation verify roc-star-<version>.tar.zst \
-  --bundle roc-star-<version>.tar.zst.intoto.jsonl \
+gh attestation verify <bundle>.tar.zst \
+  --bundle <bundle>.tar.zst.intoto.jsonl \
   --repo lukewilliamboswell/roc-star
 ----
 

@@ -113,5 +113,5 @@ target = Fuzz.target_with!({
 		|values, bounds| { values, start: bounds.start, len: bounds.len },
 	),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

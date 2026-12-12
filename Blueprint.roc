@@ -1,15 +1,13 @@
 # Development environment and tasks for roc-star, realised by roc-blueprint with Nix.
 #
-#     blueprint run check    # everything a pull request must pass
+#     blueprint run check    # repository checks
 #     blueprint shell        # the environment, to run scripts/*.roc directly
 #     blueprint tasks        # list the declared tasks
 #     blueprint update       # refresh Blueprint.lock
 #
-# Two compilers are in play and are not interchangeable. `roc-stable` is the
-# release named below; it runs the scripts under scripts/. The platform and its
-# targets are checked, built and run with whatever `roc` is on PATH, which is
-# meant to be the latest nightly, so nothing here provides a bare `roc`.
-app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.15.0-rc.1/FwWWY6PczB7QsUoWKgaLTuBGGajLjfA4MhaLD36sJxrN.tar.zst" }
+# The script shebangs use roc-stable. Platform builds and tests use roc.
+# Both names resolve to the same locked release.
+app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.15.0/5giAmGTfXJEHeG1gewGLv1fCGsF8cWowLJLkk7qij9di.tar.zst" }
 
 import pf.Config
 import pf.Recipes
@@ -24,9 +22,12 @@ config = [
 		[
 			Programs([
 				Fetch("zig", zig_archive),
-				Fetch("roc-stable", Recipes.roc_nightly("nightly-2026-11-27-f79ae91")),
+				Fetch("roc-stable", Recipes.roc_release("0.1.0")),
+				Fetch("roc", Recipes.roc_release("0.1.0")),
 				# The shared documentation renderer, as actions/build-docs runs it.
-				Fetch("roc-docs", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.12.0/roc-docs-{system}")),
+				Fetch("roc-docs", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-docs-{system}")),
+				Fetch("roc-policy", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-policy-{system}")),
+				Fetch("release-package", Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/release-package-{system}")),
 			]),
 			# Every bundle the scripts depend on, including dependencies of
 			# dependencies: `roc-stable deps scripts/check_all.roc` lists them.
@@ -43,13 +44,19 @@ config = [
 			]),
 			# llvm-objcopy strips the host's debug information and keeps its
 			# symbols (scripts/build_platform.roc).
-			Tools(["nix#coreutils", "nix#gh", "nix#git", "nix#jq", "nix#llvm"]),
+			Tools(["nix#coreutils", "nix#curl", "nix#gh", "nix#git", "nix#jq", "nix#llvm"]),
 			Expect(["sh"]),
 		],
 	),
 	Shell("default", [Use("dev")]),
-	# Everything a pull request must pass that does not depend on the target.
+	# Only the proof checks need these independent oracles.
+	Environment("formal", [Extend("dev"), Tools(["nix#lean4", "nix#python3", "nix#z3"])]),
+	Task("lean", [Use("formal"), Run(["lean", "-DwarningAsError=true", "proofs/Assurance.lean"])]),
+	Task("z3", [Use("formal"), Run(["python3", "tests/solve/validate/run_z3_diff.py", "--strict"])]),
+	Task("graph", [Use("formal"), Run(["python3", "tests/model/run_graph_diff.py"])]),
+	# Script, platform and target checks.
 	Task("check", [Use("dev"), Run(["scripts/check_all.roc"])]),
+	Task("compiler-contracts", [Use("dev"), Run(["release-package", "check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])]),
 	Task("check-supply-chain", [Use("dev"), Run(["scripts/check_supply_chain.roc"])]),
 	Task("test-quality", [Use("dev"), Run(["scripts/test_quality.roc"])]),
 	Task("native-sanitizers", [Use("dev"), Run(["scripts/test_native_sanitizers.roc"])]),
@@ -70,12 +77,16 @@ config = [
 	Task("release-examples", [Use("dev"), Run(["scripts/release_examples.roc"])]),
 	Task("release-notes", [Use("dev"), Run(["scripts/render_release_notes.roc"])]),
 	Task("stable-version", [Use("dev"), Run(["roc-stable", "version"])]),
+	Task("roc-path", [Use("dev"), Run(["sh", "-c", "realpath \"$(command -v roc)\""])]),
 	# The manual and the API reference.
 	Task("docs", [Use("dev"), Run(["scripts/build_docs.roc"])]),
 	Task("check-docs", [Use("dev"), Run(["scripts/check_docs.roc"])]),
 	# The renderer's persistent path, for actions/blueprint-tool to hand to
 	# actions/build-docs.
 	Task("docs-path", [Use("dev"), Run(["sh", "-c", "realpath \"$(command -v roc-docs)\""])]),
+	# The release-package utility's persistent path, for actions/blueprint-tool
+	# to hand to the shared release archive test.
+	Task("release-package-path", [Use("dev"), Run(["sh", "-c", "realpath \"$(command -v release-package)\""])]),
 	# The Pages site: the latest release's documentation, with the working
 	# tree's under unreleased/. Run `docs` first.
 	Task("site", [Use("dev"), Run(["scripts/build_site.roc"])]),

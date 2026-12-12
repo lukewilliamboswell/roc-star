@@ -11,13 +11,13 @@ app [target] { star: platform "../../platform/main.roc" }
 import star.Fuzz
 
 backslash : U8
-backslash = 92
+backslash = '\\'
 
 letter_u : U8
-letter_u = 117
+letter_u = 'u'
 
 hash : U8
-hash = 35
+hash = '#'
 
 ## Comment markers before `end`: the planted rescan.
 comments_before : List(U8), U64 -> U64

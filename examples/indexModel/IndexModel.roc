@@ -151,16 +151,17 @@ IndexModel := [].{
 real = IndexModel.machine(ReadyIndex.empty())
 
 ## `ReadyIndex` has `==` and no hash, so `key` tells the search to remember a
-## state by its reference. Two states with one reference and two trees would
-## then pass for one, so `verify: EveryStep` checks every state a step makes.
+## state by its reference. Revisits check that the trees also agree, and
+## `verify: EveryStep` checks every state a step makes.
 search : Model.Machine(IndexModel.State(index), IndexModel.Event) -> Model.Report(IndexModel.Event)
+	where [index.is_eq : index, index -> Bool]
 search = |subject| Model.explore(subject, { depth: 100, key: |state| state.reference, verify: EveryStep, blame: EveryRule })
 
 ## What this establishes: over these six keys and two values, no sequence of
 ## inserts and removals of any length breaks a rule, and every goal can be
 ## reached. What it does not: anything about a seventh key, or about a fork
 ## at any of the sixty bits where these six never part. `IndexPaths.roc` does.
-expect Model.explain(search(real)) == "Holds for every reachable state. The search ran out of new states: 729 visited, the farthest 6 events from the start, and every step from each of them checked (13122 steps). Goals reached: 11 of 11."
+expect Model.explain(search(real)) == "Holds for every reachable state. The search ran out of new states: 729 visited, the farthest 6 events from the start, with 13122 steps checked. Goals reached: 11 of 11."
 
 ## Every goal comes back with a shortest trace that reaches it.
 expect Model.witness(search(real), "a removal collapses a fork onto its other subtree") == Ok([Insert(0, 10), Insert(1, 10), Insert(2, 10), Remove(2)])

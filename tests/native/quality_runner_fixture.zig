@@ -1,7 +1,35 @@
 //! Native supervisor fixture; no Roc compiler or libFuzzer dependency.
 const std = @import("std");
+const builtin = @import("builtin");
 const quality = @import("quality_runner");
 const Allocator = std.mem.Allocator;
+
+const is_windows = builtin.os.tag == .windows;
+extern "c" fn _getpid() c_int;
+extern "c" fn _write(c_int, [*]const u8, c_uint) c_int;
+extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+extern fn star_fast_crash() void;
+
+fn getpid() c_int {
+    return if (is_windows) _getpid() else std.c.getpid();
+}
+
+fn writeErr(bytes: []const u8) void {
+    if (is_windows) {
+        _ = _write(2, bytes.ptr, @intCast(bytes.len));
+    } else {
+        _ = std.c.write(2, bytes.ptr, bytes.len);
+    }
+}
+
+fn sleepSeconds(secs: u32) void {
+    if (is_windows) {
+        Sleep(secs * 1000);
+    } else {
+        const delay = std.c.timespec{ .sec = secs, .nsec = 0 };
+        _ = std.c.nanosleep(&delay, null);
+    }
+}
 
 var call_count: usize = 0;
 var worker_output_directory: ?[]const u8 = null;
@@ -28,10 +56,7 @@ fn goals(allocator: Allocator) ![]const []const u8 {
 
 fn examples(allocator: Allocator) ![]const quality.Example {
     if (modeIs("prepare-crash")) std.c.abort();
-    if (modeIs("prepare-timeout")) {
-        const delay = std.c.timespec{ .sec = 20, .nsec = 0 };
-        _ = std.c.nanosleep(&delay, null);
-    }
+    if (modeIs("prepare-timeout")) sleepSeconds(20);
     const output = try allocator.alloc(quality.Example, if (modeIs("empty")) 0 else if (modeIs("added")) 3 else 2);
     if (output.len == 0) return output;
     output[0] = .{ .name = "first", .revision = if (modeIs("revision")) "2" else "1", .bytes = if (modeIs("input")) "changed" else "one" };
@@ -49,7 +74,7 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         const path = try allocator.dupeSentinel(u8, count_path, 0);
         const file = std.c.fopen(path.ptr, "ab") orelse return error.CannotOpenCountFile;
         defer _ = std.c.fclose(file);
-        const line = try std.fmt.allocPrint(allocator, "{d}:{s}\n", .{ std.c.getpid(), input });
+        const line = try std.fmt.allocPrint(allocator, "{d}:{s}\n", .{ getpid(), input });
         if (std.c.fwrite(line.ptr, 1, line.len, file) != line.len) return error.CannotWriteCountFile;
     }
     quality.healthAttempt(input);
@@ -59,7 +84,7 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
     const first = std.mem.eql(u8, input, "one");
     if (modeIs("mixed-failures") or (first and (modeIs("assertion") or modeIs("roc-crash") or modeIs("leak") or modeIs("oom")))) {
         const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
-        _ = std.c.write(2, message.ptr, message.len);
+        writeErr(message);
         std.c._exit(1);
     }
     if (modeIs("report-write-failure")) {
@@ -67,10 +92,7 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         try std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), summary_path);
     }
     if (modeIs("crash") and std.mem.eql(u8, input, "one")) std.c.abort();
-    if (modeIs("timeout") and std.mem.eql(u8, input, "one")) {
-        const delay = std.c.timespec{ .sec = 20, .nsec = 0 };
-        _ = std.c.nanosleep(&delay, null);
-    }
+    if (modeIs("timeout") and std.mem.eql(u8, input, "one")) sleepSeconds(20);
     // Allocation cases: `increase` and `reduction` move the property's
     // allocations, `peak-trade` lowers them and raises the peak, and
     // `regions` adds a measured region.
@@ -137,6 +159,8 @@ pub fn main(init: std.process.Init) !void {
     if (@import("builtin").os.tag == .linux) {
         if (std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_DUMPABLE), 0, 0, 0, 0) != 0)
             return error.CannotDisableFixtureCoreDump;
+    } else if (is_windows) {
+        star_fast_crash();
     }
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -150,8 +174,8 @@ pub fn main(init: std.process.Init) !void {
     if (quality.dispatch(@intCast(argc), argv_ptr, "fixture_target", adapter)) return;
     if (args.len >= 2 and std.mem.eql(u8, args[1], "raw")) {
         const encoded = try std.json.Stringify.valueAlloc(allocator, args, .{});
-        _ = std.c.write(2, encoded.ptr, encoded.len);
-        _ = std.c.write(2, "\n", 1);
+        writeErr(encoded);
+        writeErr("\n");
         for (args) |argument| {
             if (std.mem.startsWith(u8, argument, "-exact_artifact_path=")) {
                 if (modeIs("minimize-smaller") or modeIs("raw-failure")) try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = argument[21..], .data = "m" });

@@ -39,7 +39,10 @@ Star := [].{
 		}
 		var $names = Set.empty()
 		for index in (0.U64).until(combined.count()) {
-			member = combined.get(index) ?? crash "invalid suite inventory"
+			member = match combined.get(index) {
+				Ok(found) => found
+				Err(_) => crash "Star.suite: invalid suite inventory"
+			}
 			name = member.name()
 			if name.is_empty() {
 				crash "suite target ${index.to_str()} has an empty name; every target in a suite needs a name"

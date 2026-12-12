@@ -51,5 +51,5 @@ target = Fuzz.target_with!({
 	name: "strUtfRoundTrip",
 	generator: Fuzz.str,
 	test!,
-	show: |s| Str.inspect(s),
+	show: Str.inspect,
 })

@@ -23,11 +23,22 @@ LibrarySource := [Release, Source].{
 	}
 }
 
+## LibrarySource equality holds for matching Release values.
 expect LibrarySource.(Release) == LibrarySource.(Release)
+
+## LibrarySource equality holds for matching Source values.
 expect LibrarySource.(Source) == LibrarySource.(Source)
+
+## LibrarySource distinguishes Release from Source.
 expect LibrarySource.(Release) != LibrarySource.(Source)
+
+## LibrarySource distinguishes Source from Release.
 expect LibrarySource.(Source) != LibrarySource.(Release)
+
+## LibrarySource.parse decodes "release" as Release.
 expect LibrarySource.parse("release") == Ok(Release)
+
+## LibrarySource.parse rejects unknown source names.
 expect match LibrarySource.parse("local") {
 	Err(_) => Bool.True
 	Ok(_) => Bool.False

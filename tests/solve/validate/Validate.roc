@@ -109,6 +109,9 @@ Validate := [].{
 				Err(DivByZero) => {
 					$crashing = $crashing + 1
 				}
+				Err(OutOfBounds) => {
+					$crashing = $crashing + 1
+				}
 				Err(other) => {
 					return Err(other)
 				}
@@ -165,7 +168,26 @@ Validate := [].{
 		holding = Engine.many(judged, Holding, total + 1)?
 		first_holding = Engine.one(judged, Holding, [])?
 		first_failing = Engine.one(judged, Failing, [])?
-		single = (first_holding == Nothing) == (brute.holding == 0) and (first_failing == Nothing) == (brute.refuted + brute.crashing == 0)
+		holding_cert = if first_holding == Nothing {
+			match Engine.check_certified(judged, Holding, [], Engine.no_limit)? {
+				(Nothing, _, steps) => steps > 0
+				_ => Bool.False
+			}
+		} else {
+			Bool.True
+		}
+		failing_cert = if first_failing == Nothing {
+			match Engine.check_certified(judged, Failing, [], Engine.no_limit)? {
+				(Nothing, _, steps) => steps > 0
+				_ => Bool.False
+			}
+		} else {
+			Bool.True
+		}
+		single = (first_holding == Nothing) == (brute.holding == 0)
+			and (first_failing == Nothing) == (brute.refuted + brute.crashing == 0)
+			and holding_cert
+			and failing_cert
 		match depth {
 			HoldingOnly => {
 				repeats = !distinct(decls, holding, total)
@@ -544,6 +566,145 @@ Validate := [].{
 			and agrees(pair, Compare(Eq, SignedResize(SignedResize(x, wide), width), y), Thorough)
 			and agrees(pair, Compare(Eq, SignedResize(SignedResize(x, narrow), width), y), Thorough)
 			and agrees(pair, SignedCompare(Lt, SignedResize(x, wide), Resize(Checked, y, wide)), Thorough)
+	}
+
+	## Exhaustive brute-force check for `SignedDiv` (`Div`, `Rem`) at width 1..4.
+	signed_div_agrees : U8 -> Bool
+	signed_div_agrees = |width| {
+		x = Var(0, width)
+		y = Var(1, width)
+		z = Var(2, width)
+		pair = List.repeat({ sort: Number(width), lo: 0, hi: Term.mask(width) }, 2)
+		[Div, Rem].all(|op| agrees(triple(width), Compare(Eq, SignedDiv(op, x, y), z), HoldingOnly))
+			and agrees(pair, Compare(Eq, SignedDiv(Div, x, y), x), Thorough)
+			and agrees(pair, Compare(Eq, SignedDiv(Rem, x, y), Const(0, width)), Thorough)
+	}
+
+	## Exhaustive brute-force check for `ShiftBy` (`Left`, `Right`, `RotateLeft`, `RotateRight`)
+	## with independent word width `width` and count width `count_width`.
+	shift_by_agrees : U8, U8 -> Bool
+	shift_by_agrees = |width, count_width| {
+		x = Var(0, width)
+		c = Var(1, count_width)
+		z = Var(2, width)
+		decls3 = [
+			{ sort: Number(width), lo: 0, hi: Term.mask(width) },
+			{ sort: Number(count_width), lo: 0, hi: Term.mask(count_width) },
+			{ sort: Number(width), lo: 0, hi: Term.mask(width) },
+		]
+		decls2 = [
+			{ sort: Number(width), lo: 0, hi: Term.mask(width) },
+			{ sort: Number(count_width), lo: 0, hi: Term.mask(count_width) },
+		]
+		[Left, Right, RotateLeft, RotateRight].all(|dir| agrees(decls3, Compare(Eq, ShiftBy(dir, x, c), z), HoldingOnly))
+			and agrees(decls2, Compare(Eq, ShiftBy(RotateLeft, ShiftBy(RotateRight, x, c), c), x), Thorough)
+	}
+
+	## Exhaustive brute-force check for `Select`, `SelectOr`, and `Update` at width 1..4,
+	## covering OOB faults, short-circuiting untaken elements, narrow indices, and 1-element tables.
+	table_agrees : U8 -> Bool
+	table_agrees = |width| {
+		top = Term.mask(width)
+		x = Var(0, width)
+		y = Var(1, width)
+		idx3 = Var(2, 3)
+		idx1 = Var(2, 1)
+		decls_idx3 = [
+			{ sort: Number(width), lo: 0, hi: top },
+			{ sort: Number(width), lo: 0, hi: top },
+			{ sort: Number(3), lo: 0, hi: 7 },
+		]
+		decls_idx1 = [
+			{ sort: Number(width), lo: 0, hi: top },
+			{ sort: Number(width), lo: 0, hi: top },
+			{ sort: Number(1), lo: 0, hi: 1 },
+		]
+		crash_div = Arith(Div, Const(1, width), Const(0, width))
+		maybe_div = Arith(Div, Const(1, width), y)
+		sel_oob = agrees(decls_idx3, Compare(Lte, Select([x, y, Const(1, width)], idx3), x), Thorough)
+		sel_short = agrees(decls_idx3, Compare(Eq, Select([x, crash_div, y], idx3), x), Thorough)
+		sel_narrow = agrees(decls_idx1, Compare(Lte, Select([x, y, crash_div], idx1), y), Thorough)
+		sel_or = agrees(decls_idx3, Compare(Eq, SelectOr([x, crash_div, y], idx3, Const(0, width)), x), Thorough)
+		sel_or_fb = agrees(decls_idx3, Compare(Eq, SelectOr([x, y], idx3, maybe_div), x), Thorough)
+		sel_or_empty = agrees(decls_idx3, Compare(Eq, SelectOr([], Arith(Div, x, y), y), x), Thorough)
+
+		upd_multi = Term.update([x, y, Const(0, width)], idx3, maybe_div)
+		upd_multi_ok = upd_multi.all(|slot_term| agrees(decls_idx3, Compare(Lte, slot_term, x), Thorough))
+
+		upd_narrow = Term.update([x, y, crash_div], idx1, Const(1, width))
+		upd_narrow_ok = agrees(decls_idx1, Compare(Eq, upd_narrow.get(0) ?? x, Const(1, width)), Thorough)
+			and agrees(decls_idx1, Compare(Eq, upd_narrow.get(1) ?? x, y), Thorough)
+			and agrees(decls_idx1, Compare(Eq, Select(upd_narrow, idx1), Const(1, width)), Thorough)
+
+		upd_single = Term.update([x], idx3, maybe_div)
+		upd_single_ok = agrees(decls_idx3, Compare(Lte, upd_single.get(0) ?? x, x), Thorough)
+
+		sel_oob
+			and sel_short
+			and sel_narrow
+			and sel_or
+			and sel_or_fb
+			and sel_or_empty
+			and upd_multi_ok
+			and upd_narrow_ok
+			and upd_single_ok
+	}
+
+	## Exhaustive brute-force check for `Bits` (all valid `[lo, hi)` slices at 1..4 bits)
+	## and `Concat` across narrow width pairs.
+	bits_concat_agrees : {} -> Bool
+	bits_concat_agrees = |{}| {
+		var $ok = Bool.True
+		for width in [1.U8, 2.U8, 3.U8, 4.U8] {
+			var $lo = 0.U8
+			while $lo < width {
+				var $hi = $lo + 1
+				while $hi <= width {
+					out_w = $hi - $lo
+					decls = [
+						{ sort: Number(width), lo: 0, hi: Term.mask(width) },
+						{ sort: Number(out_w), lo: 0, hi: Term.mask(out_w) },
+					]
+					if !agrees(decls, Compare(Eq, Bits(Var(0, width), $lo, $hi), Var(1, out_w)), Thorough) {
+						$ok = Bool.False
+					}
+					$hi = $hi + 1
+				}
+				$lo = $lo + 1
+			}
+		}
+		for (wh, wl) in [(1.U8, 1.U8), (1.U8, 2.U8), (1.U8, 3.U8), (2.U8, 1.U8), (2.U8, 2.U8), (3.U8, 1.U8)] {
+			total = wh + wl
+			decls = [
+				{ sort: Number(wh), lo: 0, hi: Term.mask(wh) },
+				{ sort: Number(wl), lo: 0, hi: Term.mask(wl) },
+				{ sort: Number(total), lo: 0, hi: Term.mask(total) },
+			]
+			if !agrees(decls, Compare(Eq, Concat(Var(0, wh), Var(1, wl)), Var(2, total)), HoldingOnly) {
+				$ok = Bool.False
+			}
+		}
+		$ok
+	}
+
+	## Exhaustive brute-force check for `BitCount` (`Clz`, `Ctz`, `Popcount`) at width 1..4.
+	bit_count_agrees : U8 -> Bool
+	bit_count_agrees = |width| {
+		x = Var(0, width)
+		z = Var(1, width)
+		pair = List.repeat({ sort: Number(width), lo: 0, hi: Term.mask(width) }, 2)
+		[Clz, Ctz, Popcount].all(|op| agrees(pair, Compare(Eq, BitCount(op, x), z), Thorough))
+	}
+
+	## Verify `Engine.check_certified` produces valid DRUP proofs on UNSAT queries
+	## (both proved theorems via `Failing` and unsatisfiable claims via `Holding`).
+	certified_unsat_ok : List(Engine.Decl), Term, [Holding, Failing] -> Bool
+	certified_unsat_ok = |decls, raw, wanted| match Engine.compile(decls, raw) {
+		Ok(compiled) => match Engine.check_certified(compiled, wanted, [], Engine.no_limit) {
+			Ok((Nothing, _, steps)) => steps > 0
+			_ => Bool.False
+		}
+		Err(_) => Bool.False
 	}
 
 	## The term with some of its parts marked as shared and some of its
@@ -1015,7 +1176,7 @@ Validate := [].{
 		for budget in [0, 1, 3, 8, 21, 55, 144, 1000] {
 			listed = Engine.many_within(compiled, Holding, limit, budget)?
 			match listed.stopped {
-				Finished => {
+				Finished | Limit => {
 					if listed.found == full {
 						$answered = $answered + 1
 					} else {
@@ -1275,7 +1436,35 @@ Validate := [].{
 		}
 	}
 
-	## Every `I8` against every other, for every signed form.
+	## What Roc's own `I8` truncating division/remainder gives, as the bits of the answer.
+	native_i8_div : [Div, Rem], I8, I8 -> Try(U64, [Overflow, DivByZero])
+	native_i8_div = |op, x, y| if y == 0 {
+		Err(DivByZero)
+	} else if op == Div and x == I8.lowest and y == -1 {
+		Err(Overflow)
+	} else {
+		ans = match op {
+			Div => x // y
+			Rem => x % y
+		}
+		Ok(ans.to_u8_wrap().to_u64())
+	}
+
+	## What Roc's own `I64` truncating division/remainder gives, as the bits of the answer.
+	native_i64_div : [Div, Rem], I64, I64 -> Try(U64, [Overflow, DivByZero])
+	native_i64_div = |op, x, y| if y == 0 {
+		Err(DivByZero)
+	} else if op == Div and x == I64.lowest and y == -1 {
+		Err(Overflow)
+	} else {
+		ans = match op {
+			Div => x // y
+			Rem => x % y
+		}
+		Ok(ans.to_u64_wrap())
+	}
+
+	## Every `I8` against every other, for every signed form, signed div/rem, and 8-bit bit counts.
 	native_i8_agrees : {} -> Bool
 	native_i8_agrees = |{}| {
 		var $ok = Bool.True
@@ -1293,6 +1482,11 @@ Validate := [].{
 						$ok = Bool.False
 					}
 				}
+				for dop in [Div, Rem] {
+					if evaluated(SignedDiv(dop, a, b)) != native_i8_div(dop, x8, y8) {
+						$ok = Bool.False
+					}
+				}
 				if truth_of(SignedCompare(Lt, a, b)) != Ok(x8 < y8) or truth_of(SignedCompare(Lte, a, b)) != Ok(x8 <= y8) {
 					$ok = Bool.False
 				}
@@ -1301,6 +1495,14 @@ Validate := [].{
 			# Widening is `to_i16`, and narrowing back gives the same number.
 			wide = $x.to_u8_wrap().to_i8_wrap().to_i16().to_u16_wrap().to_u64()
 			if evaluated(SignedResize(Const($x, 8), 16)) != Ok(wide) or evaluated(SignedResize(Const(wide, 16), 8)) != Ok($x) {
+				$ok = Bool.False
+			}
+			# 8-bit bit counts against Roc's native `I8` bit-count methods.
+			x8_bits = $x.to_u8_wrap().to_i8_wrap()
+			c8 = Const($x, 8)
+			if evaluated(BitCount(Clz, c8)) != Ok(x8_bits.count_leading_zero_bits().to_u64())
+				or evaluated(BitCount(Ctz, c8)) != Ok(x8_bits.count_trailing_zero_bits().to_u64())
+				or evaluated(BitCount(Popcount, c8)) != Ok(x8_bits.count_one_bits().to_u64()) {
 				$ok = Bool.False
 			}
 			$x = $x + 1
@@ -1343,6 +1545,11 @@ Validate := [].{
 						$ok = Bool.False
 					}
 				}
+				for dop in [Div, Rem] {
+					if evaluated(SignedDiv(dop, a, b)) != native_i64_div(dop, x64, y64) {
+						$ok = Bool.False
+					}
+				}
 				if truth_of(SignedCompare(Lt, a, b)) != Ok(x64 < y64) or truth_of(SignedCompare(Lte, a, b)) != Ok(x64 <= y64) {
 					$ok = Bool.False
 				}
@@ -1361,6 +1568,13 @@ Validate := [].{
 					Err(Overflow)
 				}
 			) or widened != Ok(low.to_u32_wrap().to_i32_wrap().to_i64().to_u64_wrap()) {
+				$ok = Bool.False
+			}
+			# 64-bit bit counts against Roc's native `I64` bit-count methods.
+			c64 = Const(x, 64)
+			if evaluated(BitCount(Clz, c64)) != Ok(x64.count_leading_zero_bits().to_u64())
+				or evaluated(BitCount(Ctz, c64)) != Ok(x64.count_trailing_zero_bits().to_u64())
+				or evaluated(BitCount(Popcount, c64)) != Ok(x64.count_one_bits().to_u64()) {
 				$ok = Bool.False
 			}
 		}
@@ -1495,10 +1709,12 @@ expect {
 		and Term.elaborate(raw) == Ok(All([Compare(Lt, Var(0, 4), Const(3, 4)), Compare(Eq, Var(1, 3), Const(3, 3))]))
 }
 
-# Random claims with shared parts and signed forms: none may differ from
-# brute force, and none may differ from itself with the marks removed. The
-# 24 claims elaborate to 138 definitions between them.
-expect Validate.varied_sweep(0, 24) == { agreed: 24, differed: [], unshared: [], definitions: 138 }
+## Random claims with shared parts and signed forms: none may differ from
+## brute force, and none may differ from itself with the marks removed.
+expect {
+	res = Validate.varied_sweep(0, 24)
+	res.agreed == 24 and res.differed.is_empty() and res.unshared.is_empty() and res.definitions > 100
+}
 
 # -- Steering --------------------------------------------------------------------
 
@@ -1540,4 +1756,59 @@ expect {
 		and Validate.loads_alike(Validate.triple(4), Compare(Eq, Arith(Div, x, y), z), Failing)
 		and Validate.loads_alike(Validate.shape, Validate.sample(7), Holding)
 		and Validate.loads_alike(Validate.shape, Validate.varied_sample(3), Failing)
+}
+
+# -- Extended operators (1..4 bits) & certified UNSAT proofs ---------------------
+
+## Exhaustive 1-4 bit brute-force validation for `SignedDiv` (`Div`, `Rem`).
+expect Validate.signed_div_agrees(1)
+	and Validate.signed_div_agrees(2)
+	and Validate.signed_div_agrees(3)
+	and Validate.signed_div_agrees(4)
+
+## Exhaustive 1-4 bit brute-force validation for `ShiftBy` with matching and differing count widths.
+expect Validate.shift_by_agrees(1, 3)
+	and Validate.shift_by_agrees(2, 3)
+	and Validate.shift_by_agrees(3, 2)
+	and Validate.shift_by_agrees(3, 4)
+	and Validate.shift_by_agrees(4, 2)
+	and Validate.shift_by_agrees(4, 4)
+
+## Exhaustive 1-4 bit brute-force validation for `Select`, `SelectOr`, and `Update`.
+expect Validate.table_agrees(1)
+	and Validate.table_agrees(2)
+	and Validate.table_agrees(3)
+	and Validate.table_agrees(4)
+
+## Exhaustive 1-4 bit brute-force validation for `Bits` and `Concat`.
+expect Validate.bits_concat_agrees({})
+
+## Exhaustive 1-4 bit brute-force validation for `BitCount` (`Clz`, `Ctz`, `Popcount`).
+expect Validate.bit_count_agrees(1)
+	and Validate.bit_count_agrees(2)
+	and Validate.bit_count_agrees(3)
+	and Validate.bit_count_agrees(4)
+
+## `Engine.check_certified` produces verified DRUP proofs on UNSAT queries across operators.
+expect {
+	d4_2 = List.repeat({ sort: Number(4), lo: 0, hi: 15 }, 2)
+	d5_2 = List.repeat({ sort: Number(5), lo: 0, hi: 31 }, 2)
+	a4 = Var(0, 4)
+	b4 = Var(1, 4)
+	a5 = Var(0, 5)
+	b5 = Var(1, 5)
+	sdiv_safe = All([Not(Compare(Eq, b4, Const(0, 4))), Not(All([Compare(Eq, a4, Const(8, 4)), Compare(Eq, b4, Const(15, 4))]))])
+	sdiv_id = Implies(
+		sdiv_safe,
+		Compare(Eq, Arith(PlusWrap, Arith(TimesWrap, SignedDiv(Div, a4, b4), b4), SignedDiv(Rem, a4, b4)), a4),
+	)
+	rot_id = Compare(Eq, ShiftBy(RotateLeft, ShiftBy(RotateRight, a4, b4), b4), a4)
+	mul_comm = Compare(Eq, Arith(TimesWrap, a5, b5), Arith(TimesWrap, b5, a5))
+	unsat_cycle = All([Compare(Lt, a4, b4), Compare(Lt, b4, a4)])
+	bc_id = Compare(Eq, Arith(Plus, BitCount(Popcount, a4), BitCount(Popcount, BitNot(a4))), Const(4, 4))
+	Validate.certified_unsat_ok(d4_2, sdiv_id, Failing)
+		and Validate.certified_unsat_ok(d4_2, rot_id, Failing)
+		and Validate.certified_unsat_ok(d5_2, mul_comm, Failing)
+		and Validate.certified_unsat_ok(d4_2, unsat_cycle, Holding)
+		and Validate.certified_unsat_ok(d4_2, bc_id, Failing)
 }

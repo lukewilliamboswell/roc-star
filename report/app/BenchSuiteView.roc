@@ -48,7 +48,7 @@ BenchSuiteView := [].{
 			plot_controls = Html.div("bench-metric", [
 				Html.span_s(Engine.const("Metric to plot"), [Engine.class("muted")]),
 				Html.select(
-					Engine.const("Metric"), metric, keys, { key: |v| v, label: friendly }, [],
+					Engine.const("Metric"), metric, keys.map(|xs| Engine.Rows.distinct(xs, |v| v)), { key: |v| v, label: friendly }, [],
 					controls.set_value(|s, event| match event {
 						Chose(wanted) => { ..s, metric: wanted }
 						NotOffered => s
@@ -175,7 +175,7 @@ BenchSuiteView := [].{
 			Decode.rows(d, "metrics").keep_if(|r| Decode.text(r, "metric") == name).map(|r| (Decode.text(r, "case_id"), BenchSuiteView.format_measure(Decode.number(r, "median").map_err(|_| Missing), name))),
 		))
 		Html.div("bench-case-list", [
-			Engine.each(cases, |r| Decode.text(r, "case_id"), |row| {
+			Engine.each(cases.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "case_id"))), |row| {
 				id = row.field(|r| Decode.text(r, "case_id"))
 				label = row.field(|r| Decode.text(r, "label"))
 				median = medians.lift_row().map2(id, |values, key| values.get(key) ?? "—")
@@ -316,7 +316,7 @@ BenchSuiteView := [].{
 			"",
 			[
 				Engine.when(flags.map(|xs| xs.is_empty()), || Html.p("No measurement warnings or timing drift detected for this case.", "muted"), || Engine.text("")),
-				Engine.each(flags, |r| r.n.to_str(), |flag| Html.p_s(flag.field(|r| r.text), [Engine.class("banner warn")])),
+				Engine.each(flags.map(|xs| Engine.Rows.distinct(xs, |r| r.n.to_str())), |flag| Html.p_s(flag.field(|r| r.text), [Engine.class("banner warn")])),
 				Html.p_s(
 					data.map(
 						|s| {
@@ -545,7 +545,7 @@ BenchSuiteView := [].{
 							Html.select(
 								Engine.const("Column parameter"),
 								x,
-								options,
+								options.map(|xs| Engine.Rows.distinct(xs, |v| v)),
 								{ key: |v| v, label: |v| v },
 								[],
 								axes_chosen.set_value(
@@ -558,7 +558,7 @@ BenchSuiteView := [].{
 							Html.select(
 								Engine.const("Row parameter"),
 								y,
-								y_options,
+								y_options.map(|xs| Engine.Rows.distinct(xs, |v| v)),
 								{ key: |v| v, label: |v| v },
 								[],
 								axes_chosen.set_value(
@@ -583,7 +583,7 @@ BenchSuiteView := [].{
 					Html.select(
 						Engine.const("Show row in Scaling"),
 						settings.lift().signal().map2(y, |s, axis| if s.slice.0 == axis { s.slice.1 } else { "" }),
-						data.lift().map2(y, |d, axis| [""].concat(unique(Decode.rows(d, "params").keep_if(|r| Decode.text(r, "param_name") == axis).map(|r| Decode.text(r, "param_value"))))),
+						data.lift().map2(y, |d, axis| Engine.Rows.distinct([""].concat(unique(Decode.rows(d, "params").keep_if(|r| Decode.text(r, "param_name") == axis).map(|r| Decode.text(r, "param_value")))), |v| v)),
 						{
 							key: |v| v,
 							label: |v| if v.is_empty() {
@@ -718,7 +718,7 @@ BenchSuiteView := [].{
 		Html.div("suite-memory-bars", [
 			Html.h3(label, ""),
 			Engine.when(bars.map(|rs| rs.is_empty()), || Html.p("No allocation traffic was recorded for this case.", "muted"), || Engine.text("")),
-			Engine.each(bars, |r| r.key, |bar| Html.div("suite-memory-bar", [
+			Engine.each(bars.map(|xs| Engine.Rows.distinct(xs, |r| r.key)), |bar| Html.div("suite-memory-bar", [
 				Html.div("suite-memory-label", [
 					Engine.text_s(bar.field(|r| r.title)),
 					Html.span_s(bar.field(|r| Fmt.unit(r.value, "bytes")), [Engine.class("mono")]),

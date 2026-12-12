@@ -1,5 +1,6 @@
 //! Provenance that can be observed by the running executable.
 const std = @import("std");
+const native = @import("native.zig");
 const builtin = @import("builtin");
 const Database = @import("report_db.zig").Database;
 const Allocator = std.mem.Allocator;
@@ -10,9 +11,9 @@ extern "c" fn sysconf(name: c_int) c_long;
 pub fn save(a: Allocator, io: std.Io, d: Database) !void {
     const executable = std.process.executablePathAlloc(io, a) catch null;
     const binary_sha = if (executable) |path| binaryDigest(a, path) else null;
-    var uname: std.c.utsname = undefined;
-    const os_release = if (std.c.uname(&uname) == 0) std.mem.span(@as([*:0]const u8, &uname.release)) else null;
-    const page = sysconf(if (builtin.os.tag == .macos) 29 else 30);
+    var uname: if (native.windows) void else std.c.utsname = undefined;
+    const os_release: ?[]const u8 = if (native.windows) null else if (std.c.uname(&uname) == 0) std.mem.span(@as([*:0]const u8, &uname.release)) else null;
+    const page = if (native.windows) std.heap.pageSize() else sysconf(if (builtin.os.tag == .macos) 29 else 30);
     var cpu_model: ?[]const u8 = null;
     var physical: ?u64 = null;
     var logical: ?u64 = null;
@@ -28,6 +29,10 @@ pub fn save(a: Allocator, io: std.Io, d: Database) !void {
         if (sysctl(u32, "hw.perflevel1.physicalcpu")) |count| e_cores = count;
         ram = sysctl(u64, "hw.memsize");
         if (sysctl(u32, "kern.hv_vmm_present")) |v| virtualized = v != 0;
+    } else if (native.windows) {
+        logical = std.Thread.getCpuCount() catch null;
+        cpu_model = env("PROCESSOR_IDENTIFIER");
+        ram = native.star_memory();
     } else {
         const logical_count = sysconf(84);
         if (logical_count > 0) logical = @intCast(logical_count);

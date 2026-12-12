@@ -200,20 +200,20 @@ Engine := [].{
 			match proposed.get($id) {
 				Ok(proposal) => {
 					nearest = U64.max(decl.lo, U64.min(decl.hi, proposal))
-					wires = inputs.get($id) ?? []
+					wires = match inputs.get($id) {
+						Ok(found) => found
+						Err(_) => crash "Engine.preferences: input index out of bounds"
+					}
 					var $place = wires.len()
 					while $place > 0 {
 						$place = $place - 1
-						wire = wires.get($place) ?? Circuit.no
+						wire = match wires.get($place) {
+							Ok(found) => found
+							Err(_) => crash "Engine.preferences: wire index out of bounds"
+						}
 						if wire != Circuit.no and wire != Circuit.yes {
 							set = nearest.shr_wrap($place.to_u8_wrap()).bitwise_and(1) == 1
-							$lits = $lits.append(
-								if set {
-									wire
-								} else {
-									-wire
-								},
-							)
+							$lits = $lits.append(if (set) wire else -wire)
 						}
 					}
 				}
@@ -267,10 +267,26 @@ Engine := [].{
 	## Is every value inside the range its free variable was declared with?
 	inside : List(Decl), List(U64) -> Bool
 	inside = |decls, values| {
-		var $ok = decls.len() == values.len()
+		if decls.len() != values.len() {
+			return Bool.False
+		}
+		var $ok = Bool.True
 		var $id = 0
 		for decl in decls {
-			number = values.get($id) ?? 0
+			# Differential checks call inside before building a SAT instance.
+			# Reject malformed domains here too, even for unused variables.
+			match decl.sort {
+				Flag => if decl.lo != 0 or decl.hi != 1 {
+					return Bool.False
+				}
+				Number(width) => if width == 0 or width > 64 or decl.hi > Term.mask(width) {
+					return Bool.False
+				}
+			}
+			number = match values.get($id) {
+				Ok(found) => found
+				Err(_) => crash "Engine.inside: value index out of bounds"
+			}
 			if number < decl.lo or number > decl.hi {
 				$ok = Bool.False
 			}
@@ -555,24 +571,23 @@ Engine := [].{
 	## Up to `limit` different answers within a budget of conflicts for all of
 	## them together. After each one a clause is added that makes some chosen
 	## bit differ, and the same solver carries on. `stopped` says why the list
-	## ends: `Finished` when there are no more answers or `limit` was reached,
+	## ends: `Finished` when there are no more answers, `Limit` when the cap was reached,
 	## `GaveUp` when the budget ran out first.
-	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, GaveUp(Effort)], spent : Effort }, Term.Fault)
+	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, Limit, GaveUp(Effort)], spent : Effort }, Term.Fault)
 	many_within = |compiled, wanted, limit, budget| {
 		question = asked(compiled, wanted)
 		var $sat = load(compiled, wanted)?
 		var $spent = { conflicts: 0, decisions: 0, propagations: 0, restarts: 0 }
 		var $found = []
-		var $stopped = Finished
+		var $stopped = if limit == 0 {
+			Limit
+		} else {
+			Finished
+		}
 		var $more = limit > 0
 		while $more {
 			(sat1, answer, once) = run($sat, question, [], [], budget - $spent.conflicts)?
-			$spent = {
-				conflicts: $spent.conflicts + once.conflicts,
-				decisions: $spent.decisions + once.decisions,
-				propagations: $spent.propagations + once.propagations,
-				restarts: $spent.restarts + once.restarts,
-			}
+			$spent = add_effort($spent, once)
 			match answer {
 				Nothing => {
 					$sat = sat1
@@ -593,6 +608,9 @@ Engine := [].{
 						},
 					)
 					if differ.is_empty() or $found.len() >= limit {
+						if !differ.is_empty() {
+							$stopped = Limit
+						}
 						$sat = sat1
 						$more = Bool.False
 					} else {
@@ -609,7 +627,7 @@ Engine := [].{
 	many = |compiled, wanted, limit| {
 		listed = many_within(compiled, wanted, limit, no_limit)?
 		match listed.stopped {
-			Finished => Ok(listed.found)
+			Finished | Limit => Ok(listed.found)
 			GaveUp(effort) => Err(GaveUp(effort))
 		}
 	}
@@ -626,6 +644,7 @@ Engine := [].{
 	}
 }
 
+## compile_report tracks operator clause costs while emitting identical CNF clauses.
 expect {
 	decl = { sort: Number(8), lo: 0, hi: 255 }
 	product = Arith(TimesWrap, Var(0, 8), Var(1, 8))
@@ -642,8 +661,7 @@ expect {
 	}
 }
 
-# `Engine.check_certified` proves and DRUP-verifies UNSAT claims, and confirms
-# `OutOfBounds` as a `Failing` crash.
+## Engine.check_certified proves and DRUP-verifies UNSAT claims and confirms OutOfBounds crashes.
 expect {
 	decls = [{ sort: Number(8), lo: 0, hi: 255 }, { sort: Number(8), lo: 0, hi: 255 }]
 	lo = Var(0, 8)
@@ -660,8 +678,7 @@ expect {
 	}
 }
 
-# `compile_selector_query`, signed `FlagAssumption`s, and `Session` blocking
-# clauses preserve crash-sound short-circuiting and reuse `sat1`.
+## compile_selector_query and signed FlagAssumptions preserve crash-sound short-circuiting.
 expect {
 	decls = [{ sort: Number(8), lo: 0, hi: 255 }, { sort: Number(8), lo: 0, hi: 255 }]
 	x = Var(0, 8)
@@ -690,8 +707,7 @@ expect {
 	}
 }
 
-# `Session` + `block_session` enumerates distinct models across incremental calls,
-# and `prepare_named` populates `Asked.extra_names`.
+## Session and block_session enumerate distinct models and prepare_named preserves extra_names.
 expect {
 	decls = [{ sort: Number(2), lo: 0, hi: 3 }]
 	x = Var(0, 2)
@@ -720,8 +736,8 @@ expect {
 	}
 }
 
-# Exhaustive solver-vs-evaluator checks for all new #135 primitives:
-# `Select`, `SelectOr`, `Update`, `ShiftBy`, `Bits`, `Concat`, `BitCount`, `SignedDiv`.
+# Exhaustive solver-vs-evaluator checks for Select, SelectOr, Update, ShiftBy,
+# Bits, Concat, BitCount, and SignedDiv.
 check_exhaustive : List(Engine.Decl), Term -> Bool
 check_exhaustive = |decls, raw| {
 	total = decls.fold(1, |acc, d| acc * (d.hi - d.lo + 1))
@@ -736,9 +752,8 @@ check_exhaustive = |decls, raw| {
 	}
 }
 
+## Select, SelectOr, and Update match the evaluator across narrow, wide, and crashing tables.
 expect {
-	# `Select` & `SelectOr` with narrow 2-bit index on 3- and 4-item tables, wide 3-bit index (testing OOB),
-	# symbolic items, and crashing untaken element.
 	d_sel_2 = [{ sort: Number(2), lo: 0, hi: 3 }, { sort: Number(3), lo: 0, hi: 7 }, { sort: Number(3), lo: 0, hi: 7 }]
 	d_sel_3 = [{ sort: Number(3), lo: 0, hi: 7 }, { sort: Number(3), lo: 0, hi: 7 }, { sort: Number(3), lo: 0, hi: 7 }]
 	idx2 = Var(0, 2)
@@ -764,6 +779,7 @@ expect {
 		and check_exhaustive(d_sel_3, upd_seq)
 }
 
+## ShiftBy matches the evaluator for power-of-two and non-power-of-two widths.
 expect {
 	d_sh4_2 = [{ sort: Number(4), lo: 0, hi: 15 }, { sort: Number(2), lo: 0, hi: 3 }, { sort: Number(4), lo: 0, hi: 15 }]
 	d_sh3_4 = [{ sort: Number(3), lo: 0, hi: 7 }, { sort: Number(4), lo: 0, hi: 15 }, { sort: Number(3), lo: 0, hi: 7 }]
@@ -774,6 +790,7 @@ expect {
 	sh4_ok and sh3_ok and sh5_ok
 }
 
+## Bits/Concat round-trip and BitCount primitives match the evaluator exhaustively.
 expect {
 	roundtrip_claim = Compare(Eq, Concat(Bits(Var(0, 8), 4, 8), Bits(Var(0, 8), 0, 4)), Var(0, 8))
 	roundtrip_ok = match Engine.compile([{ sort: Number(8), lo: 0, hi: 255 }], roundtrip_claim) {
@@ -789,15 +806,15 @@ expect {
 	roundtrip_ok and bc_ok
 }
 
-expect {
-	[1, 2, 3].all(
-		|w| {
-			dw = [{ sort: Number(w), lo: 0, hi: Term.mask(w) }, { sort: Number(w), lo: 0, hi: Term.mask(w) }, { sort: Number(w), lo: 0, hi: Term.mask(w) }]
-			[Div, Rem].all(|op| check_exhaustive(dw, Compare(Eq, SignedDiv(op, Var(0, w), Var(1, w)), Var(2, w))))
-		},
-	)
-}
+## SignedDiv quotient and remainder match the evaluator across widths 1 to 3.
+expect [1, 2, 3].all(
+	|w| {
+		dw = [{ sort: Number(w), lo: 0, hi: Term.mask(w) }, { sort: Number(w), lo: 0, hi: Term.mask(w) }, { sort: Number(w), lo: 0, hi: Term.mask(w) }]
+		[Div, Rem].all(|op| check_exhaustive(dw, Compare(Eq, SignedDiv(op, Var(0, w), Var(1, w)), Var(2, w))))
+	},
+)
 
+## Wide 64-bit Select indices and symmetric constant multiplications compile consistently.
 expect {
 	wide_sel_ok = match Engine.compile([{ sort: Number(64), lo: 0, hi: 10 }], Compare(Eq, Select([Const(5, 8), Const(6, 8), Const(7, 8)], Var(0, 64)), Const(5, 8))) {
 		Ok(c) => match Engine.one(c, Failing, []) {

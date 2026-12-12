@@ -36,4 +36,5 @@ target = Fuzz.target_with!({
 	show: Str.inspect,
 }).with_goals(["saw nothing", "saw something", "checked"])
 
+## Fuzz target preserves the declared goal inventory from with_goals.
 expect target.goals() == ["saw nothing", "saw something", "checked"]

@@ -1,0 +1,62 @@
+= roc-star 0.10.0
+
+Run roc-star on Windows x64 and see which checks support each proof or model
+result. Suite reports now show skipped checks, incomplete searches and
+assumptions alongside the verdict.
+
+== Try the release
+
+Use Roc 0.1.0 on Linux x86-64 with musl, Apple Silicon macOS 11 or later,
+or Windows x64. Windows targets need neither Visual Studio nor the Windows SDK.
+Bench and Profile use wall time on Windows and report `no_pmu`.
+
+From the unpacked examples archive, check that a number survives a JSON
+round trip. A successful check exits with status zero.
+
+[source,sh]
+----
+roc build --fuzz examples/jsonRoundTrip.roc --output=json-round-trip
+./json-round-trip check
+----
+
+To update your own target, replace its platform URL and keep the imports
+it uses.
+
+[source,roc]
+----
+app [target] { star: platform "{platform-url}" }
+
+import star.Fuzz
+import star.Star
+----
+
+== Review a suite
+
+* Solve and symbolic Model suite targets use `certify: Auto` by default.
+  Pass `--certify` to `suite` to require DRUP checking above the automatic
+  limits. A certificate checks the solver's refutation. Replay witnesses
+  and compare symbolic steps with the concrete machine to check the model.
+* Open the saved database with `TARGET serve results.sqlite`. Filter by
+  outcome, target type or module and inspect the saved input or trace.
+  For CI, query `v_assurance_summary` for each target's `trust_level` and
+  `evidence_summary`.
+
+== Migrate from 0.9.0
+
+* Replace boolean `certify` settings with `Always` or `Off`, or select `Auto`.
+* Replace lists of `Solve.lemma` and `Solve.connector` steps with a chain
+  built by `Solve.start_lemma` and `Solve.then_lemma`. Pass the chain to
+  `Solve.lemmas_target`. To change variables, use `Solve.transfer` for a
+  substitution or `Solve.bridge` for a relation. A bridge is conditional
+  unless you supply `coverage: Total(witness)` to check coverage.
+* In `Solve.cross_check`, `cross_check_signed` and `cross_check_claim`,
+  replace `lift` with `vars` and `assignment`. Supply one raw value per
+  variable in declaration order.
+* `Model.explore` checks every step by default and requires state equality.
+  Handle `Conditional` when matching search extents. Investigate
+  `KeyCollision` and `PorUnsound` verdicts before relying on a reduction.
+
+See [the manual]({manual-url}) for worked examples and
+[the proof review guide](https://github.com/lukewilliamboswell/roc-star/blob/0.10.0/proofs/README.md)
+for the assumptions behind the checks. When reporting a regression, include
+the target, compiler version and a saved input or trace if available.

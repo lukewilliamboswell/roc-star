@@ -6,7 +6,7 @@ holds a single fuzz property, a `Model` fuzz target, a `Bench` workload, or a
 multi-discipline `Star.suite`. Use this chapter to bound exploration runs,
 manage seeds and corpora, understand every failure mode, diagnose unstable
 failures, hand results to coding agents, and look up any command or flag. The
-xref:internals.adoc[internals chapter] covers the embedded engine and its raw
+xref:internals.adoc#understand-roc-star-internals-and-advanced-features[internals chapter] covers the embedded engine and its raw
 libFuzzer escape hatch.
 
 [#tune-a-run]
@@ -57,12 +57,12 @@ The captured `run.log` records libFuzzer's compact status lines:
 * `NEW`: an input reached behavior not yet represented in the *corpus* (the
   set of interesting inputs the engine retains across mutations) and was saved.
 * `REDUCE`: a smaller input preserved previously found behavior.
-* `cov`: covered *edges or blocks* — the compiled branch transitions and basic
-  blocks reached so far.
+* `cov`: covered *edges or blocks* (the compiled branch transitions and basic
+  blocks reached so far).
 * `corp`: number and total byte size of in-memory corpus entries.
 * `exec/s`: target executions per second.
-* `rss`: resident set size — how much physical memory the process currently
-  holds.
+* `rss`: resident set size (how much physical memory the process currently
+  holds).
 * `DONE`: the run reached its time or iteration limit.
 
 Steady coverage growth shows that the engine is discovering new paths. A
@@ -77,10 +77,7 @@ Keep three kinds of inputs distinct so your suite stays small, purposeful, and
 easy to maintain:
 
 * *Seeds* are a small, deliberate set of `Fuzz.example` values or curated seed
-  files that steer exploration toward meaningful shapes and corner cases. A few
-  purposeful seeds biasing a typed generator alongside a strong correctness
-  oracle cover far more ground than a large table of hand-written golden test
-  cases.
+  files that steer exploration toward meaningful shapes and corner cases.
 * *The corpus* is the evolving directory of binary inputs that coverage
   feedback keeps across runs because each entry reaches new behavior. It is
   not a log of every attempted input, and it can grow to thousands of files in
@@ -132,8 +129,8 @@ for how witnesses are framed and preserved.
 
 Coverage feedback tells the engine which inputs reach new code paths; it does
 not know whether the program returned the right answer. Your *correctness
-oracle* — the property you write, together with any trace rules, budgets, or
-baselines attached to the target — decides whether an execution passed or
+oracle* (the property you write, together with any trace rules, budgets, or
+baselines attached to the target) decides whether an execution passed or
 failed.
 
 roc-star treats all of the following as failures or non-passing outcomes:
@@ -158,8 +155,8 @@ roc-star treats all of the following as failures or non-passing outcomes:
   (unless `--allow-unreached-goals` is passed).
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
-the domain, tighten the oracle — adding invariants, model comparisons, trace
-rules, or budgets — rather than relying on longer runs of a weak property.
+the domain, tighten the oracle with stronger invariants, model comparisons,
+trace rules, or budgets instead of relying on longer runs of a weak property.
 
 [#diagnose-an-unstable-failure]
 == Diagnose an unstable failure
@@ -216,7 +213,7 @@ the same structure:
   by the baseline; or declared goals the campaign never reached;
 * `## Limits`, one line for each thing the result cannot establish; and
 * `## Next commands`, with the re-run command, the path and format of
-  `report.json`, and — when allocations fell below baseline — the `accept`
+  `report.json`, and (when allocations fell below baseline) the `accept`
   command that tightens it.
 
 `accept`, `run`, `minimize`, `reduce-corpus`, and the performance commands
@@ -237,7 +234,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |Flag |Meaning
 |`--target=NAME` |Select one named target from a `Star.suite` executable.
 |`--list-targets` |List every independently selectable target and its kind.
-|`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see <<hand-the-results-to-a-coding-agent>>.
+|`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
 |`--help`, `-h` |Print usage information for the executable or a subcommand (`TARGET bench --help`, `TARGET suite --help`, `TARGET profile --help`).
 |===
 
@@ -345,17 +342,19 @@ absent or empty output directory that does not overlap the input directory.
 
 == Agent-readable suite reports and mutation targets
 
-* `TARGET suite --agent` (or `ROC_STAR_AGENT=1`) runs the suite and emits a
-  compact Markdown repair report classifying findings (`code_defect`,
-  `spec_or_invariant_defect`, `search_or_generator_blind_spot`,
-  `resource_or_horizon_ceiling`, `artifact_or_environment_drift`) with exact
-  single-target reproduction commands.
-* `TARGET report RESULTS.sqlite --agent` (or `--format=json`) renders the same
-  repair summary from any saved `roc-star-db/1` or `roc-star-db/2` database
-  without re-running targets.
-* `Fuzz.mutants_target` runs seeded property mutants in isolated subprocesses
-  after verifying the baseline passes, reporting killed vs. survived mutants in
-  both `--agent` output and the HTML report.
-* `Fuzz.saved` accepts an optional `shown_sha256` printed by `retain`; `check`
-  compares it against the freshly rendered witness to detect silent codec or
-  generator drift.
+`TARGET suite --agent` (or `ROC_STAR_AGENT=1`) runs the suite and prints a
+compact Markdown repair report classifying findings (`code_defect`,
+`spec_or_invariant_defect`, `search_or_generator_blind_spot`,
+`resource_or_horizon_ceiling`, `artifact_or_environment_drift`) with exact
+single-target reproduction commands. `TARGET report RESULTS.sqlite --agent` (or
+`--format=json`) renders the same repair summary from any saved `roc-star-db/1`
+or `roc-star-db/2` database without re-running targets.
+
+Two additional features check property and witness integrity across edits:
+
+`Fuzz.mutants_target`:: Runs seeded property mutants in isolated subprocesses
+  after confirming the baseline passes, reporting killed vs. survived mutants
+  in both `--agent` output and the HTML report.
+`Fuzz.saved` (`shown_sha256`):: Accepts an optional `shown_sha256` printed by
+  `retain`. `check` compares it against the freshly rendered witness to detect
+  silent codec or generator drift.

@@ -32,7 +32,10 @@ bump = |list| {
 	var $out = list
 	var $i = 0
 	while $i < $out.len() {
-		$out = $out.set($i, $i) ?? []
+		$out = match $out.set($i, $i) {
+			Ok(updated) => updated
+			Err(_) => crash "bump: index out of bounds"
+		}
 		$i = $i + 1
 	}
 	$out
@@ -42,8 +45,8 @@ target = Star.suite([
 	Bench.workload({
 		name: "read the title",
 		cases: [250, 500, 1000, 2000, 4000],
-		setup: |n| doc(n),
-		run: |d| title(d),
+		setup: doc,
+		run: title,
 	}),
 	# `run` shares its input with the runner, so the first `set` copies the
 	# list: one allocation of the whole list per run.
@@ -51,13 +54,13 @@ target = Star.suite([
 		name: "bump a shared list",
 		cases: [1000, 2000, 4000, 8000, 16000],
 		setup: |n| List.repeat(1, n),
-		run: |list| bump(list),
+		run: bump,
 	}),
 	# `update` owns its input, so every `set` is in place: no allocation.
 	Bench.in_place({
 		name: "bump an owned list",
 		cases: [1000, 2000, 4000, 8000, 16000],
 		setup: |n| List.repeat(1, n),
-		update: |list| bump(list),
+		update: bump,
 	}),
 ])

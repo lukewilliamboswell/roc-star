@@ -2,10 +2,9 @@
 app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-27-f79ae91",
+	roc: "0.1.0",
 }
 
-import cli.OsStr
 import cli.Path
 import src/Script
 import src/Files
@@ -33,11 +32,12 @@ check_tooling! = |stable| {
 	for path in app_files {
 		stable.run!(["check", Path.to_os_str(path)])?
 	}
-	(Script.roc_stable!()?).run!(["scripts/check_supply_chain.roc"])
+	(Script.roc_stable!()?).run!(["scripts/check_supply_chain.roc"])?
+	Script.command("roc-policy").run!(["check-pins", "--root", ".", "--blueprint", "Blueprint.roc", "--scripts-dir", "scripts", "--exclude", ".claude/**"])
 }
 
 check_platform! = |roc| {
-	Script.info!("CHECK", "Formatting, type-checking and testing the platform with the latest nightly")?
+	Script.info!("CHECK", "Formatting, type-checking and testing the platform with the pinned Roc release")?
 	roc.run!(["fmt", "--check", "platform", "examples", "tests", "trophy-case"])?
 	roc.run!(["check", "platform/main.roc"])?
 	# One run on the root covers the expects of every module it imports.
@@ -50,17 +50,15 @@ check_platform! = |roc| {
 	# The solver against brute force, through the internal modules that
 	# platform/solver.roc exposes to this root alone.
 	roc.run!(["test", "tests/solve/validate/main.roc"])?
-	check_repros!(roc)
+	check_compiler_contracts!()
 }
 
-## A repro under trophy-case/ that can run is a case in tests/targets.json. The
-## one kept here is a deliberate type error that the compiler used to panic on:
-## it must be reported as an error, which `roc check` does with exit code 1.
-check_repros! = |roc| {
-	repro = "trophy-case/repros/postcheck_panic_on_type_error.roc"
-	Script.info!("RUN", "roc check ${repro} (expecting a reported type error)")?
-	code = Script.exit_code!(roc.cmd(["check", OsStr.from_str(repro)]))?
-	Script.require!(code == 1, "roc check ${repro} exited with code ${code.to_str()}; it must report the type error and exit with 1")
+## Positive controls and negative compiler rejection contracts (compiler
+## repros and compile-time DSL rejections) checked through the pinned
+## release-package utility against the pinned compiler.
+check_compiler_contracts! = || {
+	Script.info!("CHECK", "Compiler rejection contracts in tests/compiler-contracts.json")?
+	Script.command("release-package").run!(["check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])
 }
 
 check_fuzz_targets! = || {

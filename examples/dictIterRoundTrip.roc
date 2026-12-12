@@ -47,9 +47,9 @@ test! = |entries| {
 
 	Star.expect_no_leaks!(
 		|| {
-			real_pairs = List.drop_if(entries, |(k, _)| k == junk_key)
+			real_pairs = entries.drop_if(|(k, _)| k == junk_key)
 
-			filtered_iter = List.iter(entries).keep_if(|(k, _)| k != junk_key)
+			filtered_iter = entries.iter().keep_if(|(k, _)| k != junk_key)
 			from_skip_iter = Dict.from_iter(filtered_iter)
 			expected = Dict.from_list(real_pairs)
 			if !Dict.is_eq(from_skip_iter, expected) {
@@ -57,15 +57,15 @@ test! = |entries| {
 			}
 
 			dict = Dict.from_list(real_pairs)
-			dict_iter = Dict.iter(dict)
+			dict_iter = dict.iter()
 
-			if List.from_iter(dict_iter) != Dict.to_list(dict) {
+			if List.from_iter(dict_iter) != dict.to_list() {
 				crash "Dict.iter's yielded pairs did not match Dict.to_list order"
 			}
 
 			round_tripped = Star.expect_allocs_at_most!(
 				round_trip_alloc_budget,
-				|| Dict.from_iter(Dict.iter(dict)),
+				|| Dict.from_iter(dict.iter()),
 			)
 			if !Dict.is_eq(round_tripped, dict) {
 				crash "Dict.from_iter(Dict.iter(d)) round trip changed the dict"
@@ -85,5 +85,5 @@ target = Fuzz.target_with!({
 	name: "dict-iter-round-trip",
 	generator: entries_gen,
 	test!,
-	show: |entries| Str.inspect(entries),
+	show: Str.inspect,
 })

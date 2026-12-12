@@ -129,5 +129,5 @@ target = Fuzz.target_with!({
 	name: "f64IsApproxEq",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

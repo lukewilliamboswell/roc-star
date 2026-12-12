@@ -121,22 +121,34 @@ is_skip = |outcome|
 		_ => Bool.False
 	}
 
+## Report.millis formats zero milliseconds without separators.
 expect Report.millis(0) == "0ms"
+
+## Report.millis formats sub-second durations without separators.
 expect Report.millis(12) == "12ms"
+
+## Report.millis inserts underscore grouping for thousands.
 expect Report.millis(1204) == "1_204ms"
+
+## Report.millis inserts underscore grouping for ten-thousands.
 expect Report.millis(10000) == "10_000ms"
+
+## Report.millis inserts underscore grouping for millions.
 expect Report.millis(1002003) == "1_002_003ms"
 
+## Report.line formats aligned pass lines with padded counts and durations.
 expect {
 	text = Report.line(3, 20, { stage: "build", name: "listSort", outcome: Pass, millis: 1204 }, Bool.False)
 	text == " [ 3/20] build listSort ................................. PASS   1_204ms"
 }
 
+## Report.line formats skip lines with the recorded skip reason.
 expect {
 	text = Report.line(12, 20, { stage: "seed", name: "dictOps", outcome: Skip("hangs (https://example.com/1)"), millis: 0 }, Bool.False)
 	Str.contains(text, " SKIP ") and Str.contains(text, "hangs (https://example.com/1)") and Str.contains(text, "[12/20]")
 }
 
+## Report.summary aggregates pass, fail, skip counts, failure details, and slowest steps.
 expect {
 	steps = [
 		{ stage: "check", name: "a", outcome: Pass, millis: 12 },

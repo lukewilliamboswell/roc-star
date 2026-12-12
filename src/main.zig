@@ -1,6 +1,7 @@
 //! Native adapter for the self-contained roc-star executable.
 
 const std = @import("std");
+const native = @import("native.zig");
 const abi = @import("roc_platform_abi.zig");
 const observation = @import("observation.zig");
 const quality = @import("quality_runner.zig");
@@ -31,7 +32,7 @@ var engine: *observation.Engine = &local_engine;
 
 comptime {
     // Replace the RSS-ratcheting malloc from zig's bundled libc; see c_malloc.zig.
-    _ = @import("c_malloc.zig");
+    if (!native.windows) _ = @import("c_malloc.zig");
     if (!std.mem.eql(u8, observation.metric_version, quality.metric_version)) {
         @compileError("observation and supervisor metric versions must agree");
     }
@@ -149,7 +150,11 @@ fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
     const header_len = actual_alignment;
     const total = std.math.add(usize, length, header_len) catch return null;
     var base: ?*anyopaque = large_blocks.take(total, actual_alignment);
-    if (base == null and std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
+    if (base == null) {
+        if (native.windows) {
+            base = native._aligned_malloc(total, actual_alignment) orelse return null;
+        } else if (std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
+    }
     const base_bytes: [*]u8 = @ptrCast(base.?);
     const size_ptr: *usize = @ptrFromInt(@intFromPtr(base_bytes) + header_len - @sizeOf(usize));
     size_ptr.* = metadata;
@@ -213,7 +218,7 @@ fn deallocImpl(ptr: *anyopaque, alignment: usize) void {
     const base: *anyopaque = @ptrFromInt(@intFromPtr(ptr) - header_len);
     const total = bookkeeping.length(allocationMetadata(ptr)) + header_len;
     if (large_blocks.keep(base, total, @max(alignment, @alignOf(usize)))) return;
-    std.c.free(base);
+    if (native.windows) native._aligned_free(base) else std.c.free(base);
 }
 
 /// During `bench`, freed large blocks are kept for the next run of the case
@@ -530,10 +535,10 @@ pub export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     finishRocFailure();
 }
 
-fn writeFd(fd: std.c.fd_t, bytes: []const u8) void {
+fn writeFd(fd: c_int, bytes: []const u8) void {
     var rest = bytes;
     while (rest.len > 0) {
-        const written = std.c.write(fd, rest.ptr, rest.len);
+        const written = native.write(fd, rest.ptr, rest.len);
         if (written <= 0) return;
         rest = rest[@intCast(written)..];
     }
@@ -906,7 +911,8 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
         quality.attachHealth(path) catch selectionError("cannot attach verification health");
     }
     standalone_worker = true;
-    const status = abi.roc_star_run(heldTarget(), selected_target, makeInput(&.{}));
+    const certify = if (getenv("ROC_STAR_SOLVE_CERTIFY")) |val| std.mem.eql(u8, std.mem.span(val), "1") else false;
+    const status = abi.roc_star_run(heldTarget(), selected_target, if (certify) makeInput(&.{1}) else makeInput(&.{}));
     suite_wire.emit(.verdict, status);
     std.c._exit(if (status == 0 or status == 4) 0 else if (status == 3) 2 else 1);
 }
@@ -1261,8 +1267,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
             }
         }
         if (using_default_corpus) {
-            _ = std.c.mkdir(".roc-star", 0o755);
-            _ = std.c.mkdir(".roc-star/corpus", 0o755);
+            std.Io.Dir.cwd().createDirPath(profile_command.io(), ".roc-star/corpus") catch selectionError("cannot create corpus directory");
         }
         pushCommonFuzzArgs(&count, artifact_directory);
         if (!has_bound) pushArg(&count, mutableLiteral("-max_total_time=60"));
@@ -1450,6 +1455,7 @@ fn selectMutant(argc: *c_int, argv: *[*][*:0]u8) void {
 }
 
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
+    if (native.windows) native.star_utf8_argv(argc, argv);
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
     agent.configure(argc, argv);
     quality.setDisplayExecutable(executable_name);

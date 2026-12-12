@@ -80,7 +80,11 @@ steady = |start, n| {
 		$queue = push($queue, 7)
 		(item, rest) = pop($queue)
 		$queue = rest
-		$sum = $sum + (item ?? 0).to_u64()
+		popped = match item {
+			Ok(value) => value.to_u64()
+			Err(Empty) => crash "steady: non-empty queue returned Empty after push"
+		}
+		$sum = $sum + popped
 		$i = $i + 1
 	}
 	$sum
@@ -103,7 +107,7 @@ target = Star.suite([
 		name: "fill then drain",
 		cases: [250, 500, 1000, 2000, 4000, 8000],
 		setup: |n| n,
-		run: |n| fill_and_drain(n),
+		run: fill_and_drain,
 	}),
 	Bench.workload({
 		name: "steady state",

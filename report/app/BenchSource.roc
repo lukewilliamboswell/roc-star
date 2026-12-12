@@ -237,8 +237,7 @@ BenchSource := [].{
 									],
 								),
 								Engine.each(
-									window.map(|w| w.page),
-									|r| r.line.to_str(),
+									window.map(|w| Engine.Rows.distinct(w.page, |r| r.line.to_str())),
 									|row| {
 										Html.div_attrs(
 											[

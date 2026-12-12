@@ -11,12 +11,12 @@
 #                              # afterwards. Without this the host embeds the
 #                              # checked-in placeholders.
 #
-# Needs the Roc nightly roc-signals is tested with (ROC, default below) and a
+# Run inside blueprint shell or set ROC to the pinned compiler. Use a
 # roc-signals checkout beside this repo (SIGNALS), whose platform/ the app
 # names by relative path and whose runtime files are copied next to the wasm.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-ROC=${ROC:-$HOME/roc_nightly-macos_apple_silicon-2026-11-18-a520eed/roc}
+ROC=${ROC:-roc}
 SIGNALS=${SIGNALS:-$here/../../roc-signals}
 out=$here/dist
 mkdir -p "$out"

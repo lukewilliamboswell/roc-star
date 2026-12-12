@@ -605,7 +605,11 @@ SmtValidate := [].{
 			}
 			neg_one = "(bvnot ${bv_const(0, w)})"
 			zero = bv_const(0, w)
-			def_e = "(and ${da} ${db} (not (= ${vb} ${zero})) (not (and (= ${va} ${i_min}) (= ${vb} ${neg_one}))))"
+			defined_args = "(and ${da} ${db} (not (= ${vb} ${zero})))"
+			def_e = match op {
+				Div => "(and ${defined_args} (not (and (= ${va} ${i_min}) (= ${vb} ${neg_one}))))"
+				Rem => defined_args
+			}
 			val_e = match op {
 				Div => "(bvsdiv ${va} ${vb})"
 				Rem => "(bvsrem ${va} ${vb})"
@@ -1131,6 +1135,256 @@ SmtValidate := [].{
 				budget: 200_000,
 				allow_gave_up: Bool.False,
 			},
+			# 19. `SignedDiv` edge cases: `I_MIN / 2`, `I_MIN / -2`, `I_MIN / I_MIN`, `Rem(I_MIN, -1)`
+			{
+				name: "signed_div_imin_edges",
+				width: w,
+				decls: d1,
+				term: {
+					i_min = Const(sign_b, w)
+					neg_two = Const(top - 1, w)
+					half_neg = Const(sign_b.bitwise_or(sign_b.shr_wrap(1)), w)
+					half_pos = Const(sign_b.shr_wrap(1), w)
+					All([
+						Compare(Eq, SignedDiv(Div, i_min, Const(2, w)), half_neg),
+						Compare(Eq, SignedDiv(Rem, i_min, Const(2, w)), Const(0, w)),
+						Compare(Eq, SignedDiv(Div, i_min, neg_two), half_pos),
+						Compare(Eq, SignedDiv(Rem, i_min, neg_two), Const(0, w)),
+						Compare(Eq, SignedDiv(Div, i_min, i_min), Const(1, w)),
+						Compare(Eq, SignedDiv(Rem, i_min, i_min), Const(0, w)),
+						Implies(Compare(Eq, x, i_min), Compare(Eq, SignedDiv(Div, x, Const(2, w)), half_neg)),
+						Implies(Compare(Eq, x, i_min), Compare(Eq, SignedDiv(Div, x, neg_two), half_pos)),
+						Implies(Compare(Eq, x, i_min), Compare(Eq, SignedDiv(Div, x, x), Const(1, w))),
+					])
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "signed_rem_imin_neg1_zero",
+				width: w,
+				decls: d1,
+				term: Compare(Eq, SignedDiv(Rem, x, Const(top, w)), Const(0, w)),
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			# 20. `SignedDiv` at odd widths (7, 15, 31) including `I_MIN` edges & `Rem(I_MIN, -1)`
+			{
+				name: "signed_div_odd_width",
+				width: w,
+				decls: {
+					ow = if w == 64 {
+						31.U8
+					} else {
+						w - 1
+					}
+					ow_top = Term.mask(ow)
+					[
+						{ sort: Number(ow), lo: 0, hi: U64.min(ow_top, 31) },
+						{ sort: Number(ow), lo: 1, hi: U64.min(ow_top, 7) },
+						{ sort: Flag, lo: 0, hi: 1 },
+						{ sort: Flag, lo: 0, hi: 1 },
+					]
+				},
+				term: {
+					ow = if w == 64 {
+						31.U8
+					} else {
+						w - 1
+					}
+					ow_top = Term.mask(ow)
+					ow_sign = (1.U64).shl_wrap(ow - 1)
+					ow_imin = Const(ow_sign, ow)
+					ow_half_neg = Const(ow_sign.bitwise_or(ow_sign.shr_wrap(1)), ow)
+					ow_half_pos = Const(ow_sign.shr_wrap(1), ow)
+					sx = Term.shared(Choose(Flag(2), Signed(Minus, Const(0, ow), Var(0, ow)), Var(0, ow)))
+					sy = Term.shared(Choose(Flag(3), Signed(Minus, Const(0, ow), Var(1, ow)), Var(1, ow)))
+					All([
+						Compare(Eq, SignedDiv(Div, ow_imin, Const(2, ow)), ow_half_neg),
+						Compare(Eq, SignedDiv(Div, ow_imin, Const(ow_top - 1, ow)), ow_half_pos),
+						Compare(Eq, SignedDiv(Div, ow_imin, ow_imin), Const(1, ow)),
+						Compare(
+							Eq,
+							Arith(PlusWrap, Arith(TimesWrap, SignedDiv(Div, sx, sy), sy), SignedDiv(Rem, sx, sy)),
+							sx,
+						),
+					])
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "signed_rem_odd_imin_neg1_crashes",
+				width: w,
+				decls: {
+					ow = if w == 64 {
+						31.U8
+					} else {
+						w - 1
+					}
+					[{ sort: Number(ow), lo: 0, hi: Term.mask(ow) }]
+				},
+				term: {
+					ow = if w == 64 {
+						31.U8
+					} else {
+						w - 1
+					}
+					Compare(Eq, SignedDiv(Rem, Var(0, ow), Const(Term.mask(ow), ow)), Const(0, ow))
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			# 21. `ShiftBy` with 64-bit count and `count.len() > width` (including odd widths)
+			{
+				name: "shift_by_count_64",
+				width: w,
+				decls: [{ sort: Number(w), lo: 0, hi: top }, { sort: Number(64), lo: 0, hi: U64.highest }],
+				term: {
+					c64 = Term.Var(1, 64)
+					All([
+						Compare(Eq, ShiftBy(RotateLeft, ShiftBy(RotateRight, x, c64), c64), x),
+						Implies(
+							Compare(Eq, Arith(Rem, c64, Const(w.to_u64(), 64)), Const(3, 64)),
+							All([
+								Compare(Eq, ShiftBy(Left, x, c64), Shift(Left, x, 3)),
+								Compare(Eq, ShiftBy(Right, x, c64), Shift(Right, x, 3)),
+							]),
+						),
+					])
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "shift_by_wider_count_odd",
+				width: w,
+				decls: {
+					ow = if w == 64 {
+						31.U8
+					} else {
+						w - 1
+					}
+					[{ sort: Number(ow), lo: 0, hi: Term.mask(ow) }, { sort: Number(64), lo: 0, hi: U64.highest }]
+				},
+				term: {
+					ow = if w == 64 {
+						31.U8
+					} else {
+						w - 1
+					}
+					xw = Term.Var(0, ow)
+					c64 = Term.Var(1, 64)
+					hi_rem = (U64.highest % ow.to_u64()).to_u8_wrap()
+					All([
+						Implies(
+							Compare(Eq, c64, Const(ow.to_u64() + 2, 64)),
+							All([
+								Compare(Eq, ShiftBy(Left, xw, c64), Shift(Left, xw, 2)),
+								Compare(Eq, ShiftBy(Right, xw, c64), Shift(Right, xw, 2)),
+								Compare(Eq, ShiftBy(RotateLeft, xw, c64), ShiftBy(RotateRight, xw, Const((ow - 2).to_u64(), 64))),
+							]),
+						),
+						Implies(
+							Compare(Eq, c64, Const(U64.highest, 64)),
+							All([
+								Compare(Eq, ShiftBy(Left, xw, c64), Shift(Left, xw, hi_rem)),
+								Compare(Eq, ShiftBy(Right, xw, c64), Shift(Right, xw, hi_rem)),
+							]),
+						),
+					])
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			# 22. `Update` with narrow index (unreachable upper slots) and 1-element table
+			{
+				name: "update_narrow_index",
+				width: w,
+				decls: [
+					{ sort: Number(1), lo: 0, hi: 1 },
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Number(w), lo: 0, hi: top },
+				],
+				term: {
+					idx1 = Term.Var(0, 1)
+					a1 = Term.Var(1, w)
+					v1 = Term.Var(2, w)
+					tbl1 = Term.update([Const(10, w), a1, Const(30, w), Const(40, w)], idx1, v1)
+					All([
+						Compare(Eq, Select(tbl1, idx1), v1),
+						Compare(Eq, tbl1.get(2) ?? Const(0, w), Const(30, w)),
+						Compare(Eq, tbl1.get(3) ?? Const(0, w), Const(40, w)),
+						Implies(Compare(Eq, idx1, Const(0, 1)), Compare(Eq, tbl1.get(1) ?? Const(0, w), a1)),
+						Implies(Compare(Eq, idx1, Const(1, 1)), Compare(Eq, tbl1.get(0) ?? Const(0, w), Const(10, w))),
+					])
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "update_single_element",
+				width: w,
+				decls: d3,
+				term: {
+					tbl1 = Term.update([y], x, z)
+					crash_upd = Term.update([y], x, Arith(Div, Const(1, w), Const(0, w)))
+					All([
+						Implies(Compare(Eq, x, Const(0, w)), Compare(Eq, tbl1.get(0) ?? y, z)),
+						Implies(Not(Compare(Eq, x, Const(0, w))), Compare(Eq, tbl1.get(0) ?? y, y)),
+						Implies(Not(Compare(Eq, x, Const(0, w))), Compare(Eq, crash_upd.get(0) ?? y, y)),
+					])
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			# 23. `SolveDsl`-lowered shapes: chained comparison `Given`/`Ref`, `let` DAG + `if`, flex literals
+			{
+				name: "dsl_chained_cmp_given",
+				width: w,
+				decls: d2,
+				term: Given(
+					[Arith(Plus, x, Arith(Div, Arith(Minus, y, x), Lit(2)))],
+					Implies(Compare(Lte, x, y), All([Compare(Lte, x, Ref(0)), Compare(Lte, Ref(0), y)])),
+				),
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "dsl_let_dag_and_if",
+				width: w,
+				decls: d2,
+				term: Given(
+					[
+						Arith(PlusWrap, x, x),
+						Arith(PlusWrap, Ref(0), Ref(0)),
+						Choose(Overflows(Plus, x, y), Ref(1), Arith(Plus, x, y)),
+					],
+					All([
+						Compare(Eq, Ref(1), Shift(Left, x, 2)),
+						Implies(Not(Overflows(Plus, x, y)), All([Compare(Lte, x, Ref(2)), Compare(Lte, y, Ref(2))])),
+					]),
+				),
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "dsl_flex_lit_and_select_or",
+				width: w,
+				decls: d3,
+				term: {
+					c = Arith(Plus, Lit(1), Lit(2))
+					picked = SelectOr([Arith(PlusWrap, x, c), Arith(MinusWrap, x, c)], z, Arith(PlusWrap, x, Lit(0)))
+					All([
+						Compare(Eq, Concat(Bits(x, half_w, w), Bits(x, 0, half_w)), x),
+						Implies(Compare(Eq, z, Lit(0)), Compare(Eq, picked, Arith(PlusWrap, x, Lit(3)))),
+						Implies(Compare(Eq, z, Lit(1)), Compare(Eq, picked, Arith(MinusWrap, x, Lit(3)))),
+						Implies(Compare(Lte, Lit(2), z), Compare(Eq, picked, x)),
+					])
+				},
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
 		]
 	}
 
@@ -1356,6 +1610,7 @@ SmtValidate := [].{
 
 # -- Unit tests for SMT-LIB2 emission & corpus compilation --------------------
 
+## SMT-LIB2 emission handles `QF_BV` division guards and rejects non-claim root terms.
 expect {
 	decls = [
 		{ sort: Number(8), lo: 0, hi: 255 },
@@ -1372,6 +1627,7 @@ expect {
 	}
 }
 
+## Fixed shifts reduce shift count modulo width and emit variable domain bounds.
 expect {
 	decls = [{ sort: Number(64), lo: 1, hi: 1000 }]
 	sh = Compare(Eq, Shift(Left, Var(0, 64), 67), Const(8, 64))
@@ -1381,8 +1637,8 @@ expect {
 	}
 }
 
-# Every targeted case across 8, 16, 32, and 64 bits compiles cleanly in both
-# `Engine` and `SmtValidate.to_smt2`.
+## Every targeted case across 8, 16, 32, and 64 bits compiles cleanly in both
+## `Engine` and `SmtValidate.to_smt2`.
 expect {
 	cases = SmtValidate.full_corpus(5)
 	cases.all(

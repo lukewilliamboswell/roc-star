@@ -9,11 +9,9 @@ Input := { left : F64, right : F64 }.{
 
 	generator_for : Fuzz.FuzzEncoding -> Fuzz.Generator(Input)
 	generator_for = |_| {
-		{
-			left: Fuzz.f64,
-			right: Fuzz.f64,
-		}.Fuzz
-	}
+		left: Fuzz.f64,
+		right: Fuzz.f64,
+	}.Fuzz
 }
 
 ## `F64.min` and `F64.max` must agree on which of two values is smaller.
@@ -59,5 +57,5 @@ target = Fuzz.target_with!({
 	name: "floatMinMax",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })

@@ -40,7 +40,7 @@ infinite = |items|
 		items,
 		Err(Unknown),
 		|xs| {
-			next = xs.append(Str.concat("x", xs.len().to_str()))
+			next = xs.append("x${xs.len().to_str()}")
 			Ok((Str.join_with(xs.take_last(2), ","), next))
 		},
 	)
@@ -112,5 +112,5 @@ target = Fuzz.target_with!({
 	name: "streamCustomLeaks",
 	generator: case_gen,
 	test!,
-	show: |c| Str.inspect(c),
+	show: Str.inspect,
 })

@@ -52,6 +52,7 @@ expect Model.check(machine, { depth: 20 }) == { verdict: Holds(Exhausted), state
 tour : List([Push(U8), Pop])
 tour = [Push(1), Push(2), Push(1), Pop, Pop, Pop, Pop]
 
+## Replaying the tour completes cleanly and reaches every declared goal.
 expect Model.replay(machine, tour) == { trace: tour, state: machine.init, reached: Model.goals(machine), verdict: Completed }
 
 target = Model.walk_target({ name: "queue", machine, examples: [Model.walk_example(machine, { name: "every goal", revision: "1", trace: tour })] })

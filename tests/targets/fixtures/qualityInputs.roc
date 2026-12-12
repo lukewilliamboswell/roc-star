@@ -19,7 +19,7 @@ test! = |input| {
 		return Fuzz.reject
 	}
 	Star.trace_rules!([Before("copy", "checked"), Count("checked", 1), Forbidden("failed")])
-	measured = Star.measure!("copy", || List.map(input.bytes, |byte| byte))
+	measured = Star.measure!("copy", || input.bytes.map(|byte| byte))
 	if measured.value != input.bytes {
 		crash "copy changed bytes"
 	}
@@ -37,15 +37,18 @@ target = Fuzz.target_with!({
 		Fuzz.example({ name: "bytes", revision: "1", make: || Input.{ bytes: [0, 1, 255], radix: 16 } }),
 		Fuzz.saved({ name: "original-entropy", revision: "1", bytes: [1, 2, 3, 4, 5] }),
 	],
-	generator: |state| Input.generator_for(Default)(state),
+	generator: Input.generator_for(Default),
 	test!,
 	show: Str.inspect,
 })
 
-expect target.example_count() == 3
-expect target.example(0).name == "empty"
-expect target.example(0).revision == "1"
-expect target.example(0).bytes.take_first(5) == [82, 70, 90, 1, 1]
-expect target.example(2).bytes == [1, 2, 3, 4, 5]
-expect target.show(target.example(0).bytes) == Str.inspect(Input.{ bytes: [], radix: 10 })
-expect target.show([82, 70, 90, 255, 255]) == "<rejected: malformed input or decoding budget exceeded>"
+## Declared typed and saved examples expose expected metadata, framing, and rendering.
+expect {
+	target.example_count() == 3
+		and target.example(0).name == "empty"
+		and target.example(0).revision == "1"
+		and target.example(0).bytes.take_first(5) == [82, 70, 90, 1, 1]
+		and target.example(2).bytes == [1, 2, 3, 4, 5]
+		and target.show(target.example(0).bytes) == Str.inspect(Input.{ bytes: [], radix: 10 })
+		and target.show([82, 70, 90, 255, 255]) == "<rejected: malformed input or decoding budget exceeded>"
+}

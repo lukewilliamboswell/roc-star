@@ -16,11 +16,9 @@ Input := { delimiter : Str, value : Str }.{
 
 	generator_for : Fuzz.FuzzEncoding -> Fuzz.Generator(Input)
 	generator_for = |_| {
-		{
-			value: Fuzz.str,
-			delimiter: Fuzz.str,
-		}.Fuzz
-	}
+		value: Fuzz.str,
+		delimiter: Fuzz.str,
+	}.Fuzz
 }
 
 split_round_trip! : Input => Fuzz.Outcome
@@ -63,19 +61,19 @@ target = Star.suite([
 		examples: [Fuzz.example({ name: "representative", revision: "1", make: || Input.{ delimiter: ",", value: "one,two,,three" } })],
 		generator: Input.generator_for(Default),
 		test!: split_round_trip!,
-		show: |input| Str.inspect(input),
+		show: Str.inspect,
 	}),
 	Bench.workload({
 		name: "split and join fields",
 		cases: [256, 1024, 4096, 16384],
-		setup: |n| fields(n),
+		setup: fields,
 		run: |text| Str.join_with(text.split_on(","), ","),
 	}),
 	Bench.workload({
 		name: "dict from list then iterate",
 		cases: [256, 1024, 4096, 16384],
-		setup: |n| entries(n),
-		run: |pairs| Dict.from_iter(Dict.iter(Dict.from_list(pairs))),
+		setup: entries,
+		run: |pairs| Dict.from_iter(Dict.from_list(pairs).iter()),
 	}),
 	# Four instances of every size, each with keys in another order: the
 	# figure of a size is its median instance, reported with their spread.

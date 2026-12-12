@@ -57,7 +57,7 @@ Generator := [].{
 
 	## The same rules as ordinary Roc, to check what comes back.
 	fits : Progress(U64), List(U64) -> Bool
-	fits = |{ acked, got, sent }, assuming| {
+	fits = |{ acked, got, sent }, assuming|
 		acked <= got and got <= sent and sent <= acked + 8 and assuming.all(
 			|extra| match extra {
 				0 => sent % 65_536 < acked % 65_536
@@ -66,23 +66,24 @@ Generator := [].{
 				_ => acked == sent
 			},
 		)
-	}
 }
 
 ## The proposal already fits the claim, so it comes back as it is.
 expect Generator.state([70_000, 70_003, 70_005], []) == Ok(State({ acked: 70_000, got: 70_003, sent: 70_005 }))
 
-## The same proposal with extras switched on, from the same prepared claim:
-## moved to a wrap, then with everything received as well.
+## Assuming crossing steers the proposal across the 16-bit sequence wrap.
 expect Generator.state([70_000, 70_003, 70_005], [Generator.crossing]) == Ok(State({ acked: 131_064, got: 131_067, sent: 131_072 }))
 
+## Assuming crossing and all_received aligns got with sent across the wrap.
 expect Generator.state([70_000, 70_003, 70_005], [Generator.crossing, Generator.all_received]) == Ok(State({ acked: 131_064, got: 131_072, sent: 131_072 }))
 
+## Assuming all_received and ack_pending keeps the proposal near 70,000 with pending acks.
 expect Generator.state([70_000, 70_003, 70_005], [Generator.all_received, Generator.ack_pending]) == Ok(State({ acked: 70_000, got: 70_003, sent: 70_003 }))
 
-## Proposing zeros asks for the smallest state, number by number.
+## Proposing zeros with crossing yields the smallest wrap-crossing state.
 expect Generator.state([0, 0, 0], [Generator.crossing]) == Ok(State({ acked: 65_528, got: 65_528, sent: 65_536 }))
 
+## Proposing zeros with all_received and ack_pending yields the smallest pending state.
 expect Generator.state([0, 0, 0], [Generator.all_received, Generator.ack_pending]) == Ok(State({ acked: 0, got: 1, sent: 1 }))
 
 ## Extras that cannot hold together: a window that crosses a wrap is not

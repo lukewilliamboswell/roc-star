@@ -78,14 +78,32 @@ order_bytes = |a, b| {
 	a.len().order_relative_to(b.len())
 }
 
+## safe_name rejects parent traversal paths.
 expect !Files.safe_name("../outside")
+
+## safe_name rejects absolute paths.
 expect !Files.safe_name("/absolute")
+
+## safe_name rejects leading-hyphen names.
 expect !Files.safe_name("-option")
+
+## safe_name rejects wildcard glob characters.
 expect !Files.safe_name("examples/*.roc")
+
+## safe_name rejects empty path segments.
 expect !Files.safe_name("examples//main.roc")
+
+## safe_name accepts clean relative paths.
 expect Files.safe_name("examples/stack/main.roc")
 
+## order_bytes orders ASCII bytes lexicographically.
 expect order_bytes("a".to_utf8(), "b".to_utf8()) == Before
+
+## order_bytes sorts uppercase ASCII bytes before lowercase.
 expect order_bytes("B".to_utf8(), "a".to_utf8()) == Before
+
+## order_bytes sorts longer prefixes after shorter prefixes.
 expect order_bytes("ab".to_utf8(), "a".to_utf8()) == After
+
+## order_bytes treats empty byte slices as equal.
 expect order_bytes("".to_utf8(), "".to_utf8()) == Same

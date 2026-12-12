@@ -1,25 +1,21 @@
 [#why-fuzz-a-roc-application]
 = Introduction: correctness and performance from first principles
 
-Most developers start testing the same way: write a function, then write a few
-`expect` assertions that pass a specific input and check for an exact expected
-output. That works well for confirming obvious cases and locking down bugs you
-have already seen. Eventually, though, a table of hand-written examples hits a
-wall—and correctness is only half of software quality. A function that returns
-the right answer but slows down quadratically on larger inputs, or allocates
-far more memory than expected, still hurts real users.
+Suppose you already have an `expect` that checks a parser on an empty
+string. You want to know which other inputs break it and how much work
+it does on a long string. A fuzz target can search for inputs that break
+a rule. A benchmark can measure the cost of parsing strings of increasing
+length.
 
-`roc-star` is a correctness and performance toolbox for pure Roc code. You do
-not need prior experience with fuzzing, formal methods, state-machine models,
-SAT solvers, or hardware performance counters to use it. This chapter builds
-each idea from first principles so you can choose the right tool for the
-question in front of you, understand where each tool stops, and combine tools
-on the same code.
+Start with a pure function and one rule you can check on its result.
+Keep examples of past failures so that every run tests them again. If
+the code keeps state between calls, describe the operations as a state
+machine and check which sequences can reach a bad state.
 
 == Beyond golden test tables: rules, oracles, and seeds
 
-When you test a function with a table of hardcoded input/output pairs—often
-called *golden test cases*—every new case checks only the exact situation you
+When you test a function with a table of hardcoded input/output pairs (often
+called *golden test cases*), every new case checks only the exact situation you
 imagined when you wrote it. As the code grows, large golden tables become
 brittle to maintain while still missing unexpected combinations of lengths,
 boundary values, Unicode text, or call sequences.
@@ -34,29 +30,26 @@ A more durable approach replaces most of those pairs with two ideas:
   normalizing it once; an optimized algorithm agrees with a simple reference
   implementation; or parsing arbitrary bytes returns either a valid value or an
   ordinary error without crashing.
-* *Purposeful seeds* (`Fuzz.example` and retained failure *witnesses*—concrete
-  inputs that trigger a specific behavior or failure) are a handful of
+* *Purposeful seeds* (`Fuzz.example` and retained failure *witnesses*, which are
+  concrete inputs that trigger a specific behavior or failure) are a handful of
   deliberate starting inputs. They run deterministically on every check and also
   bias typed input generation into the interesting corners of your domain.
 
 A small set of purposeful seeds paired with a real correctness oracle explores
-far more behavior—and catches far more surprises—than a large table of golden
+far more behavior and catches far more surprises than a large table of golden
 test cases. Golden `expect` tests still earn their keep for documenting
 canonical examples and pinning known regressions, while oracles and seeds carry
 the search for everything you did not think to list.
 
 == Slice into sub-systems
 
-Testing with fuzzers, state-machine models, integer proofs, or performance
-workloads is not an all-or-nothing decision. You do not need to rewrite an
-entire application, and you do not need to test every module the same way.
-
-Instead, carve pure *sub-systems* out of your larger codebase—a parser, a data
-structure, a protocol state machine, an index or bounds calculation, a hot
-inner loop—and match the technique to each slice. Prefer grouping all targets
-for a sub-system (or feature area) into one `Star.suite` application under a
-dedicated directory such as `quality/`, separate from the shipped application
-so the shipped app never depends on roc-star; see
+You do not need to rewrite an entire application or test every module the same
+way. Carve pure *sub-systems* out of your larger codebase (a parser, a data
+structure, a protocol state machine, an index or bounds calculation, a hot inner
+loop) and match the technique to each slice. Prefer grouping all targets for a
+sub-system or feature area into one `Star.suite` application under a dedicated
+directory such as `quality/`, separate from the shipped application so the
+shipped app never depends on roc-star; see
 xref:target-design.adoc#organize-and-name-suites[Organize and name suites] and
 xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both].
 
@@ -98,17 +91,21 @@ rules within one run), and measured allocation regions
 failures; a per-example allocation baseline that tightens like a ratchet
 
 |Does a stateful component hold up across arbitrary sequences of calls?
-|A xref:modelling.adoc#describe-the-machine[state-machine model] (`Model`)
+|A xref:modelling.adoc#describe-the-machine[state-machine model] (`Model`),
+extending to
+xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[deep states, liveness, and symbolic models]
 |A *state machine* (initial state, enabled events, step function, and rules)
-|Exhaustive search verdict plus a shortest breaking trace in a small world; a
-fuzz target over the same machine for a large world
+|A search verdict with its coverage and a trace when a rule fails. Use
+the same machine to fuzz a larger set of inputs.
 
 |Does this fixed-width integer calculation hold for every possible value?
-|An xref:solve.adoc#declare-free-variables-and-a-claim[integer proof] (`Solve`)
+|An xref:solve.adoc#declare-free-variables-and-a-claim[integer proof] (`Solve`),
+extending to
+xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[spec quality, proof chains, and steering]
 |*Free variables* (unspecified fixed-width integers) and a logical claim about
 them
-|`Proved` for all values at once, or exact values that refute the claim or
-cause an overflow/crash
+|A proof over the declared inputs, a counterexample or an explanation
+of why the checker stopped
 
 |How does cost grow as inputs get larger, and which functions carry that cost?
 |xref:performance.adoc#measure-and-profile-performance[Workloads and growth ceilings] (`Bench`)
@@ -136,31 +133,41 @@ SQL inspection
 
 === Where each tool stops
 
-Knowing a tool's limits is as important as knowing its strengths:
+Read a result alongside its assumptions and the inputs the check covered.
+For example, a proof about a queue can hold even when the implementation
+handles a full queue differently.
 
-* *Fuzz campaigns* never prove the absence of bugs. A clean run means only that
-  no explored input broke your oracle within the time budget—and a weak oracle
-  will quietly pass wrong answers.
-* *Goals* grade a campaign; they do not steer it. A target whose generator
-  never reaches an important branch can pass every rule while leaving goals
-  unreached, which is why roc-star reports an unreached goal as `inconclusive`
-  rather than passed.
-* *Model search* checks every reachable state only within the small world and
-  depth you specify. Fuzzing the same model explores much larger worlds, but
-  without a guarantee of completeness.
-* *`Solve`* operates on fixed-width integers of 1 to 64 bits and checks only
-  the claim you wrote. Multiplying free variables makes solving sharply harder
-  with each bit, a `Proved` verdict trusts the solver, and using `Solve` to
-  generate inputs is orders of magnitude slower than a typed `Fuzz` generator.
-* *`Bench` and `profile`* describe the sizes, input shapes, and machine you
-  measured. They cannot predict behavior on a different input shape or a
-  dramatically larger scale, and accurate function/line attribution requires
-  building with `--debug` and without `--fuzz`.
+Fuzzing:: A clean run covers the accepted inputs your generator produced.
+Check the acceptance count and use goals to require cases such as a full
+queue. An unreached goal leaves the result `inconclusive`.
+
+Explicit models:: Start with full-state keys and no reduction. An
+`Exhausted` search covers the reachable graph of the declared model.
+`Bounded` leaves work at a search limit. `Conditional` depends on a
+reduction assumption. `EveryStep` checks state rules on each transition
+the search visits. It cannot recover transitions lost by merging states.
+See xref:modelling.adoc#model-a-component-and-check-it[Model a component].
+
+Symbolic models:: Induction checks a symbolic transition system. Compare
+its enabled events and successors with the concrete model using
+`Model.cross_check_explore`. A `Probed` result covers only the comparisons
+the checker could make. See
+xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Symbolic models].
+
+Integer proofs:: A claim can hold because no input meets its premises.
+Check for `Vacuous` or `Incomplete` before relying on it. A DRUP certificate
+checks the solver's refutation of the encoded query. Use
+`Solve.prove_and_check` to compare the symbolic expression with compiled
+Roc on concrete inputs. See
+xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Check a specification].
+
+Performance:: Measurements depend on input shape, size and machine.
+Build with `--debug` and omit `--fuzz` when attributing costs to functions
+and source lines.
 
 == Before, during, and after a feature
 
-Good tests are not an afterthought bolted on right before a release. Different
-tools in roc-star pay off at different stages of a feature's life:
+Different tools in roc-star pay off at different stages of a feature's life:
 
 * *Before writing the full implementation:* Sketch a small `Model` state
   machine to test a protocol, queue, or cache design for sequence bugs and
@@ -210,7 +217,7 @@ manual translation:
   target.
 * A fuzz failure, budget violation, or first goal witness is saved as exact
   bytes that `TARGET retain` turns into a `Fuzz.saved` declaration in your
-  target's examples—and any slow or budget-breaking witness can be handed
+  target's examples. Any slow or budget-breaking witness can also be handed
   straight to `TARGET profile` to pinpoint the hot lines.
 * `Star.suite` runs proofs, models, fuzz targets, profiles, and benchmark
   workloads in sequence and records all of their evidence in one SQLite report.
@@ -253,9 +260,9 @@ flowchart LR
     Oracle["Correctness oracle (What must hold)"] --> Target
 ....
 
-*Typed* means your test receives ordinary Roc values—such as a `U64`, a `Str`,
-or a record `{ delimiter : Str, value : Str }`—instead of forcing every target
-to parse raw byte arrays itself. You choose the useful shapes and bounds;
+*Typed* means your test receives ordinary Roc values (such as a `U64`, a `Str`,
+or a record `{ delimiter : Str, value : Str }`) instead of forcing every target
+to parse raw byte arrays itself. You choose the useful shapes and bounds, and
 purposeful `Fuzz.example` seeds start the search from concrete values you care
 about.
 
@@ -284,8 +291,8 @@ flowchart LR
     Inspect --> Retain["Fix bug and retain regression"]
 ....
 
-Coverage here is search feedback, not a percentage metric and not proof that
-all bugs are gone. Later runs reuse the saved corpus to pick up where earlier
+Coverage here is search feedback, not a percentage metric or proof that all
+bugs are gone. Later runs reuse the saved corpus to pick up where earlier
 exploration left off.
 
 [cols="1,2,2",options="header"]
@@ -308,10 +315,10 @@ saves witnesses you can show, replay, minimize, and retain.
 generators toward useful inputs.
 |===
 
-A target compiles with `roc` into a single self-contained executable—no
-separate fuzzer, model checker, solver, or profiler needs to be installed.
-Normal usage works exclusively through roc-star's commands and Roc APIs; the
-embedded native engine is exposed only through the
+A target compiles with `roc` into a single self-contained executable, with no
+separate fuzzer, model checker, solver, or profiler to install. Normal usage
+works through roc-star's commands and Roc APIs; the embedded native engine is
+exposed only through the
 xref:internals.adoc#use-the-libfuzzer-interface[expert escape hatch].
 
 [#choose-a-good-first-target]
@@ -362,8 +369,8 @@ deliberately terminates the process on invalid input. Keep those boundaries
 thin so the pure logic behind them can be sliced out and tested directly, and
 use integration or end-to-end tests for the I/O shell itself.
 
-roc-star currently supports Linux x86-64 with musl and Apple Silicon macOS 11
-or newer. Continue with
+roc-star currently supports Linux x86-64 with musl, Apple Silicon macOS 11
+or newer, and Windows x64. Continue with
 xref:getting-started.adoc#fuzz-your-first-function[Start with your first sub-system]
 to test a small Roc module, work through a real failure, and evolve the same
 file into a correctness-and-performance suite.

@@ -6,7 +6,7 @@ Use https://github.com/lukewilliamboswell/roc-star/issues[GitHub issues] for
 reproducible bugs and enhancement requests. Include the roc-star release, Roc
 compiler version, operating system and architecture, target source or a minimal
 reproduction, and the relevant command output. Proposed changes use pull
-requests and follow the xref:development.adoc[contributor guide].
+requests and follow the xref:development.adoc#contributing-to-roc-star[contributor guide].
 
 Suspected vulnerabilities follow the
 https://github.com/lukewilliamboswell/roc-star/blob/trunk/SECURITY.md[private
@@ -14,6 +14,11 @@ security reporting process] and must not be disclosed in a public issue.
 Published bundles, PDF manuals, documentation archives, checksums, provenance,
 and human-readable release notes are available from
 https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases].
+
+roc-star is released under the
+https://github.com/lukewilliamboswell/roc-star/blob/trunk/LICENSE[MIT License];
+https://github.com/lukewilliamboswell/roc-star/blob/trunk/THIRD_PARTY_LICENSES.md[third-party
+licenses] covers the native software bundled into platform releases.
 
 == Origins and acknowledgments
 
@@ -24,10 +29,10 @@ suite, and the early
 https://github.com/lukewilliamboswell/roc-star/blob/trunk/trophy-case/README.md[trophy
 case] demonstrating the bugs this approach could find.
 
-The platform in this repository builds on Brendan's foundation to offer a
-unified correctness and performance platform for pure Roc code: typed fuzz
-properties, campaign observations (goals, trace rules, and allocation
-baselines), state-machine models, fixed-width integer proofs, performance
-workloads and profiling, and SQLite-backed suite reporting — all compiled into
-a self-contained executable directly with `roc build` and `roc build --fuzz`.
-This work would not exist without the foundation he developed.
+The platform in this repository builds on Brendan's foundation as a single
+correctness and performance platform for pure Roc code: typed fuzz properties,
+campaign observations (goals, trace rules, and allocation baselines),
+state-machine models, fixed-width integer proofs, performance workloads and
+profiling, and SQLite-backed suite reporting, all compiled into a
+self-contained executable directly with `roc build` and `roc build --fuzz`.
+This work would not exist without the foundation he built.

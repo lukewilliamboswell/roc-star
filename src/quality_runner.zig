@@ -3,6 +3,7 @@
 //! Every example is materialized once, copied into host storage, and executed in
 //! one new process. Baselines contain complete observations, never sampled costs.
 const std = @import("std");
+const native = @import("native.zig");
 const builtin = @import("builtin");
 const suite_wire = @import("suite_wire.zig");
 const fuzz_regions = @import("fuzz_regions.zig");
@@ -283,7 +284,7 @@ pub fn healthObservationReady() void {
     health.observation_input_sequence = @atomicLoad(u64, &health.input_sequence, .acquire);
 }
 
-extern "c" fn fileno(*std.c.FILE) c_int;
+const fileno = native.fileno;
 extern "c" fn fsync(c_int) c_int;
 extern "c" fn mkstemp([*:0]u8) c_int;
 const umask = std.c.umask;
@@ -301,7 +302,7 @@ fn io() std.Io {
 fn writeFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }
@@ -338,7 +339,7 @@ fn readFile(allocator: Allocator, path: []const u8, limit: usize) ![]u8 {
     errdefer allocator.free(bytes);
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
+    const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
     defer _ = std.c.fclose(file);
     if (std.c.fread(bytes.ptr, 1, bytes.len, file) != bytes.len or ferror(file) != 0) return error.CannotReadFile;
     // Detect growth as well as truncation between stat and read.
@@ -350,7 +351,7 @@ fn readFile(allocator: Allocator, path: []const u8, limit: usize) ![]u8 {
 fn writeFile(allocator: Allocator, path: []const u8, bytes: []const u8) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "wb") orelse return error.CannotCreateFile;
+    const file = native.fopen(path_z.ptr, "wb") orelse return error.CannotCreateFile;
     var open = true;
     defer if (open) {
         _ = std.c.fclose(file);
@@ -363,6 +364,13 @@ fn writeFile(allocator: Allocator, path: []const u8, bytes: []const u8) !void {
 /// Stage beside the destination, flush, and rename only the completed bytes.
 /// A failed write, flush or rename leaves the previous destination untouched.
 pub fn atomicWrite(allocator: Allocator, path: []const u8, bytes: []const u8) !void {
+    if (native.windows) {
+        var temp = try std.Io.Dir.cwd().createFileAtomic(io(), path, .{ .replace = true });
+        defer temp.deinit(io());
+        try temp.file.writeStreamingAll(io(), bytes);
+        try temp.file.sync(io());
+        return temp.replace(io());
+    }
     const temporary = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp-XXXXXX", .{path}, 0);
     defer allocator.free(temporary);
     const fd = mkstemp(temporary.ptr);
@@ -411,6 +419,7 @@ pub fn hostTarget() []const u8 {
     return switch (builtin.os.tag) {
         .macos => "arm64mac",
         .linux => "x64musl",
+        .windows => "x64win",
         else => @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag),
     };
 }
@@ -630,6 +639,7 @@ pub const HealthMapping = struct {
 
     pub fn unmap(self: HealthMapping) void {
         const size: usize = if (self.regions != null) @sizeOf(ExplorationHealth) else @sizeOf(Health);
+        if (native.windows) return native.star_unmap(self.health);
         _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
     }
 };
@@ -642,11 +652,11 @@ pub fn createHealth(allocator: Allocator, path: []const u8) !HealthMapping {
 fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMapping {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, if (mode == .attach) "r+b" else "w+b") orelse return error.CannotOpenSharedHealth;
+    const file = native.fopen(path_z.ptr, if (mode == .attach) "r+b" else "w+b") orelse return error.CannotOpenSharedHealth;
     defer _ = std.c.fclose(file);
     const fd = fileno(file);
     const size: usize = if (mode == .attach) blk: {
-        const length = std.c.lseek(fd, 0, std.c.SEEK.END);
+        const length = if (native.windows) native._lseeki64(fd, 0, 2) else std.c.lseek(fd, 0, std.c.SEEK.END);
         if (length < 0) return error.CannotSizeSharedHealth;
         break :blk switch (length) {
             @sizeOf(Health) => @sizeOf(Health),
@@ -654,9 +664,12 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
             else => return error.UnsupportedSharedHealth,
         };
     } else if (mode == .with_regions) @sizeOf(ExplorationHealth) else @sizeOf(Health);
-    if (mode != .attach and std.c.ftruncate(fd, @intCast(size)) != 0) return error.CannotSizeSharedHealth;
-    const ptr = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-    if (ptr == std.c.MAP_FAILED) return error.CannotMapSharedHealth;
+    const ptr = if (native.windows) native.star_map(fd, size) orelse return error.CannotMapSharedHealth else blk: {
+        if (mode != .attach and std.c.ftruncate(fd, @intCast(size)) != 0) return error.CannotSizeSharedHealth;
+        const view = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (view == std.c.MAP_FAILED) return error.CannotMapSharedHealth;
+        break :blk view;
+    };
     const health: *Health = @ptrCast(@alignCast(ptr));
     const regions: ?*fuzz_regions.Reservoir = if (size == @sizeOf(ExplorationHealth)) blk: {
         const extended: *ExplorationHealth = @fieldParentPtr("health", health);
@@ -831,7 +844,7 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
     if (termination.passed()) return null;
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadLog;
+    const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadLog;
     defer _ = std.c.fclose(file);
     const fd = fileno(file);
     var buffer: [64 * 1024 + 128]u8 = undefined;
@@ -841,7 +854,7 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
     var strongest: usize = 0;
     while (consumed < span.length) {
         const wanted: usize = @intCast(@min(64 * 1024, span.length - consumed));
-        const got = std.c.pread(fd, buffer[kept..].ptr, wanted, @intCast(span.offset + consumed));
+        const got = native.pread(fd, buffer[kept..].ptr, wanted, @intCast(span.offset + consumed));
         if (got <= 0) return error.CannotReadLog;
         const count: usize = @intCast(got);
         const bytes = buffer[0 .. kept + count];
@@ -873,6 +886,7 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
 }
 
 fn monotonicMilliseconds() u64 {
+    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
     var now: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &now) != 0) fail("could not read monotonic clock");
     return @as(u64, @intCast(now.sec)) * 1000 + @as(u64, @intCast(now.nsec)) / 1_000_000;
@@ -941,7 +955,7 @@ const CoverageProgress = struct {
         var chunk: [4096]u8 = undefined;
         // Read at most 64 KiB at each tick, leaving long logs for later ticks.
         for (0..16) |_| {
-            const got = std.c.pread(fd, &chunk, chunk.len, @intCast(self.offset));
+            const got = native.pread(fd, &chunk, chunk.len, @intCast(self.offset));
             if (got <= 0) break;
             self.offset += @intCast(got);
             for (chunk[0..@intCast(got)]) |byte| {
@@ -1043,9 +1057,11 @@ const CoverageProgress = struct {
 fn childEnviron(allocator: Allocator, key: []const u8, value: []const u8) !std.process.Environ.Map {
     var map = std.process.Environ.Map.init(allocator);
     var i: usize = 0;
-    while (environ[i]) |entry| : (i += 1) {
+    const entries = if (native.windows) native.__p__environ().* else environ;
+    while (entries[i]) |entry| : (i += 1) {
         const kv = std.mem.span(entry);
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        if (eq == 0) continue;
         try map.put(kv[0..eq], kv[eq + 1 ..]);
     }
     try map.put(key, value);
@@ -1056,12 +1072,22 @@ fn runChildObserved(allocator: Allocator, argv: []const []const u8, log_path: []
     return runChildObservedEnv(allocator, argv, log_path, deadline_ms, progress, null);
 }
 
+fn drainPipeToFile(pipe: std.Io.File, log: *std.c.FILE, drain_all: bool) void {
+    var chunk: [65536]u8 = undefined;
+    var rounds: usize = 0;
+    while (drain_all or rounds < 64) : (rounds += 1) {
+        const n = native.star_read_pipe(pipe.handle, &chunk, chunk.len);
+        if (n <= 0) return;
+        _ = std.c.fwrite(&chunk, 1, @intCast(n), log);
+    }
+}
+
 fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64, progress: ?*CoverageProgress, environ_map: ?*const std.process.Environ.Map) !ChildResult {
     const log_z = try allocator.dupeSentinel(u8, log_path, 0);
     defer allocator.free(log_z);
-    const log = std.c.fopen(log_z.ptr, "a+b") orelse return error.CannotCreateLog;
+    const log = native.fopen(log_z.ptr, "a+b") orelse return error.CannotCreateLog;
     defer _ = std.c.fclose(log);
-    const output = std.Io.File{ .handle = fileno(log), .flags = .{ .nonblocking = false } };
+    const output = native.file(fileno(log));
     var forwarded: std.ArrayList([]const u8) = .empty;
     defer forwarded.deinit(allocator);
     if (target_argument != null or performance_arguments.len != 0) {
@@ -1075,11 +1101,43 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
     var child = try std.process.spawn(io(), .{
         .argv = child_argv,
         .stdin = .ignore,
-        .stdout = .{ .file = output },
-        .stderr = .{ .file = output },
+        .stdout = if (native.windows) .pipe else .{ .file = output },
+        .stderr = if (native.windows) .pipe else .{ .file = output },
         .environ_map = environ_map,
-        .pgid = if (enclosed_by_suite) null else 0,
+        .pgid = if (native.windows or enclosed_by_suite) null else 0,
     });
+    if (native.windows) {
+        defer child.kill(io());
+        const job = native.star_job(child.id.?) orelse return error.CannotSuperviseChild;
+        defer _ = native.CloseHandle(job);
+        const started = monotonicMilliseconds();
+        while (true) {
+            if (child.stdout) |p| drainPipeToFile(p, log, false);
+            if (child.stderr) |p| drainPipeToFile(p, log, false);
+            _ = native.fflush(log);
+            const wait = native.WaitForSingleObject(child.id.?, 10);
+            const elapsed = monotonicMilliseconds() - started;
+            if (wait == 0) {
+                if (child.stdout) |p| drainPipeToFile(p, log, true);
+                if (child.stderr) |p| drainPipeToFile(p, log, true);
+                _ = native.fflush(log);
+            }
+            if (progress) |p| p.emit(fileno(log), elapsed, wait == 0);
+            switch (wait) {
+                0 => {
+                    var raw_code: u32 = 1;
+                    const got_code = native.GetExitCodeProcess(child.id.?, &raw_code) != 0;
+                    _ = try child.wait(io());
+                    if (!got_code) return .{ .signal = 0 };
+                    return if (raw_code <= 255) .{ .exit_code = @intCast(raw_code) } else .{ .signal = raw_code };
+                },
+                258 => if (deadline_ms) |deadline| {
+                    if (elapsed >= deadline) return .{ .timed_out = true };
+                },
+                else => return error.CannotWaitForChild,
+            }
+        }
+    }
     const process_group = child.id.?;
     defer {
         if (!enclosed_by_suite) _ = std.c.kill(-process_group, .KILL);
@@ -1619,7 +1677,7 @@ fn pathsOverlap(allocator: Allocator, left: []const u8, right: []const u8) !bool
 }
 
 fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]const u8 {
-    const path = override orelse try std.fmt.allocPrint(allocator, ".roc-star/reports/{d}-{d}", .{ std.c.getpid(), monotonicMilliseconds() });
+    const path = override orelse try std.fmt.allocPrint(allocator, ".roc-star/reports/{d}-{d}", .{ native.getpid(), monotonicMilliseconds() });
     if (override != null) {
         var dir = std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
@@ -2434,10 +2492,10 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     const start = span.offset + (span.length -| limit);
     const length: usize = @intCast(@min(span.length, limit));
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return .{};
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return .{};
+    const file = native.fopen(path_z.ptr, "rb") orelse return .{};
     defer _ = std.c.fclose(file);
     const bytes = allocator.alloc(u8, length) catch return .{};
-    const got = std.c.pread(fileno(file), bytes.ptr, length, @intCast(start));
+    const got = native.pread(fileno(file), bytes.ptr, length, @intCast(start));
     if (got <= 0) return .{};
     const text = bytes[0..@intCast(got)];
     const markers = [_][]const u8{
@@ -2474,7 +2532,12 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
 /// temporary log, so the report directory gains no file.
 fn renderShown(allocator: Allocator, input_path: []const u8) ?[]const u8 {
     if (supervisor_executable.len == 0) return null;
-    const directory = std.fmt.allocPrintSentinel(allocator, "/tmp/roc-star-agent-XXXXXX", .{}, 0) catch return null;
+    const directory = if (native.windows) blk: {
+        var tmp_buf: [1024]u8 = undefined;
+        const n = native.star_temp_dir(&tmp_buf, tmp_buf.len);
+        const base = if (n > 0) tmp_buf[0..@intCast(n)] else ".";
+        break :blk std.fmt.allocPrintSentinel(allocator, "{s}\\roc-star-agent-XXXXXX", .{base}, 0) catch return null;
+    } else std.fmt.allocPrintSentinel(allocator, "/tmp/roc-star-agent-XXXXXX", .{}, 0) catch return null;
     if (mkdtemp(directory.ptr) == null) return null;
     defer std.Io.Dir.cwd().deleteTree(io(), directory) catch {};
     const shown_path = std.fs.path.join(allocator, &.{ directory, "shown.txt" }) catch return null;
@@ -3360,6 +3423,11 @@ fn sameFile(allocator: Allocator, input: []const u8, output: []const u8) !bool {
     if (std.mem.eql(u8, try canonicalPath(allocator, input), try canonicalPath(allocator, output))) return true;
     const input_z = try allocator.dupeSentinel(u8, input, 0);
     const output_z = try allocator.dupeSentinel(u8, output, 0);
+    if (native.windows) return switch (native.star_same_file(input_z, output_z)) {
+        0 => false,
+        1 => true,
+        else => error.FileIdentityUnavailable,
+    };
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var first = std.mem.zeroes(linux.Statx);
@@ -3403,7 +3471,7 @@ fn requireEmptyDirectory(path: []const u8) !void {
 
 fn printLog(path: []const u8, allocator: Allocator) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadLog;
+    const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadLog;
     defer _ = std.c.fclose(file);
     var buffer: [64 * 1024]u8 = undefined;
     while (true) {

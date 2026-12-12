@@ -11,7 +11,7 @@ import star.Star
 ## malformed input) that still catches an unbounded blow-up.
 test! : Str => Fuzz.Outcome
 test! = |input| {
-	limit = 4 * Str.count_utf8_bytes(input) + 16
+	limit = 4 * input.count_utf8_bytes() + 16
 	parsed : Try(U64, _)
 	parsed = Star.expect_allocs_at_most!(limit, || Json.parse(input))
 
@@ -31,5 +31,5 @@ target = Fuzz.target_with!({
 	name: "parser-robustness",
 	generator: Fuzz.str,
 	test!,
-	show: |input| Str.inspect(input),
+	show: Str.inspect,
 })
