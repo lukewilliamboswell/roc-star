@@ -191,7 +191,10 @@ try {
 
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $vout = & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -O2 -s $seedCpp -v -o $seedExe 2>&1
+        # Keep worker IDs out of the COFF symbols, even with a warm parallel cache.
+        $vout = & $Zig build-exe -j1 -target x86_64-windows-gnu -mcpu=baseline -O ReleaseFast `
+            -fstrip --verbose-link $seedCpp -lc++ -lc --global-cache-dir "$globalCache\runtime-j1" `
+            "-femit-bin=$seedExe" 2>&1
         $seedExit = $LASTEXITCODE
         $ErrorActionPreference = $prevPref
         if ($seedExit -ne 0) {

@@ -283,16 +283,18 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 }
 
 ## Every library is byte-reproducible: the same sources, Zig release and flags
-## give the same bytes on any machine, in any directory, at any time. Four
-## things would otherwise leak the build's surroundings into the output.
+## give the same bytes on any machine, in any directory, at any time.
+## Keep the build's surroundings out of the output:
 ##
 ## * Debug information records the absolute paths of Zig's installation, its
 ##   cache and the working directory, so nothing is compiled with it: `-g0` for
-##   C and C++ and `-s` for the link that makes Zig build its runtimes. The
+##   C and C++ and `-s` or `-fstrip` for the runtime probe. The
 ##   host keeps its symbols and is built in a fixed directory instead; see
 ##   `build_host!`.
 ## * Even with `-g0`, Clang writes Zig's random temporary object path into
 ##   the COFF CodeView S_OBJNAME record. Clear it with `-object-file-name=`.
+## * Zig worker IDs affect private COFF symbols. Build the Windows runtimes
+##   with one worker in a separate cache (see `copy_zig_runtime!`).
 ## * Zig names an archive member after its cache path, which holds a hash of
 ##   those same directories and, for the host, a random one. `flatten_archive!`
 ##   renames members to their file names.
@@ -436,10 +438,17 @@ copy_zig_runtime! = |root, zig, ar, directory, work, spec| {
 	}
 	Path.write_utf8!(probe, probe_src)?
 	executable = Path.join(work, "${Project.Target.name(spec.target)}-runtime_probe")
-	args = ["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-s", "-v", Path.to_os_str(probe)])
-	# Static PIE selects musl's self-relocating startup and PIC runtimes.
-	final_args = if (spec.target == Project.Target.X64Musl) args.concat(["-static", "-pie"]) else args
-	output = capture_combined!(zig.cmd(final_args.concat(["-o", Path.to_os_str(executable)])))?
+	args = if spec.target == Project.Target.X64Mingw {
+		# Zig 0.17.1 uses worker-dependent __anon_ names in zigc.lib and
+		# compiler_rt.lib. Only build-exe accepts -j1, and the runtime cache
+		# key omits the worker count, so never reuse parallel builds here.
+		["build-exe", "-j1", "-target", OsStr.from_str(spec.zig_target), "-mcpu=baseline", "-O", "ReleaseFast", "-fstrip", "--verbose-link", Path.to_os_str(probe), "-lc++", "-lc", "--global-cache-dir", ".test-cache/zig-mingw-j1", OsStr.from_str("-femit-bin=${Path.display(executable)}")]
+	} else {
+		# Static PIE selects musl's self-relocating startup and PIC runtimes.
+		pie = if (spec.target == Project.Target.X64Musl) ["-static", "-pie"] else []
+		["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-s", "-v", Path.to_os_str(probe)]).concat(pie).concat(["-o", Path.to_os_str(executable)])
+	}
+	output = capture_combined!(zig.cmd(args))?
 	wanted = spec.input_names.keep_if(|name| name != "libhost.a" and name != "host.lib" and name != "libfuzzer.a" and name != "libfuzzer.lib" and !(spec.target == Project.Target.X64Mingw and windows_stub_libs.contains(name)))
 	var $found = []
 	for token in Str.split_on(output, " ") {

@@ -147,7 +147,9 @@ jobs:
         id: zig-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/zig
+          path: |
+            ~/.cache/zig
+            .test-cache/zig-mingw-j1
           key: zig-${{ runner.os }}-${{ hashFiles('Blueprint.lock', 'scripts/native-deps.json', 'scripts/build_platform.roc', 'src/**') }}
           restore-keys: zig-${{ runner.os }}-
 
@@ -161,7 +163,9 @@ jobs:
         if: steps.recipe.outputs.changed != 'false' && steps.zig-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/zig
+          path: |
+            ~/.cache/zig
+            .test-cache/zig-mingw-j1
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
 
       - name: Require the libraries the locked release holds

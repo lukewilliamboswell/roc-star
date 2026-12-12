@@ -86,7 +86,9 @@ jobs:
       - name: Restore Zig's compilation cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/zig
+          path: |
+            ~/.cache/zig
+            .test-cache/zig-mingw-j1
           key: zig-${{ runner.os }}-${{ hashFiles('Blueprint.lock', 'scripts/native-deps.json', 'scripts/build_platform.roc', 'src/**') }}
           restore-keys: zig-${{ runner.os }}-
 
