@@ -88,7 +88,7 @@ jobs:
         with:
           path: |
             ~/.cache/zig
-            .test-cache/zig-mingw-j1
+            .test-cache/zig-runtime-j1
           key: zig-${{ runner.os }}-${{ hashFiles('Blueprint.lock', 'scripts/native-deps.json', 'scripts/build_platform.roc', 'src/**') }}
           restore-keys: zig-${{ runner.os }}-
 

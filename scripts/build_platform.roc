@@ -242,7 +242,7 @@ build_libraries! = |root, zig, ar, source, work, spec| {
 	}
 	libfuzzer_name = if (spec.target == Project.Target.X64Mingw) "libfuzzer.lib" else "libfuzzer.a"
 	build_libfuzzer!(root, zig, ar, source, Path.join(directory, libfuzzer_name), work, spec)?
-	copy_zig_runtime!(root, zig, ar, directory, work, spec)?
+	copy_zig_runtime!(zig, ar, directory, work, spec)?
 	if spec.target == Project.Target.X64Mingw {
 		build_windows_import_stubs!(zig, directory, work)
 	} else {
@@ -288,12 +288,12 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 ##
 ## * Debug information records the absolute paths of Zig's installation, its
 ##   cache and the working directory, so nothing is compiled with it: `-g0` for
-##   C and C++ and `-s` or `-fstrip` for the runtime probe. The
+##   C and C++ and `-fstrip` for the runtime probe. The
 ##   host keeps its symbols and is built in a fixed directory instead; see
 ##   `build_host!`.
 ## * Even with `-g0`, Clang writes Zig's random temporary object path into
 ##   the COFF CodeView S_OBJNAME record. Clear it with `-object-file-name=`.
-## * Zig worker IDs affect private COFF symbols. Build the Windows runtimes
+## * Zig worker IDs affect private ELF and COFF symbols. Build the runtimes
 ##   with one worker in a separate cache (see `copy_zig_runtime!`).
 ## * Zig names an archive member after its cache path, which holds a hash of
 ##   those same directories and, for the host, a random one. `flatten_archive!`
@@ -428,8 +428,8 @@ flatten_archive! = |ar, archive, work, label| {
 	ar.args([archive_flags, Path.to_os_str(archive)].concat($flat.map(Path.to_os_str))).call!()
 }
 
-copy_zig_runtime! : Path, Script.Command, Cmd.Command, Path, Path, Project.TargetSpec => Try({}, _)
-copy_zig_runtime! = |root, zig, ar, directory, work, spec| {
+copy_zig_runtime! : Script.Command, Cmd.Command, Path, Path, Project.TargetSpec => Try({}, _)
+copy_zig_runtime! = |zig, ar, directory, work, spec| {
 	probe = Path.join(work, "${Project.Target.name(spec.target)}-runtime_probe.cpp")
 	probe_src = if spec.target == Project.Target.X64Mingw {
 		"#include <iostream>\n#include <stdexcept>\nint main() { try { throw 42; } catch (int n) { return n == 42 ? 0 : 1; } }\n"
@@ -438,16 +438,27 @@ copy_zig_runtime! = |root, zig, ar, directory, work, spec| {
 	}
 	Path.write_utf8!(probe, probe_src)?
 	executable = Path.join(work, "${Project.Target.name(spec.target)}-runtime_probe")
-	args = if spec.target == Project.Target.X64Mingw {
-		# Zig 0.17.1 uses worker-dependent __anon_ names in zigc.lib and
-		# compiler_rt.lib. Only build-exe accepts -j1, and the runtime cache
-		# key omits the worker count, so never reuse parallel builds here.
-		["build-exe", "-j1", "-target", OsStr.from_str(spec.zig_target), "-mcpu=baseline", "-O", "ReleaseFast", "-fstrip", "--verbose-link", Path.to_os_str(probe), "-lc++", "-lc", "--global-cache-dir", ".test-cache/zig-mingw-j1", OsStr.from_str("-femit-bin=${Path.display(executable)}")]
-	} else {
+	# Parallel builds of Zig 0.17.1 assign worker-dependent __anon_ names
+	# in zigc and compiler_rt. Use build-exe for -j1 and a separate cache
+	# because the runtime cache key omits the worker count.
+	flags = match spec.target {
 		# Static PIE selects musl's self-relocating startup and PIC runtimes.
-		pie = if (spec.target == Project.Target.X64Musl) ["-static", "-pie"] else []
-		["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-s", "-v", Path.to_os_str(probe)]).concat(pie).concat(["-o", Path.to_os_str(executable)])
+		X64Musl => ["-fPIC", "-static", "-fPIE"]
+		Arm64Mac => ["-fPIC"]
+		X64Mingw => ["-mcpu=baseline"]
 	}
+	args = ["build-exe", "-j1", "-target", OsStr.from_str(spec.zig_target)].concat(flags).concat([
+		"-O",
+		"ReleaseFast",
+		"-fstrip",
+		"--verbose-link",
+		Path.to_os_str(probe),
+		"-lc++",
+		"-lc",
+		"--global-cache-dir",
+		".test-cache/zig-runtime-j1",
+		OsStr.from_str("-femit-bin=${Path.display(executable)}"),
+	])
 	output = capture_combined!(zig.cmd(args))?
 	wanted = spec.input_names.keep_if(|name| name != "libhost.a" and name != "host.lib" and name != "libfuzzer.a" and name != "libfuzzer.lib" and !(spec.target == Project.Target.X64Mingw and windows_stub_libs.contains(name)))
 	var $found = []
