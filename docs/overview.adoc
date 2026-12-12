@@ -369,8 +369,8 @@ deliberately terminates the process on invalid input. Keep those boundaries
 thin so the pure logic behind them can be sliced out and tested directly, and
 use integration or end-to-end tests for the I/O shell itself.
 
-roc-star currently supports Linux x86-64 with musl and Apple Silicon macOS 11
-or newer. Continue with
+roc-star currently supports Linux x86-64 with musl, Apple Silicon macOS 11
+or newer, and Windows x64. Continue with
 xref:getting-started.adoc#fuzz-your-first-function[Start with your first sub-system]
 to test a small Roc module, work through a real failure, and evolve the same
 file into a correctness-and-performance suite.

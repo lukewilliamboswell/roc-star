@@ -7,9 +7,10 @@ lets you inspect an exact inventory of every third-party library it contains or
 depends on.
 
 roc-star does not store native archives or objects in Git. The independent
-`link-inputs.yml` producer cross-compiles both x64-musl and Apple Silicon
-inputs on a Linux GitHub-hosted runner, packages them without `libhost.a`, and
-tests the exact archives with fresh hosts and final bundles on both targets. It
+`link-inputs.yml` producer cross-compiles Linux x86-64, Apple Silicon macOS
+and Windows x64 inputs on a Linux GitHub-hosted runner. It packages the
+libraries without `libhost.a` or `host.lib` after the candidate bundle passes
+tests on Linux and macOS. Windows CI tests a separate native build. The producer
 emits a schema-3 canonical manifest with four artifact-bound SBOM sidecars per
 target (`.spdx.json`, `.spdx-2.3.json`, `.cdx.json`, and
 `.sbom-manifest.json`), and attests the manifest, each target `.tar` archive,

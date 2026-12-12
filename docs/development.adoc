@@ -32,7 +32,7 @@ measured regions, allocation counters and assertions, and trace events and
 rules. Its effects are hosted functions that `src/main.zig` implements.
 * `platform/Target.roc` erases the app's input type behind closures.
 * `platform/main.roc` exposes the byte-oriented native boundary and
-declares the x64-musl and Apple Silicon macOS targets.
+declares the Linux x86-64, Apple Silicon macOS and Windows x64 targets.
 * `src/main.zig` adapts generated Roc ABI calls to libFuzzer and
 translates the friendly runner commands.
 
@@ -224,7 +224,8 @@ Generate the current host's ignored inputs with:
 blueprint run build-platform
 ----
 
-Pass `+-- --target x64musl+` or `+-- --target arm64mac+` explicitly in automation.
+In automation, pass `+-- --target x64musl+`, `+-- --target arm64mac+` or
+`+-- --target x64mingw+`. Repeat `--target` to build multiple targets.
 The default restores the archives selected by `native-libraries.lock.json`,
 rehashes their manifest and target archive even on a cache hit, validates the
 complete archive inventory, builds the current host, and writes local
@@ -236,11 +237,12 @@ entry to become trusted. Routine restoration does not query GitHub's attestation
 service. Never commit generated archives, objects, or manifests.
 
 The `Linker inputs` producer, `link-inputs.yml`, runs on a pull request that
-touches the recipe and on dispatch. One Linux job cross-compiles both targets,
-and a job on each target runs every case against the candidate. It packages both targets without
-`libhost.a`, tests each candidate through a fresh host and final bundle, binds
-per-target SBOM sidecars and records them in a schema-3 aggregate manifest, and
-attests that manifest, both archives, and their SBOM sidecars. It has
+touches the recipe and on dispatch. One Linux job cross-compiles all three
+targets. Linux and macOS runners test every case against the candidate bundle.
+The producer packages the libraries without `libhost.a` or `host.lib`, binds
+per-target SBOM sidecars and records them in a schema-3 aggregate manifest.
+For publication candidates it attests the manifest, all three archives and
+their SBOM sidecars. It has
 no publication authority. Release new inputs for changes to their sources,
 runtimes/toolchains, flags, targets, security fixes, or the macOS adapter compiled
 into `libfuzzer.a`. The macOS coverage shim stays with `libhost.a`.
@@ -296,12 +298,12 @@ Reproducibility keeps that honest, and three checks guard it:
   `LinkInputs.recipe_paths`: the build script, the target definitions, the
   recipe file, the macOS sources, and `Blueprint.roc` and `Blueprint.lock`,
   which supply Zig. A routine pull request stops there. One that touches the
-  recipe rebuilds both targets and, while the lock claims to be current,
+  recipe rebuilds all three targets and, while the lock claims to be current,
   requires the result to be byte-identical to the locked release. A change that
   alters a library without raising the revision fails, naming the files, and
   cannot merge. So does a change that makes the build irreproducible.
 * The `Linker inputs` producer makes the same comparison when it builds a
-  candidate, and runs every case against it on both targets.
+  candidate, and runs every case against it on Linux and macOS.
 * The supply-chain check fails when a path in `LinkInputs.recipe_paths` is
   missing from the producer's `paths` filter, so a file added to the recipe
   cannot be left out of the trigger.
@@ -310,7 +312,7 @@ Run the comparison locally with:
 
 [source,sh]
 ----
-blueprint run build-platform -- --target x64musl --target arm64mac --libraries source --libraries-only
+blueprint run build-platform -- --target x64musl --target arm64mac --target x64mingw --libraries source --libraries-only
 blueprint run link-inputs -- --operation check-source
 ----
 
@@ -538,14 +540,14 @@ compile-time checks under `tests/compiler-contracts/`, are declared in
 job runs `blueprint run check`, the Lean proofs, the Z3 and graph
 comparisons, and the API audit. Another job regenerates the
 host bindings and compares them with the committed file. One builder
-cross-compiles the host for both targets around the locked inputs and
-assembles a single bundle, and a job on each
-target downloads that bundle and runs every case against it. `CI required`
-aggregates them.
+cross-compiles all three hosts around the locked inputs and assembles a
+single bundle. Linux and macOS runners download that bundle and run every
+case against it. Windows CI builds from source and runs native tests, Roc
+tests and representative targets. `CI required` aggregates these jobs.
 `release.yml`:: Do these exact bytes work? On a pull request it is a dry run
 under the version `0.0.1-dryrun`: it builds the bundle, the examples archive,
 the SBOM, the documentation archive and the release notes, and tests the
-archive against the bundle on both targets. `Release required` aggregates it.
+archive against the bundle on Linux and macOS. `Release required` aggregates it.
 `nightly.yml`:: Does the latest release still work with today's compiler? It
 runs daily; see xref:development.adoc#release-bundle[Release bundle].
 `fuzz.yml`:: Can a longer search find a failing builtin input? Once a day
@@ -650,11 +652,11 @@ xref:campaigns.adoc#diagnose-an-unstable-failure[the campaign chapter] describes
 [#release-bundle]
 == Release bundle
 
-Create a Roc platform bundle after generating both target input sets
-with:
+Generate inputs for all three targets and create the platform bundle:
 
 [source,sh]
 ----
+blueprint run build-platform -- --target x64musl --target arm64mac --target x64mingw
 blueprint run bundle -- --output-dir dist
 ----
 
@@ -730,12 +732,12 @@ version. The workflow:
 . rejects a version whose tag or release exists, requires `trunk`, and requires
   the notes file;
 . runs `blueprint run check` and the sanitizer check on that commit;
-. cross-compiles the host for both targets, bundles once, and checks the requested
+. cross-compiles all three hosts, bundles once, and checks the requested
   version against the public API with `roc bump --expect`, so a breaking change
   cannot go out as a patch;
 . builds the examples archive with the real release URL, the SBOM, the
   documentation archive, the manual and the rendered notes;
-. serves the bundle on a loopback address on each target and runs the
+. serves the bundle on a loopback address on Linux and macOS and runs the
   archived examples with Roc 0.1.0 in a fresh package cache. Pull requests
   run the same checks on the dry-run artifacts;
 . attests the tested bundle, its SBOM documents and the examples archive; and
@@ -766,7 +768,7 @@ publish `-rc2`; a candidate is immutable like any other release.
 `Nightly compatibility` runs every day through the shared `roc-automation`
 `nightly-compatibility.yml` workflow. It selects the latest Roc nightly and the
 latest stable platform release and tests that release's examples archive,
-unchanged, on both targets. Its report job keeps one
+unchanged, on Linux and macOS. Its report job keeps one
 issue, titled "The latest release fails on the latest Roc nightly": opened by
 the first failure, commented on by each later one, and closed by the next pass.
 A run in which setup failed before any example ran fails without touching the
@@ -794,8 +796,7 @@ Static dispatch happens while `Fuzz.target` is specialized for the app's
 input type. `Target` then erases that type, preventing the native ABI
 from depending on every app record or tag-union layout.
 
-The platform supports x64-musl and Apple Silicon macOS. Keep native
-calls behind the generated bindings, so that a compiler ABI change is caught by
+Keep native calls behind the generated bindings, so that a compiler ABI change is caught by
 the bindings check and by compilation.
 
 == Shared examples archive

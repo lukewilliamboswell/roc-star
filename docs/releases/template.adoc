@@ -33,7 +33,7 @@ import star.Star
 // when an upgrade requires action. Remove this section when no migration steps
 // are needed.
 
-The supported hosts are Apple Silicon macOS and Linux x86-64. See
+The supported hosts are Apple Silicon macOS, Linux x86-64 and Windows x64. See
 [the manual]({manual-url}) for the full workflow and report options. Mention
 compiler version compatibility here if it affects adoption; the release workflow
 appends the tested compiler versions and SBOM links automatically.

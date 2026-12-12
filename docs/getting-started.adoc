@@ -6,7 +6,7 @@ should get back both the item and the original stack. You will find a bug,
 save the failing input, fix the stack and measure its performance.
 
 Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
-on Linux x86-64 with musl or Apple Silicon macOS 11 or later.
+on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or Windows x64.
 Run `roc version` and check that it prints `Roc compiler version 0.1.0`.
 Run the commands below from the directory that contains `quality/`.
 

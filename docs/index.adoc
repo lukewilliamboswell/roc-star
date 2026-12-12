@@ -2,7 +2,7 @@
 :doctype: book
 :author: The roc-star contributors
 :revnumber: {docs-version}
-:revremark: Linux x86-64 with musl and Apple Silicon macOS
+:revremark: Linux x86-64 with musl, Apple Silicon macOS and Windows x64
 :toc: left
 :toclevels: 3
 :sectnums:
