@@ -1,29 +1,174 @@
 {
-  "schema_version": 1,
+  "schema_version": 3,
   "kind": "link-inputs",
   "repository": "lukewilliamboswell/roc-star",
-  "release": "linker-inputs-sha256-85f4fdf7e1a6f8f28b01e2083b63cf31d95792f48db4099596aee9b65a97601f",
+  "release": "linker-inputs-sha256-1fd26306ca601690a7b0400ab9c46c9706e83b61aa870802f1ff8f90bb5f7d73",
   "manifest": {
     "asset": "build-input-release.json",
-    "sha256": "85f4fdf7e1a6f8f28b01e2083b63cf31d95792f48db4099596aee9b65a97601f"
+    "sha256": "1fd26306ca601690a7b0400ab9c46c9706e83b61aa870802f1ff8f90bb5f7d73"
   },
   "source": {
-    "input_fingerprint": "ea1c4125af1175548e76fe711c8f1c4b5e99c52ea9883606703261c6cca91ec0",
-    "ref": "refs/heads/spike/profile-toolbox",
+    "input_fingerprint": "966dd5e833d2cacc38a1515fd829fbf82863e8fb084614305c30ba929974308f",
+    "ref": "refs/heads/integration/formal-hardening-and-cleanup",
     "repository": "lukewilliamboswell/roc-star",
-    "sha": "4e01ae252c1213d3f565f8afcd0daf4bca40ff66",
+    "sha": "5656e78646bf51c258e2e60c0b33b5c650abe009",
     "workflow": "lukewilliamboswell/roc-star/.github/workflows/link-inputs.yml"
   },
   "targets": {
     "arm64mac": {
       "asset": "link-inputs-arm64mac.tar",
-      "sha256": "09077b51d86d516107c2e1e1f449c70412112c75880ab049165a682ccd2c18f3",
-      "size": 3044864
+      "sha256": "075abe1a345a6f505e6646cca01744093bd3d1014f0550e07d3a683079311e6f",
+      "size": 3045376
+    },
+    "x64mingw": {
+      "asset": "link-inputs-x64mingw.tar",
+      "sha256": "2facb0d63336f110130b4264dbff2c990aa8e7f274c6ee16f14955d7b8070477",
+      "size": 11435520
     },
     "x64musl": {
       "asset": "link-inputs-x64musl.tar",
-      "sha256": "327b3a085b50500381577b7a95075bc25e56f81560f743decbecb445d4534a29",
-      "size": 6953984
+      "sha256": "3d0c966116e66489c5391a53335229edc411d967acbe480490e90816e3604217",
+      "size": 6954496
     }
+  },
+  "sbom_sidecars": {
+    "arm64mac": [
+      {
+        "asset": "link-inputs-arm64mac.tar.spdx.json",
+        "format": "spdx-3.0.1",
+        "sha256": "864c2554051b1f75f8ab81d82a9a5747f22fc8d56031321aa503b04cec9696fc",
+        "size": 7052,
+        "subject": {
+          "asset": "link-inputs-arm64mac.tar",
+          "sha256": "075abe1a345a6f505e6646cca01744093bd3d1014f0550e07d3a683079311e6f",
+          "target": "arm64mac"
+        }
+      },
+      {
+        "asset": "link-inputs-arm64mac.tar.spdx-2.3.json",
+        "format": "spdx-2.3",
+        "sha256": "d27dd5ca44ba274a7b1758472e8253ea5f826264cb3d20ba47eecb5e002b2f74",
+        "size": 3724,
+        "subject": {
+          "asset": "link-inputs-arm64mac.tar",
+          "sha256": "075abe1a345a6f505e6646cca01744093bd3d1014f0550e07d3a683079311e6f",
+          "target": "arm64mac"
+        }
+      },
+      {
+        "asset": "link-inputs-arm64mac.tar.cdx.json",
+        "format": "cyclonedx-1.7",
+        "sha256": "98713938949bc0608fb2e08069a459be7d3160154f6e3ac2bcb71400ea1d4f26",
+        "size": 2091,
+        "subject": {
+          "asset": "link-inputs-arm64mac.tar",
+          "sha256": "075abe1a345a6f505e6646cca01744093bd3d1014f0550e07d3a683079311e6f",
+          "target": "arm64mac"
+        }
+      },
+      {
+        "asset": "link-inputs-arm64mac.tar.sbom-manifest.json",
+        "format": "sbom-manifest",
+        "sha256": "99f1eccdd5b78d33678db096d7710fa0a64d771679fa5b565a2f759189e230ae",
+        "size": 715,
+        "subject": {
+          "asset": "link-inputs-arm64mac.tar",
+          "sha256": "075abe1a345a6f505e6646cca01744093bd3d1014f0550e07d3a683079311e6f",
+          "target": "arm64mac"
+        }
+      }
+    ],
+    "x64mingw": [
+      {
+        "asset": "link-inputs-x64mingw.tar.spdx.json",
+        "format": "spdx-3.0.1",
+        "sha256": "7bfb4c53ec698b6f835e308056c2d8dd248126f72fca8b38ae9b2a2b523c98ce",
+        "size": 30429,
+        "subject": {
+          "asset": "link-inputs-x64mingw.tar",
+          "sha256": "2facb0d63336f110130b4264dbff2c990aa8e7f274c6ee16f14955d7b8070477",
+          "target": "x64mingw"
+        }
+      },
+      {
+        "asset": "link-inputs-x64mingw.tar.spdx-2.3.json",
+        "format": "spdx-2.3",
+        "sha256": "f57d213750d8a433980385f080d6a81f0239fb50d2c82d3755263a3042f65a09",
+        "size": 17734,
+        "subject": {
+          "asset": "link-inputs-x64mingw.tar",
+          "sha256": "2facb0d63336f110130b4264dbff2c990aa8e7f274c6ee16f14955d7b8070477",
+          "target": "x64mingw"
+        }
+      },
+      {
+        "asset": "link-inputs-x64mingw.tar.cdx.json",
+        "format": "cyclonedx-1.7",
+        "sha256": "a13a2819e12bc40801ef5d5f367ad6137d7c227d9ceb57e2a781c5d85002819c",
+        "size": 9909,
+        "subject": {
+          "asset": "link-inputs-x64mingw.tar",
+          "sha256": "2facb0d63336f110130b4264dbff2c990aa8e7f274c6ee16f14955d7b8070477",
+          "target": "x64mingw"
+        }
+      },
+      {
+        "asset": "link-inputs-x64mingw.tar.sbom-manifest.json",
+        "format": "sbom-manifest",
+        "sha256": "84d54582282d79c1ebfcae963d4d33bd4a421d91c7dc12de25b0d724adb93b84",
+        "size": 718,
+        "subject": {
+          "asset": "link-inputs-x64mingw.tar",
+          "sha256": "2facb0d63336f110130b4264dbff2c990aa8e7f274c6ee16f14955d7b8070477",
+          "target": "x64mingw"
+        }
+      }
+    ],
+    "x64musl": [
+      {
+        "asset": "link-inputs-x64musl.tar.spdx.json",
+        "format": "spdx-3.0.1",
+        "sha256": "eb1a1f85187b775de5b700a3798643dc904ff838880754e51f1ebe7394fbbe45",
+        "size": 10147,
+        "subject": {
+          "asset": "link-inputs-x64musl.tar",
+          "sha256": "3d0c966116e66489c5391a53335229edc411d967acbe480490e90816e3604217",
+          "target": "x64musl"
+        }
+      },
+      {
+        "asset": "link-inputs-x64musl.tar.spdx-2.3.json",
+        "format": "spdx-2.3",
+        "sha256": "d0cc45766ca4c967d7f2e3a4c2e38758907b3dcffd60d53c81b24d39eff035ba",
+        "size": 5535,
+        "subject": {
+          "asset": "link-inputs-x64musl.tar",
+          "sha256": "3d0c966116e66489c5391a53335229edc411d967acbe480490e90816e3604217",
+          "target": "x64musl"
+        }
+      },
+      {
+        "asset": "link-inputs-x64musl.tar.cdx.json",
+        "format": "cyclonedx-1.7",
+        "sha256": "a5bf6edbe669a030e076101c429d0f8fd18024f92b8990ae56c3c75601ad4189",
+        "size": 3036,
+        "subject": {
+          "asset": "link-inputs-x64musl.tar",
+          "sha256": "3d0c966116e66489c5391a53335229edc411d967acbe480490e90816e3604217",
+          "target": "x64musl"
+        }
+      },
+      {
+        "asset": "link-inputs-x64musl.tar.sbom-manifest.json",
+        "format": "sbom-manifest",
+        "sha256": "694c4db8a3051b0d2f394356f16c71b5d3a81cf706c223c18bc43dfa1817564f",
+        "size": 711,
+        "subject": {
+          "asset": "link-inputs-x64musl.tar",
+          "sha256": "3d0c966116e66489c5391a53335229edc411d967acbe480490e90816e3604217",
+          "target": "x64musl"
+        }
+      }
+    ]
   }
 }
