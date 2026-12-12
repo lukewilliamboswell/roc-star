@@ -60,7 +60,7 @@ jobs:
             test "$EXPECTED_SHA" = "$GITHUB_SHA"
           fi
 
-  # One Linux job cross-compiles the linker inputs and a host for both targets,
+  # One Linux job cross-compiles the linker inputs and a host for all targets,
   # and bundles them. The build is byte-reproducible, so where it runs does
   # not change what it makes.
   build:
@@ -119,8 +119,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Compiling for a target shows only that the inputs compile. Each target
-  # links and runs every case against the candidate bundle.
+  # Linux and macOS link and run every case against the candidate bundle.
+  # The separate Windows job in ci.yml builds from source.
   test:
     name: test (${{ matrix.os }})
     needs: build

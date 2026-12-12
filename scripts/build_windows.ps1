@@ -170,7 +170,8 @@ try {
         $idx = 0
         foreach ($src in $sources) {
             $obj = Join-Path $fuzzerObjDir "fuzzer-$idx.o"
-            & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -std=c++17 -O2 -g0 `
+            # Clear the random Zig temporary path in CodeView even with -g0.
+            & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -std=c++17 -O2 -g0 '-object-file-name=' `
                 -fno-omit-frame-pointer -w -c $src.FullName -o $obj
             if ($LASTEXITCODE -ne 0) { throw "Cannot compile libFuzzer source $($src.Name)." }
             $fuzzerObjs += $obj

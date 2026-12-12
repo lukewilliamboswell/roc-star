@@ -283,7 +283,7 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 }
 
 ## Every library is byte-reproducible: the same sources, Zig release and flags
-## give the same bytes on any machine, in any directory, at any time. Three
+## give the same bytes on any machine, in any directory, at any time. Four
 ## things would otherwise leak the build's surroundings into the output.
 ##
 ## * Debug information records the absolute paths of Zig's installation, its
@@ -291,6 +291,8 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 ##   C and C++ and `-s` for the link that makes Zig build its runtimes. The
 ##   host keeps its symbols and is built in a fixed directory instead; see
 ##   `build_host!`.
+## * Even with `-g0`, Clang writes Zig's random temporary object path into
+##   the COFF CodeView S_OBJNAME record. Clear it with `-object-file-name=`.
 ## * Zig names an archive member after its cache path, which holds a hash of
 ##   those same directories and, for the host, a random one. `flatten_archive!`
 ##   renames members to their file names.
@@ -306,7 +308,7 @@ cxx_target_args : Path, Project.TargetSpec -> List(OsStr)
 cxx_target_args = |root, spec| match spec.target {
 	Arm64Mac => ["-isystem", Path.to_os_str(Path.join(root, "src/macos_compat")), "-fPIC"]
 	X64Musl => ["-fPIC"]
-	X64Mingw => ["-mcpu=baseline"]
+	X64Mingw => ["-mcpu=baseline", "-object-file-name="]
 }
 
 windows_stub_dlls : List(Str)

@@ -114,7 +114,7 @@ jobs:
   # Guards the fingerprint. The lock is trusted on the strength of a short
   # list of hashed files, which does not include the scripts that build the
   # libraries. So when a pull request touches that recipe, and only then, this
-  # job rebuilds both targets and requires them to be byte-identical to the
+  # job rebuilds all three targets and requires them to be byte-identical to the
   # locked release. A routine pull request stops after the first two steps.
   recipe:
     name: Linker-input recipe
@@ -168,7 +168,7 @@ jobs:
         if: steps.recipe.outputs.changed != 'false'
         run: blueprint run link-inputs -- --operation check-source
 
-  # One builder cross-compiles the host for both targets, around the locked
+  # One builder cross-compiles the host for all three targets, around the locked
   # linker inputs, and bundles once. The inputs are downloaded and hashed,
   # never rebuilt here: a cheap fingerprint says whether the lock is current. Bundling compiles nothing native. The
   # runner jobs test these bytes and nothing else.
@@ -369,7 +369,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [check, native-sanitizers, host-bindings, recipe, bundle, test]
+    needs: [check, native-sanitizers, host-bindings, recipe, bundle, test, windows-x64]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
