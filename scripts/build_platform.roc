@@ -523,8 +523,9 @@ build_host! = |root, zig, ar, work, spec| {
 	raw = Path.join(fixed, host_name)
 	target_flags = if (spec.target == Project.Target.X64Mingw) ["-mcpu=baseline"] else ["-fPIC"]
 	# Run in the fixed directory: the debug information records the
-	# working directory too.
-	_ = zig.capture!(["build-lib", "src/main.zig", "-target", OsStr.from_str(spec.zig_target)].concat(target_flags).concat(["-O", "ReleaseFast", "-fno-strip", OsStr.from_str("-femit-bin=${Path.display(raw)}"), "-fcompiler-rt", "-lc", "--zig-lib-dir", OsStr.from_str("${host_build_dir}/zig-lib"), "--cache-dir", OsStr.from_str("${host_build_dir}/cache"), "--global-cache-dir", OsStr.from_str("${host_build_dir}/global-cache")]), fixed, [])?
+	# working directory too. Use one worker here as well as in the runtime
+	# probe because -fcompiler-rt adds its own copy of compiler_rt to the host.
+	_ = zig.capture!(["build-lib", "-j1", "src/main.zig", "-target", OsStr.from_str(spec.zig_target)].concat(target_flags).concat(["-O", "ReleaseFast", "-fno-strip", OsStr.from_str("-femit-bin=${Path.display(raw)}"), "-fcompiler-rt", "-lc", "--zig-lib-dir", OsStr.from_str("${host_build_dir}/zig-lib"), "--cache-dir", OsStr.from_str("${host_build_dir}/cache"), "--global-cache-dir", OsStr.from_str("${host_build_dir}/global-cache")]), fixed, [])?
 	sqlite = Path.join(fixed, "report_sqlite.o")
 	_ = zig.capture!(["cc", "-target", OsStr.from_str(spec.zig_target)].concat(target_flags).concat(["-O2", "-g0", "-c", "src/sqlite/report_sqlite.c", "-o", Path.to_os_str(sqlite)]), fixed, [])?
 	ar.args([archive_flags, Path.to_os_str(raw), Path.to_os_str(sqlite)]).call!()?

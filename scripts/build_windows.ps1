@@ -274,7 +274,7 @@ try {
 
     $rawHost = Join-Path $hostWork 'zig_host.lib'
     $stripFlag = if ($Optimize -eq 'Debug') { '-fno-strip' } else { '-fstrip' }
-    & $Zig build-lib "-Mroot=$root\src\main.zig" -target x86_64-windows-gnu -mcpu=baseline `
+    & $Zig build-lib -j1 "-Mroot=$root\src\main.zig" -target x86_64-windows-gnu -mcpu=baseline `
         -O $Optimize $stripFlag "-femit-bin=$rawHost" -fcompiler-rt -lc "-I$root\src\sqlite"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot compile roc-star Zig host.' }
 
