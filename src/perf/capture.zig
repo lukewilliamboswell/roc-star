@@ -66,6 +66,26 @@ const DlInfo = extern struct {
 };
 extern "c" fn dladdr(address: *const anyopaque, info: *DlInfo) c_int;
 
+extern fn star_entry(lo: usize, hi: usize) void;
+var roc_bounds: [2]usize = .{ 0, 0 };
+
+// The Roc entry can lack .pdata. Use its DWARF range as the stopping
+// point instead of stepping into the host across an unknown frame.
+pub fn setWindowsEntry(pc: usize, gpa: std.mem.Allocator) void {
+    var symbols = @import("symbols.zig").Symbolizer.openSelf(gpa) catch return;
+    defer symbols.deinit();
+    for (symbols.functions()) |f| {
+        if (f.low_pc == pc and f.high_pc > pc) {
+            roc_bounds = .{ pc, f.high_pc };
+            star_entry(pc, f.high_pc);
+            return;
+        }
+    }
+}
+
+extern fn star_function(pc: usize, bounds: *[2]usize) c_int;
+extern const __ImageBase: u8;
+
 pub const Image = struct {
     /// Runtime address of the Mach-O header.
     header: usize = 0,
@@ -86,6 +106,11 @@ pub const Image = struct {
     /// The bounds of the function containing `pc`, from the function starts
     /// for the main image or the nearest symbol for a shared library.
     pub fn functionOf(self: *const Image, pc: usize) ?[2]usize {
+        if (native_os == .windows) {
+            if (pc >= roc_bounds[0] and pc < roc_bounds[1]) return roc_bounds;
+            var bounds: [2]usize = undefined;
+            return if (star_function(pc, &bounds) != 0) bounds else null;
+        }
         if (self.contains(pc) and self.function_starts.len >= 2) {
             const starts = self.function_starts;
             var lo: usize = 0;
@@ -97,7 +122,7 @@ pub const Image = struct {
             }
             return .{ starts[lo], starts[hi] };
         }
-        if (pc == 0) return null;
+        if (pc == 0 or native_os == .windows) return null;
         var info: DlInfo = undefined;
         if (dladdr(@ptrFromInt(pc), &info) == 0) return null;
         const start = @intFromPtr(info.saddr orelse return null);
@@ -154,6 +179,7 @@ fn nameIs(field: [16]u8, name: []const u8) bool {
 /// Describe the running executable. ELF section names come from the file;
 /// the unwind table itself is already mapped.
 pub fn loadImage(gpa: std.mem.Allocator) !Image {
+    if (native_os == .windows) return .{ .header = @intFromPtr(&__ImageBase) };
     if (native_os == .linux) return loadElfImage();
     if (native_os != .macos) return .{};
     const header_ptr = _dyld_get_image_header(0) orelse return error.NoMainImage;
@@ -421,6 +447,14 @@ pub const Sancov = struct {
 
 pub fn sancov() Sancov {
     switch (native_os) {
+        .windows => {
+            const counters = @extern([*]u8, .{ .name = "__start___sancov_cntrs" }) + 8;
+            const end = @extern([*]u8, .{ .name = "__stop___sancov_cntrs" });
+            const pcs = @extern([*]const usize, .{ .name = "__start___sancov_pcs" }) + 1;
+            const stop = @extern([*]const usize, .{ .name = "__stop___sancov_pcs" });
+            const entries: [*]const PcEntry = @ptrCast(pcs);
+            return .{ .counters = counters[0 .. end - counters], .pcs = entries[0 .. (stop - pcs) / 2] };
+        },
         .macos => {
             const header = _dyld_get_image_header(0) orelse return .{};
             var counters_size: c_ulong = 0;

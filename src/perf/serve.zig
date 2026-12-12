@@ -27,6 +27,7 @@
 //!   (Ctrl-C or SIGTERM), so stopping leaves nothing running.
 
 const std = @import("std");
+const native = @import("../native.zig");
 const builtin = @import("builtin");
 const assets = @import("assets.zig");
 
@@ -44,7 +45,7 @@ pub const token_header = "x-roc-star-token";
 fn writeFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }
@@ -56,6 +57,7 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub fn nowNs() u64 {
+    if (native.windows) return native.nowNs();
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
@@ -191,6 +193,7 @@ fn untrack(pid: std.c.pid_t) void {
 }
 
 fn killGroups() void {
+    if (native.windows) return;
     for (&groups) |*g| {
         const pid = g.load(.acquire);
         if (pid > 0) _ = std.c.kill(-pid, .KILL);
@@ -200,7 +203,7 @@ fn killGroups() void {
 /// A child process in its own process group, with up to two pipes read
 /// without blocking: `out` (its stdout and stderr, or a forked function's
 /// result) and `progress` (descriptor 3 of an executed child).
-pub const Job = struct {
+pub const Job = if (native.windows) @import("../windows_job.zig") else struct {
     pid: std.c.pid_t = 0,
     out_fd: c_int = -1,
     progress_fd: c_int = -1,
@@ -430,6 +433,10 @@ var stop_requested: bool = false;
 /// The first Ctrl-C stops the loop at its next turn; a second one kills
 /// every job's process group and exits at once.
 fn onSignal(_: std.c.SIG) callconv(.c) void {
+    requestStop();
+}
+
+fn requestStop() callconv(.c) void {
     if (@atomicRmw(bool, &stop_requested, .Xchg, true, .acq_rel)) {
         killGroups();
         std.c._exit(130);
@@ -437,6 +444,7 @@ fn onSignal(_: std.c.SIG) callconv(.c) void {
 }
 
 fn installSignals() void {
+    if (native.windows) return native.star_interrupt(&requestStop);
     var action: std.c.Sigaction = .{ .handler = .{ .handler = &onSignal }, .mask = undefined, .flags = 0 };
     _ = std.c.sigemptyset(&action.mask);
     // No SA_RESTART: poll returns EINTR and the loop sees the flag.
@@ -449,7 +457,23 @@ fn installSignals() void {
     _ = std.c.sigaction(.PIPE, &ignore, null);
 }
 
-fn listenOn(port: u16) ?c_int {
+const Socket = if (native.windows) isize else c_int;
+const PollFd = if (native.windows) extern struct { fd: Socket, events: i16, revents: i16 } else std.c.pollfd;
+const readable = if (native.windows) 0x0100 else std.c.POLL.IN;
+extern fn star_listen(port: u16) Socket;
+extern fn star_accept(listener: Socket) Socket;
+extern fn star_browser(url: [*:0]const u8) c_int;
+extern "ws2_32" fn WSAPoll(fds: [*]PollFd, count: u32, timeout: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn closesocket(fd: Socket) callconv(.winapi) c_int;
+extern "ws2_32" fn send(fd: Socket, data: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn recv(fd: Socket, data: [*]u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+const closeSocket = if (native.windows) closesocket else std.c.close;
+
+fn listenOn(port: u16) ?Socket {
+    if (native.windows) {
+        const fd = star_listen(port);
+        return if (fd == -1) null else fd;
+    }
     const fd = std.c.socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return null;
     _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
@@ -463,7 +487,8 @@ fn listenOn(port: u16) ?c_int {
     return fd;
 }
 
-fn setTimeouts(fd: c_int) void {
+fn setTimeouts(fd: Socket) void {
+    if (native.windows) return;
     _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
     const tv: std.c.timeval = .{ .sec = 5, .usec = 0 };
     _ = std.c.setsockopt(fd, SOL_SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
@@ -473,12 +498,12 @@ fn setTimeouts(fd: c_int) void {
     }
 }
 
-fn sendAll(fd: c_int, bytes: []const u8) bool {
+fn sendAll(fd: Socket, bytes: []const u8) bool {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.send(fd, left.ptr, left.len, 0);
+        const n = if (native.windows) send(fd, left.ptr, @intCast(@min(left.len, std.math.maxInt(c_int))), 0) else std.c.send(fd, left.ptr, left.len, 0);
         if (n <= 0) {
-            if (n < 0 and std.c.errno(n) == .INTR) continue;
+            if (!native.windows and n < 0 and std.c.errno(n) == .INTR) continue;
             return false;
         }
         left = left[@intCast(n)..];
@@ -488,6 +513,10 @@ fn sendAll(fd: c_int, bytes: []const u8) bool {
 
 /// Open `url` in the default browser: `open` on macOS, `xdg-open` elsewhere.
 fn openBrowser(url: [:0]const u8) void {
+    if (native.windows) {
+        if (star_browser(url) == 0) print("  open the URL in a browser\n", .{});
+        return;
+    }
     const opener: [:0]const u8 = if (builtin.os.tag.isDarwin()) "/usr/bin/open" else "xdg-open";
     const pid = std.c.fork();
     if (pid < 0) {
@@ -521,6 +550,11 @@ extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_
 
 fn randomToken(buf: *[32]u8) void {
     var bytes: [16]u8 = undefined;
+    if (native.windows) {
+        std.Io.Threaded.global_single_threaded.io().randomSecure(&bytes) catch std.c._exit(2);
+        buf.* = std.fmt.bytesToHex(bytes, .lower);
+        return;
+    }
     var got: usize = 0;
     const fd = std.c.open("/dev/urandom", .{ .ACCMODE = .RDONLY });
     if (fd >= 0) {
@@ -556,7 +590,7 @@ fn tokenMatches(given: ?[]const u8, token: []const u8) bool {
 // HTTP
 
 const Conn = struct {
-    fd: c_int,
+    fd: Socket,
     buf: std.ArrayList(u8) = .empty,
     /// When the current request's first byte arrived (0: none pending).
     started_ns: u64 = 0,
@@ -728,7 +762,7 @@ fn logStatus(method: []const u8, target: []const u8, status: u16) void {
 
 pub fn run(app: App, options: Options) noreturn {
     const gpa = std.heap.c_allocator;
-    var listener: c_int = -1;
+    var listener: Socket = -1;
     var port: u16 = 0;
     if (options.port) |p| {
         listener = listenOn(p) orelse {
@@ -768,7 +802,7 @@ pub fn run(app: App, options: Options) noreturn {
     if (options.open_browser) openBrowser(url);
 
     var conns: std.ArrayList(Conn) = .empty;
-    var pollfds: std.ArrayList(std.c.pollfd) = .empty;
+    var pollfds: std.ArrayList(PollFd) = .empty;
     var job_fds: std.ArrayList(c_int) = .empty;
     var request_arena: std.heap.ArenaAllocator = .init(gpa);
     var chunk: [16384]u8 = undefined;
@@ -776,28 +810,29 @@ pub fn run(app: App, options: Options) noreturn {
     while (!@atomicLoad(bool, &stop_requested, .acquire)) {
         pollfds.clearRetainingCapacity();
         job_fds.clearRetainingCapacity();
-        pollfds.append(gpa, .{ .fd = listener, .events = std.c.POLL.IN, .revents = 0 }) catch break;
-        for (conns.items) |c| pollfds.append(gpa, .{ .fd = c.fd, .events = if (c.waiting == null) std.c.POLL.IN else 0, .revents = 0 }) catch break;
+        pollfds.append(gpa, .{ .fd = listener, .events = readable, .revents = 0 }) catch break;
+        for (conns.items) |c| pollfds.append(gpa, .{ .fd = c.fd, .events = if (c.waiting == null) readable else 0, .revents = 0 }) catch break;
         app.fds(app.ctx, &job_fds, gpa);
-        for (job_fds.items) |fd| pollfds.append(gpa, .{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }) catch break;
+        for (job_fds.items) |fd| pollfds.append(gpa, .{ .fd = fd, .events = readable, .revents = 0 }) catch break;
         // Wake at least every 100 ms: a child's exit closes its pipes, but a
         // deadline or a waiting answer needs a look of its own.
-        const n = std.c.poll(pollfds.items.ptr, @intCast(pollfds.items.len), 100);
+        const poll = if (native.windows) WSAPoll else std.c.poll;
+        const n = poll(pollfds.items.ptr, @intCast(pollfds.items.len), if (native.windows) 10 else 100);
         if (n < 0) {
-            if (std.c.errno(n) == .INTR) continue;
+            if (!native.windows and std.c.errno(n) == .INTR) continue;
             break;
         }
         app.tick(app.ctx);
         const now = nowNs();
-        if (pollfds.items[0].revents & std.c.POLL.IN != 0) {
-            const fd = std.c.accept(listener, null, null);
+        if (pollfds.items[0].revents & readable != 0) {
+            const fd = if (native.windows) star_accept(listener) else std.c.accept(listener, null, null);
             if (fd >= 0) {
                 if (conns.items.len >= max_connections) {
-                    _ = std.c.close(fd);
+                    _ = closeSocket(fd);
                 } else {
                     setTimeouts(fd);
                     conns.append(gpa, .{ .fd = fd, .last_ns = now }) catch {
-                        _ = std.c.close(fd);
+                        _ = closeSocket(fd);
                     };
                 }
             }
@@ -821,12 +856,16 @@ pub fn run(app: App, options: Options) noreturn {
                     c.last_ns = nowNs();
                 }
             } else if (pi < pollfds.items.len and pollfds.items[pi].fd == c.fd and pollfds.items[pi].revents != 0) {
-                const got = std.c.recv(c.fd, &chunk, chunk.len, std.c.MSG.DONTWAIT);
+                const got = if (native.windows) recv(c.fd, &chunk, chunk.len, 0) else std.c.recv(c.fd, &chunk, chunk.len, std.c.MSG.DONTWAIT);
                 if (got == 0) {
                     keep = false;
                 } else if (got < 0) {
-                    const e = std.c.errno(got);
-                    if (e != .AGAIN and e != .INTR) keep = false;
+                    if (native.windows) {
+                        keep = false;
+                    } else {
+                        const e = std.c.errno(got);
+                        if (e != .AGAIN and e != .INTR) keep = false;
+                    }
                 } else {
                     if (c.started_ns == 0) c.started_ns = now;
                     c.last_ns = now;
@@ -871,7 +910,7 @@ pub fn run(app: App, options: Options) noreturn {
                 } else if (c.started_ns == 0 and t - c.last_ns > idle_timeout_ns) keep = false;
             }
             if (!keep) {
-                _ = std.c.close(c.fd);
+                _ = closeSocket(c.fd);
                 c.buf.deinit(gpa);
                 _ = conns.swapRemove(i);
             }
@@ -879,13 +918,14 @@ pub fn run(app: App, options: Options) noreturn {
     }
     app.shutdown(app.ctx);
     killGroups();
-    for (conns.items) |c| _ = std.c.close(c.fd);
-    _ = std.c.close(listener);
+    for (conns.items) |c| _ = closeSocket(c.fd);
+    _ = closeSocket(listener);
     print("\nstopped serving ({d} requests); nothing it started is still running\n", .{server.requests});
     std.c._exit(0);
 }
 
 fn napMs(ms: u64) void {
+    if (native.windows) return native.Sleep(@intCast(ms));
     const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ms * std.time.ns_per_ms) };
     _ = std.c.nanosleep(&ts, null);
 }
@@ -962,8 +1002,50 @@ test "percent decoding" {
     try std.testing.expectError(error.BadEscape, percentDecode(arena_state.allocator(), "a%2"));
 }
 
-test "a forked job's result arrives over its pipe and a cancelled one is reaped" {
+test "a job's result arrives over its pipe and a cancelled one is reaped" {
     const gpa = std.testing.allocator;
+    if (native.windows) {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var job: Job = .{};
+        try job.exec(arena, &.{ "cmd.exe", "/c", "echo hello from the child" }, &.{});
+        var turns: usize = 0;
+        while (!job.finished() and turns < 500) : (turns += 1) {
+            job.poll(gpa);
+            napMs(5);
+        }
+        try std.testing.expect(job.succeeded());
+        try std.testing.expect(std.mem.indexOf(u8, job.out.items, "hello from the child") != null);
+        job.deinit(gpa);
+
+        var hung: Job = .{};
+        try hung.exec(arena, &.{ "cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul" }, &.{});
+        hung.poll(gpa);
+        try std.testing.expect(hung.running());
+        hung.cancel();
+        turns = 0;
+        while (!hung.finished() and turns < 500) : (turns += 1) {
+            hung.poll(gpa);
+            napMs(5);
+        }
+        try std.testing.expect(hung.finished() and !hung.succeeded() and hung.cancelled);
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("was cancelled", hung.outcome(&buf));
+        hung.deinit(gpa);
+
+        var timed: Job = .{ .deadline_ns = native.nowNs() + 50 * std.time.ns_per_ms };
+        try timed.exec(arena, &.{ "cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul" }, &.{});
+        turns = 0;
+        while (!timed.finished() and turns < 500) : (turns += 1) {
+            timed.poll(gpa);
+            napMs(5);
+        }
+        try std.testing.expect(timed.finished() and !timed.succeeded() and timed.timed_out);
+        try std.testing.expectEqualStrings("was stopped at its deadline", timed.outcome(&buf));
+        timed.deinit(gpa);
+        return;
+    }
     const Child = struct {
         fn write(_: *anyopaque, fd: c_int) noreturn {
             writeFd(fd, "hello from the child");

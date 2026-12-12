@@ -110,9 +110,11 @@ fn readBackend() ?Reading {
 }
 
 fn disable() void {
-    if (perf_fds) |fds| for (fds) |fd| {
-        _ = std.c.close(fd);
-    };
+    if (builtin.os.tag == .linux) {
+        if (perf_fds) |fds| for (fds) |fd| {
+            _ = std.c.close(fd);
+        };
+    }
     perf_fds = null;
     available = false;
     overhead = .{};

@@ -1,6 +1,7 @@
 //! The suite supervisor owns the writer. HTTP requests open separate readers,
 //! which see the most recently committed snapshot while a target is running.
 const std = @import("std");
+const native = @import("native.zig");
 const builtin = @import("builtin");
 const sqlite = @import("sqlite/bindings.zig");
 
@@ -42,20 +43,37 @@ pub const Database = struct {
         // A symlink in a parent is normal on macOS (/tmp, /var). Resolve
         // directories before asking SQLite to reject links in the filename.
         const allocator = std.heap.c_allocator;
+        const destination = if (native.windows) blk: {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| return switch (err) {
+                error.PathAlreadyExists => error.DatabaseExists,
+                else => error.DatabaseOpen,
+            };
+            file.close(io);
+            break :blk path;
+        } else try reservePosix(allocator, path);
+        defer if (!native.windows) allocator.free(destination);
+        errdefer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), destination) catch {};
+        return initialize(destination);
+    }
+
+    fn reservePosix(allocator: std.mem.Allocator, path: [:0]const u8) Error![:0]const u8 {
         const parent = try allocator.dupeSentinel(u8, std.fs.path.dirname(path) orelse ".", 0);
         defer allocator.free(parent);
         var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const resolved = std.c.realpath(parent, &resolved_buffer) orelse return error.DatabaseOpen;
         const destination = try std.fs.path.joinZ(allocator, &.{ std.mem.span(resolved), std.fs.path.basename(path) });
-        defer allocator.free(destination);
+        errdefer allocator.free(destination);
         const fd = std.c.open(destination.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c_uint, 0o600));
         if (fd < 0) return switch (std.c.errno(fd)) {
             .EXIST => error.DatabaseExists,
             else => error.DatabaseOpen,
         };
         _ = std.c.close(fd);
-        errdefer _ = std.c.unlink(destination.ptr);
+        return destination;
+    }
 
+    fn initialize(destination: [:0]const u8) Error!Database {
         const db = try open(destination, sqlite.open_readwrite | sqlite.open_nofollow);
         errdefer db.close();
         try db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;");
@@ -398,6 +416,7 @@ fn permitQuery(_: ?*anyopaque, action: c_int, _: ?[*:0]const u8, detail: ?[*:0]c
 }
 
 fn monotonicMs() usize {
+    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
     return @as(usize, @intCast(ts.sec)) * 1000 + @as(usize, @intCast(ts.nsec)) / 1_000_000;
@@ -531,6 +550,7 @@ test "Observatory prepares one bounded select and leaves subsequent reads availa
 }
 
 test "a writer exiting mid-transaction leaves committed telemetry readable" {
+    if (native.windows) return error.SkipZigTest;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const path = try testPath(dir);
@@ -566,6 +586,7 @@ test "a writer exiting mid-transaction leaves committed telemetry readable" {
 }
 
 test "normal directory aliases work without replacing an existing database" {
+    if (native.windows) return error.SkipZigTest;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const allocator = std.testing.allocator;
@@ -611,10 +632,45 @@ test "an invalid Solve claim records the problem with unavailable solver metrics
     try std.testing.expectEqual(Value.null_value, claim.column(3));
 }
 
+test "concurrent reader, reopening, and unicode paths with spaces work" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const sub = try std.fs.path.join(allocator, &.{ root, "with spaces", "caf\u{00e9}_\u{65e5}\u{672c}\u{8a9e}" });
+    defer allocator.free(sub);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, sub);
+    const path = try std.fs.path.joinZ(allocator, &.{ sub, "suite.sqlite" });
+    defer allocator.free(path);
+    {
+        const writer = try Database.create(path);
+        defer writer.close();
+        try std.testing.expectError(error.DatabaseExists, Database.create(path));
+        try writer.exec("INSERT INTO targets(seq_order,name,kind,status) VALUES(1,'committed','solve','verified')");
+        // Concurrent read-only connection sees committed row while writer is open in WAL mode.
+        {
+            const live_reader = try Database.openReadOnly(path);
+            defer live_reader.close();
+            const stmt = try live_reader.prepare("SELECT name, status FROM v_suite_overview");
+            defer stmt.finalize();
+            try std.testing.expectEqual(.row, try stmt.step());
+            try std.testing.expectEqualStrings("committed", stmt.column(0).text);
+            try std.testing.expectEqualStrings("verified", stmt.column(1).text);
+        }
+        try writer.finish();
+    }
+    const reopened = try Database.openReadOnly(path);
+    defer reopened.close();
+    const stmt = try reopened.prepare("SELECT count(*) FROM targets");
+    defer stmt.finalize();
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqual(@as(i64, 1), stmt.column(0).integer);
+}
+
 fn createRawSqlite(path: [:0]const u8) !Database {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o600));
-    if (fd < 0) return error.DatabaseOpen;
-    _ = std.c.close(fd);
+    const file = std.Io.Dir.cwd().createFile(std.testing.io, path, .{ .truncate = true }) catch return error.DatabaseOpen;
+    file.close(std.testing.io);
     return Database.open(path, sqlite.open_readwrite);
 }
 

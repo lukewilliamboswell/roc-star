@@ -36,6 +36,7 @@
 //! ("roc-star-bench/0"), and folded stacks per case.
 
 const std = @import("std");
+const native = @import("../native.zig");
 const builtin = @import("builtin");
 const abi = @import("../roc_platform_abi.zig");
 const quality = @import("../quality_runner.zig");
@@ -311,7 +312,7 @@ const fail = struct {
 fn writeFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }
@@ -858,8 +859,8 @@ fn metricsPass(gpa: std.mem.Allocator, w: *const Workload, c: *Case, o: *const O
     // The limits count measured time, so an expensive setup does not starve
     // the runs; the wall-clock cap only stops a case whose setup dominates.
     const wall_cap = wallCap(max_ns);
-    var usage_start: std.c.rusage = undefined;
-    const track_faults = std.c.getrusage(0, &usage_start) == 0;
+    var usage_start: if (native.windows) void else std.c.rusage = undefined;
+    const track_faults = !native.windows and std.c.getrusage(0, &usage_start) == 0;
     var measured: u64 = 0;
     while (true) {
         runOnce(w.index, c.bytes);
@@ -877,8 +878,8 @@ fn metricsPass(gpa: std.mem.Allocator, w: *const Workload, c: *Case, o: *const O
         }
     }
     c.wall_ns = nowNs() - start;
-    var usage_end: std.c.rusage = undefined;
-    if (track_faults and std.c.getrusage(0, &usage_end) == 0) {
+    var usage_end: if (native.windows) void else std.c.rusage = undefined;
+    if (!native.windows and track_faults and std.c.getrusage(0, &usage_end) == 0) {
         c.minor_page_faults = @intCast(@max(0, usage_end.minflt -| usage_start.minflt));
         c.major_page_faults = @intCast(@max(0, usage_end.majflt -| usage_start.majflt));
     }
@@ -981,6 +982,10 @@ extern "c" fn close(fd: c_int) c_int;
 var interrupted: bool = false;
 
 fn interrupt(_: std.c.SIG) callconv(.c) void {
+    markInterrupted();
+}
+
+fn markInterrupted() callconv(.c) void {
     @atomicStore(bool, &interrupted, true, .release);
 }
 
@@ -1135,6 +1140,89 @@ fn runPasses(gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload
     if (o.allocs) allocPass(gpa, raw, w, c);
 }
 
+const WindowsJob = @import("../windows_job.zig");
+const CaseRequest = struct {
+    index: u64,
+    label: []const u8,
+    bytes: []const u8,
+    min_runs: u64,
+    max_runs: u64,
+    min_time_s: f64,
+    max_time_s: f64,
+    cpu_samples: u64,
+    cpu_time_s: f64,
+    interval_us: u32,
+    cpu: bool,
+    allocs: bool,
+};
+
+fn windowsWorker(arena: std.mem.Allocator, gpa: std.mem.Allocator) !noreturn {
+    const req = try WindowsJob.receive(CaseRequest, arena);
+    if (req.index >= host.target_count()) return error.InvalidWorkload;
+    const w: Workload = .{
+        .index = req.index,
+        .name = host.name(arena, req.index),
+        .kind = host.kind(req.index) orelse return error.InvalidWorkload,
+        .cases = &.{},
+        .axis = "size",
+        .plan = host.plan(arena, req.index),
+    };
+    var c: Case = .{ .label = req.label, .bytes = req.bytes, .size = null };
+    current_case = c.label;
+    session = profile_command.openSession(arena, &.{});
+    armed = true;
+    calibrateFloor(gpa);
+    var raw = capture.RawStacks.init(gpa);
+    runPasses(gpa, &raw, &w, &c, &.{
+        .min_runs = req.min_runs,
+        .max_runs = req.max_runs,
+        .min_time_s = req.min_time_s,
+        .max_time_s = req.max_time_s,
+        .cpu_samples = req.cpu_samples,
+        .cpu_time_s = req.cpu_time_s,
+        .interval_us = req.interval_us,
+        .cpu = req.cpu,
+        .allocs = req.allocs,
+    });
+    writeFd(1, std.mem.sliceAsBytes(encodeCase(gpa, &raw, &c)));
+    std.c._exit(0);
+}
+
+fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options) !void {
+    var job: WindowsJob = .{ .memory_limit = memoryLimit(o), .out_cap = 512 << 20 };
+    defer job.deinit(gpa);
+    try job.request(arena, &.{ session.executable, "bench", "__windows_case" }, CaseRequest{
+        .index = w.index,
+        .label = c.label,
+        .bytes = c.bytes,
+        .min_runs = o.min_runs,
+        .max_runs = o.max_runs,
+        .min_time_s = o.min_time_s,
+        .max_time_s = o.max_time_s,
+        .cpu_samples = o.cpu_samples,
+        .cpu_time_s = o.cpu_time_s,
+        .interval_us = o.interval_us,
+        .cpu = o.cpu,
+        .allocs = o.allocs,
+    });
+    job.deadline_ns = job.started_ns +| secondsNs(caseTimeout(o));
+    while (job.running()) {
+        if (@atomicLoad(bool, &interrupted, .acquire)) job.cancel();
+        job.poll(gpa);
+        if (job.running()) native.Sleep(2);
+    }
+    writeFd(2, job.messages.items);
+    if (!job.succeeded()) {
+        var buf: [128]u8 = undefined;
+        c.failed = try std.fmt.allocPrint(arena, "{s} ({s})", .{ std.mem.trim(u8, job.messages.items, " \r\n"), job.outcome(&buf) });
+        return;
+    }
+    if (job.out.items.len % 8 != 0) return error.Truncated;
+    const words = try arena.alloc(u64, job.out.items.len / 8);
+    @memcpy(std.mem.sliceAsBytes(words), job.out.items);
+    try decodeCase(arena, gpa, raw, c, words);
+}
+
 /// Run one case's passes in a child process; a crash marks the case failed.
 fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options) void {
     current_case = std.fmt.allocPrint(arena, "{s} / {s}", .{ w.name, c.label }) catch "";
@@ -1145,6 +1233,12 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         var b: [512]u8 = undefined;
         writeFd(2, std.fmt.bufPrint(&b, "bench: measuring {s} in this process\n", .{current_case.?}) catch "");
         runPasses(gpa, raw, w, c, o);
+        return;
+    }
+    if (native.windows) {
+        windowsCase(arena, gpa, raw, w, c, o) catch |err| {
+            c.failed = @errorName(err);
+        };
         return;
     }
     var data: [2]c_int = undefined;
@@ -1246,6 +1340,7 @@ fn memoryLimit(o: *const Options) u64 {
 }
 
 fn physicalMemory() u64 {
+    if (native.windows) return native.star_memory();
     if (@import("builtin").os.tag.isDarwin()) {
         var size: u64 = 0;
         var len: usize = @sizeOf(u64);
@@ -1277,7 +1372,7 @@ fn residentBytes(pid: c_int) ?u64 {
     }
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/statm", .{pid}, 0) catch return null;
-    const file = std.c.fopen(path.ptr, "rb") orelse return null;
+    const file = native.fopen(path.ptr, "rb") orelse return null;
     defer _ = std.c.fclose(file);
     var buf: [128]u8 = undefined;
     const n = std.c.fread(&buf, 1, buf.len, file);
@@ -3141,7 +3236,7 @@ const Previous = struct {
 
 fn readAll(arena: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try arena.dupeSentinel(u8, path, 0);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
+    const file = native.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
     defer _ = std.c.fclose(file);
     var bytes: std.ArrayList(u8) = .empty;
     var chunk: [65536]u8 = undefined;
@@ -4445,6 +4540,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const arena = arena_state.allocator();
     const gpa = std.heap.c_allocator;
+    if (native.windows and argc == 3 and std.mem.eql(u8, std.mem.span(argv[2]), "__windows_case")) {
+        windowsWorker(arena, gpa) catch |err| fail("{s}", .{@errorName(err)});
+    }
     const o = parse(arena, argc, argv) catch |err| fail("{s}", .{@errorName(err)});
 
     // The workloads to run, and the ones that cannot be.
@@ -4524,7 +4622,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     calibrateFloor(gpa);
     armed = false;
 
-    const tty = std.c.isatty(1) != 0 and !agent.enabled;
+    const tty = native.isatty(1) != 0 and !agent.enabled;
     var out: Out = .{ .arena = arena };
     if (!agent.enabled) {
         out.p("bench: {d} workload{s}, {s} build{s}\n", .{
@@ -4540,10 +4638,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
 
     // Ctrl-C or a TERM ends the case that runs and skips the rest; the
     // report is still written for what was measured.
-    var on_interrupt: std.c.Sigaction = .{ .handler = .{ .handler = &interrupt }, .mask = undefined, .flags = 0 };
-    _ = std.c.sigemptyset(&on_interrupt.mask);
-    _ = std.c.sigaction(.INT, &on_interrupt, null);
-    _ = std.c.sigaction(.TERM, &on_interrupt, null);
+    if (native.windows) native.star_interrupt(&markInterrupted) else {
+        var on_interrupt: std.c.Sigaction = .{ .handler = .{ .handler = &interrupt }, .mask = undefined, .flags = 0 };
+        _ = std.c.sigemptyset(&on_interrupt.mask);
+        _ = std.c.sigaction(.INT, &on_interrupt, null);
+        _ = std.c.sigaction(.TERM, &on_interrupt, null);
+    }
     armed = true;
     var raw = capture.RawStacks.init(gpa);
     const started = nowNs();
@@ -4633,7 +4733,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     if ((o.cpu or o.allocs) and !session.use_tables) note(&notes, arena, "stack walks can skip callers in code compiled without frame pointers", .{});
     note(&notes, arena, "growth: each cost is fitted as a fixed part plus a growing part c * g(n), weighted by each point's noise (the spread of its runs, or the sampling error of a share, plus {d:.0}%); the shape g is the simplest of 1, log n, n, n log n, n^2 and n^3 that fits about as well as the best c * n^k (within two standard errors), and a range of shapes is given when the sizes cannot tell them apart. exponent is the log-log slope over the measured sizes, fixed part included. A function's cost in a case is its inclusive share of CPU samples times the case's median {s}", .{ stats.noise_floor * 100, headlineName() });
     note(&notes, arena, "method: allocations and bytes count every request to the platform's allocator, which counts and tracks each one; that bookkeeping is part of the measured time and instructions", .{});
-    if (!o.in_process) note(&notes, arena, "method: each case runs in its own process forked from the runner, so a crash fails that case alone", .{});
+    if (!o.in_process) note(&notes, arena, "method: each case runs in its own process, so a crash fails that case alone", .{});
     var failed: usize = 0;
     for (workloads.items) |w| for (w.cases) |c| {
         if (c.failed) |message| {

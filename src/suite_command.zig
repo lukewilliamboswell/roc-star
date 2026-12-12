@@ -1,5 +1,6 @@
 //! Runs a suite serially and owns the only write connection to its database.
 const std = @import("std");
+const native = @import("native.zig");
 const db = @import("report_db.zig");
 const ingest = @import("suite_ingest.zig");
 const wire = @import("suite_wire.zig");
@@ -14,7 +15,7 @@ const agent = @import("perf/agent.zig");
 const Allocator = std.mem.Allocator;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn sysconf(name: c_int) c_long;
-extern "c" fn fileno(file: *std.c.FILE) c_int;
+const fileno = native.fileno;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 pub const Kind = enum {
@@ -89,6 +90,10 @@ const Member = struct { id: i64, host_index: u64 = 0, name: []const u8, kind: Ki
 var interrupted = false;
 
 fn interrupt(_: std.c.SIG) callconv(.c) void {
+    markInterrupted();
+}
+
+fn markInterrupted() callconv(.c) void {
     @atomicStore(bool, &interrupted, true, .release);
 }
 
@@ -97,6 +102,7 @@ fn wasInterrupted() bool {
 }
 
 fn installInterrupt() void {
+    if (native.windows) return native.star_interrupt(&markInterrupted);
     var action: std.c.Sigaction = .{ .handler = .{ .handler = &interrupt }, .mask = undefined, .flags = 0 };
     _ = std.c.sigemptyset(&action.mask);
     _ = std.c.sigaction(.INT, &action, null);
@@ -108,6 +114,7 @@ fn elapsed(started: u64) u64 {
 }
 
 pub fn pageSize() ?u64 {
+    if (native.windows) return std.heap.pageSize();
     const page = sysconf(if (builtin.os.tag == .macos) 29 else 30);
     return if (page > 0) @intCast(page) else null;
 }
@@ -205,7 +212,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
 fn writeAllFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }
@@ -244,9 +251,8 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     const a = arena_state.allocator();
     const io = profile.io();
     const started = profile.nowNs();
-    var epoch: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.REALTIME, &epoch) != 0) return error.CannotReadClock;
-    const path = options.path orelse try std.fmt.allocPrintSentinel(a, "roc-star-{d}-{d}.sqlite", .{ epoch.sec, std.c.getpid() }, 0);
+    const epoch = std.Io.Timestamp.now(io, .real).toSeconds();
+    const path = options.path orelse try std.fmt.allocPrintSentinel(a, "roc-star-{d}-{d}.sqlite", .{ epoch, native.getpid() }, 0);
     const exe = std.process.executablePathAlloc(io, a) catch std.mem.span(argv[0]);
     if (host.count() == 0 or host.count() > 4096) return error.InvalidTargetInventory;
     var members: std.ArrayList(Member) = .empty;
@@ -274,7 +280,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         }
     }
     if (members.items.len == 0) return error.NoMatchingTargets;
-    var scratch_template = "/tmp/roc-star-suite-XXXXXX".*;
+    var scratch_template = (if (native.windows) "roc-star-suite-XXXXXX" else "/tmp/roc-star-suite-XXXXXX").*;
     const scratch = std.mem.span(mkdtemp(&scratch_template) orelse return error.CannotCreateSuiteScratch);
     defer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
 
@@ -296,9 +302,9 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         \\counter_overhead_insns=?12, clock_source=?13, clock_tick_ns=?14, realloc_always_copies=1
         \\WHERE id=1
     , .{
-        command.items,                              exe,                                                        @tagName(builtin.os.tag),                                                                 @tagName(builtin.cpu.arch),                                                               @tagName(builtin.abi),
-        @as(i64, @intFromBool(host.instrumented)),  if (pageSize()) |page| @as(?i64, @intCast(page)) else null, if (counters.available) "instructions" else "ns",                                         if (linux_counter) "perf_event_open" else if (mac_counter) "proc_pid_rusage" else "none", if (linux_counter) "thread_user_only" else if (mac_counter) "process_user_kernel" else "none",
-        @as(i64, @intFromBool(counters.available)), @as(i64, @intCast(counters.overhead.instructions)),         if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),
+        command.items,                              exe,                                                        @tagName(builtin.os.tag),                                                                                                                    @tagName(builtin.cpu.arch),                                                               @tagName(builtin.abi),
+        @as(i64, @intFromBool(host.instrumented)),  if (pageSize()) |page| @as(?i64, @intCast(page)) else null, if (counters.available) "instructions" else "ns",                                                                                            if (linux_counter) "perf_event_open" else if (mac_counter) "proc_pid_rusage" else "none", if (linux_counter) "thread_user_only" else if (mac_counter) "process_user_kernel" else "none",
+        @as(i64, @intFromBool(counters.available)), @as(i64, @intCast(counters.overhead.instructions)),         if (native.windows) "QueryPerformanceCounter" else if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),
     });
     try environment.save(a, io, database);
     if (!counters.available) {
@@ -320,7 +326,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         try args.appendSlice(a, &.{ exe, "__suite_live", path });
         if (server_options.port) |port| try args.append(a, try std.fmt.allocPrint(a, "--port={d}", .{port}));
         if (!server_options.open_browser) try args.append(a, "--no-open");
-        server = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .pgid = 0 });
+        server = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .pgid = if (native.windows) null else 0 });
     }
 
     if (options.certify) {
@@ -362,6 +368,16 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     }
     if (server) |*child| {
         while (!wasInterrupted()) {
+            if (native.windows) {
+                switch (native.WaitForSingleObject(child.id.?, 100)) {
+                    0 => {
+                        if (!(try child.wait(io)).success() and exit == 0) exit = 2;
+                        break;
+                    },
+                    258 => continue,
+                    else => return error.CannotWaitForReportServer,
+                }
+            }
             var status: c_int = 0;
             const waited = std.c.waitpid(child.id.?, &status, std.c.W.NOHANG);
             if (waited > 0) {
@@ -381,7 +397,7 @@ fn finishDatabase(database: db.Database) !void {
     while (true) {
         database.finish() catch |err| {
             if (err != error.DatabaseBusy or elapsed(started) >= 5000) return err;
-            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+            if (native.windows) native.Sleep(20) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
             continue;
         };
         return;
@@ -389,6 +405,18 @@ fn finishDatabase(database: db.Database) !void {
 }
 
 const Result = struct { status: Status, summary: ?[]const u8 = null };
+
+fn exited(bits: u32) bool {
+    return if (native.windows) bits <= 255 else std.c.W.IFEXITED(bits);
+}
+
+fn signaled(bits: u32) bool {
+    return if (native.windows) !exited(bits) else std.c.W.IFSIGNALED(bits);
+}
+
+fn exitStatus(bits: u32) u8 {
+    return if (native.windows) @intCast(bits) else std.c.W.EXITSTATUS(bits);
+}
 
 const StreamStats = struct {
     status_bits: c_int = 0,
@@ -412,20 +440,25 @@ fn spawnStreamWorker(
     comptime on_frame: fn (@TypeOf(ctx), wire.Tag, []const u8) anyerror!void,
 ) !StreamStats {
     const start_ns = profile.nowNs();
-    const log_file = std.c.fopen(log_path.ptr, "w+b") orelse return error.CannotCreateSuiteWorkerLog;
+    const log_file = native.fopen(log_path.ptr, "w+b") orelse return error.CannotCreateSuiteWorkerLog;
     defer _ = std.c.fclose(log_file);
     const log_fd = fileno(log_file);
-    const log_output: std.Io.File = .{ .handle = log_fd, .flags = .{ .nonblocking = false } };
+    const log_output = native.file(log_fd);
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .{ .file = log_output },
-        .pgid = if (pgid_isolated) 0 else null,
+        .pgid = if (!native.windows and pgid_isolated) 0 else null,
     });
-    const group = if (pgid_isolated) -child.id.? else child.id.?;
+    const group = if (native.windows) native.star_job(child.id.?) orelse {
+        child.kill(io);
+        return error.CannotSuperviseChild;
+    } else if (pgid_isolated) -child.id.? else child.id.?;
     defer {
-        _ = std.c.kill(group, .KILL);
+        if (native.windows) {
+            _ = native.CloseHandle(group);
+        } else _ = std.c.kill(group, .KILL);
         if (child.stdout) |file| {
             file.close(io);
             child.stdout = null;
@@ -435,7 +468,10 @@ fn spawnStreamWorker(
     var pending: std.ArrayList(u8) = .empty;
     const gpa = std.heap.c_allocator;
     defer pending.deinit(gpa);
-    const stream = child.stdout.?.handle;
+    const pipe = child.stdout.?;
+    if (native.windows) child.stdout = null;
+    defer if (native.windows) pipe.close(io);
+    const stream = pipe.handle;
     var pipe_open = true;
     var status_bits: c_int = 0;
     var stopped: ?[]const u8 = null;
@@ -445,11 +481,25 @@ fn spawnStreamWorker(
 
     while (pipe_open or child.id != null) {
         if (child.id) |pid| {
-            const waited = std.c.waitpid(pid, &status_bits, std.c.W.NOHANG);
-            if (waited == pid) {
-                child.id = null;
-                _ = std.c.kill(group, .KILL);
-            } else if (waited < 0 and std.posix.errno(waited) != .INTR) return error.CannotWaitForSuiteWorker;
+            if (native.windows) {
+                switch (native.WaitForSingleObject(pid, 0)) {
+                    0 => {
+                        // Read full 32-bit NTSTATUS/exit code before wait() closes the handle.
+                        var raw_code: u32 = 0xFFFFFFFF;
+                        _ = native.GetExitCodeProcess(pid, &raw_code);
+                        _ = try child.wait(io);
+                        status_bits = @bitCast(raw_code);
+                    },
+                    258 => {},
+                    else => return error.CannotWaitForSuiteWorker,
+                }
+            } else {
+                const waited = std.c.waitpid(pid, &status_bits, std.c.W.NOHANG);
+                if (waited == pid) {
+                    child.id = null;
+                    _ = std.c.kill(group, .KILL);
+                } else if (waited < 0 and std.posix.errno(waited) != .INTR) return error.CannotWaitForSuiteWorker;
+            }
         }
         if (child.id != null and stopped == null) {
             if (wasInterrupted()) {
@@ -460,18 +510,32 @@ fn spawnStreamWorker(
                     stopped = "Target exceeded its deadline";
                 }
             }
-            if (stopped != null) _ = std.c.kill(group, .KILL);
+            if (stopped != null) {
+                if (native.windows) break;
+                _ = std.c.kill(group, .KILL);
+            }
         }
-        var pfd: [1]std.c.pollfd = .{.{ .fd = if (pipe_open) stream else -1, .events = std.c.POLL.IN, .revents = 0 }};
-        if (!pipe_open and child.id == null) break;
-        const ready = std.c.poll(&pfd, 1, 100);
-        if (ready < 0) {
-            if (std.posix.errno(ready) == .INTR) continue;
-            return error.CannotPollTelemetry;
-        }
-        if (ready == 0) continue;
-        const n = std.c.read(stream, &chunk, chunk.len);
-        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        const n = if (native.windows) blk: {
+            const got = native.star_read_pipe(stream, &chunk, chunk.len);
+            if (got == -2) {
+                if (child.id == null) break;
+                native.Sleep(2);
+                continue;
+            }
+            break :blk got;
+        } else blk: {
+            var pfd: [1]std.c.pollfd = .{.{ .fd = if (pipe_open) stream else -1, .events = std.c.POLL.IN, .revents = 0 }};
+            if (!pipe_open and child.id == null) break;
+            const ready = std.c.poll(&pfd, 1, 100);
+            if (ready < 0) {
+                if (std.posix.errno(ready) == .INTR) continue;
+                return error.CannotPollTelemetry;
+            }
+            if (ready == 0) continue;
+            const read = std.c.read(stream, &chunk, chunk.len);
+            if (read < 0 and std.posix.errno(read) == .INTR) continue;
+            break :blk read;
+        };
         if (n < 0) return error.CannotReadTelemetry;
         if (n == 0) {
             pipe_open = false;
@@ -489,7 +553,7 @@ fn spawnStreamWorker(
             on_frame(ctx, tag, pending.items[consumed + wire.header_size .. end]) catch |err| {
                 record_error = try std.fmt.allocPrint(a, "Could not record {s}: {s}", .{ @tagName(tag), @errorName(err) });
                 stopped = record_error;
-                _ = std.c.kill(group, .KILL);
+                if (!native.windows) _ = std.c.kill(group, .KILL);
                 break;
             };
             consumed = end;
@@ -501,7 +565,7 @@ fn spawnStreamWorker(
         if (record_error != null) break;
     }
     const bits: u32 = @bitCast(status_bits);
-    const diagnostic = if (stopped == null and std.c.W.IFEXITED(bits) and std.c.W.EXITSTATUS(bits) == 0) null else workerDiagnostic(a, io, log_path, log_fd);
+    const diagnostic = if (stopped == null and exited(bits) and exitStatus(bits) == 0) null else workerDiagnostic(a, io, log_path, log_fd);
     return .{
         .status_bits = status_bits,
         .stopped = stopped,
@@ -843,8 +907,8 @@ fn workerOutcome(stats: StreamStats, cap: *const MutantCapture) ?MutationOutcome
     if (stats.timed_out) return .TimedOut;
     if (stats.stopped != null or stats.record_error != null or stats.truncated_frame) return .Error;
     const bits: u32 = @bitCast(stats.status_bits);
-    if (!std.c.W.IFEXITED(bits)) return .Error;
-    const code = std.c.W.EXITSTATUS(bits);
+    if (!exited(bits)) return .Error;
+    const code = exitStatus(bits);
     const diagnostic = stats.diagnostic orelse "";
     if (cap.verdict == null and cap.model_verdict == null and cap.fuzz_outcome == null and code == 1 and !std.mem.startsWith(u8, diagnostic, "[roc crashed] out of memory") and
         (std.mem.startsWith(u8, diagnostic, "[roc crashed]") or std.mem.startsWith(u8, diagnostic, "[roc expect failed]"))) return .KilledByCrash;
@@ -896,6 +960,15 @@ fn fuzzOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
         // The fuzz child labels any signal a native crash, including
         // external stops. Only accept a reported fault signal.
         const signal = cap.fuzz_signal orelse return .Error;
+        if (native.windows) {
+            for ([_]u32{ 0xC0000005, 0xC000001D, 0xC0000094, 0xC00000FD, 0xC0000409, 0x80000003 }) |fault| {
+                if (signal == fault) return .KilledByCrash;
+            }
+            for ([_]std.c.SIG{ .ABRT, .SEGV, .ILL, .FPE }) |fault| {
+                if (signal == @intFromEnum(fault)) return .KilledByCrash;
+            }
+            return .Error;
+        }
         for ([_]std.c.SIG{ .ABRT, .SEGV, .BUS, .ILL, .FPE, .TRAP }) |fault| {
             if (signal == @backingInt(fault)) return .KilledByCrash;
         }
@@ -1499,7 +1572,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     if (stats.stopped) |message| return .{ .status = .@"error", .summary = message };
 
     const bits: u32 = @bitCast(stats.status_bits);
-    const crashed_or_aborted = std.c.W.IFSIGNALED(bits) or !std.c.W.IFEXITED(bits) or std.c.W.EXITSTATUS(bits) != 0;
+    const crashed_or_aborted = signaled(bits) or !exited(bits) or exitStatus(bits) != 0;
     if (member.kind == .model_explore and !sink.saw_model_runs and crashed_or_aborted) {
         if (model_health_map) |m| {
             if (try synthesizeModelCrash(a, database, &sink.state, member.id, m.health)) |crash_summary| {
@@ -1507,12 +1580,12 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             }
         }
     }
-    if (std.c.W.IFSIGNALED(bits)) {
-        return .{ .status = .@"error", .summary = stats.diagnostic orelse try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}) };
+    if (signaled(bits)) {
+        return .{ .status = .@"error", .summary = stats.diagnostic orelse if (native.windows) try std.fmt.allocPrint(a, "Worker terminated with Windows exception 0x{X:0>8}", .{bits}) else try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}) };
     }
     if (stats.truncated_frame) return .{ .status = .@"error", .summary = "Worker ended during a telemetry frame" };
-    if (!std.c.W.IFEXITED(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status" };
-    const code = std.c.W.EXITSTATUS(bits);
+    if (!exited(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status" };
+    const code = exitStatus(bits);
     if (sink.state.verdict) |verdict| {
         return .{ .status = switch (verdict) {
             0 => .verified,
@@ -1534,7 +1607,7 @@ fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?[]co
     const length = (std.Io.Dir.cwd().statFile(io, path, .{}) catch return null).size;
     var buffer: [16 * 1024]u8 = undefined;
     const offset = length -| buffer.len;
-    const n = std.c.pread(fd, &buffer, @min(length, buffer.len), @intCast(offset));
+    const n = native.pread(fd, &buffer, @min(length, buffer.len), @intCast(offset));
     if (n <= 0) return null;
     var lines = std.mem.splitScalar(u8, buffer[0..@intCast(n)], '\n');
     var fallback: ?[]const u8 = null;
@@ -3646,6 +3719,7 @@ fn testMutantFrames(a: Allocator, script: *std.ArrayList(u8), slot: u64, kind: w
 }
 
 test "model mutation worker distinguishes reductions, bounded misses, crashes and per-slot or suite deadlines" {
+    if (native.windows) return error.SkipZigTest;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3729,24 +3803,26 @@ test "model mutation worker distinguishes reductions, bounded misses, crashes an
 
 test "mutant classifier requires coherent telemetry and prioritizes infrastructure stops" {
     var cap = MutantCapture{ .a = std.testing.allocator, .verdict = 2, .model_verdict = "Violated", .fuzz_outcome = "finding", .fuzz_finding_kind = "roc_crash" };
-    const finding = StreamStats{ .status_bits = 1 << 8 };
+    const exit1: i32 = if (native.windows) 1 else 1 << 8;
+    const exit2: i32 = if (native.windows) 2 else 2 << 8;
+    const finding = StreamStats{ .status_bits = exit1 };
     try std.testing.expectEqual(MutationOutcome.KilledByCrash, fuzzOutcome(finding, &cap));
     cap.fuzz_finding_kind = "native_crash";
-    cap.fuzz_signal = @backingInt(std.c.SIG.KILL);
+    cap.fuzz_signal = if (native.windows) 9 else @backingInt(std.c.SIG.KILL);
     try std.testing.expectEqual(MutationOutcome.Error, fuzzOutcome(finding, &cap));
-    cap.fuzz_signal = @backingInt(std.c.SIG.SEGV);
+    cap.fuzz_signal = if (native.windows) @intFromEnum(std.c.SIG.SEGV) else @backingInt(std.c.SIG.SEGV);
     try std.testing.expectEqual(MutationOutcome.KilledByCrash, fuzzOutcome(finding, &cap));
     cap.fuzz_finding_kind = "infrastructure_error";
     try std.testing.expectEqual(MutationOutcome.Error, fuzzOutcome(finding, &cap));
     cap.fuzz_finding_kind = "timeout";
     try std.testing.expectEqual(MutationOutcome.TimedOut, fuzzOutcome(finding, &cap));
-    for ([_]StreamStats{ .{ .status_bits = 1 << 8, .stopped = "Interrupted", .diagnostic = "[roc crashed] boom" }, .{ .status_bits = 1 << 8, .truncated_frame = true }, .{ .status_bits = 1 << 8, .record_error = "failed" }, .{} }) |stats| {
+    for ([_]StreamStats{ .{ .status_bits = exit1, .stopped = "Interrupted", .diagnostic = "[roc crashed] boom" }, .{ .status_bits = exit1, .truncated_frame = true }, .{ .status_bits = exit1, .record_error = "failed" }, .{} }) |stats| {
         try std.testing.expectEqual(MutationOutcome.Error, modelOutcome(stats, &cap));
         try std.testing.expectEqual(MutationOutcome.Error, fuzzOutcome(stats, &cap));
     }
     cap.model_verdict = "KeyCollision";
     cap.verdict = 3;
-    try std.testing.expectEqual(MutationOutcome.InvalidReduction, modelOutcome(.{ .status_bits = 2 << 8 }, &cap));
+    try std.testing.expectEqual(MutationOutcome.InvalidReduction, modelOutcome(.{ .status_bits = exit2 }, &cap));
 }
 
 test "MutantCapture summarizes model and fuzz telemetry frames without colliding" {
@@ -3784,9 +3860,8 @@ test "renderSuiteReport handles both roc-star-db/1 and roc-star-db/2 databases u
     defer std.testing.allocator.free(v1_path);
     {
         const sqlite = @import("sqlite/bindings.zig");
-        const fd = std.c.open(v1_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o600));
-        try std.testing.expect(fd >= 0);
-        _ = std.c.close(fd);
+        const f = try std.Io.Dir.cwd().createFile(std.testing.io, v1_path, .{ .truncate = true });
+        f.close(std.testing.io);
         var raw_handle: ?*sqlite.Db = null;
         try std.testing.expectEqual(sqlite.ok, sqlite.sqlite3_open_v2(v1_path, &raw_handle, sqlite.open_readwrite, null));
         defer _ = sqlite.sqlite3_close_v2(raw_handle.?);

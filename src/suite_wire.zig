@@ -2,6 +2,7 @@
 //! Its subprocesses retain their ordinary stdout/stderr and close the stream
 //! on exec. The supervisor commits complete frames, independently of exit.
 const std = @import("std");
+const native = @import("native.zig");
 
 pub const max_payload = 64 * 1024 * 1024;
 pub const header_size = 8;
@@ -41,6 +42,12 @@ pub const Tag = enum(u32) {
 };
 
 pub fn attach() !void {
+    if (native.windows) {
+        const channel = native.star_attach();
+        if (channel < 0) return error.NoTelemetryChannel;
+        fd = channel;
+        return;
+    }
     const channel = std.c.fcntl(1, std.c.F.DUPFD_CLOEXEC, @as(c_int, 3));
     if (channel < 0) return error.NoTelemetryChannel;
     errdefer _ = std.c.close(channel);
@@ -55,8 +62,8 @@ pub fn active() bool {
 fn write(channel: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(channel, left.ptr, left.len);
-        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        const n = native.write(channel, left.ptr, left.len);
+        if (!native.windows and n < 0 and std.posix.errno(n) == .INTR) continue;
         if (n <= 0) std.c._exit(2);
         left = left[@intCast(n)..];
     }

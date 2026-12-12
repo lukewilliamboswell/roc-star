@@ -17,6 +17,7 @@
 //! the campaign log, never to the console.
 
 const std = @import("std");
+const native = @import("../native.zig");
 const Allocator = std.mem.Allocator;
 
 pub const flag = "--agent";
@@ -66,7 +67,7 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
 fn writeFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }

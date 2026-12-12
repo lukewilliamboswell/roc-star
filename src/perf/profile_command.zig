@@ -19,6 +19,7 @@
 //! input's name is printed first.
 
 const std = @import("std");
+const native = @import("../native.zig");
 const builtin = @import("builtin");
 const abi = @import("../roc_platform_abi.zig");
 const quality = @import("../quality_runner.zig");
@@ -88,7 +89,7 @@ pub fn io() std.Io {
 fn writeFd(fd: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
-        const n = std.c.write(fd, left.ptr, left.len);
+        const n = native.write(fd, left.ptr, left.len);
         if (n <= 0) return;
         left = left[@intCast(n)..];
     }
@@ -110,6 +111,7 @@ pub fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 extern "c" fn clock_getres(clock: std.c.clockid_t, resolution: *std.c.timespec) c_int;
 
 pub fn clockTickNs() ?f64 {
+    if (native.windows) return 1e9 / @as(f64, @floatFromInt(native.frequency()));
     if (builtin.os.tag == .macos) {
         if (timebase.denom == 0 and mach_timebase_info(&timebase) != 0) return null;
         return @as(f64, @floatFromInt(timebase.numer)) / @as(f64, @floatFromInt(timebase.denom));
@@ -129,6 +131,7 @@ var timebase: MachTimebase = .{ .numer = 0, .denom = 0 };
 /// has only microseconds, and `clock_gettime_nsec_np` asks for the timebase
 /// on every call.
 pub fn nowNs() u64 {
+    if (native.windows) return native.nowNs();
     if (builtin.os.tag == .macos) {
         if (timebase.denom == 0) _ = mach_timebase_info(&timebase);
         const t = mach_absolute_time();
@@ -143,7 +146,7 @@ pub fn nowNs() u64 {
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
+    const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
     defer _ = std.c.fclose(file);
     var bytes: std.ArrayList(u8) = .empty;
     var chunk: [65536]u8 = undefined;
@@ -248,7 +251,9 @@ var host: Host = undefined;
 /// With `region_only` the sampler window is left closed: the bench command
 /// opens it only around its measured region (src/perf/bench_command.zig).
 pub noinline fn invoke(target: *abi.Target, index: u64, list: abi.RocListWith(u8, false), region_only: bool) u8 {
-    capture.boundary_fp = @frameAddress();
+    capture.boundary_fp = if (native.windows) asm volatile ("movq %%rsp, %[r]"
+        : [r] "=r" (-> usize),
+    ) else @frameAddress();
     if (!region_only) sampler.enter();
     const status = abi.roc_star_run(target, index, list);
     if (!region_only) sampler.leave();
@@ -296,7 +301,7 @@ pub fn calibrateCounters() void {
 /// `cpu|alloc WEIGHT LEAF_OR_0 RET...` (hex).
 fn dumpStacks(path: []const u8, raw: *const capture.RawStacks, cpu: std.AutoArrayHashMapUnmanaged(u32, u64), slide: usize) void {
     const path_z = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch return;
-    const file = std.c.fopen(path_z.ptr, "wb") orelse return;
+    const file = native.fopen(path_z.ptr, "wb") orelse return;
     defer _ = std.c.fclose(file);
     var line: [8192]u8 = undefined;
     const emit = struct {
@@ -417,6 +422,7 @@ pub fn openSession(arena: std.mem.Allocator, options: *const Options) *Session {
     // call sites), else the unwind tables. `roc_star_run` is Roc-generated,
     // so its prologue tells whether Roc's code keeps a chain at all.
     s.unwinder = unwind.Unwinder.init(gpa, image, .{ 0, 0 });
+    if (native.windows) capture.setWindowsEntry(@intFromPtr(&abi.roc_star_run), gpa);
     s.entry_start = functionStart(&s.unwinder, @intFromPtr(&abi.roc_star_run));
     const boundary = s.unwinder.functionOf(@intFromPtr(&invoke));
     s.boundary_bounds = boundary orelse .{ 0, 0 };
@@ -430,9 +436,12 @@ pub fn openSession(arena: std.mem.Allocator, options: *const Options) *Session {
     s.without_records = s.unwinder.functionsWithoutFrameRecords();
     s.scan_ns = nowNs() - scan_start;
     s.unwind_choice = options.unwind;
-    const can_use_tables = s.unwinder.hasTables() and (builtin.os.tag != .linux or boundary != null);
+    // Win64 uses RtlVirtualUnwind on the live CONTEXT. The DWARF unwinder
+    // here only serves the ELF and Mach-O paths.
+    if (native.windows and options.unwind == .@"frame-pointers") fail("Windows requires --unwind=auto or tables", .{});
+    const can_use_tables = native.windows or s.unwinder.hasTables() and (builtin.os.tag != .linux or boundary != null);
     s.use_tables = switch (options.unwind) {
-        .auto => can_use_tables and (builtin.os.tag == .linux or s.without_records > 0 or !s.roc_keeps_frame_pointers),
+        .auto => can_use_tables and (native.windows or builtin.os.tag == .linux or s.without_records > 0 or !s.roc_keeps_frame_pointers),
         .tables => true,
         .@"frame-pointers" => false,
     };
@@ -675,7 +684,9 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     });
     const expected_samples = @as(f64, @floatFromInt(cpu_wall)) / 1e3 / @as(f64, @floatFromInt(interval_us));
     note(&notes, arena, "cpu: {s} timer delivered {d} signals ({d:.0} Hz) against {d:.0} expected at the requested rate", .{ @tagName(settings.timer), all_signals, @as(f64, @floatFromInt(all_signals)) * 1e9 / @as(f64, @floatFromInt(cpu_wall)), expected_samples });
-    if (use_tables) {
+    if (native.windows) {
+        note(&notes, arena, "unwind: Windows x64 runtime function tables, {d} CPU samples and {d} allocation stacks short of the host boundary", .{ stats.incomplete, totals.incomplete_stacks });
+    } else if (use_tables) {
         std.mem.sort(u32, stack_sizes.items, {}, std.sort.asc(u32));
         const sizes = stack_sizes.items;
         const pick = struct {
@@ -953,6 +964,13 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const arena = arena_state.allocator();
     const gpa = std.heap.c_allocator;
+    if (native.windows and argc == 3 and std.mem.eql(u8, std.mem.span(argv[2]), "__windows_profile")) {
+        const job = @import("../windows_job.zig").receive(serve.WorkerRequest, arena) catch |err| fail("{s}", .{@errorName(err)});
+        const worker_session = openSession(arena, &.{});
+        const result = profile(worker_session, arena, job.workload, job.settings);
+        writeFd(1, result.json);
+        std.c._exit(0);
+    }
     const options = parse(arena, argc, argv) catch |err| fail("{s}", .{@errorName(err)});
 
     var source: []const u8 = "";

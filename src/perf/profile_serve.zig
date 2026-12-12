@@ -175,6 +175,11 @@ const ProfileRequest = struct {
     interval_us: ?u32 = null,
 };
 
+pub const WorkerRequest = struct {
+    workload: []const profile_command.Item,
+    settings: profile_command.Settings,
+};
+
 fn startReprofile(state: *State, arena: std.mem.Allocator, body: []const u8) Response {
     if (state.reprofile != null) return errorJson(arena, 409, "a re-profile is already running; ask again when it has answered");
     const req = std.json.parseFromSliceLeaky(ProfileRequest, arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
@@ -237,7 +242,11 @@ fn startReprofile(state: *State, arena: std.mem.Allocator, body: []const u8) Res
         .started_ns = serve.nowNs(),
     };
     state.next_ticket += 1;
-    job.job.fork(runChild, job) catch |err| {
+    const started = if (@import("builtin").os.tag == .windows)
+        job.job.request(arena, &.{ job.session.executable, "profile", "__windows_profile" }, WorkerRequest{ .workload = job.workload, .settings = job.settings })
+    else
+        job.job.fork(runChild, job);
+    started catch |err| {
         gpa.destroy(job);
         return errorJson(arena, 500, @errorName(err));
     };

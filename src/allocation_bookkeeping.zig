@@ -92,3 +92,51 @@ test "invalid box protocols fail explicitly" {
     try std.testing.expectError(error.WrongBox, state.finish(1, 200));
     try state.finish(1, 108);
 }
+
+test "aligned allocation layout preserves alignment, metadata, and realloc contents" {
+    const native = @import("native.zig");
+    for ([_]usize{ 1, 2, 4, 8, 16, 32, 64 }) |alignment| {
+        const actual_align = @max(alignment, @alignOf(usize));
+        for ([_]usize{ 0, 1, 7, 16, 257, 4096, 65536 }) |len| {
+            const total = len + actual_align;
+            var base: ?*anyopaque = null;
+            if (native.windows) {
+                base = native._aligned_malloc(total, actual_align);
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), std.c.posix_memalign(&base, actual_align, total));
+            }
+            try std.testing.expect(base != null);
+            const base_addr = @intFromPtr(base.?);
+            try std.testing.expectEqual(@as(usize, 0), base_addr % actual_align);
+            const user_addr = base_addr + actual_align;
+            try std.testing.expectEqual(@as(usize, 0), user_addr % actual_align);
+            const meta_ptr: *usize = @ptrFromInt(user_addr - @sizeOf(usize));
+            meta_ptr.* = try pack(len, false);
+            const payload: [*]u8 = @ptrFromInt(user_addr);
+            for (0..len) |i| payload[i] = @truncate(i ^ alignment);
+            // Verify metadata survived payload writes and matches requested length.
+            try std.testing.expectEqual(len, length(meta_ptr.*));
+            try std.testing.expect(!isBookkeeping(meta_ptr.*));
+            // Simulate realloc to both larger and smaller sizes.
+            const new_len: usize = if (len < 128) len + 97 else len / 2;
+            var next_base: ?*anyopaque = null;
+            if (native.windows) {
+                next_base = native._aligned_malloc(new_len + actual_align, actual_align);
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), std.c.posix_memalign(&next_base, actual_align, new_len + actual_align));
+            }
+            try std.testing.expect(next_base != null);
+            const next_user: [*]u8 = @ptrFromInt(@intFromPtr(next_base.?) + actual_align);
+            const copy_len = @min(len, new_len);
+            @memcpy(next_user[0..copy_len], payload[0..copy_len]);
+            for (0..copy_len) |i| try std.testing.expectEqual(@as(u8, @truncate(i ^ alignment)), next_user[i]);
+            if (native.windows) {
+                native._aligned_free(base.?);
+                native._aligned_free(next_base.?);
+            } else {
+                std.c.free(base.?);
+                std.c.free(next_base.?);
+            }
+        }
+    }
+}

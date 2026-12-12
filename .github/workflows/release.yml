@@ -90,6 +90,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: formal
 
       - name: Use the compiler locked by Blueprint
         run: |
@@ -123,6 +125,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Build and run the pinned libFuzzer with AddressSanitizer
         run: blueprint run native-sanitizers
@@ -148,6 +152,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Use the compiler locked by Blueprint
         run: |
@@ -170,8 +176,8 @@ jobs:
           key: zig-${{ runner.os }}-${{ hashFiles('Blueprint.lock', 'scripts/native-deps.json', 'scripts/build_platform.roc', 'src/**') }}
           restore-keys: zig-${{ runner.os }}-
 
-      - name: Build both hosts around the reviewed linker inputs
-        run: blueprint run build-platform -- --target x64musl --target arm64mac
+      - name: Build hosts around the reviewed linker inputs
+        run: blueprint run build-platform -- --target x64musl --target arm64mac --target x64mingw
 
       - name: Require the released linker inputs
         if: github.event_name == 'workflow_dispatch'
@@ -314,6 +320,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Use the compiler locked by Blueprint
         run: |
@@ -383,6 +391,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Locate the reviewed release-package binary Blueprint.lock pins
         id: shared-suite

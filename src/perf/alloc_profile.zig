@@ -139,6 +139,8 @@ fn touch(s: *PerStack) void {
 /// The stack of the hook's caller: the walk starts in this function, whose
 /// own record returns into the hook, so that first entry is dropped and the
 /// leaf is the host allocator entry point (`roc_alloc` and friends).
+extern fn star_alloc_stack(boundary: usize, frames: [*]usize, cap: usize, complete: *c_int) usize;
+
 noinline fn stackId() ?u32 {
     var buffer: [2 + sampler.max_frames]usize = undefined;
     // Outside the Roc call (the host building the input list) there is no
@@ -146,6 +148,14 @@ noinline fn stackId() ?u32 {
     if (!@atomicLoad(bool, &sampler.in_roc, .acquire)) {
         buffer[0] = 0;
         return intern(buffer[0..1]);
+    }
+    if (builtin.os.tag == .windows) {
+        var complete: c_int = 0;
+        const len = star_alloc_stack(capture.boundary_fp, &buffer, buffer.len, &complete);
+        if (complete == 0) totals.incomplete_stacks += 1;
+        if (len < 2) return null;
+        buffer[1] = 0;
+        return intern(buffer[1..len]);
     }
     const fp = @frameAddress();
     const result: capture.Walk = if (unwinder) |walker| tables: {

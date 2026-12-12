@@ -371,6 +371,36 @@ repository-owned platform glue covered by the project license; the
 native build, `show`/replay, fuzz, failure-artifact, and packaged-bundle
 smoke tests exercise them on Apple Silicon.
 
+=== Windows x64 (`x64mingw`)
+
+Windows x64 (`x64mingw`) builds locally with only the pinned Zig release from
+`scripts/native-deps.json` and Roc `0.1.0` — no Visual Studio, MSVC, or Windows
+SDK installation is required:
+
+[source,powershell]
+----
+powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
+----
+
+Pass `-HostOnly` to rebuild `host.lib` after editing `src/*.zig`, and
+`-Optimize Debug` for an unstripped debug host. The script builds
+`libfuzzer.lib` for `x86_64-windows-gnu`, extracts Zig's bundled open-source
+MinGW-w64 UCRT and LLVM C++/unwind/rt runtime inputs, generates validated pure
+COFF import stubs (`advapi32.lib`, `bcrypt.lib`, `kernel32.lib`, `ntdll.lib`,
+`psapi.lib`, `shell32.lib`, `user32.lib`, `ws2_32.lib`) from Zig's bundled
+MinGW-w64 `.def`/`.def.in` definitions via `zig dlltool`, archives `host.lib`
+(`src/main.zig`, `src/windows.c`, `src/sqlite/report_sqlite.c`), and writes
+`platform/targets/x64mingw/SHA256SUMS`.
+
+Current compatibility boundaries:
+
+* Published platform bundles include `x64musl`, `arm64mac`, and `x64mingw`,
+  cross-compiled from the same pinned Zig toolchain (`scripts/build_platform.roc`
+  and the `Linker inputs` workflow) with no Microsoft SDK or MSVC runtime.
+* Hardware performance counters are unavailable on Windows; `bench`, `profile`,
+  and `suite` record the explicit `no_pmu` caveat and measure wall time with
+  `QueryPerformanceCounter`.
+
 [#host-bindings]
 == Host bindings
 

@@ -49,7 +49,7 @@ cli_parser = Cli.assert_valid(
 			ref: Opt.str({ short: "", long: "ref", help: "Producer branch ref.", default: Value("") }),
 			base: Opt.str({ short: "", long: "base", help: "Commit to compare the recipe against, for recipe-changed.", default: Value("") }),
 			workflow: Opt.str({ short: "", long: "workflow", help: "Producer workflow identity.", default: Value("") }),
-			target: Opt.str({ short: "", long: "target", help: "Native target: arm64mac or x64musl.", default: Value("") }),
+			target: Opt.str({ short: "", long: "target", help: "Native target: arm64mac, x64mingw, or x64musl.", default: Value("") }),
 			cache: Opt.str({ short: "", long: "cache", help: "Verified download cache.", default: Value(".test-cache/native-libraries") }),
 		}.Cli,
 		{ name: "link-input-artifacts", version: "development", authors: [], description: "Repository release tooling.", text_style: Plain },

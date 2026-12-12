@@ -1,7 +1,16 @@
 //! Build quality_runner_fixture first, then run this executable with its path.
 //! Exercises the public CLI through real execs, crash signals and hard deadlines.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+
+const is_windows = builtin.os.tag == .windows;
+extern "c" fn _getpid() c_int;
+extern "kernel32" fn CreateHardLinkA([*:0]const u8, [*:0]const u8, ?*anyopaque) callconv(.winapi) c_int;
+
+fn getpid() c_int {
+    return if (is_windows) _getpid() else std.c.getpid();
+}
 
 const Suite = struct {
     allocator: Allocator,
@@ -117,7 +126,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 2) return error.ExpectedFixtureExecutablePath;
     const fixture = try std.Io.Dir.cwd().realPathFileAlloc(init.io, args[1], allocator);
     const cwd = try std.process.currentPathAlloc(init.io, allocator);
-    const root = try std.fmt.allocPrint(allocator, "{s}/.zig-cache/quality-runner-{d}", .{ cwd, std.c.getpid() });
+    const root = try std.fmt.allocPrint(allocator, "{s}/.zig-cache/quality-runner-{d}", .{ cwd, getpid() });
     try std.Io.Dir.createDirPath(.cwd(), init.io, root);
     defer std.Io.Dir.cwd().deleteTree(init.io, root) catch {};
     const suite = Suite{ .allocator = allocator, .io = init.io, .fixture = fixture, .root = root, .environ = init.environ_map };
@@ -453,7 +462,9 @@ pub fn main(init: std.process.Init) !void {
         try expectSchemaShape(try field(definitions, "goal"), goal);
         try expectSchemaShape(try field(definitions, "goalWitness"), try field(goal, "first"));
     }
-    try std.testing.expect(std.mem.endsWith(u8, (try field(far_witness, "input_path")).string, "goals-run/goals/goal-2.bin"));
+    const far_path = (try field(far_witness, "input_path")).string;
+    const far_norm = try std.mem.replaceOwned(u8, allocator, far_path, "\\", "/");
+    try std.testing.expect(std.mem.endsWith(u8, far_norm, "goals-run/goals/goal-2.bin"));
     // Exploration alone grades what exploration reached. A goal first reached
     // by an input the corpus already held is the corpus's, not the search's.
     try std.Io.Dir.cwd().createDirPath(init.io, try suite.path("goal-corpus"));
@@ -518,7 +529,11 @@ pub fn main(init: std.process.Init) !void {
     try suite.command(&.{ "minimize", "run/example-0.bin", "run/missing-parent/../example-0.bin", "--time=1" }, "", 2);
     const original_path = try allocator.dupeSentinel(u8, try suite.path("run/example-0.bin"), 0);
     const hardlink_path = try allocator.dupeSentinel(u8, try suite.path("input-alias.bin"), 0);
-    if (std.c.link(original_path.ptr, hardlink_path.ptr) != 0) return error.CannotCreateAliasFixture;
+    if (is_windows) {
+        if (CreateHardLinkA(hardlink_path.ptr, original_path.ptr, null) == 0) return error.CannotCreateAliasFixture;
+    } else {
+        if (std.c.link(original_path.ptr, hardlink_path.ptr) != 0) return error.CannotCreateAliasFixture;
+    }
     try suite.command(&.{ "minimize", "run/example-0.bin", "input-alias.bin", "--time=1" }, "", 2);
     try std.testing.expectEqualStrings("one", try suite.read("run/example-0.bin"));
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1", "--report-dir=reduce-report" }, "reduce-copy", 0);
@@ -526,15 +541,22 @@ pub fn main(init: std.process.Init) !void {
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1" }, "", 2);
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star/corpus/descendant", "--time=1" }, "", 2);
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star", "--time=1" }, "", 2);
-    const source_path = try allocator.dupeSentinel(u8, try suite.path(".roc-star/corpus"), 0);
-    const alias_path = try allocator.dupeSentinel(u8, try suite.path("corpus-alias"), 0);
-    if (std.c.symlink(source_path.ptr, alias_path.ptr) != 0) return error.CannotCreateAliasFixture;
-    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
+    if (!is_windows) {
+        const source_path = try allocator.dupeSentinel(u8, try suite.path(".roc-star/corpus"), 0);
+        const alias_path = try allocator.dupeSentinel(u8, try suite.path("corpus-alias"), 0);
+        if (std.c.symlink(source_path.ptr, alias_path.ptr) != 0) return error.CannotCreateAliasFixture;
+        try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
+    }
     std.debug.print("quality runner integration: all checks passed\n", .{});
 }
 
 fn expectContains(text: []const u8, expected: []const u8) !void {
     if (std.mem.indexOf(u8, text, expected) != null) return;
+    if (is_windows) {
+        const clean = std.mem.replaceOwned(u8, std.heap.page_allocator, text, "\r\n", "\n") catch text;
+        defer if (clean.ptr != text.ptr) std.heap.page_allocator.free(clean);
+        if (std.mem.indexOf(u8, clean, expected) != null) return;
+    }
     std.debug.print("expected output to contain:\n{s}\nbut it was:\n{s}\n", .{ expected, text });
     return error.MissingOutput;
 }

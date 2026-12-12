@@ -9,7 +9,8 @@ bound or measure how a function scales. Run the checks together with
 `Star.suite` to save results and failing inputs in a SQLite report.
 
 Use [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on
-Linux x86-64 with musl or Apple Silicon macOS 11 or later. Download and
+Linux x86-64 with musl, Apple Silicon macOS 11 or later, or Windows x64
+(`x64mingw`). Download and
 unpack the examples archive from [GitHub Releases](https://github.com/lukewilliamboswell/roc-star/releases).
 Each example names its platform bundle, which Roc downloads when you build it.
 

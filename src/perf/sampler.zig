@@ -15,6 +15,7 @@
 //! the timer starts; it takes no lock and allocates nothing.
 
 const std = @import("std");
+const native = @import("../native.zig");
 const builtin = @import("builtin");
 const capture = @import("capture.zig");
 const unwind = @import("unwind.zig");
@@ -192,6 +193,7 @@ pub fn install(gpa: std.mem.Allocator, max_samples: usize, requested_capture: Ca
     words = try gpa.alloc(usize, total_words);
     used = 0;
     stats = .{};
+    if (native.windows) return;
     main_thread = std.c.pthread_self();
     var action: std.c.Sigaction = .{
         .handler = .{ .sigaction = &handler },
@@ -290,7 +292,38 @@ fn ticker(_: ?*anyopaque) callconv(.c) ?*anyopaque {
     return null;
 }
 
+extern fn star_start_sampler(us: u32, callback: *const @TypeOf(windowsSample), inside: *const bool, boundary: *const usize) c_int;
+extern fn star_stop_sampler() void;
+
+fn windowsSample(pc: usize, depth: usize, frames: [*]const usize, len: usize, complete: c_int) callconv(.c) void {
+    stats.ticks += 1;
+    if (pc == 0) {
+        stats.outside += 1;
+        return;
+    }
+    if (used + tables_header_words + len > words.len) {
+        stats.dropped += 1;
+        return;
+    }
+    const slot = words[used..];
+    slot[0] = len | (if (complete != 0) header_complete else 0);
+    slot[1] = pc;
+    slot[2] = depth;
+    @memcpy(slot[tables_header_words..][0..len], frames[0..len]);
+    used += tables_header_words + len;
+    stats.frames += len;
+    if (complete == 0) stats.incomplete += 1;
+    stats.max_stack_bytes = @max(stats.max_stack_bytes, depth);
+    stats.max_depth = @max(stats.max_depth, len);
+    _ = @atomicRmw(u64, &stats.samples, .Add, 1, .monotonic);
+}
+
 pub fn start(interval_us: u32, requested: Mode) !void {
+    if (native.windows) {
+        if (requested != .ticker) return error.UnsupportedTimer;
+        if (star_start_sampler(interval_us, &windowsSample, &in_roc, &capture.boundary_fp) == 0) return error.CannotStartTicker;
+        return;
+    }
     mode = requested;
     @atomicStore(bool, &armed, true, .release);
     if (mode == .ticker) {
@@ -305,6 +338,7 @@ pub fn start(interval_us: u32, requested: Mode) !void {
 }
 
 pub fn stop() void {
+    if (native.windows) return star_stop_sampler();
     if (mode == .ticker) {
         @atomicStore(bool, &ticker_running, false, .release);
         _ = std.c.pthread_join(ticker_thread, null);

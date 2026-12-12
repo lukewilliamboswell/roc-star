@@ -78,6 +78,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       # Zig keys its cache by the content of every input, so a restored cache
       # can only supply what this build would have produced anyway.
@@ -88,8 +90,8 @@ jobs:
           key: zig-${{ runner.os }}-${{ hashFiles('Blueprint.lock', 'scripts/native-deps.json', 'scripts/build_platform.roc', 'src/**') }}
           restore-keys: zig-${{ runner.os }}-
 
-      - name: Build both targets' linker inputs and hosts from source
-        run: blueprint run build-platform -- --target x64musl --target arm64mac --libraries source
+      - name: Build all targets' linker inputs and hosts from source
+        run: blueprint run build-platform -- --target x64musl --target arm64mac --target x64mingw --libraries source
 
       # The build is byte-reproducible. While the lock is current, what this
       # tree builds must be what the lock holds; a difference means the recipe
@@ -139,6 +141,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Download the candidate bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -170,6 +174,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Create deterministic target archives, SBOM sidecars and canonical manifest
         run: >-

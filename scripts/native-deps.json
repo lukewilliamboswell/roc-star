@@ -1,7 +1,7 @@
 {
   "schema": 3,
   "repository": "lukewilliamboswell/roc-star",
-  "recipe_revision": 3,
+  "recipe_revision": 4,
   "zig_version": "0.17.1",
   "libfuzzer": {
     "version": "0.4.5",

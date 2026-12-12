@@ -25,6 +25,8 @@
 //!       log (the end of the child's output), output}
 
 const std = @import("std");
+const native = @import("../native.zig");
+const io = @import("profile_command.zig").io;
 const serve = @import("serve.zig");
 
 const Response = serve.Response;
@@ -268,6 +270,7 @@ fn later(_: *anyopaque, arena: std.mem.Allocator, _: u32) ?Response {
 // Running
 
 fn readFile(arena: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (native.windows) return std.Io.Dir.cwd().readFileAlloc(io(), path, arena, .unlimited);
     const z = try arena.dupeSentinel(u8, path, 0);
     const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY });
     if (fd < 0) return error.CannotOpen;
@@ -284,6 +287,10 @@ fn readFile(arena: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 fn exists(gpa: std.mem.Allocator, path: []const u8) bool {
+    if (native.windows) {
+        std.Io.Dir.cwd().access(io(), path, .{}) catch return false;
+        return true;
+    }
     const z = gpa.dupeSentinel(u8, path, 0) catch return false;
     defer gpa.free(z);
     return std.c.access(z.ptr, 0) == 0;
@@ -300,6 +307,7 @@ fn freshDir(s: *Server) ![]const u8 {
 }
 
 fn mkdirs(gpa: std.mem.Allocator, path: []const u8) void {
+    if (native.windows) return std.Io.Dir.cwd().createDirPath(io(), path) catch {};
     var i: usize = 1;
     while (i <= path.len) : (i += 1) {
         if (i < path.len and path[i] != '/') continue;
@@ -436,7 +444,7 @@ pub fn progress(comptime fmt: []const u8, args: anytype) void {
     if (!std.mem.eql(u8, std.mem.span(v), "3")) return;
     var buf: [512]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;
-    _ = std.c.write(3, line.ptr, line.len);
+    _ = native.write(if (native.windows) 1 else 3, line.ptr, line.len);
 }
 
 test "a run's last line of output" {

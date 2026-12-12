@@ -42,6 +42,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Use the compiler locked by Blueprint
         run: |

@@ -58,10 +58,17 @@ build_bundles! = |root, specs, output, compression, roc| {
 			# alone. No application can import it, so it is not released.
 			Path.delete!(Path.join(bundle_root, "solver.roc"))?
 
-			# Begin with the complete platform tree, then remove unselected targets.
-			for spec in Project.target_specs {
-				if !specs.any(|selected| selected.target == spec.target) {
-					Path.delete_all!(spec.target.dir(temporary))?
+			# Begin with the complete platform tree, then remove unselected targets
+			# and their declarations from the staged platform header.
+			for target in Project.all_known_targets {
+				if !specs.any(|selected| selected.target == target) {
+					target_dir = target.dir(temporary)
+					if Path.exists!(target_dir)? {
+						Path.delete_all!(target_dir)?
+					}
+					main_path = Path.join(bundle_root, "main.roc")
+					filtered = Str.split_on(Path.read_utf8!(main_path)?, "\n").keep_if(|line| !Script.starts_with(Script.trim(line), "${target.name()}:"))
+					Path.write_utf8!(main_path, Str.join_with(filtered, "\n"))?
 				}
 			}
 

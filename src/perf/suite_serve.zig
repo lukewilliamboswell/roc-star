@@ -481,7 +481,7 @@ const State = struct {
             if (try stmt.step() != .row) return error.BadProbe;
             break :blk stmt.column(0).integer;
         };
-        var temp = "/tmp/roc-star-probe-XXXXXX".*;
+        var temp = (if (@import("builtin").os.tag == .windows) "roc-star-probe-XXXXXX" else "/tmp/roc-star-probe-XXXXXX").*;
         const scratch = std.mem.span(mkdtemp(&temp) orelse return error.CannotCreateProbeDirectory);
         errdefer std.Io.Dir.cwd().deleteTree(profile_command.io(), scratch) catch {};
         const stored_scratch = try gpa.dupe(u8, scratch);
@@ -630,7 +630,9 @@ const State = struct {
         const deadline = serve.nowNs() + std.time.ns_per_s;
         while (self.probe_id != 0 and serve.nowNs() < deadline) {
             tick(ctx);
-            if (self.probe_id != 0) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+            if (self.probe_id != 0) {
+                if (@import("builtin").os.tag == .windows) @import("../native.zig").Sleep(10) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+            }
         }
     }
 };

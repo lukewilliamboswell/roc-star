@@ -12,10 +12,10 @@ import Script
 LinkInputs := [].{
 	Asset : { asset : Str, sha256 : Str, size : U64 }
 	Source : { repository : Str, sha : Str, ref : Str, workflow : Str, input_fingerprint : Str }
-	Targets : { arm64mac : Asset, x64musl : Asset }
+	Targets : { arm64mac : Asset, x64mingw : Asset, x64musl : Asset }
 	SidecarSubject : { target : Str, asset : Str, sha256 : Str }
 	SbomSidecar : { asset : Str, size : U64, sha256 : Str, format : Str, subject : SidecarSubject }
-	TargetSidecars : { arm64mac : List(SbomSidecar), x64musl : List(SbomSidecar) }
+	TargetSidecars : { arm64mac : List(SbomSidecar), x64mingw : List(SbomSidecar), x64musl : List(SbomSidecar) }
 	Sidecars : [Absent, Present(TargetSidecars)]
 	Manifest : { schema_version : U64, kind : Str, source : Source, assets : Targets, sbom_sidecars : Sidecars }
 	Lock : { schema_version : U64, kind : Str, repository : Str, release : Str, manifest : { asset : Str, sha256 : Str }, source : Source, artifacts : Targets, sbom_sidecars : Sidecars }
@@ -30,9 +30,17 @@ LinkInputs := [].{
 	sbom_manifest_limit = 1024 * 1024
 	files = |target| Project.library_names(target.spec())
 	asset : Targets, Project.Target -> Asset
-	asset = |artifacts, target| if (target.name() == "x64musl") artifacts.x64musl else artifacts.arm64mac
+	asset = |artifacts, target| match target {
+		X64Musl => artifacts.x64musl
+		Arm64Mac => artifacts.arm64mac
+		X64Mingw => artifacts.x64mingw
+	}
 	sidecars_for : TargetSidecars, Project.Target -> List(SbomSidecar)
-	sidecars_for = |sidecars, target| if (target.name() == "x64musl") sidecars.x64musl else sidecars.arm64mac
+	sidecars_for = |sidecars, target| match target {
+		X64Musl => sidecars.x64musl
+		Arm64Mac => sidecars.arm64mac
+		X64Mingw => sidecars.x64mingw
+	}
 
 	## What a routine pull request hashes to learn whether the locked release
 	## is still the right one. It is cheap, so no pull request rebuilds the
@@ -129,14 +137,15 @@ LinkInputs := [].{
 		fingerprint = LinkInputs.fingerprint!(root)?
 		actual_source = { ..source, input_fingerprint: fingerprint }
 		arm64mac = package_target!(root, output, Project.Target.Arm64Mac, actual_source)?
+		x64mingw = package_target!(root, output, Project.Target.X64Mingw, actual_source)?
 		x64musl = package_target!(root, output, Project.Target.X64Musl, actual_source)?
 		manifest : RawManifestV3
 		manifest = {
 			schema_version: 3,
 			kind: "link-inputs",
 			source: actual_source,
-			assets: { arm64mac: arm64mac.asset, x64musl: x64musl.asset },
-			sbom_sidecars: { arm64mac: arm64mac.sidecars, x64musl: x64musl.sidecars },
+			assets: { arm64mac: arm64mac.asset, x64mingw: x64mingw.asset, x64musl: x64musl.asset },
+			sbom_sidecars: { arm64mac: arm64mac.sidecars, x64mingw: x64mingw.sidecars, x64musl: x64musl.sidecars },
 		}
 		AutomationIO.json!(Path.join(output, "build-input-release.json"), manifest)
 	}
@@ -473,35 +482,35 @@ deterministic_uuid = |sha256| {
 
 member_info : Str, Str -> { description : Str, license : Str, purpose : Str, cdx_type : Str, version : Str }
 member_info = |name, subject_version| match name {
-	"libfuzzer.a" => {
+	"libfuzzer.a" | "libfuzzer.lib" => {
 		description: "LLVM libFuzzer from libfuzzer-sys",
 		license: "Apache-2.0 WITH LLVM-exception",
 		purpose: "library",
 		cdx_type: "library",
 		version: NativeDeps.current.libfuzzer.version,
 	}
-	"libc++.a" => {
+	"libc++.a" | "c++.lib" => {
 		description: "LLVM libc++ as bundled by Zig",
 		license: "Apache-2.0 WITH LLVM-exception",
 		purpose: "library",
 		cdx_type: "library",
 		version: NativeDeps.current.zig_version,
 	}
-	"libc++abi.a" => {
+	"libc++abi.a" | "c++abi.lib" => {
 		description: "LLVM libc++abi as bundled by Zig",
 		license: "Apache-2.0 WITH LLVM-exception",
 		purpose: "library",
 		cdx_type: "library",
 		version: NativeDeps.current.zig_version,
 	}
-	"libunwind.a" => {
+	"libunwind.a" | "unwind.lib" => {
 		description: "LLVM libunwind as bundled by Zig",
 		license: "Apache-2.0 WITH LLVM-exception",
 		purpose: "library",
 		cdx_type: "library",
 		version: NativeDeps.current.zig_version,
 	}
-	"libcompiler_rt.a" => {
+	"libcompiler_rt.a" | "compiler_rt.lib" => {
 		description: "Zig/LLVM compiler-rt runtime as bundled by Zig",
 		license: "Apache-2.0 WITH LLVM-exception",
 		purpose: "library",
@@ -522,9 +531,30 @@ member_info = |name, subject_version| match name {
 		cdx_type: "library",
 		version: NativeDeps.current.zig_version,
 	}
-	"libzigc.a" => {
+	"libzigc.a" | "zigc.lib" => {
 		description: "Zig C runtime library as bundled by Zig",
 		license: "MIT",
+		purpose: "library",
+		cdx_type: "library",
+		version: NativeDeps.current.zig_version,
+	}
+	"crt2.obj" | "libmingw32.lib" => {
+		description: "MinGW-w64 C runtime as bundled by Zig",
+		license: "ZPL-2.1",
+		purpose: "library",
+		cdx_type: "library",
+		version: NativeDeps.current.zig_version,
+	}
+	"advapi32.lib" | "bcrypt.lib" | "kernel32.lib" | "ntdll.lib" | "psapi.lib" | "shell32.lib" | "user32.lib" | "ws2_32.lib" => {
+		description: "Windows system DLL import stub generated from Zig MinGW-w64 definitions",
+		license: "ZPL-2.1",
+		purpose: "library",
+		cdx_type: "library",
+		version: NativeDeps.current.zig_version,
+	}
+	_ if Script.starts_with(name, "api-ms-win-crt-") => {
+		description: "MinGW-w64 UCRT DLL import stub generated from Zig definitions",
+		license: "ZPL-2.1",
 		purpose: "library",
 		cdx_type: "library",
 		version: NativeDeps.current.zig_version,
@@ -857,6 +887,7 @@ sample_source = {
 sample_artifacts : LinkInputs.Targets
 sample_artifacts = {
 	arm64mac: { asset: "link-inputs-arm64mac.tar", sha256: sample_hash("1"), size: 1024 },
+	x64mingw: { asset: "link-inputs-x64mingw.tar", sha256: sample_hash("7"), size: 3072 },
 	x64musl: { asset: "link-inputs-x64musl.tar", sha256: sample_hash("2"), size: 2048 },
 }
 
@@ -886,6 +917,7 @@ sample_lock_v1 = {
 sample_sidecars : LinkInputs.TargetSidecars
 sample_sidecars = {
 	arm64mac: sample_sidecars_for("arm64mac", "link-inputs-arm64mac.tar", sample_hash("1")),
+	x64mingw: sample_sidecars_for("x64mingw", "link-inputs-x64mingw.tar", sample_hash("7")),
 	x64musl: sample_sidecars_for("x64musl", "link-inputs-x64musl.tar", sample_hash("2")),
 }
 

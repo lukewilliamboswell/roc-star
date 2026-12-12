@@ -30,6 +30,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Build and run the pinned libFuzzer with AddressSanitizer
         run: |
@@ -50,6 +52,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Regenerate the bindings and compare them with the committed file
         env:
@@ -74,6 +78,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: formal
 
       - name: Use the compiler locked by Blueprint
         run: |
@@ -126,6 +132,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       # Without a base to compare with, as on a manual run, the answer is yes.
       - name: Ask whether the recipe changed
@@ -145,7 +153,7 @@ jobs:
 
       - name: Build every target's linker inputs from source
         if: steps.recipe.outputs.changed != 'false'
-        run: blueprint run build-platform -- --target x64musl --target arm64mac --libraries source --libraries-only
+        run: blueprint run build-platform -- --target x64musl --target arm64mac --target x64mingw --libraries source --libraries-only
 
       # Saved before the comparison, so a failing pull request does not also
       # rebuild from nothing on every push.
@@ -179,6 +187,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Restore the content-addressed linker-input download cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -195,8 +205,8 @@ jobs:
           key: zig-${{ runner.os }}-${{ hashFiles('Blueprint.lock', 'scripts/native-deps.json', 'scripts/build_platform.roc', 'src/**') }}
           restore-keys: zig-${{ runner.os }}-
 
-      - name: Build both hosts around the reviewed linker inputs
-        run: blueprint run build-platform -- --target x64musl --target arm64mac
+      - name: Build hosts around the reviewed linker inputs
+        run: blueprint run build-platform -- --target x64musl --target arm64mac --target x64mingw
 
       - name: Bundle the platform
         run: blueprint run bundle -- --output-dir .test-cache/ci-bundle
@@ -233,6 +243,8 @@ jobs:
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
 
       - name: Use the compiler locked by Blueprint
         run: |
@@ -248,6 +260,111 @@ jobs:
 
       - name: Run every target against the bundle
         run: blueprint run test-bundle -- .test-cache/ci-bundle/*.tar.zst
+
+  # Native Windows x64 validation (x64mingw: Zig + MinGW-w64 UCRT + dlltool
+  # DLL import stubs; requires no MSVC or Windows SDK installation).
+  windows-x64:
+    name: Windows x64 (x64mingw)
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout roc-star
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Zig and Roc toolchains for Windows x64
+        id: win-tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig
+            ${{ runner.temp }}/roc
+          key: win-tools-v1-roc-0.1.0-${{ hashFiles('scripts/native-deps.json') }}
+
+      - name: Install Zig from scripts/native-deps.json
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "zig"
+          $zigExe = Get-ChildItem $dest -Recurse -Filter zig.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$zigExe) {
+            $deps = Get-Content scripts/native-deps.json -Raw | ConvertFrom-Json
+            $ver = $deps.zig_version
+            $index = Invoke-RestMethod -Uri 'https://ziglang.org/download/index.json'
+            $entry = $index.$ver.'x86_64-windows'
+            if (!$entry) { throw "Zig $ver x86_64-windows entry not found" }
+            $zip = Join-Path $env:RUNNER_TEMP "zig-$ver.zip"
+            Invoke-WebRequest -Uri $entry.tarball -OutFile $zip
+            $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $entry.shasum.ToLowerInvariant()) { throw "Zig checksum mismatch: $actual" }
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $zigExe = Get-ChildItem $dest -Recurse -Filter zig.exe | Select-Object -First 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $zigExe.DirectoryName
+
+      - name: Install Roc 0.1.0 for Windows x64
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "roc"
+          $rocExe = Get-ChildItem $dest -Recurse -Filter roc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$rocExe) {
+            $release = gh api repos/roc-lang/roc/releases/tags/0.1.0 | ConvertFrom-Json
+            $asset = $release.assets | Where-Object { $_.name -match 'windows_x86_64.*\.zip$' } | Select-Object -First 1
+            if (!$asset) { throw 'Windows x64 asset not found in Roc 0.1.0 release' }
+            $zip = Join-Path $env:RUNNER_TEMP $asset.name
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
+            if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
+              $want = $asset.digest.Substring(7).ToLowerInvariant()
+              $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($got -ne $want) { throw "Roc checksum mismatch: $got != $want" }
+            }
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $rocExe = Get-ChildItem $dest -Recurse -Filter roc.exe | Select-Object -First 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $rocExe.DirectoryName
+
+      - name: Build Windows x64 host, runtime, and DLL import stubs
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+
+      - name: Run native Zig unit and supervisor lifecycle tests
+        shell: pwsh
+        run: |
+          zig test -target x86_64-windows-gnu src/allocation_bookkeeping.zig -lc
+          zig test -target x86_64-windows-gnu src/observation.zig
+          zig test -target x86_64-windows-gnu src/goals.zig
+          zig test -target x86_64-windows-gnu src/quality_runner.zig out/windows/host-obj/windows.o -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
+          zig test -target x86_64-windows-gnu src/perf_tests.zig out/windows/host-obj/windows.o out/windows/host-obj/report_sqlite.o -Isrc/sqlite -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
+          New-Item -ItemType Directory -Force out/ci | Out-Null
+          zig build-exe -target x86_64-windows-gnu -OReleaseSafe "-femit-bin=out/ci/quality-runner-fixture.exe" --dep quality_runner "-Mroot=tests/native/quality_runner_fixture.zig" "-Mquality_runner=src/quality_runner.zig" out/windows/host-obj/windows.o -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
+          zig build-exe -target x86_64-windows-gnu -OReleaseSafe "-femit-bin=out/ci/quality-runner-integration.exe" --dep quality_runner "-Mroot=tests/native/quality_runner_integration.zig" "-Mquality_runner=src/quality_runner.zig" out/windows/host-obj/windows.o -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
+          ./out/ci/quality-runner-integration.exe out/ci/quality-runner-fixture.exe
+
+      - name: Run platform, model, and solver expect tests
+        shell: pwsh
+        run: |
+          roc check platform/main.roc
+          roc test platform/main.roc
+          roc test tests/model/main.roc
+          roc test tests/solve/main.roc
+          roc test tests/solve/proofs/main.roc
+          roc test tests/solve/validate/main.roc
+
+      - name: Build and run representative Windows targets
+        shell: pwsh
+        run: |
+          roc build --fuzz --output=out/ci/list.exe examples/listConcatLength.roc
+          ./out/ci/list.exe check
+          ./out/ci/list.exe run --time=1 --report-dir=out/ci/list_rep
+          roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc
+          $uDir = "out/ci/path with spaces/café_日本語"
+          New-Item -ItemType Directory -Force $uDir | Out-Null
+          ./out/ci/goals.exe check "--report-dir=$uDir/rep"
+          roc build --opt=speed --output=out/ci/suite.exe tests/targets/fixtures/suiteVerification.roc
+          ./out/ci/suite.exe suite "--db=$uDir/suite.sqlite" --certify
 
   required:
     name: CI required
