@@ -328,15 +328,15 @@ build_windows_import_stubs! = |zig, directory, work| {
 		def_out = Path.join(stub_work, "${dll}.def")
 		def_in = Path.join(common, "${dll}.def.in")
 		def_plain = Path.join(common, "${dll}.def")
-		if Path.is_file!(def_in)? {
+		raw_def = if Path.is_file!(def_in)? {
 			zig.run!(["cc", "-target", "x86_64-windows-gnu", "-E", "-P", "-w", "-xc", "-D__x86_64__", "-I", Path.to_os_str(def_include), Path.to_os_str(def_in), "-o", Path.to_os_str(def_out)])?
+			Path.read_utf8!(def_out)?
 		} else if Path.is_file!(def_plain)? {
-			Path.copy!(def_plain, def_out)?
+			Path.read_utf8!(def_plain)?
 		} else {
 			return Err(MissingMinGwDefinition(dll))
 		}
-		cleaned = strip_stdcall_suffixes(Path.read_utf8!(def_out)?)
-		Path.write_utf8!(def_out, cleaned)?
+		Path.write_utf8!(def_out, strip_stdcall_suffixes(raw_def))?
 		lib_out = Path.join(directory, "${dll}.lib")
 		if Path.exists!(lib_out)? {
 			Path.delete!(lib_out)?
