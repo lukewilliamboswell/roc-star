@@ -38,6 +38,15 @@
       "skip_fuzz": false
     },
     {
+      "name": "listAliasing",
+      "path": "tests/targets/builtins/listAliasing.roc",
+      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
+      "libfuzzer_seed": 2255,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
       "name": "listConcat",
       "path": "tests/targets/builtins/listConcat.roc",
       "seed_hex": "000102030405060708090a0b0c0d0e0f",
