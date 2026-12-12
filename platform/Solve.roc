@@ -138,7 +138,7 @@ Solve := [].{
 		## Preserve the integer expression and its width when deriving the shape
 		## of a symbolic state or event.
 		encoder_for : SymbolicShape.Format -> (Uint, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
-		encoder_for = |_| |Uint.(term), out| Ok(out.append(Word(term)))
+		encoder_for = |_| |Uint.(term), out| Ok(out.append(SymbolicShape.word(term)))
 
 		## Compile-time checked DSL literal for a `Uint`.
 		from_quote : Str -> Try(Uint, [BadQuotedBytes(Str)])
@@ -503,7 +503,7 @@ Solve := [].{
 		## Preserve a Boolean expression when deriving the shape of a symbolic
 		## state or event.
 		encoder_for : SymbolicShape.Format -> (Claim, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
-		encoder_for = |_| |Claim.(term), out| Ok(out.append(Bit(term)))
+		encoder_for = |_| |Claim.(term), out| Ok(out.append(SymbolicShape.bit(term)))
 
 		## Compile-time checked DSL literal for a `Claim`.
 		from_quote : Str -> Try(Claim, [BadQuotedBytes(Str)])
@@ -699,6 +699,15 @@ Solve := [].{
 	## fields are written, which is the order `find_near` and `evaluate` take
 	## values in.
 	Vars(v) :: (Source -> { value : v, source : Source })
+
+	## Type-only name for the platform's symbolic structural codec marker. Roc
+	## resolves this through `encoder_for : _` derivation; applications need no
+	## codec value.
+	SymbolicFormat : SymbolicShape.Format
+
+	## Type-only name for an encoded symbolic shape token. Normal types opt in
+	## with `encoder_for : _` rather than constructing tokens directly.
+	SymbolicToken : SymbolicShape.Token
 
 	## Structural symbolic records, tuples, lists and tagged payloads.
 	## Nominal wrappers must opt into structural derivation with `encoder_for : _`.
@@ -1377,10 +1386,10 @@ Solve := [].{
 				t
 			},
 		)
-		Claim.(claim_term) = claim(declared.value)
+		Claim.(target_term) = claim(declared.value)
 		all_indices = range_u64(0, hypotheses.len())
 
-		q_proof = Engine.compile_selector_query(user_decls, hyp_terms, |premise| Implies(premise, claim_term))?
+		q_proof = Engine.compile_selector_query(user_decls, hyp_terms, |premise| Implies(premise, target_term))?
 		sess_p0 = Engine.start_session(q_proof.compiled, Failing, [])?
 		all_on = selector_flags(q_proof.selector_ids, all_indices)
 		(sess_p1, ans1, _) = Engine.run_session(sess_p0, { proposed: [], assumed: [], flags: all_on, budget })?
