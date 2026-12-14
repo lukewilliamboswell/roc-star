@@ -1,0 +1,10 @@
+{"recording":{"version":1,"records":21,"lost":1,"ended":1,"meta":{"app":"cart-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
+{"seq":2,"payload":"{\"Add\":{\"item\":\"cup\",\"cents\":500}}"}
+{"seq":3,"payload":"{\"Add\":{\"item\":\"tea\",\"cents\":300}}"}
+{"seq":4,"payload":"{\"Add\":{\"item\":\"pot\",\"cents\":900}}"}
+{"seq":7,"payload":"{\"Remove\":\"pot\"}"}
+{"seq":10,"payload":"\"Checkout\""}
+{"seq":11,"payload":"\"Ship\""}
+{"seq":14,"payload":"{\"Pay\":300}"}
+{"seq":17,"payload":"{\"Pay\":500}"}
+{"seq":20,"payload":"\"Ship\""}

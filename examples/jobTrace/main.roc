@@ -4,20 +4,23 @@ app [target] { star: platform "../../platform/main.roc" }
 #
 #     roc test main.roc
 #     roc build --fuzz main.roc --output=jobs
-#     ./jobs replay recordings/accepted.jsonl
-#     ./jobs show recordings/violated.jsonl
+#     ./jobs validate capture.sqlite --query-file=queries/jobs.sql
+#     ./jobs replay recordings/accepted.recording
+#     ./jobs show recordings/violated.recording
 #
 # `queries/jobs.sql` selects a recording's rows, and each file under
-# `recordings/` holds the rows of one run as JSON lines.
+# `recordings/` is one run as `validate` saved it. `show` prints one.
 
 import star.Fuzz
 import star.Model
-import "recordings/accepted.jsonl" as accepted : List(U8)
-import "recordings/violated.jsonl" as violated : List(U8)
-import "recordings/refused.jsonl" as refused : List(U8)
-import "recordings/truncated.jsonl" as truncated : List(U8)
-import "recordings/cut.jsonl" as cut : List(U8)
-import "recordings/lost-record.jsonl" as lost_record : List(U8)
+import "recordings/accepted.recording" as accepted : List(U8)
+import "recordings/violated.recording" as violated : List(U8)
+import "recordings/refused.recording" as refused : List(U8)
+import "recordings/truncated.recording" as truncated : List(U8)
+import "recordings/lost-record.recording" as lost_record : List(U8)
+import "recordings/errors-level.recording" as errors_level : List(U8)
+import "recordings/cut.recording" as cut : List(U8)
+import "recordings/no-header.recording" as no_header : List(U8)
 
 ## What the host records of a job: it is requested, a worker starts it, it
 ## completes with an answer or a failure, and the result is delivered to the
@@ -121,77 +124,80 @@ machine = {
 expect Model.check(machine, { depth: 20 }) == { verdict: Holds(Exhausted), states: 34, depth: 9 }
 
 ## The columns `queries/jobs.sql` selects. `id` is NULL on the end record
-## and `outcome` on every record but `job.completed`. `lost` counts the
-## records missing from the whole recording.
-Row : { seq : U64, name : Str, id : Try(U64, [Null]), outcome : Try(Str, [Null]), lost : U64 }
+## and `outcome` on every record but `job.completed`.
+Row : { seq : U64, name : Str, id : Try(U64, [Null]), outcome : Try(Str, [Null]) }
 
-## A recording's rows as events. The query has left out the records that are
-## not the host's job records, so the sequence numbers have gaps and `lost`
-## says whether the recording is whole.
-decode : List(U8) -> Try(List(Event), Str)
-decode = |bytes| {
-	rows : List(Row)
-	rows = Model.json_lines(bytes)?
-	Model.none_lost(rows, |row| row.lost)?
-	rows.map_try(
-		|row| match (row.name, row.id, row.outcome) {
-			("job.requested", Ok(id), _) => Ok(Requested(id))
-			("job.started", Ok(id), _) => Ok(Started(id))
-			("job.completed", Ok(id), Ok("ok")) => Ok(Completed(id, Answered))
-			("job.completed", Ok(id), Ok("error")) => Ok(Completed(id, Failed))
-			("job.delivered", Ok(id), _) => Ok(Delivered(id))
-			("run.end", _, _) => Ok(Ended)
-			_ => Err("row ${row.seq.to_str()}: not a job record this build knows: ${Str.inspect(row)}")
-		},
-	)
-}
+## A recording's rows as events. A row this build does not know is an
+## error, and never skipped.
+decode : { meta : Dict(Str, Str), rows : List(Row) } -> Try(List(Event), Str)
+decode = |{ meta: _, rows }| Model.map_rows(
+	rows,
+	|row| match (row.name, row.id, row.outcome) {
+		("job.requested", Ok(id), _) => Ok(Requested(id))
+		("job.started", Ok(id), _) => Ok(Started(id))
+		("job.completed", Ok(id), Ok("ok")) => Ok(Completed(id, Answered))
+		("job.completed", Ok(id), Ok("error")) => Ok(Completed(id, Failed))
+		("job.delivered", Ok(id), _) => Ok(Delivered(id))
+		("run.end", _, _) => Ok(Ended)
+		_ => Err("not a job record this build knows: ${Str.inspect(row)}")
+	},
+)
 
-## `allows` is `advance` without the state: the reason a refusal gives is
-## the one `advance` gave. `finished` requires the end record.
-checks = {
+expect decode({ meta: Dict.empty(), rows: [{ seq: 3, name: "job.requested", id: Ok(1), outcome: Err(Null) }] }) == Ok([Requested(1)])
+expect decode({ meta: Dict.empty(), rows: [{ seq: 8, name: "job.completed", id: Ok(1), outcome: Ok("late") }] }) == Err("row 1: not a job record this build knows: { id: Ok(1), name: \"job.completed\", outcome: Ok(\"late\"), seq: 8 }")
+
+## What a recording is checked with. The host records a job's life at its
+## `default` and `debug` levels and not at `errors`, so the machine needs
+## one of the first two: a recording made at `errors` holds no job at all,
+## and would otherwise be a run that breaks no rule. `allows` is `advance`
+## without the state, so the reason a refusal gives is the one `advance`
+## gave. `finished` requires the end record.
+config : Model.TraceTarget(State, Event, Row)
+config = {
+	name: "job lifecycle",
+	machine,
+	needs: [("detail", ["default", "debug"])],
+	decode,
 	allows: |state, event| advance(state, event).map_ok(|_| {}),
 	finished: |state| state.ended,
+	examples: [Fuzz.saved({ name: "a run of two jobs", revision: "1", bytes: accepted })],
 }
 
 ## A short run pinned as events.
-expect Model.check_trace(machine, checks, [Requested(1), Started(1), Completed(1, Answered), Delivered(1), Ended]).is_accepted()
+expect Model.check_trace(machine, { allows: config.allows, finished: config.finished }, [Requested(1), Started(1), Completed(1, Answered), Delivered(1), Ended]).is_accepted()
 
 ## The recordings beside this file, pinned as they are.
-verdict : List(U8) -> Try(Model.TraceVerdict(State, Event), Str)
-verdict = |bytes| Ok(Model.check_trace(machine, checks, decode(bytes)?))
+expect Model.check_recording(config, accepted) == Accepted({ state: { open: [], newest: 2, ended: Bool.True }, reached: Model.goals(machine), unreached: [] })
 
-expect verdict(accepted) == Ok(Accepted({ state: { open: [], newest: 2, ended: Bool.True }, reached: Model.goals(machine), unreached: [] }))
+expect Model.check_recording(config, violated) == Violated({
+	rule: "at most two jobs run at once",
+	at: 5,
+	event: Started(3),
+	before: { open: [{ id: 1, phase: Running }, { id: 2, phase: Running }, { id: 3, phase: Asked }], newest: 3, ended: Bool.False },
+	after: { open: [{ id: 1, phase: Running }, { id: 2, phase: Running }, { id: 3, phase: Running }], newest: 3, ended: Bool.False },
+})
 
-expect verdict(violated) == Ok(
-	Violated({
-		rule: "at most two jobs run at once",
-		at: 5,
-		event: Started(3),
-		before: { open: [{ id: 1, phase: Running }, { id: 2, phase: Running }, { id: 3, phase: Asked }], newest: 3, ended: Bool.False },
-		after: { open: [{ id: 1, phase: Running }, { id: 2, phase: Running }, { id: 3, phase: Running }], newest: 3, ended: Bool.False },
-	}),
-)
+expect Model.check_recording(config, refused) == Refused({ at: 2, event: Delivered(1), state: { open: [{ id: 1, phase: Running }], newest: 1, ended: Bool.False }, why: "a job is delivered after it completes: job 1 is running" })
 
-expect verdict(refused) == Ok(Refused({ at: 2, event: Delivered(1), state: { open: [{ id: 1, phase: Running }], newest: 1, ended: Bool.False }, why: "a job is delivered after it completes: job 1 is running" }))
+## A run that crashed before its last records has no end, and a run whose
+## recorder dropped a record is not whole. The second lost a record the
+## query does not select: its rows are those of `accepted`, and the machine
+## is not asked.
+expect Model.check_recording(config, truncated) == Incomplete({ lost: 0, ended: Bool.False })
 
-expect verdict(truncated) == Ok(Unfinished({ state: { open: [{ id: 2, phase: Done(Failed) }], newest: 2, ended: Bool.False } }))
+expect Model.check_recording(config, lost_record) == Incomplete({ lost: 1, ended: Bool.True })
 
-## A file cut inside a line is not a recording. Nor is one that lost a
-## record, even a record the query does not select: every job record is
-## there, and the run would otherwise be accepted.
-expect verdict(cut) == Err("line 7: unterminated string: {\"seq\":10,\"name\":\"job.comp")
+## A run recorded at the `errors` level holds the end record and no job.
+## Without `needs` the machine would accept it.
+expect Model.check_recording(config, errors_level) == Unreadable("the recording's detail is \"errors\", and this machine needs \"default\" or \"debug\"")
 
-expect verdict(lost_record) == Err("the recording lost 1 record")
+expect Model.check_recording({ ..config, needs: [] }, errors_level).is_accepted()
 
-## Rows the decoder does not know are errors, and never skipped.
-expect decode("{\"seq\":1,\"name\":\"job.completed\",\"id\":1,\"outcome\":\"late\",\"lost\":0}".to_utf8()) == Err("row 1: not a job record this build knows: { id: Ok(1), lost: 0, name: \"job.completed\", outcome: Ok(\"late\"), seq: 1 }")
+## A file cut inside a row is not a recording, and nor are rows saved
+## without what `validate` states ahead of them.
+expect Model.check_recording(config, cut) == Unreadable("row 9: not a whole row, so the file was cut or damaged after it was saved")
+
+expect !Model.check_recording(config, no_header).is_accepted()
 
 ## `TARGET check` runs the accepted recording, and grades the goals over it.
-target = Model.trace_target({
-	name: "job lifecycle",
-	machine,
-	decode,
-	allows: checks.allows,
-	finished: checks.finished,
-	examples: [Fuzz.saved({ name: "a run of two jobs", revision: "1", bytes: accepted })],
-})
+target = Model.trace_target(config)

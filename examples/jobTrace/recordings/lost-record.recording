@@ -1,0 +1,10 @@
+{"recording":{"version":1,"records":11,"lost":1,"ended":1,"meta":{"app":"jobs-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
+{"seq":3,"name":"job.requested","id":1,"outcome":null}
+{"seq":5,"name":"job.started","id":1,"outcome":null}
+{"seq":6,"name":"job.requested","id":2,"outcome":null}
+{"seq":7,"name":"job.started","id":2,"outcome":null}
+{"seq":8,"name":"job.completed","id":1,"outcome":"ok"}
+{"seq":9,"name":"job.delivered","id":1,"outcome":null}
+{"seq":10,"name":"job.completed","id":2,"outcome":"error"}
+{"seq":11,"name":"job.delivered","id":2,"outcome":null}
+{"seq":12,"name":"run.end","id":null,"outcome":null}

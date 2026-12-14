@@ -39,33 +39,45 @@ expect Model.allows_enabled(counter)(0, Down) == Err("not among the events enabl
 ## One row of a counter's recorded run.
 Op : { seq : U64, op : Str }
 
-## A recording's header line. `meta` is the text between the braces.
-header : { records : Str, lost : U64, ended : U64, meta : Str } -> Str
-header = |{ records, lost, ended, meta }| "{\"recording\":{\"version\":1,\"records\":${records},\"lost\":${lost.to_str()},\"ended\":${ended.to_str()},\"meta\":{${meta}}}}\n"
+## What a recording states of itself, ahead of its rows.
+Stated : { version : U64, records : Try(U64, [Null]), lost : U64, ended : U64, meta : Dict(Str, Str) }
 
-## The header of a whole run recorded at the default settings.
-whole : Str
-whole = header({ records: "9", lost: 0, ended: 1, meta: "\"detail\":\"default\",\"payloads\":\"full\"" })
+## What a whole run recorded at the default settings states.
+whole : Stated
+whole = { version: 1, records: Ok(9), lost: 0, ended: 1, meta: Dict.from_list([("detail", "default"), ("payloads", "full")]) }
 
-## A counter's recording: `head`, then one row for each op.
-recording_under : Str, List(Str) -> List(U8)
-recording_under = |head, ops| {
-	var $lines = [head]
-	for op in ops {
-		$lines = $lines.append("{\"seq\":${$lines.len().to_str()},\"op\":\"${op}\"}\n")
-	}
-	Str.join_with($lines, "").to_utf8()
-}
+## A recording as `TARGET validate` saves one: a line that says what it
+## states, then a line for each row. The tests write the lines here; a suite
+## never needs to.
+saved : Stated, List(row) -> List(U8)
+	where [row.Json.Encodable([])]
+saved = |stated, rows| stating({ recording: stated }).concat(bare(rows))
 
+## A line that holds one value.
+stating : a -> List(U8)
+	where [a.Json.Encodable([])]
+stating = |value| "${Json.to_str(value)}\n".to_utf8()
+
+## The rows alone, with nothing stated ahead of them.
+bare : List(row) -> List(U8)
+	where [row.Json.Encodable([])]
+bare = |rows| rows.fold([], |bytes, row| bytes.concat(stating(row)))
+
+## A counter's rows: one for each op, numbered from 1.
+ops : List(Str) -> List(Op)
+ops = |names| names.fold([], |rows, op| rows.append({ seq: rows.len() + 1, op }))
+
+## A counter's whole recording.
 recording : List(Str) -> List(U8)
-recording = |ops| recording_under(whole, ops)
+recording = |names| saved(whole, ops(names))
 
 decode : { meta : Dict(Str, Str), rows : List(Op) } -> Try(List([Up, Down]), Str)
-decode = |{ meta: _, rows }| rows.map_try(
+decode = |{ meta: _, rows }| Model.map_rows(
+	rows,
 	|row| match row.op {
 		"up" => Ok(Up)
 		"down" => Ok(Down)
-		other => Err("row ${row.seq.to_str()}: unknown op ${other}")
+		other => Err("unknown op ${other}")
 	},
 )
 
@@ -76,15 +88,7 @@ refused : List(U8)
 refused = recording(["up", "down", "down"])
 
 expect Model.check_recording(config, refused) == Refused({ at: 2, event: Down, state: 0, why: "not among the events enabled here" })
-
-Action : [Add({ item : Str }), Checkout]
-
-action : Str -> Try(Action, Str)
-action = |payload| Model.json_text(payload)
-
-expect action("{\"Add\":{\"item\":\"tea\"}}") == Ok(Add({ item: "tea" }))
-expect action("\"Checkout\"") == Ok(Checkout)
-expect action("{\"Discount\":50}") == Err("Invalid JSON (Discount: number): {\"Discount\":50}")
+expect decode({ meta: Dict.empty(), rows: ops(["up", "down", "left"]) }) == Err("row 3: unknown op left")
 
 # ---------------------------------------------------------------------------
 # What a recorded run is checked against
@@ -202,7 +206,7 @@ told = |found| match found {
 	Unreadable(problem) => "unreadable: ${problem}"
 }
 
-expect told(Model.check_recording(config, recording_under(header({ records: "9", lost: 2, ended: 1, meta: "" }), ["up", "down"]))) == "incomplete: lost 2, ended True"
+expect told(Model.check_recording(config, saved({ ..whole, lost: 2 }, ops(["up", "down"])))) == "incomplete: lost 2, ended True"
 expect told(Model.check_recording(config, recording(["up", "left"]))) == "unreadable: row 2: unknown op left"
 expect told(Model.check_trace(loose, anything, [Up, Up, Up])) == "accepted, 2 goals reached"
 expect told(Model.check_trace(loose, anything, [Down])) == "event 0 broke a step moves by one"
@@ -230,17 +234,21 @@ expect Model.check_recording(config, recording(["up", "up"])) == Unfinished({ st
 expect Model.check_recording({ ..config, machine: jumpy, allows: anything.allows }, recording(["up"])) == Violated({ rule: "never above three", at: 0, event: Up, before: 0, after: 4 })
 expect Model.check_recording({ ..config, machine: high, allows: anything.allows }, recording(["down"])) == ViolatedAtStart({ rule: "never above three", state: 7 })
 
-# The number of records the header counts need not be known.
-expect Model.check_recording(config, recording_under(header({ records: "null", lost: 0, ended: 1, meta: "" }), ["up", "down"])).is_accepted()
+# The number of records the source holds need not be known.
+expect Model.check_recording(config, saved({ ..whole, records: Err(Null) }, ops(["up", "down"]))).is_accepted()
+
+# `map_rows` numbers the rows from 1, and gives every row's event in order.
+expect Model.map_rows(["a", "b"], |name| Ok(name.concat("!"))) == Ok(["a!", "b!"])
+expect Model.map_rows(["a", "b", "c"], |name| if (name == "a") Ok(name) else Err("not a: ${name}")) == Err("row 2: not a: b")
+expect Model.map_rows([], |name| if (name == "a") Ok(name) else Err("never asked")) == Ok([])
 
 # ---------------------------------------------------------------------------
 # A recording that is not the whole run is never given to the machine
 # ---------------------------------------------------------------------------
 
-## The same recording under another header: one the counter accepts when
-## the header says it is whole.
+## A recording the counter accepts when it is whole, stating this instead.
 under : { lost : U64, ended : U64 } -> List(U8)
-under = |{ lost, ended }| recording_under(header({ records: "9", lost, ended, meta: "" }), ["up", "down"])
+under = |{ lost, ended }| saved({ ..whole, lost, ended }, ops(["up", "down"]))
 
 expect Model.check_recording(config, under({ lost: 0, ended: 1 })).is_accepted()
 expect Model.check_recording(config, under({ lost: 3, ended: 1 })) == Incomplete({ lost: 3, ended: Bool.True })
@@ -251,9 +259,10 @@ expect !Model.check_recording(config, under({ lost: 1, ended: 1 })).is_accepted(
 # `ended` is 0 or 1, and no other number is taken for either.
 expect Model.check_recording(config, under({ lost: 0, ended: 2 })) == Unreadable("the recording's header gives ended as 2, which is neither 0 nor 1")
 
-# An incomplete recording is told as that whatever its rows hold, and
+# An incomplete recording is told as that whatever follows its header, and
 # whatever the machine needs: the rows are not read.
-expect Model.check_recording(config, "${header({ records: "9", lost: 1, ended: 1, meta: "" })}not a row\n".to_utf8()) == Incomplete({ lost: 1, ended: Bool.True })
+expect Model.check_recording(config, saved({ ..whole, lost: 1 }, ["not", "rows"])) == Incomplete({ lost: 1, ended: Bool.True })
+expect Model.check_recording(config, under({ lost: 1, ended: 1 }).append(0xFF)) == Incomplete({ lost: 1, ended: Bool.True })
 expect Model.check_recording({ ..config, needs: [("detail", ["debug"])] }, under({ lost: 0, ended: 0 })) == Incomplete({ lost: 0, ended: Bool.False })
 
 # ---------------------------------------------------------------------------
@@ -262,73 +271,86 @@ expect Model.check_recording({ ..config, needs: [("detail", ["debug"])] }, under
 
 ## What every recording without a header is told.
 advice : Str
-advice = "`TARGET validate` writes that line when it saves a recording, from the `trace_integrity` view of the database it reads, so save the recording again with it"
+advice = "`TARGET validate` writes that when it saves a recording, from the `trace_integrity` view of the database it reads, so save the recording again with it"
 
-# Rows alone, which the counter would accept, are not a recording.
-expect Model.check_recording(config, "{\"seq\":1,\"op\":\"up\"}\n{\"seq\":2,\"op\":\"down\"}\n".to_utf8()) == Unreadable("the recording does not state its integrity: line 1 is not a recording's header (Missing field: recording). ${advice}: {\"seq\":1,\"op\":\"up\"}")
-expect Model.check_recording(config, []) == Unreadable("the recording does not state its integrity: the file is empty. A recording's first line is its header, and ${advice}")
-expect Model.check_recording(config, "\n \n".to_utf8()) == Unreadable("the recording does not state its integrity: the file is empty. A recording's first line is its header, and ${advice}")
-expect Model.check_recording(config, "not json\n".to_utf8()) == Unreadable("the recording does not state its integrity: line 1 is not a recording's header (Invalid JSON). ${advice}: not json")
+headless : Model.TraceVerdict(U64, [Up, Down])
+headless = Unreadable("the recording does not state its integrity: it does not begin with a recording's header. ${advice}")
 
-# A header that leaves out a part states nothing, and a header after the
-# first row is not one.
-expect Model.check_recording(config, "{\"recording\":{\"version\":1,\"records\":9,\"ended\":1,\"meta\":{}}}\n{\"seq\":1,\"op\":\"up\"}\n".to_utf8()) == Unreadable("the recording does not state its integrity: line 1 is not a recording's header (Missing field: lost). ${advice}: {\"recording\":{\"version\":1,\"records\":9,\"ended\":1,\"meta\":{}}}")
-expect Model.check_recording(config, "{\"recording\":{\"version\":1,\"records\":9,\"lost\":0,\"ended\":true,\"meta\":{}}}\n".to_utf8()) == Unreadable("the recording does not state its integrity: line 1 is not a recording's header (Invalid JSON (recording: object)). ${advice}: {\"recording\":{\"version\":1,\"records\":9,\"lost\":0,\"ended\":true,\"meta\":{}}}")
-expect Model.check_recording(config, "{\"seq\":1,\"op\":\"up\"}\n${whole}{\"seq\":2,\"op\":\"down\"}\n".to_utf8()) == Unreadable("the recording does not state its integrity: line 1 is not a recording's header (Missing field: recording). ${advice}: {\"seq\":1,\"op\":\"up\"}")
+# Rows alone, which the counter would accept, are not a recording. Nor are
+# bytes that are no recording.
+expect Model.check_recording(config, bare(ops(["up", "down"]))) == headless
+expect Model.check_recording(config, "seq,op\n1,up\n2,down\n".to_utf8()) == headless
+expect Model.check_recording(config, [0xFF, 0x00, 0x13]) == headless
+expect Model.check_recording(config, []) == Unreadable("the recording does not state its integrity: the file is empty. ${advice}")
+
+# A header that leaves out a part states nothing, and what follows the rows
+# is not a header.
+expect Model.check_recording(config, stating({ recording: { version: 1.U64, records: 9.U64, ended: 1.U64, meta: whole.meta } }).concat(bare(ops(["up", "down"])))) == headless
+expect Model.check_recording(config, stating({ recording: { version: 1.U64, records: 9.U64, lost: 0.U64, ended: "yes", meta: whole.meta } }).concat(bare(ops(["up", "down"])))) == headless
+expect Model.check_recording(config, bare(ops(["up", "down"])).concat(stating({ recording: whole }))) == headless
 
 # Two recordings joined into one file are not one recording.
-expect Model.check_recording(config, "${whole}{\"seq\":1,\"op\":\"up\"}\n${whole}{\"seq\":2,\"op\":\"down\"}\n".to_utf8()) == Unreadable("line 3: a second header line, and one file holds one recording: {\"recording\":{\"version\":1,\"records\":9,\"lost\":0,\"ended\":1,\"meta\":{\"detail\":\"default\",\"payloads\":\"full\"}}}")
+expect Model.check_recording(config, recording(["up"]).concat(recording(["down"]))) == Unreadable("row 2: a second header, so the file holds more than one recording")
 
 # A header of a version this platform does not know is not guessed at.
-expect Model.check_recording(config, "{\"recording\":{\"version\":2,\"records\":9,\"lost\":0,\"ended\":1,\"meta\":{}}}\n{\"seq\":1,\"op\":\"up\"}\n".to_utf8()) == Unreadable("the recording's header has version 2, and this platform reads version 1")
-
-# Blank lines before the header are skipped and still counted.
-expect Model.check_recording(config, "\n${whole}{\"seq\":1,\"op\":\"up\"}\n{\"seq\":2,\"op\":\"down\"}\n".to_utf8()).is_accepted()
-expect Model.check_recording(config, "\n{\"seq\":1,\"op\":\"up\"}\n".to_utf8()) == Unreadable("the recording does not state its integrity: line 2 is not a recording's header (Missing field: recording). ${advice}: {\"seq\":1,\"op\":\"up\"}")
+expect Model.check_recording(config, saved({ ..whole, version: 2 }, ops(["up", "down"]))) == Unreadable("the recording's header has version 2, and this platform reads version 1")
 
 # A header may count its rows, and a file that holds another number was cut
 # or changed after it was saved.
 counting : U64, List(Str) -> List(U8)
-counting = |count, ops| recording_under("{\"recording\":{\"version\":1,\"records\":9,\"lost\":0,\"ended\":1,\"rows\":${count.to_str()},\"meta\":{}}}\n", ops)
+counting = |count, names| stating({ recording: { version: 1.U64, records: 9.U64, lost: 0.U64, ended: 1.U64, meta: whole.meta, rows: count } }).concat(bare(ops(names)))
 
 expect Model.check_recording(config, counting(2, ["up", "down"])).is_accepted()
-expect Model.check_recording(config, counting(4, ["up", "down"])) == Unreadable("the header counts 4 rows and the file holds 2, so the file was cut or changed after it was saved")
-expect Model.check_recording(config, counting(1, ["up", "down"])) == Unreadable("the header counts 1 row and the file holds 2, so the file was cut or changed after it was saved")
-expect Model.check_recording(config, "{\"recording\":{\"version\":1,\"records\":9,\"lost\":0,\"ended\":1,\"rows\":\"two\",\"meta\":{}}}\n{\"seq\":1,\"op\":\"up\"}\n".to_utf8()) == Unreadable("line 1: the header's count of rows is not a count (Invalid JSON (recording: object)): {\"recording\":{\"version\":1,\"records\":9,\"lost\":0,\"ended\":1,\"rows\":\"two\",\"meta\":{}}}")
+expect Model.check_recording(config, counting(4, ["up", "down"])) == Unreadable("the recording counts 4 rows and holds 2, so the file was cut or changed after it was saved")
+expect Model.check_recording(config, counting(1, ["up", "down"])) == Unreadable("the recording counts 1 row and holds 2, so the file was cut or changed after it was saved")
+
+# A file cut inside a row is told as that, with the row.
+expect Model.check_recording(config, recording(["up", "down"]).drop_last(2)) == Unreadable("row 2: not a whole row, so the file was cut or damaged after it was saved")
+expect Model.check_recording(config, recording(["up", "down"]).concat("{\"seq\":3,".to_utf8())) == Unreadable("row 3: not a whole row, so the file was cut or damaged after it was saved")
+
+# The line feed that ends the last row may be missing, and a blank line is
+# no row.
+expect Model.check_recording(config, recording(["up", "down"]).drop_last(1)).is_accepted()
+expect Model.check_recording(config, recording(["up", "down"]).concat("\n\n".to_utf8())).is_accepted()
+
+# Text after a row on its line, and two columns of one name, are refused.
+expect Model.check_recording(config, recording(["up", "down"]).drop_last(1).concat(" x\n".to_utf8())) == Unreadable("row 2: text follows the row on its line, so the file was changed after it was saved")
+expect Model.check_recording(config, stating({ recording: whole }).concat("{\"seq\":1,\"op\":\"up\",\"seq\":2}\n".to_utf8())) == Unreadable("the query selects two columns named seq; give one another name with AS")
 
 # ---------------------------------------------------------------------------
 # What the machine needs of the recording's settings
 # ---------------------------------------------------------------------------
 
 ## The counter's recording made at these settings.
-made_at : Str -> List(U8)
-made_at = |meta| recording_under(header({ records: "9", lost: 0, ended: 1, meta }), ["up", "down"])
+made_at : List((Str, Str)) -> List(U8)
+made_at = |meta| saved({ ..whole, meta: Dict.from_list(meta) }, ops(["up", "down"]))
 
-needing : List((Str, List(Str))), Str -> Model.TraceVerdict(U64, [Up, Down])
+needing : List((Str, List(Str))), List((Str, Str)) -> Model.TraceVerdict(U64, [Up, Down])
 needing = |needs, meta| Model.check_recording({ ..config, needs }, made_at(meta))
 
-expect needing([("detail", ["debug"])], "\"detail\":\"debug\",\"payloads\":\"hashed\"").is_accepted()
-expect needing([("detail", ["debug"])], "\"detail\":\"default\",\"payloads\":\"full\"") == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\"")
-expect needing([("detail", ["debug", "frames"])], "\"detail\":\"frames\"").is_accepted()
-expect needing([("detail", ["debug", "frames"])], "\"detail\":\"default\"") == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\" or \"frames\"")
-expect needing([("detail", ["a", "b", "c"])], "\"detail\":\"d\"") == Unreadable("the recording's detail is \"d\", and this machine needs \"a\", \"b\" or \"c\"")
+expect needing([("detail", ["debug"])], [("detail", "debug"), ("payloads", "hashed")]).is_accepted()
+expect needing([("detail", ["debug"])], [("detail", "default"), ("payloads", "full")]) == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\"")
+expect needing([("detail", ["debug", "frames"])], [("detail", "frames")]).is_accepted()
+expect needing([("detail", ["debug", "frames"])], [("detail", "default")]) == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\" or \"frames\"")
+expect needing([("detail", ["a", "b", "c"])], [("detail", "d")]) == Unreadable("the recording's detail is \"d\", and this machine needs \"a\", \"b\" or \"c\"")
 
 # Every entry must hold, and the first that does not is the one named.
-expect needing([("detail", ["debug"]), ("payloads", ["full"])], "\"detail\":\"debug\",\"payloads\":\"full\"").is_accepted()
-expect needing([("detail", ["debug"]), ("payloads", ["full"])], "\"detail\":\"debug\",\"payloads\":\"hashed\"") == Unreadable("the recording's payloads is \"hashed\", and this machine needs \"full\"")
-expect needing([("detail", ["debug"]), ("payloads", ["full"])], "\"detail\":\"default\",\"payloads\":\"hashed\"") == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\"")
+expect needing([("detail", ["debug"]), ("payloads", ["full"])], [("detail", "debug"), ("payloads", "full")]).is_accepted()
+expect needing([("detail", ["debug"]), ("payloads", ["full"])], [("detail", "debug"), ("payloads", "hashed")]) == Unreadable("the recording's payloads is \"hashed\", and this machine needs \"full\"")
+expect needing([("detail", ["debug"]), ("payloads", ["full"])], [("detail", "default"), ("payloads", "hashed")]) == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\"")
 
 # A recording that does not state a setting was not made at an accepted one.
-expect needing([("detail", ["debug"])], "\"payloads\":\"full\"") == Unreadable("the recording does not state its detail, and this machine needs \"debug\"")
-expect needing([("detail", ["debug"])], "") == Unreadable("the recording does not state its detail, and this machine needs \"debug\"")
+expect needing([("detail", ["debug"])], [("payloads", "full")]) == Unreadable("the recording does not state its detail, and this machine needs \"debug\"")
+expect needing([("detail", ["debug"])], []) == Unreadable("the recording does not state its detail, and this machine needs \"debug\"")
 
 # An entry that accepts no value accepts no recording.
-expect needing([("detail", [])], "\"detail\":\"debug\"") == Unreadable("the recording's detail is \"debug\", and this machine accepts no value of it")
+expect needing([("detail", [])], [("detail", "debug")]) == Unreadable("the recording's detail is \"debug\", and this machine accepts no value of it")
 
 # The settings are checked before the rows are read and before `decode`.
-expect Model.check_recording({ ..config, needs: [("detail", ["debug"])] }, "${whole}not a row\n".to_utf8()) == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\"")
+expect Model.check_recording({ ..config, needs: [("detail", ["debug"])] }, saved(whole, ["not", "rows"])) == Unreadable("the recording's detail is \"default\", and this machine needs \"debug\"")
 
-# `decode` is given the recording's settings by key.
+# `decode` is given the recording's settings by key. The platform acts on
+# none of them but those `needs` lists.
 by_setting : Model.TraceTarget(U64, [Up, Down], Op)
 by_setting = {
 	..config,
@@ -339,12 +361,9 @@ by_setting = {
 	},
 }
 
-expect Model.check_recording(by_setting, made_at("\"host_os\":\"windows\",\"detail\":\"default\"")).is_accepted()
-expect Model.check_recording(by_setting, made_at("\"host_os\":\"linux\"")) == Unreadable("the machine is for windows, and the run was on linux, of 1 settings")
-expect Model.check_recording(by_setting, made_at("")) == Unreadable("the recording does not say which system it ran on")
-
-# A setting that is not a string is not a header this platform reads.
-expect !Model.check_recording(config, made_at("\"detail\":3")).is_accepted()
+expect Model.check_recording(by_setting, made_at([("host_os", "windows"), ("payload_encoding", "cbor")])).is_accepted()
+expect Model.check_recording(by_setting, made_at([("host_os", "linux")])) == Unreadable("the machine is for windows, and the run was on linux, of 1 settings")
+expect Model.check_recording(by_setting, made_at([])) == Unreadable("the recording does not say which system it ran on")
 
 # ---------------------------------------------------------------------------
 # A recording with nothing to check is never accepted
@@ -353,8 +372,7 @@ expect !Model.check_recording(config, made_at("\"detail\":3")).is_accepted()
 # The counter's machine accepts no events at all, and a recording with none
 # is still not accepted: it has a header and no rows.
 expect Model.check_trace(counter, checks, []).is_accepted()
-expect Model.check_recording(config, whole.to_utf8()) == Unreadable("the recording holds no rows, so the query selected nothing for the machine to check")
-expect Model.check_recording(config, "${whole}\n\n".to_utf8()) == Unreadable("the recording holds no rows, so the query selected nothing for the machine to check")
+expect Model.check_recording(config, recording([])) == Unreadable("the recording holds no rows, so the query selected nothing for the machine to check")
 
 # Nor is one whose rows `decode` makes no events of.
 expect Model.check_recording({ ..config, decode: |_| Ok([]) }, recording(["up", "down"])) == Unreadable("`decode` made no events of 2 rows, and a run with no events breaks no rule")
@@ -364,16 +382,13 @@ expect Model.check_recording({ ..config, decode: |{ meta: _, rows }| Ok(rows.kee
 expect Model.check_recording(config, recording(["up", "left", "down"])) == Unreadable("row 2: unknown op left")
 
 # ---------------------------------------------------------------------------
-# Reading a recording's rows
+# Reading a recording's rows, column by column
 # ---------------------------------------------------------------------------
 
-Row : { seq : U64, name : Str }
-
-## The rows a recording holds under a whole header, as `decode` is given
-## them, or the reason the recording is unreadable. The machine keeps every
-## row it is given.
+## The rows a whole recording holds, as `decode` is given them, or the
+## reason the recording is unreadable. The machine keeps every row.
 rows_in : List(U8) -> Try(List(row), Str)
-	where [row.Json.Parseable([InvalidJson(Str)])]
+	where [row.Model.Columns]
 rows_in = |bytes| {
 	found = Model.check_recording(
 		{
@@ -393,90 +408,148 @@ rows_in = |bytes| {
 	}
 }
 
-read : Str -> Try(List(Row), Str)
-read = |text| rows_in("${whole}${text}".to_utf8())
+## A BLOB's bytes.
+bytes_of : List(U8) -> List(U8)
+bytes_of = |bytes| bytes
 
-expect read("{\"seq\":1,\"name\":\"a\"}\n{\"seq\":2,\"name\":\"b\"}\n") == Ok([{ seq: 1, name: "a" }, { seq: 2, name: "b" }])
-expect read("{\"seq\":1,\"name\":\"run.start\"}\n{\"seq\":2}\n") == Err("line 3: Missing field: name: {\"seq\":2}")
+## Rows of any shape read as the counter's.
+as_ops : List(row) -> Try(List(Op), Str)
+	where [row.Json.Encodable([])]
+as_ops = |rows| rows_in(saved(whole, rows))
 
-# The last line need not end, keys the row does not name are skipped, and
-# keys may come in any order.
-expect read("{\"name\":\"a\",\"ts_ns\":7,\"payload\":{\"id\":[1,null]},\"seq\":1}") == Ok([{ seq: 1, name: "a" }])
+## Rows of any shape after one row that is the counter's.
+after_up : List(row) -> Try(List(Op), Str)
+	where [row.Json.Encodable([])]
+after_up = |rows| rows_in(recording(["up"]).concat(bare(rows)))
 
-# Blank lines are skipped and still counted, and Windows line ends are fine.
-# The header is line 1.
-expect read("{\"seq\":1,\"name\":\"a\"}\r\n\r\n  \r\n{\"seq\":2,\"name\":\"b\"}\r\n") == Ok([{ seq: 1, name: "a" }, { seq: 2, name: "b" }])
-expect read("{\"seq\":1,\"name\":\"a\"}\n\nnot json\n") == Err("line 4: Invalid JSON: not json")
-expect rows_in("${whole.trim_end()}\r\n{\"seq\":1,\"name\":\"a\"}\r\n".to_utf8()) == read("{\"seq\":1,\"name\":\"a\"}\n")
+expect as_ops([{ seq: 1.U64, op: "up" }, { seq: 2.U64, op: "down" }]) == Ok([{ seq: 1, op: "up" }, { seq: 2, op: "down" }])
 
-# What the parser says of a line cut short, a value of the wrong type, a
-# number that does not fit, and rows held as one JSON array.
-expect read("{\"seq\":1,\"name\":\"a\"}\n{\"seq\":2,\"na") == Err("line 3: unterminated string: {\"seq\":2,\"na")
-expect read("{\"seq\":null,\"name\":\"a\"}") == Err("line 2: Invalid JSON (seq: null, name: string): {\"seq\":null,\"name\":\"a\"}")
-expect read("{\"seq\":-1,\"name\":\"a\"}") == Err("line 2: Invalid JSON (seq: number, name: string): {\"seq\":-1,\"name\":\"a\"}")
-expect read("[{\"seq\":1,\"name\":\"a\"}]") == Err("line 2: Invalid JSON: [{\"seq\":1,\"name\":\"a\"}]")
+# Columns the row does not name are skipped, in any order.
+expect as_ops([{ op: "up", ts_ns: 7.U64, seq: 1.U64, payload: bytes_of([1, 2]), thread: 1.I64 }]) == Ok([{ seq: 1, op: "up" }])
 
-# The parser does not say which value has the wrong type, so the error lists
-# what each key of the line holds: here a query flattened a payload key that
-# is a number on the first row and a string on the second. Keys the row does
-# not name are listed too, a nested value is named by its kind, and a comma,
-# brace or quote inside a string is no separator.
-Job : { seq : U64, id : U64 }
+# A column the query does not select is named with those it does.
+expect as_ops([{ seq: 1.U64, name: "up" }]) == Err("the query selects no column named op; it selects name, seq")
 
-jobs : Str -> Try(List(Job), Str)
-jobs = |text| rows_in("${whole}${text}".to_utf8())
+# A value of the wrong type is named by its row and column, with the type
+# of the field and what the column holds.
+expect after_up([{ seq: "2", op: "down" }]) == Err("row 2, column seq: expected U64, found TEXT \"2\"")
+expect as_ops([{ seq: 1.U64, op: 7.U64 }]) == Err("row 1, column op: expected Str, found INTEGER 7")
+expect as_ops([{ seq: -1.I64, op: "up" }]) == Err("row 1, column seq: expected U64, found INTEGER -1")
+expect as_ops([{ seq: 1.5.Dec, op: "up" }]) == Err("row 1, column seq: expected U64, found REAL 1.5")
+expect as_ops([{ seq: 1.U64, op: bytes_of([0xFF]) }]) == Err("row 1, column op: expected Str, found BLOB x'ff'")
+expect after_up([{ seq: 2.U64, op: 0.U64 }]) == Err("row 2, column op: expected Str, found INTEGER 0")
 
-expect jobs("{\"seq\":1,\"id\":7}\n{\"seq\":2,\"id\":\"7\"}\n") == Err("line 3: Invalid JSON (seq: number, id: string): {\"seq\":2,\"id\":\"7\"}")
-expect jobs("{ \"seq\" : true , \"id\" : 1.5e3 }") == Err("line 2: Invalid JSON (seq: boolean, id: number): { \"seq\" : true , \"id\" : 1.5e3 }")
-expect jobs("{\"note\":\"a, \\\"b\\\" }\",\"at\":[1,{\"x\":[2]}],\"in\":{\"k\":\"}\"},\"seq\":false,\"id\":null}") == Err("line 2: Invalid JSON (note: string, at: array, in: object, seq: boolean, id: null): {\"note\":\"a, \\\"b\\\" }\",\"at\":[1,{\"x\":[2]}],\"in\":{\"k\":\"}\"},\"seq\":false,\"id\":null}")
+# A NULL in a column whose field takes none says how a field takes one.
+absent : Try(U64, [Null])
+absent = Err(Null)
 
-# Text that is not an object, or stops being one, gets the plain message or
-# the keys read so far.
-expect jobs("{}") == Err("line 2: Missing field: id: {}")
-expect jobs("7") == Err("line 2: Invalid JSON: 7")
-expect jobs("{\"seq\":1,\"id\":oops}") == Err("line 2: Invalid JSON (seq: number): {\"seq\":1,\"id\":oops}")
-expect jobs("{\"seq\":\"1\" \"id\":2}") == Err("line 2: Invalid JSON (seq: string): {\"seq\":\"1\" \"id\":2}")
+expect as_ops([{ seq: Ok(1), op: "up" }, { seq: Ok(2), op: "up" }, { seq: absent, op: "up" }]) == Err("row 3, column seq: expected U64, found NULL; a column that can be NULL has the type Try(U64, [Null])")
 
-# Only the first sixteen keys are listed.
-expect jobs("{${Str.join_with(List.repeat("\"id\":\"v\"", 17), ",")}}") == Err("line 2: Invalid JSON (${Str.join_with(List.repeat("id: string", 16), ", ")}): {${Str.join_with(List.repeat("\"id\":\"v\"", 17), ",")}}")
+# What is not a row at all is told as that.
+expect as_ops(["up"]) == Err("row 1: found TEXT \"up\" where a row was due")
 
-# Only the start of a long line is quoted.
-expect read("{\"seq\":1,\"name\":7,\"pad\":\"${Str.repeat("x", 300)}\"}") == Err("line 2: Invalid JSON (seq: number, name: number, pad: string): {\"seq\":1,\"name\":7,\"pad\":\"${Str.repeat("x", 135)}...")
-
-# Bytes that are not UTF-8 are an error, and not replaced.
-expect rows_in(whole.to_utf8().concat([123, 34, 255, 34, 125])) == read_error("line 2: not UTF-8: {\"\u(fffd)\"}")
-
-read_error : Str -> Try(List(Row), Str)
-read_error = |problem| Err(problem)
-
-# A UTF-8 byte-order mark before the header is skipped, and a UTF-16 file is
-# named as one.
-expect rows_in([0xEF, 0xBB, 0xBF].concat("${whole}{\"seq\":1,\"name\":\"a\"}\n".to_utf8())) == read("{\"seq\":1,\"name\":\"a\"}\n")
-expect rows_in([0xFF, 0xFE, 123, 0, 34, 0]) == read_error("line 1: not UTF-8: the file starts with a UTF-16 byte-order mark")
-
-# A column that may be NULL reads into a `Try`: `null` is `Err(Null)` and a
-# value is `Ok`. A row without the key at all is still an error.
+# A column that can be NULL reads into a `Try`: NULL is `Err(Null)` and a
+# value is `Ok`. A row without the column at all is still an error.
 Nullable : { seq : U64, span : Try(U64, [Null]) }
 
-spans : Str -> Try(List(Nullable), Str)
-spans = |text| rows_in("${whole}${text}".to_utf8())
+spans : List(row) -> Try(List(Nullable), Str)
+	where [row.Json.Encodable([])]
+spans = |rows| rows_in(saved(whole, rows))
 
-expect spans("{\"seq\":1,\"span\":null}\n{\"seq\":2,\"span\":1}\n") == Ok([{ seq: 1, span: Err(Null) }, { seq: 2, span: Ok(1) }])
-expect spans("{\"seq\":1}\n") == Err("line 2: Missing field: span: {\"seq\":1}")
-expect spans("{\"seq\":1,\"span\":\"one\"}\n") == Err("line 2: Invalid JSON (seq: number, span: string): {\"seq\":1,\"span\":\"one\"}")
+expect spans([{ seq: 1.U64, span: absent }, { seq: 2.U64, span: Ok(1) }]) == Ok([{ seq: 1, span: Err(Null) }, { seq: 2, span: Ok(1) }])
+expect spans([{ seq: 1.U64 }]) == Err("the query selects no column named span; it selects seq")
+expect spans([{ seq: 1.U64, span: "one" }]) == Err("row 1, column span: expected U64, found TEXT \"one\"")
 
-# A JSON value held as text is parsed a second time, into any type that
-# JSON parsing is derived for. Only the start of a long text is quoted.
-expect action(" \"Checkout\" ") == Ok(Checkout)
-expect action("") == Err("Invalid JSON: ")
-expect action("null") == Err("Invalid JSON: null")
-expect action("{\"Add\":{}}") == Err("Missing field: item: {\"Add\":{}}")
-expect action("{\"Add\":{\"item\":7,\"pad\":\"${Str.repeat("x", 300)}\"}}") == Err("Invalid JSON (Add: object): {\"Add\":{\"item\":7,\"pad\":\"${Str.repeat("x", 136)}...")
+# Each SQL type reads into the Roc types that hold it: INTEGER into an
+# integer type it fits, into `Bool` when it is 0 or 1 and into `F64` or
+# `Dec` when that is exact; REAL into `F64` or `Dec`; TEXT into `Str`; BLOB
+# into `List(U8)`.
+Typed : { tiny : U8, small : I16, wide : I64, on : Bool, ratio : F64, price : Dec, count : F64, name : Str, data : List(U8) }
 
-sizes : Str -> Try(List(U64), Str)
-sizes = |text| Model.json_text(text)
+typed : List(row) -> Try(List(Typed), Str)
+	where [row.Json.Encodable([])]
+typed = |rows| rows_in(saved(whole, rows))
 
-expect sizes("[1,2,3]") == Ok([1, 2, 3])
+Sent : { tiny : I64, small : I64, wide : I64, on : I64, ratio : Dec, price : Dec, count : I64, name : Str, data : List(U8) }
+
+sent : Sent
+sent = { tiny: 255, small: -32_768, wide: -9_223_372_036_854_775_808, on: 1, ratio: 0.25, price: 1.5, count: 3, name: "caf\u(e9)", data: bytes_of([0, 255]) }
+
+expect typed([sent]) == Ok([{ tiny: 255, small: -32_768, wide: -9_223_372_036_854_775_808, on: Bool.True, ratio: 0.25, price: 1.5, count: 3, name: "caf\u(e9)", data: [0, 255] }])
+
+# An INTEGER that does not fit its field is told with the field's type.
+expect typed([{ ..sent, tiny: 256 }]) == Err("row 1, column tiny: expected U8, found INTEGER 256")
+expect typed([{ ..sent, small: 32_768 }]) == Err("row 1, column small: expected I16, found INTEGER 32768")
+expect typed([{ ..sent, on: 2 }]) == Err("row 1, column on: expected Bool, found INTEGER 2")
+expect typed([{ ..sent, count: 9_007_199_254_740_993 }]) == Err("row 1, column count: expected F64, found INTEGER 9007199254740993")
+
+# The bytes of a BLOB arrive whole, and so does text.
+Held : { seq : U64, payload : List(U8), note : Str }
+
+held : List(row) -> Try(List(Held), Str)
+	where [row.Json.Encodable([])]
+held = |rows| rows_in(saved(whole, rows))
+
+every_byte : List(U8)
+every_byte = List.repeat(0, 256).fold([], |bytes, _| bytes.append(bytes.len().to_u8_wrap()))
+
+expect held([{ seq: 1.U64, payload: bytes_of(every_byte), note: "line\nbreak \"quoted\" \u(1F600)" }]) == Ok([{ seq: 1, payload: every_byte, note: "line\nbreak \"quoted\" \u(1F600)" }])
+expect held([{ seq: 1.U64, payload: bytes_of([]), note: "" }]) == Ok([{ seq: 1, payload: [], note: "" }])
+expect Model.trace_target(config).show(saved(whole, [{ seq: 1.U64, op: bytes_of(every_byte) }])).ends_with("\n1: op: BLOB x'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f...' of 256 bytes, seq: INTEGER 1")
+# A text with a line break in it is still one line of what `show` prints.
+expect Model.trace_target(config).show(saved(whole, [{ seq: 1.U64, op: "two\nlines" }])).ends_with("\n1: op: TEXT \"two\\nlines\", seq: INTEGER 1")
+expect held([{ seq: 1.U64, payload: "text", note: "" }]) == Err("row 1, column payload: expected List(U8), found TEXT \"text\"")
+
+# ---------------------------------------------------------------------------
+# A value the app encoded
+# ---------------------------------------------------------------------------
+
+# The platform does not read inside a column. A value an app encoded arrives
+# as the text or the bytes the platform stored, and `decode` reads it with
+# the format the platform wrote: here the builtin `Json` for a TEXT column,
+# and for a BLOB a format of the platform's own, one byte for each action.
+Action : [Add({ item : Str }), Checkout]
+
+as_text : { meta : Dict(Str, Str), rows : List({ seq : U64, payload : Str }) } -> Try(List(Action), Str)
+as_text = |{ meta: _, rows }| Model.map_rows(
+	rows,
+	|row| {
+		action : Try(Action, [InvalidJson(Str)])
+		action = Json.parse(row.payload)
+		action.map_err(|InvalidJson(problem)| "the payload is not an action: ${problem}")
+	},
+)
+
+as_bytes : { meta : Dict(Str, Str), rows : List({ seq : U64, payload : List(U8) }) } -> Try(List(Action), Str)
+as_bytes = |{ meta: _, rows }| Model.map_rows(
+	rows,
+	|row| {
+		match row.payload {
+			[1, .. as item] => Str.from_utf8(item).map_ok(|name| Add({ item: name })).map_err(|_| "the payload is not an action")
+			[2] => Ok(Checkout)
+			_ => Err("the payload is not an action")
+		}
+	},
+)
+
+text_rows : List({ seq : U64, payload : Str })
+text_rows = [{ seq: 4, payload: "{\"Add\":{\"item\":\"tea\"}}" }, { seq: 6, payload: "\"Checkout\"" }]
+
+byte_rows : List({ seq : U64, payload : List(U8) })
+byte_rows = [{ seq: 4, payload: [1, 't', 'e', 'a'] }, { seq: 6, payload: [2] }]
+
+expect as_text({ meta: Dict.empty(), rows: text_rows }) == Ok([Add({ item: "tea" }), Checkout])
+expect as_bytes({ meta: Dict.empty(), rows: byte_rows }) == Ok([Add({ item: "tea" }), Checkout])
+expect as_text({ meta: Dict.empty(), rows: text_rows.append({ seq: 9, payload: "{\"Discount\":50}" }) }) == Err("row 3: the payload is not an action: Invalid JSON")
+expect as_bytes({ meta: Dict.empty(), rows: [{ seq: 4, payload: [0xFF] }] }) == Err("row 1: the payload is not an action")
+
+# Both routes through a recording: the column's text and bytes are what the
+# platform stored.
+kept : List(Action) -> Model.Machine(List(Action), Action)
+kept = |_| { init: [], enabled: |_| [], step: |actions, action| actions.append(action), rules: [] }
+
+expect Model.check_recording({ name: "text", machine: kept([]), needs: [("payload_encoding", ["json"])], decode: as_text, allows: |_, _| Ok({}), finished: |_| Bool.True }, saved({ ..whole, meta: Dict.from_list([("payload_encoding", "json")]) }, text_rows)) == Accepted({ state: [Add({ item: "tea" }), Checkout], reached: [], unreached: [] })
+expect Model.check_recording({ name: "bytes", machine: kept([]), needs: [("payload_encoding", ["tagged"])], decode: as_bytes, allows: |_, _| Ok({}), finished: |_| Bool.True }, saved({ ..whole, meta: Dict.from_list([("payload_encoding", "tagged")]) }, byte_rows)) == Accepted({ state: [Add({ item: "tea" }), Checkout], reached: [], unreached: [] })
 
 # ---------------------------------------------------------------------------
 # A recording as a target's input
@@ -503,25 +576,36 @@ expect pinned.example_count() == 1
 expect pinned.example(0).name == "up to three and back"
 expect Model.check_recording(config, pinned.example(0).bytes).is_accepted()
 
-# `show` gives the verdict and then the decoded events beside their indexes.
-# An accepted recording's line counts the goals it reached and names the
-# others, so a run that reached none says so.
-expect traced.show(recording(["up", "up", "up", "down", "down", "down"])) == "recording accepted: reached 1 of 1 goals\n6 events\n0: Up\n1: Up\n2: Up\n3: Down\n4: Down\n5: Down"
-expect traced.show(recording(["up", "down"])) == "recording accepted: reached none of 1 goals; not reached: \"reaches three\"\n2 events\n0: Up\n1: Down"
-expect Model.trace_target({ ..config, machine: loose, allows: anything.allows }).show(recording(["up", "up"])) == "recording accepted: reached 1 of 3 goals; not reached: \"reaches three\", \"comes down from three\"\n2 events\n0: Up\n1: Up"
-expect Model.trace_target({ ..config, machine: { ..counter, rules: [] } }).show(recording(["up", "down"])) == "recording accepted: the machine has no goals\n2 events\n0: Up\n1: Down"
+## What `show` says first of every recording made at the default settings.
+states : Str
+states = "states: version 1, 9 records, 0 lost, the run ended\nmeta: detail: \"default\", payloads: \"full\""
 
-# A rejection is the line the target fails with, and the events follow.
-expect traced.show(recording(["up", "down", "down"])) == "recording rejected: Refused({ at: 2, why: \"not among the events enabled here\" }) of 3 events; event 2: Down; state: 0\n3 events\n0: Up\n1: Down\n2: Down"
-expect traced.show(recording(["up"])) == "recording rejected: Unfinished after 1 event; state: 1\n1 event\n0: Up"
+# `show` gives the verdict, what the recording states, every row as it was
+# saved and every decoded event beside its index. An accepted recording's
+# line counts the goals it reached and names the others, so a run that
+# reached none says so.
+expect traced.show(recording(["up", "down"])) == "recording accepted: reached none of 1 goals; not reached: \"reaches three\"\n${states}\n2 rows\n1: op: TEXT \"up\", seq: INTEGER 1\n2: op: TEXT \"down\", seq: INTEGER 2\n2 events\n0: Up\n1: Down"
+expect traced.show(recording(["up", "up", "up", "down", "down", "down"])).starts_with("recording accepted: reached 1 of 1 goals\n${states}\n6 rows\n1: op: TEXT \"up\", seq: INTEGER 1\n")
+expect Model.trace_target({ ..config, machine: loose, allows: anything.allows, finished: anything.finished }).show(recording(["up", "up"])).starts_with("recording accepted: reached 1 of 3 goals; not reached: \"reaches three\", \"comes down from three\"\n")
+expect Model.trace_target({ ..config, machine: { ..counter, rules: [] } }).show(recording(["up", "down"])).starts_with("recording accepted: the machine has no goals\n")
 
-# A recording the machine was not given is shown as the line the target
-# fails with, and nothing else.
-expect traced.show(under({ lost: 3, ended: 1 })) == "recording incomplete: lost 3 of 12 records"
-expect traced.show(under({ lost: 0, ended: 0 })) == "recording incomplete: the run did not end"
-expect traced.show(under({ lost: 1, ended: 0 })) == "recording incomplete: lost 1 of 10 records, and the run did not end"
-expect traced.show(recording_under(header({ records: "null", lost: 1, ended: 1, meta: "" }), ["up"])) == "recording incomplete: lost 1 record"
-expect pinned.show(made_at("\"detail\":\"debug\"")) == "recording unreadable: the recording's detail is \"debug\", and this machine needs \"default\""
-expect traced.show(recording(["up", "left"])) == "recording unreadable: row 2: unknown op left"
-expect traced.show("${whole}{\"seq\":1,\"op\":\"up\"}\n{\"seq\":2,\"op".to_utf8()) == "recording unreadable: line 3: unterminated string: {\"seq\":2,\"op"
-expect traced.show("{\"seq\":1,\"op\":\"up\"}\n".to_utf8()) == "recording unreadable: the recording does not state its integrity: line 1 is not a recording's header (Missing field: recording). ${advice}: {\"seq\":1,\"op\":\"up\"}"
+# A rejection is the line the target fails with.
+expect traced.show(recording(["up", "down", "down"])) == "recording rejected: Refused({ at: 2, why: \"not among the events enabled here\" }) of 3 events; event 2: Down; state: 0\n${states}\n3 rows\n1: op: TEXT \"up\", seq: INTEGER 1\n2: op: TEXT \"down\", seq: INTEGER 2\n3: op: TEXT \"down\", seq: INTEGER 3\n3 events\n0: Up\n1: Down\n2: Down"
+expect traced.show(recording(["up"])).starts_with("recording rejected: Unfinished after 1 event; state: 1\n")
+
+# A recording the machine was not given is still shown whole, under the
+# line the target fails with: its rows are what there is to look at.
+expect traced.show(under({ lost: 3, ended: 1 })) == "recording incomplete: lost 3 of 12 records\nstates: version 1, 9 records, 3 lost, the run ended\nmeta: detail: \"default\", payloads: \"full\"\n2 rows\n1: op: TEXT \"up\", seq: INTEGER 1\n2: op: TEXT \"down\", seq: INTEGER 2"
+expect traced.show(under({ lost: 0, ended: 0 })).starts_with("recording incomplete: the run did not end\nstates: version 1, 9 records, 0 lost, the run did not end\n")
+expect traced.show(under({ lost: 1, ended: 0 })).starts_with("recording incomplete: lost 1 of 10 records, and the run did not end\n")
+expect traced.show(saved({ ..whole, records: Err(Null), lost: 1 }, ops(["up"]))).starts_with("recording incomplete: lost 1 record\nstates: version 1, an unknown number of records, 1 lost, the run ended\n")
+expect pinned.show(made_at([("detail", "debug")])).starts_with("recording unreadable: the recording's detail is \"debug\", and this machine needs \"default\"\nstates: version 1, 9 records, 0 lost, the run ended\nmeta: detail: \"debug\"\n2 rows\n")
+expect traced.show(recording(["up", "left"])).starts_with("recording unreadable: row 2: unknown op left\n")
+
+# Rows that do not read into the row's type are shown as they were saved,
+# under the reason.
+expect traced.show(saved(whole, [{ seq: "1", op: "up" }])) == "recording unreadable: row 1, column seq: expected U64, found TEXT \"1\"\n${states}\n1 row\n1: op: TEXT \"up\", seq: TEXT \"1\""
+expect traced.show(saved(whole, [{ seq: 1.U64, op: bytes_of([1, 2, 3]), at: 1.5.Dec, gone: absent }])) == "recording unreadable: row 1, column op: expected Str, found BLOB x'010203'\n${states}\n1 row\n1: at: REAL 1.5, gone: NULL, op: BLOB x'010203', seq: INTEGER 1"
+
+# Bytes that are no recording are shown as the reason alone.
+expect traced.show(bare(ops(["up"]))) == "recording unreadable: the recording does not state its integrity: it does not begin with a recording's header. ${advice}"

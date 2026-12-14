@@ -5,20 +5,27 @@ app [target] { star: platform "../../platform/main.roc" }
 #
 #     roc test main.roc
 #     roc build --fuzz main.roc --output=cart
-#     ./cart replay recordings/accepted.jsonl
+#     ./cart validate capture.sqlite --query-file=queries/actions.sql
+#     ./cart replay recordings/accepted.recording
+#     ./cart show recordings/early-ship.recording
 #
 # `Cart.roc` is the app's code and imports no platform. `queries/actions.sql`
-# selects a recording's rows, and each file under `recordings/` holds the
-# rows of one run as JSON lines.
+# selects a recording's rows, and each file under `recordings/` is one run as
+# `validate` saved it. `show` prints one.
+#
+# This app's platform stores an action in `payload` as JSON text, so `decode`
+# reads it with the builtin `Json`. Another platform's choice needs another
+# reader there, and nothing else changes.
 
 import star.Fuzz
 import star.Model
 import Cart
-import "recordings/accepted.jsonl" as accepted : List(U8)
-import "recordings/early-ship.jsonl" as early_ship : List(U8)
-import "recordings/newer-build.jsonl" as newer_build : List(U8)
-import "recordings/no-end.jsonl" as no_end : List(U8)
-import "recordings/lost-record.jsonl" as lost_record : List(U8)
+import "recordings/accepted.recording" as accepted : List(U8)
+import "recordings/early-ship.recording" as early_ship : List(U8)
+import "recordings/newer-build.recording" as newer_build : List(U8)
+import "recordings/no-end.recording" as no_end : List(U8)
+import "recordings/lost-record.recording" as lost_record : List(U8)
+import "recordings/hashed.recording" as hashed : List(U8)
 
 rules : List(Model.Rule(Cart.Order, Cart.Action, Bool))
 rules = [
@@ -58,54 +65,49 @@ machine = {
 ## Every run of the small world.
 expect Model.check(machine, { depth: 30 }).verdict == Holds(Exhausted)
 
-## The columns `queries/actions.sql` selects: the app's actions and the
-## host's end record. `lost` counts the records missing from the whole
-## recording.
-Row : { seq : U64, name : Str, payload : Try(Str, [Null]), lost : U64 }
+## The columns `queries/actions.sql` selects: each action's number, and the
+## action as the platform stored it.
+Row : { seq : U64, payload : Str }
 
-## A recording's rows as the app's actions. The run must have lost no record
-## and must close with the host's end record, which is checked here and is
-## not an action.
-decode : List(U8) -> Try(List(Cart.Action), Str)
-decode = |bytes| {
-	rows : List(Row)
-	rows = Model.json_lines(bytes)?
-	Model.none_lost(rows, |row| row.lost)?
-	match rows.last() {
-		Ok({ name: "run.end", .. }) => rows.drop_last(1).map_try(action_of)
-		_ => Err("the recording does not close with run.end")
-	}
-}
-
-## The payload is the action as JSON text, so it is parsed a second time,
-## into the app's own type.
-action_of : Row -> Try(Cart.Action, Str)
-action_of = |row| match (row.name, row.payload) {
-	("action", Ok(payload)) => Model.json_text(payload).map_err(|problem| "row ${row.seq.to_str()}: the payload is not an action: ${problem}")
-	_ => Err("row ${row.seq.to_str()}: not an action: ${row.name}")
-}
-
-## The app's code takes any action in any state, so nothing is refused, and
-## its run may stop anywhere: `decode` has already required the end record.
-checks = {
-	allows: |_, _| Ok({}),
-	finished: |_| Bool.True,
-}
-
-verdict : List(U8) -> Try(Model.TraceVerdict(Cart.Order, Cart.Action), Str)
-verdict = |bytes| Ok(Model.check_trace(machine, checks, decode(bytes)?))
-
-## The recordings beside this file, pinned as they are.
-expect verdict(accepted) == Ok(
-	Accepted({
-		state: { lines: [{ item: "cup", cents: 500 }, { item: "tea", cents: 300 }], status: Shipped },
-		reached: Model.goals(machine),
-		unreached: [],
-	}),
+## A recording's rows as the app's actions: each payload read into the app's
+## own type. An action this build does not have is an error.
+decode : { meta : Dict(Str, Str), rows : List(Row) } -> Try(List(Cart.Action), Str)
+decode = |{ meta: _, rows }| Model.map_rows(
+	rows,
+	|row| {
+		action : Try(Cart.Action, [InvalidJson(Str)])
+		action = Json.parse(row.payload)
+		action.map_err(|_| "record ${row.seq.to_str()} is not an action this build knows: ${row.payload}")
+	},
 )
 
+expect decode({ meta: Dict.empty(), rows: [{ seq: 4, payload: "{\"Pay\":300}" }] }) == Ok([Pay(300)])
+
+## What a recording is checked with. The machine needs the actions
+## themselves, in the encoding `decode` reads: a recording made with hashed
+## payloads holds none. The app's code takes any action in any state, so
+## nothing is refused, and a run may stop anywhere: the recording says
+## whether the run ended.
+config : Model.TraceTarget(Cart.Order, Cart.Action, Row)
+config = {
+	name: "cart",
+	machine,
+	needs: [("payloads", ["full"]), ("payload_encoding", ["json"])],
+	decode,
+	allows: |_, _| Ok({}),
+	finished: |_| Bool.True,
+	examples: [Fuzz.saved({ name: "an order from cart to door", revision: "1", bytes: accepted })],
+}
+
+## The recordings beside this file, pinned as they are.
+expect Model.check_recording(config, accepted) == Accepted({
+	state: { lines: [{ item: "cup", cents: 500 }, { item: "tea", cents: 300 }], status: Shipped },
+	reached: Model.goals(machine),
+	unreached: [],
+})
+
 ## A run that asks to ship before it pays: the app ignores the first `Ship`.
-expect verdict(early_ship).map_ok(|found| found.is_accepted()) == Ok(Bool.True)
+expect Model.check_recording(config, early_ship).is_accepted()
 
 ## The same recording against an `update` that ships whatever the status:
 ## the rule names the action that broke it.
@@ -118,30 +120,25 @@ careless = {
 	},
 }
 
-expect decode(early_ship).map_ok(|actions| Model.check_trace(careless, checks, actions)) == Ok(
-	Violated({
-		rule: "an order is shipped only after it is paid",
-		at: 2,
-		event: Ship,
-		before: { lines: [{ item: "tea", cents: 300 }], status: Due(300) },
-		after: { lines: [{ item: "tea", cents: 300 }], status: Shipped },
-	}),
-)
-
-## A recording made by a build with an action this build does not have, one
-## cut before its end record, and one that lost a record are not recordings
-## of this app.
-expect verdict(newer_build) == Err("row 3: the payload is not an action: Invalid JSON (Discount: number): {\"Discount\":50}")
-
-expect verdict(no_end) == Err("the recording does not close with run.end")
-
-expect verdict(lost_record) == Err("the recording lost 1 record")
-
-target = Model.trace_target({
-	name: "cart",
-	machine,
-	decode,
-	allows: checks.allows,
-	finished: checks.finished,
-	examples: [Fuzz.saved({ name: "an order from cart to door", revision: "1", bytes: accepted })],
+expect Model.check_recording({ ..config, machine: careless }, early_ship) == Violated({
+	rule: "an order is shipped only after it is paid",
+	at: 2,
+	event: Ship,
+	before: { lines: [{ item: "tea", cents: 300 }], status: Due(300) },
+	after: { lines: [{ item: "tea", cents: 300 }], status: Shipped },
 })
+
+## A recording made by a build with an action this build does not have is
+## not a recording of this app.
+expect Model.check_recording(config, newer_build) == Unreadable("row 2: record 3 is not an action this build knows: {\"Discount\":50}")
+
+## A run stopped before its end record, and a run whose recorder dropped a
+## record, are not whole. Each holds every action of `accepted`.
+expect Model.check_recording(config, no_end) == Incomplete({ lost: 0, ended: Bool.False })
+
+expect Model.check_recording(config, lost_record) == Incomplete({ lost: 1, ended: Bool.True })
+
+## A recording made with hashed payloads holds no action to read.
+expect Model.check_recording(config, hashed) == Unreadable("the recording's payloads is \"hashed\", and this machine needs \"full\"")
+
+target = Model.trace_target(config)
