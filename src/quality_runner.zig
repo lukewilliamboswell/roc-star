@@ -18,6 +18,13 @@ pub const report_format = "roc-star-quality/2";
 pub const preparation_format = "roc-star-examples/1";
 pub const metric_version = "roc-star-allocations/1";
 pub const max_input_len = 2 * 1024 * 1024;
+/// The largest single input `replay`, `show`, `measure` and `validate` give a
+/// worker: a recording of a run, which is far longer than an input a campaign
+/// mutates. It is the budget every JSON file exchanged with a worker already
+/// has, and a recording is JSON lines. `max_input_len` still sizes the shared
+/// `Health.input` buffer, which keeps the first 2 MiB of a longer input, and
+/// bounds corpus inputs, declared examples and `--max-input-size`.
+pub const max_recording_len = max_json_len;
 /// Keep equal to the host's goal inventory capacity.
 pub const max_goals = 1024;
 pub const max_goal_name_bytes = 128;
@@ -1676,7 +1683,7 @@ fn pathsOverlap(allocator: Allocator, left: []const u8, right: []const u8) !bool
         (std.mem.startsWith(u8, b, a) and b.len > a.len and b[a.len] == std.fs.path.sep);
 }
 
-fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]const u8 {
+pub fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]const u8 {
     const path = override orelse try std.fmt.allocPrint(allocator, ".roc-star/reports/{d}-{d}", .{ native.getpid(), monotonicMilliseconds() });
     if (override != null) {
         var dir = std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true }) catch |err| switch (err) {
@@ -1697,7 +1704,7 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
     if (argc < 5 or argc > 8) fail("invalid worker protocol");
     if (argc == 8) attachHealth(std.mem.span(argv[7])) catch |err| failError(err);
     if (argc >= 7) worker_leaks = !commandIs(std.mem.span(argv[6]), "no-leaks");
-    const input = readFile(allocator, std.mem.span(argv[2]), max_input_len) catch |err| failError(err);
+    const input = readFile(allocator, std.mem.span(argv[2]), max_recording_len) catch |err| failError(err);
     const output = std.mem.span(argv[3]);
     const mode = std.mem.span(argv[4]);
     var capture: Capture = .normal;
@@ -1885,6 +1892,76 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     }
     if (diag_out) |out| out.* = diag;
     return report;
+}
+
+/// How one saved input fared under `runSavedInput`.
+pub const SavedInputRun = struct {
+    /// `passed`, or why not, in the words of `ExampleReport.outcome`.
+    outcome: []const u8,
+    finding_kind: ?[]const u8 = null,
+    exit_code: ?u8 = null,
+    signal: ?u32 = null,
+    timed_out: bool = false,
+    duration_ms: u64 = 0,
+    reject_reason: RejectReason = .none,
+    goals_declared: u64 = 0,
+    goals_reached: []const []const u8 = &.{},
+    /// The failure lines the worker wrote, or its last lines when none is
+    /// marked as one.
+    messages: []const []const u8 = &.{},
+    log_offset: u64 = 0,
+    log_length: u64 = 0,
+
+    pub fn passed(self: SavedInputRun) bool {
+        return commandIs(self.outcome, "passed");
+    }
+};
+
+/// Run the input at `input_path` in a fresh supervised worker, as `replay`
+/// does, for a command that checks many inputs in one invocation
+/// (`validate`). The worker reads the caller's file, so nothing is copied,
+/// and maps no shared `Health` file: that file is 3.3 MB for each input and
+/// serves crash snapshots this caller does not report. `result_path` is
+/// scratch, removed before returning.
+pub fn runSavedInput(allocator: Allocator, executable: []const u8, input_path: []const u8, result_path: []const u8, log_path: []const u8, timeout_ms: u64, detect_leaks: bool) !SavedInputRun {
+    // A result left by an earlier worker must never be read as this one's.
+    std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", if (detect_leaks) "leaks" else "no-leaks" };
+    const log_start = try logSize(log_path);
+    const started = monotonicMilliseconds();
+    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    const span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
+    var run = SavedInputRun{
+        .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed",
+        .finding_kind = try classifyFinding(allocator, log_path, span, termination),
+        .exit_code = termination.exit_code,
+        .signal = termination.signal,
+        .timed_out = termination.timed_out,
+        .duration_ms = monotonicMilliseconds() - started,
+        .log_offset = span.offset,
+        .log_length = span.length,
+    };
+    const facts = logFacts(allocator, log_path, span);
+    run.messages = if (facts.messages.len != 0) facts.messages else facts.tail;
+    if (!termination.passed()) return run;
+    const bytes = readFile(allocator, result_path, max_json_len) catch {
+        run.outcome = "incomplete_observations";
+        run.finding_kind = "invalid_observation";
+        return run;
+    };
+    const wire = (std.json.parseFromSlice(WorkerWire, allocator, bytes, .{ .allocate = .alloc_always }) catch {
+        run.outcome = "invalid_observations";
+        run.finding_kind = "invalid_observation";
+        return run;
+    }).value;
+    run.reject_reason = wire.reject_reason;
+    run.goals_declared = wire.goals_declared;
+    // As in `runExample`: only a kept input reaches a goal.
+    run.goals_reached = if (wire.accepted) wire.goals_reached else &.{};
+    run.outcome = if (!wire.accepted) "rejected" else if (!wire.metric_valid) "invalid_metrics" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "incomplete_observations" else "passed";
+    run.finding_kind = if (!wire.accepted) null else if (!wire.metric_valid) "invalid_observation" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "invalid_observation" else null;
+    return run;
 }
 
 /// The SHA-256 of each input exploration starts from, so a goal the saved
@@ -2088,6 +2165,18 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
         try message.print(allocator, "  {s}\n", .{goal});
     }
     try baselineConsole(allocator, report, &message);
+    // One replayed input that failed is told why here: its report holds the
+    // kind of failure and the log holds the words, which for a recording
+    // (`Model.trace_target`) are the whole verdict.
+    if (commandIs(report.command, "replay") and report.examples.len == 1 and !commandIs(report.examples[0].outcome, "passed")) {
+        const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
+        const line_limit = 1500;
+        for (logFacts(allocator, log_path, report.examples[0].log).messages) |line| {
+            try message.appendSlice(allocator, agent.cut(line, line_limit));
+            if (line.len > line_limit) try message.print(allocator, " ... ({d} more bytes in {s})", .{ line.len - line_limit, log_path });
+            try message.append(allocator, '\n');
+        }
+    }
     // One replayed input is no campaign, so it is told what it reached.
     if (commandIs(report.goals.status, "not_graded") and report.examples.len == 1) {
         const reached = report.examples[0].goals_reached orelse &.{};
@@ -2439,7 +2528,7 @@ fn baselineConsole(allocator: Allocator, report: Report, message: *std.ArrayList
 }
 
 /// `EXE [--target=NAME] PART...`, every part one shell word.
-fn agentCommand(allocator: Allocator, target: []const u8, parts: []const []const u8) []const u8 {
+pub fn agentCommand(allocator: Allocator, target: []const u8, parts: []const []const u8) []const u8 {
     var text: std.ArrayList(u8) = .empty;
     text.appendSlice(allocator, agent.shellWord(allocator, display_executable)) catch {};
     if (selector_needed) text.print(allocator, " {s}", .{agent.targetWord(allocator, target)}) catch {};
@@ -2562,7 +2651,7 @@ fn agentMessages(doc: *agent.Doc, facts: LogFacts) void {
 }
 
 fn agentInput(doc: *agent.Doc, allocator: Allocator, label: []const u8, path: []const u8) void {
-    const bytes = readFile(allocator, path, max_input_len) catch {
+    const bytes = readFile(allocator, path, max_recording_len) catch {
         doc.p("- {s}: `{s}` (unreadable)\n", .{ label, path });
         return;
     };
@@ -3289,7 +3378,7 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
     if (options.arguments.len != 1) return error.ExpectedOneInput;
     const report_dir = try createReportDirectory(allocator, options.report_dir);
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
-    const bytes = try readFile(allocator, options.arguments[0], max_input_len);
+    const bytes = try readFile(allocator, options.arguments[0], max_recording_len);
     const example = Example{ .name = options.arguments[0], .revision = "replay", .bytes = bytes };
     if (commandIs(options.command, "show")) {
         const input_path = try std.fs.path.join(allocator, &.{ report_dir, "input.bin" });

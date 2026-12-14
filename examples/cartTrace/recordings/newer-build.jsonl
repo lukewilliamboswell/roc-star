@@ -1,0 +1,3 @@
+{"seq":2,"name":"action","payload":"{\"Add\":{\"item\":\"tea\",\"cents\":300}}","lost":0}
+{"seq":3,"name":"action","payload":"{\"Discount\":50}","lost":0}
+{"seq":5,"name":"run.end","payload":"{\"ending\":\"exit\"}","lost":0}

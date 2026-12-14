@@ -66,6 +66,17 @@ import Telemetry
 ## declaration it prints to the target's `examples`, after which
 ## `TARGET check` reaches that goal every time.
 ##
+## ## A recorded run
+##
+## Code that cannot run inside a target, such as a native host or an app
+## that talks to a network, can record what it did.
+## [`check_trace`](#Model.check_trace) checks the recorded events against a
+## machine, and [`trace_target`](#Model.trace_target) makes a target whose
+## input is a recording, so `TARGET replay FILE` gives its verdict.
+## [`json_lines`](#Model.json_lines) reads a recording held as one JSON
+## object per row, and [`in_sequence`](#Model.in_sequence) or
+## [`none_lost`](#Model.none_lost) refuses one that lost a record.
+##
 ## ## Rules about steps
 ##
 ## A rule is about a state or about one step. A rule about a step is handed
@@ -112,6 +123,8 @@ Model := [].{
 	## ([`step_always`](#Model.step_always), [`step_sometimes`](#Model.step_sometimes)). Every
 	## engine checks state and step rules, while only a search checks
 	## `always_reachable`, liveness, and fairness rules.
+	## [`check_trace`](#Model.check_trace) leaves `at_rest` alone as well: a
+	## recording says where a run stopped, not what else was enabled there.
 	##
 	## `truth` is what a rule's check returns. Every engine here takes rules
 	## whose checks return `Bool`.
@@ -833,6 +846,132 @@ Model := [].{
 		}
 	}
 
+	## What [`check_trace`](#Model.check_trace) concluded about a recorded run.
+	## `at` is the index of an event in the list, counted from zero.
+	##
+	## - `Accepted`: every event was allowed, no rule broke, and the run
+	##   ended where it may. `state` is where it ended. `reached` names the
+	##   goals met and `unreached` the others, both in the order their rules
+	##   are written, so that together they are [`goals`](#Model.goals).
+	## - `Violated`: the event at `at` broke `rule`: a `step_always` rule on
+	##   the step from `before` to `after`, or an `always` rule in `after`.
+	## - `ViolatedAtStart`: the machine's `init` breaks this `always` rule, so
+	##   no event was read. The machine is wrong, not the recording.
+	## - `Refused`: `allows` refused the event at `at` in `state`, and `why`
+	##   is the reason it gave.
+	## - `Unfinished`: the events ran out in `state`, where `finished` is
+	##   false.
+	##
+	## ```roc
+	## expect Model.check_trace(counter, checks, [Up, Down]).is_accepted()
+	## ```
+	TraceVerdict(state, event) := [
+		Accepted({ state : state, reached : List(Str), unreached : List(Str) }),
+		Violated({ rule : Str, at : U64, event : event, before : state, after : state }),
+		ViolatedAtStart({ rule : Str, state : state }),
+		Refused({ at : U64, event : event, state : state, why : Str }),
+		Unfinished({ state : state }),
+	].{
+		is_eq : _
+
+		## Whether the run was `Accepted`.
+		is_accepted : TraceVerdict(state, event) -> Bool
+		is_accepted = |verdict| match verdict {
+			Accepted(_) => Bool.True
+			_ => Bool.False
+		}
+	}
+
+	## Check a recorded run: the events a program was seen to take, in order,
+	## against a machine that says which runs are allowed.
+	##
+	## A search asks `enabled` for the events of a small world. A recording
+	## holds ids and sizes from ranges too wide to list, so this asks two
+	## questions instead. `allows` says whether an event may happen in a state:
+	## `Ok({})` when it may, and otherwise `Err` with the reason, which the
+	## `Refused` verdict carries as `why`. It is asked before `step` is called
+	## with the event. `finished` says whether a run may stop in a state, and
+	## is asked once, when the events run out.
+	## Have `finished` require the record that ends a run, so that a recording
+	## cut short is `Unfinished` and an empty one cannot pass.
+	##
+	## Every `always` rule is checked in `init` and in the state after each
+	## event, and every `step_always` rule on each step. The first failure
+	## ends the check. `sometimes` and `step_sometimes` goals are reported as
+	## `reached` or `unreached` and never fail a run. The other kinds of rule
+	## say nothing about one finite recording and are ignored: `at_rest`
+	## (where a recording may stop is `finished`'s question), and
+	## `always_reachable`, `eventually`, `leads_to` and the fairness rules
+	## (only a search checks those). `enabled` is not asked.
+	##
+	## ```roc
+	## checks = { allows: Model.allows_enabled(counter), finished: |n| n == 0 }
+	##
+	## expect Model.check_trace(counter, checks, [Up, Up, Up, Down, Down, Down]) == Accepted({ state: 0, reached: ["reaches three"], unreached: [] })
+	## expect Model.check_trace(counter, checks, [Up, Down, Down]) == Refused({ at: 2, event: Down, state: 0, why: "not among the events enabled here" })
+	## expect Model.check_trace(counter, checks, [Up, Up]) == Unfinished({ state: 2 })
+	## ```
+	check_trace : Machine(state, event), { allows : state, event -> Try({}, Str), finished : state -> Bool }, List(event) -> TraceVerdict(state, event)
+	check_trace = |machine, { allows, finished }, events| {
+		rules = sorted(machine.rules)
+		var $state = machine.init
+		match first_broken(rules.always, $state) {
+			Broken(rule) => {
+				return ViolatedAtStart({ rule, state: $state })
+			}
+			Fine => {}
+		}
+		var $reached = reached(rules.goals, $state, [])
+		var $at = 0.U64
+		for event in events {
+			match allows($state, event) {
+				Err(why) => {
+					return Refused({ at: $at, event, state: $state, why })
+				}
+				Ok(_) => {}
+			}
+			step = { before: $state, event, after: (machine.step)($state, event) }
+			broken = match first_broken(rules.always, step.after) {
+				Fine => first_broken(rules.step_always, step)
+				Broken(rule) => Broken(rule)
+			}
+			match broken {
+				Broken(rule) => {
+					return Violated({ rule, at: $at, event, before: step.before, after: step.after })
+				}
+				Fine => {}
+			}
+			$reached = reached(rules.step_goals, step, reached(rules.goals, step.after, $reached))
+			$state = step.after
+			$at = $at + 1
+		}
+		if finished($state) {
+			met = $reached
+			goals_in_order = waiting(rules.goals, rules.step_goals)
+			Accepted({ state: $state, reached: goals_in_order.keep_if(|name| met.contains(name)), unreached: goals_in_order.drop_if(|name| met.contains(name)) })
+		} else {
+			Unfinished({ state: $state })
+		}
+	}
+
+	## An `allows` for [`check_trace`](#Model.check_trace) that asks the
+	## machine's `enabled`: an event is allowed in a state when `enabled`
+	## lists it there, and refused with the same reason everywhere else. Use
+	## it when the recorded events come from the small world `enabled` lists.
+	## A recording with ids or sizes outside that world needs an `allows` of
+	## its own, which can also give a reason for each refusal.
+	##
+	## ```roc
+	## expect Model.allows_enabled(counter)(0, Up) == Ok({})
+	## expect Model.allows_enabled(counter)(0, Down) == Err("not among the events enabled here")
+	## ```
+	allows_enabled : Machine(state, event) -> (state, event -> Try({}, Str))
+		where [event.is_eq : event, event -> Bool]
+	allows_enabled = |machine| {
+		enabled = machine.enabled
+		|state, event| if (enabled(state).contains(event)) Ok({}) else Err("not among the events enabled here")
+	}
+
 	## What [`step_from`](#Model.step_from) concluded about one step from a given state.
 	##
 	## - `Outside`: the state itself breaks this `always` rule, so it says nothing. A fuzz target rejects it.
@@ -966,6 +1105,239 @@ Model := [].{
 		},
 		show: |bytes| Str.inspect(decode(bytes)),
 	}).with_goals(goals(machine))
+
+	## Configuration for [`trace_target`](#Model.trace_target).
+	##
+	## - `decode` turns a recording's bytes into its events, or says why it
+	##   cannot.
+	## - `allows` and `finished` are those of [`check_trace`](#Model.check_trace).
+	## - `examples` are recordings to check on every run of `TARGET check`,
+	##   each one a run the machine accepts. Embed a file's bytes with
+	##   `import "recordings/run.jsonl" as run : List(U8)` and declare them
+	##   with `Fuzz.saved({ name: "a full run", revision: "1", bytes: run })`.
+	TraceTarget(state, event) := {
+		name : Str,
+		machine : Machine(state, event),
+		decode : List(U8) -> Try(List(event), Str),
+		allows : state, event -> Try({}, Str),
+		finished : state -> Bool,
+		examples : List(Fuzz.Example(List(U8))) ?? [],
+	}
+
+	## A recorded run as a target's input: `decode` turns a recording's
+	## bytes into events and [`check_trace`](#Model.check_trace) checks them
+	## with `allows` and `finished`. `TARGET replay FILE` gives the verdict
+	## for one recording.
+	##
+	## ```roc
+	## target = Model.trace_target({ name: "job lifecycle", machine, decode, allows, finished })
+	## ```
+	##
+	## `decode` returns an error for bytes it cannot read, and the target then
+	## fails with `recording unreadable:` and that error. Never have it return
+	## an empty list instead: a run with no events breaks no rule.
+	## [`json_lines`](#Model.json_lines) reads the usual form, one JSON
+	## object per row, and [`in_sequence`](#Model.in_sequence) or
+	## [`none_lost`](#Model.none_lost) refuses a recording that lost a record.
+	##
+	## A run that is not `Accepted` fails with `recording rejected:`, the
+	## verdict with the index of the event and the rule broken or the reason
+	## for a refusal, the number of events decoded, then the event and the
+	## machine's state around it, on one line:
+	##
+	## ```text
+	## recording rejected: Violated({ rule: "never above three", at: 3 }) of 5 events; event 3: Up; before: 3; after: 4
+	## recording rejected: Refused({ at: 2, why: "not among the events enabled here" }) of 4 events; event 2: Down; state: 0
+	## recording rejected: Unfinished after 2 events; state: 2
+	## ```
+	##
+	## The runner writes that line to `run.log` in the report directory it
+	## names, and `--agent` prints it. The events before the one named are
+	## not printed. `TARGET show FILE` lists every decoded event beside its
+	## index and does not run the machine.
+	##
+	## The machine's goals are declared to the runner as they are for
+	## [`apply_target`](#Model.apply_target), so `replay` names the goals an
+	## accepted recording reached, and `check` grades them over the
+	## `examples`. A campaign is not this target's use: bytes a fuzzer makes
+	## are an unreadable recording, and so a finding.
+	trace_target : TraceTarget(state, event) -> Target
+	trace_target = |config| {
+		machine = config.machine
+		decode = config.decode
+		checks = { allows: config.allows, finished: config.finished }
+		Fuzz.target_with!({
+			name: config.name,
+			examples: config.examples,
+			generator: Fuzz.raw_bytes,
+			test!: |bytes| match decode(bytes) {
+				Err(problem) => crash "recording unreadable: ${problem}"
+				Ok(events) => {
+					fuzz_coverage!(Apply, events.len())
+					match check_trace(machine, checks, events) {
+						Accepted(found) => kept!(found.reached)
+						rejected => crash trace_rejection(rejected, events.len())
+					}
+				}
+			},
+			show: |bytes| match decode(bytes) {
+				Ok(events) => trace_listing(events)
+				Err(problem) => "recording unreadable: ${problem}"
+			},
+		}).with_goals(goals(machine))
+	}
+
+	## Read a recording held as JSON lines: one JSON object on each line,
+	## parsed into `row` with Roc's derived JSON parsing. A row's fields name
+	## the keys it needs, and other keys are skipped. A field of type
+	## `Try(a, [Null])` reads a JSON `null` as `Err(Null)`.
+	##
+	## The error names the first line that is not a `row`, counting from one,
+	## and quotes its start. The parser's own message is `Missing field: NAME`,
+	## or `Invalid JSON` for text that is not JSON and for a value of the
+	## wrong type, such as a `null` in a `U64` field or a number that does
+	## not fit. The parser does not say which value, so for a line that is a
+	## JSON object the error lists what each key holds, to set beside the
+	## row's fields:
+	##
+	## ```text
+	## line 3: Invalid JSON (seq: number, id: string, lost: number): {"seq":3,"id":"7","lost":0}
+	## ```
+	##
+	## Blank lines are skipped, so a final newline is fine, and no lines at
+	## all is `Ok([])`. The bytes must be UTF-8; a byte-order mark before the
+	## first line is skipped.
+	##
+	## ```roc
+	## Row : { seq : U64, name : Str }
+	##
+	## rows : Try(List(Row), Str)
+	## rows = Model.json_lines("{\"seq\":1,\"name\":\"run.start\"}\n{\"seq\":2}\n".to_utf8())
+	##
+	## expect rows == Err("line 2: Missing field: name: {\"seq\":2}")
+	## ```
+	json_lines : List(U8) -> Try(List(row), Str)
+		where [row.Json.Parseable([InvalidJson(Str)])]
+	json_lines = |bytes| {
+		text_bytes = match bytes {
+			[0xEF, 0xBB, 0xBF, .. as rest] => rest
+			[0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => {
+				return Err("line 1: not UTF-8: the file starts with a UTF-16 byte-order mark")
+			}
+			_ => bytes
+		}
+		lines = text_bytes.split_on('\n')
+		var $rows = List.with_capacity(lines.len())
+		var $line = 0.U64
+		for line in lines {
+			$line = $line + 1
+			match Str.from_utf8(line) {
+				Err(_) => {
+					return Err("line ${$line.to_str()}: not UTF-8: ${line_start(line)}")
+				}
+				Ok(text) => {
+					if !text.trim().is_empty() {
+						parsed : Try(row, [InvalidJson(Str)])
+						parsed = Json.parse(text)
+						match parsed {
+							Ok(row) => {
+								$rows = $rows.append(row)
+							}
+							Err(InvalidJson(problem)) => {
+								return Err("line ${$line.to_str()}: ${json_problem(problem, line)}")
+							}
+						}
+					}
+				}
+			}
+		}
+		Ok($rows)
+	}
+
+	## Parse a JSON value held as text, such as an event's payload in a text
+	## column, into the caller's type with Roc's derived JSON parsing. The
+	## error is the parser's message, with what each key holds when the text
+	## is a JSON object, as for [`json_lines`](#Model.json_lines), and the
+	## start of the text.
+	##
+	## ```roc
+	## Action : [Add({ item : Str }), Checkout]
+	##
+	## action : Str -> Try(Action, Str)
+	## action = |payload| Model.json_text(payload)
+	##
+	## expect action("{\"Add\":{\"item\":\"tea\"}}") == Ok(Add({ item: "tea" }))
+	## expect action("\"Checkout\"") == Ok(Checkout)
+	## expect action("{\"Discount\":50}") == Err("Invalid JSON (Discount: number): {\"Discount\":50}")
+	## ```
+	json_text : Str -> Try(a, Str)
+		where [a.Json.Parseable([InvalidJson(Str)])]
+	json_text = |text| {
+		parsed : Try(a, [InvalidJson(Str)])
+		parsed = Json.parse(text)
+		parsed.map_err(|InvalidJson(problem)| json_problem(problem, text.to_utf8()))
+	}
+
+	## Require the rows' sequence numbers to go up by exactly one from the
+	## first row's. A recorder that drops a record leaves its number unused,
+	## and a lost record can hide a broken rule, so check this before trusting
+	## the rows. The error names the first number out of place.
+	##
+	## The first number need not be 1: only a gap after the first row is an
+	## error. Give it every row of the recording. Rows that a query has
+	## already filtered have gaps where the other rows were, and
+	## [`none_lost`](#Model.none_lost) is the check for those.
+	##
+	## ```roc
+	## expect Model.in_sequence([{ seq: 7 }, { seq: 8 }], |row| row.seq) == Ok({})
+	## expect Model.in_sequence([{ seq: 7 }, { seq: 9 }], |row| row.seq) == Err("sequence number 9 follows 7 where 8 was due")
+	## ```
+	in_sequence : List(row), (row -> U64) -> Try({}, Str)
+	in_sequence = |rows, number| {
+		var $last = 0.U64
+		var $first = Bool.True
+		for row in rows {
+			found = number(row)
+			if !$first and (found == 0 or found - 1 != $last) {
+				due = if ($last == U64.highest) "no higher number" else ($last + 1).to_str()
+				return Err("sequence number ${found.to_str()} follows ${$last.to_str()} where ${due} was due")
+			}
+			$first = Bool.False
+			$last = found
+		}
+		Ok({})
+	}
+
+	## Require that a recording lost no record, for rows a query has filtered.
+	## The query gives every row one more column: the number of records the
+	## whole recording lost, which is its highest sequence number less its
+	## number of records when the recorder numbers them from 1.
+	##
+	## ```text
+	## SELECT seq, name, (SELECT max(seq) - count(*) FROM trace) AS lost
+	## FROM trace WHERE scope = 'host' ORDER BY seq;
+	## ```
+	##
+	## `lost` reads that column, and the error is for the first row where it
+	## is not zero. The count cannot see records lost after the last one
+	## kept, and no rows at all is `Ok({})`, so also require the record that
+	## ends a run: select it, and have `finished` or `decode` ask for it.
+	##
+	## ```roc
+	## expect Model.none_lost([{ seq: 4, lost: 0 }, { seq: 9, lost: 0 }], |row| row.lost) == Ok({})
+	## expect Model.none_lost([{ seq: 4, lost: 2 }, { seq: 9, lost: 2 }], |row| row.lost) == Err("the recording lost 2 records")
+	## ```
+	none_lost : List(row), (row -> U64) -> Try({}, Str)
+	none_lost = |rows, lost| {
+		for row in rows {
+			count = lost(row)
+			if count != 0 {
+				records = if (count == 1) "1 record" else "${count.to_str()} records"
+				return Err("the recording lost ${records}")
+			}
+		}
+		Ok({})
+	}
 
 	## One step from a generated state as a fuzz target:
 	## [`step_from`](#Model.step_from) on whatever `generator` makes. A state
@@ -1324,19 +1696,19 @@ Model := [].{
 		for rule in rules {
 			match rule {
 				Always(name, test) => {
-					$always = $always.append({ id: $id, name, test })
+					$always = $always.append({ id: $id, name, test: erased(test) })
 				}
 				Sometimes(name, test) => {
-					$goals = $goals.append({ id: $id, name, test })
+					$goals = $goals.append({ id: $id, name, test: erased(test) })
 				}
 				AtRest(name, test) => {
-					$rest = $rest.append({ id: $id, name, test })
+					$rest = $rest.append({ id: $id, name, test: erased(test) })
 				}
 				StepAlways(name, test) => {
-					$step_always = $step_always.append({ id: $id, name, test })
+					$step_always = $step_always.append({ id: $id, name, test: erased(test) })
 				}
 				StepSometimes(name, test) => {
-					$step_goals = $step_goals.append({ id: $id, name, test })
+					$step_goals = $step_goals.append({ id: $id, name, test: erased(test) })
 				}
 				AlwaysReachable(name, _) => {
 					$unsupported = $unsupported.append({ name, kind: "always_reachable" })
@@ -3499,6 +3871,21 @@ rule_names = |rules| {
 	$names
 }
 
+## A rule's test as the engines hold it: taken through a `Box`.
+##
+## This works around a fault in the Roc compiler's lambda-set specialization,
+## the default of `roc build`. A top-level list of closures that two
+## expressions each extend with the same number of closures of their own is
+## compiled once for both, and one of the two then calls the wrong closures.
+## Two machines in one suite that shared a top-level list of rules had one
+## machine's rules checked with another rule's test under the right rule's
+## name, so a compiled target passed a run that broke a rule, and `roc test`
+## did not. A closure that goes through a `Box` is held as a plain function
+## value from where it is made, which the fault does not reach. The suite
+## in `tests/targets/fixtures/modelSharedRules.roc` fails without this.
+erased : (subject -> truth) -> (subject -> truth)
+erased = |test| Box.unbox(Box.box(test))
+
 sorted : List(Model.Rule(state, event, Bool)) -> Sorted(state, event)
 sorted = |rules| {
 	var $always = []
@@ -3516,34 +3903,34 @@ sorted = |rules| {
 		name = names.get($id) ?? ""
 		match rule {
 			Always(_, test) => {
-				$always = $always.append({ id: $id, name, test })
+				$always = $always.append({ id: $id, name, test: erased(test) })
 			}
 			Sometimes(_, test) => {
-				$goals = $goals.append({ id: $id, name, test })
+				$goals = $goals.append({ id: $id, name, test: erased(test) })
 			}
 			AtRest(_, test) => {
-				$rest = $rest.append({ id: $id, name, test })
+				$rest = $rest.append({ id: $id, name, test: erased(test) })
 			}
 			AlwaysReachable(_, test) => {
-				$reachable = $reachable.append({ id: $id, name, test })
+				$reachable = $reachable.append({ id: $id, name, test: erased(test) })
 			}
 			Eventually(_, target) => {
-				$liveness = $liveness.append({ id: $id, name, kind: Eventually(target) })
+				$liveness = $liveness.append({ id: $id, name, kind: Eventually(erased(target)) })
 			}
 			LeadsTo(_, trigger, response) => {
-				$liveness = $liveness.append({ id: $id, name, kind: LeadsTo(trigger, response) })
+				$liveness = $liveness.append({ id: $id, name, kind: LeadsTo(erased(trigger), erased(response)) })
 			}
 			WeaklyFair(_, matches) => {
-				$weakly_fair = $weakly_fair.append({ id: $id, name, test: matches })
+				$weakly_fair = $weakly_fair.append({ id: $id, name, test: erased(matches) })
 			}
 			StronglyFair(_, matches) => {
-				$strongly_fair = $strongly_fair.append({ id: $id, name, test: matches })
+				$strongly_fair = $strongly_fair.append({ id: $id, name, test: erased(matches) })
 			}
 			StepAlways(_, test) => {
-				$step_always = $step_always.append({ id: $id, name, test })
+				$step_always = $step_always.append({ id: $id, name, test: erased(test) })
 			}
 			StepSometimes(_, test) => {
-				$step_goals = $step_goals.append({ id: $id, name, test })
+				$step_goals = $step_goals.append({ id: $id, name, test: erased(test) })
 			}
 		}
 		$id = $id + 1
@@ -4749,6 +5136,199 @@ drive = |machine, choices, choose| {
 	{ trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: Nothing }
 }
 
+## What a `trace_target` says of a recording that was not accepted: the
+## verdict with the index of its event and the number of events decoded,
+## then the event and the states around it. The events before it are left
+## out, because a recording holds thousands. It is one line, the most
+## telling part first, because the runner's reports quote the line that a
+## failure starts with.
+trace_rejection : Model.TraceVerdict(state, event), U64 -> Str
+trace_rejection = |verdict, count| {
+	events = if (count == 1) "1 event" else "${count.to_str()} events"
+	told = match verdict {
+		Accepted(_) => "Accepted, ${events}"
+		Violated({ rule, at, event, before, after }) => "Violated({ rule: ${Str.inspect(rule)}, at: ${at.to_str()} }) of ${events}; event ${at.to_str()}: ${Str.inspect(event)}; before: ${Str.inspect(before)}; after: ${Str.inspect(after)}"
+		ViolatedAtStart({ rule, state }) => "ViolatedAtStart({ rule: ${Str.inspect(rule)} }) before any of ${events}; state: ${Str.inspect(state)}"
+		Refused({ at, event, state, why }) => "Refused({ at: ${at.to_str()}, why: ${Str.inspect(why)} }) of ${events}; event ${at.to_str()}: ${Str.inspect(event)}; state: ${Str.inspect(state)}"
+		Unfinished({ state }) => "Unfinished after ${events}; state: ${Str.inspect(state)}"
+	}
+	"recording rejected: ${told}"
+}
+
+## What a `trace_target` shows for a recording: how many events it decodes
+## to, then each event beside its index, the `at` of a rejection.
+trace_listing : List(event) -> Str
+trace_listing = |events| {
+	var $lines = List.with_capacity(events.len() + 1)
+	$lines = $lines.append(if (events.len() == 1) "1 event" else "${events.len().to_str()} events")
+	var $at = 0.U64
+	for event in events {
+		$lines = $lines.append("${$at.to_str()}: ${Str.inspect(event)}")
+		$at = $at + 1
+	}
+	Str.join_with($lines, "\n")
+}
+
+## A JSON parser's problem with the text it was given, and the start of that
+## text. `Invalid JSON` is all the parser says of a value of the wrong type,
+## so what each key of an object holds is added for the reader to compare
+## with the fields asked for.
+json_problem : Str, List(U8) -> Str
+json_problem = |problem, text| {
+	kinds = if (problem == "Invalid JSON") value_kinds(text) else ""
+	if kinds.is_empty() {
+		"${problem}: ${line_start(text)}"
+	} else {
+		"${problem} (${kinds}): ${line_start(text)}"
+	}
+}
+
+## What the keys of a JSON object hold, as `seq: number, id: string`: the
+## first sixteen keys, and nothing when the text is not an object. It reads
+## only far enough to tell one kind of value from another, so it is for an
+## error message about text a parser has already refused.
+value_kinds : List(U8) -> Str
+value_kinds = |text| {
+	var $at = after_spaces(text, 0)
+	match text.get($at) {
+		Ok('{') => {}
+		_ => {
+			return ""
+		}
+	}
+	$at = $at + 1
+	var $kinds = []
+	while $kinds.len() < 16 {
+		$at = after_spaces(text, $at)
+		match text.get($at) {
+			Ok('"') => {}
+			_ => {
+				break
+			}
+		}
+		key_end = after_string(text, $at)
+		key = Str.from_utf8_lossy(text.sublist({ start: $at + 1, len: if (key_end >= $at + 2) key_end - $at - 2 else 0 }))
+		$at = after_spaces(text, key_end)
+		match text.get($at) {
+			Ok(':') => {}
+			_ => {
+				break
+			}
+		}
+		$at = after_spaces(text, $at + 1)
+		kind = match text.get($at) {
+			Ok('"') => "string"
+			Ok('{') => "object"
+			Ok('[') => "array"
+			Ok('t') | Ok('f') => "boolean"
+			Ok('n') => "null"
+			Ok(byte) if byte == '-' or (byte >= '0' and byte <= '9') => "number"
+			_ => {
+				break
+			}
+		}
+		$kinds = $kinds.append("${key}: ${kind}")
+		$at = after_value(text, $at)
+		match text.get($at) {
+			Ok(',') => {
+				$at = $at + 1
+			}
+			_ => {
+				break
+			}
+		}
+	}
+	Str.join_with($kinds, ", ")
+}
+
+## The index of the first byte at or after `at` that is not JSON whitespace.
+after_spaces : List(U8), U64 -> U64
+after_spaces = |text, at| {
+	var $at = at
+	while $at < text.len() {
+		match text.get($at) {
+			Ok(' ') | Ok('\t') | Ok('\r') | Ok('\n') => {
+				$at = $at + 1
+			}
+			_ => {
+				break
+			}
+		}
+	}
+	$at
+}
+
+## The index after the JSON string that opens at `at`, or the length of the
+## text when the string does not close.
+after_string : List(U8), U64 -> U64
+after_string = |text, at| {
+	var $at = at + 1
+	while $at < text.len() {
+		match text.get($at) {
+			Ok('\\') => {
+				$at = $at + 2
+			}
+			Ok('"') => {
+				return $at + 1
+			}
+			_ => {
+				$at = $at + 1
+			}
+		}
+	}
+	text.len()
+}
+
+## The index of the comma or closing brace that ends the JSON value at `at`
+## in its object, or the length of the text when there is none.
+after_value : List(U8), U64 -> U64
+after_value = |text, at| {
+	var $at = at
+	var $depth = 0.U64
+	while $at < text.len() {
+		match text.get($at) {
+			Ok('"') => {
+				$at = after_string(text, $at)
+			}
+			Ok('{') | Ok('[') => {
+				$depth = $depth + 1
+				$at = $at + 1
+			}
+			Ok('}') | Ok(']') => {
+				if $depth == 0 {
+					return $at
+				}
+				$depth = $depth - 1
+				$at = $at + 1
+			}
+			Ok(',') => {
+				if $depth == 0 {
+					return $at
+				}
+				$at = $at + 1
+			}
+			_ => {
+				$at = $at + 1
+			}
+		}
+	}
+	text.len()
+}
+
+## The start of a line of a recording, for an error that names it: at most
+## 160 bytes, cut back to an ASCII character so that none is split.
+line_start : List(U8) -> Str
+line_start = |line| {
+	if line.len() <= 160 {
+		return Str.from_utf8_lossy(line)
+	}
+	var $kept = line.take_first(160)
+	while ($kept.last() ?? 0) >= 128 {
+		$kept = $kept.drop_last(1)
+	}
+	"${Str.from_utf8_lossy($kept)}..."
+}
+
 # ---------------------------------------------------------------------------
 # The toolbox checked against a machine small enough to work out by hand: a
 # counter that may go up to `top`, and a rule that says it stays below `limit`.
@@ -4815,6 +5395,35 @@ expect Model.check(lift, { depth: 10 }) == { verdict: Deadlock({ rule: "the lift
 expect Model.walk(lift, [0, 1, 0, 0, 1, 1]).verdict == Deadlock({ rule: "the lift never jams" })
 expect Model.walk(lift, [0, 1, 0]).verdict == Completed
 expect Model.step_from(lift, 2) == Stuck({ rule: "the lift never jams" })
+
+# A recorded run: `allows` is asked before each event and `finished` at the end.
+counted : { allows : U64, [Up, Down] -> Try({}, Str), finished : U64 -> Bool }
+counted = { allows: Model.allows_enabled(counter(9, 5)), finished: |n| n == 0 }
+
+expect Model.check_trace(counter(9, 5), counted, [Up, Up, Up, Down, Down, Down]) == Accepted({ state: 0, reached: ["reaches three"], unreached: [] })
+expect Model.check_trace(counter(9, 5), counted, [Up, Down]) == Accepted({ state: 0, reached: [], unreached: ["reaches three"] })
+expect Model.check_trace(counter(9, 5), counted, [Up, Up, Up, Up, Up, Up]) == Violated({ rule: "stays below the limit", at: 4, event: Up, before: 4, after: 5 })
+expect Model.check_trace(counter(9, 5), counted, [Up, Down, Down, Up]) == Refused({ at: 2, event: Down, state: 0, why: "not among the events enabled here" })
+expect Model.check_trace(counter(9, 5), counted, [Up, Up]) == Unfinished({ state: 2 })
+expect Model.check_trace(counter(9, 0), counted, [Up]) == ViolatedAtStart({ rule: "stays below the limit", state: 0 })
+expect Model.check_trace(counter(9, 5), counted, []).is_accepted()
+expect !Model.check_trace(counter(9, 5), counted, [Up]).is_accepted()
+
+# A rejection names its event by index and leaves the events before it out.
+expect trace_rejection(Model.check_trace(counter(9, 5), counted, [Up, Up, Up, Up, Up, Up]), 6) == "recording rejected: Violated({ rule: \"stays below the limit\", at: 4 }) of 6 events; event 4: Up; before: 4; after: 5"
+expect trace_rejection(Model.check_trace(counter(9, 5), counted, [Up, Down, Down, Up]), 4) == "recording rejected: Refused({ at: 2, why: \"not among the events enabled here\" }) of 4 events; event 2: Down; state: 0"
+expect trace_rejection(Model.check_trace(counter(9, 5), counted, [Up]), 1) == "recording rejected: Unfinished after 1 event; state: 1"
+expect trace_rejection(Model.check_trace(counter(9, 0), counted, [Up]), 1) == "recording rejected: ViolatedAtStart({ rule: \"stays below the limit\" }) before any of 1 event; state: 0"
+expect trace_listing([Up, Down]) == "2 events\n0: Up\n1: Down"
+expect trace_listing(counted_none) == "0 events"
+
+counted_none : List([Up, Down])
+counted_none = []
+
+# An error quotes the start of a long line and never splits a character.
+expect line_start("short".to_utf8()) == "short"
+expect line_start(Str.repeat("a", 159).concat("\u(e9)tail").to_utf8()) == Str.repeat("a", 159).concat("...")
+expect line_start(Str.repeat("a", 158).concat("\u(e9)tail").to_utf8()) == Str.repeat("a", 158).concat("...")
 
 # Telemetry lasso step-purpose alignment (`cycle_start_step = stem.len() + 1`).
 expect step_trace_purpose("counterexample", Bool.False, 0, 0) == "counterexample"

@@ -46,6 +46,9 @@ Stateful code (deep models and proofs):: Continue with
 <<deep-states-liveness-and-symbolic-models>> for larger state spaces, recovery
 and liveness rules, mutation checks, partial-order reduction, and symbolic
 models cross-checked against concrete code.
+Recorded runs:: Read <<check-recorded-runs>> to check a recording of a host or
+an app against a model, and <<observability-for-platform-authors>> for what a
+platform must record to make that possible.
 Integer proofs (fundamentals):: Read <<prove-facts-about-integer-arithmetic>> to
 check a claim about fixed-width integers for every value at once, or get exact
 values that break it.
@@ -80,6 +83,10 @@ include::observations.adoc[leveloffset=+1]
 include::modelling.adoc[leveloffset=+1]
 
 include::modelling-advanced.adoc[leveloffset=+1]
+
+include::traces.adoc[leveloffset=+1]
+
+include::platform-observability.adoc[leveloffset=+1]
 
 include::solve.adoc[leveloffset=+1]
 

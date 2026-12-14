@@ -1,0 +1,463 @@
+[#check-recorded-runs]
+= Check recorded runs against a model
+
+A fuzz target and a model search both run your code inside the target. Some
+behavior cannot run there: a native host, a window loop, an app that talks to a
+network. For that code, record what happened while it ran and check the
+recording against a `Model.Machine`. The machine says which sequences of events
+are allowed; the recording says which sequence took place.
+
+Two kinds of author write these checks, with the same API:
+
+An app author:: checks rules about their own application, such as "an order is
+never shipped before it is paid". Their events are the app's own.
+A platform author:: checks rules about the host, such as "every effect request
+gets exactly one answer". Their events are the platform's.
+
+Both read the same recording. The platform decides what is recorded; see
+xref:platform-observability.adoc#observability-for-platform-authors[Observability for platform authors].
+
+.From a recording to a verdict
+[mermaid]
+....
+flowchart LR
+    Run["Program runs and records"] --> Db["Recording (SQLite)"]
+    Db -->|"your SQL query"| Rows["Rows, in order"]
+    Rows -->|"decode"| Events["List of events"]
+    Events --> Machine["Model.Machine"]
+    Machine --> Verdict["Accepted, or the first event that breaks a rule"]
+....
+
+The snippets in this chapter come from `examples/jobTrace`, a platform
+author's check, and `examples/cartTrace`, an app author's.
+
+== Describe what a run may contain
+
+Write a machine whose events are the recorded events. An event carries what the
+recorder saw, including results, so that a rule can compare the recorded value
+with the one the machine expects.
+
+[source,roc]
+----
+import star.Model
+
+Event : [Requested(U64), Started(U64), Completed(U64, Outcome), Delivered(U64), Ended]
+
+Outcome : [Answered, Failed]
+
+Phase : [Asked, Running, Done(Outcome)]
+
+State : { open : List({ id : U64, phase : Phase }), newest : U64, ended : Bool }
+
+machine : Model.Machine(State, Event)
+machine = {
+	init: { open: [], newest: 0, ended: Bool.False },
+	enabled: small_world,
+	step: |state, event| advance(state, event) ?? state,
+	rules: [
+		Model.always("at most two jobs run at once", |state| running(state) <= 2),
+		Model.sometimes("a job fails", |state| state.open.any(|job| job.phase == Done(Failed))),
+	],
+}
+----
+
+Keep one function, here `advance : State, Event -> Try(State, Str)`, that
+returns the next state or the reason an event may not happen in a state. Use it
+for `step`, for the small world that `enabled` lists, and for `allows` below,
+so the three cannot disagree.
+
+[source,roc]
+----
+advance = |state, event| match event {
+	Delivered(id) => if (completed(state, id)) Ok(delivered(state, id)) else Err("a job is delivered after it completes: ${standing(state, id)}")
+	...
+}
+----
+
+The same machine still works with `Model.check`. Search the small world first:
+a rule that fails there is a mistake in the machine, found before any recording
+is involved.
+
+== Select the rows
+
+Write the query that selects one run's rows, in order, and keep it beside the
+suite. Name every column once.
+
+[source,sql]
+----
+-- queries/jobs.sql
+SELECT seq,
+       name,
+       payload ->> 'id' AS id,
+       payload ->> 'outcome' AS outcome,
+       (SELECT max(seq) - count(*) FROM trace) AS lost
+FROM trace
+WHERE scope = 'host' AND (name LIKE 'job.%' OR name = 'run.end')
+ORDER BY seq;
+----
+
+`payload ->> 'id'` reads one field of a JSON payload as an SQL value: a JSON
+true or false becomes 1 or 0, and a field that is absent becomes `NULL`.
+`payload -> 'value'` keeps the field as JSON text, for `Model.json_text` to
+parse into a Roc type.
+
+The `lost` column counts the records missing from the whole recording, and is
+the same on every row. A platform numbers its records from 1 and leaves a
+number unused when it drops a record, so the highest number less the number of
+records is how many were lost, whichever rows the `WHERE` keeps.
+
+== Decode rows into events
+
+A recording reaches the target as bytes holding one JSON object per row.
+`Model.json_lines` parses them into a list of records whose fields name the
+columns you selected. A column that can be `NULL` has the type
+`Try(a, [Null])`. Map each row to an event, and return an error for anything
+you do not recognize.
+
+[source,roc]
+----
+Row : { seq : U64, name : Str, id : Try(U64, [Null]), outcome : Try(Str, [Null]), lost : U64 }
+
+decode : List(U8) -> Try(List(Event), Str)
+decode = |bytes| {
+	rows : List(Row)
+	rows = Model.json_lines(bytes)?
+	Model.none_lost(rows, |row| row.lost)?
+	rows.map_try(
+		|row| match (row.name, row.id, row.outcome) {
+			("job.requested", Ok(id), _) => Ok(Requested(id))
+			("job.started", Ok(id), _) => Ok(Started(id))
+			("job.completed", Ok(id), Ok("ok")) => Ok(Completed(id, Answered))
+			("job.completed", Ok(id), Ok("error")) => Ok(Completed(id, Failed))
+			("job.delivered", Ok(id), _) => Ok(Delivered(id))
+			("run.end", _, _) => Ok(Ended)
+			_ => Err("row ${row.seq.to_str()}: not a job record this build knows: ${Str.inspect(row)}")
+		},
+	)
+}
+----
+
+`Invalid JSON` on a line that looks well formed means a value has the wrong
+type for its field, or a number does not fit, such as a negative in a `U64`.
+The message lists what each key of that line holds; compare it with the row's
+fields. A payload key that is a string on some rows and a number on others
+needs a `CAST` in the query.
+
+An unreadable recording must be an error. A decoder that returns an empty list
+for bytes it cannot read turns a broken file into a run with no events, and a
+run with no events breaks no rule.
+
+`Model.none_lost` fails with `the recording lost N records` unless `lost` is
+zero on every row. A lost record can hide a broken rule; see
+<<gate-on-completeness>>.
+
+A platform records more at some settings than at others. If the machine needs
+records that only one detail level holds, or needs payloads, select the
+setting and refuse a recording made without it. A query over such a recording
+otherwise returns a short run that breaks no rule.
+
+[source,sql]
+----
+(SELECT value FROM trace_meta WHERE key = 'detail') AS detail
+----
+
+== Say what is allowed and where a run may end
+
+A search asks `enabled` for a list of events. A recording carries ids and sizes
+from ranges too large to list, so checking a recording asks a question instead:
+
+`allows : state, event -> Try({}, Str)`:: May this event happen in this state?
+Return `Ok({})` if it may, or `Err` with the reason. A refused event stops the
+check with `Refused`, which carries the reason.
+`finished : state -> Bool`:: May a run stop in this state? A recording that
+ends elsewhere gives `Unfinished`. Use it to require the end record, so that a
+truncated file cannot pass.
+
+[source,roc]
+----
+checks = {
+	allows: |state, event| advance(state, event).map_ok(|_| {}),
+	finished: |state| state.ended,
+}
+----
+
+`Model.allows_enabled(machine)` builds `allows` from the machine's `enabled`
+list when the events come from a small set.
+
+An event that `allows` refuses never reaches the rules. When `allows` asks the
+same function as `step`, a break in the order of events is reported as
+`Refused` with that function's reason, so make each reason say which
+expectation failed. Rules then report what the guard does not decide: limits
+the small world cannot reach, recorded results, costs, and every rule when the
+machine's `step` is an app's real code.
+
+For a larger protocol, let `allows` refuse only a record that makes no sense,
+such as an end with no begin, and state the protocol as rules. A rule has a
+name in every rejection, the search checks it too, and a goal can only be a
+rule.
+
+== Check a trace under roc test
+
+`Model.check_trace` is pure. Use it in an `expect` to pin a short run:
+
+[source,roc]
+----
+expect Model.check_trace(machine, checks, [Requested(1), Started(1), Completed(1, Answered), Delivered(1), Ended]).is_accepted()
+----
+
+To pin a recording that failed, save its rows beside the suite and import the
+file. A failing `expect` prints no values, so compare with the whole verdict:
+
+[source,roc]
+----
+import "recordings/refused.jsonl" as refused : List(U8)
+
+verdict : List(U8) -> Try(Model.TraceVerdict(State, Event), Str)
+verdict = |bytes| Ok(Model.check_trace(machine, checks, decode(bytes)?))
+
+expect verdict(refused) == Ok(Refused({ at: 2, event: Delivered(1), state: { open: [{ id: 1, phase: Running }], newest: 1, ended: Bool.False }, why: "a job is delivered after it completes: job 1 is running" }))
+----
+
+[cols="1,3",options="header"]
+|===
+|Result |Meaning
+
+|`Accepted({ state, reached, unreached })`
+|Every event was allowed, no rule broke, and the run finished. `reached` and
+`unreached` name the machine's goals in the order their rules are written.
+
+|`Violated({ rule, at, event, before, after })`
+|The event at index `at`, counted from zero, broke `rule`. `before` and `after`
+are the machine's states around it.
+
+|`ViolatedAtStart({ rule, state })`
+|The machine's first state breaks `rule`. The machine is wrong, not the
+recording.
+
+|`Refused({ at, event, state, why })`
+|`allows` refused the event at index `at` in `state`, for the reason `why`.
+
+|`Unfinished({ state })`
+|The events ran out in a state where `finished` is false.
+|===
+
+A recording is finite, so `check_trace` checks `always` and `step_always`
+rules, reports `sometimes` and `step_sometimes` goals, and ignores rules about
+the whole future or about other runs: `at_rest`, `always_reachable`,
+`eventually`, `leads_to` and the fairness rules.
+
+== Check a recording file
+
+Turn the machine into a target. Start with no `examples`; once `validate` has
+accepted a recording, save its rows beside the suite and declare them as an
+example, so that `check` has a run to grade:
+
+[source,roc]
+----
+import star.Fuzz
+import "recordings/accepted.jsonl" as accepted : List(U8)
+
+target = Model.trace_target({
+	name: "job lifecycle",
+	machine,
+	decode,
+	allows: checks.allows,
+	finished: checks.finished,
+	examples: [Fuzz.saved({ name: "a run of two jobs", revision: "1", bytes: accepted })],
+})
+----
+
+Build it and validate a recording:
+
+[source,sh]
+----
+roc build --fuzz main.roc --output=jobs
+./jobs validate capture.sqlite --query-file=queries/jobs.sql
+----
+
+[source,text]
+----
+accepted	capture	9 rows	575 bytes	.roc-star/reports/.../recordings/0001-capture.jsonl	reached 3 of 3 goals
+validate: 1 recording from capture.sqlite: 1 accepted, 0 rejected, 0 unreadable
+----
+
+`validate` opens the database read-only, runs the query, and gives the target
+one JSON object per row, keyed by column name: an `INTEGER` or `REAL` column
+becomes a number, `TEXT` a string, `NULL` a `null` and a `BLOB` a string of
+lowercase hexadecimal digits. It exits with `0` when every recording is
+accepted, `1` when one is rejected or unreadable, and `2` when it could not do
+its work, which includes a query that returns no rows.
+
+If the query has a column named `trace`, consecutive rows with the same value
+are one recording with its own verdict, and the column is left out of the rows.
+Order by that column first.
+
+The target never reads the database. `validate` saves the rows it gave the
+target, and prints the command that repeats a verdict from that file after the
+database has gone:
+
+[source,sh]
+----
+./jobs replay .roc-star/reports/.../recordings/0001-capture.jsonl
+----
+
+`./jobs show FILE` lists a saved recording's events with their indexes, and
+`./jobs check` grades the declared examples. Do not run a campaign with
+`./jobs run`: generated bytes are not a recording.
+
+== Read a rejection
+
+A rejection names the rule or the reason for a refusal, the index of the event
+and how many there were, the event, and the machine's state around it:
+
+[source,text]
+----
+rejected	capture	5 rows	315 bytes	.roc-star/reports/.../recordings/0001-capture.jsonl	target verdict
+  recording rejected: Refused({ at: 2, why: "a job is delivered after it completes: job 1 is running" }) of 5 events; event 2: Delivered(1); state: { ended: False, newest: 1, open: [{ id: 1, phase: Running }] }
+----
+
+The index counts decoded events, not rows of the database. Keep the sequence
+number in the event if you want to find the record again.
+
+A recording that `decode` refuses is `unreadable`, and its line begins
+`recording unreadable:`.
+
+A rejection has one of these causes. Check them in this order:
+
+. *The recording is incomplete or out of order.* Look at the sequence numbers
+  and the end record first. A host can also write two records in the wrong
+  order; that is a fault in the recorder, and the fix belongs there.
+. *The run was driven by a test harness.* A harness that steps the host or
+  answers its effects can do what a live run never does. Give the machine an
+  event for the harness's step, and say which rules it relaxes.
+. *The machine is too strict.* The program did something legitimate that the
+  machine did not expect, such as stopping a job at shutdown. Most early
+  rejections are this.
+. *One recorded step is several machine steps, or none.* Add an event for the
+  combined step, or let `advance` skip a record that changes nothing, and say
+  so in the machine. Do not edit the recording to hide the difference.
+. *The program is wrong.*
+
+[#gate-on-completeness]
+== Gate on completeness
+
+A recording that lost records can satisfy every rule, because the record that
+would have broken one is the record that is missing. Before trusting an
+`Accepted`:
+
+* when the query filters rows, select `lost` and require zero with
+  `Model.none_lost`;
+* when the query selects every row, `Model.in_sequence(rows, |row| row.seq)`
+  requires instead that the numbers rise by one from the first row;
+* require the end record with `finished`. Neither check above can see records
+  lost from the end of a run;
+* read `reached`: a run that reached none of the goals you care about checked
+  little.
+
+== App rules and platform rules
+
+A recording marks each record with a scope. A platform author selects `host`
+records and writes machines about the host: the order of an effect's events,
+what may happen during shutdown, how many jobs run at once. A platform can
+record more for these checks in a debug build than it does by default.
+
+An app author selects the `app` records the app added, and usually has a
+stronger option than a hand-written machine. If the app keeps its decisions in
+a pure function in a module that does not import the platform, use that
+function as the machine's `step` and decode the app's recorded actions as its
+events. The check then runs the real code over the recorded run, and the rules
+are plain statements about the app's own state.
+
+[source,roc]
+----
+import Cart
+
+machine : Model.Machine(Cart.Order, Cart.Action)
+machine = {
+	init: Cart.init,
+	enabled: small_world,
+	step: Cart.update,
+	rules: [
+		Model.step_always("an order is shipped only after it is paid", |{ before, event: _, after }| after.status != Shipped or before.status == Paid or before.status == Shipped),
+	],
+}
+----
+
+The app records each action as JSON text in `payload`. `Model.json_text`
+parses that text into the app's own type, and fails for an action this build
+does not have:
+
+[source,roc]
+----
+Row : { seq : U64, name : Str, payload : Try(Str, [Null]), lost : U64 }
+
+action_of : Row -> Try(Cart.Action, Str)
+action_of = |row| match (row.name, row.payload) {
+	("action", Ok(payload)) => Model.json_text(payload).map_err(|problem| "row ${row.seq.to_str()}: the payload is not an action: ${problem}")
+	_ => Err("row ${row.seq.to_str()}: not an action: ${row.name}")
+}
+----
+
+An app's `update` usually takes any action in any state, so `allows` returns
+`Ok({})` and the rules do the judging. The app's actions have no end marker:
+select the host's `run.end` row as well, require it as the last row in
+`decode`, and drop it.
+
+Recorded actions alone check the function against itself. Have the app record
+what it showed after each action as well, select those records and the host's
+turn ends, and compare: either let `allows` refuse an event whose recorded
+result differs from what `step` computes, or write the rule "the app shows
+what its actions make". The check then covers what happens between the pure
+function and the screen.
+
+`Model.check` needs a state it can hash. For an app state that holds
+fractions, search the small world with `Model.explore` and
+`key: |state| Str.inspect(state)`.
+
+Keep the app's types in their own module. A type named `Model` cannot be
+declared in a file that imports `star.Model`.
+
+== Check cost with the same rows
+
+Each record carries a time, and a platform may add costs such as bytes
+allocated. Select them like any other column and put them in the event. An app
+record and the `end` record of the call that made it share a `span`, so a
+subquery finds what that call cost:
+
+[source,sql]
+----
+SELECT seq, name, payload,
+       (SELECT finish.ts_ns FROM trace AS finish WHERE finish.span = trace.span AND finish.phase = 'end')
+       - (SELECT start.ts_ns FROM trace AS start WHERE start.seq = trace.span) AS call_ns
+FROM trace WHERE scope = 'app' ORDER BY seq;
+----
+
+[source,roc]
+----
+Model.step_always(
+	"a turn finishes within 16 ms",
+	|{ before: _, event, after: _ }| match event {
+		TurnEnded({ nanos }) => nanos <= 16_000_000
+		_ => Bool.True
+	},
+)
+----
+
+One machine then checks the order of events and what they cost.
+
+== Limits
+
+* A recording covers the runs that were recorded. It says nothing about a
+  sequence nobody ran; search the small world with `Model.check` for that.
+* The check needs every event the machine depends on. If the recorder leaves
+  out a choice the program made, add it to the recording.
+* One recording holds at most 32 MiB of rows, and one `validate` run at most
+  4096 recordings.
+* The query is one read-only `SELECT`. `PRAGMA`, `ATTACH` and `?` parameters
+  are refused.
+* `validate` reads a finished recording. Check a copy, and copy a database in
+  write-ahead-log mode together with its `-wal` file: SQLite creates a `-shm`
+  file beside the file it reads.
+* A damaged database is refused, but a changed value is not damage. The
+  completeness checks and `finished` are what catch a recording that is not
+  whole.

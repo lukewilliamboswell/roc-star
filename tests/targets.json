@@ -893,6 +893,24 @@
       "skip_fuzz": false
     },
     {
+      "name": "modelTraceRule",
+      "path": "tests/targets/fixtures/modelTraceRule.roc",
+      "seed_hex": "7b22736571223a312c226f70223a227570227d0a7b22736571223a322c226f70223a227570227d0a7b22736571223a332c226f70223a227570227d0a7b22736571223a342c226f70223a227570227d0a7b22736571223a352c226f70223a22656e64227d0a",
+      "libfuzzer_seed": 2255,
+      "expected_failure": true,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
+      "name": "modelSharedRules",
+      "path": "tests/targets/fixtures/modelSharedRules.roc",
+      "seed_hex": "000000000000",
+      "libfuzzer_seed": 2256,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
       "name": "modelStepGoals",
       "path": "tests/targets/fixtures/modelStepGoals.roc",
       "seed_hex": "03",
@@ -1031,6 +1049,23 @@
         {
           "name": "unreached",
           "expected_failure": false
+        }
+      ]
+    },
+    {
+      "name": "modelSharedRules",
+      "members": [
+        {
+          "name": "steady",
+          "expected_failure": false
+        },
+        {
+          "name": "narrow",
+          "expected_failure": true
+        },
+        {
+          "name": "wide",
+          "expected_failure": true
         }
       ]
     }
