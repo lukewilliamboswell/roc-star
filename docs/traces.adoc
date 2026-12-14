@@ -104,7 +104,9 @@ parse into a Roc type.
 The `lost` column counts the records missing from the whole recording, and is
 the same on every row. A platform numbers its records from 1 and leaves a
 number unused when it drops a record, so the highest number less the number of
-records is how many were lost, whichever rows the `WHERE` keeps.
+records is how many were lost, whichever rows the `WHERE` keeps. A platform
+that follows the contract also offers that number as
+`(SELECT lost FROM trace_integrity)`.
 
 == Decode rows into events
 
