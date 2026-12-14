@@ -4,8 +4,9 @@
 //!
 //! The command reads the databases, never the target. It runs the user's one
 //! query on each and writes a recording as JSON lines: a header that holds
-//! the database's own account of the recording, then one object for each
-//! result row. It gives those bytes to a supervised worker exactly as
+//! the database's own account of the recording and the number of its rows,
+//! then one object for each result row. It gives those bytes to a supervised
+//! worker exactly as
 //! `replay` gives it a file. The bytes are saved first, so
 //! `TARGET replay SAVED_FILE` repeats a verdict after the database has gone.
 //!
@@ -47,6 +48,9 @@ pub const Limits = struct {
     max_databases: usize = 4096,
 };
 
+/// A database's own account of its recording, and its `trace_meta`.
+pub const Header = struct { integrity: Integrity, meta: []const MetaEntry = &.{} };
+
 /// What `extract` is told about the database its rows come from.
 pub const Origin = struct {
     /// The name of the one recording of a query without a `trace` column.
@@ -54,8 +58,9 @@ pub const Origin = struct {
     /// Write `LABEL:` before each `trace` value, because another database of
     /// the run may hold the same value.
     qualify: bool = false,
-    /// The line every recording of this database begins with; see `appendHeader`.
-    header: []const u8 = "",
+    /// What the first line of every recording of this database says of the
+    /// database; see `appendHeader`. Null writes the rows alone.
+    header: ?Header = null,
     /// What the databases read before this one gave. The run's limits count
     /// them, and a saved file's index goes on from them.
     recordings: usize = 0,
@@ -548,20 +553,34 @@ fn metaText(allocator: Allocator, value: report_db.Value) (Allocator.Error || er
 
 /// The line every recording begins with, before its rows:
 ///
-///     {"recording":{"version":1,"records":676,"lost":0,"ended":1,"meta":{"detail":"debug"}}}
+///     {"recording":{"version":1,"records":676,"lost":0,"ended":1,"rows":55,"meta":{"detail":"debug"}}}
 ///
 /// with `records` as `null` when an `--integrity` query did not give it. It
 /// is the database's own account of the recording, so the target can refuse
 /// one that is not whole (`recording incomplete:`) and a saved file gives the
 /// same verdict under `replay`. With a `trace` column every recording of the
-/// database carries the same header: the integrity is the database's. No row
-/// can be mistaken for it, because `extract` refuses a result column named
-/// `recording`. The keys and values of `meta` are UTF-8, as `readMeta` gives
-/// them.
-pub fn appendHeader(out: *std.ArrayList(u8), allocator: Allocator, integrity: Integrity, meta: []const MetaEntry) Allocator.Error!void {
+/// database carries the same account: the integrity is the database's.
+/// `rows` is the recording's own: the number of row lines that follow, so a
+/// saved file that has lost lines since is not taken for a whole one. No row
+/// can be mistaken for the header, because `extract` refuses a result column
+/// named `recording`. The keys and values of `meta` are UTF-8, as `readMeta`
+/// gives them.
+pub fn appendHeader(out: *std.ArrayList(u8), allocator: Allocator, integrity: Integrity, rows: u64, meta: []const MetaEntry) Allocator.Error!void {
+    try appendHeaderStart(out, allocator, integrity);
+    try out.print(allocator, "{d}", .{rows});
+    try appendHeaderEnd(out, allocator, meta);
+}
+
+/// The header up to the count of the recording's rows.
+fn appendHeaderStart(out: *std.ArrayList(u8), allocator: Allocator, integrity: Integrity) Allocator.Error!void {
     try out.print(allocator, "{{\"" ++ header_key ++ "\":{{\"version\":{d},\"records\":", .{header_version});
     if (integrity.records) |records| try out.print(allocator, "{d}", .{records}) else try out.appendSlice(allocator, "null");
-    try out.print(allocator, ",\"lost\":{d},\"ended\":{d},\"meta\":{{", .{ integrity.lost, integrity.ended });
+    try out.print(allocator, ",\"lost\":{d},\"ended\":{d},\"rows\":", .{ integrity.lost, integrity.ended });
+}
+
+/// The header after the count of the recording's rows.
+fn appendHeaderEnd(out: *std.ArrayList(u8), allocator: Allocator, meta: []const MetaEntry) Allocator.Error!void {
+    try out.appendSlice(allocator, ",\"meta\":{");
     for (meta, 0..) |entry, index| {
         if (index != 0) try out.append(allocator, ',');
         try appendQuoted(out, allocator, entry.key);
@@ -569,6 +588,16 @@ pub fn appendHeader(out: *std.ArrayList(u8), allocator: Allocator, integrity: In
         try appendQuoted(out, allocator, entry.value);
     }
     try out.appendSlice(allocator, "}}}\n");
+}
+
+/// The bytes of a header whose two parts hold `fixed` bytes and whose count
+/// is `rows`. Nothing when there is no header.
+fn headerSize(fixed: usize, rows: u64) usize {
+    if (fixed == 0) return 0;
+    var digits: usize = 1;
+    var rest = rows / 10;
+    while (rest != 0) : (rest /= 10) digits += 1;
+    return fixed + digits;
 }
 
 // ---------------------------------------------------------------------------
@@ -584,8 +613,10 @@ pub fn appendHeader(out: *std.ArrayList(u8), allocator: Allocator, integrity: In
 /// were split by the query's order, and checking the two halves would give
 /// two verdicts on one run.
 ///
-/// Every recording begins with `origin.header`, which counts towards its
-/// bytes and its digest and not towards its rows.
+/// Every recording begins with its header, which counts towards its bytes
+/// and its digest and not towards its rows. The header states how many rows
+/// follow, so a recording's rows are held until it ends and `sink` is given
+/// only whole recordings.
 ///
 /// `sink` has `open(index, name)`, `write(bytes)` and `close()`, each failing
 /// only with `error.CannotWriteRecording`. `index` counts the recordings of
@@ -627,7 +658,16 @@ pub fn extract(allocator: Allocator, stmt: report_db.Statement, origin: Origin, 
     var key: std.ArrayList(u8) = .empty;
     var current_key: std.ArrayList(u8) = .empty;
     var current: ?Recording = null;
-    var hasher = Sha256.init(.{});
+    // The rows of `current`, and the header's parts on either side of their count.
+    var body: std.ArrayList(u8) = .empty;
+    var before: std.ArrayList(u8) = .empty;
+    var after: std.ArrayList(u8) = .empty;
+    if (origin.header) |header| {
+        try appendHeaderStart(&before, allocator, header.integrity);
+        try appendHeaderEnd(&after, allocator, header.meta);
+    }
+    const fixed = before.items.len + after.items.len;
+    // The bytes of the recordings that are whole.
     var total: u64 = origin.bytes;
     var row: u64 = 0;
 
@@ -661,24 +701,23 @@ pub fn extract(allocator: Allocator, stmt: report_db.Statement, origin: Origin, 
 
         if (begin) |name| {
             if (current) |finished| {
-                try sink.close();
-                try recordings.append(allocator, finish(finished, &hasher));
+                const done = try writeRecording(finished, origin.recordings + recordings.items.len, before.items, after.items, body.items, sink);
+                total += done.bytes;
+                try recordings.append(allocator, done);
             }
             const index = origin.recordings + recordings.items.len;
             if (index >= limits.max_recordings) {
                 problem.set("row {d} begins recording {d}; the limit is {d} recordings in one run", .{ row, index + 1, limits.max_recordings });
                 return error.TooManyRecordings;
             }
-            if (origin.header.len > limits.max_recording_bytes or total + origin.header.len > limits.max_total_bytes) {
-                problem.set("row {d}: the header of recording {d} is {d} bytes, which passes what one recording or one run may hold", .{ row, index + 1, origin.header.len });
+            // A recording has a row, so the count in its header has a digit.
+            const least = headerSize(fixed, 1);
+            if (least > limits.max_recording_bytes or total + least > limits.max_total_bytes) {
+                problem.set("row {d}: the header of recording {d} is {d} bytes, which passes what one recording or one run may hold", .{ row, index + 1, least });
                 return error.HeaderTooLarge;
             }
-            current = .{ .name = name, .bytes = origin.header.len };
-            hasher = Sha256.init(.{});
-            try sink.open(index, name);
-            try sink.write(origin.header);
-            hasher.update(origin.header);
-            total += origin.header.len;
+            current = .{ .name = name };
+            body.clearRetainingCapacity();
         }
 
         line.clearRetainingCapacity();
@@ -700,24 +739,20 @@ pub fn extract(allocator: Allocator, stmt: report_db.Statement, origin: Origin, 
         try line.appendSlice(allocator, "}\n");
 
         const recording = &current.?;
-        if (recording.bytes + line.items.len > limits.max_recording_bytes) {
+        // The header grows with the digits of the count it states.
+        const size = headerSize(fixed, recording.rows + 1) + body.items.len + line.items.len;
+        if (size > limits.max_recording_bytes) {
             problem.set("row {d}: recording {s} passes {d} bytes, the most one recording may hold", .{ row, displayName(allocator, recording.name), limits.max_recording_bytes });
             return error.RecordingTooLarge;
         }
-        if (total + line.items.len > limits.max_total_bytes) {
+        if (total + size > limits.max_total_bytes) {
             problem.set("row {d}: the result passes {d} bytes, the most one run may extract", .{ row, limits.max_total_bytes });
             return error.TotalTooLarge;
         }
-        try sink.write(line.items);
-        hasher.update(line.items);
-        recording.bytes += line.items.len;
+        try body.appendSlice(allocator, line.items);
         recording.rows += 1;
-        total += line.items.len;
     }
-    if (current) |finished| {
-        try sink.close();
-        try recordings.append(allocator, finish(finished, &hasher));
-    }
+    if (current) |finished| try recordings.append(allocator, try writeRecording(finished, origin.recordings + recordings.items.len, before.items, after.items, body.items, sink));
     if (recordings.items.len == 0) {
         problem.set("the query returned no rows, so there is nothing to check", .{});
         return error.NoRows;
@@ -725,8 +760,20 @@ pub fn extract(allocator: Allocator, stmt: report_db.Statement, origin: Origin, 
     return recordings.toOwnedSlice(allocator);
 }
 
-fn finish(recording: Recording, hasher: *Sha256) Recording {
+/// Give `sink` one whole recording: its header, which is `before`, the
+/// number of its rows and `after`, then the rows.
+fn writeRecording(recording: Recording, index: usize, before: []const u8, after: []const u8, body: []const u8, sink: anytype) error{CannotWriteRecording}!Recording {
     var done = recording;
+    var digits: [20]u8 = undefined;
+    const count: []const u8 = if (before.len == 0) "" else std.fmt.bufPrint(&digits, "{d}", .{recording.rows}) catch unreachable;
+    var hasher = Sha256.init(.{});
+    try sink.open(index, recording.name);
+    for ([_][]const u8{ before, count, after, body }) |part| {
+        try sink.write(part);
+        hasher.update(part);
+        done.bytes += part.len;
+    }
+    try sink.close();
     hasher.final(&done.sha256);
     return done;
 }
@@ -1299,8 +1346,6 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
         return refuse(allocator, source, false, "{s}", .{explain(allocator, err, &problem, database, options, limits)});
     source.integrity = integrity;
     source.meta = meta;
-    var header: std.ArrayList(u8) = .empty;
-    appendHeader(&header, allocator, integrity, meta) catch fail("out of memory", .{});
 
     const stmt = database.prepareExtraction(sql, allowance(deadline, limits)) catch |err| return switch (err) {
         error.InvalidQuery => refuse(allocator, source, false, "the query must be one read-only statement that returns rows and has no ? parameter{s}{s}", .{ if (sqlError(database)) |_| ": " else "", sqlError(database) orelse "" }),
@@ -1315,7 +1360,7 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
     output.ensure(sink);
     const kept = sink.paths.items.len;
     var origin = from;
-    origin.header = header.items;
+    origin.header = .{ .integrity = integrity, .meta = meta };
     return extract(allocator, stmt, origin, limits, sink, &problem) catch |err| {
         // Nothing half-written is left to be mistaken for a recording.
         sink.forget(kept);
@@ -2082,18 +2127,18 @@ test "the first line of a recording is its database's account of it" {
     const allocator = arena.allocator();
     var out: std.ArrayList(u8) = .empty;
 
-    try appendHeader(&out, allocator, .{ .records = 676, .lost = 0, .ended = 1 }, &.{ .{ .key = "detail", .value = "debug" }, .{ .key = "payloads", .value = "full" } });
-    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":676,\"lost\":0,\"ended\":1,\"meta\":{\"detail\":\"debug\",\"payloads\":\"full\"}}}\n", out.items);
+    try appendHeader(&out, allocator, .{ .records = 676, .lost = 0, .ended = 1 }, 55, &.{ .{ .key = "detail", .value = "debug" }, .{ .key = "payloads", .value = "full" } });
+    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":676,\"lost\":0,\"ended\":1,\"rows\":55,\"meta\":{\"detail\":\"debug\",\"payloads\":\"full\"}}}\n", out.items);
 
     // An `--integrity` query that gave no `records`, and a database without
     // `trace_meta`.
     out.clearRetainingCapacity();
-    try appendHeader(&out, allocator, .{ .records = null, .lost = 3, .ended = 0 }, &.{});
-    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":null,\"lost\":3,\"ended\":0,\"meta\":{}}}\n", out.items);
+    try appendHeader(&out, allocator, .{ .records = null, .lost = 3, .ended = 0 }, 1, &.{});
+    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":null,\"lost\":3,\"ended\":0,\"rows\":1,\"meta\":{}}}\n", out.items);
     // Counts to the end of 64 bits, and text that JSON escapes: the header stays one line.
     out.clearRetainingCapacity();
-    try appendHeader(&out, allocator, .{ .records = std.math.maxInt(u64), .lost = 70000, .ended = 1 }, &.{.{ .key = "a\"b", .value = "caf\xc3\xa9\n" }});
-    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":18446744073709551615,\"lost\":70000,\"ended\":1,\"meta\":{\"a\\\"b\":\"caf\xc3\xa9\\n\"}}}\n", out.items);
+    try appendHeader(&out, allocator, .{ .records = std.math.maxInt(u64), .lost = 70000, .ended = 1 }, std.math.maxInt(u64), &.{.{ .key = "a\"b", .value = "caf\xc3\xa9\n" }});
+    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":18446744073709551615,\"lost\":70000,\"ended\":1,\"rows\":18446744073709551615,\"meta\":{\"a\\\"b\":\"caf\xc3\xa9\\n\"}}}\n", out.items);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\n"));
 }
 
@@ -2223,23 +2268,33 @@ test "every recording begins with the header, counted in its bytes and not in it
     defer db.deinit();
     const allocator = db.arena.allocator();
     var problem: Problem = .{};
-    var header_bytes: std.ArrayList(u8) = .empty;
-    try appendHeader(&header_bytes, allocator, .{ .records = 5, .lost = 0, .ended = 1 }, &.{});
-    const header = header_bytes.items;
+    const about = Header{ .integrity = .{ .records = 5, .lost = 0, .ended = 1 }, .meta = &.{.{ .key = "detail", .value = "debug" }} };
 
+    // Two recordings of one database: the same account, and each its own count.
     var sink = MemorySink{ .allocator = allocator };
-    const recordings = try db.extractFrom("SELECT run AS trace, seq FROM trace ORDER BY run, seq", .{ .label = "capture", .header = header }, .{}, &sink, &problem);
+    const recordings = try db.extractFrom("SELECT run AS trace, seq FROM trace ORDER BY run, seq", .{ .label = "capture", .header = about }, .{}, &sink, &problem);
     try testing.expectEqual(@as(usize, 2), recordings.len);
-    const rows = [_][]const u8{ "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n", "{\"seq\":4}\n{\"seq\":5}\n" };
-    for (rows, recordings, sink.bodies.items, [_]u64{ 3, 2 }) |expected, recording, body, count| {
-        try testing.expect(std.mem.startsWith(u8, body.items, header));
-        try testing.expectEqualStrings(expected, body.items[header.len..]);
+    const whole = [_][]const u8{
+        "{\"recording\":{\"version\":1,\"records\":5,\"lost\":0,\"ended\":1,\"rows\":3,\"meta\":{\"detail\":\"debug\"}}}\n{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n",
+        "{\"recording\":{\"version\":1,\"records\":5,\"lost\":0,\"ended\":1,\"rows\":2,\"meta\":{\"detail\":\"debug\"}}}\n{\"seq\":4}\n{\"seq\":5}\n",
+    };
+    for (whole, recordings, sink.bodies.items, [_]u64{ 3, 2 }) |expected, recording, body, count| {
+        try testing.expectEqualStrings(expected, body.items);
         try testing.expectEqual(count, recording.rows);
-        try testing.expectEqual(@as(u64, body.items.len), recording.bytes);
+        try testing.expectEqual(@as(u64, expected.len), recording.bytes);
         var digest: [Sha256.digest_length]u8 = undefined;
-        Sha256.hash(body.items, &digest, .{});
+        Sha256.hash(expected, &digest, .{});
         try testing.expectEqualSlices(u8, &digest, &recording.sha256);
     }
+    try testing.expectEqual(@as(usize, 2), sink.close_count);
+
+    // The count is as long as it needs to be, and the bytes say so.
+    var twelve = MemorySink{ .allocator = allocator };
+    const long_run = try db.extractFrom("WITH RECURSIVE n(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM n WHERE seq<12) SELECT seq FROM n", .{ .label = "capture", .header = about }, .{}, &twelve, &problem);
+    try testing.expect(std.mem.startsWith(u8, twelve.bodies.items[0].items, "{\"recording\":{\"version\":1,\"records\":5,\"lost\":0,\"ended\":1,\"rows\":12,\"meta\":{\"detail\":\"debug\"}}}\n{\"seq\":1}\n"));
+    try testing.expectEqual(@as(u64, 12), long_run[0].rows);
+    try testing.expectEqual(@as(u64, twelve.bodies.items[0].items.len), long_run[0].bytes);
+    const header_len = whole[0].len - 30;
 
     // No row can be taken for the header.
     var reserved = MemorySink{ .allocator = allocator };
@@ -2247,11 +2302,20 @@ test "every recording begins with the header, counted in its bytes and not in it
     try testing.expect(std.mem.startsWith(u8, problem.message(), "the query returns a column named recording"));
     try testing.expectEqual(@as(usize, 0), reserved.open_count);
 
-    // The header is part of what a recording and a run may hold.
+    // The header is part of what a recording and a run may hold, and a
+    // recording over a limit gives the sink nothing.
     var long = MemorySink{ .allocator = allocator };
-    try testing.expectError(error.HeaderTooLarge, db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = header }, .{ .max_recording_bytes = header.len - 1 }, &long, &problem));
+    try testing.expectError(error.HeaderTooLarge, db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = about }, .{ .max_recording_bytes = header_len - 1 }, &long, &problem));
+    var short = MemorySink{ .allocator = allocator };
+    try testing.expectError(error.RecordingTooLarge, db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = about }, .{ .max_recording_bytes = header_len + 9 }, &short, &problem));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(allocator, "row 1: recording capture passes {d} bytes, the most one recording may hold", .{header_len + 9}), problem.message());
+    try testing.expectEqual(@as(usize, 0), short.open_count);
+    // Five rows fit exactly, and the tenth row's second digit is one byte too many.
     var fits = MemorySink{ .allocator = allocator };
-    try testing.expectError(error.RecordingTooLarge, db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = header }, .{ .max_recording_bytes = header.len + 9 }, &fits, &problem));
+    _ = try db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = about }, .{ .max_recording_bytes = header_len + 50, .max_total_bytes = header_len + 50 }, &fits, &problem);
+    var digit = MemorySink{ .allocator = allocator };
+    try testing.expectError(error.RecordingTooLarge, db.extractFrom("WITH RECURSIVE n(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM n WHERE seq<10) SELECT seq % 10 AS seq FROM n", .{ .label = "capture", .header = about }, .{ .max_recording_bytes = header_len + 100 }, &digit, &problem));
+    try testing.expect(std.mem.startsWith(u8, problem.message(), "row 10: recording capture passes"));
 }
 
 /// The index each recording was opened at, for the tests.
