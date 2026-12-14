@@ -1,0 +1,10 @@
+{"recording":{"version":1,"records":22,"lost":0,"ended":1,"meta":{"app":"cart-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"hashed","trace_version":"1"}}}
+{"seq":2,"payload":"92d9536bb56cb10f"}
+{"seq":3,"payload":"31f83fd80c1d99ef"}
+{"seq":4,"payload":"d351776a03023a21"}
+{"seq":7,"payload":"828f47ca9b5e113c"}
+{"seq":10,"payload":"8c3659bc3af8a86e"}
+{"seq":11,"payload":"af3cd9db62ae69ed"}
+{"seq":14,"payload":"9bfc30ae667dbb20"}
+{"seq":17,"payload":"b92ba6d120812a98"}
+{"seq":20,"payload":"af3cd9db62ae69ed"}

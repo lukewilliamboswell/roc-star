@@ -1,0 +1,6 @@
+{"recording":{"version":1,"records":14,"lost":0,"ended":1,"meta":{"app":"cart-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
+{"seq":2,"payload":"{\"Add\":{\"item\":\"tea\",\"cents\":300}}"}
+{"seq":3,"payload":"\"Checkout\""}
+{"seq":6,"payload":"\"Ship\""}
+{"seq":9,"payload":"{\"Pay\":300}"}
+{"seq":12,"payload":"\"Ship\""}

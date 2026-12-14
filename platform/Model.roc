@@ -4,8 +4,8 @@ import Solve
 import Star
 import SymbolicModel
 import Target
+import Recording
 import Telemetry
-import cbor.Cbor
 
 ## Describe a system as a state machine, say what must be true of it, and check
 ## that several ways. The engines are pure functions of ordinary Roc values, so
@@ -1136,18 +1136,33 @@ Model := [].{
 	##   cannot. `rows` holds one `row` for each row of the query, in order,
 	##   and `meta` holds the recording's `trace_meta` values by key. An
 	##   `Err`, and an empty list of events, make the recording
-	##   `Unreadable`.
+	##   `Unreadable`. [`map_rows`](#Model.map_rows) names the row in an
+	##   error.
 	## - `allows` and `finished` are those of [`check_trace`](#Model.check_trace).
 	## - `name` and `examples` are the target's. `examples` are recordings to
 	##   check on every run of `TARGET check`, each one a run the machine
 	##   accepts. Embed a file's bytes with
-	##   `import "recordings/run.jsonl" as run : List(U8)` and declare them
+	##   `import "recordings/run.recording" as run : List(U8)` and declare them
 	##   with `Fuzz.saved({ name: "a full run", revision: "1", bytes: run })`.
 	##
-	## `row` is a record whose fields name the columns the query selects, and
-	## each line is parsed into it with Roc's derived JSON parsing. Other
-	## keys are skipped. A column that can be `NULL` has the type
-	## `Try(a, [Null])`.
+	## `row` is a record whose fields name the columns the query selects.
+	## Columns the record does not name are skipped. Each field's type says
+	## what the column holds:
+	##
+	## - `INTEGER` reads into any integer type that the value fits, into
+	##   `Bool` when it is 0 or 1, and into `F64` or `Dec` when that is exact.
+	## - `REAL` reads into `F64`, `F32` or `Dec`.
+	## - `TEXT` reads into `Str`.
+	## - `BLOB` reads into `List(U8)`.
+	## - A column that can be `NULL` has the type `Try(a, [Null])`.
+	##
+	## ```roc
+	## Row : { seq : U64, name : Str, id : Try(U64, [Null]), took : F64, payload : List(U8) }
+	## ```
+	##
+	## A value the app encoded, such as an event's payload, arrives as the
+	## `Str` or `List(U8)` its column holds. `decode` reads it with the
+	## format the platform wrote it in.
 	##
 	## A value used in two places needs its type written, because `examples`
 	## may be left out only where the type is known:
@@ -1166,52 +1181,49 @@ Model := [].{
 		examples : List(Fuzz.Example(List(U8))) ?? [],
 	}
 
+	## A type a recording's rows are read into: a record whose fields name
+	## columns, as [`TraceTarget`](#Model.TraceTarget) describes. A record of
+	## your own made with `:=` opts in with `parser_for : _`.
+	a.Columns : where [a.parser_for : Recording.Format -> (Recording.State -> Try({ value : a, rest : Recording.State }, Recording.Problem))]
+
 	## Check a recording: the bytes `TARGET validate` saves for one recorded
-	## run. It begins with one header line, in which the recording states
-	## its own integrity, and then holds one JSON object for each row of the
-	## query:
+	## run. A recording states its own integrity ahead of its rows: how many
+	## records the source holds, how many its recorder lost, whether the run
+	## ended, and the settings it was made at. `TARGET show FILE` prints a
+	## recording.
 	##
-	## ```text
-	## {"recording":{"version":1,"records":13,"lost":0,"ended":1,"meta":{"detail":"default","payloads":"full"}}}
-	## {"seq":3,"name":"job.requested","id":1,"outcome":null}
-	## ```
+	## What it states is read before any row. The machine sees the events,
+	## and the verdict is [`check_trace`](#Model.check_trace)'s, only when
+	## all of this holds, checked in this order:
 	##
-	## The header is read before any row. The machine sees the events, and
-	## the verdict is [`check_trace`](#Model.check_trace)'s, only when all of
-	## this holds, checked in this order:
-	##
-	## - The first line is a header of version 1. A file without one is
-	##   `Unreadable`: nothing says whether it is the whole run.
-	## - `lost` is 0 and `ended` is 1. Otherwise the verdict is `Incomplete`,
-	##   because a lost record can be the one that broke a rule.
-	## - `meta` has an accepted value for every key in `needs`.
-	## - Every other line is a `row`, and there is at least one. If the
-	##   header gives a count of `rows`, the file holds that many.
+	## - The recording states its integrity. Bytes that do not are
+	##   `Unreadable`: nothing says whether they are the whole run.
+	## - It lost no record and the run ended. Otherwise the verdict is
+	##   `Incomplete`, because a lost record can be the one that broke a
+	##   rule.
+	## - Its `meta` has an accepted value for every key in `needs`.
+	## - Every row reads into `row`, and there is at least one. If the
+	##   recording gives a count of its rows, it holds that many.
 	## - `decode` returns at least one event. A run with no events breaks no
 	##   rule, so it is `Unreadable` and never `Accepted`.
 	##
 	## ```roc
-	## import "recordings/refused.jsonl" as refused : List(U8)
+	## import "recordings/refused.recording" as refused : List(U8)
 	##
 	## expect Model.check_recording(config, refused) == Refused({ at: 2, event: Down, state: 0, why: "not among the events enabled here" })
 	## ```
 	##
-	## An `Unreadable` line that is not a `row` is named by its number in the
-	## file, where the header is line 1, with the parser's message and the
-	## start of the line. The parser says `Missing field: NAME`, or
-	## `Invalid JSON` for text that is not JSON and for a value of the wrong
-	## type, such as a `null` in a `U64` field or a number that does not
-	## fit. It does not say which value, so for a line that is a JSON object
-	## the reason lists what each key holds, to set beside the row's fields:
+	## A row that does not read into `row` is named with its column and what
+	## the column holds, counting rows from 1:
 	##
 	## ```text
-	## line 3: Invalid JSON (seq: number, id: string): {"seq":3,"id":"7"}
+	## row 12, column id: expected U64, found TEXT "7"
+	## row 3, column id: expected U64, found NULL; a column that can be NULL has the type Try(U64, [Null])
+	## row 1, column tries: expected U8, found INTEGER 256
+	## the query selects no column named outcome; it selects seq, name, id
 	## ```
-	##
-	## Blank lines are skipped. The bytes must be UTF-8; a byte-order mark
-	## before the header is skipped.
 	check_recording : TraceTarget(state, event, row), List(U8) -> TraceVerdict(state, event)
-		where [row.Json.Parseable([InvalidJson(Str)])]
+		where [row.Columns]
 	check_recording = |config, bytes| recorded(config, bytes).verdict
 
 	## A recording as a target's input: [`check_recording`](#Model.check_recording)
@@ -1241,9 +1253,10 @@ Model := [].{
 	## one named are not printed.
 	##
 	## The runner writes that line to `run.log` in the report directory it
-	## names, and `--agent` prints it. `TARGET show FILE` prints the verdict
-	## and then every decoded event beside its index. For an accepted
-	## recording the verdict's line names the goals it did not reach.
+	## names, and `--agent` prints it. `TARGET show FILE` prints what the
+	## recording states, the verdict, every row with its number and every
+	## decoded event with its index. For an accepted recording the verdict's
+	## line names the goals it did not reach.
 	##
 	## The machine's goals are declared to the runner as they are for
 	## [`apply_target`](#Model.apply_target), so `replay` names the goals an
@@ -1251,7 +1264,7 @@ Model := [].{
 	## `examples`. A campaign is not this target's use: bytes a fuzzer makes
 	## are an unreadable recording, and so a finding.
 	trace_target : TraceTarget(state, event, row) -> Target
-		where [row.Json.Parseable([InvalidJson(Str)])]
+		where [row.Columns]
 	trace_target = |config| {
 		machine = config.machine
 		Fuzz.target_with!({
@@ -1268,32 +1281,39 @@ Model := [].{
 					refused => crash trace_rejection(refused, { events: found.events.len(), records: found.records })
 				}
 			},
-			show: |bytes| recording_listing(recorded(config, bytes)),
+			show: |bytes| recording_listing(recorded(config, bytes), bytes),
 		}).with_goals(goals(machine))
 	}
 
-	## Parse a JSON value held as text, such as an event's payload in a text
-	## column, into the caller's type with Roc's derived JSON parsing. The
-	## error is the parser's message, with what each key holds when the text
-	## is a JSON object, as for a row of a
-	## [recording](#Model.check_recording), and the start of the text.
+	## Turn each row into an event, for a `decode` that reads one row at a
+	## time. An error is given the number of its row, counting from 1 as
+	## `TARGET show FILE` does:
 	##
 	## ```roc
-	## Action : [Add({ item : Str }), Checkout]
-	##
-	## action : Str -> Try(Action, Str)
-	## action = |payload| Model.json_text(payload)
-	##
-	## expect action("{\"Add\":{\"item\":\"tea\"}}") == Ok(Add({ item: "tea" }))
-	## expect action("\"Checkout\"") == Ok(Checkout)
-	## expect action("{\"Discount\":50}") == Err("Invalid JSON (Discount: number): {\"Discount\":50}")
+	## decode = |{ meta: _, rows }| Model.map_rows(rows, |row| match row.op {
+	## 	"up" => Ok(Up)
+	## 	"down" => Ok(Down)
+	## 	other => Err("unknown op ${other}")
+	## })
 	## ```
-	json_text : Str -> Try(a, Str)
-		where [a.Json.Parseable([InvalidJson(Str)])]
-	json_text = |text| {
-		parsed : Try(a, [InvalidJson(Str)])
-		parsed = Json.parse(text)
-		parsed.map_err(|InvalidJson(problem)| json_problem(problem, text.to_utf8()))
+	##
+	## The third row with the op `left` gives `Err("row 3: unknown op left")`.
+	map_rows : List(row), (row -> Try(event, Str)) -> Try(List(event), Str)
+	map_rows = |rows, event_of| {
+		var $events = List.with_capacity(rows.len())
+		var $number = 0.U64
+		for row in rows {
+			$number = $number + 1
+			match event_of(row) {
+				Ok(event) => {
+					$events = $events.append(event)
+				}
+				Err(problem) => {
+					return Err("row ${$number.to_str()}: ${problem}")
+				}
+			}
+		}
+		Ok($events)
 	}
 
 	## One step from a generated state as a fuzz target:
@@ -5093,116 +5113,55 @@ drive = |machine, choices, choose| {
 	{ trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: Nothing }
 }
 
-## The first line of a recording: what the recording says of itself.
-## `records` is how many records the source holds, `lost` how many its
-## recorder dropped and `ended` whether the run's last record is there, all
-## read by the host from the source's `trace_integrity` view. `meta` holds
-## the source's `trace_meta` rows.
-RecordingHeader : { recording : { version : U64, records : Try(U64, [Null]), lost : U64, ended : U64, meta : Dict(Str, Str) } }
-
-## The count of rows a header gives, for a file that was cut or edited after
-## it was saved. A header need not give one.
-RecordingRows : { recording : { rows : U64 } }
-
 ## How a recording gets the header it lacks.
 header_advice : Str
-header_advice = "`TARGET validate` writes that line when it saves a recording, from the `trace_integrity` view of the database it reads, so save the recording again with it"
+header_advice = "`TARGET validate` writes that when it saves a recording, from the `trace_integrity` view of the database it reads, so save the recording again with it"
 
 ## A recording's verdict, with the events the machine was given and the
 ## number of records the header counts, which a report quotes beside it.
 ## This is all of [`check_recording`](#Model.check_recording), and a
 ## `trace_target` reports what it returns, so the two cannot disagree.
 recorded : Model.TraceTarget(state, event, row), List(U8) -> { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]) }
-	where [row.Json.Parseable([InvalidJson(Str)])]
+	where [row.Model.Columns]
 recorded = |config, bytes| {
 	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null) }
-	text_bytes = match bytes {
-		[0xEF, 0xBB, 0xBF, .. as rest] => rest
-		[0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => {
-			return unreadable("line 1: not UTF-8: the file starts with a UTF-16 byte-order mark")
-		}
-		_ => bytes
+	if bytes.is_empty() {
+		return unreadable("the recording does not state its integrity: the file is empty. ${header_advice}")
 	}
-	lines = text_bytes.split_on('\n')
-	var $rows = List.with_capacity(lines.len())
-	var $stated = Err(Absent)
-	var $line = 0.U64
-	for line in lines {
-		$line = $line + 1
-		match Str.from_utf8(line) {
-			Err(_) => {
-				return unreadable("line ${$line.to_str()}: not UTF-8: ${line_start(line)}")
+	# `Recording` is the one place that knows how a recording is held as
+	# bytes. It reads lines of JSON for now, and says there why and what a
+	# sequence of CBOR items would carry better.
+	match Recording.stated(bytes) {
+		Err(_) => unreadable("the recording does not state its integrity: it does not begin with a recording's header. ${header_advice}")
+		Ok(stated) => {
+			match header_refusal(stated, config.needs) {
+				Err(verdict) => {
+					return { verdict, events: [], records: stated.records }
+				}
+				Ok({}) => {}
 			}
-			Ok(text) => {
-				if !text.trim().is_empty() {
-					match $stated {
-						Err(Absent) => {
-							header : Try(RecordingHeader, [InvalidJson(Str)])
-							header = Json.parse(text)
-							match header {
-								Err(InvalidJson(problem)) => {
-									return unreadable("the recording does not state its integrity: line ${$line.to_str()} is not a recording's header (${problem}). ${header_advice}: ${line_start(line)}")
-								}
-								Ok({ recording }) => {
-									match header_refusal(recording, config.needs) {
-										Err(verdict) => {
-											return { verdict, events: [], records: recording.records }
-										}
-										Ok({}) => {}
-									}
-									counted : Try(RecordingRows, [InvalidJson(Str)])
-									counted = Json.parse(text)
-									rows = match counted {
-										Ok(found) => Ok(found.recording.rows)
-										Err(InvalidJson("Missing field: rows")) => Err(Null)
-										Err(InvalidJson(problem)) => {
-											return unreadable("line ${$line.to_str()}: the header's count of rows is not a count (${problem}): ${line_start(line)}")
-										}
-									}
-									$stated = Ok({ records: recording.records, rows, meta: recording.meta })
-								}
-							}
+			match Recording.rows(bytes, stated.rows_at) {
+				Err(problem) => unreadable(problem)
+				Ok(rows) => {
+					held = rows.len()
+					match stated.rows {
+						Ok(count) => if count != held {
+							return unreadable("the recording counts ${rows_of(count)} and holds ${held.to_str()}, so the file was cut or changed after it was saved")
 						}
-						Ok(_) => {
-							if text.starts_with("{\"recording\":") {
-								return unreadable("line ${$line.to_str()}: a second header line, and one file holds one recording: ${line_start(line)}")
-							}
-							parsed : Try(row, [InvalidJson(Str)])
-							parsed = Json.parse(text)
-							match parsed {
-								Ok(row) => {
-									$rows = $rows.append(row)
-								}
-								Err(InvalidJson(problem)) => {
-									return unreadable("line ${$line.to_str()}: ${json_problem(problem, line)}")
-								}
-							}
+						Err(Missing) => {}
+					}
+					if held == 0 {
+						return unreadable("the recording holds no rows, so the query selected nothing for the machine to check")
+					}
+					decode = config.decode
+					match decode({ meta: stated.meta, rows }) {
+						Err(reason) => unreadable(reason)
+						Ok([]) => unreadable("`decode` made no events of ${rows_of(held)}, and a run with no events breaks no rule")
+						Ok(events) => {
+							verdict = Model.check_trace(config.machine, { allows: config.allows, finished: config.finished }, events)
+							{ verdict, events, records: stated.records }
 						}
 					}
-				}
-			}
-		}
-	}
-	match $stated {
-		Err(Absent) => unreadable("the recording does not state its integrity: the file is empty. A recording's first line is its header, and ${header_advice}")
-		Ok({ records, rows, meta }) => {
-			held = $rows.len()
-			match rows {
-				Ok(count) => if count != held {
-					return unreadable("the header counts ${rows_of(count)} and the file holds ${held.to_str()}, so the file was cut or changed after it was saved")
-				}
-				Err(Null) => {}
-			}
-			if held == 0 {
-				return unreadable("the recording holds no rows, so the query selected nothing for the machine to check")
-			}
-			decode = config.decode
-			match decode({ meta, rows: $rows }) {
-				Err(problem) => unreadable(problem)
-				Ok([]) => unreadable("`decode` made no events of ${rows_of(held)}, and a run with no events breaks no rule")
-				Ok(events) => {
-					verdict = Model.check_trace(config.machine, { allows: config.allows, finished: config.finished }, events)
-					{ verdict, events, records }
 				}
 			}
 		}
@@ -5215,7 +5174,7 @@ rows_of = |count| if (count == 1) "1 row" else "${count.to_str()} rows"
 
 ## Why a recording with this header is not given to the machine: it is not
 ## the whole run, or it was made at a setting the machine cannot use.
-header_refusal : { version : U64, records : Try(U64, [Null]), lost : U64, ended : U64, meta : Dict(Str, Str) }, List((Str, List(Str))) -> Try({}, Model.TraceVerdict(state, event))
+header_refusal : Recording.Stated, List((Str, List(Str))) -> Try({}, Model.TraceVerdict(state, event))
 header_refusal = |stated, needs| {
 	if stated.version != 1 {
 		return Err(Unreadable("the recording's header has version ${stated.version.to_str()}, and this platform reads version 1"))
@@ -5284,12 +5243,14 @@ trace_rejection = |verdict, { events: count, records }| {
 	}
 }
 
-## What a `trace_target` shows for a recording: its verdict on one line,
-## then how many events it decodes to and each event beside its index, the
-## `at` of a rejection. The line for an accepted recording counts the goals
-## it reached and names the others, so a run that reached none says so.
-recording_listing : { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]) } -> Str
-recording_listing = |{ verdict, events, records }| {
+## What a `trace_target` shows for a recording, which is not a file to read
+## in an editor: what it states of itself, its verdict on one line, every
+## row as it was saved beside its number, and every decoded event beside
+## its index, the `at` of a rejection. The line for an accepted recording
+## counts the goals it reached and names the others, so a run that reached
+## none says so.
+recording_listing : { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]) }, List(U8) -> Str
+recording_listing = |{ verdict, events, records }, bytes| {
 	told = match verdict {
 		Accepted({ state: _, reached: met, unreached }) => {
 			all = met.len() + unreached.len()
@@ -5304,11 +5265,21 @@ recording_listing = |{ verdict, events, records }| {
 		}
 		refused => trace_rejection(refused, { events: events.len(), records })
 	}
-	if events.is_empty() {
-		told
-	} else {
-		"${told}\n${trace_listing(events)}"
+	saved = match Recording.stated(bytes) {
+		Err(_) => []
+		Ok(stated) => {
+			count = match stated.records {
+				Ok(number) => if (number == 1) "1 record" else "${number.to_str()} records"
+				Err(Null) => "an unknown number of records"
+			}
+			ending = if (stated.ended == 1) "the run ended" else "the run did not end"
+			settings = stated.meta.to_list().map(|(key, value)| "${key}: ${Str.inspect(value)}")
+			lines = Recording.listing(bytes, stated.rows_at)
+			["states: version ${stated.version.to_str()}, ${count}, ${stated.lost.to_str()} lost, ${ending}", "meta: ${Str.join_with(settings, ", ")}", rows_of(lines.len())].concat(lines)
+		}
 	}
+	shown = if (events.is_empty()) [] else [trace_listing(events)]
+	Str.join_with([told].concat(saved).concat(shown), "\n")
 }
 
 ## How many events a recording decodes to, then each event beside its index.
@@ -5322,166 +5293,6 @@ trace_listing = |events| {
 		$at = $at + 1
 	}
 	Str.join_with($lines, "\n")
-}
-
-## A JSON parser's problem with the text it was given, and the start of that
-## text. `Invalid JSON` is all the parser says of a value of the wrong type,
-## so what each key of an object holds is added for the reader to compare
-## with the fields asked for.
-json_problem : Str, List(U8) -> Str
-json_problem = |problem, text| {
-	kinds = if (problem == "Invalid JSON") value_kinds(text) else ""
-	if kinds.is_empty() {
-		"${problem}: ${line_start(text)}"
-	} else {
-		"${problem} (${kinds}): ${line_start(text)}"
-	}
-}
-
-## What the keys of a JSON object hold, as `seq: number, id: string`: the
-## first sixteen keys, and nothing when the text is not an object. It reads
-## only far enough to tell one kind of value from another, so it is for an
-## error message about text a parser has already refused.
-value_kinds : List(U8) -> Str
-value_kinds = |text| {
-	var $at = after_spaces(text, 0)
-	match text.get($at) {
-		Ok('{') => {}
-		_ => {
-			return ""
-		}
-	}
-	$at = $at + 1
-	var $kinds = []
-	while $kinds.len() < 16 {
-		$at = after_spaces(text, $at)
-		match text.get($at) {
-			Ok('"') => {}
-			_ => {
-				break
-			}
-		}
-		key_end = after_string(text, $at)
-		key = Str.from_utf8_lossy(text.sublist({ start: $at + 1, len: if (key_end >= $at + 2) key_end - $at - 2 else 0 }))
-		$at = after_spaces(text, key_end)
-		match text.get($at) {
-			Ok(':') => {}
-			_ => {
-				break
-			}
-		}
-		$at = after_spaces(text, $at + 1)
-		kind = match text.get($at) {
-			Ok('"') => "string"
-			Ok('{') => "object"
-			Ok('[') => "array"
-			Ok('t') | Ok('f') => "boolean"
-			Ok('n') => "null"
-			Ok(byte) if byte == '-' or (byte >= '0' and byte <= '9') => "number"
-			_ => {
-				break
-			}
-		}
-		$kinds = $kinds.append("${key}: ${kind}")
-		$at = after_value(text, $at)
-		match text.get($at) {
-			Ok(',') => {
-				$at = $at + 1
-			}
-			_ => {
-				break
-			}
-		}
-	}
-	Str.join_with($kinds, ", ")
-}
-
-## The index of the first byte at or after `at` that is not JSON whitespace.
-after_spaces : List(U8), U64 -> U64
-after_spaces = |text, at| {
-	var $at = at
-	while $at < text.len() {
-		match text.get($at) {
-			Ok(' ') | Ok('\t') | Ok('\r') | Ok('\n') => {
-				$at = $at + 1
-			}
-			_ => {
-				break
-			}
-		}
-	}
-	$at
-}
-
-## The index after the JSON string that opens at `at`, or the length of the
-## text when the string does not close.
-after_string : List(U8), U64 -> U64
-after_string = |text, at| {
-	var $at = at + 1
-	while $at < text.len() {
-		match text.get($at) {
-			Ok('\\') => {
-				$at = $at + 2
-			}
-			Ok('"') => {
-				return $at + 1
-			}
-			_ => {
-				$at = $at + 1
-			}
-		}
-	}
-	text.len()
-}
-
-## The index of the comma or closing brace that ends the JSON value at `at`
-## in its object, or the length of the text when there is none.
-after_value : List(U8), U64 -> U64
-after_value = |text, at| {
-	var $at = at
-	var $depth = 0.U64
-	while $at < text.len() {
-		match text.get($at) {
-			Ok('"') => {
-				$at = after_string(text, $at)
-			}
-			Ok('{') | Ok('[') => {
-				$depth = $depth + 1
-				$at = $at + 1
-			}
-			Ok('}') | Ok(']') => {
-				if $depth == 0 {
-					return $at
-				}
-				$depth = $depth - 1
-				$at = $at + 1
-			}
-			Ok(',') => {
-				if $depth == 0 {
-					return $at
-				}
-				$at = $at + 1
-			}
-			_ => {
-				$at = $at + 1
-			}
-		}
-	}
-	text.len()
-}
-
-## The start of a line of a recording, for an error that names it: at most
-## 160 bytes, cut back to an ASCII character so that none is split.
-line_start : List(U8) -> Str
-line_start = |line| {
-	if line.len() <= 160 {
-		return Str.from_utf8_lossy(line)
-	}
-	var $kept = line.take_first(160)
-	while ($kept.last() ?? 0) >= 128 {
-		$kept = $kept.drop_last(1)
-	}
-	"${Str.from_utf8_lossy($kept)}..."
 }
 
 # ---------------------------------------------------------------------------
@@ -5588,11 +5399,6 @@ expect any_of(["full", "hashed", "none"]) == "\"full\", \"hashed\" or \"none\""
 
 counted_none : List([Up, Down])
 counted_none = []
-
-# An error quotes the start of a long line and never splits a character.
-expect line_start("short".to_utf8()) == "short"
-expect line_start(Str.repeat("a", 159).concat("\u(e9)tail").to_utf8()) == Str.repeat("a", 159).concat("...")
-expect line_start(Str.repeat("a", 158).concat("\u(e9)tail").to_utf8()) == Str.repeat("a", 158).concat("...")
 
 # Telemetry lasso step-purpose alignment (`cycle_start_step = stem.len() + 1`).
 expect step_trace_purpose("counterexample", Bool.False, 0, 0) == "counterexample"
