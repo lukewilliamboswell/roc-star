@@ -3,9 +3,9 @@
 -- place, kind and name.
 --
 -- The supervisor runs one member at a time, so a member's records are one
--- unbroken run of sequence numbers. All of them are kept, so that
--- `Model.in_sequence` can see a record lost among them, and `lost` counts
--- the records lost anywhere in the run.
+-- unbroken run of sequence numbers. All of them are kept, the app's too, so
+-- that `decode` can see a record of the member that this query did not
+-- reach. The recording itself says whether the run lost a record.
 --
 -- `facts` is a record's payload when the supervisor composed it. The
 -- payload of an app's `Star.event!` is the app's own value, whose keys may
@@ -15,9 +15,6 @@ WITH recorded AS (
 )
 SELECT printf('%03d-%s-%s', t.seq_order, t.kind, t.name) AS trace,
        r.seq,
-       (SELECT lost FROM trace_integrity) AS lost,
-       (SELECT value FROM trace_meta WHERE key = 'detail') AS detail,
-       CASE WHEN (SELECT value FROM trace_meta WHERE key = 'host_os') = 'windows' THEN 'windows' ELSE 'posix' END AS system,
        r.scope,
        r.phase,
        r.name,

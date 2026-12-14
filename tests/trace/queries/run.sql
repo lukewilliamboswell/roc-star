@@ -1,9 +1,6 @@
 -- The suite's own records and each member's grade, in order, as the rows
--- `SuiteRun.decode` reads. The filter leaves gaps between the sequence
--- numbers it keeps, so `lost` carries the count of records missing from the
--- whole run.
+-- `SuiteRun.decode` reads.
 SELECT r.seq,
-       (SELECT lost FROM trace_integrity) AS lost,
        r.phase,
        r.name,
        coalesce(r.payload ->> 'members', 0) AS members,

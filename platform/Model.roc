@@ -1189,8 +1189,8 @@ Model := [].{
 	## Check a recording: the bytes `TARGET validate` saves for one recorded
 	## run. A recording states its own integrity ahead of its rows: how many
 	## records the source holds, how many its recorder lost, whether the run
-	## ended, and the settings it was made at. `TARGET show FILE` prints a
-	## recording.
+	## ended, how many rows follow, and the settings it was made at.
+	## `TARGET show FILE` prints a recording.
 	##
 	## What it states is read before any row. The machine sees the events,
 	## and the verdict is [`check_trace`](#Model.check_trace)'s, only when
@@ -1202,8 +1202,9 @@ Model := [].{
 	##   `Incomplete`, because a lost record can be the one that broke a
 	##   rule.
 	## - Its `meta` has an accepted value for every key in `needs`.
-	## - Every row reads into `row`, and there is at least one. If the
-	##   recording gives a count of its rows, it holds that many.
+	## - Every row reads into `row`, there is at least one, and there are as
+	##   many as the recording counts. A file that lost a row after it was
+	##   saved is `Unreadable`.
 	## - `decode` returns at least one event. A run with no events breaks no
 	##   rule, so it is `Unreadable` and never `Accepted`.
 	##
@@ -5135,7 +5136,8 @@ recorded = |config, bytes| {
 	# bytes. It reads lines of JSON for now, and says there why and what a
 	# sequence of CBOR items would carry better.
 	match Recording.stated(bytes) {
-		Err(_) => unreadable("the recording does not state its integrity: it does not begin with a recording's header. ${header_advice}")
+		Err(NoHeader) => unreadable("the recording does not state its integrity: it does not begin with a recording's header. ${header_advice}")
+		Err(NoRowCount) => unreadable("the recording does not count its rows, so nothing says whether a row was removed from the file after it was saved. `TARGET validate` writes the count, so save the recording again with it")
 		Ok(stated) => {
 			match header_refusal(stated, config.needs) {
 				Err(verdict) => {
@@ -5147,11 +5149,8 @@ recorded = |config, bytes| {
 				Err(problem) => unreadable(problem)
 				Ok(rows) => {
 					held = rows.len()
-					match stated.rows {
-						Ok(count) => if count != held {
-							return unreadable("the recording counts ${rows_of(count)} and holds ${held.to_str()}, so the file was cut or changed after it was saved")
-						}
-						Err(Missing) => {}
+					if stated.rows != held {
+						return unreadable("the recording counts ${rows_of(stated.rows)} and holds ${held.to_str()}, so the file was cut or changed after it was saved")
 					}
 					if held == 0 {
 						return unreadable("the recording holds no rows, so the query selected nothing for the machine to check")

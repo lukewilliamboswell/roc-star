@@ -128,16 +128,12 @@ SuiteRun := [].{
 	}
 
 	## The columns `queries/run.sql` selects.
-	Row : { seq : U64, lost : U64, phase : Str, name : Str, members : U64, status : Str, ending : Str, exit_code : U64, reason : Str }
+	Row : { seq : U64, phase : Str, name : Str, members : U64, status : Str, ending : Str, exit_code : U64, reason : Str }
 
-	## The query keeps only the suite's and the members' records, so the
-	## sequence check cannot be made on its rows: `lost` is the query's count
-	## of the records missing from the whole run.
-	decode : List(U8) -> Try(List(Event), Str)
-	decode = |bytes| {
-		rows : List(Row)
-		rows = Model.json_lines(bytes)?
-		Model.none_lost(rows, |row| row.lost)?
+	## The suite's rows as events. A member's begin record says nothing the
+	## machine reads.
+	decode : { meta : Dict(Str, Str), rows : List(Row) } -> Try(List(Event), Str)
+	decode = |{ meta: _, rows }| {
 		rows.keep_if(|row| row.phase != "begin" or row.name == "suite").map_try(
 			|row| match (row.phase, row.name) {
 				("begin", "suite") => Ok(SuiteBegin(row.members))
@@ -149,7 +145,7 @@ SuiteRun := [].{
 					"inconclusive" => Ok(MemberGraded(Inconclusive))
 					"finding" => Ok(MemberGraded(Finding))
 					"error" => Ok(MemberGraded(Failed))
-					other => Err("row ${row.seq.to_str()}: unknown status ${other}")
+					other => Err("record ${row.seq.to_str()}: unknown status ${other}")
 				}
 				("point", "run.end") => {
 					reason = match row.reason {
@@ -159,19 +155,33 @@ SuiteRun := [].{
 						"interrupted" => Interrupt
 						"host_error" => HostError
 						other => {
-							return Err("row ${row.seq.to_str()}: unknown reason ${other}")
+							return Err("record ${row.seq.to_str()}: unknown reason ${other}")
 						}
 					}
 					match row.ending {
 						"exit" => Ok(RunEnd({ ending: Exit, exit: row.exit_code, reason }))
 						"interrupted" => Ok(RunEnd({ ending: Interrupted, exit: row.exit_code, reason }))
 						"error" => Ok(RunEnd({ ending: Error, exit: row.exit_code, reason }))
-						other => Err("row ${row.seq.to_str()}: unknown ending ${other}")
+						other => Err("record ${row.seq.to_str()}: unknown ending ${other}")
 					}
 				}
-				(phase, name) => Err("row ${row.seq.to_str()}: unknown record ${phase} ${name}")
+				(phase, name) => Err("record ${row.seq.to_str()}: unknown record ${phase} ${name}")
 			},
 		)
+	}
+
+	## What a run's recording is checked with. The machine needs this
+	## version of the table's names and payload keys, and the suite's and
+	## the members' records, which the `members` and `frames` levels both
+	## hold.
+	config : Model.TraceTarget(State, Event, Row)
+	config = {
+		name: "suite-run",
+		machine,
+		needs: [("trace_version", ["roc-star-suite-trace/1"]), ("detail", ["members", "frames"])],
+		decode,
+		allows: refusal,
+		finished,
 	}
 }
 
@@ -189,3 +199,11 @@ expect Model.check_trace(
 	before: { place: Running, members: 1, graded: 1, worst: 2, exit: 0 },
 	after: { place: Ended, members: 1, graded: 1, worst: 2, exit: 0 },
 })
+
+# A run whose events stop before `run.end` is not finished. A saved file
+# cannot show this: one cut there no longer holds the rows it counts.
+expect Model.check_trace(
+	SuiteRun.machine,
+	{ allows: SuiteRun.refusal, finished: SuiteRun.finished },
+	[SuiteBegin(1), MemberGraded(Verified), SuiteEnd(0)],
+) == Unfinished({ state: { place: Ended, members: 1, graded: 1, worst: 0, exit: 0 } })

@@ -1,0 +1,16 @@
+{"recording":{"version":1,"records":39,"lost":0,"ended":1,"rows":15,"meta":{"app":"multi.exe","app_build":"2550577a5df6f66884f914a341a6d7a1bd743b4acd985e7bf5e22ea113a78ab9","app_event_limit":"1024","app_full_buffer":"drop","app_inputs":"examples,findings","app_order":"relayed","app_value_limit":"4096","app_values_limit":"262144","detail":"members","driver":"spec","frame_bodies":"facts","full_buffer":"wait","host_build":"unreleased+windows-x86_64-gnu+zig0.17.1+fast","host_os":"windows","payload_encoding":"json","payloads":"full","trace_version":"roc-star-suite-trace/1"}}}
+{"seq":1,"phase":"begin","name":"suite","members":6,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":2,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":7,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"verdict"}
+{"seq":8,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":13,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"verdict"}
+{"seq":14,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":19,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"verdict"}
+{"seq":20,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":25,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"exit_code"}
+{"seq":26,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":31,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"exit_code"}
+{"seq":32,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":37,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"exit_code"}
+{"seq":38,"phase":"end","name":"suite","members":0,"status":"completed","ending":"","exit_code":0,"reason":""}
+{"seq":39,"phase":"point","name":"run.end","members":0,"status":"","ending":"exit","exit_code":0,"reason":"completed"}

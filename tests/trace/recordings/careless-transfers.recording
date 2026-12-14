@@ -1,0 +1,12 @@
+{"recording":{"version":1,"records":1256,"lost":0,"ended":1,"rows":11,"meta":{"app":"ledger.exe","app_build":"2b58fdf6839ef0877eeec3f74d755d92a269c268eee86c101fa3dc127b13c781","app_event_limit":"1024","app_full_buffer":"drop","app_inputs":"examples,findings","app_order":"relayed","app_value_limit":"4096","app_values_limit":"262144","detail":"frames","driver":"spec","frame_bodies":"facts","full_buffer":"wait","host_build":"unreleased+windows-x86_64-gnu+zig0.17.1+fast","host_os":"windows","payload_encoding":"json","payloads":"full","trace_version":"roc-star-suite-trace/1"}}}
+{"seq":83,"scope":"app","phase":"begin","name":"$property","worker_seq":1,"value":null,"dropped":null}
+{"seq":84,"scope":"app","phase":"begin","name":"transfer","worker_seq":2,"value":null,"dropped":null}
+{"seq":85,"scope":"app","phase":"point","name":"reserved","worker_seq":3,"value":"{\"account\":2,\"amount\":2,\"transfer\":1}","dropped":null}
+{"seq":86,"scope":"app","phase":"point","name":"committed","worker_seq":4,"value":"{\"account\":2,\"amount\":2,\"transfer\":1}","dropped":null}
+{"seq":87,"scope":"app","phase":"end","name":"transfer","worker_seq":5,"value":null,"dropped":null}
+{"seq":88,"scope":"app","phase":"begin","name":"transfer","worker_seq":6,"value":null,"dropped":null}
+{"seq":89,"scope":"app","phase":"point","name":"committed","worker_seq":7,"value":"{\"account\":3,\"amount\":255,\"transfer\":2}","dropped":null}
+{"seq":90,"scope":"app","phase":"point","name":"reserved","worker_seq":8,"value":"{\"account\":3,\"amount\":255,\"transfer\":2}","dropped":null}
+{"seq":91,"scope":"app","phase":"end","name":"transfer","worker_seq":9,"value":null,"dropped":null}
+{"seq":92,"scope":"app","phase":"point","name":"closed","worker_seq":10,"value":null,"dropped":null}
+{"seq":93,"scope":"app","phase":"end","name":"$property","worker_seq":11,"value":null,"dropped":null}

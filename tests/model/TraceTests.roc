@@ -51,7 +51,7 @@ whole = { version: 1, records: Ok(9), lost: 0, ended: 1, meta: Dict.from_list([(
 ## never needs to.
 saved : Stated, List(row) -> List(U8)
 	where [row.Json.Encodable([])]
-saved = |stated, rows| stating({ recording: stated }).concat(bare(rows))
+saved = |stated, rows| stating({ recording: { version: stated.version, records: stated.records, lost: stated.lost, ended: stated.ended, rows: rows.len(), meta: stated.meta } }).concat(bare(rows))
 
 ## A line that holds one value.
 stating : a -> List(U8)
@@ -295,14 +295,15 @@ expect Model.check_recording(config, recording(["up"]).concat(recording(["down"]
 # A header of a version this platform does not know is not guessed at.
 expect Model.check_recording(config, saved({ ..whole, version: 2 }, ops(["up", "down"]))) == Unreadable("the recording's header has version 2, and this platform reads version 1")
 
-# A header may count its rows, and a file that holds another number was cut
-# or changed after it was saved.
+# A header counts its rows, and a file that holds another number was cut
+# or changed after it was saved. A header without the count cannot say.
 counting : U64, List(Str) -> List(U8)
 counting = |count, names| stating({ recording: { version: 1.U64, records: 9.U64, lost: 0.U64, ended: 1.U64, meta: whole.meta, rows: count } }).concat(bare(ops(names)))
 
 expect Model.check_recording(config, counting(2, ["up", "down"])).is_accepted()
 expect Model.check_recording(config, counting(4, ["up", "down"])) == Unreadable("the recording counts 4 rows and holds 2, so the file was cut or changed after it was saved")
 expect Model.check_recording(config, counting(1, ["up", "down"])) == Unreadable("the recording counts 1 row and holds 2, so the file was cut or changed after it was saved")
+expect Model.check_recording(config, stating({ recording: whole }).concat(bare(ops(["up", "down"])))) == Unreadable("the recording does not count its rows, so nothing says whether a row was removed from the file after it was saved. `TARGET validate` writes the count, so save the recording again with it")
 
 # A file cut inside a row is told as that, with the row.
 expect Model.check_recording(config, recording(["up", "down"]).drop_last(2)) == Unreadable("row 2: not a whole row, so the file was cut or damaged after it was saved")
@@ -315,7 +316,7 @@ expect Model.check_recording(config, recording(["up", "down"]).concat("\n\n".to_
 
 # Text after a row on its line, and two columns of one name, are refused.
 expect Model.check_recording(config, recording(["up", "down"]).drop_last(1).concat(" x\n".to_utf8())) == Unreadable("row 2: text follows the row on its line, so the file was changed after it was saved")
-expect Model.check_recording(config, stating({ recording: whole }).concat("{\"seq\":1,\"op\":\"up\",\"seq\":2}\n".to_utf8())) == Unreadable("the query selects two columns named seq; give one another name with AS")
+expect Model.check_recording(config, saved(whole, ops(["up"])).drop_last("{\"seq\":1,\"op\":\"up\"}\n".to_utf8().len()).concat("{\"seq\":1,\"op\":\"up\",\"seq\":2}\n".to_utf8())) == Unreadable("the query selects two columns named seq; give one another name with AS")
 
 # ---------------------------------------------------------------------------
 # What the machine needs of the recording's settings
