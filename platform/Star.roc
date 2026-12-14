@@ -6,8 +6,9 @@ import Target
 ## [`suite`](#Star.suite) combines several targets into one executable.
 ## [`measure!`](#Star.measure) records the allocations of a named region, the
 ## allocation counters and [`expect_allocs_at_most!`](#Star.expect_allocs_at_most)
-## assert allocation bounds, and [`mark!`](#Star.mark) and
-## [`trace_rules!`](#Star.trace_rules) record and constrain the events of a run.
+## assert allocation bounds, and [`event!`](#Star.event), [`mark!`](#Star.mark)
+## and [`trace_rules!`](#Star.trace_rules) record and constrain the events of a
+## run.
 ##
 ## ```roc
 ## target = Star.suite([
@@ -148,6 +149,42 @@ Star := [].{
 	## named after a goal the target declares with `with_goals` also reaches
 	## that goal for this input; see [`Target.with_goals`](#Target.with_goals).
 	mark! : Str => {}
+
+	## Record a direct event that carries a value, in the current logical
+	## trace region. Trace rules and goals see it as they see a
+	## [`mark!`](#Star.mark) of the same name.
+	##
+	## ```roc
+	## Star.event!("reserved", { transfer: id, account: from, amount: amount })
+	## ```
+	##
+	## `value` is any value Roc can encode by its type: a record, a tag
+	## union, a list, a string or a number. In a suite, the recording of a
+	## declared example or of a failing input keeps the event in the report's
+	## `trace` table: `scope` is `app`, `phase` is `point`, `name` is `name`,
+	## and `payload` is the encoded value, the value itself and not a wrapper
+	## around it. The row also has the event's number in the app's own order
+	## and its time, both taken here, when the app makes the event. The
+	## report's `trace_meta` names the encoding under `payload_encoding`.
+	##
+	## One input keeps its first 1,024 events and 262,144 bytes of values. A
+	## value over 4,096 bytes is replaced by its length and SHA-256,
+	## `{"len":n,"hash":"..."}`. Events after either limit are counted and
+	## reported as a gap, never dropped in silence, and rules and goals still
+	## see every one.
+	event! : Str, a => {} where [a.Json.Encodable([])]
+	event! = |name, value| {
+		# The encoding is the platform's choice and no part of this
+		# signature's meaning. It is JSON for now. CBOR, with the roc-cbor
+		# package, is the intended choice once the compiler bug that affects
+		# that package is fixed.
+		Star.event_encoded!(name, Json.to_str(value).to_utf8())
+	}
+
+	## The hosted half of [`event!`](#Star.event): `encoded` is the value in
+	## the platform's encoding. Bytes that are not one value in that encoding
+	## fail the input.
+	event_encoded! : Str, List(U8) => {}
 
 	## Require both named events and every first occurrence before every second.
 	## Register before any direct event or completed child region occurs.

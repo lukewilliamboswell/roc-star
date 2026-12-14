@@ -1262,7 +1262,10 @@ Model := [].{
 	## [`apply_target`](#Model.apply_target), so `replay` names the goals an
 	## accepted recording reached, and `check` grades them over the
 	## `examples`. A campaign is not this target's use: bytes a fuzzer makes
-	## are an unreadable recording, and so a finding.
+	## are an unreadable recording, and so a finding. The target says so to
+	## the runner, which refuses `run`, `explore`, `minimize` and
+	## `reduce-corpus` for it and names `validate`, `replay`, `show` and
+	## `check`.
 	trace_target : TraceTarget(state, event, row) -> Target
 		where [row.Columns]
 	trace_target = |config| {
@@ -1282,7 +1285,7 @@ Model := [].{
 				}
 			},
 			show: |bytes| recording_listing(recorded(config, bytes), bytes),
-		}).with_goals(goals(machine))
+		}).with_goals(goals(machine)).as_trace()
 	}
 
 	## Turn each row into an event, for a `decode` that reads one row at a

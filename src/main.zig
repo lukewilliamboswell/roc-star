@@ -127,6 +127,8 @@ fn initHost() void {
         .roc_crashed = &hostCrashed,
     };
     host_initialized = true;
+    // An event's time is read from this clock when the app makes the event.
+    observation.clock = &profile_command.nowNs;
     // Before any input or measured region, so the live balance each input
     // samples already includes the target. A crash here ends the process
     // before the first command runs.
@@ -399,8 +401,23 @@ fn hostedMark(label: abi.RocStr) callconv(.c) void {
     defer label.decref(&roc_host);
     const slice = label.asSlice();
     engine.mark(slice) catch |err| observationFailure(err);
-    if (goal_tracker.count != 0 and goal_tracker.find(slice) == null) quality.healthUnmatchedMark(slice);
-    goal_tracker.event(slice);
+    directEvent(slice);
+}
+
+/// Star.event_encoded! (hosted): Str, List(U8) => {}. A direct event with
+/// its value in the platform's encoding.
+fn hostedEvent(label: abi.RocStr, value: abi.RocListWith(u8, false)) callconv(.c) void {
+    defer label.decref(&roc_host);
+    defer value.decref(&roc_host);
+    const slice = label.asSlice();
+    engine.emit(slice, value.items()) catch |err| observationFailure(err);
+    directEvent(slice);
+}
+
+/// What a direct event is to the goals, with or without a value.
+fn directEvent(name: []const u8) void {
+    if (goal_tracker.count != 0 and goal_tracker.find(name) == null) quality.healthUnmatchedMark(name);
+    goal_tracker.event(name);
 }
 
 fn hostedBefore(first: abi.RocStr, second: abi.RocStr) callconv(.c) void {
@@ -503,6 +520,7 @@ comptime {
     @export(&hostedPrepareReturnBox, .{ .name = "roc_star_prepare_return_box", .visibility = .hidden });
     @export(&hostedScopeFinishReturn, .{ .name = "roc_star_scope_finish_return", .visibility = .hidden });
     @export(&hostedMark, .{ .name = "roc_star_mark", .visibility = .hidden });
+    @export(&hostedEvent, .{ .name = "roc_star_event", .visibility = .hidden });
     @export(&hostedBefore, .{ .name = "roc_star_before", .visibility = .hidden });
     @export(&hostedCount, .{ .name = "roc_star_count", .visibility = .hidden });
     @export(&hostedForbidden, .{ .name = "roc_star_forbidden", .visibility = .hidden });
@@ -834,15 +852,17 @@ fn pairedTargetName(allocator: std.mem.Allocator) ![]const u8 {
 /// property.
 fn benchKind(index: u64) ?bench_command.Kind {
     return switch (abi.roc_star_kind(heldTarget(), index)) {
-        .property, .model_explore, .model_mutants, .fuzz_mutants, .solve => null,
+        .property, .trace, .model_explore, .model_mutants, .fuzz_mutants, .solve => null,
         .workload => .workload,
         .scenario => .scenario,
     };
 }
 
+/// A trace target is a property to the suite, which checks its declared
+/// recordings; `isTrace` tells the two apart.
 fn suiteKind(index: u64) suite.Kind {
     return switch (abi.roc_star_kind(heldTarget(), index)) {
-        .property => .fuzz,
+        .property, .trace => .fuzz,
         .fuzz_mutants => .fuzz_mutants,
         .model_explore => .model_explore,
         .model_mutants => .model_mutants,
@@ -850,6 +870,61 @@ fn suiteKind(index: u64) suite.Kind {
         .workload => .bench_workload,
         .scenario => .bench_scenario,
     };
+}
+
+/// Whether the target's input is a recording of a run (`Model.trace_target`).
+fn isTrace(index: u64) bool {
+    return abi.roc_star_kind(heldTarget(), index) == .trace;
+}
+
+/// A trace target's input is a recording, so the commands that generate or
+/// reduce inputs refuse it and name the commands that check a recording.
+/// The commands that run inputs they are given, and the workers those
+/// commands start, go on.
+fn refuseTraceCampaign(argc: c_int, argv: [*][*:0]u8) void {
+    if (!isTrace(selected_target)) return;
+    const first: ?[]const u8 = if (argc >= 2) std.mem.span(argv[1]) else null;
+    // No command, or an option in its place, is `run`.
+    const command: []const u8 = if (first) |word| (if (std.mem.startsWith(u8, word, "--") and !std.mem.eql(u8, word, "--help")) "run" else word) else "run";
+    const allowed = [_][]const u8{ "check", "accept", "examples", "show", "replay", "validate", "measure", "retain", "profile", "cost", "help", "--help", "-h" };
+    for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
+    // A command's own help is printed whatever the target.
+    for (2..@as(usize, @intCast(@max(argc, 2)))) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    }
+    // The workers of the commands above. The worker of a campaign is refused
+    // with it.
+    if (std.mem.startsWith(u8, command, "__") and !std.mem.eql(u8, command, "__quality-explore")) return;
+    const raw = std.mem.startsWith(u8, command, "-") or std.mem.startsWith(u8, command, "__");
+    const name = std.mem.sliceTo(&selected_name, 0);
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    const a = arena.allocator();
+    const exe = agent.shellWord(a, executable_name);
+    const selector: []const u8 = if (abi.roc_star_target_count(heldTarget()) > 1) std.fmt.allocPrint(a, " --target={s}", .{agent.shellWord(a, name)}) catch "" else "";
+    const what: []const u8 = if (raw) "raw libFuzzer mode" else command;
+    if (agent.enabled) {
+        var doc = agent.Doc.init(a);
+        doc.p("# roc-star {s}: {s}\n", .{ what, name });
+        doc.p("verdict: refused (exit 2): {s} is a trace target, whose input is a recording of a run; nothing was generated or checked\n", .{agent.shellWord(a, name)});
+        doc.section("Next commands");
+        doc.command("check the recordings a query makes from a database", std.fmt.allocPrint(a, "{s}{s} validate DB --query-file=QUERY.sql --agent", .{ exe, selector }) catch "");
+        doc.command("check one recording", std.fmt.allocPrint(a, "{s}{s} replay FILE --agent", .{ exe, selector }) catch "");
+        doc.command("list one recording's events", std.fmt.allocPrint(a, "{s}{s} show FILE", .{ exe, selector }) catch "");
+        doc.command("check the declared example recordings", std.fmt.allocPrint(a, "{s}{s} check --agent", .{ exe, selector }) catch "");
+        doc.emit();
+        std.c._exit(2);
+    }
+    writeErr(std.fmt.allocPrint(a,
+        \\{s}: refused '{s}': it is a trace target, whose input is a recording of a run, so there is nothing to generate or reduce.
+        \\Check a recording instead:
+        \\  {s}{s} validate DB --query-file=QUERY.sql   the recordings a query makes from a database
+        \\  {s}{s} replay FILE                          one recording
+        \\  {s}{s} show FILE                            one recording's events, without a verdict
+        \\  {s}{s} check                                the declared example recordings
+        \\
+    , .{ what, name, exe, selector, exe, selector, exe, selector, exe, selector }) catch "refused: a trace target takes a recording; use validate, replay, show or check\n");
+    std.c._exit(2);
 }
 
 fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
@@ -868,6 +943,7 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
             .count = &benchTargetCount,
             .name = &benchName,
             .kind = &suiteKind,
+            .recorded = &isTrace,
             .instrumented = perf_capture.sancov().counters.len > 0,
             .mutant_count = &suiteMutantCount,
             .mutant_name = &suiteMutantName,
@@ -1479,6 +1555,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     selectMutant(argc, argv);
     dispatchVerification(argc.*, argv.*);
     skipBenchTargets(argc.*, argv.*);
+    refuseTraceCampaign(argc.*, argv.*);
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
     perf.configure(argc, argv);
     // `TARGET run --help` and the like: the commands share one help.

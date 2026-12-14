@@ -41,6 +41,28 @@ pub const Tag = enum(u32) {
     mutant_result = 31,
 };
 
+/// The witness a goal's first input names, as a digest or null. A report's
+/// inventory holds an `input_path`, which is null when the worker kept no
+/// copy of the input and so sent none. A `fuzz_goal` frame has no path, and
+/// holds a digest only for an input the worker sent.
+pub fn goalWitness(first: std.json.Value) std.json.Value {
+    if (first != .object) return .null;
+    if (first.object.get("input_path")) |path| if (path == .null) return .null;
+    return first.object.get("input_sha256") orelse .null;
+}
+
+/// The witness an exploration finding names, as a digest or null. The worker
+/// sends the input it captured, which is the finding's input only when the
+/// capture is complete.
+pub fn findingWitness(exploration: std.json.Value) std.json.Value {
+    if (exploration != .object) return .null;
+    const complete = exploration.object.get("original_input_complete") orelse return .null;
+    if (complete != .bool or !complete.bool) return .null;
+    const path = exploration.object.get("original_input") orelse return .null;
+    if (path == .null) return .null;
+    return exploration.object.get("original_input_sha256") orelse .null;
+}
+
 pub fn attach() !void {
     if (native.windows) {
         const channel = native.star_attach();

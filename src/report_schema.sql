@@ -696,7 +696,17 @@ CREATE TABLE mutant_results (
 -- the order it happened. `seq` comes from one counter in the supervisor and
 -- is the only order; `ts_ns` is for cost. A missing `seq` is a lost record,
 -- and a run without a final `run.end` was cut short. Optional: a database
--- written with ROC_STAR_TRACE=off has the tables and no rows.
+-- written with ROC_STAR_TRACE=off has no row in `trace`, and its `trace_meta`
+-- says the detail level was `off`.
+--
+-- An `app` record is one the app made in a worker: the begin and end of a
+-- `Star.measure!` region, and the point of a `Star.event!` or `Star.mark!`.
+-- The supervisor numbers it when it relays it, so `worker_seq` holds its
+-- number in the worker's own order for that input, from 1, and `worker_ns`
+-- the worker's monotonic time since the input began, both taken when the app
+-- made the event. The payload of a `Star.event!` record is the app's value
+-- and nothing else, and a `Star.mark!` record has none. Every payload is
+-- JSON, which `trace_meta` says under `payload_encoding`.
 CREATE TABLE trace (
     seq INTEGER PRIMARY KEY,
     ts_ns INTEGER NOT NULL,
@@ -707,7 +717,9 @@ CREATE TABLE trace (
     -- On an end, the seq of its begin; otherwise the begin it happened inside.
     span INTEGER,
     payload TEXT CHECK (payload IS NULL OR json_valid(payload)),
-    target_id INTEGER REFERENCES targets(target_id)
+    target_id INTEGER REFERENCES targets(target_id),
+    worker_seq INTEGER,
+    worker_ns INTEGER
 );
 
 CREATE TABLE trace_meta (
@@ -726,9 +738,11 @@ FROM trace b
 LEFT JOIN trace e ON e.span = b.seq AND e.phase = 'end'
 WHERE b.phase = 'begin';
 
--- Whether the recording is whole: `lost` counts the records whose numbers are
--- unused, and `ended` is 1 when the run wrote its last record.
-CREATE VIEW v_trace_integrity AS
+-- Whether the recording is whole, as one row of integers: `records` is the
+-- number of rows, `lost` counts the records whose numbers are unused, and
+-- `ended` is 1 when `run.end` is present. A run that was killed has no
+-- `run.end`, and a run recorded with ROC_STAR_TRACE=off has no record.
+CREATE VIEW trace_integrity AS
 SELECT count(*) AS records, coalesce(max(seq), 0) - count(*) AS lost,
        coalesce(max(name = 'run.end'), 0) AS ended
 FROM trace;

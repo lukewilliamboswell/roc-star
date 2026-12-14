@@ -2,10 +2,13 @@ import star.Model
 
 ## A whole suite run as the supervisor records it: the suite begins, each
 ## member is graded in turn, the suite ends with an exit status, and the
-## run's last record repeats it.
+## run's last record repeats it and gives the reason for it.
 SuiteRun := [].{
 
 	Status : [Verified, PassedBounded, Improved, Inconclusive, Finding, Failed]
+
+	## The word `run.end` gives for what brought the end about.
+	Reason : [Completed, Findings, Failed, Interrupt, HostError]
 
 	## `Interrupted` is exit status 130, which the suite takes when it is
 	## interrupted whatever its members got.
@@ -13,7 +16,7 @@ SuiteRun := [].{
 		SuiteBegin(U64),
 		MemberGraded(Status),
 		SuiteEnd(U64),
-		RunEnd({ ending : [Exit, Interrupted, Error], exit : U64 }),
+		RunEnd({ ending : [Exit, Interrupted, Error], exit : U64, reason : Reason }),
 	]
 
 	## `worst` is the highest exit status any graded member asks for.
@@ -29,6 +32,15 @@ SuiteRun := [].{
 		Failed => 2
 	}
 
+	## The reason a suite gives with its exit status.
+	reason_of : U64 -> Reason
+	reason_of = |exit| match exit {
+		0 => Completed
+		130 => Interrupt
+		2 => Failed
+		_ => Findings
+	}
+
 	refusal : State, Event -> Try({}, Str)
 	refusal = |state, event| match (state.place, event) {
 		(Before, SuiteBegin(_)) => Ok({})
@@ -36,7 +48,7 @@ SuiteRun := [].{
 		(Running, MemberGraded(_)) => if (state.graded < state.members) Ok({}) else Err("every member the suite declared is graded")
 		(Running, SuiteEnd(_)) => Ok({})
 		# A supervisor that fails says so in the run's last record and ends no suite.
-		(Running, RunEnd({ ending: Error, exit: _ })) => Ok({})
+		(Running, RunEnd({ ending: Error, exit: _, reason: _ })) => Ok({})
 		(Running, _) => Err("the suite is running")
 		(Ended, RunEnd(_)) => Ok({})
 		(Ended, _) => Err("the suite has ended")
@@ -73,15 +85,23 @@ SuiteRun := [].{
 		Model.step_always(
 			"the run's last record repeats the suite's exit status",
 			|{ before, event, after: _ }| match event {
-				RunEnd({ ending: Exit, exit }) => before.place == Ended and exit == before.exit and exit != 130
-				RunEnd({ ending: Interrupted, exit }) => before.place == Ended and exit == before.exit and exit == 130
+				RunEnd({ ending: Exit, exit, reason: _ }) => before.place == Ended and exit == before.exit and exit != 130
+				RunEnd({ ending: Interrupted, exit, reason: _ }) => before.place == Ended and exit == before.exit and exit == 130
+				_ => Bool.True
+			},
+		),
+		Model.step_always(
+			"the run's last record gives the reason for its exit status",
+			|{ before: _, event, after: _ }| match event {
+				RunEnd({ ending: Error, exit, reason }) => exit == 2 and reason == HostError
+				RunEnd({ ending: _, exit, reason }) => reason == reason_of(exit)
 				_ => Bool.True
 			},
 		),
 		Model.step_always(
 			"the supervisor does not fail",
 			|{ before: _, event, after: _ }| match event {
-				RunEnd({ ending: Error, exit: _ }) => Bool.False
+				RunEnd({ ending: Error, exit: _, reason: _ }) => Bool.False
 				_ => Bool.True
 			},
 		),
@@ -100,7 +120,7 @@ SuiteRun := [].{
 				grades = if (state.graded < state.members) [MemberGraded(Verified), MemberGraded(Finding), MemberGraded(Failed)] else [SuiteEnd(state.worst)]
 				grades.append(SuiteEnd(130))
 			}
-			Ended => [RunEnd({ ending: if (state.exit == 130) Interrupted else Exit, exit: state.exit })]
+			Ended => [RunEnd({ ending: if (state.exit == 130) Interrupted else Exit, exit: state.exit, reason: reason_of(state.exit) })]
 			Closed => []
 		},
 		step,
@@ -108,7 +128,7 @@ SuiteRun := [].{
 	}
 
 	## The columns `queries/run.sql` selects.
-	Row : { seq : U64, lost : U64, phase : Str, name : Str, members : U64, status : Str, ending : Str, exit : U64 }
+	Row : { seq : U64, lost : U64, phase : Str, name : Str, members : U64, status : Str, ending : Str, exit_code : U64, reason : Str }
 
 	## The query keeps only the suite's and the members' records, so the
 	## sequence check cannot be made on its rows: `lost` is the query's count
@@ -121,7 +141,7 @@ SuiteRun := [].{
 		rows.keep_if(|row| row.phase != "begin" or row.name == "suite").map_try(
 			|row| match (row.phase, row.name) {
 				("begin", "suite") => Ok(SuiteBegin(row.members))
-				("end", "suite") => Ok(SuiteEnd(row.exit))
+				("end", "suite") => Ok(SuiteEnd(row.exit_code))
 				("end", "member") => match row.status {
 					"verified" => Ok(MemberGraded(Verified))
 					"passed_bounded" => Ok(MemberGraded(PassedBounded))
@@ -131,11 +151,23 @@ SuiteRun := [].{
 					"error" => Ok(MemberGraded(Failed))
 					other => Err("row ${row.seq.to_str()}: unknown status ${other}")
 				}
-				("point", "run.end") => match row.ending {
-					"exit" => Ok(RunEnd({ ending: Exit, exit: row.exit }))
-					"interrupted" => Ok(RunEnd({ ending: Interrupted, exit: row.exit }))
-					"error" => Ok(RunEnd({ ending: Error, exit: row.exit }))
-					other => Err("row ${row.seq.to_str()}: unknown ending ${other}")
+				("point", "run.end") => {
+					reason = match row.reason {
+						"completed" => Completed
+						"findings" => Findings
+						"error" => Failed
+						"interrupted" => Interrupt
+						"host_error" => HostError
+						other => {
+							return Err("row ${row.seq.to_str()}: unknown reason ${other}")
+						}
+					}
+					match row.ending {
+						"exit" => Ok(RunEnd({ ending: Exit, exit: row.exit_code, reason }))
+						"interrupted" => Ok(RunEnd({ ending: Interrupted, exit: row.exit_code, reason }))
+						"error" => Ok(RunEnd({ ending: Error, exit: row.exit_code, reason }))
+						other => Err("row ${row.seq.to_str()}: unknown ending ${other}")
+					}
 				}
 				(phase, name) => Err("row ${row.seq.to_str()}: unknown record ${phase} ${name}")
 			},
@@ -149,7 +181,7 @@ expect Model.check(SuiteRun.machine, { depth: 10 }) == { verdict: Holds(Exhauste
 expect Model.check_trace(
 	SuiteRun.machine,
 	{ allows: SuiteRun.refusal, finished: SuiteRun.finished },
-	[SuiteBegin(1), MemberGraded(Failed), SuiteEnd(0), RunEnd({ ending: Exit, exit: 0 })],
+	[SuiteBegin(1), MemberGraded(Failed), SuiteEnd(0), RunEnd({ ending: Exit, exit: 0, reason: Completed })],
 ) == Violated({
 	rule: "a suite exits with its worst member's status, or with 130 when interrupted",
 	at: 2,

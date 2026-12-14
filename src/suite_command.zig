@@ -37,12 +37,22 @@ pub const Kind = enum {
             else => @tagName(self),
         };
     }
+
+    /// A worker of this kind ends its stream with a verdict. A profile or
+    /// bench worker sends none when it succeeds, and a mutants member grades
+    /// many workers.
+    fn sendsVerdict(self: Kind) bool {
+        return self == .solve or self == .model_explore or self == .fuzz;
+    }
 };
 
 pub const Host = struct {
     count: *const fn () u64,
     name: *const fn (Allocator, u64) []const u8,
     kind: *const fn (u64) Kind,
+    /// Whether a `fuzz` member's input is a recording of a run. The suite
+    /// checks its declared recordings and starts no campaign or profile.
+    recorded: ?*const fn (u64) bool = null,
     instrumented: bool,
     mutant_count: ?*const fn (u64) u64 = null,
     mutant_name: ?*const fn (Allocator, u64, u64) []const u8 = null,
@@ -87,7 +97,7 @@ const Status = enum {
     }
 };
 
-const Member = struct { id: i64, host_index: u64 = 0, name: []const u8, kind: Kind };
+const Member = struct { id: i64, host_index: u64 = 0, name: []const u8, kind: Kind, recorded: bool = false };
 var interrupted = false;
 /// The suite's recording. A probe and a report leave it off.
 var recording: trace.Recorder = .{};
@@ -279,7 +289,10 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         for (names, kinds, 0..) |name, actual, host_index| {
             if (actual != (if (kind == .profile) Kind.fuzz else kind)) continue;
             if (options.name) |wanted| if (!std.mem.eql(u8, wanted, name)) continue;
-            try members.append(a, .{ .id = @intCast(members.items.len + 1), .host_index = @intCast(host_index), .kind = kind, .name = name });
+            const recorded = actual == .fuzz and if (host.recorded) |ask| ask(@intCast(host_index)) else false;
+            // A profile measures the inputs a campaign kept.
+            if (recorded and kind == .profile) continue;
+            try members.append(a, .{ .id = @intCast(members.items.len + 1), .host_index = @intCast(host_index), .kind = kind, .name = name, .recorded = recorded });
         }
     }
     if (members.items.len == 0) return error.NoMatchingTargets;
@@ -327,7 +340,8 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         .platform_release = try recordedText(a, database, "SELECT platform_release FROM run_meta WHERE id=1"),
     });
     // A suite that stops on an error still ends its recording.
-    errdefer recording.finish(.{ .ending = "error" });
+    // The supervisor exits with status 2 on an error of its own.
+    errdefer recording.finish(.{ .ending = "error", .exit_code = 2, .reason = "host_error" });
     recording.suite = recording.begin(.host, "suite", null, .{ .members = members.items.len, .timeout_ms = options.timeout, .fuzz_seconds = std.fmt.parseInt(u32, options.seconds, 10) catch null, .instrumented = host.instrumented });
 
     installInterrupt();
@@ -350,7 +364,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         if (wasInterrupted()) break;
         if (!agent.enabled) profile.print("suite [{d}/{d}] {s} {s}\n", .{ member.id, members.items.len, member.kind.filterName(), member.name });
         const status = superviseMember(a, exe, scratch, member, &database, options, started, host) catch |err| {
-            recording.finish(.{ .ending = "error", .@"error" = @errorName(err) });
+            recording.finish(.{ .ending = "error", .exit_code = 2, .reason = "host_error", .@"error" = @errorName(err) });
             return err;
         };
         exit = @max(exit, status.exitCode());
@@ -358,8 +372,9 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     if (wasInterrupted()) exit = 130;
     const run_status = if (exit == 0) "completed" else if (exit == 130) "interrupted" else if (exit == 2) "error" else "findings";
     try database.run("UPDATE run_meta SET status=?1,finished_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1", .{run_status});
-    if (recording.suite) |suite| recording.end(.host, "suite", suite, .{ .status = run_status, .exit = exit });
-    recording.finish(.{ .ending = if (exit == 130) "interrupted" else "exit", .exit = exit, .lost = recording.lost });
+    if (recording.suite) |suite| recording.end(.host, "suite", suite, .{ .status = run_status, .exit_code = exit });
+    // `reason` is the run's status: completed, findings, error or interrupted.
+    recording.finish(.{ .ending = if (exit == 130) "interrupted" else "exit", .exit_code = exit, .reason = run_status });
     try finishDatabase(database);
     database.close();
     db_open = false;
@@ -415,7 +430,18 @@ fn finishDatabase(database: db.Database) !void {
 
 /// Which step of a member's grading chose its status, in the order
 /// `runMember` asks them.
-const Reason = enum { record_error, deadline, interrupted, model_crash, signaled, truncated_frame, no_exit_status, verdict, exit_code, mutants, host_error };
+const Reason = enum { record_error, deadline, interrupted, model_crash, signaled, truncated_frame, no_exit_status, verdict_exit_mismatch, verdict, no_verdict, exit_code, mutants, host_error };
+
+/// The exit status a worker gives with a verdict that passes, or that reports
+/// missing evidence or a finding. Any other verdict is an error whatever the
+/// exit status.
+fn verdictExit(verdict: u8) ?u8 {
+    return switch (verdict) {
+        0, 4, 5 => 0,
+        1, 2 => 1,
+        else => null,
+    };
+}
 
 const Result = struct { status: Status, summary: ?[]const u8 = null, reason: Reason = .mutants, failure: ?[]const u8 = null };
 
@@ -435,7 +461,7 @@ fn superviseMember(a: Allocator, exe: []const u8, scratch: []const u8, member: M
     try database.run("UPDATE targets SET status='running',started_ms=?1 WHERE target_id=?2", .{ elapsed(started), member.id });
     recording.target = member.id;
     defer recording.target = null;
-    const span = recording.begin(.host, "member", recording.suite, .{ .name = member.name, .kind = @tagName(member.kind) });
+    const span = recording.begin(.host, "member", recording.suite, .{ .name = member.name, .kind = @tagName(member.kind), .input = if (member.recorded) @as(?[]const u8, "recording") else null });
     recording.member = span;
     defer recording.member = null;
     const result = runMember(a, exe, scratch, member, database, options, target_start, host) catch |err|
@@ -510,7 +536,7 @@ fn spawnStreamWorker(
         // A worker the supervisor stopped on Windows is killed without being reaped.
         .reaped = stats.reaped,
         .exited = if (stats.reaped) @as(?bool, ended.exited) else null,
-        .code = if (stats.reaped) ended.code else null,
+        .exit_code = if (stats.reaped) ended.exit_code else null,
         .truncated = stats.truncated_frame,
         .frames = stats.frames,
     });
@@ -1031,12 +1057,8 @@ fn workerOutcome(stats: StreamStats, cap: *const MutantCapture) ?MutationOutcome
     const diagnostic = stats.diagnostic orelse "";
     if (cap.verdict == null and cap.model_verdict == null and cap.fuzz_outcome == null and code == 1 and !std.mem.startsWith(u8, diagnostic, "[roc crashed] out of memory") and
         (std.mem.startsWith(u8, diagnostic, "[roc crashed]") or std.mem.startsWith(u8, diagnostic, "[roc expect failed]"))) return .KilledByCrash;
-    const expected: u8 = switch (cap.verdict orelse return .Error) {
-        0, 4, 5 => 0,
-        1, 2 => 1,
-        3 => 2,
-        else => return .Error,
-    };
+    const verdict = cap.verdict orelse return .Error;
+    const expected: u8 = verdictExit(verdict) orelse if (verdict == 3) 2 else return .Error;
     if (code != expected) return .Error;
     return null;
 }
@@ -1652,13 +1674,17 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
         },
         .model_mutants, .fuzz_mutants => unreachable,
         .fuzz => {
-            try args.appendSlice(a, &.{ if (instrumented) "run" else "check", selector, "--detailed", try std.fmt.allocPrint(a, "--report-dir={s}", .{report_dir}) });
-            if (instrumented) {
+            // A trace target's input is a recording: there is no campaign for it.
+            const campaign = instrumented and !member.recorded;
+            try args.appendSlice(a, &.{ if (campaign) "run" else "check", selector, "--detailed", try std.fmt.allocPrint(a, "--report-dir={s}", .{report_dir}) });
+            if (campaign) {
                 try args.appendSlice(a, &.{ corpus, try std.fmt.allocPrint(a, "--time={s}", .{options.seconds}), try std.fmt.allocPrint(a, "--worst-dir={s}/worst", .{report_dir}) });
                 if (options.shrink_findings) try args.append(a, "--suite-shrink");
                 try args.appendSlice(a, options.fuzz_options[0..options.fuzz_option_count]);
             }
-            if (!instrumented) {
+            if (member.recorded) {
+                try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'info','trace_target','A trace target: its declared recordings were checked. Its input is a recording of a run, so it is not fuzzed or profiled.')", .{member.id});
+            } else if (!instrumented) {
                 try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'caveat','fuzz_build_required','Declared examples and baseline only. Build with --fuzz to explore new inputs.')", .{member.id});
                 try database.run("UPDATE targets SET trust_level='caveat' WHERE target_id=?", .{member.id});
             }
@@ -1707,6 +1733,12 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     if (!exited(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status", .reason = .no_exit_status };
     const code = exitStatus(bits);
     if (sink.state.verdict) |verdict| {
+        // A worker's exit status repeats its verdict. One that says it passed
+        // and then fails, or reports a finding and exits cleanly, broke its
+        // protocol, and neither statement is trusted.
+        if (verdictExit(verdict)) |expected| if (code != expected) {
+            return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "Worker sent verdict {d} and exited with status {d}", .{ verdict, code }), .reason = .verdict_exit_mismatch };
+        };
         return .{ .status = switch (verdict) {
             0 => .verified,
             1 => .inconclusive,
@@ -1715,6 +1747,10 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             5 => .improved,
             else => .@"error",
         }, .summary = stats.diagnostic, .reason = .verdict };
+    }
+    // Silence is not a pass from a worker whose kind concludes with a verdict.
+    if (code == 0 and member.kind.sendsVerdict()) {
+        return .{ .status = .@"error", .summary = "Worker exited with status 0 and sent no verdict", .reason = .no_verdict };
     }
     return .{ .status = switch (code) {
         0 => .verified,
@@ -3941,20 +3977,19 @@ test "a supervised worker's stream is recorded in order and its member graded by
     const cases = [_]Case{
         .{ .name = "pass", .status = .verified, .reason = .verdict },
         .{ .name = "finding", .status = .finding, .reason = .verdict },
-        // The supervisor does not compare a verdict with the exit status, takes
-        // the last of two verdicts, and passes a worker that sent none. The
-        // machine in `tests/trace/SuiteStream.roc` rejects these three recordings.
-        .{ .name = "passing-verdict-then-exit-3", .status = .verified, .reason = .verdict },
-        .{ .name = "two-verdicts", .status = .verified, .reason = .verdict },
-        .{ .name = "no-verdict-exit-0", .status = .verified, .reason = .exit_code },
-        .{ .name = "finding-verdict-then-exit-0", .status = .finding, .reason = .verdict },
+        // A worker that contradicts its verdict, repeats it or sends none broke
+        // its protocol: the member is an error, never a pass or a finding.
+        .{ .name = "passing-verdict-then-exit-3", .status = .@"error", .reason = .verdict_exit_mismatch },
+        .{ .name = "two-verdicts", .status = .@"error", .reason = .record_error },
+        .{ .name = "no-verdict-exit-0", .status = .@"error", .reason = .no_verdict },
+        .{ .name = "finding-verdict-then-exit-0", .status = .@"error", .reason = .verdict_exit_mismatch },
         .{ .name = "no-verdict-exit-1", .status = .finding, .reason = .exit_code },
         .{ .name = "truncated", .status = .@"error", .reason = .truncated_frame },
         .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error },
         .{ .name = "too-large", .status = .@"error", .reason = .host_error },
         .{ .name = "unknown-claim", .status = .@"error", .reason = .record_error },
         .{ .name = "missing-witness", .status = .@"error", .reason = .record_error },
-        .{ .name = "unsent-goal-witness", .status = .verified, .reason = .verdict },
+        .{ .name = "unsent-goal-witness", .status = .@"error", .reason = .record_error },
         .{ .name = "witness-then-example", .status = .verified, .reason = .verdict },
         .{ .name = "bad-json", .status = .@"error", .reason = .record_error },
         .{ .name = "crash", .status = .@"error", .reason = .signaled },
@@ -3972,8 +4007,8 @@ test "a supervised worker's stream is recorded in order and its member graded by
         try std.testing.expectEqual(case.status, status);
         exit = @max(exit, status.exitCode());
     }
-    recording.end(.host, "suite", recording.suite.?, .{ .status = "error", .exit = exit });
-    recording.finish(.{ .ending = "exit", .exit = exit, .lost = recording.lost });
+    recording.end(.host, "suite", recording.suite.?, .{ .status = "error", .exit_code = exit });
+    recording.finish(.{ .ending = "exit", .exit_code = exit, .reason = "error" });
     try std.testing.expectEqual(@as(u8, 2), exit);
 
     // Every member's grade is on its `member` record, with the reason for it.
@@ -4009,12 +4044,14 @@ test "a supervised worker's stream is recorded in order and its member graded by
     );
     defer facts.finalize();
     try std.testing.expectEqual(.row, try facts.step());
-    try std.testing.expectEqualStrings("truncated:stream.end:5 invalid-tag:stream.invalid:InvalidTelemetryTag invalid-tag:worker:InvalidTelemetryTag" ++
+    // A refused frame stays in the buffer with whatever followed it, so the
+    // stream also counts as truncated.
+    try std.testing.expectEqualStrings("two-verdicts:frame:DuplicateVerdict two-verdicts:worker.stop:record_error two-verdicts:stream.end:9" ++
+        " truncated:stream.end:5 invalid-tag:stream.invalid:InvalidTelemetryTag invalid-tag:worker:InvalidTelemetryTag" ++
         " too-large:stream.invalid:TelemetryTooLarge too-large:worker:TelemetryTooLarge" ++
-        // A refused frame stays in the buffer with whatever followed it, so the
-        // stream also counts as truncated.
         " unknown-claim:frame:UnknownClaimIndex unknown-claim:worker.stop:record_error unknown-claim:stream.end:107" ++
         " missing-witness:frame:MissingExampleWitness missing-witness:worker.stop:record_error missing-witness:stream.end:145" ++
+        " unsent-goal-witness:frame:UnsentWitness unsent-goal-witness:worker.stop:record_error unsent-goal-witness:stream.end:166" ++
         " bad-json:frame:SyntaxError bad-json:worker.stop:record_error bad-json:stream.end:16" ++
         " hang:worker.stop:deadline flood:worker.stop:deadline", facts.column(0).text);
 

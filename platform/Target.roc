@@ -30,8 +30,10 @@ Target := [
 	## What a target is for. The correctness commands (`check`, `explore` and
 	## the others) run a `Property`; `bench` measures a `Workload` or a
 	## `Scenario`. The suite also runs `ModelExplore`, `Solve`, `ModelMutants`,
-	## or `FuzzMutants` targets.
-	Kind : [Property, Workload, Scenario, ModelExplore, Solve, ModelMutants, FuzzMutants]
+	## or `FuzzMutants` targets. A `Trace` target's input is a recording of a
+	## run: the runner checks the recordings it is given and the declared
+	## examples, and generates none.
+	Kind : [Property, Workload, Scenario, ModelExplore, Solve, ModelMutants, FuzzMutants, Trace]
 
 	## A limit on what one kept input of a property may cost; see
 	## [`with_budget`](#Target.with_budget).
@@ -286,6 +288,19 @@ Target := [
 		Targets(_) => crash "declare budgets on each member before combining them with Star.suite"
 	}
 
+	## Declare that this property's input is a recording of a run, so the
+	## runner checks recordings with it and never generates its input. Prefer
+	## `Model.trace_target`.
+	as_trace : Target -> Target
+	as_trace = |value| match value {
+		Target(inner) => if inner.kind == Property {
+			Target({ ..inner, kind: Trace })
+		} else {
+			crash "only a property can take a recording as its input"
+		}
+		Targets(_) => crash "declare a trace target before combining it with Star.suite"
+	}
+
 	## The budgets this target declares, in declaration order.
 	budgets : Target -> List(Target.Budget)
 	budgets = |value| match value {
@@ -454,4 +469,17 @@ expect {
 		},
 	})
 	t.name() == "solve-flags" and t.kind() == Solve and t.count() == 1
+}
+
+## `Target.as_trace` changes a property's kind and keeps its name and goals.
+expect {
+	property = Target.new({
+		name: "recorded",
+		run!: |_| 0,
+		show: |_| "",
+		example_count: || 0,
+		example: |_| crash "no examples",
+	}).with_goals(["ended"])
+	t = property.as_trace()
+	property.kind() == Property and t.kind() == Trace and t.name() == "recorded" and t.goals() == ["ended"] and t.count() == 1
 }

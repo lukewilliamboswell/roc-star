@@ -117,7 +117,7 @@ fn run(case: Case) u8 {
             frame(verdict, "0");
             return 0;
         },
-        // A goal whose witness was never sent. The ingest stores no link for it.
+        // A goal whose witness was never sent.
         .@"unsent-goal-witness" => {
             frame(fuzz_goal, "{\"name\":\"g\",\"reached\":true,\"inputs\":1,\"first\":{\"source\":\"example\",\"input_sha256\":\"" ++ unsent ++ "\"}}");
             frame(verdict, "0");

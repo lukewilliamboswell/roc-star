@@ -9,7 +9,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const native = @import("native.zig");
 const db = @import("report_db.zig");
-const Tag = @import("suite_wire.zig").Tag;
+const wire = @import("suite_wire.zig");
+const Tag = wire.Tag;
+const observation = @import("observation.zig");
 const nowNs = @import("perf/profile_command.zig").nowNs;
 
 /// The meaning of the `trace` table's names and payloads. Raise it when a
@@ -35,6 +37,9 @@ pub const Detail = enum {
 
 pub const Scope = enum { host, app };
 pub const Phase = enum { begin, end, point };
+
+/// A relayed record's number and time in the worker that made it.
+const Origin = struct { seq: ?i64 = null, ns: ?i64 = null };
 
 /// What identifies the run. The host is linked into the application, so the
 /// executable's hash covers both.
@@ -75,8 +80,6 @@ pub const Recorder = struct {
     /// Begin recording into `database`, whose `targets` rows already exist.
     pub fn start(self: *Recorder, database: db.Database, detail: Detail, identity: Identity) void {
         self.* = .{ .detail = detail, .started_ns = nowNs() };
-        if (detail == .off) return;
-        self.database = database;
         const host_build = std.fmt.allocPrint(gpa, "{s}+{s}-{s}-{s}+zig{s}+{s}", .{
             identity.platform_release orelse "unreleased", @tagName(builtin.os.tag),   @tagName(builtin.cpu.arch),
             @tagName(builtin.abi),                         builtin.zig_version_string, @tagName(builtin.mode),
@@ -87,20 +90,43 @@ pub const Recorder = struct {
             .{ "app", @as(?[]const u8, identity.app) },
             .{ "app_build", identity.app_build },
             .{ "host_build", host_build },
+            .{ "host_os", @as(?[]const u8, @tagName(builtin.os.tag)) },
+            // Written at every level, `off` too, so that a reader can tell a
+            // run recorded without records from one that lost them.
             .{ "detail", @as(?[]const u8, @tagName(detail)) },
             .{ "payloads", @as(?[]const u8, "full") },
+            // The supervisor's own payloads and the value of a `Star.event!`
+            // record alike. A platform is free to choose another encoding
+            // and to say so here.
+            .{ "payload_encoding", @as(?[]const u8, "json") },
+            // The recorder has no buffer: the supervisor writes each record
+            // before it acts again.
+            .{ "full_buffer", @as(?[]const u8, "wait") },
+            // No user drives a suite: the runner gives the app its declared
+            // examples and the inputs it generates.
+            .{ "driver", @as(?[]const u8, "spec") },
             // A frame's bytes are not copied into `payload`: the record holds
             // its tag, its length and the facts in `Facts`.
             .{ "frame_bodies", @as(?[]const u8, "facts") },
             // `Star` events reach the supervisor inside a `fuzz_report`
-            // frame. They take their number and time when it relays them.
+            // frame. They take their number and time when it relays them;
+            // `worker_seq` and `worker_ns` are the worker's own.
             .{ "app_order", @as(?[]const u8, "relayed") },
+            // The inputs whose events are recorded, and what one input keeps.
+            // Events past a limit are counted by an `app.gap` record.
+            .{ "app_inputs", @as(?[]const u8, "examples,findings") },
+            .{ "app_full_buffer", @as(?[]const u8, "drop") },
+            .{ "app_event_limit", @as(?[]const u8, std.fmt.comptimePrint("{d}", .{observation.max_trace_events})) },
+            .{ "app_value_limit", @as(?[]const u8, std.fmt.comptimePrint("{d}", .{observation.max_value_bytes})) },
+            .{ "app_values_limit", @as(?[]const u8, std.fmt.comptimePrint("{d}", .{observation.max_trace_value_bytes})) },
         }) |row| {
-            database.run("INSERT INTO trace_meta(key,value) VALUES (?1,?2)", .{ row[0], row[1] orelse "unknown" }) catch {
+            database.run("INSERT OR REPLACE INTO trace_meta(key,value) VALUES (?1,?2)", .{ row[0], row[1] orelse "unknown" }) catch {
                 self.lost += 1;
             };
         }
-        self.insert = database.prepare("INSERT INTO trace(seq,ts_ns,thread,scope,phase,name,span,payload,target_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)") catch null;
+        if (detail == .off) return;
+        self.database = database;
+        self.insert = database.prepare("INSERT INTO trace(seq,ts_ns,thread,scope,phase,name,span,payload,target_id,worker_seq,worker_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)") catch null;
     }
 
     pub fn active(self: *const Recorder) bool {
@@ -122,45 +148,46 @@ pub const Recorder = struct {
     }
 
     pub fn begin(self: *Recorder, scope: Scope, name: []const u8, span: ?i64, payload: anytype) i64 {
-        return self.encode(scope, .begin, name, span, payload);
+        return self.encode(scope, .begin, name, span, .{}, payload);
     }
 
     /// `opened` is the number `begin` returned.
     pub fn end(self: *Recorder, scope: Scope, name: []const u8, opened: i64, payload: anytype) void {
-        _ = self.encode(scope, .end, name, opened, payload);
+        _ = self.encode(scope, .end, name, opened, .{}, payload);
     }
 
     pub fn point(self: *Recorder, scope: Scope, name: []const u8, span: ?i64, payload: anytype) i64 {
-        return self.encode(scope, .point, name, span, payload);
+        return self.encode(scope, .point, name, span, .{}, payload);
     }
 
-    fn encode(self: *Recorder, scope: Scope, phase: Phase, name: []const u8, span: ?i64, payload: anytype) i64 {
+    fn encode(self: *Recorder, scope: Scope, phase: Phase, name: []const u8, span: ?i64, origin: Origin, payload: anytype) i64 {
         if (!self.active()) return 0;
-        if (@TypeOf(payload) == @TypeOf(null)) return self.write(scope, phase, name, span, null);
+        if (@TypeOf(payload) == @TypeOf(null)) return self.write(scope, phase, name, span, origin, null);
         const text = std.json.Stringify.valueAlloc(gpa, payload, .{ .emit_null_optional_fields = false }) catch {
             self.lost += 1;
             defer self.next += 1;
             return self.next;
         };
         defer gpa.free(text);
-        return self.write(scope, phase, name, span, text);
+        return self.write(scope, phase, name, span, origin, text);
     }
 
-    fn write(self: *Recorder, scope: Scope, phase: Phase, name: []const u8, span: ?i64, payload: ?[]const u8) i64 {
+    fn write(self: *Recorder, scope: Scope, phase: Phase, name: []const u8, span: ?i64, origin: Origin, payload: ?[]const u8) i64 {
+        if (!self.active()) return 0;
         const seq = self.next;
         self.next += 1;
         const stmt = self.insert orelse {
             self.lost += 1;
             return seq;
         };
-        self.store(stmt, seq, scope, phase, name, span, payload) catch {
+        self.store(stmt, seq, scope, phase, name, span, origin, payload) catch {
             self.lost += 1;
         };
         stmt.reset() catch {};
         return seq;
     }
 
-    fn store(self: *Recorder, stmt: db.Statement, seq: i64, scope: Scope, phase: Phase, name: []const u8, span: ?i64, payload: ?[]const u8) !void {
+    fn store(self: *Recorder, stmt: db.Statement, seq: i64, scope: Scope, phase: Phase, name: []const u8, span: ?i64, origin: Origin, payload: ?[]const u8) !void {
         try stmt.bind(1, seq);
         try stmt.bind(2, nowNs() - self.started_ns);
         try stmt.bind(3, @as(u64, std.Thread.getCurrentId()));
@@ -170,6 +197,8 @@ pub const Recorder = struct {
         try stmt.bind(7, span);
         try stmt.bind(8, payload);
         try stmt.bind(9, self.target);
+        try stmt.bind(10, origin.seq);
+        try stmt.bind(11, origin.ns);
         if (try stmt.step() != .done) return error.Sql;
     }
 
@@ -222,9 +251,17 @@ pub const Recorder = struct {
     }
 
     /// A worker numbers its events from 1 for each input and keeps the first
-    /// `observation.max_trace_events`. The events it dropped take no number
-    /// here, so that only a lost record leaves one unused; `app.gap` says how
-    /// many there were and which of the worker's numbers they had.
+    /// `observation.max_trace_events`, while their values fit in
+    /// `observation.max_trace_value_bytes`. The events it dropped take no
+    /// number here, so that only a lost record leaves one unused; `app.gap`
+    /// says how many there were and which of the worker's numbers they had.
+    ///
+    /// Each record has the worker's number and time for it in `worker_seq`
+    /// and `worker_ns`. A region's records say which input they belong to; a
+    /// direct event's payload is the app's value alone, or nothing for a
+    /// mark, and its `span` is the region that says so. The value is JSON
+    /// that was parsed with its frame, so it is written out again here, its
+    /// numbers digit for digit; a value that is `null` leaves no payload.
     fn relayTrace(self: *Recorder, frame: i64, source: []const u8, example: ?[]const u8, trace: Json) void {
         const regions = items(get(trace, "regions"));
         const events = items(get(trace, "events"));
@@ -242,18 +279,17 @@ pub const Recorder = struct {
             const region: Json = if (known) regions[@intCast(local - 1)] else .null;
             const name = str(get(event, "name")) orelse "";
             const kind = str(get(event, "kind")) orelse "";
-            const worker_seq = int(get(event, "sequence"));
+            const origin: Origin = .{ .seq = int(get(event, "sequence")), .ns = int(get(event, "ns")) };
             if (std.mem.eql(u8, kind, "begin")) {
                 const parent = int(get(region, "parent_id")) orelse 0;
                 const outer = if (parent > 0 and parent <= regions.len) opened[@intCast(parent)] else frame;
-                const seq = self.begin(.app, name, outer, .{ .source = source, .example = example, .worker_seq = worker_seq, .occurrence = int(get(region, "occurrence")) });
+                const seq = self.encode(.app, .begin, name, outer, origin, .{ .source = source, .example = example, .occurrence = int(get(region, "occurrence")) });
                 if (known) opened[@intCast(local)] = seq;
             } else if (std.mem.eql(u8, kind, "end")) {
                 const stats = get(region, "stats");
-                self.end(.app, name, if (known) opened[@intCast(local)] else frame, .{
+                _ = self.encode(.app, .end, name, if (known) opened[@intCast(local)] else frame, origin, .{
                     .source = source,
                     .example = example,
-                    .worker_seq = worker_seq,
                     .allocs = int(get(stats, "allocs")),
                     .reallocs = int(get(stats, "reallocs")),
                     .deallocs = int(get(stats, "deallocs")),
@@ -261,7 +297,9 @@ pub const Recorder = struct {
                     .peak_live_bytes = int(get(stats, "peak_live_bytes")),
                 });
             } else {
-                _ = self.point(.app, name, if (known) opened[@intCast(local)] else frame, .{ .source = source, .example = example, .worker_seq = worker_seq });
+                const span = if (known) opened[@intCast(local)] else frame;
+                const value = get(event, "value");
+                _ = if (value == .null) self.write(.app, .point, name, span, origin, null) else self.encode(.app, .point, name, span, origin, value);
             }
         }
         const gap = get(trace, "gap");
@@ -298,7 +336,7 @@ pub fn frameFacts(a: std.mem.Allocator, tag: Tag, payload: []const u8, parsed: J
         .verdict => facts.verdict = int(parsed),
         .fuzz_example => addName(a, &needs, get(parsed, "input_sha256")),
         .fuzz_frontier => addName(a, &names, get(parsed, "input_sha256")),
-        .fuzz_goal => addName(a, &names, get(get(parsed, "first"), "input_sha256")),
+        .fuzz_goal => addName(a, &names, wire.goalWitness(get(parsed, "first"))),
         .fuzz_witness_text => addName(a, &names, get(parsed, "sha256")),
         .fuzz_shrink => {
             addName(a, &names, get(parsed, "original_sha256"));
@@ -306,9 +344,9 @@ pub fn frameFacts(a: std.mem.Allocator, tag: Tag, payload: []const u8, parsed: J
         },
         .fuzz_report => {
             for (items(get(parsed, "examples"))) |example| addName(a, &needs, get(example, "input_sha256"));
-            for (items(get(get(parsed, "goals"), "inventory"))) |goal| addName(a, &names, get(get(goal, "first"), "input_sha256"));
+            for (items(get(get(parsed, "goals"), "inventory"))) |goal| addName(a, &names, wire.goalWitness(get(goal, "first")));
             const exploration = get(parsed, "exploration");
-            if (str(get(exploration, "finding_kind")) != null) addName(a, &names, get(exploration, "original_input_sha256"));
+            if (str(get(exploration, "finding_kind")) != null) addName(a, &names, wire.findingWitness(exploration));
         },
         .solve_start, .solve_claims, .solve_variables, .solve_blast_ops, .solve_eval_nodes => facts.claim = int(get(parsed, "claim_index")),
         .model_rules => facts.trace = positive(int(get(parsed, "shortest_trace_id"))),
@@ -366,13 +404,13 @@ fn boolean(value: Json) bool {
 /// POSIX and the exit code or NTSTATUS on Windows.
 pub const Exit = struct {
     exited: bool,
-    code: ?u8 = null,
+    exit_code: ?u8 = null,
     signal: ?u32 = null,
     raw: u32,
 
     pub fn of(bits: u32) Exit {
-        if (native.windows) return if (bits <= 255) .{ .exited = true, .code = @intCast(bits), .raw = bits } else .{ .exited = false, .raw = bits };
-        if (std.c.W.IFEXITED(bits)) return .{ .exited = true, .code = std.c.W.EXITSTATUS(bits), .raw = bits };
+        if (native.windows) return if (bits <= 255) .{ .exited = true, .exit_code = @intCast(bits), .raw = bits } else .{ .exited = false, .raw = bits };
+        if (std.c.W.IFEXITED(bits)) return .{ .exited = true, .exit_code = std.c.W.EXITSTATUS(bits), .raw = bits };
         return .{ .exited = false, .signal = if (std.c.W.IFSIGNALED(bits)) @backingInt(std.c.W.TERMSIG(bits)) else null, .raw = bits };
     }
 };
@@ -411,8 +449,8 @@ test "records take one sequence, pair each end with its begin and identify the r
     const stop = recorder.point(.host, "worker.stop", member, .{ .reason = "deadline", .unread_bytes = @as(?u64, null) });
     recorder.end(.host, "member", member, .{ .status = "error", .reason = "deadline" });
     recorder.target = null;
-    recorder.end(.host, "suite", suite, .{ .exit = 2 });
-    recorder.finish(.{ .ending = "exit", .exit = 2 });
+    recorder.end(.host, "suite", suite, .{ .exit_code = 2 });
+    recorder.finish(.{ .ending = "exit", .exit_code = 2, .reason = "error" });
     try std.testing.expectEqual(@as(i64, 1), suite);
     try std.testing.expectEqual(@as(i64, 3), stop);
     try std.testing.expectEqual(@as(u64, 0), recorder.lost);
@@ -431,7 +469,7 @@ test "records take one sequence, pair each end with its begin and identify the r
     try expectRow(rows, 4, "host", "end", "member", 2);
     try expectRow(rows, 5, "host", "end", "suite", 1);
     try expectRow(rows, 6, "host", "point", "run.end", null);
-    try std.testing.expectEqualStrings("{\"ending\":\"exit\",\"exit\":2}", rows.column(5).text);
+    try std.testing.expectEqualStrings("{\"ending\":\"exit\",\"exit_code\":2,\"reason\":\"error\"}", rows.column(5).text);
     try std.testing.expect(rows.column(7).integer >= 0 and rows.column(8).integer != 0);
     try std.testing.expectEqual(.done, try rows.step());
 
@@ -447,7 +485,15 @@ test "records take one sequence, pair each end with its begin and identify the r
     const meta = try made.database.prepare("SELECT group_concat(key || '=' || value, ';' ORDER BY key) FROM trace_meta WHERE key NOT IN ('host_build')");
     defer meta.finalize();
     try std.testing.expectEqual(.row, try meta.step());
-    try std.testing.expectEqualStrings("app=suite.exe;app_build=abc;app_order=relayed;detail=frames;frame_bodies=facts;payloads=full;trace_version=" ++ trace_version, meta.column(0).text);
+    try std.testing.expectEqualStrings("app=suite.exe;app_build=abc;app_event_limit=1024;app_full_buffer=drop;app_inputs=examples,findings;app_order=relayed;app_value_limit=4096;app_values_limit=262144;detail=frames;driver=spec;frame_bodies=facts;full_buffer=wait;host_os=" ++ @tagName(builtin.os.tag) ++ ";payload_encoding=json;payloads=full;trace_version=" ++ trace_version, meta.column(0).text);
+
+    // The run ended and lost nothing.
+    const integrity = try made.database.prepare("SELECT records,lost,ended FROM trace_integrity");
+    defer integrity.finalize();
+    try std.testing.expectEqual(.row, try integrity.step());
+    try std.testing.expectEqual(@as(i64, 6), integrity.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 0), integrity.column(1).integer);
+    try std.testing.expectEqual(@as(i64, 1), integrity.column(2).integer);
 }
 
 test "a record that cannot be written leaves its number unused" {
@@ -464,12 +510,23 @@ test "a record that cannot be written leaves its number unused" {
     try std.testing.expectEqual(@as(i64, 2), recorder.point(.host, "lost", null, null));
     try std.testing.expectEqual(@as(i64, 3), recorder.point(.host, "third", null, null));
     try std.testing.expectEqual(@as(u64, 1), recorder.lost);
-    recorder.finish(.{ .ending = "exit", .lost = recorder.lost });
 
-    const rows = try made.database.prepare("SELECT group_concat(name, ',' ORDER BY seq) FROM trace WHERE name != 'squatter'");
+    // Before `run.end` the recording is one that was cut short.
+    try made.database.exec("DELETE FROM trace WHERE name = 'squatter'");
+    const cut = try made.database.prepare("SELECT records,lost,ended FROM trace_integrity");
+    defer cut.finalize();
+    try std.testing.expectEqual(.row, try cut.step());
+    try std.testing.expectEqual(@as(i64, 2), cut.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 1), cut.column(1).integer);
+    try std.testing.expectEqual(@as(i64, 0), cut.column(2).integer);
+
+    recorder.finish(.{ .ending = "exit" });
+    const rows = try made.database.prepare("SELECT group_concat(name, ',' ORDER BY seq),(SELECT lost FROM trace_integrity),(SELECT ended FROM trace_integrity) FROM trace");
     defer rows.finalize();
     try std.testing.expectEqual(.row, try rows.step());
     try std.testing.expectEqualStrings("first,third,run.end", rows.column(0).text);
+    try std.testing.expectEqual(@as(i64, 1), rows.column(1).integer);
+    try std.testing.expectEqual(@as(i64, 1), rows.column(2).integer);
 }
 
 test "the detail level decides which records a run keeps" {
@@ -483,6 +540,15 @@ test "the detail level decides which records a run keeps" {
     recorder.start(made.database, .off, .{ .app = "suite.exe" });
     try std.testing.expectEqual(@as(i64, 0), recorder.begin(.host, "suite", null, null));
     recorder.finish(.{ .ending = "exit" });
+    // A run recorded at `off` says so, and has no record and no end.
+    const off = try made.database.prepare("SELECT (SELECT value FROM trace_meta WHERE key='detail'),records,lost,ended FROM trace_integrity");
+    defer off.finalize();
+    try std.testing.expectEqual(.row, try off.step());
+    try std.testing.expectEqualStrings("off", off.column(0).text);
+    try std.testing.expectEqual(@as(i64, 0), off.column(1).integer);
+    try std.testing.expectEqual(@as(i64, 0), off.column(2).integer);
+    try std.testing.expectEqual(@as(i64, 0), off.column(3).integer);
+    try off.reset();
 
     recorder.start(made.database, .members, .{ .app = "suite.exe" });
     const worker = recorder.begin(.host, "worker", null, .{ .role = "member" });
@@ -525,14 +591,22 @@ test "a frame's record names the witness, claim, trace and verdict that the orde
     try std.testing.expectEqual(@as(usize, 2), shrink.len);
     const report = parse(a, .fuzz_report,
         \\{"examples":[{"name":"e","input_sha256":"aa"},{"name":"f","input_sha256":"aa"}],
-        \\ "goals":{"inventory":[{"name":"g","first":{"input_sha256":"cc"}},{"name":"h","first":null}]},
-        \\ "exploration":{"finding_kind":"roc_crash","original_input_sha256":"dd"}}
+        \\ "goals":{"inventory":[{"name":"g","first":{"input_path":"g.bin","input_sha256":"cc"}},{"name":"h","first":null},
+        \\   {"name":"unsaved","first":{"input_path":null,"input_sha256":"ee"}}]},
+        \\ "exploration":{"finding_kind":"roc_crash","original_input":"o.bin","original_input_sha256":"dd","original_input_complete":true}}
     );
     try std.testing.expectEqual(@as(usize, 1), report.needs.?.len);
+    // A goal whose input the worker did not keep names no witness.
     try std.testing.expectEqual(@as(usize, 2), report.names.?.len);
+    try std.testing.expectEqualStrings("cc", report.names.?[0]);
     try std.testing.expectEqualStrings("dd", report.names.?[1]);
-    // Without a finding the exploration's last input is not a witness.
-    try std.testing.expect(parse(a, .fuzz_report, "{\"exploration\":{\"original_input_sha256\":\"dd\"}}").names == null);
+    // Without a finding the exploration's last input is not a witness, nor is
+    // an input the worker captured only part of.
+    try std.testing.expect(parse(a, .fuzz_report, "{\"exploration\":{\"original_input\":\"o.bin\",\"original_input_sha256\":\"dd\",\"original_input_complete\":true}}").names == null);
+    try std.testing.expect(parse(a, .fuzz_report, "{\"exploration\":{\"finding_kind\":\"roc_crash\",\"original_input\":\"o.bin\",\"original_input_sha256\":\"dd\",\"original_input_complete\":false}}").names == null);
+    // A goal frame sent while the campaign runs holds a digest only for a witness it sent.
+    try std.testing.expectEqualStrings("cc", parse(a, .fuzz_goal, "{\"name\":\"g\",\"first\":{\"input_sha256\":\"cc\"}}").names.?[0]);
+    try std.testing.expect(parse(a, .fuzz_goal, "{\"name\":\"g\",\"first\":{\"input_sha256\":null}}").names == null);
     // A frame the recorder does not read has a tag and a length and nothing else.
     try std.testing.expectEqualDeep(Facts{}, parse(a, .fuzz_tick, "{\"tick_idx\":0}"));
     try std.testing.expectEqualDeep(Facts{}, parse(a, .fuzz_example, "not json"));
@@ -550,9 +624,10 @@ test "an app's events are relayed inside their frame with their regions, costs a
         \\ {"name":"empty","input_sha256":"aa","diagnostics":{
         \\   "regions":[{"id":1,"parent_id":0,"name":"$property","occurrence":1,"stats":{"allocs":3,"reallocs":0,"deallocs":1,"requested_bytes":64,"peak_live_bytes":48}},
         \\              {"id":2,"parent_id":1,"name":"copy","occurrence":1,"stats":{"allocs":1,"reallocs":0,"deallocs":0,"requested_bytes":16,"peak_live_bytes":40}}],
-        \\   "events":[{"sequence":1,"kind":"begin","region_id":1,"name":"$property"},{"sequence":2,"kind":"begin","region_id":2,"name":"copy"},
-        \\             {"sequence":3,"kind":"end","region_id":2,"name":"copy"},{"sequence":4,"kind":"mark","region_id":1,"name":"checked"}],
-        \\   "gap":{"first_sequence":5,"last_sequence":7,"dropped":3}}},
+        \\   "events":[{"sequence":1,"kind":"begin","region_id":1,"name":"$property","ns":10,"value":null},{"sequence":2,"kind":"begin","region_id":2,"name":"copy","ns":20,"value":null},
+        \\             {"sequence":3,"kind":"end","region_id":2,"name":"copy","ns":30,"value":null},{"sequence":4,"kind":"mark","region_id":1,"name":"checked","ns":40,"value":null},
+        \\             {"sequence":5,"kind":"mark","region_id":1,"name":"reserved","ns":50,"value":{"id":7, "amount":18446744073709551615, "note":"a\"b"}}],
+        \\   "gap":{"first_sequence":6,"last_sequence":8,"dropped":3}}},
         \\ {"name":"quiet","input_sha256":"bb","diagnostics":{"regions":[],"events":[],"gap":null}}],
         \\ "exploration":{"finding_kind":null,"original_trace_input_matches":true},
         \\ "suite_finding_evidence":{"trace":{"regions":[],"events":[{"sequence":1,"kind":"mark","region_id":0,"name":"not a finding"}]}}}
@@ -568,25 +643,41 @@ test "an app's events are relayed inside their frame with their regions, costs a
     recorder.finish(.{ .ending = "exit" });
     try std.testing.expectEqual(@as(u64, 0), recorder.lost);
 
-    const rows = try made.database.prepare("SELECT seq,scope,phase,name,span,payload FROM trace ORDER BY seq");
+    const rows = try made.database.prepare("SELECT seq,scope,phase,name,span,payload,worker_seq,worker_ns,typeof(payload) FROM trace ORDER BY seq");
     defer rows.finalize();
     try expectRow(rows, 1, "host", "begin", "worker", null);
+    try std.testing.expect(rows.column(6) == .null_value and rows.column(7) == .null_value);
     try expectRow(rows, 2, "host", "begin", "frame", 1);
     try std.testing.expectEqualStrings("{\"tag\":\"fuzz_report\",\"len\":" ++ std.fmt.comptimePrint("{d}", .{report.len}) ++ ",\"needs\":[\"aa\",\"bb\"]}", rows.column(5).text);
+    // A region's records say which input they belong to, and carry the
+    // worker's own number and time in columns.
     try expectRow(rows, 3, "app", "begin", "$property", 2);
-    try std.testing.expectEqualStrings("{\"source\":\"example\",\"example\":\"empty\",\"worker_seq\":1,\"occurrence\":1}", rows.column(5).text);
+    try std.testing.expectEqualStrings("{\"source\":\"example\",\"example\":\"empty\",\"occurrence\":1}", rows.column(5).text);
+    try std.testing.expectEqual(@as(i64, 1), rows.column(6).integer);
+    try std.testing.expectEqual(@as(i64, 10), rows.column(7).integer);
     try expectRow(rows, 4, "app", "begin", "copy", 3);
     try expectRow(rows, 5, "app", "end", "copy", 4);
-    try std.testing.expectEqualStrings("{\"source\":\"example\",\"example\":\"empty\",\"worker_seq\":3,\"allocs\":1,\"reallocs\":0,\"deallocs\":0,\"requested_bytes\":16,\"peak_live_bytes\":40}", rows.column(5).text);
+    try std.testing.expectEqualStrings("{\"source\":\"example\",\"example\":\"empty\",\"allocs\":1,\"reallocs\":0,\"deallocs\":0,\"requested_bytes\":16,\"peak_live_bytes\":40}", rows.column(5).text);
+    try std.testing.expectEqual(@as(i64, 3), rows.column(6).integer);
+    // A mark has no payload.
     try expectRow(rows, 6, "app", "point", "checked", 3);
+    try std.testing.expect(rows.column(5) == .null_value);
+    try std.testing.expectEqual(@as(i64, 4), rows.column(6).integer);
+    // An event's payload is the app's value and nothing else, with its
+    // numbers digit for digit.
+    try expectRow(rows, 7, "app", "point", "reserved", 3);
+    try std.testing.expectEqualStrings("text", rows.column(8).text);
+    try std.testing.expectEqualStrings("{\"id\":7,\"amount\":18446744073709551615,\"note\":\"a\\\"b\"}", rows.column(5).text);
+    try std.testing.expectEqual(@as(i64, 5), rows.column(6).integer);
+    try std.testing.expectEqual(@as(i64, 50), rows.column(7).integer);
     // The three events the worker dropped take no number.
-    try expectRow(rows, 7, "host", "point", "app.gap", 2);
-    try std.testing.expectEqualStrings("{\"source\":\"example\",\"example\":\"empty\",\"dropped\":3,\"first_worker_seq\":5,\"last_worker_seq\":7}", rows.column(5).text);
-    try expectRow(rows, 8, "host", "end", "frame", 2);
+    try expectRow(rows, 8, "host", "point", "app.gap", 2);
+    try std.testing.expectEqualStrings("{\"source\":\"example\",\"example\":\"empty\",\"dropped\":3,\"first_worker_seq\":6,\"last_worker_seq\":8}", rows.column(5).text);
+    try expectRow(rows, 9, "host", "end", "frame", 2);
     try std.testing.expectEqualStrings("{\"accepted\":false,\"error\":\"MissingExampleWitness\"}", rows.column(5).text);
-    try expectRow(rows, 9, "host", "begin", "frame", 1);
-    try expectRow(rows, 10, "host", "end", "frame", 9);
+    try expectRow(rows, 10, "host", "begin", "frame", 1);
+    try expectRow(rows, 11, "host", "end", "frame", 10);
     try std.testing.expectEqualStrings("{\"accepted\":true}", rows.column(5).text);
-    try expectRow(rows, 11, "host", "point", "run.end", null);
+    try expectRow(rows, 12, "host", "point", "run.end", null);
     try std.testing.expectEqual(.done, try rows.step());
 }
