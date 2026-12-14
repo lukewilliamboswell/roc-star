@@ -220,12 +220,14 @@ ReleaseExamples := [].{
 	}
 
 	## Pack a built documentation site into a release's documentation archive:
-	## every file under `site`, named relative to it, in byte order.
+	## every file under `site`, named relative to it with `/`, in byte order.
 	package_docs! : Path, Path => Try({}, _)
 	package_docs! = |site, output| {
 		prefix = if (Script.ends_with(Path.display(site), "/")) Path.display(site) else "${Path.display(site)}/"
-		names = Files.files!(site)?.map(|path| Str.from_utf8_lossy(Path.display(path).to_utf8().drop_first(prefix.to_utf8().len())))
-		Archive.pack!(Archive.Format.Zip, site, names, output)
+		# Windows lists the files with `\`, which also sorts after the letters
+		# `/` sorts before, so the names are ordered again once they are portable.
+		names = Files.files!(site)?.map(|path| Path.utf8(Str.replace_each(Str.from_utf8_lossy(Path.display(path).to_utf8().drop_first(prefix.to_utf8().len())), "\\", "/")))
+		Archive.pack!(Archive.Format.Zip, site, Files.sort_paths(names)?.map(Path.display), output)
 	}
 
 	## Download a release's documentation archive, check it against the digest
