@@ -3,16 +3,16 @@
 //! the selected target.
 //!
 //! The command reads the databases, never the target. It runs the user's one
-//! query on each and writes a recording as a CBOR sequence: a header that
-//! holds the database's own account of the recording, then one map for each
+//! query on each and writes a recording as JSON lines: a header that holds
+//! the database's own account of the recording, then one object for each
 //! result row. It gives those bytes to a supervised worker exactly as
 //! `replay` gives it a file. The bytes are saved first, so
-//! `TARGET replay SAVED_FILE` repeats a verdict after the database has gone,
-//! and `TARGET validate --rows=SAVED_FILE` shows them as text.
+//! `TARGET replay SAVED_FILE` repeats a verdict after the database has gone.
 //!
-//! Extraction is all or nothing for each database: a result over a limit
-//! leaves that database unread, so no verdict is ever given on part of a
-//! result. Every database is read before any recording is checked.
+//! Extraction is all or nothing for each database: a row that cannot be
+//! written (an infinite REAL) or a result over a limit leaves that database
+//! unread, so no verdict is ever given on part of a result. Every database
+//! is read before any recording is checked.
 //! One that could not be read is named, the recordings of the others are
 //! still checked, and the command ends with exit code 2: codes 0 and 1 say
 //! that everything asked for was checked.
@@ -41,7 +41,7 @@ pub const Limits = struct {
     max_total_bytes: u64 = 1024 * 1024 * 1024,
     /// Each recording is one supervised process.
     max_recordings: usize = 4096,
-    /// The result's columns are the keys of every row's map.
+    /// The result's columns are the keys of every row's object.
     max_columns: usize = 256,
     /// A database gives at least one recording, so more could not be checked.
     max_databases: usize = 4096,
@@ -54,7 +54,7 @@ pub const Origin = struct {
     /// Write `LABEL:` before each `trace` value, because another database of
     /// the run may hold the same value.
     qualify: bool = false,
-    /// The item every recording of this database begins with; see `appendHeader`.
+    /// The line every recording of this database begins with; see `appendHeader`.
     header: []const u8 = "",
     /// What the databases read before this one gave. The run's limits count
     /// them, and a saved file's index goes on from them.
@@ -141,7 +141,8 @@ pub const Problem = struct {
     }
 };
 
-pub const ExtractError = report_db.Error || Allocator.Error || error{
+pub const EncodeError = Allocator.Error || error{NonFiniteReal};
+pub const ExtractError = report_db.Error || EncodeError || error{
     InvalidUtf8,
     NoRows,
     TooManyColumns,
@@ -160,191 +161,18 @@ pub const ExtractError = report_db.Error || Allocator.Error || error{
 };
 
 // ---------------------------------------------------------------------------
-// The bytes of a recording
+// The lines of a recording
 //
-// A recording is a CBOR sequence (RFC 8742): one map that is its header, then
-// one map for each row. The format is private to this command and to
-// `Model.trace_target`, whose reader is strict, so every item is written in
-// preferred serialization (RFC 8949, section 4.2.1): definite lengths, each
-// head in its shortest form, and each float in the shortest of 16, 32 and 64
-// bits that holds its value. `cbor` is the only code that writes the format,
-// and `cbor.show` the only code here that reads it, for `--rows`.
-
-pub const cbor = struct {
-    pub const Major = enum(u3) { unsigned, negative, bytes, text, array, map, tag, simple };
-
-    /// The start of an item: its major type and its argument, in the fewest
-    /// bytes that hold the argument.
-    pub fn head(out: *std.ArrayList(u8), allocator: Allocator, major: Major, argument: u64) Allocator.Error!void {
-        const top = @as(u8, @backingInt(major)) << 5;
-        var buffer: [9]u8 = undefined;
-        var n: usize = 1;
-        if (argument < 24) {
-            buffer[0] = top | @as(u8, @intCast(argument));
-        } else if (argument <= std.math.maxInt(u8)) {
-            buffer[0] = top | 24;
-            buffer[1] = @intCast(argument);
-            n = 2;
-        } else if (argument <= std.math.maxInt(u16)) {
-            buffer[0] = top | 25;
-            std.mem.writeInt(u16, buffer[1..3], @intCast(argument), .big);
-            n = 3;
-        } else if (argument <= std.math.maxInt(u32)) {
-            buffer[0] = top | 26;
-            std.mem.writeInt(u32, buffer[1..5], @intCast(argument), .big);
-            n = 5;
-        } else {
-            buffer[0] = top | 27;
-            std.mem.writeInt(u64, buffer[1..9], argument, .big);
-            n = 9;
-        }
-        try out.appendSlice(allocator, buffer[0..n]);
-    }
-
-    pub fn unsigned(out: *std.ArrayList(u8), allocator: Allocator, value: u64) Allocator.Error!void {
-        try head(out, allocator, .unsigned, value);
-    }
-
-    pub fn integer(out: *std.ArrayList(u8), allocator: Allocator, value: i64) Allocator.Error!void {
-        // The argument of a negative number is -1 - value: its complement.
-        if (value < 0) return head(out, allocator, .negative, @bitCast(~value));
-        try head(out, allocator, .unsigned, @intCast(value));
-    }
-
-    /// The shortest float that holds `value` exactly. Every NaN is the one
-    /// NaN of 16 bits; an infinity and a signed zero fit 16 bits as they are.
-    pub fn float(out: *std.ArrayList(u8), allocator: Allocator, value: f64) Allocator.Error!void {
-        const half: f16 = @floatCast(value);
-        const single: f32 = @floatCast(value);
-        var buffer: [9]u8 = undefined;
-        var n: usize = 3;
-        if (std.math.isNan(value)) {
-            buffer[0..3].* = .{ 0xf9, 0x7e, 0x00 };
-        } else if (@as(f64, half) == value) {
-            buffer[0] = 0xf9;
-            std.mem.writeInt(u16, buffer[1..3], @bitCast(half), .big);
-        } else if (@as(f64, single) == value) {
-            buffer[0] = 0xfa;
-            std.mem.writeInt(u32, buffer[1..5], @bitCast(single), .big);
-            n = 5;
-        } else {
-            buffer[0] = 0xfb;
-            std.mem.writeInt(u64, buffer[1..9], @bitCast(value), .big);
-            n = 9;
-        }
-        try out.appendSlice(allocator, buffer[0..n]);
-    }
-
-    /// A text string. The caller gives UTF-8; `appendValue` writes any other
-    /// text as bytes.
-    pub fn text(out: *std.ArrayList(u8), allocator: Allocator, value: []const u8) Allocator.Error!void {
-        try head(out, allocator, .text, value.len);
-        try out.appendSlice(allocator, value);
-    }
-
-    pub fn bytes(out: *std.ArrayList(u8), allocator: Allocator, value: []const u8) Allocator.Error!void {
-        try head(out, allocator, .bytes, value.len);
-        try out.appendSlice(allocator, value);
-    }
-
-    pub fn nil(out: *std.ArrayList(u8), allocator: Allocator) Allocator.Error!void {
-        try out.append(allocator, 0xf6);
-    }
-
-    /// The start of a map; `pairs` keys, each followed by its value, come next.
-    pub fn map(out: *std.ArrayList(u8), allocator: Allocator, pairs: usize) Allocator.Error!void {
-        try head(out, allocator, .map, pairs);
-    }
-
-    pub const ShowError = error{ EndOfBytes, IndefiniteLength, InvalidUtf8, TooDeep };
-    /// A row is a map of values and the header a map of maps.
-    const max_depth = 8;
-
-    /// Append the item that starts at `source[at.*]` as text, in CBOR's
-    /// diagnostic notation (RFC 8949, section 8), and move `at` past it:
-    /// `{"seq": 3, "name": "job.requested", "id": null, "raw": h'00ff'}`.
-    /// It shows what the bytes hold and does not check that they are in
-    /// preferred serialization.
-    pub fn show(out: *std.ArrayList(u8), allocator: Allocator, source: []const u8, at: *usize, depth: usize) (Allocator.Error || ShowError)!void {
-        if (depth > max_depth) return error.TooDeep;
-        if (at.* >= source.len) return error.EndOfBytes;
-        const initial = source[at.*];
-        at.* += 1;
-        const major: Major = @fromBackingInt(@intCast(initial >> 5));
-        const info: u5 = @truncate(initial);
-        const width: usize = switch (info) {
-            0...23 => 0,
-            24 => 1,
-            25 => 2,
-            26 => 4,
-            27 => 8,
-            else => return error.IndefiniteLength,
-        };
-        if (source.len - at.* < width) return error.EndOfBytes;
-        var argument: u64 = info;
-        if (width != 0) {
-            argument = 0;
-            for (source[at.*..][0..width]) |byte| argument = argument << 8 | byte;
-            at.* += width;
-        }
-        switch (major) {
-            .unsigned => try out.print(allocator, "{d}", .{argument}),
-            .negative => try out.print(allocator, "-{d}", .{@as(u128, argument) + 1}),
-            .bytes, .text => {
-                if (source.len - at.* < argument) return error.EndOfBytes;
-                const held = source[at.*..][0..@intCast(argument)];
-                at.* += held.len;
-                if (major == .text) {
-                    if (!std.unicode.utf8ValidateSlice(held)) return error.InvalidUtf8;
-                    try appendQuoted(out, allocator, held);
-                } else {
-                    try out.appendSlice(allocator, "h'");
-                    for (held) |byte| try out.appendSlice(allocator, &std.fmt.bytesToHex([1]u8{byte}, .lower));
-                    try out.append(allocator, '\'');
-                }
-            },
-            .array, .map => {
-                const pairs = major == .map;
-                try out.append(allocator, if (pairs) '{' else '[');
-                var index: u64 = 0;
-                while (index < argument) : (index += 1) {
-                    if (index != 0) try out.appendSlice(allocator, ", ");
-                    try show(out, allocator, source, at, depth + 1);
-                    if (!pairs) continue;
-                    try out.appendSlice(allocator, ": ");
-                    try show(out, allocator, source, at, depth + 1);
-                }
-                try out.append(allocator, if (pairs) '}' else ']');
-            },
-            .tag => {
-                try out.print(allocator, "{d}(", .{argument});
-                try show(out, allocator, source, at, depth + 1);
-                try out.append(allocator, ')');
-            },
-            .simple => switch (info) {
-                20 => try out.appendSlice(allocator, "false"),
-                21 => try out.appendSlice(allocator, "true"),
-                22 => try out.appendSlice(allocator, "null"),
-                23 => try out.appendSlice(allocator, "undefined"),
-                25, 26, 27 => {
-                    const value: f64 = switch (info) {
-                        25 => @as(f16, @bitCast(@as(u16, @intCast(argument)))),
-                        26 => @as(f32, @bitCast(@as(u32, @intCast(argument)))),
-                        else => @bitCast(argument),
-                    };
-                    var buffer: [32]u8 = undefined;
-                    try out.appendSlice(allocator, realText(&buffer, value));
-                },
-                else => try out.print(allocator, "simple({d})", .{argument}),
-            },
-        }
-    }
-};
+// A recording is JSON lines: its header, then one object for each row. The
+// wire is JSON lines because a Roc compiler bug currently affects the CBOR
+// reader on the Roc side. CBOR carries SQL's types exactly (bytes, exact
+// integers, non-finite floats), and commit 2727c30 holds a tested writer for
+// it. `appendValue` is the one place that says how a value is written.
 
 /// `value` as Python's `repr(float)` writes it: the shortest digits that read
 /// back as the same double, in positional notation when the decimal point
 /// falls within sixteen digits and exponent notation otherwise. Null for an
-/// infinity or a NaN.
+/// infinity or a NaN, which JSON cannot hold.
 pub fn formatReal(buffer: *[32]u8, value: f64) ?[]const u8 {
     if (!std.math.isFinite(value)) return null;
     var scratch: [std.fmt.float.min_buffer_size]u8 = undefined;
@@ -444,57 +272,40 @@ fn appendQuoted(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8)
     try out.append(allocator, '"');
 }
 
-/// One SQLite value: an INTEGER as an integer, a REAL as a float, TEXT as a
-/// text string, a BLOB as a byte string and NULL as `null`. TEXT that is not
-/// UTF-8 is a byte string too, because a text string must be UTF-8: a field
-/// that expects text then fails by its type, and one that expects bytes
-/// reads what the database holds.
-pub fn appendValue(out: *std.ArrayList(u8), allocator: Allocator, value: report_db.Value) Allocator.Error!void {
-    switch (value) {
-        .null_value => try cbor.nil(out, allocator),
-        .integer => |number| try cbor.integer(out, allocator, number),
-        .real => |number| try cbor.float(out, allocator, number),
-        .text => |text| if (std.unicode.utf8ValidateSlice(text)) try cbor.text(out, allocator, text) else try cbor.bytes(out, allocator, text),
-        .blob => |bytes| try cbor.bytes(out, allocator, bytes),
+/// `bytes` as a JSON array of the integers 0 to 255, which a row field of
+/// type `List(U8)` reads.
+fn appendBytes(out: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) Allocator.Error!void {
+    try out.ensureUnusedCapacity(allocator, bytes.len * 4 + 2);
+    out.appendAssumeCapacity('[');
+    for (bytes, 0..) |byte, index| {
+        if (index != 0) out.appendAssumeCapacity(',');
+        var digits: [3]u8 = undefined;
+        out.appendSliceAssumeCapacity(std.fmt.bufPrint(&digits, "{d}", .{byte}) catch unreachable);
     }
+    out.appendAssumeCapacity(']');
 }
 
-/// How every recording begins: a map of one pair whose key is `recording`.
-const header_start = "\xa1\x69" ++ header_key;
-
-/// A saved recording as text, for `--rows`: its header, then its rows, one
-/// item to a line as `cbor.show` writes them. At the first byte that is not
-/// part of an item this command writes, what came before stays in `out` and
-/// `problem` says where it stopped.
-pub fn appendRows(out: *std.ArrayList(u8), allocator: Allocator, recording: []const u8, problem: *Problem) (Allocator.Error || error{NotARecording})!void {
-    if (!std.mem.startsWith(u8, recording, header_start)) {
-        problem.set("it does not begin with a recording's header, so it is not a file validate saved", .{});
-        return error.NotARecording;
-    }
-    var at: usize = 0;
-    while (at < recording.len) {
-        const start = at;
-        const kept = out.items.len;
-        cbor.show(out, allocator, recording, &at, 0) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                out.shrinkRetainingCapacity(kept);
-                problem.set("the item at byte {d} {s}", .{ start, switch (err) {
-                    error.EndOfBytes => "is cut short: the file ends inside it",
-                    error.IndefiniteLength => "has a head that validate does not write",
-                    error.InvalidUtf8 => "holds a text string that is not UTF-8",
-                    error.TooDeep => "is nested more deeply than a row is",
-                    error.OutOfMemory => unreachable,
-                } });
-                return error.NotARecording;
-            },
-        };
-        try out.append(allocator, '\n');
+/// One SQLite value as JSON: an INTEGER as an integer with every digit, a
+/// REAL as a number, TEXT as a string, NULL as `null`, and a BLOB as an
+/// array of its bytes. TEXT that is not UTF-8 is an array of its bytes too,
+/// because a JSON string must be UTF-8: a field that expects text then fails
+/// by its type, and one that expects bytes reads what the database holds. An
+/// infinite REAL has no JSON form and is an error.
+pub fn appendValue(out: *std.ArrayList(u8), allocator: Allocator, value: report_db.Value) EncodeError!void {
+    switch (value) {
+        .null_value => try out.appendSlice(allocator, "null"),
+        .integer => |number| try out.print(allocator, "{d}", .{number}),
+        .real => |number| {
+            var buffer: [32]u8 = undefined;
+            try out.appendSlice(allocator, formatReal(&buffer, number) orelse return error.NonFiniteReal);
+        },
+        .text => |text| if (std.unicode.utf8ValidateSlice(text)) try appendQuoted(out, allocator, text) else try appendBytes(out, allocator, text),
+        .blob => |bytes| try appendBytes(out, allocator, bytes),
     }
 }
 
 /// A `trace` value as the recording's name: text as it is, a number as
-/// `--rows` would show it, NULL as `null`, a BLOB as hexadecimal digits.
+/// its row would show it, NULL as `null`, a BLOB as hexadecimal digits.
 fn recordingName(allocator: Allocator, value: report_db.Value) (Allocator.Error || error{InvalidUtf8})![]const u8 {
     switch (value) {
         .null_value => return "null",
@@ -671,7 +482,7 @@ fn integrityCount(stmt: report_db.Statement, at: usize, name: []const u8, what: 
 
 /// Every row of the database's `trace_meta`, in the order of the keys' bytes.
 /// A database without the table has no entries. A number is written as
-/// `--rows` would show it; a key or value that is NULL or a BLOB is an error, as
+/// its row would show it; a key or value that is NULL or a BLOB is an error, as
 /// are two rows with one key.
 pub fn readMeta(allocator: Allocator, database: report_db.Database, allowed: report_db.Database.Extraction, problem: *Problem) ExtractError![]const MetaEntry {
     if (!try hasRelation(database, "trace_meta")) return &.{};
@@ -735,9 +546,9 @@ fn metaText(allocator: Allocator, value: report_db.Value) (Allocator.Error || er
     }
 }
 
-/// The item every recording begins with, before its rows: the map
+/// The line every recording begins with, before its rows:
 ///
-///     {"recording": {"version": 1, "records": 676, "lost": 0, "ended": 1, "meta": {"detail": "debug"}}}
+///     {"recording":{"version":1,"records":676,"lost":0,"ended":1,"meta":{"detail":"debug"}}}
 ///
 /// with `records` as `null` when an `--integrity` query did not give it. It
 /// is the database's own account of the recording, so the target can refuse
@@ -748,30 +559,23 @@ fn metaText(allocator: Allocator, value: report_db.Value) (Allocator.Error || er
 /// `recording`. The keys and values of `meta` are UTF-8, as `readMeta` gives
 /// them.
 pub fn appendHeader(out: *std.ArrayList(u8), allocator: Allocator, integrity: Integrity, meta: []const MetaEntry) Allocator.Error!void {
-    try cbor.map(out, allocator, 1);
-    try cbor.text(out, allocator, header_key);
-    try cbor.map(out, allocator, 5);
-    try cbor.text(out, allocator, "version");
-    try cbor.unsigned(out, allocator, header_version);
-    try cbor.text(out, allocator, "records");
-    if (integrity.records) |records| try cbor.unsigned(out, allocator, records) else try cbor.nil(out, allocator);
-    try cbor.text(out, allocator, "lost");
-    try cbor.unsigned(out, allocator, integrity.lost);
-    try cbor.text(out, allocator, "ended");
-    try cbor.unsigned(out, allocator, integrity.ended);
-    try cbor.text(out, allocator, "meta");
-    try cbor.map(out, allocator, meta.len);
-    for (meta) |entry| {
-        try cbor.text(out, allocator, entry.key);
-        try cbor.text(out, allocator, entry.value);
+    try out.print(allocator, "{{\"" ++ header_key ++ "\":{{\"version\":{d},\"records\":", .{header_version});
+    if (integrity.records) |records| try out.print(allocator, "{d}", .{records}) else try out.appendSlice(allocator, "null");
+    try out.print(allocator, ",\"lost\":{d},\"ended\":{d},\"meta\":{{", .{ integrity.lost, integrity.ended });
+    for (meta, 0..) |entry, index| {
+        if (index != 0) try out.append(allocator, ',');
+        try appendQuoted(out, allocator, entry.key);
+        try out.append(allocator, ':');
+        try appendQuoted(out, allocator, entry.value);
     }
+    try out.appendSlice(allocator, "}}}\n");
 }
 
 // ---------------------------------------------------------------------------
 // From rows to recordings
 
-/// Step `stmt` to its end, writing each row to `sink` as one map from the
-/// names of its columns, in their order, to its values.
+/// Step `stmt` to its end, writing each row to `sink` as one JSON object on
+/// its own line, from the names of its columns, in their order, to its values.
 ///
 /// Without a `trace` column every row belongs to one recording named
 /// `origin.label`. With one, consecutive rows that share its value form a
@@ -806,13 +610,14 @@ pub fn extract(allocator: Allocator, stmt: report_db.Statement, origin: Origin, 
             return error.ReservedColumn;
         }
         if (std.mem.eql(u8, name.*, split_column)) split = index;
-        // A key is a text string, which is UTF-8.
+        // A key is a JSON string, which is UTF-8.
         if (!std.unicode.utf8ValidateSlice(name.*)) {
             problem.set("column {d} has a name that is not UTF-8", .{index + 1});
             return error.InvalidColumnName;
         }
         var encoded: std.ArrayList(u8) = .empty;
-        try cbor.text(&encoded, allocator, name.*);
+        try appendQuoted(&encoded, allocator, name.*);
+        try encoded.append(allocator, ':');
         key.* = try encoded.toOwnedSlice(allocator);
     }
 
@@ -877,12 +682,22 @@ pub fn extract(allocator: Allocator, stmt: report_db.Statement, origin: Origin, 
         }
 
         line.clearRetainingCapacity();
-        try cbor.map(&line, allocator, column_count - @intFromBool(split != null));
+        try line.append(allocator, '{');
+        var first = true;
         for (keys, 0..) |column_key, index| {
             if (index == split) continue;
+            if (!first) try line.append(allocator, ',');
+            first = false;
             try line.appendSlice(allocator, column_key);
-            try appendValue(&line, allocator, stmt.column(index));
+            appendValue(&line, allocator, stmt.column(index)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NonFiniteReal => {
+                    problem.set("row {d}, column {s}: the REAL value is an infinity, which JSON cannot hold; select a value that is finite or NULL", .{ row, displayName(allocator, names[index]) });
+                    return err;
+                },
+            };
         }
+        try line.appendSlice(allocator, "}\n");
 
         const recording = &current.?;
         if (recording.bytes + line.items.len > limits.max_recording_bytes) {
@@ -980,7 +795,6 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 
 const usage =
     \\usage: TARGET validate DATABASE.sqlite [DATABASE.sqlite...] --query-file=FILE.sql [OPTION...]
-    \\       TARGET validate --rows=SAVED.recording
     \\  --query-file=FILE   the file holding the one SELECT that returns a recording's rows, in order
     \\  --query=SQL         the same statement on the command line, in place of --query-file
     \\  --integrity-file=FILE  for a database without trace_integrity: the file holding one SELECT
@@ -991,8 +805,6 @@ const usage =
     \\  --report-dir=DIR    absent or empty directory for the saved recordings, run.log and report.json
     \\                      (default: a new directory under .roc-star/reports/ in the current directory)
     \\  --detailed          also list under each recording the goals it did not reach, and cut no list short
-    \\  --rows=FILE         check nothing: print a saved recording as text, its header and then
-    \\                      its rows, one to a line
     \\  --no-detect-leaks   disable the invocation leak check
     \\  --target=NAME       select one property from a suite
     \\  --agent             print one compact Markdown report on stdout
@@ -1009,8 +821,6 @@ const Options = struct {
     report_dir: ?[]const u8 = null,
     detect_leaks: bool = true,
     detailed: bool = false,
-    /// A saved recording to print, in place of everything else.
-    rows: ?[]const u8 = null,
 };
 
 fn valueAfter(arg: []const u8, prefix: []const u8) ?[]const u8 {
@@ -1040,9 +850,6 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) Options {
         } else if (valueAfter(arg, "--integrity=")) |value| {
             if (options.integrity != null or value.len == 0) fail("give one --integrity=SQL", .{});
             options.integrity = value;
-        } else if (valueAfter(arg, "--rows=")) |value| {
-            if (options.rows != null or value.len == 0) fail("give one --rows=FILE", .{});
-            options.rows = value;
         } else if (valueAfter(arg, "--timeout=")) |value| {
             options.timeout_ms = seconds("--timeout", value);
         } else if (valueAfter(arg, "--query-timeout=")) |value| {
@@ -1062,11 +869,6 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) Options {
             if (sources.items.len == (Limits{}).max_databases) fail("more than {d} databases; check them in several runs", .{(Limits{}).max_databases});
             sources.append(allocator, arg) catch fail("out of memory", .{});
         }
-    }
-    if (options.rows != null) {
-        if (sources.items.len != 0 or options.query_file != null or options.query != null or options.integrity_file != null or options.integrity != null)
-            fail("--rows=FILE prints one saved recording; give it without a database or a query", .{});
-        return options;
     }
     if (sources.items.len == 0) fail("no database given\n{s}", .{usage});
     options.sources = sources.items;
@@ -1605,27 +1407,6 @@ fn plural(count: usize, comptime one: []const u8, comptime many: []const u8) []c
     return if (count == 1) one else many;
 }
 
-/// `TARGET validate --rows=FILE`: a saved recording as text, without the
-/// target's decoder, so the author of a query or of a decoder can see what
-/// the target is given.
-fn printRows(allocator: Allocator, path: []const u8) noreturn {
-    const recording = std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(quality.max_recording_len + 1)) catch |err|
-        fail("cannot read the recording {s}: {s}", .{ path, @errorName(err) });
-    var out: std.ArrayList(u8) = .empty;
-    var problem: Problem = .{};
-    const result = appendRows(&out, allocator, recording, &problem);
-    writeFd(1, out.items);
-    result catch |err| switch (err) {
-        error.OutOfMemory => fail("out of memory", .{}),
-        error.NotARecording => fail("{s}: {s}", .{ path, problem.message() }),
-    };
-    std.c._exit(0);
-}
-
-fn rowsCommand(allocator: Allocator, target_name: []const u8, path: []const u8) []const u8 {
-    return quality.agentCommand(allocator, target_name, &.{ "validate", std.fmt.allocPrint(allocator, "--rows={s}", .{path}) catch path });
-}
-
 /// Run the command and exit: 0 when every recording of every database was
 /// accepted, 1 when one was rejected, incomplete or unreadable, 2 when the
 /// command could not do all of its work, which includes a database it could
@@ -1634,7 +1415,6 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const allocator = arena.allocator();
     const options = parseOptions(allocator, argc, argv);
-    if (options.rows) |path| printRows(allocator, path);
     const sql = readSql(allocator, "query", options.query, options.query_file);
     const integrity_sql: ?[:0]const u8 = if (options.integrity != null or options.integrity_file != null) readSql(allocator, "integrity query", options.integrity, options.integrity_file) else null;
     const executable = std.process.executablePathAlloc(io(), allocator) catch |err| fail("cannot find this executable: {s}", .{@errorName(err)});
@@ -1838,8 +1618,6 @@ fn replayCommand(allocator: Allocator, target_name: []const u8, path: []const u8
 fn printVerdict(allocator: Allocator, checked: Checked, target_name: []const u8, inventory: []const []const u8, log_path: []const u8, options: Options) void {
     var out: std.ArrayList(u8) = .empty;
     appendVerdict(&out, allocator, checked, inventory, options.detailed, reasons(allocator, checked, options.timeout_ms, log_path), replayCommand(allocator, target_name, checked.path, false));
-    // The rows are what the decoder that refused them was given.
-    if (std.mem.eql(u8, checked.verdict(), "unreadable")) out.print(allocator, "  see its rows: {s}\n", .{rowsCommand(allocator, target_name, checked.path)}) catch {};
     writeFd(1, out.items);
 }
 
@@ -1900,7 +1678,6 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         for (reasons(allocator, one, options.timeout_ms, log_path)) |message| doc.p("- message: {s}\n", .{message});
         doc.p("- saved recording: `{s}` ({d} rows, {d} bytes)\n", .{ one.path, one.recording.rows, one.recording.bytes });
         if (!one.unguarded()) doc.command("reproduce without the database", replayCommand(allocator, target_name, one.path, true));
-        if (std.mem.eql(u8, one.verdict(), "unreadable")) doc.command("see its rows as text", rowsCommand(allocator, target_name, one.path));
     }
     if (refused_shown > shown_limit) doc.p("- and {d} more recordings not accepted, listed in `{s}`\n", .{ refused_shown - shown_limit, report_path });
     if (shown == 0) doc.raw("- none\n");
@@ -1972,7 +1749,7 @@ fn expectReal(expected: []const u8, value: f64) !void {
     try testing.expectEqualStrings(expected, formatReal(&buffer, value).?);
 }
 
-test "a REAL is shown as Python's repr writes it" {
+test "a REAL is written as Python's repr writes it" {
     try expectReal("0.0", 0.0);
     try expectReal("-0.0", -0.0);
     try expectReal("1.0", 1.0);
@@ -1997,251 +1774,46 @@ test "a REAL is shown as Python's repr writes it" {
     try testing.expectEqual(null, formatReal(&buffer, std.math.nan(f64)));
 }
 
-fn expectHex(expected: []const u8, actual: []const u8) !void {
-    var digits: std.ArrayList(u8) = .empty;
-    defer digits.deinit(testing.allocator);
-    for (actual) |byte| try digits.appendSlice(testing.allocator, &std.fmt.bytesToHex([1]u8{byte}, .lower));
-    try testing.expectEqualStrings(expected, digits.items);
-}
-
-fn bytesOf(allocator: Allocator, digits: []const u8) ![]const u8 {
-    const out = try allocator.alloc(u8, digits.len / 2);
-    return std.fmt.hexToBytes(out, digits);
-}
-
-/// Each item of `sequence` on its own line, as `--rows` shows it.
-fn asText(allocator: Allocator, sequence: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var at: usize = 0;
-    while (at < sequence.len) {
-        try cbor.show(&out, allocator, sequence, &at, 0);
-        try out.append(allocator, '\n');
-    }
-    return out.items;
-}
-
-test "integers, floats and strings are written as RFC 8949 Appendix A writes them" {
+fn expectEncoded(expected: []const u8, value: report_db.Value) !void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-    const allocator = testing.allocator;
-
-    // An integer takes the shortest head that holds it.
-    const unsigned = [_]struct { u64, []const u8 }{
-        .{ 0, "00" },                             .{ 1, "01" },                                    .{ 10, "0a" },
-        .{ 23, "17" },                            .{ 24, "1818" },                                 .{ 25, "1819" },
-        .{ 100, "1864" },                         .{ 255, "18ff" },                                .{ 256, "190100" },
-        .{ 1000, "1903e8" },                      .{ 65535, "19ffff" },                            .{ 65536, "1a00010000" },
-        .{ 1000000, "1a000f4240" },               .{ 4294967295, "1affffffff" },                   .{ 4294967296, "1b0000000100000000" },
-        .{ 1000000000000, "1b000000e8d4a51000" }, .{ 18446744073709551615, "1bffffffffffffffff" },
-    };
-    for (unsigned) |case| {
-        out.clearRetainingCapacity();
-        try cbor.unsigned(&out, allocator, case[0]);
-        try expectHex(case[1], out.items);
-        if (case[0] > std.math.maxInt(i64)) continue;
-        out.clearRetainingCapacity();
-        try cbor.integer(&out, allocator, @intCast(case[0]));
-        try expectHex(case[1], out.items);
-    }
-    const signed = [_]struct { i64, []const u8 }{
-        .{ -1, "20" },                          .{ -10, "29" },                                  .{ -24, "37" },
-        .{ -25, "3818" },                       .{ -100, "3863" },                               .{ -256, "38ff" },
-        .{ -257, "390100" },                    .{ -1000, "3903e7" },                            .{ -65537, "3a00010000" },
-        .{ -4294967297, "3b0000000100000000" }, .{ std.math.maxInt(i64), "1b7fffffffffffffff" }, .{ std.math.minInt(i64), "3b7fffffffffffffff" },
-    };
-    for (signed) |case| {
-        out.clearRetainingCapacity();
-        try cbor.integer(&out, allocator, case[0]);
-        try expectHex(case[1], out.items);
-    }
-
-    // A float takes the shortest of 16, 32 and 64 bits that holds it exactly.
-    const floats = [_]struct { f64, []const u8 }{
-        .{ 0.0, "f90000" },                                              .{ -0.0, "f98000" },                                     .{ 1.0, "f93c00" },
-        .{ 1.1, "fb3ff199999999999a" },                                  .{ 1.5, "f93e00" },                                      .{ 65504.0, "f97bff" },
-        .{ 100000.0, "fa47c35000" },                                     .{ 3.4028234663852886e+38, "fa7f7fffff" },               .{ 1.0e+300, "fb7e37e43c8800759c" },
-        .{ 5.960464477539063e-8, "f90001" },                             .{ 0.00006103515625, "f90400" },                         .{ -4.0, "f9c400" },
-        .{ -4.1, "fbc010666666666666" },                                 .{ std.math.inf(f64), "f97c00" },                        .{ std.math.nan(f64), "f97e00" },
-        .{ -std.math.inf(f64), "f9fc00" },
-        // Beyond the appendix: the first value past each width, and a NaN with another payload.
-                                      .{ 65536.0, "fa47800000" },                              .{ 2.5, "f94100" },
-        .{ 16777217.0, "fb4170000010000000" },                           .{ 3.4028234663852886e+38 * 2.0, "fb47ffffffe0000000" }, .{ std.math.floatTrueMin(f64), "fb0000000000000001" },
-        .{ @as(f64, @bitCast(@as(u64, 0xfff8000000000123))), "f97e00" },
-    };
-    for (floats) |case| {
-        out.clearRetainingCapacity();
-        try cbor.float(&out, allocator, case[0]);
-        try expectHex(case[1], out.items);
-    }
-
-    const texts = [_]struct { []const u8, []const u8 }{
-        .{ "", "60" },                         .{ "a", "6161" },          .{ "IETF", "6449455446" },
-        .{ "\"\\", "62225c" },                 .{ "\xc3\xbc", "62c3bc" }, .{ "\xe6\xb0\xb4", "63e6b0b4" },
-        .{ "\xf0\x90\x85\x91", "64f0908591" },
-    };
-    for (texts) |case| {
-        out.clearRetainingCapacity();
-        try cbor.text(&out, allocator, case[0]);
-        try expectHex(case[1], out.items);
-    }
-    out.clearRetainingCapacity();
-    try cbor.bytes(&out, allocator, "");
-    try cbor.bytes(&out, allocator, "\x01\x02\x03\x04");
-    try cbor.nil(&out, allocator);
-    try expectHex("40" ++ "4401020304" ++ "f6", out.items);
-
-    // The length of a string and the count of a map are heads like any other.
-    const long: [256]u8 = @splat('x');
-    for ([_]usize{ 23, 24, 255, 256 }, [_][]const u8{ "77", "7818", "78ff", "790100" }) |length, start| {
-        out.clearRetainingCapacity();
-        try cbor.text(&out, allocator, long[0..length]);
-        try testing.expectEqual(start.len / 2 + length, out.items.len);
-        try expectHex(start, out.items[0 .. start.len / 2]);
-    }
-    // {"a": "A", "b": "B", "c": "C", "d": "D", "e": "E"}
-    out.clearRetainingCapacity();
-    try cbor.map(&out, allocator, 5);
-    for ("abcde") |letter| {
-        try cbor.text(&out, allocator, &.{letter});
-        try cbor.text(&out, allocator, &.{std.ascii.toUpper(letter)});
-    }
-    try expectHex("a56161614161626142616361436164614461656145", out.items);
-    out.clearRetainingCapacity();
-    try cbor.map(&out, allocator, 256);
-    try expectHex("b90100", out.items);
+    try appendValue(&out, testing.allocator, value);
+    try testing.expectEqualStrings(expected, out.items);
 }
 
-test "each SQLite type has one form in a recording" {
+test "each SQLite type has one JSON spelling" {
+    try expectEncoded("null", .null_value);
+    // An INTEGER keeps every digit, past what a double holds and to both ends.
+    try expectEncoded("0", .{ .integer = 0 });
+    try expectEncoded("-1", .{ .integer = -1 });
+    try expectEncoded("9007199254740993", .{ .integer = 9007199254740993 });
+    try expectEncoded("9223372036854775807", .{ .integer = std.math.maxInt(i64) });
+    try expectEncoded("-9223372036854775808", .{ .integer = std.math.minInt(i64) });
+    // A REAL is a number with a fraction or an exponent, even when it is whole.
+    try expectEncoded("2.5", .{ .real = 2.5 });
+    try expectEncoded("2.0", .{ .real = 2.0 });
+    try expectEncoded("-0.0", .{ .real = -0.0 });
+    try expectEncoded("1e+300", .{ .real = 1e300 });
+    try expectEncoded("\"\"", .{ .text = "" });
+    try expectEncoded("\"job.requested\"", .{ .text = "job.requested" });
+    try expectEncoded("\"a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh\"", .{ .text = "a\"b\\c\nd\re\tf\x08g\x0ch" });
+    try expectEncoded("\"\\u0000\\u0001\\u001f \x7f\"", .{ .text = "\x00\x01\x1f \x7f" });
+    // Text outside ASCII is written as it is, the separators U+2028 and U+2029 included.
+    try expectEncoded("\"caf\xc3\xa9 \xe2\x80\xa8 \xf0\x9f\x9a\x80\"", .{ .text = "caf\xc3\xa9 \xe2\x80\xa8 \xf0\x9f\x9a\x80" });
+    // A BLOB is an array of its bytes, even when it would read as text.
+    try expectEncoded("[]", .{ .blob = "" });
+    try expectEncoded("[0,255,16,171]", .{ .blob = "\x00\xff\x10\xab" });
+    try expectEncoded("[116,101,120,116]", .{ .blob = "text" });
+    // Text that is not UTF-8 is the bytes the database holds.
+    try expectEncoded("[98,97,100,32,255]", .{ .text = "bad \xff" });
+    try expectEncoded("[99,117,116,32,226,128]", .{ .text = "cut \xe2\x80" });
+    try expectEncoded("[237,160,128]", .{ .text = "\xed\xa0\x80" });
+
+    // JSON has no infinity and no NaN.
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-    const cases = [_]struct { report_db.Value, []const u8 }{
-        .{ .null_value, "f6" },
-        .{ .{ .integer = 0 }, "00" },
-        .{ .{ .integer = -1 }, "20" },
-        // Past what a double holds exactly: an integer stays an integer.
-        .{ .{ .integer = 9007199254740993 }, "1b0020000000000001" },
-        .{ .{ .integer = std.math.minInt(i64) }, "3b7fffffffffffffff" },
-        // A REAL is a float even when it is a whole number.
-        .{ .{ .real = 2.0 }, "f94000" },
-        .{ .{ .real = 0.1 }, "fb3fb999999999999a" },
-        .{ .{ .real = std.math.inf(f64) }, "f97c00" },
-        .{ .{ .real = -std.math.inf(f64) }, "f9fc00" },
-        .{ .{ .text = "" }, "60" },
-        .{ .{ .text = "job.requested" }, "6d6a6f622e726571756573746564" },
-        // Text is written as it is: nothing is escaped.
-        .{ .{ .text = "a\"b\\c\n\x00" }, "67612262" ++ "5c630a00" },
-        .{ .{ .text = "caf\xc3\xa9 \xf0\x9f\x9a\x80" }, "6a636166c3a920f09f9a80" },
-        // Text that is not UTF-8 is the bytes the database holds.
-        .{ .{ .text = "bad \xff" }, "4562616420ff" },
-        .{ .{ .text = "cut \xe2\x80" }, "4663757420e280" },
-        .{ .{ .text = "\xed\xa0\x80" }, "43eda080" },
-        .{ .{ .blob = "" }, "40" },
-        .{ .{ .blob = "\x00\xff\x10\xab" }, "4400ff10ab" },
-        // A BLOB is bytes even when it would read as text.
-        .{ .{ .blob = "text" }, "4474657874" },
-    };
-    for (cases) |case| {
-        out.clearRetainingCapacity();
-        try appendValue(&out, testing.allocator, case[0]);
-        try expectHex(case[1], out.items);
-    }
-}
-
-test "an item is shown as text the way RFC 8949 writes its examples" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    // Bytes and their diagnostic notation from Appendix A, read by a decoder
-    // that shares nothing with the writer.
-    const cases = [_]struct { []const u8, []const u8 }{
-        .{ "00", "0" },                                     .{ "17", "23" },                                                                                                             .{ "1818", "24" },
-        .{ "1903e8", "1000" },                              .{ "1a000f4240", "1000000" },                                                                                                .{ "1b000000e8d4a51000", "1000000000000" },
-        .{ "1bffffffffffffffff", "18446744073709551615" },  .{ "3bffffffffffffffff", "-18446744073709551616" },                                                                          .{ "20", "-1" },
-        .{ "3903e7", "-1000" },                             .{ "f90000", "0.0" },                                                                                                        .{ "f98000", "-0.0" },
-        .{ "f93c00", "1.0" },                               .{ "fb3ff199999999999a", "1.1" },                                                                                            .{ "f93e00", "1.5" },
-        .{ "f97bff", "65504.0" },                           .{ "fa47c35000", "100000.0" },                                                                                               .{ "fa7f7fffff", "3.4028234663852886e+38" },
-        .{ "fb7e37e43c8800759c", "1e+300" },                .{ "f90001", "5.960464477539063e-08" },                                                                                      .{ "f90400", "6.103515625e-05" },
-        .{ "f9c400", "-4.0" },                              .{ "fbc010666666666666", "-4.1" },                                                                                           .{ "f97c00", "Infinity" },
-        .{ "f97e00", "NaN" },                               .{ "f9fc00", "-Infinity" },                                                                                                  .{ "fa7f800000", "Infinity" },
-        .{ "fb7ff8000000000000", "NaN" },                   .{ "f4", "false" },                                                                                                          .{ "f5", "true" },
-        .{ "f6", "null" },                                  .{ "f7", "undefined" },                                                                                                      .{ "f0", "simple(16)" },
-        .{ "f8ff", "simple(255)" },                         .{ "c11a514b67b0", "1(1363896240)" },                                                                                        .{ "40", "h''" },
-        .{ "4401020304", "h'01020304'" },                   .{ "60", "\"\"" },                                                                                                           .{ "6161", "\"a\"" },
-        .{ "6449455446", "\"IETF\"" },                      .{ "62225c", "\"\\\"\\\\\"" },                                                                                               .{ "62c3bc", "\"\xc3\xbc\"" },
-        .{ "80", "[]" },                                    .{ "83010203", "[1, 2, 3]" },                                                                                                .{ "8301820203820405", "[1, [2, 3], [4, 5]]" },
-        .{ "a0", "{}" },                                    .{ "a201020304", "{1: 2, 3: 4}" },                                                                                           .{ "a26161016162820203", "{\"a\": 1, \"b\": [2, 3]}" },
-        .{ "826161a161626163", "[\"a\", {\"b\": \"c\"}]" }, .{ "a56161614161626142616361436164614461656145", "{\"a\": \"A\", \"b\": \"B\", \"c\": \"C\", \"d\": \"D\", \"e\": \"E\"}" },
-    };
-    inline for (cases) |case| {
-        const text = try asText(allocator, try bytesOf(allocator, case[0]));
-        try testing.expectEqualStrings(case[1] ++ "\n", text);
-    }
-
-    // What the writer wrote reads back as the value it was given.
-    var out: std.ArrayList(u8) = .empty;
-    try cbor.map(&out, allocator, 6);
-    const row = [_]struct { []const u8, report_db.Value }{
-        .{ "seq", .{ .integer = -7 } },     .{ "cost", .{ .real = 0.1 } },       .{ "far", .{ .real = -std.math.inf(f64) } },
-        .{ "note", .{ .text = "a\"b\n" } }, .{ "raw", .{ .text = "bad \xff" } }, .{ "gone", .null_value },
-    };
-    for (row) |field| {
-        try cbor.text(&out, allocator, field[0]);
-        try appendValue(&out, allocator, field[1]);
-    }
-    try testing.expectEqualStrings("{\"seq\": -7, \"cost\": 0.1, \"far\": -Infinity, \"note\": \"a\\\"b\\n\", \"raw\": h'62616420ff', \"gone\": null}\n", try asText(allocator, out.items));
-
-    // Bytes that are not an item this command writes are an error, not a panic.
-    const broken = [_]struct { []const u8, cbor.ShowError }{
-        .{ "", error.EndOfBytes },                          .{ "18", error.EndOfBytes },                 .{ "1b00000000", error.EndOfBytes },
-        .{ "6261", error.EndOfBytes },                      .{ "5bffffffffffffffff", error.EndOfBytes }, .{ "a16161", error.EndOfBytes },
-        .{ "9bffffffffffffffff01", error.EndOfBytes },      .{ "5f4101ff", error.IndefiniteLength },     .{ "9f01ff", error.IndefiniteLength },
-        .{ "1c", error.IndefiniteLength },                  .{ "ff", error.IndefiniteLength },           .{ "61ff", error.InvalidUtf8 },
-        .{ "81818181818181818181" ++ "00", error.TooDeep },
-    };
-    inline for (broken) |case| {
-        var text: std.ArrayList(u8) = .empty;
-        var at: usize = 0;
-        try testing.expectError(case[1], cbor.show(&text, allocator, try bytesOf(allocator, case[0]), &at, 0));
-    }
-}
-
-test "a saved recording is shown with its header first, and a file that is not one is refused" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var problem: Problem = .{};
-
-    var recording: std.ArrayList(u8) = .empty;
-    try appendHeader(&recording, allocator, .{ .records = 12, .lost = 0, .ended = 1 }, &.{.{ .key = "detail", .value = "debug" }});
-    for ([_]i64{ 3, 4 }, [_]report_db.Value{ .{ .text = "job.requested" }, .null_value }) |seq, name| {
-        try cbor.map(&recording, allocator, 2);
-        try cbor.text(&recording, allocator, "seq");
-        try cbor.integer(&recording, allocator, seq);
-        try cbor.text(&recording, allocator, "name");
-        try appendValue(&recording, allocator, name);
-    }
-    var out: std.ArrayList(u8) = .empty;
-    try appendRows(&out, allocator, recording.items, &problem);
-    try testing.expectEqualStrings(
-        \\{"recording": {"version": 1, "records": 12, "lost": 0, "ended": 1, "meta": {"detail": "debug"}}}
-        \\{"seq": 3, "name": "job.requested"}
-        \\{"seq": 4, "name": null}
-        \\
-    , out.items);
-
-    // A file cut short keeps the items before the cut and names the place.
-    out.clearRetainingCapacity();
-    const cut = recording.items[0 .. recording.items.len - 3];
-    try testing.expectError(error.NotARecording, appendRows(&out, allocator, cut, &problem));
-    try testing.expect(std.mem.endsWith(u8, out.items, "{\"seq\": 3, \"name\": \"job.requested\"}\n"));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(allocator, "the item at byte {d} is cut short: the file ends inside it", .{recording.items.len - 12}), problem.message());
-
-    // Rows without a header, a recording of JSON lines, and an empty file.
-    for ([_][]const u8{ "\xa1\x63seq\x01", "{\"seq\":1,\"name\":\"job.requested\"}\n", "" }) |other| {
-        out.clearRetainingCapacity();
-        try testing.expectError(error.NotARecording, appendRows(&out, allocator, other, &problem));
-        try testing.expectEqualStrings("it does not begin with a recording's header, so it is not a file validate saved", problem.message());
+    for ([_]f64{ std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) }) |value| {
+        try testing.expectError(error.NonFiniteReal, appendValue(&out, testing.allocator, .{ .real = value }));
         try testing.expectEqual(@as(usize, 0), out.items.len);
     }
 }
@@ -2371,19 +1943,17 @@ test "without a trace column every row is one recording named after the database
     try testing.expectEqual(@as(usize, 1), recordings.len);
     try testing.expectEqualStrings("capture", recordings[0].name);
     try testing.expectEqual(@as(u64, 4), recordings[0].rows);
-    const body = sink.bodies.items[0].items;
-    try testing.expectEqualStrings(
-        \\{"seq": 1, "name": "job.requested", "id": 7, "outcome": "", "ending": null}
-        \\{"seq": 2, "name": "job.completed", "id": 7, "outcome": "ok", "ending": null}
-        \\{"seq": 3, "name": "job.requested", "id": 9007199254740993, "outcome": "", "ending": null}
-        \\{"seq": 4, "name": "run.end", "id": null, "outcome": "", "ending": "\"exit\""}
+    const expected =
+        \\{"seq":1,"name":"job.requested","id":7,"outcome":"","ending":null}
+        \\{"seq":2,"name":"job.completed","id":7,"outcome":"ok","ending":null}
+        \\{"seq":3,"name":"job.requested","id":9007199254740993,"outcome":"","ending":null}
+        \\{"seq":4,"name":"run.end","id":null,"outcome":"","ending":"\"exit\""}
         \\
-    , try asText(db.arena.allocator(), body));
-    // The first row's bytes: a map of five pairs, each key a text string.
-    try testing.expect(std.mem.startsWith(u8, body, "\xa5\x63seq\x01\x64name\x6djob.requested\x62id\x07\x67outcome\x60\x66ending\xf6"));
-    try testing.expectEqual(@as(u64, body.len), recordings[0].bytes);
+    ;
+    try testing.expectEqualStrings(expected, sink.bodies.items[0].items);
+    try testing.expectEqual(@as(u64, expected.len), recordings[0].bytes);
     var digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(body, &digest, .{});
+    Sha256.hash(expected, &digest, .{});
     try testing.expectEqualSlices(u8, &digest, &recordings[0].sha256);
 }
 
@@ -2399,24 +1969,24 @@ test "consecutive rows with one trace value form a recording and the column is l
     try testing.expectEqual(@as(u64, 3), recordings[0].rows);
     try testing.expectEqual(@as(u64, 2), recordings[1].rows);
     try testing.expectEqualStrings(
-        \\{"seq": 1, "name": "job.requested"}
-        \\{"seq": 2, "name": "job.completed"}
-        \\{"seq": 3, "name": "note"}
+        \\{"seq":1,"name":"job.requested"}
+        \\{"seq":2,"name":"job.completed"}
+        \\{"seq":3,"name":"note"}
         \\
-    , try asText(db.arena.allocator(), sink.bodies.items[0].items));
+    , sink.bodies.items[0].items);
     try testing.expectEqualStrings(
-        \\{"seq": 4, "name": "job.requested"}
-        \\{"seq": 5, "name": "run.end"}
+        \\{"seq":4,"name":"job.requested"}
+        \\{"seq":5,"name":"run.end"}
         \\
-    , try asText(db.arena.allocator(), sink.bodies.items[1].items));
+    , sink.bodies.items[1].items);
     try testing.expectEqual(sink.open_count, sink.close_count);
 
-    // Values of different types are different recordings, named as `--rows` shows them.
+    // Values of different types are different recordings, named as a row shows them.
     var typed = MemorySink{ .allocator = db.arena.allocator() };
     const by_type = try db.extractAll("WITH t(trace, v) AS (VALUES (1,'x'),(1,'y'),('1','z'),(NULL,'n'),(x'0aff','b'),(2.5,'r')) SELECT trace, v FROM t", .{}, &typed, &problem);
     try testing.expectEqual(@as(usize, 5), by_type.len);
     for ([_][]const u8{ "1", "1", "null", "0aff", "2.5" }, by_type) |name, recording| try testing.expectEqualStrings(name, recording.name);
-    try testing.expectEqualStrings("\xa1\x61v\x61x" ++ "\xa1\x61v\x61y", typed.bodies.items[0].items);
+    try testing.expectEqualStrings("{\"v\":\"x\"}\n{\"v\":\"y\"}\n", typed.bodies.items[0].items);
 }
 
 test "a trace value that comes back, no rows, and repeated column names are errors" {
@@ -2438,7 +2008,7 @@ test "a trace value that comes back, no rows, and repeated column names are erro
     try testing.expectError(error.DuplicateColumn, db.extractAll("SELECT run AS trace, seq AS trace FROM trace", .{}, &twice, &problem));
 }
 
-test "text that is not UTF-8 is written as bytes, and an infinity as a float" {
+test "bytes are an array in a row, and an infinite REAL stops extraction and names its place" {
     var db = try TestDatabase.init(
         \\CREATE TABLE t(seq INTEGER PRIMARY KEY, note TEXT, cost REAL);
         \\INSERT INTO t VALUES (1, 'fine', 1.5), (2, CAST(x'66ff' AS TEXT), 2.5), (3, 'far', 9e999), (4, NULL, -9e999);
@@ -2447,18 +2017,24 @@ test "text that is not UTF-8 is written as bytes, and an infinity as a float" {
     const allocator = db.arena.allocator();
     var problem: Problem = .{};
 
+    // A BLOB, and TEXT that is not UTF-8, are the bytes the database holds.
     var sink = MemorySink{ .allocator = allocator };
-    const recordings = try db.extractAll("SELECT seq, note, cost, CAST(note AS BLOB) AS raw FROM t ORDER BY seq", .{}, &sink, &problem);
+    const recordings = try db.extractAll("SELECT seq, note, CAST(note AS BLOB) AS raw FROM t ORDER BY seq", .{}, &sink, &problem);
     try testing.expectEqual(@as(u64, 4), recordings[0].rows);
     try testing.expectEqualStrings(
-        \\{"seq": 1, "note": "fine", "cost": 1.5, "raw": h'66696e65'}
-        \\{"seq": 2, "note": h'66ff', "cost": 2.5, "raw": h'66ff'}
-        \\{"seq": 3, "note": "far", "cost": Infinity, "raw": h'666172'}
-        \\{"seq": 4, "note": null, "cost": -Infinity, "raw": null}
+        \\{"seq":1,"note":"fine","raw":[102,105,110,101]}
+        \\{"seq":2,"note":[102,255],"raw":[102,255]}
+        \\{"seq":3,"note":"far","raw":[102,97,114]}
+        \\{"seq":4,"note":null,"raw":null}
         \\
-    , try asText(allocator, sink.bodies.items[0].items));
+    , sink.bodies.items[0].items);
 
-    // A recording cannot be named by text that is not UTF-8, and a key cannot be it.
+    var real = MemorySink{ .allocator = allocator };
+    try testing.expectError(error.NonFiniteReal, db.extractAll("SELECT seq, cost FROM t ORDER BY seq", .{}, &real, &problem));
+    try testing.expectEqualStrings("row 3, column cost: the REAL value is an infinity, which JSON cannot hold; select a value that is finite or NULL", problem.message());
+
+    // A recording cannot be named by text that is not UTF-8. An infinity can
+    // name one: the `trace` column is not written.
     var named = MemorySink{ .allocator = allocator };
     try testing.expectError(error.InvalidUtf8, db.extractAll("SELECT note AS trace, seq FROM t WHERE seq = 2", .{}, &named, &problem));
     try testing.expectEqualStrings("row 1: the trace column holds text that is not UTF-8, which cannot name a recording", problem.message());
@@ -2474,16 +2050,16 @@ test "recording, total, count and column limits stop extraction" {
     defer db.deinit();
     const allocator = db.arena.allocator();
     var problem: Problem = .{};
-    // Each row is the map `{"seq": N}`: six bytes.
+    // Each row is `{"seq":N}` and a newline: ten bytes.
     const rows = "WITH RECURSIVE n(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM n WHERE seq<9) SELECT seq FROM n";
 
     var fits = MemorySink{ .allocator = allocator };
-    const whole = try db.extractAll(rows, .{ .max_recording_bytes = 54, .max_total_bytes = 54 }, &fits, &problem);
-    try testing.expectEqual(@as(u64, 54), whole[0].bytes);
+    const whole = try db.extractAll(rows, .{ .max_recording_bytes = 90, .max_total_bytes = 90 }, &fits, &problem);
+    try testing.expectEqual(@as(u64, 90), whole[0].bytes);
 
     var long = MemorySink{ .allocator = allocator };
-    try testing.expectError(error.RecordingTooLarge, db.extractAll(rows, .{ .max_recording_bytes = 53 }, &long, &problem));
-    try testing.expect(std.mem.startsWith(u8, problem.message(), "row 9: recording capture passes 53 bytes"));
+    try testing.expectError(error.RecordingTooLarge, db.extractAll(rows, .{ .max_recording_bytes = 89 }, &long, &problem));
+    try testing.expect(std.mem.startsWith(u8, problem.message(), "row 9: recording capture passes 89 bytes"));
 
     var large = MemorySink{ .allocator = allocator };
     try testing.expectError(error.TotalTooLarge, db.extractAll("SELECT seq % 3 AS trace, seq FROM (" ++ rows ++ ") ORDER BY 1", .{ .max_total_bytes = 50 }, &large, &problem));
@@ -2500,26 +2076,25 @@ test "recording, total, count and column limits stop extraction" {
     try testing.expectError(error.ResultTooLarge, db.extractAll("SELECT hex(zeroblob(600)) AS big", .{ .max_recording_bytes = 1000 }, &value, &problem));
 }
 
-test "a recording begins with its database's account of it" {
+test "the first line of a recording is its database's account of it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var out: std.ArrayList(u8) = .empty;
 
     try appendHeader(&out, allocator, .{ .records = 676, .lost = 0, .ended = 1 }, &.{ .{ .key = "detail", .value = "debug" }, .{ .key = "payloads", .value = "full" } });
-    try testing.expectEqualStrings("\xa1\x69recording\xa5\x67version\x01\x67records\x19\x02\xa4\x64lost\x00\x65ended\x01\x64meta\xa2\x66detail\x65debug\x68payloads\x64full", out.items);
-    try testing.expectEqualStrings("{\"recording\": {\"version\": 1, \"records\": 676, \"lost\": 0, \"ended\": 1, \"meta\": {\"detail\": \"debug\", \"payloads\": \"full\"}}}\n", try asText(allocator, out.items));
-    try testing.expect(std.mem.startsWith(u8, out.items, header_start));
+    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":676,\"lost\":0,\"ended\":1,\"meta\":{\"detail\":\"debug\",\"payloads\":\"full\"}}}\n", out.items);
 
     // An `--integrity` query that gave no `records`, and a database without
     // `trace_meta`.
     out.clearRetainingCapacity();
     try appendHeader(&out, allocator, .{ .records = null, .lost = 3, .ended = 0 }, &.{});
-    try testing.expectEqualStrings("\xa1\x69recording\xa5\x67version\x01\x67records\xf6\x64lost\x03\x65ended\x00\x64meta\xa0", out.items);
-    // Counts past each width of head, and text that JSON would escape.
+    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":null,\"lost\":3,\"ended\":0,\"meta\":{}}}\n", out.items);
+    // Counts to the end of 64 bits, and text that JSON escapes: the header stays one line.
     out.clearRetainingCapacity();
-    try appendHeader(&out, allocator, .{ .records = 4294967296, .lost = 70000, .ended = 1 }, &.{.{ .key = "a\"b", .value = "caf\xc3\xa9\n" }});
-    try testing.expectEqualStrings("\xa1\x69recording\xa5\x67version\x01\x67records\x1b\x00\x00\x00\x01\x00\x00\x00\x00\x64lost\x1a\x00\x01\x11\x70\x65ended\x01\x64meta\xa1\x63a\"b\x66caf\xc3\xa9\n", out.items);
+    try appendHeader(&out, allocator, .{ .records = std.math.maxInt(u64), .lost = 70000, .ended = 1 }, &.{.{ .key = "a\"b", .value = "caf\xc3\xa9\n" }});
+    try testing.expectEqualStrings("{\"recording\":{\"version\":1,\"records\":18446744073709551615,\"lost\":70000,\"ended\":1,\"meta\":{\"a\\\"b\":\"caf\xc3\xa9\\n\"}}}\n", out.items);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\n"));
 }
 
 test "what a recording lacks is said in the words a trace target uses" {
@@ -2655,10 +2230,10 @@ test "every recording begins with the header, counted in its bytes and not in it
     var sink = MemorySink{ .allocator = allocator };
     const recordings = try db.extractFrom("SELECT run AS trace, seq FROM trace ORDER BY run, seq", .{ .label = "capture", .header = header }, .{}, &sink, &problem);
     try testing.expectEqual(@as(usize, 2), recordings.len);
-    const rows = [_][]const u8{ "{\"seq\": 1}\n{\"seq\": 2}\n{\"seq\": 3}\n", "{\"seq\": 4}\n{\"seq\": 5}\n" };
+    const rows = [_][]const u8{ "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n", "{\"seq\":4}\n{\"seq\":5}\n" };
     for (rows, recordings, sink.bodies.items, [_]u64{ 3, 2 }) |expected, recording, body, count| {
         try testing.expect(std.mem.startsWith(u8, body.items, header));
-        try testing.expectEqualStrings(expected, try asText(allocator, body.items[header.len..]));
+        try testing.expectEqualStrings(expected, body.items[header.len..]);
         try testing.expectEqual(count, recording.rows);
         try testing.expectEqual(@as(u64, body.items.len), recording.bytes);
         var digest: [Sha256.digest_length]u8 = undefined;
@@ -2676,7 +2251,7 @@ test "every recording begins with the header, counted in its bytes and not in it
     var long = MemorySink{ .allocator = allocator };
     try testing.expectError(error.HeaderTooLarge, db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = header }, .{ .max_recording_bytes = header.len - 1 }, &long, &problem));
     var fits = MemorySink{ .allocator = allocator };
-    try testing.expectError(error.RecordingTooLarge, db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = header }, .{ .max_recording_bytes = header.len + 5 }, &fits, &problem));
+    try testing.expectError(error.RecordingTooLarge, db.extractFrom("SELECT seq FROM trace", .{ .label = "capture", .header = header }, .{ .max_recording_bytes = header.len + 9 }, &fits, &problem));
 }
 
 /// The index each recording was opened at, for the tests.
@@ -2744,11 +2319,11 @@ test "the databases of one run are told apart by label, and their recordings by 
     try testing.expectError(error.TooManyRecordings, two.extractFrom(by_run, .{ .label = "two", .recordings = 3 }, .{ .max_recordings = 3 }, &full, &problem));
     try testing.expectEqual(@as(usize, 0), full.indexes.items.len);
 
-    // Each row is the map `{"seq": N}` in six bytes: thirty for the database.
+    // Each row is `{"seq":N}` and a newline: ten bytes, fifty for the database.
     var room = IndexSink{ .allocator = allocator };
-    _ = try two.extractFrom(by_run, .{ .label = "two", .bytes = 970 }, .{ .max_total_bytes = 1000 }, &room, &problem);
+    _ = try two.extractFrom(by_run, .{ .label = "two", .bytes = 950 }, .{ .max_total_bytes = 1000 }, &room, &problem);
     var crowded = IndexSink{ .allocator = allocator };
-    try testing.expectError(error.TotalTooLarge, two.extractFrom(by_run, .{ .label = "two", .bytes = 971 }, .{ .max_total_bytes = 1000 }, &crowded, &problem));
+    try testing.expectError(error.TotalTooLarge, two.extractFrom(by_run, .{ .label = "two", .bytes = 951 }, .{ .max_total_bytes = 1000 }, &crowded, &problem));
     try testing.expectEqualStrings("row 5: the result passes 1000 bytes, the most one run may extract", problem.message());
 }
 
