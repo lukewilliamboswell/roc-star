@@ -20,6 +20,41 @@ records under load, orders them by clock, and leaves out arguments. A recording
 made for checking alone hides what the same run cost. Record once, so that a
 rule that fails and a span that is slow point at the same row.
 
+== Words used here
+
+Use these words the same way in your platform's API, flags and documentation,
+so that a user who has checked a recording on one platform can read another's.
+
+[cols="1,4",options="header"]
+|===
+|Word |Meaning
+
+|Recording
+|Everything one run wrote: the database.
+
+|Record
+|One row of `trace`: something that happened, with its number.
+
+|Event
+|A record with no duration, and what a record becomes when a model reads it.
+An app adds events; `event` is the verb in an app-facing API.
+
+|Span
+|A `begin` record and its `end`: work that takes time and has a cost.
+
+|Trace
+|The table: one run's records in order.
+
+|Log
+|Text written for a person to read, such as `dbg` output and notices. A model
+never reads it. Keep the word for that, and do not call the trace a log:
+logging suggests text, severity levels and best effort, and the trace promises
+values, one order and no silent loss.
+
+|Spec runner
+|The platform's built-in harness that drives an app through scripted steps.
+|===
+
 == What a model needs from a recording
 
 [cols="1,4",options="header"]
@@ -211,6 +246,9 @@ enough.
 |`host_os` |The operating system, when the host's rules differ between systems.
 |`detail` |The detail level that was recorded.
 |`payloads` |`full`, `hashed` or `none`; see <<detail-and-payloads>>.
+|`full_buffer` |`wait` or `drop`: what the recorder did when its buffer was full.
+|`driver` |`live` for a run driven by its user, `spec` for one driven by the spec
+runner; see <<spec-runners>>.
 |===
 
 A query can put a `trace_meta` value on every row. A decoder uses it to refuse
@@ -225,8 +263,17 @@ FROM trace ORDER BY seq;
 ----
 
 The last record of a run is a `point` named `run.end` whose payload says how
-the run ended: `{"ending":"exit"}`, `{"ending":"interrupted"}`,
-`{"ending":"error"}` or `{"ending":"crash"}`, with any exit status beside it. A
+the run ended:
+
+[source,json]
+----
+{"ending":"exit","exit_code":0,"reason":"close_request"}
+----
+
+`ending` is `exit` for a run that stopped in the ordinary way, `interrupted`
+for one stopped from outside, `error` for one the host gave up on and `crash`
+for a crash the host caught. `exit_code` is the process's exit status when it
+is known, and `reason` is a word of your own for what brought the end about. A
 recording with no `run.end` was cut short. Document each ending you write, so
 that a model author can decide which endings their `finished` accepts.
 
@@ -356,6 +403,29 @@ Include a run that no test harness drives. A harness that steps the host
 itself, or answers effects for it, can make a rule hold for a reason that a
 live run does not share.
 
+[#spec-runners]
+== Record spec runs
+
+A spec runner is the best source of recordings: its runs are scripted, they
+repeat, and they reach the cancellations and failures that a person seldom
+does. Make every spec run a recording a model can check.
+
+* Record spec runs with payloads `full` and a full buffer that waits. Their
+  inputs are the spec's own.
+* Write `driver` as `spec` in `trace_meta`, and record each step the runner
+  takes as a `point` named `spec.step` whose payload names the step. A reader
+  can then see which records a step caused.
+* Drive the host through the path a live run takes. A runner that injects an
+  event and then pumps the host itself, or that answers an effect without the
+  host counting it as work in hand, is a second driver that your model of the
+  host does not have. The rules about waking and idling then hold for a reason
+  a live run does not share, or fail for one.
+* Where the runner must differ, such as virtual time, record the difference
+  as a record of its own, and give the machine an event for it.
+* Provide one command that runs the specs, records each and validates every
+  recording against the platform's machines, and run it in CI.
+* Keep at least one recording that no runner drove.
+
 == Conformance checklist
 
 . Every entrypoint call and every effect is recorded, with arguments and
@@ -375,6 +445,7 @@ live run does not share.
   host's own types.
 . Costs are on the same rows, or join to them by `seq`.
 . An app can add its own events.
+. Spec runs are recorded, say so in `driver`, and are validated by one command.
 
 == What to avoid
 
