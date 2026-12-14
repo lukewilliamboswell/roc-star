@@ -1104,11 +1104,16 @@ fn printHelp() void {
         \\  TARGET examples                    list declared examples
         \\  TARGET show INPUT                  render a decoded representative
         \\  TARGET replay INPUT [--detailed]    reproduce with optional logical trace
-        \\  TARGET validate SOURCE.sqlite (--query-file=FILE.sql | --query=SQL) [--query-timeout=SECONDS]
-        \\                                     check recordings in another program's SQLite database:
-        \\                                     each row the query returns is one JSON line of a recording,
-        \\                                     and a `trace` column separates several recordings; exit 1
-        \\                                     when a recording is rejected
+        \\  TARGET validate DATABASE.sqlite... (--query-file=FILE.sql | --query=SQL) [--integrity=SQL]
+        \\                                     check recordings in other programs' SQLite databases:
+        \\                                     each row the query returns is one row of a recording, and
+        \\                                     a `trace` column separates several recordings. Each
+        \\                                     database must say whether its recording is whole
+        \\                                     (trace_integrity, or --integrity=SQL). Names the goals each
+        \\                                     recording reached (--detailed: and missed); exit 1 when a
+        \\                                     recording is rejected, incomplete or unreadable
+        \\  TARGET validate --rows=SAVED.recording
+        \\                                     print a saved recording as text: its header, then its rows
         \\  TARGET measure INPUT               collect named allocation observations
         \\  TARGET retain INPUT --name NAME --output DIR  preserve original witness
         \\  TARGET minimize INPUT OUTPUT [OPTIONS] minimize within the campaign budget
@@ -1480,7 +1485,8 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     perf.configure(argc, argv);
     // `TARGET run --help` and the like: the commands share one help.
     const raw_command = argc.* >= 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "raw") or std.mem.startsWith(u8, std.mem.span(argv.*[1]), "__"));
-    if (!raw_command) for (2..@as(usize, @intCast(argc.*))) |i| {
+    // With no argument at all the range would run backwards.
+    if (!raw_command and argc.* > 2) for (2..@as(usize, @intCast(argc.*))) |i| {
         const arg = std.mem.span(argv.*[i]);
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             printHelp();

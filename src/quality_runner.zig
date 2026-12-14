@@ -97,6 +97,9 @@ const WorkerWire = struct {
 
 const PreparationWire = struct { format: []const u8, examples: []const Example, goals: []const []const u8 = &.{} };
 
+const goals_format = "roc-star-goals/1";
+const GoalsWire = struct { format: []const u8, goals: []const []const u8 };
+
 pub const BaselineExample = struct {
     name: []const u8,
     revision: []const u8,
@@ -1746,6 +1749,34 @@ fn prepareWorker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: A
     if (encoded.len > max_json_len) fail("prepared example inventory exceeds transport budget");
     atomicWrite(allocator, std.mem.span(argv[2]), encoded) catch |err| failError(err);
     std.c._exit(0);
+}
+
+fn goalsWorker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter) noreturn {
+    if (argc != 3) fail("invalid goal inventory protocol");
+    const goals: []const []const u8 = if (adapter.prepare_goals) |prepare| prepare(allocator) catch |err| failError(err) else &.{};
+    validateGoals(goals) catch |err| failError(err);
+    const encoded = json(allocator, GoalsWire{ .format = goals_format, .goals = goals }) catch |err| failError(err);
+    atomicWrite(allocator, std.mem.span(argv[2]), encoded) catch |err| failError(err);
+    std.c._exit(0);
+}
+
+/// The selected target's goals, in declaration order, read in a fresh
+/// supervised process, for a command that prepares no examples (`validate`).
+/// A worker's result names the goals its input reached and only counts the
+/// rest, and a worker that fails names none. `output_path` is scratch,
+/// removed before returning.
+pub fn declaredGoals(allocator: Allocator, executable: []const u8, output_path: []const u8, log_path: []const u8, timeout_ms: u64) ![]const []const u8 {
+    std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
+    const argv = [_][]const u8{ executable, "__quality-goals", output_path };
+    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    if (termination.timed_out) return error.GoalInventoryTimeout;
+    if (!termination.passed()) return error.GoalInventoryFailed;
+    const bytes = try readFile(allocator, output_path, max_json_len);
+    const wire = (try std.json.parseFromSlice(GoalsWire, allocator, bytes, .{ .allocate = .alloc_always })).value;
+    if (!std.mem.eql(u8, wire.format, goals_format)) return error.UnsupportedGoalInventoryFormat;
+    try validateGoals(wire.goals);
+    return wire.goals;
 }
 
 fn prepareSupervised(allocator: Allocator, executable: []const u8, report_dir: []const u8, log_path: []const u8, timeout_ms: u64) !PreparedInventory {
@@ -3745,6 +3776,7 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     const allocator = arena.allocator();
     if (commandIs(command, "__quality-worker")) worker(allocator, argc, argv, adapter);
     if (commandIs(command, "__quality-prepare")) prepareWorker(allocator, argc, argv, adapter);
+    if (commandIs(command, "__quality-goals")) goalsWorker(allocator, argc, argv, adapter);
     const executable = std.process.executablePathAlloc(io(), allocator) catch |err| failError(err);
     supervisor_executable = executable;
     current_target = target_name;
