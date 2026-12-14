@@ -1683,7 +1683,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
                 try args.appendSlice(a, options.fuzz_options[0..options.fuzz_option_count]);
             }
             if (member.recorded) {
-                try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'info','trace_target','A trace target: its declared recordings were checked. Its input is a recording of a run, so it is not fuzzed or profiled.')", .{member.id});
+                try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'info','trace_target','A trace target: a suite checks its declared recordings. Its input is a recording of a run, so it is not fuzzed or profiled.')", .{member.id});
             } else if (!instrumented) {
                 try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'caveat','fuzz_build_required','Declared examples and baseline only. Build with --fuzz to explore new inputs.')", .{member.id});
                 try database.run("UPDATE targets SET trust_level='caveat' WHERE target_id=?", .{member.id});
@@ -1739,6 +1739,10 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
         if (verdictExit(verdict)) |expected| if (code != expected) {
             return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "Worker sent verdict {d} and exited with status {d}", .{ verdict, code }), .reason = .verdict_exit_mismatch };
         };
+        // An inconclusive trace target says why in its report, whose line
+        // is the member's summary already: it declared no recording, or
+        // its recordings reached no required goal.
+        const summary = if (member.recorded and verdict == 1) null else stats.diagnostic;
         return .{ .status = switch (verdict) {
             0 => .verified,
             1 => .inconclusive,
@@ -1746,7 +1750,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             4 => .passed_bounded,
             5 => .improved,
             else => .@"error",
-        }, .summary = stats.diagnostic, .reason = .verdict };
+        }, .summary = summary, .reason = .verdict };
     }
     // Silence is not a pass from a worker whose kind concludes with a verdict.
     if (code == 0 and member.kind.sendsVerdict()) {

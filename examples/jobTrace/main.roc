@@ -20,6 +20,7 @@ import "recordings/truncated.recording" as truncated : List(U8)
 import "recordings/lost-record.recording" as lost_record : List(U8)
 import "recordings/errors-level.recording" as errors_level : List(U8)
 import "recordings/cut.recording" as cut : List(U8)
+import "recordings/row-removed.recording" as row_removed : List(U8)
 import "recordings/no-header.recording" as no_header : List(U8)
 
 ## What the host records of a job: it is requested, a worker starts it, it
@@ -196,6 +197,12 @@ expect Model.check_recording({ ..config, needs: [] }, errors_level).is_accepted(
 ## A file cut inside a row is not a recording, and nor are rows saved
 ## without what `validate` states ahead of them.
 expect Model.check_recording(config, cut) == Unreadable("row 9: not a whole row, so the file was cut or damaged after it was saved")
+
+## Nor is a file that lost a whole row after it was saved. This one is
+## `accepted` without the line that starts job 2. The machine would refuse
+## those rows as a run that completes a job it never started, which the app
+## did not do.
+expect Model.check_recording(config, row_removed) == Unreadable("the recording counts 9 rows and holds 8, so the file was cut or changed after it was saved")
 
 expect !Model.check_recording(config, no_header).is_accepted()
 

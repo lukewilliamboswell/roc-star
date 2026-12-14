@@ -1,2 +1,2 @@
-{"recording":{"version":1,"records":3,"lost":0,"ended":1,"meta":{"app":"jobs-demo","app_build":"0000000000000000","detail":"errors","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
+{"recording":{"version":1,"records":3,"lost":0,"ended":1,"rows":1,"meta":{"app":"jobs-demo","app_build":"0000000000000000","detail":"errors","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
 {"seq":3,"name":"run.end","id":null,"outcome":null}

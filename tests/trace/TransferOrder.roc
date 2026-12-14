@@ -145,45 +145,42 @@ TransferOrder := [].{
 	}
 
 	## The columns `queries/app_events.sql` selects. `value` is the JSON of
-	## what the app gave `Star.event!`, or empty.
-	Row : { seq : U64, lost : U64, scope : Str, phase : Str, name : Str, worker_seq : U64, value : Str, dropped : U64 }
+	## what the app gave `Star.event!`, and `dropped` is the host's count on
+	## an `app.gap` record.
+	Row : { seq : U64, scope : Str, phase : Str, name : Str, worker_seq : Try(U64, [Null]), value : Try(Str, [Null]), dropped : Try(U64, [Null]) }
 
-	## One member's rows as the app's events. A member that recorded no app
-	## event is not a recording of the app: no events would break no rule.
-	decode : List(U8) -> Try(List(Event), Str)
-	decode = |bytes| {
-		rows : List(Row)
-		rows = Model.json_lines(bytes)?
-		Model.in_sequence(rows, |row| row.seq)?
-		Model.none_lost(rows, |row| row.lost)?
-		kept = rows.keep_if(|row| row.scope == "app" or row.name == "app.gap")
-		in_app_order(kept)?
-		events = kept.map_try(
+	## One member's rows as the app's events.
+	decode : { meta : Dict(Str, Str), rows : List(Row) } -> Try(List(Event), Str)
+	decode = |{ meta: _, rows }| {
+		in_app_order(rows)?
+		rows.map_try(
 			|row| match (row.scope, row.phase, row.name) {
-				("host", _, _) => Ok(Gap(row.dropped))
-				(_, "begin", "$property") => Ok(InputBegin)
-				(_, "end", "$property") => Ok(InputEnd)
-				(_, "begin", "transfer") => Ok(TransferBegin)
-				(_, "end", "transfer") => Ok(TransferEnd)
-				(_, "point", "reserved") => Ok(Reserved(entry_of(row)?))
-				(_, "point", "committed") => Ok(Committed(entry_of(row)?))
-				(_, "point", "released") => Ok(Released(entry_of(row)?))
-				(_, "point", "closed") => Ok(Closed)
-				(_, phase, name) => Err("row ${row.seq.to_str()}: unknown app event ${phase} ${name}")
+				("host", "point", "app.gap") => match row.dropped {
+					Ok(dropped) => Ok(Gap(dropped))
+					Err(Null) => Err("record ${row.seq.to_str()}: the gap does not say how many events were dropped")
+				}
+				("app", "begin", "$property") => Ok(InputBegin)
+				("app", "end", "$property") => Ok(InputEnd)
+				("app", "begin", "transfer") => Ok(TransferBegin)
+				("app", "end", "transfer") => Ok(TransferEnd)
+				("app", "point", "reserved") => Ok(Reserved(entry_of(row)?))
+				("app", "point", "committed") => Ok(Committed(entry_of(row)?))
+				("app", "point", "released") => Ok(Released(entry_of(row)?))
+				("app", "point", "closed") => Ok(Closed)
+				(scope, phase, name) => Err("record ${row.seq.to_str()}: unknown ${scope} record ${phase} ${name}")
 			},
-		)?
-		if (events.is_empty()) Err("the member recorded no app event") else Ok(events)
+		)
 	}
 
 	## The value of a row's event, read into the app's own type.
 	entry_of : Row -> Try(Entry, Str)
-	entry_of = |row| {
-		if row.value.is_empty() {
-			return Err("row ${row.seq.to_str()}: the ${row.name} event has no value")
+	entry_of = |row| match row.value {
+		Err(Null) => Err("record ${row.seq.to_str()}: the ${row.name} event has no value")
+		Ok(value) => {
+			parsed : Try(Entry, [InvalidJson(Str)])
+			parsed = Json.parse(value)
+			parsed.map_err(|_| "record ${row.seq.to_str()}: the ${row.name} event's value is not a transfer's entry: ${value}")
 		}
-		parsed : Try(Entry, Str)
-		parsed = Model.json_text(row.value)
-		parsed.map_err(|problem| "row ${row.seq.to_str()}: the ${row.name} event's value is not a transfer's entry: ${problem}")
 	}
 
 	## The relay keeps the app's own order: within an input the app's numbers
@@ -196,13 +193,32 @@ TransferOrder := [].{
 				if row.phase == "begin" and row.name == "$property" {
 					$due = 1
 				}
-				if row.worker_seq != $due {
-					return Err("row ${row.seq.to_str()}: the app's event ${row.worker_seq.to_str()} is recorded where its event ${$due.to_str()} was due")
+				match row.worker_seq {
+					Ok(number) => if number != $due {
+						return Err("record ${row.seq.to_str()}: the app's event ${number.to_str()} is recorded where its event ${$due.to_str()} was due")
+					}
+					Err(Null) => {
+						return Err("record ${row.seq.to_str()}: the app's event has no number in the app's own order")
+					}
 				}
 				$due = $due + 1
 			}
 		}
 		Ok({})
+	}
+
+	## What a member's recording is checked with. The machine needs this
+	## version of the table's names; the `frames` level, the only one that
+	## holds an app's events; and the events' values as the JSON `entry_of`
+	## reads, which a recording made without payloads does not hold.
+	config : Model.TraceTarget(State, Event, Row)
+	config = {
+		name: "transfer-order",
+		machine,
+		needs: [("trace_version", ["roc-star-suite-trace/1"]), ("detail", ["frames"]), ("payloads", ["full"]), ("payload_encoding", ["json"])],
+		decode,
+		allows: refusal,
+		finished,
 	}
 }
 

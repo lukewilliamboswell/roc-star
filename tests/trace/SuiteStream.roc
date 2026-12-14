@@ -477,7 +477,7 @@ SuiteStream := [].{
 	}
 
 	## The machine a recording is checked against. A recording says which
-	## system made it.
+	## system made it, in its `host_os`.
 	recorded : Model.Machine(State, Event)
 	recorded = {
 		init,
@@ -492,9 +492,6 @@ SuiteStream := [].{
 	## The columns `queries/members.sql` selects.
 	Row : {
 		seq : U64,
-		lost : U64,
-		detail : Str,
-		system : Str,
 		scope : Str,
 		phase : Str,
 		name : Str,
@@ -519,47 +516,70 @@ SuiteStream := [].{
 	}
 
 	## One member's rows as events. The app's records and the gaps in them
-	## are left out, after the sequence check has seen them. A run recorded
-	## without its frames is refused: the rules would take the missing frames
-	## for frames a worker never sent.
-	decode : List(U8) -> Try(List(Event), Str)
-	decode = |bytes| {
-		rows : List(Row)
-		rows = Model.json_lines(bytes)?
-		Model.in_sequence(rows, |row| row.seq)?
-		Model.none_lost(rows, |row| row.lost)?
-		match rows.first() {
-			Ok(row) => if row.detail != "frames" {
-				return Err("the run recorded the ${row.detail} level, and this machine needs the frames level")
-			}
+	## are left out, after `unbroken` has seen them.
+	decode : { meta : Dict(Str, Str), rows : List(Row) } -> Try(List(Event), Str)
+	decode = |{ meta, rows }| {
+		system = match meta.get("host_os") {
+			Ok("windows") => Windows
+			Ok(_) => Posix
 			Err(_) => {
-				return Err("the recording is empty")
+				return Err("the recording does not say which system made it")
 			}
 		}
-		rows.keep_if(|row| row.scope == "host" and row.name != "app.gap").map_try(event_of)
+		unbroken(rows.map(|row| row.seq))?
+		rows.keep_if(|row| row.scope == "host" and row.name != "app.gap").map_try(|row| event_of(system, row))
 	}
 
-	event_of : Row -> Try(Event, Str)
-	event_of = |row| {
-		unknown = |what, value| Err("row ${row.seq.to_str()}: unknown ${what} ${value}")
+	## A member's records are one unbroken run of sequence numbers, because
+	## the supervisor runs one member at a time. The recording says that the
+	## run lost no record, which is about the database. This is about the
+	## query: a record made during the member that the supervisor did not
+	## mark as the member's is in the database and not among these rows, and
+	## it could be the frame that breaks a rule.
+	unbroken : List(U64) -> Try({}, Str)
+	unbroken = |numbers| {
+		var $last = 0
+		for number in numbers {
+			if $last != 0 and number != $last + 1 {
+				return Err("record ${number.to_str()} follows record ${$last.to_str()}: a record between them is not this member's, and a member's records are one unbroken run")
+			}
+			$last = number
+		}
+		Ok({})
+	}
+
+	## What a member's recording is checked with. The machine needs:
+	##
+	## - this version of the table's names and payload keys;
+	## - the `frames` level, because its rules are about frames: at the
+	##   `members` level it would take the missing frames for frames a
+	##   worker never sent;
+	## - the facts of each frame, which `decode` reads from the payload;
+	## - the system that made the recording, one of the three the host is
+	##   built for, because the two kinds of system drain a stopped worker
+	##   differently.
+	config : Model.TraceTarget(State, Event, Row)
+	config = {
+		name: "suite-member-stream",
+		machine: recorded,
+		needs: [("trace_version", ["roc-star-suite-trace/1"]), ("detail", ["frames"]), ("frame_bodies", ["facts"]), ("host_os", ["windows", "linux", "macos"])],
+		decode,
+		allows: refusal,
+		finished,
+	}
+
+	event_of : System, Row -> Try(Event, Str)
+	event_of = |system, row| {
+		unknown = |what, value| Err("record ${row.seq.to_str()}: unknown ${what} ${value}")
 		match (row.phase, row.name) {
-			("begin", "member") => {
-				system = match row.system {
-					"windows" => Windows
-					"posix" => Posix
-					other => {
-						return unknown("system", other)
-					}
-				}
-				match row.kind {
-					"solve" => Ok(MemberBegin({ kind: Solve, system }))
-					"model_explore" => Ok(MemberBegin({ kind: Explore, system }))
-					"fuzz" => Ok(MemberBegin({ kind: Fuzz, system }))
-					"profile" => Ok(MemberBegin({ kind: Profile, system }))
-					"bench_workload" | "bench_scenario" => Ok(MemberBegin({ kind: Bench, system }))
-					"model_mutants" | "fuzz_mutants" => Ok(MemberBegin({ kind: Mutants, system }))
-					other => unknown("member kind", other)
-				}
+			("begin", "member") => match row.kind {
+				"solve" => Ok(MemberBegin({ kind: Solve, system }))
+				"model_explore" => Ok(MemberBegin({ kind: Explore, system }))
+				"fuzz" => Ok(MemberBegin({ kind: Fuzz, system }))
+				"profile" => Ok(MemberBegin({ kind: Profile, system }))
+				"bench_workload" | "bench_scenario" => Ok(MemberBegin({ kind: Bench, system }))
+				"model_mutants" | "fuzz_mutants" => Ok(MemberBegin({ kind: Mutants, system }))
+				other => unknown("member kind", other)
 			}
 			("begin", "worker") => match row.role {
 				"member" => Ok(WorkerBegin(ForMember))
@@ -633,9 +653,10 @@ SuiteStream := [].{
 
 ## A list of digests held as JSON text in one column.
 digests : SuiteStream.Row, Str -> Try(List(Str), Str)
-digests = |row, text| match Model.json_text(text) {
-	Ok(list) => Ok(list)
-	Err(problem) => Err("row ${row.seq.to_str()}: ${problem}")
+digests = |row, text| {
+	parsed : Try(List(Str), [InvalidJson(Str)])
+	parsed = Json.parse(text)
+	parsed.map_err(|_| "record ${row.seq.to_str()}: not a list of digests: ${text}")
 }
 
 candidates : SuiteStream.System, List(SuiteStream.Defect), U64, SuiteStream.State -> List(SuiteStream.Event)
@@ -727,3 +748,6 @@ expect Model.check(SuiteStream.world({ ..careful, defects: [LinksUnsentWitness] 
 # What the nesting alone refuses, with its reason.
 expect SuiteStream.refusal(SuiteStream.init, WorkerBegin(ForMember)) == Err("no member is open")
 expect SuiteStream.refusal(SuiteStream.step(SuiteStream.init, MemberBegin({ kind: Solve, system: Posix })), FrameBegin(Plain)) == Err("no worker is open")
+
+expect SuiteStream.unbroken([41, 42, 43]) == Ok({})
+expect SuiteStream.unbroken([41, 42, 44]) == Err("record 44 follows record 42: a record between them is not this member's, and a member's records are one unbroken run")

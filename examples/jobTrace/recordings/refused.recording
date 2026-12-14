@@ -1,4 +1,4 @@
-{"recording":{"version":1,"records":5,"lost":0,"ended":1,"meta":{"app":"jobs-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
+{"recording":{"version":1,"records":5,"lost":0,"ended":1,"rows":5,"meta":{"app":"jobs-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
 {"seq":1,"name":"job.requested","id":1,"outcome":null}
 {"seq":2,"name":"job.started","id":1,"outcome":null}
 {"seq":3,"name":"job.delivered","id":1,"outcome":null}

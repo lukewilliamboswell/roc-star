@@ -917,6 +917,24 @@ pub fn setSelectorNeeded(needed: bool) void {
     selector_needed = needed;
 }
 
+/// Whether the target's input is a recording of a run (`Model.trace_target`).
+/// Its declared recordings are then all that `check` and a suite run.
+var recorded_input = false;
+
+pub fn setRecordedInput(recorded: bool) void {
+    recorded_input = recorded;
+}
+
+/// What a trace target with no declared recording is told.
+const no_recording_message = "the trace target declares no recording, so nothing was checked; declare one in `examples`, or check a database with `validate`";
+
+/// A trace target is never fuzzed, so with no declared recording this
+/// command ran no input at all. That is no evidence, and it is not reported
+/// as a pass.
+fn checkedNothing(report: Report) bool {
+    return recorded_input and report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
+}
+
 /// Budgets and worst-case search options (src/perf/search.zig), forwarded to
 /// every supervised child like the target selector.
 pub fn setPerformanceArguments(arguments: []const []const u8) void {
@@ -2172,6 +2190,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
     try message.print(allocator, "{s}: {s}; baseline {s}; examples {d}; exploration {s} (attempted {d}, accepted {d}, rejected {d})", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
     if (report.goals.declared != 0) try message.print(allocator, "; {s} {d} of {d} goals", .{ if (commandIs(report.goals.status, "not_graded")) "this input reached" else "reached", report.goals.reached, report.goals.declared });
     try message.append(allocator, '\n');
+    if (recorded_input and report.examples.len == 0 and commandIs(report.outcome, "inconclusive")) try message.print(allocator, "Inconclusive: {s}\n", .{no_recording_message});
     for (diag.examples) |ex| {
         if (ex.shown_mismatch) |drift| {
             if (drift.show_failed) {
@@ -2939,7 +2958,9 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         const changed = report.baseline_comparison.changed_examples;
         doc.p(": {d} example{s} need{s} acceptance: the accepted ceilings describe another input or other regions", .{ changed.len, if (changed.len == 1) "" else "s", if (changed.len == 1) "s" else "" });
     } else if (commandIs(report.outcome, "inconclusive")) {
-        if (exploring and report.exploration.accepted == 0) {
+        if (recorded_input and report.examples.len == 0) {
+            doc.p(": {s}", .{no_recording_message});
+        } else if (exploring and report.exploration.accepted == 0) {
             doc.raw(": exploration kept no input, so nothing was tested");
         } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
     } else if (report.error_message) |message| {
@@ -3131,7 +3152,9 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         limits += 1;
     }
     if (commandIs(report.command, "check") and !commandIs(report.outcome, "infrastructure_error")) {
-        doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
+        if (recorded_input) {
+            doc.p("- check runs only the declared recordings; `{s}` checks the recordings a query makes from a database\n", .{agentCommand(allocator, target, &.{ "validate", "DB", "--query-file=QUERY.sql", agent.flag })});
+        } else doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
         limits += 1;
     }
     if (commandIs(report.baseline_status, "unbaselined")) {
@@ -3139,7 +3162,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         limits += 1;
     }
     if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error")) {
-        doc.raw("- the target declares no examples\n");
+        doc.raw(if (recorded_input) "- the target declares no recording\n" else "- the target declares no examples\n");
         limits += 1;
     }
     if (high_reject) {
@@ -3325,6 +3348,10 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         report.exploration = try exploration(allocator, executable, report_dir, log_path, options, examples, tally, adapter, &report_diag.exploration);
         report.goals = try tally.report(allocator, goals_required);
         if (!commandIs(report.exploration.status, "passed")) report.outcome = if (commandIs(report.exploration.status, "inconclusive")) "inconclusive" else "finding";
+    }
+    if (checkedNothing(report)) {
+        report.outcome = "inconclusive";
+        report.error_message = no_recording_message;
     }
     // No rule broke, and the campaign did not exercise what the target says a
     // campaign must. That is missing evidence, never a finding.
@@ -4248,4 +4275,20 @@ test "formatAgentReport renders decode_failed, drift, breadcrumbs, 3-way rejects
     try std.testing.expect(std.mem.indexOf(u8, md, "possible typo for `parsed`: observed unmatched mark/region `parse`") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "coverage plateau: no new edges/features after 200 ms of 1000 ms elapsed") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "always` rule #4 rejected 48 of 60") != null);
+}
+
+test "a trace target that declares no recording has checked nothing" {
+    const checked = Report{ .target = "t", .host_target = "h", .profile = "p", .command = "check", .outcome = "passed", .baseline_path = "b" };
+    // A fuzz target with no example is not told this: `run` explores for it.
+    try std.testing.expect(!checkedNothing(checked));
+    recorded_input = true;
+    defer recorded_input = false;
+    try std.testing.expect(checkedNothing(checked));
+    // A recording given on the command line is an input that ran.
+    var replayed = checked;
+    replayed.command = "replay";
+    try std.testing.expect(!checkedNothing(replayed));
+    var failed = checked;
+    failed.outcome = "finding";
+    try std.testing.expect(!checkedNothing(failed));
 }

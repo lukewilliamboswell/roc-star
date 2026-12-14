@@ -1,0 +1,16 @@
+{"recording":{"version":1,"records":122,"lost":0,"ended":1,"rows":15,"meta":{"app":"qualitySuite.exe","app_build":"fe0975d1fd47dbb938ae953b3b9afdeea5a06c40a9a5e2bd979c4bb4299cbbab","app_event_limit":"1024","app_full_buffer":"drop","app_inputs":"examples,findings","app_order":"relayed","app_value_limit":"4096","app_values_limit":"262144","detail":"frames","driver":"spec","frame_bodies":"facts","full_buffer":"wait","host_build":"unreleased+windows-x86_64-gnu+zig0.17.1+fast","host_os":"windows","payload_encoding":"json","payloads":"full","trace_version":"roc-star-suite-trace/1"}}}
+{"seq":1,"phase":"begin","name":"suite","members":6,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":2,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":34,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"verdict"}
+{"seq":35,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":67,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"verdict"}
+{"seq":68,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":87,"phase":"end","name":"member","members":0,"status":"finding","ending":"","exit_code":0,"reason":"verdict"}
+{"seq":88,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":100,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"exit_code"}
+{"seq":101,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":113,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit_code":0,"reason":"exit_code"}
+{"seq":114,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit_code":0,"reason":""}
+{"seq":120,"phase":"end","name":"member","members":0,"status":"error","ending":"","exit_code":0,"reason":"signaled"}
+{"seq":121,"phase":"end","name":"suite","members":0,"status":"error","ending":"","exit_code":2,"reason":""}
+{"seq":122,"phase":"point","name":"run.end","members":0,"status":"","ending":"exit","exit_code":2,"reason":"error"}

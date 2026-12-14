@@ -3,7 +3,8 @@
 ## it, so the form can change without a suite changing.
 ##
 ## A recording is lines of JSON. The first line is the header,
-## `{"recording":{"version":1,"records":N or null,"lost":N,"ended":0 or 1,"meta":{"key":"text"}}}`.
+## `{"recording":{"version":1,"records":N or null,"lost":N,"ended":0 or 1,"rows":N,"meta":{"key":"text"}}}`.
+## `rows` is the number of lines that follow it.
 ## Each line after it is one row: an object from the name of each column the
 ## query selected to its value, a number without a fraction or an exponent
 ## for INTEGER, a number with one for REAL, a string for TEXT, an array of
@@ -264,12 +265,14 @@ Recording := [].{
 	a.Readable : where [a.parser_for : Format -> (State -> Try({ value : a, rest : State }, Problem))]
 
 	## What a recording states of itself, and where its rows begin. `rows`
-	## is the number of rows that follow, which a header need not give.
-	Stated : { version : U64, records : Try(U64, [Null]), lost : U64, ended : U64, meta : Dict(Str, Str), rows : Try(U64, [Missing]), rows_at : U64 }
+	## is the number of rows that follow.
+	Stated : { version : U64, records : Try(U64, [Null]), lost : U64, ended : U64, meta : Dict(Str, Str), rows : U64, rows_at : U64 }
 
 	## Read the header, the first line. Keys it does not know are skipped,
-	## so a later header can say more.
-	stated : List(U8) -> Try(Stated, [NoHeader])
+	## so a later header can say more. `NoRowCount` is a header that states
+	## everything but the number of its rows, as `TARGET validate` wrote
+	## one before it counted them.
+	stated : List(U8) -> Try(Stated, [NoHeader, NoRowCount])
 	stated = |bytes| {
 		end = line_end(bytes, 0)
 		text = Str.from_utf8(bytes.sublist({ start: 0, len: end })).map_err(|_| NoHeader)?
@@ -277,18 +280,16 @@ Recording := [].{
 		header = Json.parse(text)
 		counted : Try({ recording : { rows : U64 } }, [InvalidJson(Str)])
 		counted = Json.parse(text)
-		match header {
-			Err(_) => Err(NoHeader)
-			Ok({ recording }) => Ok({
+		match (header, counted) {
+			(Err(_), _) => Err(NoHeader)
+			(Ok(_), Err(_)) => Err(NoRowCount)
+			(Ok({ recording }), Ok(count)) => Ok({
 				version: recording.version,
 				records: recording.records,
 				lost: recording.lost,
 				ended: recording.ended,
 				meta: recording.meta,
-				rows: match counted {
-					Ok(count) => Ok(count.recording.rows)
-					Err(_) => Err(Missing)
-				},
+				rows: count.recording.rows,
 				rows_at: if (end < bytes.len()) end + 1 else end,
 			})
 		}

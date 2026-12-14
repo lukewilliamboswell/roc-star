@@ -57,7 +57,7 @@ config = {
 ## to write one.
 saved : { lost : U64, ended : U64, detail : Str }, List(Str) -> List(U8)
 saved = |{ lost, ended, detail }, ops| {
-	var $lines = ["{\"recording\":{\"version\":1,\"records\":${ops.len().to_str()},\"lost\":${lost.to_str()},\"ended\":${ended.to_str()},\"meta\":{\"detail\":\"${detail}\"}}}\n"]
+	var $lines = ["{\"recording\":{\"version\":1,\"records\":${ops.len().to_str()},\"lost\":${lost.to_str()},\"ended\":${ended.to_str()},\"rows\":${ops.len().to_str()},\"meta\":{\"detail\":\"${detail}\"}}}\n"]
 	for op in ops {
 		$lines = $lines.append("{\"seq\":${$lines.len().to_str()},\"op\":\"${op}\"}\n")
 	}

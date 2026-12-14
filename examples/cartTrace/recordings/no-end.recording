@@ -1,4 +1,4 @@
-{"recording":{"version":1,"records":21,"lost":0,"ended":0,"meta":{"app":"cart-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
+{"recording":{"version":1,"records":21,"lost":0,"ended":0,"rows":9,"meta":{"app":"cart-demo","app_build":"0000000000000000","detail":"default","host_build":"0.0.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
 {"seq":2,"payload":"{\"Add\":{\"item\":\"cup\",\"cents\":500}}"}
 {"seq":3,"payload":"{\"Add\":{\"item\":\"tea\",\"cents\":300}}"}
 {"seq":4,"payload":"{\"Add\":{\"item\":\"pot\",\"cents\":900}}"}

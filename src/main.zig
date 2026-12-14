@@ -1495,6 +1495,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     const argument = std.fmt.bufPrint(&target_argument, "--target={s}", .{name.asSlice()}) catch selectionError("fuzz target name is too long");
     quality.setTargetArgument(argument);
     quality.setSelectorNeeded(count > 1);
+    quality.setRecordedInput(isTrace(selected_target));
     if (setenv("ROC_STAR_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
 }
 

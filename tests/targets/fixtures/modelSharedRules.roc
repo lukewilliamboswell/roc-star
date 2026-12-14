@@ -47,7 +47,7 @@ checks = {
 ## A recording of this many steps, as `TARGET validate` saves one.
 recording_of : U64 -> List(U8)
 recording_of = |count| {
-	var $lines = ["{\"recording\":{\"version\":1,\"records\":${count.to_str()},\"lost\":0,\"ended\":1,\"meta\":{}}}\n"]
+	var $lines = ["{\"recording\":{\"version\":1,\"records\":${count.to_str()},\"lost\":0,\"ended\":1,\"rows\":${count.to_str()},\"meta\":{}}}\n"]
 	while $lines.len() <= count {
 		$lines = $lines.append("{\"seq\":${$lines.len().to_str()}}\n")
 	}
