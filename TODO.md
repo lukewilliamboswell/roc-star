@@ -11,8 +11,10 @@ Remove this file before the branch merges.
 
 ## Not yet verified
 
-None of this ran, because `blueprint` does not run on the Windows machine the
-work was done on. Run it on Linux or macOS before merging.
+None of this ran. The work was done on Windows, and `Blueprint.roc` declares
+only Linux and macOS systems, so `blueprint run` stops there with "target
+x86_64-windows is not declared by the project". Run it on Linux or macOS
+before merging.
 
 - [ ] `blueprint run check`, including the docs build and the API audit. Both
       chapters and the edits to `campaigns.adoc` and `quality.adoc` have never
