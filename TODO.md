@@ -76,7 +76,28 @@ work was done on. Run it on Linux or macOS before merging.
       header touches each of them and their seeds in `tests/targets.json`.
 - [ ] `Model.map_rows` numbers rows in the list it is given, which is wrong
       after a decoder filters rows.
-- [ ] `needs` cannot say that a key must be present with any value.
+- [ ] `needs` cannot say that a key must be present with any value, or "at
+      least this version", and it is per machine: a rule that needs payloads
+      in a machine that otherwise does not passes unchecked on a run that
+      kept none.
+- [ ] An incomplete recording is not checked at all. When only the end is
+      missing and nothing was lost, a broken `always` rule in the prefix is
+      still a finding; the suites on roc-native-windows used that to say what
+      a killed run was doing. Keep the verdict `incomplete` and report it.
+- [ ] `show` prints an accepted recording's goals and not its final state, so
+      pinning a whole `Accepted` verdict means finding the state by hand.
+- [ ] Pinning is manual: run `validate` with a fresh report directory and copy
+      the saved file out. A suite that imports a recording it does not have
+      yet cannot be built to make it. A `--save-as=FILE`, or a command that
+      saves a suite's examples again, would cover both. Each pin also carries
+      `app_build`, so a rebuild changes every file's first line.
+- [ ] `check` is `inconclusive` while any goal is reached by no example, and
+      nothing says a goal is expected from the search only, so a host suite
+      whose recordings miss one goal cannot gate CI with `check`.
+- [ ] `report.json` is what roc-native-windows' command reads
+      (`recordings[].verdict`, `rows`, `path`, `messages`, `goals.inventory`).
+      Document it and say what is stable. Exit status 1 covers rejected,
+      incomplete and unreadable alike.
 - [ ] `validate` prints `1 rows`.
 - [ ] A recording's integrity is the database's own account. A recorder that
       miscounts, an `--integrity` query that states it by hand, and a saved
