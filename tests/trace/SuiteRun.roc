@@ -1,0 +1,159 @@
+import star.Model
+
+## A whole suite run as the supervisor records it: the suite begins, each
+## member is graded in turn, the suite ends with an exit status, and the
+## run's last record repeats it.
+SuiteRun := [].{
+
+	Status : [Verified, PassedBounded, Improved, Inconclusive, Finding, Failed]
+
+	## `Interrupted` is exit status 130, which the suite takes when it is
+	## interrupted whatever its members got.
+	Event : [
+		SuiteBegin(U64),
+		MemberGraded(Status),
+		SuiteEnd(U64),
+		RunEnd({ ending : [Exit, Interrupted, Error], exit : U64 }),
+	]
+
+	## `worst` is the highest exit status any graded member asks for.
+	State : { place : [Before, Running, Ended, Closed], members : U64, graded : U64, worst : U64, exit : U64 }
+
+	init : State
+	init = { place: Before, members: 0, graded: 0, worst: 0, exit: 0 }
+
+	exit_of : Status -> U64
+	exit_of = |status| match status {
+		Verified | PassedBounded | Improved => 0
+		Inconclusive | Finding => 1
+		Failed => 2
+	}
+
+	refusal : State, Event -> Try({}, Str)
+	refusal = |state, event| match (state.place, event) {
+		(Before, SuiteBegin(_)) => Ok({})
+		(Before, _) => Err("the suite has not begun")
+		(Running, MemberGraded(_)) => if (state.graded < state.members) Ok({}) else Err("every member the suite declared is graded")
+		(Running, SuiteEnd(_)) => Ok({})
+		# A supervisor that fails says so in the run's last record and ends no suite.
+		(Running, RunEnd({ ending: Error, exit: _ })) => Ok({})
+		(Running, _) => Err("the suite is running")
+		(Ended, RunEnd(_)) => Ok({})
+		(Ended, _) => Err("the suite has ended")
+		(Closed, _) => Err("the run has ended")
+	}
+
+	step : State, Event -> State
+	step = |state, event| match event {
+		SuiteBegin(members) => { ..state, place: Running, members }
+		MemberGraded(status) => { ..state, graded: state.graded + 1, worst: state.worst.max(exit_of(status)) }
+		SuiteEnd(exit) => { ..state, place: Ended, exit }
+		RunEnd(_) => { ..state, place: Closed }
+	}
+
+	finished : State -> Bool
+	finished = |state| state.place == Closed
+
+	rules : List(Model.Rule(State, Event, Bool))
+	rules = [
+		Model.step_always(
+			"a suite exits with its worst member's status, or with 130 when interrupted",
+			|{ before, event, after: _ }| match event {
+				SuiteEnd(exit) => exit == 130 or exit == before.worst
+				_ => Bool.True
+			},
+		),
+		Model.step_always(
+			"a suite that was not interrupted graded every member",
+			|{ before, event, after: _ }| match event {
+				SuiteEnd(exit) => exit == 130 or before.graded == before.members
+				_ => Bool.True
+			},
+		),
+		Model.step_always(
+			"the run's last record repeats the suite's exit status",
+			|{ before, event, after: _ }| match event {
+				RunEnd({ ending: Exit, exit }) => before.place == Ended and exit == before.exit and exit != 130
+				RunEnd({ ending: Interrupted, exit }) => before.place == Ended and exit == before.exit and exit == 130
+				_ => Bool.True
+			},
+		),
+		Model.step_always(
+			"the supervisor does not fail",
+			|{ before: _, event, after: _ }| match event {
+				RunEnd({ ending: Error, exit: _ }) => Bool.False
+				_ => Bool.True
+			},
+		),
+		Model.step_sometimes("every member passes", |{ before, event, after: _ }| event == SuiteEnd(0) and before.graded == before.members and before.members > 0),
+		Model.step_sometimes("a member's finding or error fails the suite", |{ before: _, event, after: _ }| event == SuiteEnd(1) or event == SuiteEnd(2)),
+		Model.step_sometimes("a suite is interrupted before its last member", |{ before, event, after: _ }| event == SuiteEnd(130) and before.graded < before.members),
+	]
+
+	## A small world: two members, any grades, an interrupt at any moment.
+	machine : Model.Machine(State, Event)
+	machine = {
+		init,
+		enabled: |state| match state.place {
+			Before => [SuiteBegin(2)]
+			Running => {
+				grades = if (state.graded < state.members) [MemberGraded(Verified), MemberGraded(Finding), MemberGraded(Failed)] else [SuiteEnd(state.worst)]
+				grades.append(SuiteEnd(130))
+			}
+			Ended => [RunEnd({ ending: if (state.exit == 130) Interrupted else Exit, exit: state.exit })]
+			Closed => []
+		},
+		step,
+		rules,
+	}
+
+	## The columns `queries/run.sql` selects.
+	Row : { seq : U64, lost : U64, phase : Str, name : Str, members : U64, status : Str, ending : Str, exit : U64 }
+
+	## The query keeps only the suite's and the members' records, so the
+	## sequence check cannot be made on its rows: `lost` is the query's count
+	## of the records missing from the whole run.
+	decode : List(U8) -> Try(List(Event), Str)
+	decode = |bytes| {
+		rows : List(Row)
+		rows = Model.json_lines(bytes)?
+		Model.none_lost(rows, |row| row.lost)?
+		rows.keep_if(|row| row.phase != "begin" or row.name == "suite").map_try(
+			|row| match (row.phase, row.name) {
+				("begin", "suite") => Ok(SuiteBegin(row.members))
+				("end", "suite") => Ok(SuiteEnd(row.exit))
+				("end", "member") => match row.status {
+					"verified" => Ok(MemberGraded(Verified))
+					"passed_bounded" => Ok(MemberGraded(PassedBounded))
+					"improved" => Ok(MemberGraded(Improved))
+					"inconclusive" => Ok(MemberGraded(Inconclusive))
+					"finding" => Ok(MemberGraded(Finding))
+					"error" => Ok(MemberGraded(Failed))
+					other => Err("row ${row.seq.to_str()}: unknown status ${other}")
+				}
+				("point", "run.end") => match row.ending {
+					"exit" => Ok(RunEnd({ ending: Exit, exit: row.exit }))
+					"interrupted" => Ok(RunEnd({ ending: Interrupted, exit: row.exit }))
+					"error" => Ok(RunEnd({ ending: Error, exit: row.exit }))
+					other => Err("row ${row.seq.to_str()}: unknown ending ${other}")
+				}
+				(phase, name) => Err("row ${row.seq.to_str()}: unknown record ${phase} ${name}")
+			},
+		)
+	}
+}
+
+expect Model.check(SuiteRun.machine, { depth: 10 }) == { verdict: Holds(Exhausted), states: 28, depth: 5 }
+
+# A supervisor that reports success after a member failed.
+expect Model.check_trace(
+	SuiteRun.machine,
+	{ allows: SuiteRun.refusal, finished: SuiteRun.finished },
+	[SuiteBegin(1), MemberGraded(Failed), SuiteEnd(0), RunEnd({ ending: Exit, exit: 0 })],
+) == Violated({
+	rule: "a suite exits with its worst member's status, or with 130 when interrupted",
+	at: 2,
+	event: SuiteEnd(0),
+	before: { place: Running, members: 1, graded: 1, worst: 2, exit: 0 },
+	after: { place: Ended, members: 1, graded: 1, worst: 2, exit: 0 },
+})

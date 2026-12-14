@@ -16,6 +16,7 @@ const agent = @import("perf/agent.zig");
 const suite = @import("suite_command.zig");
 const suite_wire = @import("suite_wire.zig");
 const perf_capture = @import("perf/capture.zig");
+const trace_validate = @import("trace_validate.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -1070,6 +1071,9 @@ fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
     }
     @memcpy(buffer[0..len], name.asSlice());
     name.decref(&roc_host);
+    // `validate` reads another program's database, then supervises the same
+    // worker `replay` does; see src/trace_validate.zig.
+    if (argc.* >= 2 and std.mem.eql(u8, std.mem.span(argv.*[1]), "validate")) trace_validate.run(@intCast(argc.*), argv.*, buffer[0..len]);
     _ = quality.dispatch(@intCast(argc.*), argv.*, buffer[0..len], .{
         .prepare_examples = &prepareExamples,
         .prepare_goals = &prepareGoals,
@@ -1100,6 +1104,11 @@ fn printHelp() void {
         \\  TARGET examples                    list declared examples
         \\  TARGET show INPUT                  render a decoded representative
         \\  TARGET replay INPUT [--detailed]    reproduce with optional logical trace
+        \\  TARGET validate SOURCE.sqlite (--query-file=FILE.sql | --query=SQL) [--query-timeout=SECONDS]
+        \\                                     check recordings in another program's SQLite database:
+        \\                                     each row the query returns is one JSON line of a recording,
+        \\                                     and a `trace` column separates several recordings; exit 1
+        \\                                     when a recording is rejected
         \\  TARGET measure INPUT               collect named allocation observations
         \\  TARGET retain INPUT --name NAME --output DIR  preserve original witness
         \\  TARGET minimize INPUT OUTPUT [OPTIONS] minimize within the campaign budget
@@ -1149,8 +1158,9 @@ fn printHelp() void {
         \\  --allow-increase    accept: also raise allocation ceilings the observations exceed
         \\  --detailed          record bounded logical traces
         \\  --agent             print one compact Markdown report on stdout for a coding agent, for
-        \\                      check, accept, run, explore, replay, minimize, reduce-corpus, profile,
-        \\                      bench and cost (also ROC_STAR_AGENT=1); files and exit codes do not change
+        \\                      check, accept, run, explore, replay, validate, minimize, reduce-corpus,
+        \\                      profile, bench and cost (also ROC_STAR_AGENT=1); files and exit codes do
+        \\                      not change
         \\
     );
 }

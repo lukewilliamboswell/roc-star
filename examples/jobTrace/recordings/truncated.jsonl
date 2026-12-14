@@ -1,0 +1,7 @@
+{"seq":3,"name":"job.requested","id":1,"outcome":null,"lost":0}
+{"seq":5,"name":"job.started","id":1,"outcome":null,"lost":0}
+{"seq":6,"name":"job.requested","id":2,"outcome":null,"lost":0}
+{"seq":7,"name":"job.started","id":2,"outcome":null,"lost":0}
+{"seq":8,"name":"job.completed","id":1,"outcome":"ok","lost":0}
+{"seq":9,"name":"job.delivered","id":1,"outcome":null,"lost":0}
+{"seq":10,"name":"job.completed","id":2,"outcome":"error","lost":0}

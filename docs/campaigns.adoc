@@ -216,8 +216,8 @@ the same structure:
   `report.json`, and (when allocations fell below baseline) the `accept`
   command that tightens it.
 
-`accept`, `run`, `minimize`, `reduce-corpus`, and the performance commands
-`profile`, `bench`, and `cost` all accept `--agent`;
+`accept`, `run`, `validate`, `minimize`, `reduce-corpus`, and the performance
+commands `profile`, `bench`, and `cost` all accept `--agent`;
 xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate]
 shows a benchmark report. Commands that already emit structured data (`show`,
 `measure`, `examples`) ignore it.
@@ -250,6 +250,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET examples` |List declared example names, revisions, and input digests.
 |`TARGET show INPUT` |Display the decoded human-readable representative of a saved input.
 |`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace.
+|`TARGET validate SOURCE.sqlite --query-file=FILE.sql` |Check the recordings in another program's SQLite database against a trace target: run one read-only query, give each recording's rows to the target, save them, and print one verdict per recording; see xref:traces.adoc#check-recorded-runs[Check recorded runs against a model].
 |`TARGET measure INPUT` |Print one input's named allocation observations as JSON.
 |`TARGET retain INPUT --name NAME --output DIR` |Copy original witness bytes into `DIR` and print a `Fuzz.saved` source declaration.
 |`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing failure or cost witness within the campaign budget.
@@ -278,6 +279,9 @@ These flags apply before or alongside a subcommand on any target executable:
 |`--baseline=PATH` |Override `<declared-target-name>_baseline.json` in the working directory.
 |`--profile=NAME` |Select the named baseline profile (default: `default`).
 |`--detailed` |Capture bounded logical traces during `replay`.
+|`--query-file=FILE` |`validate` only: the file holding the one `SELECT` that returns a recording's rows in order.
+|`--query=SQL` |`validate` only: the same statement on the command line.
+|`--query-timeout=N` |`validate` only: deadline in seconds for reading the database; default `60`.
 |`--no-detect-leaks` |Disable the invocation-wide leak check.
 |`--allow-unreached-goals` |Report unreached declared goals without marking the campaign `inconclusive`.
 |`--allow-increase` |`accept` only: allow raising allocation ceilings that observations exceed, and list the increases.

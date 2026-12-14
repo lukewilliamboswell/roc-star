@@ -1,0 +1,15 @@
+{"seq":1,"lost":0,"phase":"begin","name":"suite","members":6,"status":"","ending":"","exit":0}
+{"seq":2,"lost":0,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit":0}
+{"seq":22,"lost":0,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit":0}
+{"seq":23,"lost":0,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit":0}
+{"seq":105,"lost":0,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit":0}
+{"seq":106,"lost":0,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit":0}
+{"seq":162,"lost":0,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit":0}
+{"seq":163,"lost":0,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit":0}
+{"seq":208,"lost":0,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit":0}
+{"seq":209,"lost":0,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit":0}
+{"seq":229,"lost":0,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit":0}
+{"seq":230,"lost":0,"phase":"begin","name":"member","members":0,"status":"","ending":"","exit":0}
+{"seq":246,"lost":0,"phase":"end","name":"member","members":0,"status":"verified","ending":"","exit":0}
+{"seq":247,"lost":0,"phase":"end","name":"suite","members":0,"status":"completed","ending":"","exit":0}
+{"seq":248,"lost":0,"phase":"point","name":"run.end","members":0,"status":"","ending":"exit","exit":0}

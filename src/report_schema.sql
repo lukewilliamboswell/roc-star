@@ -692,7 +692,46 @@ CREATE TABLE mutant_results (
     UNIQUE (target_id, name)
 );
 
+-- The run's recording: what the supervisor did and what each worker sent, in
+-- the order it happened. `seq` comes from one counter in the supervisor and
+-- is the only order; `ts_ns` is for cost. A missing `seq` is a lost record,
+-- and a run without a final `run.end` was cut short. Optional: a database
+-- written with ROC_STAR_TRACE=off has the tables and no rows.
+CREATE TABLE trace (
+    seq INTEGER PRIMARY KEY,
+    ts_ns INTEGER NOT NULL,
+    thread INTEGER NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('host', 'app')),
+    phase TEXT NOT NULL CHECK (phase IN ('begin', 'end', 'point')),
+    name TEXT NOT NULL,
+    -- On an end, the seq of its begin; otherwise the begin it happened inside.
+    span INTEGER,
+    payload TEXT CHECK (payload IS NULL OR json_valid(payload)),
+    target_id INTEGER REFERENCES targets(target_id)
+);
+
+CREATE TABLE trace_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 -- ================= ERGONOMIC SQL VIEWS =================
+
+-- One row per begin, with its end when the run reached it.
+CREATE VIEW v_trace_spans AS
+SELECT b.seq, e.seq AS end_seq, b.scope, b.name, b.target_id, b.span AS parent,
+       b.ts_ns AS start_ns, e.ts_ns - b.ts_ns AS duration_ns,
+       b.payload AS args, e.payload AS result
+FROM trace b
+LEFT JOIN trace e ON e.span = b.seq AND e.phase = 'end'
+WHERE b.phase = 'begin';
+
+-- Whether the recording is whole: `lost` counts the records whose numbers are
+-- unused, and `ended` is 1 when the run wrote its last record.
+CREATE VIEW v_trace_integrity AS
+SELECT count(*) AS records, coalesce(max(seq), 0) - count(*) AS lost,
+       coalesce(max(name = 'run.end'), 0) AS ended
+FROM trace;
 
 CREATE VIEW v_suite_overview AS
 SELECT t.target_id, t.seq_order, t.name, t.kind, t.module_hint, t.status, t.trust_level,
@@ -1328,3 +1367,5 @@ CREATE INDEX idx_model_trace_steps_target ON model_trace_steps(target_id, trace_
 CREATE INDEX idx_model_abstract_edges_target ON model_abstract_edges(target_id);
 CREATE INDEX idx_solve_claims_target ON solve_claims(target_id);
 CREATE INDEX idx_profile_inputs_target ON profile_inputs(target_id, source_kind);
+CREATE INDEX idx_trace_span ON trace(span);
+CREATE INDEX idx_trace_target ON trace(target_id, seq);

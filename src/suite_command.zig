@@ -11,6 +11,7 @@ const counters = @import("perf/counters.zig");
 const environment = @import("suite_environment.zig");
 const quality = @import("quality_runner.zig");
 const agent = @import("perf/agent.zig");
+const trace = @import("suite_trace.zig");
 
 const Allocator = std.mem.Allocator;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
@@ -88,6 +89,8 @@ const Status = enum {
 
 const Member = struct { id: i64, host_index: u64 = 0, name: []const u8, kind: Kind };
 var interrupted = false;
+/// The suite's recording. A probe and a report leave it off.
+var recording: trace.Recorder = .{};
 
 fn interrupt(_: std.c.SIG) callconv(.c) void {
     markInterrupted();
@@ -318,6 +321,15 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     }
     try database.exec("COMMIT");
 
+    recording.start(database, trace.Detail.fromEnvironment(), .{
+        .app = std.fs.path.basename(exe),
+        .app_build = try recordedText(a, database, "SELECT binary_sha256 FROM run_meta WHERE id=1"),
+        .platform_release = try recordedText(a, database, "SELECT platform_release FROM run_meta WHERE id=1"),
+    });
+    // A suite that stops on an error still ends its recording.
+    errdefer recording.finish(.{ .ending = "error" });
+    recording.suite = recording.begin(.host, "suite", null, .{ .members = members.items.len, .timeout_ms = options.timeout, .fuzz_seconds = std.fmt.parseInt(u32, options.seconds, 10) catch null, .instrumented = host.instrumented });
+
     installInterrupt();
     var server: ?std.process.Child = null;
     defer if (server) |*child| child.kill(io);
@@ -336,21 +348,18 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     var exit: u8 = 0;
     for (members.items) |member| {
         if (wasInterrupted()) break;
-        const target_start = profile.nowNs();
-        try database.run("UPDATE targets SET status='running',started_ms=?1 WHERE target_id=?2", .{ elapsed(started), member.id });
         if (!agent.enabled) profile.print("suite [{d}/{d}] {s} {s}\n", .{ member.id, members.items.len, member.kind.filterName(), member.name });
-        const result = runMember(a, exe, scratch, member, &database, options, target_start, host) catch |err|
-            Result{ .status = .@"error", .summary = @errorName(err) };
-        try database.run(
-            "UPDATE targets SET status=?1,duration_ms=?2,summary_line=coalesce(?3,summary_line,?1),trust_level=coalesce(trust_level,?4) WHERE target_id=?5",
-            .{ @tagName(result.status), elapsed(target_start), result.summary, if (result.status == .@"error") "degraded" else if (result.status == .passed_bounded) "caveat" else "full", member.id },
-        );
-        exit = @max(exit, result.status.exitCode());
+        const status = superviseMember(a, exe, scratch, member, &database, options, started, host) catch |err| {
+            recording.finish(.{ .ending = "error", .@"error" = @errorName(err) });
+            return err;
+        };
+        exit = @max(exit, status.exitCode());
     }
     if (wasInterrupted()) exit = 130;
-    try database.run("UPDATE run_meta SET status=?1,finished_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1", .{
-        if (exit == 0) "completed" else if (exit == 130) "interrupted" else if (exit == 2) "error" else "findings",
-    });
+    const run_status = if (exit == 0) "completed" else if (exit == 130) "interrupted" else if (exit == 2) "error" else "findings";
+    try database.run("UPDATE run_meta SET status=?1,finished_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1", .{run_status});
+    if (recording.suite) |suite| recording.end(.host, "suite", suite, .{ .status = run_status, .exit = exit });
+    recording.finish(.{ .ending = if (exit == 130) "interrupted" else "exit", .exit = exit, .lost = recording.lost });
     try finishDatabase(database);
     database.close();
     db_open = false;
@@ -404,7 +413,43 @@ fn finishDatabase(database: db.Database) !void {
     }
 }
 
-const Result = struct { status: Status, summary: ?[]const u8 = null };
+/// Which step of a member's grading chose its status, in the order
+/// `runMember` asks them.
+const Reason = enum { record_error, deadline, interrupted, model_crash, signaled, truncated_frame, no_exit_status, verdict, exit_code, mutants, host_error };
+
+const Result = struct { status: Status, summary: ?[]const u8 = null, reason: Reason = .mutants, failure: ?[]const u8 = null };
+
+fn recordedText(a: Allocator, database: db.Database, sql: [:0]const u8) !?[]const u8 {
+    const stmt = try database.prepare(sql);
+    defer stmt.finalize();
+    if (try stmt.step() != .row) return null;
+    const value = stmt.column(0);
+    return if (value == .text) try a.dupe(u8, value.text) else null;
+}
+
+/// Run one member and commit its grade. The `member` record opens when the
+/// target is marked running and closes in the transaction that stores its
+/// status, so a reader never sees a grade without the reason for it.
+fn superviseMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member, database: *db.Database, options: Options, started: u64, host: Host) !Status {
+    const target_start = profile.nowNs();
+    try database.run("UPDATE targets SET status='running',started_ms=?1 WHERE target_id=?2", .{ elapsed(started), member.id });
+    recording.target = member.id;
+    defer recording.target = null;
+    const span = recording.begin(.host, "member", recording.suite, .{ .name = member.name, .kind = @tagName(member.kind) });
+    recording.member = span;
+    defer recording.member = null;
+    const result = runMember(a, exe, scratch, member, database, options, target_start, host) catch |err|
+        Result{ .status = .@"error", .summary = @errorName(err), .reason = .host_error, .failure = @errorName(err) };
+    try database.exec("BEGIN");
+    errdefer database.exec("ROLLBACK") catch {};
+    try database.run(
+        "UPDATE targets SET status=?1,duration_ms=?2,summary_line=coalesce(?3,summary_line,?1),trust_level=coalesce(trust_level,?4) WHERE target_id=?5",
+        .{ @tagName(result.status), elapsed(target_start), result.summary, if (result.status == .@"error") "degraded" else if (result.status == .passed_bounded) "caveat" else "full", member.id },
+    );
+    recording.end(.host, "member", span, .{ .status = @tagName(result.status), .reason = @tagName(result.reason), .@"error" = result.failure });
+    try database.exec("COMMIT");
+    return result.status;
+}
 
 fn exited(bits: u32) bool {
     return if (native.windows) bits <= 255 else std.c.W.IFEXITED(bits);
@@ -426,8 +471,20 @@ const StreamStats = struct {
     diagnostic: ?[]const u8 = null,
     duration_ms: u64 = 0,
     record_error: ?[]const u8 = null,
+    /// Whether the supervisor saw the worker end, so `status_bits` is its status.
+    reaped: bool = false,
+    frames: u64 = 0,
+
+    /// Why the supervisor stopped the worker, as a value; `stopped` is the sentence.
+    fn stopReason(self: StreamStats) ?[]const u8 {
+        if (self.record_error != null) return "record_error";
+        if (self.timed_out) return "deadline";
+        return if (self.stopped != null) "interrupt" else null;
+    }
 };
 
+/// Run a worker to its end and record it: the `worker` record opens before
+/// the process is started and closes after it has been reaped or killed.
 fn spawnStreamWorker(
     a: Allocator,
     io: std.Io,
@@ -438,6 +495,40 @@ fn spawnStreamWorker(
     pgid_isolated: bool,
     ctx: anytype,
     comptime on_frame: fn (@TypeOf(ctx), wire.Tag, []const u8) anyerror!void,
+) !StreamStats {
+    // Only the member's own worker reports the app's events to the suite. A
+    // mutant's worker runs a changed app.
+    const member_worker = @TypeOf(ctx) == *IngestSink;
+    const worker = recording.begin(.host, "worker", recording.member, .{ .role = if (member_worker) "member" else "mutant", .deadline_ms = deadline_ms });
+    const stats = streamWorker(a, io, argv, log_path, started, deadline_ms, pgid_isolated, ctx, on_frame, worker, member_worker) catch |err| {
+        recording.end(.host, "worker", worker, .{ .@"error" = @errorName(err) });
+        return err;
+    };
+    const ended = trace.Exit.of(@bitCast(stats.status_bits));
+    recording.end(.host, "worker", worker, .{
+        .stop = stats.stopReason(),
+        // A worker the supervisor stopped on Windows is killed without being reaped.
+        .reaped = stats.reaped,
+        .exited = if (stats.reaped) @as(?bool, ended.exited) else null,
+        .code = if (stats.reaped) ended.code else null,
+        .truncated = stats.truncated_frame,
+        .frames = stats.frames,
+    });
+    return stats;
+}
+
+fn streamWorker(
+    a: Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    log_path: [:0]const u8,
+    started: u64,
+    deadline_ms: ?u64,
+    pgid_isolated: bool,
+    ctx: anytype,
+    comptime on_frame: fn (@TypeOf(ctx), wire.Tag, []const u8) anyerror!void,
+    worker: i64,
+    relay_app_events: bool,
 ) !StreamStats {
     const start_ns = profile.nowNs();
     const log_file = native.fopen(log_path.ptr, "w+b") orelse return error.CannotCreateSuiteWorkerLog;
@@ -478,6 +569,10 @@ fn spawnStreamWorker(
     var timed_out = false;
     var record_error: ?[]const u8 = null;
     var chunk: [64 * 1024]u8 = undefined;
+    var reaped = false;
+    var frames: u64 = 0;
+    var unread: ?u32 = null;
+    if (recording.frames()) _ = recording.point(.host, "worker.spawned", worker, .{ .pid = if (native.windows) native.GetProcessId(child.id.?) else @as(i64, child.id.?) });
 
     while (pipe_open or child.id != null) {
         if (child.id) |pid| {
@@ -489,6 +584,8 @@ fn spawnStreamWorker(
                         _ = native.GetExitCodeProcess(pid, &raw_code);
                         _ = try child.wait(io);
                         status_bits = @bitCast(raw_code);
+                        reaped = true;
+                        _ = recording.point(.host, "worker.exit", worker, trace.Exit.of(raw_code));
                     },
                     258 => {},
                     else => return error.CannotWaitForSuiteWorker,
@@ -497,6 +594,8 @@ fn spawnStreamWorker(
                 const waited = std.c.waitpid(pid, &status_bits, std.c.W.NOHANG);
                 if (waited == pid) {
                     child.id = null;
+                    reaped = true;
+                    _ = recording.point(.host, "worker.exit", worker, trace.Exit.of(@bitCast(status_bits)));
                     _ = std.c.kill(group, .KILL);
                 } else if (waited < 0 and std.posix.errno(waited) != .INTR) return error.CannotWaitForSuiteWorker;
             }
@@ -511,6 +610,10 @@ fn spawnStreamWorker(
                 }
             }
             if (stopped != null) {
+                // Windows stops reading here and the job kills the worker when
+                // this function returns; say how much telemetry is left behind.
+                if (native.windows) unread = native.pipeUnread(stream);
+                _ = recording.point(.host, "worker.stop", worker, .{ .reason = if (timed_out) "deadline" else "interrupt", .unread_bytes = unread });
                 if (native.windows) break;
                 _ = std.c.kill(group, .KILL);
             }
@@ -545,17 +648,30 @@ fn spawnStreamWorker(
         var consumed: usize = 0;
         while (pending.items.len - consumed >= wire.header_size) {
             const header = pending.items[consumed..][0..wire.header_size];
-            const tag = std.enums.fromInt(wire.Tag, std.mem.readInt(u32, header[0..4], .little)) orelse return error.InvalidTelemetryTag;
+            const tag_number = std.mem.readInt(u32, header[0..4], .little);
             const length = std.mem.readInt(u32, header[4..8], .little);
-            if (length > wire.max_payload) return error.TelemetryTooLarge;
+            const tag = std.enums.fromInt(wire.Tag, tag_number) orelse {
+                _ = recording.point(.host, "stream.invalid", worker, .{ .@"error" = "InvalidTelemetryTag", .tag_number = tag_number, .len = length });
+                return error.InvalidTelemetryTag;
+            };
+            if (length > wire.max_payload) {
+                _ = recording.point(.host, "stream.invalid", worker, .{ .@"error" = "TelemetryTooLarge", .tag_number = tag_number, .len = length });
+                return error.TelemetryTooLarge;
+            }
             const end = consumed + wire.header_size + length;
             if (end > pending.items.len) break;
-            on_frame(ctx, tag, pending.items[consumed + wire.header_size .. end]) catch |err| {
+            const payload = pending.items[consumed + wire.header_size .. end];
+            const frame = recording.frameBegin(worker, tag, payload, relay_app_events);
+            frames += 1;
+            on_frame(ctx, tag, payload) catch |err| {
+                recording.frameEnd(frame, err);
                 record_error = try std.fmt.allocPrint(a, "Could not record {s}: {s}", .{ @tagName(tag), @errorName(err) });
                 stopped = record_error;
+                _ = recording.point(.host, "worker.stop", worker, .{ .reason = "record_error" });
                 if (!native.windows) _ = std.c.kill(group, .KILL);
                 break;
             };
+            recording.frameEnd(frame, null);
             consumed = end;
         }
         if (consumed != 0) {
@@ -566,6 +682,7 @@ fn spawnStreamWorker(
     }
     const bits: u32 = @bitCast(status_bits);
     const diagnostic = if (stopped == null and exited(bits) and exitStatus(bits) == 0) null else workerDiagnostic(a, io, log_path, log_fd);
+    _ = recording.point(.host, "stream.end", worker, .{ .truncated = pending.items.len != 0, .pending_bytes = pending.items.len, .frames = frames, .unread_bytes = unread });
     return .{
         .status_bits = status_bits,
         .stopped = stopped,
@@ -574,6 +691,8 @@ fn spawnStreamWorker(
         .diagnostic = diagnostic,
         .duration_ms = elapsed(start_ns),
         .record_error = record_error,
+        .reaped = reaped,
+        .frames = frames,
     };
 }
 
@@ -965,7 +1084,7 @@ fn fuzzOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
                 if (signal == fault) return .KilledByCrash;
             }
             for ([_]std.c.SIG{ .ABRT, .SEGV, .ILL, .FPE }) |fault| {
-                if (signal == @intFromEnum(fault)) return .KilledByCrash;
+                if (signal == @backingInt(fault)) return .KilledByCrash;
             }
             return .Error;
         }
@@ -1512,6 +1631,7 @@ fn runFuzzMutants(
 fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member, database: *db.Database, options: Options, started: u64, host: Host) !Result {
     const io = profile.io();
     const instrumented = host.instrumented;
+    // A mutants member grades many workers. Its `Result` keeps the default reason.
     if (member.kind == .model_mutants) return runModelMutants(a, io, exe, scratch, member, database, options, started, host);
     if (member.kind == .fuzz_mutants) return runFuzzMutants(a, io, exe, scratch, member, database, options, started, host);
 
@@ -1568,23 +1688,23 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     defer sink.state.deinit();
 
     const stats = try spawnStreamWorker(a, io, args.items, log_path, started, options.timeout, options.probe == null, &sink, IngestSink.onFrame);
-    if (stats.record_error) |msg| return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "{s} ({s})", .{ msg, database.message() }) };
-    if (stats.stopped) |message| return .{ .status = .@"error", .summary = message };
+    if (stats.record_error) |msg| return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "{s} ({s})", .{ msg, database.message() }), .reason = .record_error };
+    if (stats.stopped) |message| return .{ .status = .@"error", .summary = message, .reason = if (stats.timed_out) .deadline else .interrupted };
 
     const bits: u32 = @bitCast(stats.status_bits);
     const crashed_or_aborted = signaled(bits) or !exited(bits) or exitStatus(bits) != 0;
     if (member.kind == .model_explore and !sink.saw_model_runs and crashed_or_aborted) {
         if (model_health_map) |m| {
             if (try synthesizeModelCrash(a, database, &sink.state, member.id, m.health)) |crash_summary| {
-                return .{ .status = .finding, .summary = crash_summary };
+                return .{ .status = .finding, .summary = crash_summary, .reason = .model_crash };
             }
         }
     }
     if (signaled(bits)) {
-        return .{ .status = .@"error", .summary = stats.diagnostic orelse if (native.windows) try std.fmt.allocPrint(a, "Worker terminated with Windows exception 0x{X:0>8}", .{bits}) else try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}) };
+        return .{ .status = .@"error", .summary = stats.diagnostic orelse if (native.windows) try std.fmt.allocPrint(a, "Worker terminated with Windows exception 0x{X:0>8}", .{bits}) else try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}), .reason = .signaled };
     }
-    if (stats.truncated_frame) return .{ .status = .@"error", .summary = "Worker ended during a telemetry frame" };
-    if (!exited(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status" };
+    if (stats.truncated_frame) return .{ .status = .@"error", .summary = "Worker ended during a telemetry frame", .reason = .truncated_frame };
+    if (!exited(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status", .reason = .no_exit_status };
     const code = exitStatus(bits);
     if (sink.state.verdict) |verdict| {
         return .{ .status = switch (verdict) {
@@ -1594,13 +1714,13 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             4 => .passed_bounded,
             5 => .improved,
             else => .@"error",
-        }, .summary = stats.diagnostic };
+        }, .summary = stats.diagnostic, .reason = .verdict };
     }
     return .{ .status = switch (code) {
         0 => .verified,
         1 => .finding,
         else => .@"error",
-    }, .summary = stats.diagnostic };
+    }, .summary = stats.diagnostic, .reason = .exit_code };
 }
 
 fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?[]const u8 {
@@ -3801,6 +3921,110 @@ test "model mutation worker distinguishes reductions, bounded misses, crashes an
     }
 }
 
+// The supervisor that runs a suite, given `tests/native/suite_worker_fixture.zig`
+// as its worker. Build the fixture and name it in ROC_STAR_SUITE_WORKER_FIXTURE;
+// ROC_STAR_SUITE_FIXTURE_DB keeps the database, whose recording the machines
+// in `tests/trace` check.
+test "a supervised worker's stream is recorded in order and its member graded by the first reason that applies" {
+    const fixture = std.mem.span(std.c.getenv("ROC_STAR_SUITE_WORKER_FIXTURE") orelse return error.SkipZigTest);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scratch = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const path = if (std.c.getenv("ROC_STAR_SUITE_FIXTURE_DB")) |kept| try a.dupeSentinel(u8, std.mem.span(kept), 0) else try std.fmt.allocPrintSentinel(a, "{s}/stream.sqlite", .{scratch}, 0);
+    var database = try db.Database.create(path);
+    defer database.close();
+
+    const Case = struct { name: []const u8, status: Status, reason: Reason, timeout: ?u64 = null };
+    const cases = [_]Case{
+        .{ .name = "pass", .status = .verified, .reason = .verdict },
+        .{ .name = "finding", .status = .finding, .reason = .verdict },
+        // The supervisor does not compare a verdict with the exit status, takes
+        // the last of two verdicts, and passes a worker that sent none. The
+        // machine in `tests/trace/SuiteStream.roc` rejects these three recordings.
+        .{ .name = "passing-verdict-then-exit-3", .status = .verified, .reason = .verdict },
+        .{ .name = "two-verdicts", .status = .verified, .reason = .verdict },
+        .{ .name = "no-verdict-exit-0", .status = .verified, .reason = .exit_code },
+        .{ .name = "finding-verdict-then-exit-0", .status = .finding, .reason = .verdict },
+        .{ .name = "no-verdict-exit-1", .status = .finding, .reason = .exit_code },
+        .{ .name = "truncated", .status = .@"error", .reason = .truncated_frame },
+        .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error },
+        .{ .name = "too-large", .status = .@"error", .reason = .host_error },
+        .{ .name = "unknown-claim", .status = .@"error", .reason = .record_error },
+        .{ .name = "missing-witness", .status = .@"error", .reason = .record_error },
+        .{ .name = "unsent-goal-witness", .status = .verified, .reason = .verdict },
+        .{ .name = "witness-then-example", .status = .verified, .reason = .verdict },
+        .{ .name = "bad-json", .status = .@"error", .reason = .record_error },
+        .{ .name = "crash", .status = .@"error", .reason = .signaled },
+        .{ .name = "hang", .status = .@"error", .reason = .deadline, .timeout = 600 },
+        .{ .name = "flood", .status = .@"error", .reason = .deadline, .timeout = 600 },
+    };
+    const host: Host = .{ .count = probeHostCount, .name = probeHostName, .kind = probeHostKind, .instrumented = false };
+    recording.start(database, .frames, .{ .app = "suite_worker_fixture" });
+    defer recording = .{};
+    recording.suite = recording.begin(.host, "suite", null, .{ .members = cases.len });
+    var exit: u8 = 0;
+    for (cases, 1..) |case, id| {
+        try database.run("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (?1,?1,?2,'solve','pending')", .{ id, case.name });
+        const status = try superviseMember(a, fixture, scratch, .{ .id = @intCast(id), .name = case.name, .kind = .solve }, &database, .{ .timeout = case.timeout }, profile.nowNs(), host);
+        try std.testing.expectEqual(case.status, status);
+        exit = @max(exit, status.exitCode());
+    }
+    recording.end(.host, "suite", recording.suite.?, .{ .status = "error", .exit = exit });
+    recording.finish(.{ .ending = "exit", .exit = exit, .lost = recording.lost });
+    try std.testing.expectEqual(@as(u8, 2), exit);
+
+    // Every member's grade is on its `member` record, with the reason for it.
+    var graded = try database.prepare(
+        \\SELECT t.name, e.payload ->> 'status', e.payload ->> 'reason', t.status
+        \\FROM targets t JOIN trace b ON b.target_id = t.target_id AND b.name = 'member' AND b.phase = 'begin'
+        \\JOIN trace e ON e.span = b.seq AND e.phase = 'end' ORDER BY t.target_id
+    );
+    defer graded.finalize();
+    for (cases) |case| {
+        try std.testing.expectEqual(.row, try graded.step());
+        try std.testing.expectEqualStrings(case.name, graded.column(0).text);
+        try std.testing.expectEqualStrings(@tagName(case.status), graded.column(1).text);
+        try std.testing.expectEqualStrings(@tagName(case.reason), graded.column(2).text);
+        try std.testing.expectEqualStrings(@tagName(case.status), graded.column(3).text);
+    }
+    try std.testing.expectEqual(.done, try graded.step());
+
+    // One sequence without a gap, ending in `run.end`.
+    var whole = try database.prepare("SELECT count(*) = max(seq), (SELECT name FROM trace ORDER BY seq DESC LIMIT 1), count(*) FILTER (WHERE phase = 'begin') = count(*) FILTER (WHERE phase = 'end') FROM trace");
+    defer whole.finalize();
+    try std.testing.expectEqual(.row, try whole.step());
+    try std.testing.expectEqual(@as(i64, 1), whole.column(0).integer);
+    try std.testing.expectEqualStrings("run.end", whole.column(1).text);
+    try std.testing.expectEqual(@as(i64, 1), whole.column(2).integer);
+
+    // What stopped or refused each worker is a value on its records.
+    var facts = try database.prepare(
+        \\SELECT group_concat(t.name || ':' || r.name || ':' || coalesce(r.payload ->> 'error', r.payload ->> 'reason', r.payload ->> 'pending_bytes'), ' ' ORDER BY r.seq)
+        \\FROM trace r JOIN targets t USING (target_id)
+        \\WHERE (r.name = 'frame' AND r.payload ->> 'accepted' = 0) OR r.name IN ('stream.invalid', 'worker.stop')
+        \\   OR (r.name = 'stream.end' AND r.payload ->> 'truncated' = 1) OR (r.name = 'worker' AND r.payload ->> 'error' IS NOT NULL)
+    );
+    defer facts.finalize();
+    try std.testing.expectEqual(.row, try facts.step());
+    try std.testing.expectEqualStrings("truncated:stream.end:5 invalid-tag:stream.invalid:InvalidTelemetryTag invalid-tag:worker:InvalidTelemetryTag" ++
+        " too-large:stream.invalid:TelemetryTooLarge too-large:worker:TelemetryTooLarge" ++
+        // A refused frame stays in the buffer with whatever followed it, so the
+        // stream also counts as truncated.
+        " unknown-claim:frame:UnknownClaimIndex unknown-claim:worker.stop:record_error unknown-claim:stream.end:107" ++
+        " missing-witness:frame:MissingExampleWitness missing-witness:worker.stop:record_error missing-witness:stream.end:145" ++
+        " bad-json:frame:SyntaxError bad-json:worker.stop:record_error bad-json:stream.end:16" ++
+        " hang:worker.stop:deadline flood:worker.stop:deadline", facts.column(0).text);
+
+    // A worker stopped on Windows is not drained: the stop says what was left in the pipe.
+    var unread = try database.prepare("SELECT r.payload ->> 'unread_bytes' FROM trace r JOIN targets t USING (target_id) WHERE r.name = 'worker.stop' AND t.name = 'flood'");
+    defer unread.finalize();
+    try std.testing.expectEqual(.row, try unread.step());
+    try std.testing.expectEqual(native.windows, unread.column(0) == .integer);
+}
+
 test "mutant classifier requires coherent telemetry and prioritizes infrastructure stops" {
     var cap = MutantCapture{ .a = std.testing.allocator, .verdict = 2, .model_verdict = "Violated", .fuzz_outcome = "finding", .fuzz_finding_kind = "roc_crash" };
     const exit1: i32 = if (native.windows) 1 else 1 << 8;
@@ -3810,7 +4034,7 @@ test "mutant classifier requires coherent telemetry and prioritizes infrastructu
     cap.fuzz_finding_kind = "native_crash";
     cap.fuzz_signal = if (native.windows) 9 else @backingInt(std.c.SIG.KILL);
     try std.testing.expectEqual(MutationOutcome.Error, fuzzOutcome(finding, &cap));
-    cap.fuzz_signal = if (native.windows) @intFromEnum(std.c.SIG.SEGV) else @backingInt(std.c.SIG.SEGV);
+    cap.fuzz_signal = if (native.windows) @backingInt(std.c.SIG.SEGV) else @backingInt(std.c.SIG.SEGV);
     try std.testing.expectEqual(MutationOutcome.KilledByCrash, fuzzOutcome(finding, &cap));
     cap.fuzz_finding_kind = "infrastructure_error";
     try std.testing.expectEqual(MutationOutcome.Error, fuzzOutcome(finding, &cap));

@@ -81,8 +81,10 @@ The directory contains:
 
 The report records the metric version, effective execution controls (including
 leak checking), preparation status, structured finding kinds, and each worker's
-exact span within the combined log. Inputs are capped at 2 MiB in the friendly
-commands; the prepared-inventory JSON transport is capped at 32 MiB.
+exact span within the combined log. Corpus inputs, declared examples and
+`--max-input-size` are capped at 2 MiB. `replay`, `show`, `measure` and
+`validate` accept one input of up to 32 MiB, which is also the cap of the
+prepared-inventory JSON transport.
 
 Evaluate the report's outcome, baseline status, metric validity, trace-rule
 result, and capture completeness independently. Missing diagnostic events do

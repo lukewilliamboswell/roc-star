@@ -1,0 +1,6 @@
+{"seq":2,"name":"action","payload":"{\"Add\":{\"item\":\"tea\",\"cents\":300}}","lost":0}
+{"seq":3,"name":"action","payload":"\"Checkout\"","lost":0}
+{"seq":6,"name":"action","payload":"\"Ship\"","lost":0}
+{"seq":9,"name":"action","payload":"{\"Pay\":300}","lost":0}
+{"seq":12,"name":"action","payload":"\"Ship\"","lost":0}
+{"seq":14,"name":"run.end","payload":"{\"ending\":\"exit\"}","lost":0}

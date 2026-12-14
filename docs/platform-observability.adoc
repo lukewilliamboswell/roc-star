@@ -1,0 +1,389 @@
+[#observability-for-platform-authors]
+= Observability for platform authors
+
+A Roc application is pure, and it meets the world only through its platform:
+the host calls the app's entrypoints, and the app calls the host's effects. A
+host that records those crossings gives its users a recording they can check
+against a model, and gives you one for checking the host itself; see
+xref:traces.adoc#check-recorded-runs[Check recorded runs against a model].
+
+This chapter says what a recording needs before a model can check it. It serves
+two readers of the recording:
+
+* *You*, checking host rules such as the order of an effect's events. You can
+  record more detail in a debug build.
+* *App authors* on your platform, checking rules about their own application
+  with events they name.
+
+A recording made for performance alone usually cannot be checked: it drops
+records under load, orders them by clock, and leaves out arguments. A recording
+made for checking alone hides what the same run cost. Record once, so that a
+rule that fails and a span that is slow point at the same row.
+
+== What a model needs from a recording
+
+[cols="1,4",options="header"]
+|===
+|Need |Why
+
+|Events with arguments and results
+|A rule is about what happened and with which values. A duration or a count is
+not enough.
+
+|One order for every record
+|A rule about two records needs to know which came first. Clocks tie and
+disagree across threads.
+
+|No silent loss
+|A missing record can hide the broken rule. A reader must be able to see that
+something is missing, and where.
+
+|A clear end
+|A recording cut short by a crash must not pass as a complete run.
+
+|Identity
+|A recording means something only for the build of the app and host that made
+it.
+
+|Values a program can read back
+|Text formatted for people cannot be compared with a model's state.
+|===
+
+== Record at the boundary
+
+Record every crossing of the boundary:
+
+* each call of an app entrypoint, with its arguments, and its return;
+* each effect the app requests, with its arguments, and each result;
+* every value that varies between runs and reaches the app: clock readings,
+  random numbers, sizes, input. Make each of these an effect, and record its
+  result.
+
+The host cannot read a value whose type only the app knows, such as the app's
+model: record that the call happened, and let the app record the value itself;
+see <<app-events>>. For a result too large to keep, such as a file's contents,
+record its length and a hash, and say so: a model can still compare two
+results, but it cannot compute what the app did with them.
+
+Given those records, a pure app's behavior can be derived again from the
+recording. Record what the app asked for as well as what it was given: the
+requests are how a reader detects that the app did something else.
+
+Take a record's sequence number and time at the point of effect, after the
+change is made and before anything else can observe it. Two records made in
+the wrong order look like a broken rule: a host that queued an event and then
+recorded waking its pump was rejected for queuing work while asleep. When work
+crosses between threads, record the send and the receive; the receive alone
+cannot show a lost wakeup.
+
+The row itself can be written later, in a batch: a commit for each record
+costs many times what the record does.
+
+A host that runs thousands of inputs a second, such as a fuzzer, cannot record
+every call. Record the runs a user can name, such as declared examples and
+failures, and say in `trace_meta` which runs those are.
+
+== One sequence for every record
+
+Give each record a sequence number from one counter in the host, taken at the
+point of effect and under the lock that guards the change where there is one.
+Number from 1 without gaps, starting again at 1 for each run. Write the number
+into the row.
+
+A reader counts lost records from that promise: in a complete recording the
+largest number equals the number of rows.
+
+Do not use the time as the order. Two records on different threads can share a
+clock tick. Do not let the database assign the number either: its row ids
+follow the order of writing, not the order of events.
+
+=== Records relayed from another process
+
+Some records are made in a process that cannot reach the counter, such as a
+worker that runs the app while a supervisor writes the database. Number those
+records when the supervisor receives them, keep the worker's own order in the
+payload, and say in `trace_meta` that they are relayed. A relayed record's time
+is the time of relay, so put the worker's measured costs in the payload of its
+`end` record; the difference between its `begin` and `end` times means nothing.
+
+== The trace table
+
+Expose the records as a table or a view named `trace`. A view over the tables
+you already keep is enough, so existing queries keep working.
+
+[cols="1,1,4",options="header"]
+|===
+|Column |Type |Meaning
+
+|`seq`
+|`INTEGER PRIMARY KEY`
+|The sequence number.
+
+|`ts_ns`
+|`INTEGER NOT NULL`
+|When the record was made, in nanoseconds since the run started, from a
+monotonic clock. Data for cost queries; never the order.
+
+|`thread`
+|`INTEGER NOT NULL`
+|The thread that made the record.
+
+|`scope`
+|`TEXT NOT NULL`
+|`host` for the platform's records, `app` for records an app added.
+
+|`phase`
+|`TEXT NOT NULL`
+|`begin` and `end` for work that takes time, `point` for an instant.
+
+|`name`
+|`TEXT NOT NULL`
+|A stable name for the event, such as `effect.requested` or `turn`. Change the
+name when the meaning changes. Keep the names in one letter case: SQL's `LIKE`
+ignores case, so `task.%` also matches `Task.spawn!`.
+
+|`span`
+|`INTEGER`
+|On an `end` record, the `seq` of its `begin`. On other records, the `seq` of
+the innermost `begin` they happened inside, or `NULL` outside any. A record
+about a piece of work, such as a job's cancellation, takes that work's `begin`
+even when it is made inside another call.
+
+|`payload`
+|`TEXT`
+|A JSON value holding the arguments (on `begin` and `point`) or the result (on
+`end`), or `NULL`. A value encoded from a Roc type is not always an object: a
+tag without a payload encodes as a string, such as `"Checkout"`.
+|===
+
+[source,sql]
+----
+CREATE TABLE trace (
+    seq     INTEGER PRIMARY KEY,
+    ts_ns   INTEGER NOT NULL,
+    thread  INTEGER NOT NULL,
+    scope   TEXT NOT NULL CHECK (scope IN ('host', 'app')),
+    phase   TEXT NOT NULL CHECK (phase IN ('begin', 'end', 'point')),
+    name    TEXT NOT NULL,
+    span    INTEGER,
+    payload TEXT
+);
+
+CREATE TABLE trace_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+----
+
+The host writes `seq` itself. Never let the database choose it.
+
+Work too quick to be worth two records can be one `point` that carries both
+the arguments and the result, with its duration in a column.
+
+Put identity in columns, not only in the payload: the id of the effect, task or
+job a record is about. A recording made without payloads can then still be
+checked for order.
+
+Add columns of your own for values your queries use often, such as an effect
+id or bytes allocated. If one database holds several units a user checks
+separately, such as the members of a suite, add a column that names the unit:
+a query selects it as `trace` to get one verdict for each.
+
+Give a payload key one JSON type wherever it appears. A query flattens a key
+into one column, and a decoder reads that column as one type. Write an integer
+that may not fit in 64 signed bits, such as a `U64` of entropy, as a string:
+SQLite reads a larger JSON number as a rounded `REAL`.
+
+Provide a one-row view named `trace_integrity` with the columns `records`,
+`lost` (the highest `seq` less the number of rows) and `ended` (1 when
+`run.end` is present). A query author would otherwise write that arithmetic
+in every query.
+
+Keep one row per key in `trace_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+which can also be a view:
+
+[cols="1,3",options="header"]
+|===
+|Key |Value
+
+|`trace_version` |The version of this table's meaning in your platform.
+|`app`, `app_build` |The app, and an identity for the build that ran. Hashing
+a whole executable at startup is slow; a build id or a hash of its header is
+enough.
+|`host_build` |The host's version or hash.
+|`host_os` |The operating system, when the host's rules differ between systems.
+|`detail` |The detail level that was recorded.
+|`payloads` |`full`, `hashed` or `none`; see <<detail-and-payloads>>.
+|===
+
+A query can put a `trace_meta` value on every row. A decoder uses it to refuse
+a recording from another build, or one recorded at a detail level that leaves
+out records its machine needs:
+
+[source,sql]
+----
+SELECT seq, name, payload,
+       (SELECT value FROM trace_meta WHERE key = 'detail') AS detail
+FROM trace ORDER BY seq;
+----
+
+The last record of a run is a `point` named `run.end` whose payload says how
+the run ended: `{"ending":"exit"}`, `{"ending":"interrupted"}`,
+`{"ending":"error"}` or `{"ending":"crash"}`, with any exit status beside it. A
+recording with no `run.end` was cut short. Document each ending you write, so
+that a model author can decide which endings their `finished` accepts.
+
+On a clean exit, end every open `begin` before `run.end`, with an outcome that
+says how it ended, such as `cancelled` or `abandoned`. A crash leaves them
+open. A machine can then tell the two apart.
+
+== Keep cost on the same rows
+
+A `begin` and its `end` give a duration. Put the other costs you measure on the
+`end` record, as columns or in the payload: bytes allocated, instructions,
+queue lengths. Tables of samples and aggregates can stay as they are; give them
+the `seq` of the `begin` they belong to. Records inside that work carry the
+same number as their `span`, so one join reaches both.
+
+A user can then ask one recording both questions: which event broke a rule, and
+what that event cost.
+
+== Never lose a record without saying so
+
+* Number a record before it enters any queue. If it is then dropped, the
+  missing number shows the loss and its place.
+* In a test or validation run, make a full buffer wait. A complete recording
+  matters more there than undisturbed timing. Never wait while holding a lock
+  the writer or the app needs, bound the wait, and end it when the writer has
+  stopped.
+* In a shipped app, where the recorder must never block, drop the record and
+  leave its number unused. A model then rejects that recording as incomplete,
+  which is correct: a recording that lost records still answers cost questions,
+  but it cannot show that a rule held.
+* Leave a number unused only for a record the recorder lost. When a source
+  reports that it dropped records of its own, such as a worker with a bounded
+  buffer, write a record that says how many and where. Unused numbers reject
+  the whole recording; a record of a known drop lets a machine that does not
+  read those events still check the rest.
+* Do not sample the records in `trace`. Sample other tables if you need to.
+* Write in transactions with the write-ahead log enabled and one writing
+  connection. After a crash the database then holds whole transactions, and the
+  interval between commits is the most that can be lost. Say what that interval
+  is.
+* On a crash you can handle, write `run.end` before stopping.
+* Write `run.end` before the recorder itself shuts down, and treat it as the
+  last record: steps after it are not recorded.
+
+[#detail-and-payloads]
+== Detail levels and payloads
+
+Decide which records a level includes, and write the level into `trace_meta`. A
+debug level can record internal steps that the default leaves out: scheduler
+decisions, lock handovers, queue movements. A model of the host needs them; an
+app author does not.
+
+Levels need not nest. A level for checking the host wants its internal steps
+without the volume of every draw call, which a level for profiling a frame
+wants. Measure what a kind of record costs before putting it in a level that
+is on by default, and document which records each level holds: a machine
+written for records a level leaves out sees an empty run, so its decoder must
+read `detail` and refuse.
+
+Payloads can hold what a user typed. Offer three settings and record which one
+was used:
+
+`full`:: The payload is recorded. Use this for test and validation runs.
+`hashed`:: The payload is replaced by its length and a keyed hash, as
+`{"len":42,"hash":"9f2c..."}`. Rules about order and equality still work; the
+run cannot be run again from the recording.
+`none`:: No payload. Only rules about order work.
+
+The setting covers values that came from the app or its user. The host's own
+facts are not user data: record outcomes, reasons, internal steps and `run.end`
+whatever the setting is. Hash each value separately, so that two records can
+still be compared field by field. Bound the size of one value, and replace a
+larger one with its length and hash at every setting.
+
+Default to `none` in a shipped app and to `full` in test runs, whose inputs
+are the test's own.
+
+[#app-events]
+== Let apps record their own events
+
+An app author wants rules in the app's terms: "an item was added", not "handler
+17 on node 4 ran". The host cannot see those terms, so give the app a way to
+add a record with `scope` set to `app`:
+
+* Where the app's code may run effects, provide an effect that takes a name and
+  a value, encodes the value as JSON, and records it.
+* Where the app's code is pure, let it return the events with its other
+  results, and record them when the host applies those results. The app stays
+  pure.
+
+In both cases the record takes the next sequence number and the `span` of the
+entrypoint call that produced it, so that app records and host records
+interleave in the order things happened. Where the host applies results after
+the call returns, record the call's `end` once they are applied.
+
+The payload of an app record is the app's value, as JSON.
+
+Ask for the app's own values, not for text. A value encoded from a Roc type can
+be decoded into the same type by the model.
+
+== Keep the app's decisions importable
+
+A recording of an app's events is most useful when a suite can run the app's
+real code over it. Show app authors how to keep their decisions in a pure
+function over plain data, in a package that does not import your platform. A
+suite can import that package, use the function as a machine's `step`, and
+check the recorded events against the real code.
+
+== Check your own host
+
+Your host has rules too. Write each as a machine and check it against
+recordings from your test apps:
+
+* an effect is requested once, then started, then completed, then delivered;
+* nothing is delivered after a cancel;
+* entrypoint calls do not overlap;
+* shutdown ends every job that was running.
+
+Two kinds of record make host rules checkable:
+
+* the reason for each decision, such as `{"status":"error","reason":"deadline"}`.
+  A machine can then check that the reason given is the first one that applies;
+* what was left undone, such as bytes not read from a worker that was stopped.
+
+Run the test apps in CI with payloads set to `full`, and check every recording.
+Include a run that no test harness drives. A harness that steps the host
+itself, or answers effects for it, can make a rule hold for a reason that a
+live run does not share.
+
+== Conformance checklist
+
+. Every entrypoint call and every effect is recorded, with arguments and
+  results.
+. Every value that varies between runs reaches the app through a recorded
+  effect.
+. Each record has a sequence number from one counter, taken at the point of
+  effect.
+. A lost record leaves a gap in the sequence, and `trace_integrity` counts the
+  gaps.
+. The run ends with `run.end`, a clean exit closes every open `begin`, and a
+  crash leaves a readable prefix.
+. Each record names the effect, task or job it is about in a column.
+. `trace_meta` identifies the app build, the host build, the detail level and
+  the payload setting.
+. Names are stable, and payloads are JSON that decodes into the app's or the
+  host's own types.
+. Costs are on the same rows, or join to them by `seq`.
+. An app can add its own events.
+
+== What to avoid
+
+* Ordering records by timestamp, or merging per-thread buffers by clock.
+* Reporting loss only as a total at the end.
+* Using the database's row id as the sequence number.
+* Recording an effect's request without its result.
+* Recording text made for people where a value was available.
+* Changing what an event means while keeping its name.
+* Writing a bare number for a kind the writer has no name for. Write a name
+  that carries the number, such as `kind-17`.
+* Letting the app read the clock or a random number without an effect.

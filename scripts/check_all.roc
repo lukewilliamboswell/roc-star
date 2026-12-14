@@ -45,6 +45,8 @@ check_platform! = |roc| {
 	# Tests that use only what the platform exposes live outside it, so that
 	# an application's `roc test` does not run them.
 	roc.run!(["test", "tests/model/main.roc"])?
+	# Machines that check the suite's own recording, and an app's.
+	roc.run!(["test", "tests/trace/main.roc"])?
 	roc.run!(["test", "tests/solve/main.roc"])?
 	roc.run!(["test", "tests/solve/proofs/main.roc"])?
 	# The solver against brute force, through the internal modules that
