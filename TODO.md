@@ -90,6 +90,18 @@ work was done on. Run it on Linux or macOS before merging.
 - [ ] Not reported yet: `Json.to_str({ field })`, a one-field record written
       with field shorthand, encodes as the bare value; `roc check` does not
       finish on `spin = |n| if (n == 0) spin(1) else spin(n + 1)`.
+- [ ] Use CBOR once the compiler bug that affects
+      [roc-cbor](https://github.com/lukewilliamboswell/roc-cbor) is fixed. A
+      trace target that read wide rows through its derived parsers did not
+      build: the three-target suite ran out of memory, and one target alone
+      passed 10 GB. Until then JSON is used in three places, each behind an
+      interface that names no format, so the change touches no suite and no
+      app:
+      * the rows `validate` gives a target. CBOR carries SQL's types exactly:
+        bytes, every 64-bit integer, and non-finite floats. A tested writer
+        for the host is in the history of `src/trace_validate.zig`;
+      * the values `Star.event!` records;
+      * the values an app records on roc-ray and roc-native-windows.
 
 ## One contract on three platforms
 
