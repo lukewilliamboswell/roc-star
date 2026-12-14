@@ -45,6 +45,7 @@ platform "roc-star"
 		"roc_star_count": Star.count!,
 		"roc_star_dealloc_count": Star.dealloc_count!,
 		"roc_star_diagnostic_mode": Telemetry.diagnostic_mode!,
+		"roc_star_event": Star.event_encoded!,
 		"roc_star_forbidden": Star.forbidden!,
 		"roc_star_live_alloc_count": Star.live_alloc_count!,
 		"roc_star_mark": Star.mark!,

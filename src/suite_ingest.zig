@@ -2,7 +2,8 @@
 //! always bound as data. Only this module chooses tables and columns.
 const std = @import("std");
 const db = @import("report_db.zig");
-const Tag = @import("suite_wire.zig").Tag;
+const wire = @import("suite_wire.zig");
+const Tag = wire.Tag;
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 const gpa = std.heap.c_allocator;
@@ -15,17 +16,20 @@ pub const State = struct {
     claims: std.AutoHashMapUnmanaged(i64, i64) = .empty,
     traces: std.AutoHashMapUnmanaged(i64, i64) = .empty,
     profile_witnesses: std.ArrayList(i64) = .empty,
+    /// The witnesses this worker has sent. A frame may name no other.
+    sent: std.AutoHashMapUnmanaged(i64, void) = .empty,
 
     pub fn deinit(self: *State) void {
         self.claims.deinit(gpa);
         self.traces.deinit(gpa);
         self.profile_witnesses.deinit(gpa);
+        self.sent.deinit(gpa);
     }
 
     pub fn record(self: *State, database: *db.Database, target: i64, tag: Tag, payload: []const u8) !void {
         switch (tag) {
             .fuzz_witness => {
-                _ = try database.storeWitness(payload, null);
+                try self.sent.put(gpa, try database.storeWitness(payload, null), {});
                 return;
             },
             .profile_witness => {
@@ -44,6 +48,8 @@ pub const State = struct {
         const a = arena.allocator();
         const parsed = try std.json.parseFromSliceLeaky(Json, a, payload, .{ .allocate = .alloc_if_needed, .max_value_len = payload.len, .parse_numbers = false });
         if (tag == .verdict) {
+            // A worker concludes once. A second verdict is not a correction.
+            if (self.verdict != null) return error.DuplicateVerdict;
             self.verdict = std.math.cast(u8, int(parsed) orelse return error.BadVerdict) orelse return error.BadVerdict;
             return;
         }
@@ -110,24 +116,24 @@ pub const State = struct {
             .solve_eval_nodes => try insert(a, d, "solve_eval_nodes", "claim_id", try self.claimId(parsed), "solution_index node_id parent_node_id label op_name width_bits value_u64 signed_i64 defined claim_holds is_fault_origin", parsed),
             .fuzz_tick => try insert(a, d, "fuzz_progress_ticks", "target_id", target, "tick_idx elapsed_ms attempted accepted decode_rejected property_rejected cov_edges cov_features corpus_units corpus_bytes goals_reached exec_per_sec peak_rss_mb", parsed),
             .fuzz_example => {
-                _ = try fuzzExample(d, target, parsed);
+                _ = try fuzzExample(self, d, target, parsed);
             },
-            .fuzz_goal => try fuzzGoal(d, target, parsed, boolean(get(parsed, "required"))),
+            .fuzz_goal => try fuzzGoal(self, d, target, parsed, boolean(get(parsed, "required"))),
             .fuzz_frontier => {
-                const witness = try witnessId(d, get(parsed, "input_sha256"));
+                const witness = try self.named(d, get(parsed, "input_sha256"));
                 try insert(a, d, "fuzz_worst_frontier", "target_id,witness_id", .{ target, witness }, "metric per_byte per_byte_floor budget_limit size_class_bytes typical_median worst_value", parsed);
             },
             .fuzz_region_summary => try fuzzRegionSummary(a, d, target, parsed),
-            .fuzz_witness_text => try d.run("UPDATE witnesses SET shown_text=coalesce(shown_text,?) WHERE sha256=?", .{ str(get(parsed, "shown_text")), str(get(parsed, "sha256")) }),
+            .fuzz_witness_text => try d.run("UPDATE witnesses SET shown_text=coalesce(shown_text,?) WHERE witness_id=?", .{ str(get(parsed, "shown_text")), try self.named(d, get(parsed, "sha256")) }),
             .fuzz_shrink => {
-                const original = try witnessId(d, get(parsed, "original_sha256"));
-                const minimized = try witnessId(d, get(parsed, "minimized_sha256"));
+                const original = try self.named(d, get(parsed, "original_sha256"));
+                const minimized = try self.named(d, get(parsed, "minimized_sha256"));
                 try d.run(
                     \\UPDATE fuzz_findings SET minimized_witness_id=?1,minimized_bytes=(SELECT byte_len FROM witnesses WHERE witness_id=?1),
                     \\ shrink_steps=?2,shrink_duration_ms=?3 WHERE target_id=?4 AND witness_id=?5
                 , .{ minimized, int(get(parsed, "steps")), int(get(parsed, "duration_ms")), target, original });
             },
-            .fuzz_report => try fuzzReport(a, d, target, parsed),
+            .fuzz_report => try fuzzReport(self, a, d, target, parsed),
             .bench_case => try benchCase(a, d, target, self.probe_seq, parsed),
             .bench_report => try benchReport(a, d, target, self.probe_seq, parsed),
             .profile_report => try self.profileReport(a, d, target, parsed),
@@ -141,6 +147,14 @@ pub const State = struct {
             else => unreachable,
         }
         try d.exec("COMMIT");
+    }
+
+    /// The witness a frame names: none when it names none, and an error when
+    /// this worker has not sent it.
+    fn named(self: *const State, d: db.Database, value: Json) !?i64 {
+        if (str(value) == null) return null;
+        const id = try witnessId(d, value) orelse return error.UnsentWitness;
+        return if (self.sent.contains(id)) id else error.UnsentWitness;
     }
 
     fn claimId(self: *const State, row: Json) !i64 {
@@ -619,7 +633,7 @@ fn modelFuzz(d: db.Database, target: i64, record: Json) !void {
     , .{target});
 }
 
-fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
+fn fuzzReport(state: *const State, a: Allocator, d: db.Database, target: i64, report: Json) !void {
     const config = try std.json.Stringify.valueAlloc(a, get(report, "configuration"), .{});
     const baseline_status = str(get(report, "baseline_status")) orelse "not_checked";
     const summary = str(get(report, "error_message")) orelse str(get(report, "outcome")) orelse "Fuzz report";
@@ -652,7 +666,7 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
     for (rows(get(report, "examples"))) |example| {
         const name = str(get(example, "name")) orelse return error.MissingExampleName;
         const trace = get(example, "diagnostics");
-        const id = try fuzzExample(d, target, example);
+        const id = try fuzzExample(state, d, target, example);
         const observations = get(example, "observations");
         try fuzzRegions(a, d, target, id, "example", name, if (observations == .array) observations else get(trace, "regions"), baseline_status, comparison);
         try fuzzTrace(d, target, id, "example", trace);
@@ -665,7 +679,7 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
         }
     }
     const goals = get(report, "goals");
-    for (rows(get(goals, "inventory"))) |goal| try fuzzGoal(d, target, goal, boolean(get(goals, "required")));
+    for (rows(get(goals, "inventory"))) |goal| try fuzzGoal(state, d, target, goal, boolean(get(goals, "required")));
     const exploration = get(report, "exploration");
     if (str(get(exploration, "finding_kind"))) |kind| {
         const evidence = get(report, "suite_finding_evidence");
@@ -674,7 +688,7 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
         try d.run(
             \\INSERT INTO fuzz_findings(target_id,finding_kind,message,witness_id,original_bytes,breadcrumbs_json,input_captured,trace_complete,dropped_trace_events)
             \\VALUES (?,?,?,?,?,?,?,?,?)
-        , .{ target, kind, str(get(report, "error_message")) orelse kind, try witnessId(d, get(exploration, "original_input_sha256")), int(get(exploration, "original_input_length")) orelse 0, breadcrumbs, boolean(get(exploration, "original_input_complete")), boolean(get(exploration, "original_trace_input_matches")) and boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0 });
+        , .{ target, kind, str(get(report, "error_message")) orelse kind, try state.named(d, wire.findingWitness(exploration)), int(get(exploration, "original_input_length")) orelse 0, breadcrumbs, boolean(get(exploration, "original_input_complete")), boolean(get(exploration, "original_trace_input_matches")) and boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0 });
         if (boolean(get(exploration, "original_trace_input_matches"))) {
             try fuzzRegions(a, d, target, null, "finding", "", get(trace, "regions"), "unbaselined", .null);
             try fuzzTrace(d, target, null, "finding", trace);
@@ -694,9 +708,10 @@ fn fuzzRegionSummary(a: Allocator, d: db.Database, target: i64, report: Json) !v
     );
 }
 
-fn fuzzExample(d: db.Database, target: i64, example: Json) !i64 {
+fn fuzzExample(state: *const State, d: db.Database, target: i64, example: Json) !i64 {
     const name = str(get(example, "name")) orelse return error.MissingExampleName;
     const witness = try witnessId(d, get(example, "input_sha256")) orelse return error.MissingExampleWitness;
+    if (!state.sent.contains(witness)) return error.MissingExampleWitness;
     const outcome = str(get(example, "outcome")) orelse return error.MissingExampleOutcome;
     const trace = get(example, "diagnostics");
     return writeId(d,
@@ -706,7 +721,7 @@ fn fuzzExample(d: db.Database, target: i64, example: Json) !i64 {
     , .{ target, name, str(get(example, "revision")), witness, outcome, number(get(example, "duration_ms")) orelse 0, str(get(example, "finding_kind")), int(get(example, "trace_rules_passed")), int(get(example, "capture_complete")) orelse int(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) });
 }
 
-fn fuzzGoal(d: db.Database, target: i64, goal: Json, required: bool) !void {
+fn fuzzGoal(state: *const State, d: db.Database, target: i64, goal: Json, required: bool) !void {
     const first = get(goal, "first");
     try d.run(
         \\INSERT INTO fuzz_goals(target_id,name,required,reached,hit_inputs,first_source,first_attempt,first_elapsed_ms,witness_id)
@@ -716,7 +731,7 @@ fn fuzzGoal(d: db.Database, target: i64, goal: Json, required: bool) !void {
         \\ first_source=excluded.first_source,first_attempt=excluded.first_attempt,
         \\ first_elapsed_ms=CASE WHEN excluded.first_attempt IS NULL THEN NULL ELSE coalesce(excluded.first_elapsed_ms,fuzz_goals.first_elapsed_ms) END,
         \\ witness_id=coalesce(excluded.witness_id,fuzz_goals.witness_id)
-    , .{ target, str(get(goal, "name")), required, boolean(get(goal, "reached")), int(get(goal, "inputs")), str(get(first, "source")), int(get(first, "attempt")), int(get(first, "elapsed_ms")), try witnessId(d, get(first, "input_sha256")) });
+    , .{ target, str(get(goal, "name")), required, boolean(get(goal, "reached")), int(get(goal, "inputs")), str(get(first, "source")), int(get(first, "attempt")), int(get(first, "elapsed_ms")), try state.named(d, wire.goalWitness(first)) });
 }
 
 fn baselineValue(comparison: Json, name: []const u8, region: ?i64, key: []const u8, observed: ?i64, can_match: bool) ?i64 {

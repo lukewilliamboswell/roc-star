@@ -19,8 +19,10 @@ SuiteStream := [].{
 	Status : [Verified, PassedBounded, Improved, Inconclusive, Finding, Failed]
 
 	## Why a member got its status, in the order the supervisor asks.
-	## `Incoherent` is not a reason the supervisor has yet: see `Defect`.
-	Reason : [HostError, RecordError, Deadline, Interrupted, ModelCrash, Signaled, TruncatedFrame, NoExitStatus, Incoherent, ByVerdict, ByExitCode, ByMutants]
+	## `VerdictExitMismatch` is a worker whose exit status contradicts its
+	## verdict, and `NoVerdict` one that owes a verdict, sends none and exits
+	## with status 0. Both are errors: the worker broke its protocol.
+	Reason : [HostError, RecordError, Deadline, Interrupted, ModelCrash, Signaled, TruncatedFrame, NoExitStatus, VerdictExitMismatch, ByVerdict, NoVerdict, ByExitCode, ByMutants]
 
 	Grade : { status : Status, reason : Reason }
 
@@ -204,10 +206,21 @@ SuiteStream := [].{
 		_ => Failed
 	}
 
-	## What the supervisor in `src/suite_command.zig` trusts and a careful one
-	## would not. A real recording shows each of them: see `main.roc`.
+	## The exit status a worker gives with its verdict: 0 when it passed, 1
+	## for missing evidence or a finding. Any other verdict is an error
+	## whatever the exit status.
+	verdict_exit : I64 -> Try(I64, [AnyExit])
+	verdict_exit = |verdict| match verdict {
+		0 | 4 | 5 => Ok(0)
+		1 | 2 => Ok(1)
+		_ => Err(AnyExit)
+	}
+
+	## What a careless supervisor trusts. The supervisor in
+	## `src/suite_command.zig` has none of these: each is a mutant of the
+	## small world below, and a search of it names the rule that catches it.
 	##
-	## - `TrustsVerdict`: a passing verdict stands whatever the exit status.
+	## - `TrustsVerdict`: a verdict stands whatever the exit status.
 	## - `PassesSilence`: a worker that should send a verdict and sends none
 	##   passes on exit status 0.
 	## - `KeepsLastVerdict`: a second verdict replaces the first.
@@ -215,11 +228,9 @@ SuiteStream := [].{
 	##   stored without the link.
 	Defect : [TrustsVerdict, PassesSilence, KeepsLastVerdict, LinksUnsentWitness]
 
-	as_built : List(Defect)
-	as_built = [TrustsVerdict, PassesSilence, KeepsLastVerdict, LinksUnsentWitness]
-
 	## The grade of a member with one worker, from what that worker did: the
-	## first reason that applies.
+	## first reason that applies. With no defects this is the supervisor's
+	## own grading.
 	grade : List(Defect), State -> Grade
 	grade = |defects, state| {
 		failed = |reason| { status: Failed, reason }
@@ -240,13 +251,13 @@ SuiteStream := [].{
 				Unknown => failed(NoExitStatus)
 				Known(Killed) => failed(Signaled)
 				Known(Code(code)) => match state.verdicts.last() {
-					Ok(verdict) => if status_of(verdict) == Verified and code != 0 and !defects.contains(TrustsVerdict) {
-						failed(Incoherent)
+					Ok(verdict) => if verdict_exit(verdict).map_ok(|expected| code != expected) == Ok(Bool.True) and !defects.contains(TrustsVerdict) {
+						failed(VerdictExitMismatch)
 					} else {
 						{ status: status_of(verdict), reason: ByVerdict }
 					}
 					Err(_) => if code == 0 and sends_verdict(state.kind) and !defects.contains(PassesSilence) {
-						failed(Incoherent)
+						failed(NoVerdict)
 					} else {
 						{
 							status: match code {
@@ -360,6 +371,19 @@ SuiteStream := [].{
 			},
 		),
 		Model.step_always(
+			"a member graded by its verdict exited with the status that verdict gives",
+			|taken| match graded_worker(taken) {
+				Ok({ worker, grade: { status: _, reason: ByVerdict } }) => match worker.verdicts.last() {
+					Ok(verdict) => match verdict_exit(verdict) {
+						Ok(expected) => worker.exit == Known(Code(expected))
+						Err(AnyExit) => Bool.True
+					}
+					Err(_) => Bool.False
+				}
+				_ => Bool.True
+			},
+		),
+		Model.step_always(
 			"a verified member's stream ended whole and unstopped",
 			|taken| match graded_worker(taken) {
 				Ok({ worker, grade: { status: Verified, reason: _ } }) => !worker.truncated and !worker.invalid and !worker.refused and !worker.broke and worker.stop == Running
@@ -391,6 +415,14 @@ SuiteStream := [].{
 			},
 		),
 		Model.step_sometimes(
+			"a member whose verdict and exit status disagree is an error",
+			|{ before: _, event, after: _ }| event == MemberEnd({ status: Failed, reason: VerdictExitMismatch }),
+		),
+		Model.step_sometimes(
+			"a member whose worker owes a verdict and sends none is an error",
+			|{ before: _, event, after: _ }| event == MemberEnd({ status: Failed, reason: NoVerdict }),
+		),
+		Model.step_sometimes(
 			"a frame is refused",
 			|{ before: _, event, after: _ }| match event {
 				FrameEnd(Refused(_)) => Bool.True
@@ -415,17 +447,17 @@ SuiteStream := [].{
 	stored_late : Model.Rule(State, Event, Bool)
 	stored_late = Model.sometimes("a frame is stored after the worker is stopped", |state| state.stored_after_stop)
 
-	## The supervisor's grading as it is written, checked against a recording:
-	## the grade a member got is the first reason that applies to what its
-	## worker did. A model run that crashed may be graded a finding from the
-	## health record it left, which the recording does not hold.
+	## The supervisor's grading, checked against a recording: the grade a
+	## member got is the first reason that applies to what its worker did. A
+	## model run that crashed may be graded a finding from the health record
+	## it left, which the recording does not hold.
 	follows_precedence : Model.Rule(State, Event, Bool)
 	follows_precedence = Model.step_always(
 		"a member's grade is the first reason that applies",
 		|taken| match graded_worker(taken) {
 			Ok({ worker, grade: given }) => {
 				crash_finding = given == { status: Finding, reason: ModelCrash } and worker.kind == Explore and worker.exit != Known(Code(0)) and !worker.refused and worker.stop == Running and !worker.broke
-				crash_finding or given == grade(as_built, worker)
+				crash_finding or given == grade([], worker)
 			}
 			Err(_) => Bool.True
 		},
@@ -480,7 +512,7 @@ SuiteStream := [].{
 		reason : Str,
 		status : Str,
 		exited : I64,
-		code : I64,
+		exit_code : I64,
 		truncated : I64,
 		reaped : I64,
 		unread : U64,
@@ -544,7 +576,7 @@ SuiteStream := [].{
 				"record_error" => Ok(Stopped({ stop: OnRecordError, unread: row.unread }))
 				other => unknown("stop reason", other)
 			}
-			("point", "worker.exit") => Ok(Exited(if (row.exited == 1) Code(row.code) else Killed))
+			("point", "worker.exit") => Ok(Exited(if (row.exited == 1) Code(row.exit_code) else Killed))
 			("point", "stream.end") => Ok(StreamEnd({ truncated: row.truncated == 1 }))
 			("end", "worker") => Ok(WorkerEnd(if (!row.error.is_empty()) Broke(row.error) else if (row.reaped == 1) Reaped else Unreaped))
 			("end", "member") => {
@@ -568,7 +600,9 @@ SuiteStream := [].{
 					"signaled" => Signaled
 					"truncated_frame" => TruncatedFrame
 					"no_exit_status" => NoExitStatus
+					"verdict_exit_mismatch" => VerdictExitMismatch
 					"verdict" => ByVerdict
+					"no_verdict" => NoVerdict
 					"exit_code" => ByExitCode
 					"mutants" => ByMutants
 					other => {
@@ -669,7 +703,7 @@ expect Model.check(with_goal({ ..careful, system: Posix }, SuiteStream.stored_la
 expect Model.check(with_goal(careful, SuiteStream.stored_late), { depth: 20 }).verdict == Unreached({ rule: "a frame is stored after the worker is stopped", extent: Exhausted })
 expect Model.check(with_goal({ ..careful, system: Posix }, SuiteStream.left_unread), { depth: 20 }).verdict == Unreached({ rule: "a stopped worker leaves telemetry unread", extent: Exhausted })
 
-# Each defect of the supervisor as built, by a shortest run that shows it.
+# Each defect as a mutant of the supervisor, by a shortest run that shows it.
 expect Model.check(SuiteStream.world({ ..careful, defects: [PassesSilence] }), { depth: 20 }).verdict == Violated({
 	rule: "a verified member whose worker sends verdicts sent one, and it says verified",
 	trace: [MemberBegin({ kind: Fuzz, system: Windows }), WorkerBegin(ForMember), Exited(Code(0)), StreamEnd({ truncated: Bool.False }), WorkerEnd(Reaped), MemberEnd({ status: Verified, reason: ByExitCode })],

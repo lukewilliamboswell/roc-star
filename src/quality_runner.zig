@@ -995,9 +995,11 @@ const CoverageProgress = struct {
             if (i >= self.tally.goals.len or self.first_reported[i]) continue;
             self.first_reported[i] = true;
             const digest = std.fmt.bytesToHex(goal.first_sha256, .lower);
+            // The frame names the witness only when it was sent.
+            var sent = false;
             if (goal.witness_saved != 0) {
                 const path = goalWitnessPath(self.allocator, self.witnesses, i) catch continue;
-                emitSuiteWitness(self.allocator, path);
+                sent = emitSuiteWitness(self.allocator, path, goal.first_sha256);
             }
             suite_wire.emit(.fuzz_goal, .{
                 .name = self.tally.goals[i].name,
@@ -1008,7 +1010,7 @@ const CoverageProgress = struct {
                     .source = if (containsDigest(self.initial_corpus, goal.first_sha256)) "corpus" else "exploration",
                     .attempt = goal.first_attempt,
                     .elapsed_ms = elapsed_ms,
-                    .input_sha256 = &digest,
+                    .input_sha256 = if (sent) @as(?[]const u8, &digest) else null,
                 },
             });
         }
@@ -2278,9 +2280,13 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     try atomicWrite(allocator, summary_path, summary);
 }
 
-fn emitSuiteWitness(allocator: Allocator, path: []const u8) void {
-    const bytes = readFile(allocator, path, max_input_len) catch return;
+/// Send a saved input as a witness, and say whether it was sent. With
+/// `expected`, only the input that digest names is sent.
+fn emitSuiteWitness(allocator: Allocator, path: []const u8, expected: ?[32]u8) bool {
+    const bytes = readFile(allocator, path, max_input_len) catch return false;
+    if (expected) |digest| if (!std.mem.eql(u8, &(hashBytes(bytes) catch return false), &digest)) return false;
     suite_wire.emitRaw(.fuzz_witness, bytes);
+    return true;
 }
 
 const SuiteWitnessPreview = struct {
@@ -3217,7 +3223,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             var ex_diag: ExampleDiagnostics = .{};
             const result = try runExample(allocator, executable, example, index, report_dir, log_path, options, adapter, null, &ex_diag);
             if (suite_wire.active()) {
-                emitSuiteWitness(allocator, result.input_path);
+                _ = emitSuiteWitness(allocator, result.input_path, null);
                 suite_wire.emit(.fuzz_example, result);
             }
             try example_reports.append(allocator, result);
