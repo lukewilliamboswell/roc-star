@@ -283,7 +283,7 @@ Star.mark!("checked")
 
 Register rules before the region's first event (you can also register one rule
 at a time with `Star.before!`, `Star.count!`, and `Star.forbidden!`). Events in
-a region are direct `Star.mark!` calls and completed immediate-child
+a region are direct `Star.mark!` and `Star.event!` calls and completed immediate-child
 `Star.measure!` or `Star.start_measure!` regions; a grandchild completion
 belongs to its immediate parent.
 
@@ -297,6 +297,44 @@ capture truncation never turns an invalid trace into a passing one and never
 invalidates completed allocation statistics. Run
 `./my-target replay INPUT --detailed` to inspect ordered events, explicit gaps,
 and unfinished regions.
+
+[#events-with-values]
+== Record events with values
+
+`Star.mark!` records that something happened. `Star.event!` also records a
+value, so that a rule checked later can be about amounts, ids and results as
+well as order:
+
+[source,roc]
+----
+Star.event!("reserved", { transfer: id, account: from, amount: amount })
+----
+
+The value is any Roc value that can be encoded by its type: a record, a tag
+union, a list, a string or a number. Trace rules and goals treat the event as
+a `Star.mark!` of the same name.
+
+A suite records the events of each declared example and of each failing input
+in the `trace` table of its report. The row has `scope` `app`, `phase`
+`point`, the event's name, and the encoded value as its `payload`, with
+nothing wrapped around it. `worker_seq` is the event's number within its
+input, from 1, and `worker_ns` is its time since the input began; both are
+taken when the app makes the event. `trace_meta` names the encoding under
+`payload_encoding`. To check the values, read them back into the same Roc type
+in a trace target's `decode`; see
+xref:traces.adoc#check-recorded-runs[Check recorded runs against a model].
+`tests/trace/ledger.roc` and `tests/trace/TransferOrder.roc` show the whole
+check, with one rule about order and one about amounts.
+
+One input keeps its first 1,024 events and 262,144 bytes of values, and a
+value over 4,096 bytes is recorded as its length and SHA-256,
+`{"len":n,"hash":"..."}`. Later events still count for trace rules and goals.
+A `host` record named `app.gap` says how many were left out, so refuse a
+recording that has one before trusting a rule about a whole input. A
+campaign's generated inputs are not recorded.
+
+Name the field of a one-field record: `{ amount: amount }`. Roc 0.1.0 encodes
+the shorthand `{ amount }` as the bare value.
 
 [#allocation-ratchets]
 == Hold allocations under a baseline

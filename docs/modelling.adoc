@@ -297,6 +297,11 @@ event kinds that stayed disabled throughout the search. Setting
 `paired_target_name` links the exhaustive search and its companion fuzz target
 together in the suite view.
 
+A `Model.trace_target` can be a member of the same suite. The suite checks its
+declared recordings and reports the result as a fuzz member with the note
+`trace_target`. It runs no campaign and no profile for that member, because a
+recording is the member's only input.
+
 Build the executable, run the model targets into SQLite, and open the report:
 
 [source,sh]
