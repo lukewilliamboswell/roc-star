@@ -1106,14 +1106,12 @@ fn printHelp() void {
         \\  TARGET replay INPUT [--detailed]    reproduce with optional logical trace
         \\  TARGET validate DATABASE.sqlite... (--query-file=FILE.sql | --query=SQL) [--integrity=SQL]
         \\                                     check recordings in other programs' SQLite databases:
-        \\                                     each row the query returns is one row of a recording, and
-        \\                                     a `trace` column separates several recordings. Each
+        \\                                     each row the query returns is one JSON line of a recording,
+        \\                                     and a `trace` column separates several recordings. Each
         \\                                     database must say whether its recording is whole
         \\                                     (trace_integrity, or --integrity=SQL). Names the goals each
         \\                                     recording reached (--detailed: and missed); exit 1 when a
         \\                                     recording is rejected, incomplete or unreadable
-        \\  TARGET validate --rows=SAVED.recording
-        \\                                     print a saved recording as text: its header, then its rows
         \\  TARGET measure INPUT               collect named allocation observations
         \\  TARGET retain INPUT --name NAME --output DIR  preserve original witness
         \\  TARGET minimize INPUT OUTPUT [OPTIONS] minimize within the campaign budget
