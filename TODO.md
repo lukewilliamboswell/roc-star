@@ -1,8 +1,8 @@
 # Trace validation: remaining work
 
 This branch adds checking a recorded run against a `Model.Machine`:
-`Model.check_trace`, `Model.trace_target`, the `TARGET validate` command, a
-`trace` table in a suite's `results.sqlite`, and two chapters
+`Model.check_recording`, `Model.trace_target`, the `TARGET validate` command,
+`Star.event!`, a `trace` table in a suite's `results.sqlite`, and two chapters
 (`docs/traces.adoc`, `docs/platform-observability.adoc`). The same contract is
 implemented on the `trace-observatory` branches of roc-ray and
 roc-native-windows, which are the other two platforms it was tried on.
@@ -44,8 +44,6 @@ work was done on. Run it on Linux or macOS before merging.
       note `trace_target` and `"input":"recording"` on its `member` record.
       A kind of its own needs the report's views and the embedded report
       app to learn it.
-- [ ] A trace target with no declared example is `verified` in a suite with
-      nothing checked.
 - [ ] The supervisor never writes the `crash` ending: a supervisor that dies
       leaves a recording without `run.end`.
 
@@ -62,25 +60,28 @@ work was done on. Run it on Linux or macOS before merging.
 - [ ] Declare the query in the target, so `validate DATABASE` needs no
       `--query-file` (an ABI change).
 
-## `validate`
+## `validate` and the model API
 
-- [ ] Print which goals each recording reached, and a summary of goals across
-      the recordings of one run. It prints a count today.
-- [ ] Accept several databases in one call.
-- [ ] Check completeness itself. When the database has `trace_integrity`,
-      report a recording that lost records or has no `run.end` as
-      `incomplete`, so an accepted verdict does not depend on every query
-      author selecting a `lost` column.
-- [ ] Give `decode` a recording's constants once. `lost`, `detail` and
-      `payloads` are repeated on every row today.
-- [ ] Decode a nested JSON column straight into a record field, to replace
-      flattening with `->>` and a second parse with `Model.json_text`.
 - [ ] Report the `seq` of the record a rejection is about. `at` counts decoded
       events.
 - [ ] A test-targets case that runs `validate` end to end. The scripts used
       for the checks so far are not in the repository.
 - [ ] Decide whether a target timeout is `rejected` (as now, matching
       `replay`) or its own verdict.
+- [ ] A way to read an accepted verdict's goals without its whole final
+      state. `tests/trace` has a local helper, because a 20-field state with
+      timing-dependent fields makes whole-verdict expects brittle.
+- [ ] A public way to build a recording, or to check typed rows, in a test.
+      Tests and fixtures write the header as text today, so a change to the
+      header touches each of them and their seeds in `tests/targets.json`.
+- [ ] `Model.map_rows` numbers rows in the list it is given, which is wrong
+      after a decoder filters rows.
+- [ ] `needs` cannot say that a key must be present with any value.
+- [ ] `validate` prints `1 rows`.
+- [ ] A recording's integrity is the database's own account. A recorder that
+      miscounts, an `--integrity` query that states it by hand, and a saved
+      file whose values were edited are not caught. `Model.check_trace` checks
+      events only and stays public for hand-written event lists.
 
 ## Roc compiler
 
@@ -109,48 +110,35 @@ work was done on. Run it on Linux or macOS before merging.
 
 ## One contract on three platforms
 
-The chapter is the contract. The three hosts were written while it was still
-changing and differ in places:
+The chapter is the contract. All three hosts now use its names:
+`trace_integrity`, the `trace_meta` keys, the `run.end` payload, an app
+payload that is the app's value, and `driver` with `spec.step` records.
+What still differs:
 
-- [ ] The completeness view is `trace_integrity` in the chapter and here,
-      `trace_completeness` in roc-ray, and keys of `trace_meta` in
-      roc-native-windows.
-- [ ] Here, a relayed record's own order and time are the columns
-      `worker_seq` and `worker_ns`, where the chapter puts them in the
-      payload; the worker's capture has its own keys in `trace_meta`
-      (`app_full_buffer`, `app_event_limit`); and no `spec.step` record is
+- [ ] Here, the worker's capture has its own keys in `trace_meta`
+      (`app_full_buffer`, `app_event_limit`), and no `spec.step` record is
       written although `driver` is `spec`.
-- [ ] An app record's payload is the app's value in the chapter and in
-      roc-ray, and `{"value": ...}` in roc-native-windows.
-- [ ] `run.end` payloads, `trace_meta` keys and the names of the settings
-      (detail, payloads, full buffer) differ between the hosts.
+- [ ] roc-native-windows has two detail dials, and stubs that answer at once
+      are not marked as a spec's answers. roc-ray never writes the
+      `interrupted` ending and hashes an effect's app-supplied values as one
+      object.
+- [ ] `payload_encoding` is one key, and the chapter lets a host's records
+      and an app's use different encodings.
 - [ ] The suites in roc-ray and roc-native-windows name this platform by a
-      relative path to a checkout beside them. They need a released roc-star
-      with the trace API.
-
-## Spec runners
-
-A platform's built-in behaviour harness is the best source of recordings, and
-it is also a second driver that a host model does not have.
-
-- [ ] roc-native-windows: spec steps inject events and poll the pump
-      themselves, and simulated effects are not counted as work in hand, so
-      the rule "queued work keeps the pump awake" holds vacuously in spec
-      runs. Drive specs through the live path, then drop the machine's
-      exemption.
-- [ ] On each platform, one command that runs the specs, records them and
-      validates every recording, wired into CI.
-- [ ] Guidance in `docs/platform-observability.adoc` for harness authors:
-      record each harness step, say in `trace_meta` what drove the run, and
-      keep one run that no harness drives.
+      path to a checkout beside them. They need a released roc-star with the
+      trace API, and so does CI on both: each has one command that runs its
+      specs, records them and validates every recording, and neither runs it
+      in CI yet.
 
 ## Open decisions in the other repositories
 
-- [ ] roc-ray: messages staged in the cycle an exit key arrives are dropped
-      without reaching `update!`; the host drains PCM in a different order
-      from `models/host_teardown.qnt`; only `Task.sleep!` reports
-      `cancelled`.
-- [ ] roc-native-windows: app events from a pure turn need a store cell and a
-      mounted element. The engine (roc-signals) should let a handler's writes
-      carry commands; hashing the whole executable for `app_build` costs
-      about 45 ms at startup.
+- [ ] roc-ray: a scripted exit key enters by the virtual keyboard, so the loop
+      stops before `update!` and the messages staged in that cycle are
+      dropped; a hardware key stops between cycles and drops nothing. The host
+      drains PCM in a different order from `models/host_teardown.qnt`.
+- [ ] roc-native-windows: `Trace.event` from a pure turn needs `Engine.emit`,
+      which is a draft pull request in roc-signals
+      ([#336](https://github.com/lukewilliamboswell/roc-signals/pull/336));
+      the platform names that engine by a local path until it is released. A
+      page crash panics in a thread-local destructor, which predates this
+      work.

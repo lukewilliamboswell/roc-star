@@ -136,10 +136,13 @@ follow the order of writing, not the order of events.
 
 Some records are made in a process that cannot reach the counter, such as a
 worker that runs the app while a supervisor writes the database. Number those
-records when the supervisor receives them, keep the worker's own order in the
-payload, and say in `trace_meta` that they are relayed. A relayed record's time
-is the time of relay, so put the worker's measured costs in the payload of its
-`end` record; the difference between its `begin` and `end` times means nothing.
+records when the supervisor receives them, and say in `trace_meta` that they
+are relayed. Keep the worker's own order and time as well, taken when the
+worker made the record. Put them in columns, such as `worker_seq` and
+`worker_ns`, when the payload is an app's value and has no room for them. A
+relayed record's `ts_ns` is the time of relay, so put the worker's measured
+costs on its `end` record; the difference between its `begin` and `end` times
+means nothing.
 
 == The trace table
 
@@ -244,10 +247,45 @@ flattens a key into one column and a decoder reads that column as one type.
 Write an integer that may not fit in 64 signed bits, such as a `U64` of
 entropy, as a string: SQLite reads a larger JSON number as a rounded `REAL`.
 
-Provide a one-row view named `trace_integrity` with the columns `records`,
-`lost` (the highest `seq` less the number of rows) and `ended` (1 when
-`run.end` is present). A query author would otherwise write that arithmetic
-in every query.
+[#trace-integrity]
+=== Say whether the recording is whole
+
+Provide a one-row view named `trace_integrity`:
+
+[cols="1,1,3",options="header"]
+|===
+|Column |Type |Meaning
+
+|`records` |`INTEGER` |The number of records in `trace`.
+|`lost` |`INTEGER NOT NULL` |The records the recorder dropped: the highest
+`seq` less the number of rows.
+|`ended` |`INTEGER NOT NULL` |1 when `run.end` is present, otherwise 0.
+|===
+
+[source,sql]
+----
+CREATE VIEW trace_integrity AS
+SELECT count(*) AS records,
+       coalesce(max(seq), 0) - count(*) AS lost,
+       EXISTS (SELECT 1 FROM trace WHERE scope = 'host' AND name = 'run.end') AS ended
+FROM trace;
+----
+
+`TARGET validate` reads this view and every `trace_meta` row before it runs a
+model author's query, and puts them at the head of each recording it gives a
+model. The verdict depends on them before any row: a recording with `lost`
+above zero or `ended` at 0 is `incomplete` whatever its rows hold, and a
+database without the view is not checked at all. The view is therefore part of
+the contract. It must also answer on a database whose run was killed, read
+with its write-ahead log.
+
+The view is about the whole database. When a query splits it into several
+recordings, each is whole only if the run is. `ended` says that `run.end` is
+present and nothing more: an interrupted run that wrote `run.end` has `ended`
+1 and names its ending in that record. `lost` counts unused numbers. It does
+not count events a source reported dropping in a record of its own.
+
+=== Say how the recording was made
 
 Keep one row per key in `trace_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 which can also be a view:
@@ -266,21 +304,20 @@ enough.
 |`payloads` |`full`, `hashed` or `none`; see <<detail-and-payloads>>.
 |`payload_encoding` |The encoding of the values in `payload`, such as `json` or
 `cbor`; see <<payload-encoding>>.
-|`full_buffer` |`wait` or `drop`: what the recorder did when its buffer was full.
-|`driver` |`live` for a run driven by its user, `spec` for one driven by the spec
-runner; see <<spec-runners>>.
+|`full_buffer` |`wait` or `drop`: what the recorder does when it cannot keep
+up. A source with a buffer of its own, such as a worker whose events are
+relayed, has its own key.
+|`driver` |`live` for a run driven by its user or the system, `spec` for one
+whose inputs a spec runner or harness supplies; see <<spec-runners>>.
 |===
 
-A query can put a `trace_meta` value on every row. A decoder uses it to refuse
-a recording from another build, or one recorded at a detail level that leaves
-out records its machine needs:
+Every `trace_meta` row reaches the model with the recording. A model author
+lists the settings a machine depends on, such as
+`needs: [("detail", ["debug"])]`, and a recording made at another value, or
+one that does not state the key, is refused. Write every key in every run,
+including a run that was cut short, and keep each value a plain word.
 
-[source,sql]
-----
-SELECT seq, name, payload,
-       (SELECT value FROM trace_meta WHERE key = 'detail') AS detail
-FROM trace ORDER BY seq;
-----
+=== End the run with a record
 
 The last record of a run is a `point` named `run.end` whose payload says how
 the run ended:
@@ -350,8 +387,8 @@ Levels need not nest. A level for checking the host wants its internal steps
 without the volume of every draw call, which a level for profiling a frame
 wants. Measure what a kind of record costs before putting it in a level that
 is on by default, and document which records each level holds: a machine
-written for records a level leaves out sees an empty run, so its decoder must
-read `detail` and refuse.
+written for records a level leaves out sees an empty run, so its author lists
+the levels it accepts and a recording made at another is refused.
 
 Payloads can hold what a user typed. Offer three settings and record which one
 was used:
@@ -389,11 +426,18 @@ entrypoint call that produced it, so that app records and host records
 interleave in the order things happened. Where the host applies results after
 the call returns, record the call's `end` once they are applied.
 
-The payload of an app record is the app's value, encoded.
+The payload of an app record is the app's value and nothing else, in the
+encoding `trace_meta` names.
 
 Ask for the app's own values, not for text, and derive the encoder from the
-type, so that the app author names no format. A value encoded from a Roc type
-can be decoded into the same type by the model.
+type. Keep the encoding out of the effect's signature, so that the app author
+names no format and the encoding can change without touching an app. A value
+encoded from a Roc type can be decoded into the same type by the model.
+
+The `payloads` setting applies to these values. Under `hashed`, an app's
+payload is the length and hash alone, which has the same shape as an app value
+with those two fields, so a model author must list `payloads` among the
+settings a machine needs.
 
 == Keep the app's decisions importable
 
@@ -432,20 +476,39 @@ repeat, and they reach the cancellations and failures that a person seldom
 does. Make every spec run a recording a model can check.
 
 * Record spec runs with payloads `full` and a full buffer that waits. Their
-  inputs are the spec's own.
-* Write `driver` as `spec` in `trace_meta`, and record each step the runner
-  takes as a `point` named `spec.step` whose payload names the step. A reader
-  can then see which records a step caused.
-* Drive the host through the path a live run takes. A runner that injects an
-  event and then pumps the host itself, or that answers an effect without the
-  host counting it as work in hand, is a second driver that your model of the
-  host does not have. The rules about waking and idling then hold for a reason
-  a live run does not share, or fail for one.
-* Where the runner must differ, such as virtual time, record the difference
-  as a record of its own, and give the machine an event for it.
+  inputs are the spec's own. A test that uses a spec run to check a user's
+  default settings must then ask for those settings.
+* Write `driver` as `spec` in `trace_meta`, and record every step the runner
+  takes as a `point` named `spec.step` whose payload names the step, at every
+  detail level and payload setting. Include the steps that set up before the
+  app starts and the steps that only check. A reader can then see which
+  records a step caused.
+* Drive the host through the path a live run takes. Sort each step into one of
+  three kinds. A step that stands for a message from the system wakes the host
+  as that message does. A step that answers an effect the runner holds, or
+  moves a clock, wakes nothing, and the held effect must already count as work
+  in hand. A step that only reads or stages changes nothing.
+* Record which path an injected input took when it is not the live one, such
+  as a virtual keyboard. That path can decide where the loop stops and what is
+  still queued when it does.
+* If the runner pumps the host itself, record each such tick, and give the
+  machine the rule that a tick runs only a host that is already awake.
+* Where the runner must differ, such as virtual time or a run with no window,
+  record the difference as a record of its own and give the machine an event
+  for it. A difference that holds for the whole run is one record at the
+  start. A deadline the runner passes needs a rule that ties it to the clock
+  record.
+* Test the result by removing every exemption for spec runs from the machine.
+  Each rule that then fails is a fault in the runner or in the host.
 * Provide one command that runs the specs, records each and validates every
-  recording against the platform's machines, and run it in CI.
-* Keep at least one recording that no runner drove.
+  recording against the platform's machines and the app's own, and run it in
+  CI. Let a case state the verdict it expects: a spec that must crash should
+  still leave an accepted recording, and a run that is killed should leave an
+  incomplete one. Give a failed spec, a rejected recording and an incomplete
+  recording different outcomes.
+* Keep at least one recording that no runner drove, made with payloads `full`
+  so that rules about values have something to compare. Record it again when
+  the names change.
 
 == Conformance checklist
 
@@ -455,8 +518,8 @@ does. Make every spec run a recording a model can check.
   effect.
 . Each record has a sequence number from one counter, taken at the point of
   effect.
-. A lost record leaves a gap in the sequence, and `trace_integrity` counts the
-  gaps.
+. A lost record leaves a gap in the sequence, and `trace_integrity` reports
+  `records`, `lost` and `ended`, also for a run that was killed.
 . The run ends with `run.end`, a clean exit closes every open `begin`, and a
   crash leaves a readable prefix.
 . Each record names the effect, task or job it is about in a column.
