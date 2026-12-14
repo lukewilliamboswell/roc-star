@@ -185,10 +185,9 @@ about a piece of work, such as a job's cancellation, takes that work's `begin`
 even when it is made inside another call.
 
 |`payload`
-|`TEXT`
-|A JSON value holding the arguments (on `begin` and `point`) or the result (on
-`end`), or `NULL`. A value encoded from a Roc type is not always an object: a
-tag without a payload encodes as a string, such as `"Checkout"`.
+|`TEXT` or `BLOB`
+|The arguments (on `begin` and `point`) or the result (on `end`), in an
+encoding you choose, or `NULL`; see <<payload-encoding>>.
 |===
 
 [source,sql]
@@ -201,7 +200,7 @@ CREATE TABLE trace (
     phase   TEXT NOT NULL CHECK (phase IN ('begin', 'end', 'point')),
     name    TEXT NOT NULL,
     span    INTEGER,
-    payload TEXT
+    payload
 );
 
 CREATE TABLE trace_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -221,10 +220,29 @@ id or bytes allocated. If one database holds several units a user checks
 separately, such as the members of a suite, add a column that names the unit:
 a query selects it as `trace` to get one verdict for each.
 
-Give a payload key one JSON type wherever it appears. A query flattens a key
-into one column, and a decoder reads that column as one type. Write an integer
-that may not fit in 64 signed bits, such as a `U64` of entropy, as a string:
-SQLite reads a larger JSON number as a rounded `REAL`.
+[#payload-encoding]
+=== Choose an encoding for payloads
+
+The encoding of `payload` is yours to choose, and it can differ between your
+own records and an app's. Say which you use in `trace_meta` under
+`payload_encoding`, as a plain word such as `json` or `cbor`, and document it.
+A model author decodes a payload with the Roc format that matches; roc-star
+hands the column over as it is stored and does not interpret it.
+
+Two things should guide the choice:
+
+* SQL can read inside JSON text (`payload ->> 'id'`) and cannot read inside a
+  binary encoding. Keep the facts a query filters on, such as ids, kinds and
+  outcomes, in columns or in JSON.
+* A value whose type only the app knows is decoded whole, into the app's own
+  type. A typed binary encoding that Roc derives from the type, such as CBOR,
+  suits it: it keeps exact integers, fractions and bytes, and the app author
+  writes no encoder.
+
+If you use JSON, give a key one JSON type wherever it appears, because a query
+flattens a key into one column and a decoder reads that column as one type.
+Write an integer that may not fit in 64 signed bits, such as a `U64` of
+entropy, as a string: SQLite reads a larger JSON number as a rounded `REAL`.
 
 Provide a one-row view named `trace_integrity` with the columns `records`,
 `lost` (the highest `seq` less the number of rows) and `ended` (1 when
@@ -246,6 +264,8 @@ enough.
 |`host_os` |The operating system, when the host's rules differ between systems.
 |`detail` |The detail level that was recorded.
 |`payloads` |`full`, `hashed` or `none`; see <<detail-and-payloads>>.
+|`payload_encoding` |The encoding of the values in `payload`, such as `json` or
+`cbor`; see <<payload-encoding>>.
 |`full_buffer` |`wait` or `drop`: what the recorder did when its buffer was full.
 |`driver` |`live` for a run driven by its user, `spec` for one driven by the spec
 runner; see <<spec-runners>>.
@@ -337,9 +357,9 @@ Payloads can hold what a user typed. Offer three settings and record which one
 was used:
 
 `full`:: The payload is recorded. Use this for test and validation runs.
-`hashed`:: The payload is replaced by its length and a keyed hash, as
-`{"len":42,"hash":"9f2c..."}`. Rules about order and equality still work; the
-run cannot be run again from the recording.
+`hashed`:: The payload is replaced by its length and a keyed hash, in the same
+encoding, for example `{"len":42,"hash":"9f2c..."}`. Rules about order and
+equality still work; the run cannot be run again from the recording.
 `none`:: No payload. Only rules about order work.
 
 The setting covers values that came from the app or its user. The host's own
@@ -359,7 +379,7 @@ An app author wants rules in the app's terms: "an item was added", not "handler
 add a record with `scope` set to `app`:
 
 * Where the app's code may run effects, provide an effect that takes a name and
-  a value, encodes the value as JSON, and records it.
+  a value, encodes the value, and records it.
 * Where the app's code is pure, let it return the events with its other
   results, and record them when the host applies those results. The app stays
   pure.
@@ -369,10 +389,11 @@ entrypoint call that produced it, so that app records and host records
 interleave in the order things happened. Where the host applies results after
 the call returns, record the call's `end` once they are applied.
 
-The payload of an app record is the app's value, as JSON.
+The payload of an app record is the app's value, encoded.
 
-Ask for the app's own values, not for text. A value encoded from a Roc type can
-be decoded into the same type by the model.
+Ask for the app's own values, not for text, and derive the encoder from the
+type, so that the app author names no format. A value encoded from a Roc type
+can be decoded into the same type by the model.
 
 == Keep the app's decisions importable
 
@@ -441,8 +462,8 @@ does. Make every spec run a recording a model can check.
 . Each record names the effect, task or job it is about in a column.
 . `trace_meta` identifies the app build, the host build, the detail level and
   the payload setting.
-. Names are stable, and payloads are JSON that decodes into the app's or the
-  host's own types.
+. Names are stable, and payloads decode into the app's or the host's own types
+  with the encoding `trace_meta` names.
 . Costs are on the same rows, or join to them by `seq`.
 . An app can add its own events.
 . Spec runs are recorded, say so in `driver`, and are validated by one command.
