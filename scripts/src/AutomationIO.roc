@@ -6,10 +6,11 @@ import Integrity
 
 ## Small process and file helpers shared by release tooling. No shell evaluation.
 AutomationIO := [].{
-	parent = |path| {
-		name = Str.join_with(Str.split_on(Path.display(path), "/").drop_last(1), "/")
-		Path.utf8(if (name.is_empty()) "." else name)
-	}
+	parent = |path|
+		match Path.parent(path) {
+			Ok(directory) if !Path.display(directory).is_empty() => directory
+			_ => Path.utf8(".")
+		}
 	bytes! = |program, args, cwd| Script.command(OsStr.from_str(program)).capture!(args.map(OsStr.from_str), cwd, [])
 	text! = |program, args, cwd| AutomationIO.bytes!(program, args, cwd).map_ok(Str.from_utf8_lossy)
 	run! = |program, args, cwd| {
