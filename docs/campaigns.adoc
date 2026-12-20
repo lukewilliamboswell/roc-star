@@ -41,9 +41,10 @@ The most useful campaign limits are:
 |===
 
 `--max-input-size` bounds the raw binary input, not necessarily every typed
-list or string decoded from it. Enforce domain and resource limits in property
-preconditions or validated input types, and return `Fuzz.reject` before an
-operation becomes too expensive; see
+list or string decoded from it. Set `decode_limits` (`Fuzz.DecodeLimits`) and
+`valid` on the target specification to reject oversized or invalid mutated
+`Encoded` inputs before decoding allocates or `test!` runs, or enforce domain
+limits in property preconditions and return `Fuzz.reject`; see
 xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately].
 
 Do not confuse the campaign `--seed` with a saved *witness* (a single input
@@ -234,6 +235,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |Flag |Meaning
 |`--target=NAME` |Select one named target from a `Star.suite` executable.
 |`--list-targets` |List every independently selectable target and its kind.
+|`--policy=MODE` |Select the lowering policy reported by `Star.lowering_policy!`: `lss-speed` (default), `lss-dev`, `boxy-speed`, or `boxy-dev` (also `ROC_STAR_POLICY`, forwarded to child workers).
 |`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
 |`--help`, `-h` |Print usage information for the executable or a subcommand (`TARGET bench --help`, `TARGET suite --help`, `TARGET profile --help`).
 |===

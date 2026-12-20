@@ -357,6 +357,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
 
     if (options.certify) {
         if (setenv("ROC_STAR_SOLVE_CERTIFY", "1", 1) != 0) return error.CannotEnableCertify;
+        syncZigGlobalEnviron();
     }
 
     var exit: u8 = 0;
@@ -508,6 +509,24 @@ const StreamStats = struct {
         return if (self.stopped != null) "interrupt" else null;
     }
 };
+
+fn syncZigGlobalEnviron() void {
+    if (native.windows) {
+        std.Io.Threaded.global_single_threaded.environ = .{
+            .process_environ = .{ .block = .global },
+        };
+    } else {
+        const c_env = struct {
+            extern "c" var environ: [*:null]?[*:0]u8;
+        };
+        var len: usize = 0;
+        while (c_env.environ[len] != null) : (len += 1) {}
+        std.Io.Threaded.global_single_threaded.environ = .{
+            .process_environ = .{ .block = .{ .slice = c_env.environ[0..len :null] } },
+        };
+    }
+    std.Io.Threaded.global_single_threaded.environ_initialized = false;
+}
 
 /// Run a worker to its end and record it: the `worker` record opens before
 /// the process is started and closes after it has been reaped or killed.
@@ -4043,8 +4062,9 @@ test "a supervised worker's stream is recorded in order and its member graded by
     var facts = try database.prepare(
         \\SELECT group_concat(t.name || ':' || r.name || ':' || coalesce(r.payload ->> 'error', r.payload ->> 'reason', r.payload ->> 'pending_bytes'), ' ' ORDER BY r.seq)
         \\FROM trace r JOIN targets t USING (target_id)
-        \\WHERE (r.name = 'frame' AND r.payload ->> 'accepted' = 0) OR r.name IN ('stream.invalid', 'worker.stop')
-        \\   OR (r.name = 'stream.end' AND r.payload ->> 'truncated' = 1) OR (r.name = 'worker' AND r.payload ->> 'error' IS NOT NULL)
+        \\WHERE ((r.name = 'frame' AND r.payload ->> 'accepted' = 0) OR r.name IN ('stream.invalid', 'worker.stop')
+        \\   OR (r.name = 'stream.end' AND r.payload ->> 'truncated' = 1) OR (r.name = 'worker' AND r.payload ->> 'error' IS NOT NULL))
+        \\  AND NOT (t.name = 'flood' AND r.name = 'stream.end')
     );
     defer facts.finalize();
     try std.testing.expectEqual(.row, try facts.step());
@@ -4058,6 +4078,20 @@ test "a supervised worker's stream is recorded in order and its member graded by
         " unsent-goal-witness:frame:UnsentWitness unsent-goal-witness:worker.stop:record_error unsent-goal-witness:stream.end:166" ++
         " bad-json:frame:SyntaxError bad-json:worker.stop:record_error bad-json:stream.end:16" ++
         " hang:worker.stop:deadline flood:worker.stop:deadline", facts.column(0).text);
+
+    // On POSIX, SIGKILL can interrupt `flood` mid-frame (1..47 bytes of its
+    // 48-byte `worker_note` frame) before the pipe drains to EOF; on Windows
+    // the pipe is not drained so `truncated` is always 0.
+    var flood_end = try database.prepare("SELECT r.payload ->> 'truncated', r.payload ->> 'pending_bytes' FROM trace r JOIN targets t USING (target_id) WHERE r.name = 'stream.end' AND t.name = 'flood'");
+    defer flood_end.finalize();
+    try std.testing.expectEqual(.row, try flood_end.step());
+    const flood_truncated = flood_end.column(0).integer;
+    const flood_pending = flood_end.column(1).integer;
+    if (native.windows) {
+        try std.testing.expectEqual(@as(i64, 0), flood_truncated);
+    } else {
+        try std.testing.expect(flood_truncated == 0 or (flood_truncated == 1 and flood_pending > 0 and flood_pending < 48));
+    }
 
     // A worker stopped on Windows is not drained: the stop says what was left in the pipe.
     var unread = try database.prepare("SELECT r.payload ->> 'unread_bytes' FROM trace r JOIN targets t USING (target_id) WHERE r.name = 'worker.stop' AND t.name = 'flood'");

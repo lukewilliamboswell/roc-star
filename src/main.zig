@@ -171,17 +171,20 @@ fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
 ///
 /// Private measurement ownership containers and the held target are excluded
 /// from these counters.
-/// `g_alloc_count` counts application `roc_alloc` and `roc_realloc` calls, matching
-/// the roc test platform's `Host.alloc_count!`. `g_live_alloc_count` is the
-/// number of allocations still outstanding: a realloc replaces one block with
-/// another and so leaves the balance unchanged, which is why the reallocation
-/// path frees through the uncounted `deallocImpl` rather than `roc_dealloc`.
+/// `g_fresh_alloc_count` counts application `roc_alloc` calls alone (excluding
+/// `roc_realloc`, matching `Stats.allocs`). `g_alloc_count` counts application
+/// `roc_alloc` and `roc_realloc` calls, matching the roc test platform's
+/// `Host.alloc_count!`. `g_live_alloc_count` is the number of allocations
+/// still outstanding: a realloc replaces one block with another and so leaves
+/// the balance unchanged, which is why the reallocation path frees through
+/// the uncounted `deallocImpl` rather than `roc_dealloc`.
 ///
 /// `g_realloc_count` and `g_dealloc_count` count `roc_realloc` and
-/// `roc_dealloc` calls alone, so `g_alloc_count - g_realloc_count` is the
-/// number of `roc_alloc` calls. `g_requested_bytes` adds each allocation's
-/// length and each reallocation's full new length, failing on overflow. Only
-/// served requests are counted: one that fails ends the run.
+/// `roc_dealloc` calls alone, so `g_fresh_alloc_count + g_realloc_count ==
+/// g_alloc_count`. `g_requested_bytes` adds each allocation's length and each
+/// reallocation's full new length, failing on overflow. Only served requests
+/// are counted: one that fails ends the run.
+var g_fresh_alloc_count: u64 = 0;
 var g_alloc_count: u64 = 0;
 var g_live_alloc_count: u64 = 0;
 var g_realloc_count: u64 = 0;
@@ -280,6 +283,7 @@ pub export fn roc_alloc(length: usize, alignment: usize) callconv(.c) *anyopaque
     checkedAdd(&physical_live_allocs, 1);
     checkedAdd(&physical_live_bytes, length);
     if (!internal) {
+        checkedAdd(&g_fresh_alloc_count, 1);
         checkedAdd(&g_alloc_count, 1);
         checkedAdd(&g_live_alloc_count, 1);
         checkedAdd(&g_requested_bytes, length);
@@ -356,6 +360,146 @@ fn hostedDeallocCount() callconv(.c) u64 {
 /// Star.requested_bytes! (hosted): () => U64.
 fn hostedRequestedBytes() callconv(.c) u64 {
     return g_requested_bytes;
+}
+
+/// Star.counters! (hosted): () => Counters.
+fn hostedCounters() callconv(.c) abi.StarCounters {
+    return .{
+        .allocs = g_fresh_alloc_count,
+        .deallocs = g_dealloc_count,
+        .live_allocs = g_live_alloc_count,
+        .reallocs = g_realloc_count,
+        .requested_bytes = g_requested_bytes,
+    };
+}
+
+const LoweringPolicy = abi.BoxyDevOrBoxySpeedOrLssDevOrLssSpeed;
+var g_lowering_policy: LoweringPolicy = .lss_speed;
+
+fn parseLoweringPolicy(raw: []const u8) ?LoweringPolicy {
+    if (std.mem.eql(u8, raw, "lss-speed")) return .lss_speed;
+    if (std.mem.eql(u8, raw, "lss-dev")) return .lss_dev;
+    if (std.mem.eql(u8, raw, "boxy-speed")) return .boxy_speed;
+    if (std.mem.eql(u8, raw, "boxy-dev")) return .boxy_dev;
+    return null;
+}
+
+fn loweringPolicyName(policy: LoweringPolicy) [:0]const u8 {
+    return switch (policy) {
+        .lss_speed => "lss-speed",
+        .lss_dev => "lss-dev",
+        .boxy_speed => "boxy-speed",
+        .boxy_dev => "boxy-dev",
+    };
+}
+
+fn invalidPolicyError(source: []const u8, value: []const u8) noreturn {
+    writeErr("invalid lowering policy ");
+    writeErr(source);
+    writeErr(": '");
+    writeErr(value);
+    writeErr("' (expected one of: lss-speed, lss-dev, boxy-speed, boxy-dev)\n");
+    std.c._exit(2);
+}
+
+fn syncZigGlobalEnviron() void {
+    if (native.windows) {
+        std.Io.Threaded.global_single_threaded.environ = .{
+            .process_environ = .{ .block = .global },
+        };
+    } else {
+        const c_env = struct {
+            extern "c" var environ: [*:null]?[*:0]u8;
+        };
+        var len: usize = 0;
+        while (c_env.environ[len] != null) : (len += 1) {}
+        std.Io.Threaded.global_single_threaded.environ = .{
+            .process_environ = .{ .block = .{ .slice = c_env.environ[0..len :null] } },
+        };
+    }
+    std.Io.Threaded.global_single_threaded.environ_initialized = false;
+}
+
+/// Remove `--policy=MODE` / `--policy MODE` from argv (except after `raw`,
+/// which passes native flags through untouched), validate the mode, and
+/// propagate it via `ROC_STAR_POLICY` to supervised child workers.
+fn configurePolicy(argc: *c_int, argv: *[*][*:0]u8) void {
+    var requested: ?LoweringPolicy = null;
+    var input: usize = 1;
+    var output: usize = 1;
+    var saw_command = false;
+    const original_count: usize = @intCast(argc.*);
+    while (input < original_count) : (input += 1) {
+        const argument = std.mem.span(argv.*[input]);
+        if (!saw_command and !std.mem.startsWith(u8, argument, "-")) {
+            saw_command = true;
+            if (std.mem.eql(u8, argument, "raw")) {
+                while (input < original_count) : (input += 1) {
+                    argv.*[output] = argv.*[input];
+                    output += 1;
+                }
+                break;
+            }
+        }
+        if (std.mem.eql(u8, argument, "--target") or std.mem.eql(u8, argument, "--mutant")) {
+            argv.*[output] = argv.*[input];
+            output += 1;
+            if (input + 1 < original_count) {
+                input += 1;
+                argv.*[output] = argv.*[input];
+                output += 1;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--policy") or std.mem.startsWith(u8, argument, "--policy=")) {
+            if (requested != null) {
+                writeErr("specify at most one --policy\n");
+                std.c._exit(2);
+            }
+            const raw = if (std.mem.eql(u8, argument, "--policy")) blk: {
+                input += 1;
+                if (input >= original_count) {
+                    writeErr("--policy requires a mode (expected one of: lss-speed, lss-dev, boxy-speed, boxy-dev)\n");
+                    std.c._exit(2);
+                }
+                break :blk std.mem.span(argv.*[input]);
+            } else argument[9..];
+            if (raw.len == 0) {
+                writeErr("--policy requires a mode (expected one of: lss-speed, lss-dev, boxy-speed, boxy-dev)\n");
+                std.c._exit(2);
+            }
+            requested = parseLoweringPolicy(raw) orelse invalidPolicyError("in --policy", raw);
+        } else {
+            argv.*[output] = argv.*[input];
+            output += 1;
+        }
+    }
+    argc.* = @intCast(output);
+    if (requested) |policy| {
+        g_lowering_policy = policy;
+        if (setenv("ROC_STAR_POLICY", loweringPolicyName(policy).ptr, 1) != 0) {
+            writeErr("cannot pass lowering policy to workers\n");
+            std.c._exit(2);
+        }
+        syncZigGlobalEnviron();
+        return;
+    }
+    if (getenv("ROC_STAR_POLICY")) |inherited| {
+        const raw = std.mem.span(inherited);
+        if (raw.len == 0) {
+            g_lowering_policy = .lss_speed;
+        } else {
+            g_lowering_policy = parseLoweringPolicy(raw) orelse invalidPolicyError("in ROC_STAR_POLICY", raw);
+        }
+    } else {
+        g_lowering_policy = .lss_speed;
+    }
+    syncZigGlobalEnviron();
+}
+
+/// Star.lowering_policy! (hosted): () => LoweringMode.
+fn hostedLoweringPolicy() callconv(.c) LoweringPolicy {
+    return g_lowering_policy;
 }
 
 fn hostedScopeStart(label: abi.RocStr) callconv(.c) u64 {
@@ -532,6 +676,8 @@ comptime {
     @export(&hostedReallocCount, .{ .name = "roc_star_realloc_count", .visibility = .hidden });
     @export(&hostedDeallocCount, .{ .name = "roc_star_dealloc_count", .visibility = .hidden });
     @export(&hostedRequestedBytes, .{ .name = "roc_star_requested_bytes", .visibility = .hidden });
+    @export(&hostedCounters, .{ .name = "roc_star_counters", .visibility = .hidden });
+    @export(&hostedLoweringPolicy, .{ .name = "roc_star_lowering_policy", .visibility = .hidden });
 }
 
 pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
@@ -889,9 +1035,11 @@ fn refuseTraceCampaign(argc: c_int, argv: [*][*:0]u8) void {
     const allowed = [_][]const u8{ "check", "accept", "examples", "show", "replay", "validate", "measure", "retain", "profile", "cost", "help", "--help", "-h" };
     for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
     // A command's own help is printed whatever the target.
-    for (2..@as(usize, @intCast(@max(argc, 2)))) |i| {
-        const arg = std.mem.span(argv[i]);
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    if (argc > 2) {
+        for (2..@as(usize, @intCast(argc))) |i| {
+            const arg = std.mem.span(argv[i]);
+            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+        }
     }
     // The workers of the commands above. The worker of a campaign is refused
     // with it.
@@ -934,6 +1082,7 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
         if (argc.* < 3) selectionError("missing suite worker command");
         suite_wire.attach() catch selectionError("cannot attach suite telemetry");
         if (setenv("ROC_STAR_SUITE_REPORTER", "1", 1) != 0) selectionError("cannot enable suite telemetry");
+        syncZigGlobalEnviron();
         const count: usize = @intCast(argc.*);
         std.mem.copyForwards([*:0]u8, argv.*[1 .. count - 1], argv.*[2..count]);
         argc.* -= 1;
@@ -970,12 +1119,14 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
     }
     if (!suite_worker or !suite_wire.active()) selectionError("use TARGET suite --target=NAME to run a Model or Solve target");
     var health_path: ?[]const u8 = null;
-    for (2..@as(usize, @intCast(argc))) |i| {
-        const arg = std.mem.span(argv[i]);
-        if (std.mem.startsWith(u8, arg, "--health=")) {
-            if (arg.len > 9) health_path = arg[9..];
-        } else if (!std.mem.startsWith(u8, arg, "-")) {
-            health_path = arg;
+    if (argc > 2) {
+        for (2..@as(usize, @intCast(argc))) |i| {
+            const arg = std.mem.span(argv[i]);
+            if (std.mem.startsWith(u8, arg, "--health=")) {
+                if (arg.len > 9) health_path = arg[9..];
+            } else if (!std.mem.startsWith(u8, arg, "-")) {
+                health_path = arg;
+            }
         }
     }
     if (health_path == null) {
@@ -1090,14 +1241,16 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
 /// anything, so a loop over a suite's members keeps working; an input
 /// command refuses.
 fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
-    const command: []const u8 = if (argc >= 2) std.mem.span(argv[1]) else return;
+    const command: []const u8 = if (argc >= 2) std.mem.span(argv[1]) else "run";
     const kind = benchKind(selected_target) orelse return;
     const allowed = [_][]const u8{ "examples", "show", "help", "--help", "-h" };
     for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
     // A command's own help is printed whatever the target.
-    for (2..@as(usize, @intCast(argc))) |i| {
-        const arg = std.mem.span(argv[i]);
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    if (argc > 2) {
+        for (2..@as(usize, @intCast(argc))) |i| {
+            const arg = std.mem.span(argv[i]);
+            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+        }
     }
     // libFuzzer worker protocol and raw flags are never a user's command.
     if (std.mem.startsWith(u8, command, "__") or (std.mem.startsWith(u8, command, "-") and !std.mem.startsWith(u8, command, "--"))) return;
@@ -1224,6 +1377,9 @@ fn printHelp() void {
         \\  --list-targets      list independently selectable properties
         \\  --baseline=PATH     override <target-name>_baseline.json in the working directory
         \\  --profile=NAME      select the named allocation profile (default: default)
+        \\  --policy=MODE       lowering policy reported by Star.lowering_policy!:
+        \\                      lss-speed (default), lss-dev, boxy-speed, boxy-dev
+        \\                      (also ROC_STAR_POLICY)
         \\  --report-dir=DIR    write one report and original-run evidence to an empty directory
         \\  --time=SECONDS      campaign budget (default: 60; exploration 0: unbounded)
         \\  --runs=COUNT        bound exploration by executions
@@ -1497,6 +1653,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     quality.setSelectorNeeded(count > 1);
     quality.setRecordedInput(isTrace(selected_target));
     if (setenv("ROC_STAR_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
+    syncZigGlobalEnviron();
 }
 
 fn selectMutant(argc: *c_int, argv: *[*][*:0]u8) void {
@@ -1537,6 +1694,7 @@ fn selectMutant(argc: *c_int, argv: *[*][*:0]u8) void {
     var env_buf: [32]u8 = undefined;
     const env_val = std.fmt.bufPrintSentinel(&env_buf, "{d}", .{slot}, 0) catch selectionError("mutant slot is too large");
     if (setenv("ROC_STAR_SELECTED_MUTANT", env_val.ptr, 1) != 0) selectionError("cannot pass mutant selection to workers");
+    syncZigGlobalEnviron();
     if (root_held_target == null) root_held_target = held_target;
     building_target = true;
     held_target = abi.roc_star_mutant_target(heldTarget(), selected_target, slot);
@@ -1548,6 +1706,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     if (native.windows) native.star_utf8_argv(argc, argv);
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
     agent.configure(argc, argv);
+    configurePolicy(argc, argv);
     quality.setDisplayExecutable(executable_name);
     dispatchSuite(argc, argv);
     initHost();
@@ -1559,6 +1718,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     refuseTraceCampaign(argc.*, argv.*);
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
     perf.configure(argc, argv);
+    syncZigGlobalEnviron();
     // `TARGET run --help` and the like: the commands share one help.
     const raw_command = argc.* >= 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "raw") or std.mem.startsWith(u8, std.mem.span(argv.*[1]), "__"));
     // With no argument at all the range would run backwards.
@@ -1578,6 +1738,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
         loadGoals();
         perf.costCommand(argc.*, argv.*);
         perf.prepareKeepCost(argc.*, argv.*);
+        syncZigGlobalEnviron();
         // Agent output has no progress lines: the search reports into the log.
         if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
     }

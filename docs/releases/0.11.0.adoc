@@ -1,0 +1,75 @@
+= roc-star 0.11.0
+
+Validate recorded host and application traces against a `Model.Machine`,
+enforce decoding limits and input invariants before mutated corpus seeds
+allocate, and query the host lowering policy and separated allocation counters
+directly from `Star`.
+
+== Use this release
+
+Use Roc 0.1.0 on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or
+Windows x64. Windows targets require neither Visual Studio nor the Windows SDK,
+and `Blueprint.roc` now declares `x86_64-windows` so shared tooling tasks work
+from Blueprint on Windows.
+
+To update your own target, replace its platform URL and keep the imports it
+uses:
+
+[source,roc]
+----
+app [target] { star: platform "{platform-url}" }
+
+import star.Fuzz
+import star.Star
+----
+
+From an unpacked examples archive, check a recorded job-runner trace against
+its state machine model:
+
+[source,sh]
+----
+roc build --fuzz examples/jobTrace/main.roc --output=job-trace
+./job-trace check
+----
+
+== Validate recorded traces
+
+* Record application events with values using `Star.event!` (stored in the
+  `trace` table of suite SQLite reports alongside host sequence numbers and
+  `trace_integrity`).
+* Check finite event sequences and saved recordings against a `Model.Machine`
+  in `roc test` with `Model.check_trace` and `Model.check_recording`, or build a
+  `Trace` target with `Model.trace_target` (or `Target.as_trace`) and run
+  `TARGET validate DATABASE.sqlite --query-file=QUERY.sql`.
+* Recordings that lost records, never wrote `run.end`, or omit required
+  `trace_meta` settings are refused as `Incomplete` or `Unreadable` before
+  evaluating rules.
+
+== Guard decoded seeds and query host state
+
+* Decode invariants and bounds (`Fuzz`): `Fuzz.target`, `Fuzz.target_with`,
+  and `Fuzz.target_with!` now accept optional `valid : a -> Bool` and
+  `decode_limits : Fuzz.DecodeLimits` (defaulting to
+  `Fuzz.default_decode_limits`) fields. Tighter `DecodeLimits` reject oversized
+  `Encoded` lists, dicts, strings, containers, or bytes before allocation, and
+  `valid` filters mutated `Encoded` inputs before `test!` runs.
+* Runtime lowering policy (`Star.lowering_policy!`): query the active
+  compiler lowering policy (`LssSpeed`, `LssDev`, `BoxySpeed`, `BoxyDev`) at
+  runtime via `Star.lowering_policy!`. Configure it on any executable with
+  `--policy=MODE` (or `--policy MODE`) or `ROC_STAR_POLICY`; the host forwards
+  the active setting to supervised workers and libFuzzer child processes.
+* Separated allocation counters (`Star`): read all process-wide allocator
+  counters together with `Star.counters!` (`Counters`: `allocs`, `reallocs`,
+  `deallocs`, `live_allocs`, `requested_bytes`), read fresh `roc_alloc` calls
+  alone with `Star.fresh_alloc_count!`, and check scalar or `{}` bodies inline
+  with `Star.check_no_leaks!`. Updated documentation on `Star.alloc_count!` and
+  `Star.realloc_count!` clarifies that `alloc_count!` counts `allocs +
+  reallocs`.
+* Reliability and regression coverage: target executables invoked with no
+  arguments no longer crash or panic in `2..argc` loops, and shared list
+  operations (`append_sublist`, `sublist`, `fold`) are covered by aliasing and
+  scaling checks.
+
+The supported hosts are Apple Silicon macOS, Linux x86-64 and Windows x64. See
+[the manual]({manual-url}) for worked trace validation examples, decode limits,
+and report options.

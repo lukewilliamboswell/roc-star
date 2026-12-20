@@ -66,11 +66,13 @@ rule clear when combining generators and seeds:
 
 * *Generators and seeds control bias.* They steer exploration toward realistic,
   useful shapes so the campaign spends its time inside real application logic.
-* *Property preconditions or validated input types define validity.* Source
-  examples (`Fuzz.example`) are encoded as binary values; mutated encoded seeds
-  bypass the generator and pass straight through the binary decoder. Any
-  invariant enforced *only* inside the generator can be broken by a mutated
-  seed, so check required preconditions in the property itself (or in a
+* *`valid`, `decode_limits`, and property preconditions define validity.*
+  Source examples (`Fuzz.example`) are encoded as binary values; mutated
+  encoded seeds bypass the generator and pass straight through the binary
+  decoder. Any invariant enforced *only* inside the generator can be broken by
+  a mutated seed. Attach `valid` and `decode_limits` (`Fuzz.DecodeLimits`) to
+  the target specification to reject oversized or invalid decoded inputs before
+  `test!` runs, or check preconditions in the property itself (or in a
   validated domain constructor).
 
 == Generate useful values
@@ -230,9 +232,14 @@ An invalid input is not automatically a bug. Distinguish three outcomes clearly:
 * *Return `Fuzz.keep`* when the input is in scope and the result satisfies your
   oracle. Under a robustness property, a parser returning `Err` on malformed
   text is an expected result, so return `Fuzz.keep`.
+* *Use `valid` and `decode_limits` on `Fuzz.target`, `Fuzz.target_with`, or
+  `Fuzz.target_with!`* to enforce structural bounds (`max_bytes`, `max_nodes`,
+  `max_containers`, `max_list_len`, `max_str_bytes` via `Fuzz.DecodeLimits`)
+  before container allocation and domain invariants (`valid : a -> Bool`) before
+  the property executes. Both count rejections as decode rejections rather than
+  failures.
 * *Return `Fuzz.reject`* when a generated or mutated input breaks a
-  precondition outside the property you are testing (for example, a mutated
-  seed whose length exceeds a bound or violates a cross-field constraint).
+  precondition checked inside the property itself.
 * *Call `crash` or `expect`* only when your oracle finds a real defect worth
   saving, replaying, and minimizing. Never use `crash` or `expect` to discard
   out-of-scope inputs.

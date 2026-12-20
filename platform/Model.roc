@@ -887,6 +887,8 @@ Model := [].{
 		Incomplete({ lost : U64, ended : Bool }),
 		Unreadable(Str),
 	].{
+
+		## Compare two trace verdicts for equality.
 		is_eq : _
 
 		## Whether the run was `Accepted`. An accepted run can still have
@@ -1181,10 +1183,22 @@ Model := [].{
 		examples : List(Fuzz.Example(List(U8))) ?? [],
 	}
 
+	## Type-only name for a recording row's codec marker. Roc resolves this
+	## through `parser_for` derivation; applications need no codec value.
+	RowFormat : Recording.Format
+
+	## Type-only name for a recording row parser cursor. Normal rows opt in with
+	## `parser_for : _` rather than constructing or manipulating a cursor.
+	RowState : Recording.State
+
+	## Error reported when a recording row cannot be decoded into the target
+	## record type.
+	RowProblem : Recording.Problem
+
 	## A type a recording's rows are read into: a record whose fields name
 	## columns, as [`TraceTarget`](#Model.TraceTarget) describes. A record of
 	## your own made with `:=` opts in with `parser_for : _`.
-	a.Columns : where [a.parser_for : Recording.Format -> (Recording.State -> Try({ value : a, rest : Recording.State }, Recording.Problem))]
+	a.Columns : where [a.parser_for : RowFormat -> (RowState -> Try({ value : a, rest : RowState }, RowProblem))]
 
 	## Check a recording: the bytes `TARGET validate` saves for one recorded
 	## run. A recording states its own integrity ahead of its rows: how many

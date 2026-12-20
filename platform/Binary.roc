@@ -6,9 +6,12 @@ Binary := [].{
 	## Errors returned while identifying or decoding a binary input.
 	DecodeError : [MalformedInput, BudgetExceeded, UnsupportedVersion(U8)]
 
-	## Parser cursor. Decoding permits at most 4,096 value nodes and 128 total
-	## containers, conservatively bounding recursion as well as aggregate work.
-	State := { bytes : List(U8), nodes : U64, containers : U64 }
+	## Configurable parser resource limits for [`decode_with`](#Binary.decode_with).
+	Limits : { max_bytes : U64, max_nodes : U64, max_containers : U64, max_list_len : U64, max_str_bytes : U64 }
+
+	## Parser cursor. Tracks remaining bytes and parser budgets, conservatively
+	## bounding recursion, container counts, string bytes, and aggregate work.
+	State := { bytes : List(U8), nodes : U64, containers : U64, max_list_len : U64, max_str_bytes : U64 }
 
 	## Compiler-dispatched codec marker; applications never construct codec objects.
 	Format := [Default].{
@@ -29,9 +32,9 @@ Binary := [].{
 		encode_str : Str, List(U8) -> Try(List(U8), [])
 		encode_str = |value, state| Ok(write_string(state.append(0), value))
 
-		## Read a tagged UTF-8 string, rejecting malformed bytes.
+		## Read a tagged UTF-8 string, rejecting malformed bytes or lengths above `max_str_bytes`.
 		parse_str : Format, State -> Try({ value : Str, rest : State }, [MalformedInput, BudgetExceeded])
-		parse_str = |_, state| read_string(take_node(state, 0)?)
+		parse_str = |_, state| read_bounded_string(take_node(state, 0)?)
 
 		## Append a tagged boolean encoded as zero or one.
 		encode_bool : Bool, List(U8) -> Try(List(U8), [])
@@ -200,10 +203,13 @@ Binary := [].{
 		encode_list = |state, count, write_items|
 			write_items(write_count(state.append(20), count), |current, write_value| write_value(current))
 
-		## Read a counted list header and charge the container budget.
+		## Read a counted list header and charge the container and list-length budgets.
 		parse_list_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
 		parse_list_start = |_, state| {
 			read = read_count(take_node(state, 20)?)?
+			if read.value > read.rest.max_list_len {
+				return Err(BudgetExceeded)
+			}
 			Ok(Counted({ len: read.value, rest: read.rest }))
 		}
 
@@ -295,10 +301,13 @@ Binary := [].{
 		encode_dict = |state, count, write_entries|
 			write_entries(write_count(state.append(24), count), |current, write_key, write_value| write_value(write_key(current)?))
 
-		## Read a counted dictionary header and charge the container budget.
+		## Read a counted dictionary header and charge the container and list-length budgets.
 		parse_dict_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MalformedInput, BudgetExceeded])
 		parse_dict_start = |_, state| {
 			read = read_count(take_node(state, 24)?)?
+			if read.value > read.rest.max_list_len {
+				return Err(BudgetExceeded)
+			}
 			Ok(Counted({ len: read.value, rest: read.rest }))
 		}
 
@@ -471,17 +480,25 @@ Binary := [].{
 		}
 	}
 
-	## Decode a version-one encoded-value input, enforcing all input budgets.
-	decode : List(U8) -> Try(a, DecodeError) where [a.Parseable(errs)]
-	decode = |input| {
+	## Decode a version-one encoded-value input, enforcing explicit resource limits.
+	decode_with : List(U8), Limits -> Try(a, DecodeError) where [a.Parseable(errs)]
+	decode_with = |input, limits| {
 		Shape : a
 		parse_shape = Shape.parser_for(Format.Default)
-		if input.len() > 1048576 {
+		if input.len() > limits.max_bytes {
 			return Err(BudgetExceeded)
 		}
 		match input {
 			[82, 70, 90, 1, 1, .. as bytes] => {
-				read = parse_shape(State.{ bytes, nodes: 4096, containers: 128 }).map_err(
+				read = parse_shape(
+					State.{
+						bytes,
+						nodes: limits.max_nodes,
+						containers: limits.max_containers,
+						max_list_len: limits.max_list_len,
+						max_str_bytes: limits.max_str_bytes,
+					},
+				).map_err(
 					|err| match err {
 						BudgetExceeded => BudgetExceeded
 						_ => MalformedInput
@@ -493,6 +510,10 @@ Binary := [].{
 			_ => Err(MalformedInput)
 		}
 	}
+
+	## Decode a version-one encoded-value input, enforcing all input budgets.
+	decode : List(U8) -> Try(a, DecodeError) where [a.Parseable(errs)]
+	decode = |input| decode_with(input, { max_bytes: 1048576, max_nodes: 4096, max_containers: 128, max_list_len: 4096, max_str_bytes: 1048576 })
 
 	## Wrap generator entropy without changing any generator decisions.
 	entropy : List(U8) -> List(U8)
@@ -544,6 +565,8 @@ take_node = |state, expected| {
 				bytes,
 				nodes: state.nodes - 1,
 				containers: if (expected >= 20) state.containers - 1 else state.containers,
+				max_list_len: state.max_list_len,
+				max_str_bytes: state.max_str_bytes,
 			},
 		)
 		_ => Err(MalformedInput)
@@ -565,13 +588,13 @@ read_unsigned = |state, width| {
 		}
 		$value = U128.bitwise_or(U128.shl_wrap($value, 8), U8.to_u128(byte))
 	}
-	Ok({ value: $value, rest: Binary.State.{ bytes: state.bytes.drop_first(width), nodes: state.nodes, containers: state.containers } })
+	Ok({ value: $value, rest: Binary.State.{ bytes: state.bytes.drop_first(width), nodes: state.nodes, containers: state.containers, max_list_len: state.max_list_len, max_str_bytes: state.max_str_bytes } })
 }
 
 read_count : Binary.State -> Try({ value : U64, rest : Binary.State }, [MalformedInput, BudgetExceeded])
 read_count = |state| {
 	read = read_unsigned(state, 8)?
-	if read.value > 4096 or read.value > U64.to_u128(read.rest.nodes) {
+	if read.value > U64.to_u128(read.rest.nodes) {
 		return Err(BudgetExceeded)
 	}
 	Ok({ value: U128.to_u64_wrap(read.value), rest: read.rest })
@@ -580,15 +603,26 @@ read_count = |state| {
 read_string : Binary.State -> Try({ value : Str, rest : Binary.State }, [MalformedInput, BudgetExceeded])
 read_string = |state| {
 	read = read_unsigned(state, 8)?
-	if read.value > 1048576 {
-		return Err(BudgetExceeded)
-	}
-	length = U128.to_u64_wrap(read.value)
-	if length > read.rest.bytes.len() {
+	if read.value > U64.to_u128(read.rest.bytes.len()) {
 		return Err(MalformedInput)
 	}
+	length = U128.to_u64_wrap(read.value)
 	value = Str.from_utf8(read.rest.bytes.take_first(length)).map_err(|_| MalformedInput)?
-	Ok({ value, rest: Binary.State.{ bytes: read.rest.bytes.drop_first(length), nodes: read.rest.nodes, containers: read.rest.containers } })
+	Ok({ value, rest: Binary.State.{ bytes: read.rest.bytes.drop_first(length), nodes: read.rest.nodes, containers: read.rest.containers, max_list_len: read.rest.max_list_len, max_str_bytes: read.rest.max_str_bytes } })
+}
+
+read_bounded_string : Binary.State -> Try({ value : Str, rest : Binary.State }, [MalformedInput, BudgetExceeded])
+read_bounded_string = |state| {
+	read = read_unsigned(state, 8)?
+	if read.value > U64.to_u128(state.max_str_bytes) {
+		return Err(BudgetExceeded)
+	}
+	if read.value > U64.to_u128(read.rest.bytes.len()) {
+		return Err(MalformedInput)
+	}
+	length = U128.to_u64_wrap(read.value)
+	value = Str.from_utf8(read.rest.bytes.take_first(length)).map_err(|_| MalformedInput)?
+	Ok({ value, rest: Binary.State.{ bytes: read.rest.bytes.drop_first(length), nodes: read.rest.nodes, containers: read.rest.containers, max_list_len: read.rest.max_list_len, max_str_bytes: read.rest.max_str_bytes } })
 }
 
 skip_value : Binary.State -> Try(Binary.State, [MalformedInput, BudgetExceeded])
@@ -596,7 +630,7 @@ skip_value = |state| {
 	tag = state.bytes.first().map_err(|_| MalformedInput)?
 	start = take_node(state, tag)?
 	match tag {
-		0 => Ok(read_string(start)?.rest)
+		0 => Ok(read_bounded_string(start)?.rest)
 		1 => {
 			read = read_unsigned(start, 1)?
 			if (read.value <= 1) Ok(read.rest) else Err(MalformedInput)
@@ -610,6 +644,9 @@ skip_value = |state| {
 		20 | 21 | 22 | 23 | 24 => {
 			named = if (tag == 23) read_string(start)?.rest else start
 			count = read_count(named)?
+			if (tag == 20 or tag == 24) and count.value > count.rest.max_list_len {
+				return Err(BudgetExceeded)
+			}
 			var $current = count.rest
 			var $index = 0
 			while $index < count.value {
@@ -772,4 +809,110 @@ expect {
 		Ok((a, b, c, d)) => F32.to_bits(a) == 0x80000000 and F64.to_bits(b) == 0x8000000000000000 and c == F64.infinity and F64.is_nan(d)
 		Err(_) => False
 	}
+}
+
+## decode_with rejects oversized lists and dicts via max_list_len before allocation.
+expect {
+	limits : Binary.Limits
+	limits = { max_bytes: 1024, max_nodes: 256, max_containers: 32, max_list_len: 2, max_str_bytes: 64 }
+	list_over : Try(List(U8), _)
+	list_over = Binary.decode_with(Binary.encode([1.U8, 2, 3]), limits)
+	list_header_over : Try(List(U8), _)
+	list_header_over = Binary.decode_with([82, 70, 90, 1, 1, 20, 3, 0, 0, 0, 0, 0, 0, 0], limits)
+	dict_over : Try(Dict(Str, U8), _)
+	dict_over = Binary.decode_with(Binary.encode(Dict.from_list([("a", 1.U8), ("b", 2), ("c", 3)])), limits)
+	skipped_over : Try({ keep : U8 }, _)
+	skipped_over = Binary.decode_with(Binary.encode({ keep: 1.U8, extra: [1.U8, 2, 3] }), limits)
+	list_ok : Try(List(U8), _)
+	list_ok = Binary.decode_with(Binary.encode([1.U8, 2]), limits)
+	list_over == Err(BudgetExceeded)
+		and list_header_over == Err(BudgetExceeded)
+		and dict_over == Err(BudgetExceeded)
+		and skipped_over == Err(BudgetExceeded)
+		and list_ok == Ok([1, 2])
+}
+
+## decode_with rejects oversized strings via max_str_bytes before slicing/decoding.
+expect {
+	limits : Binary.Limits
+	limits = { max_bytes: 1024, max_nodes: 256, max_containers: 32, max_list_len: 16, max_str_bytes: 3 }
+	str_over : Try(Str, _)
+	str_over = Binary.decode_with(Binary.encode("abcd"), limits)
+	str_header_over : Try(Str, _)
+	str_header_over = Binary.decode_with([82, 70, 90, 1, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0], limits)
+	key_over : Try(Dict(Str, U8), _)
+	key_over = Binary.decode_with(Binary.encode(Dict.from_list([("abcd", 1.U8)])), limits)
+	str_ok : Try(Str, _)
+	str_ok = Binary.decode_with(Binary.encode("abc"), limits)
+	str_over == Err(BudgetExceeded)
+		and str_header_over == Err(BudgetExceeded)
+		and key_over == Err(BudgetExceeded)
+		and str_ok == Ok("abc")
+}
+
+## Records with more fields than max_list_len and field/tag names longer than max_str_bytes decode.
+expect {
+	limits : Binary.Limits
+	limits = { max_bytes: 1024, max_nodes: 256, max_containers: 32, max_list_len: 1, max_str_bytes: 2 }
+	value : { alpha_field : [VeryLongTagName(U8)], beta_field : U8, gamma_field : Str }
+	value = { alpha_field: VeryLongTagName(7), beta_field: 9, gamma_field: "ok" }
+	decoded : Try({ alpha_field : [VeryLongTagName(U8)], beta_field : U8, gamma_field : Str }, _)
+	decoded = Binary.decode_with(Binary.encode(value), limits)
+	decoded == Ok(value)
+}
+
+## decode_with enforces max_bytes, max_nodes, and max_containers.
+expect {
+	encoded = Binary.encode([[1.U8, 2]])
+	over_bytes : Try(List(List(U8)), _)
+	over_bytes = Binary.decode_with(encoded, { max_bytes: encoded.len() - 1, max_nodes: 64, max_containers: 16, max_list_len: 16, max_str_bytes: 64 })
+	over_nodes : Try(List(List(U8)), _)
+	over_nodes = Binary.decode_with(encoded, { max_bytes: 1024, max_nodes: 3, max_containers: 16, max_list_len: 16, max_str_bytes: 64 })
+	over_containers : Try(List(List(U8)), _)
+	over_containers = Binary.decode_with(encoded, { max_bytes: 1024, max_nodes: 64, max_containers: 1, max_list_len: 16, max_str_bytes: 64 })
+	over_bytes == Err(BudgetExceeded)
+		and over_nodes == Err(BudgetExceeded)
+		and over_containers == Err(BudgetExceeded)
+}
+
+## decode_with allows raising max_list_len and max_str_bytes above the default caps.
+expect {
+	var $items = []
+	var $i = 0.U64
+	while $i < 4097 {
+		$items = $items.append(U64.to_u8_wrap($i))
+		$i = $i + 1
+	}
+	list_decoded : Try(List(U8), _)
+	list_decoded = Binary.decode_with(
+		Binary.encode($items),
+		{ max_bytes: 1048576, max_nodes: 10000, max_containers: 128, max_list_len: 5000, max_str_bytes: 1048576 },
+	)
+	long_str = match Str.from_utf8(List.repeat(97, 1048577)) {
+		Ok(s) => s
+		Err(_) => crash "valid ascii"
+	}
+	str_decoded : Try(Str, _)
+	str_decoded = Binary.decode_with(
+		Binary.encode(long_str),
+		{ max_bytes: 2097152, max_nodes: 4096, max_containers: 128, max_list_len: 4096, max_str_bytes: 1048577 },
+	)
+	list_decoded == Ok($items) and str_decoded == Ok(long_str)
+}
+
+## decode_with enforces max_str_bytes on skipped unknown record field strings while keeping field and tag names exempt.
+expect {
+	limits : Binary.Limits
+	limits = { max_bytes: 1024, max_nodes: 256, max_containers: 32, max_list_len: 16, max_str_bytes: 3 }
+	skipped_over : Try({ known_field_name : [LongTagName(U8)] }, _)
+	skipped_over = Binary.decode_with(
+		Binary.encode({ known_field_name: LongTagName(7.U8), extra_field_name: "0123456789" }),
+		limits,
+	)
+	known_ok : Try({ known_field_name : [LongTagName(U8)] }, _)
+	known_ok = Binary.decode_with(
+		Binary.encode({ known_field_name: LongTagName(7.U8), extra_field_name: "ok" }),
+		limits,
+	)
+	skipped_over == Err(BudgetExceeded) and known_ok == Ok({ known_field_name: LongTagName(7) })
 }

@@ -999,6 +999,33 @@
       "expected_failure": false,
       "skip_seed": false,
       "skip_fuzz": false
+    },
+    {
+      "name": "fuzzDecodeValidation",
+      "path": "tests/targets/fixtures/fuzzDecodeValidation.roc",
+      "seed_hex": "0102030405060708",
+      "libfuzzer_seed": 2261,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
+      "name": "starLoweringPolicy",
+      "path": "tests/targets/fixtures/starLoweringPolicy.roc",
+      "seed_hex": "01",
+      "libfuzzer_seed": 2262,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
+      "name": "starCounters",
+      "path": "tests/targets/fixtures/starCounters.roc",
+      "seed_hex": "010203",
+      "libfuzzer_seed": 2263,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
     }
   ],
   "skips": [
@@ -1149,6 +1176,19 @@
         {
           "name": "transfer-order",
           "expected_failure": true
+        }
+      ]
+    },
+    {
+      "name": "starLoweringPolicy",
+      "members": [
+        {
+          "name": "policy-property",
+          "expected_failure": false
+        },
+        {
+          "name": "policy-worker",
+          "expected_failure": false
         }
       ]
     }

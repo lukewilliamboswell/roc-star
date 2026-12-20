@@ -19,8 +19,9 @@ to lock in:
   named events within a single input (for example, "decode before check, check
   exactly once, and never hit the fallback") without brittle timestamps.
 * *Allocation measurements and assertions (`Star.measure!`,
-  `Star.expect_allocs_at_most!`, `Star.expect_no_leaks!`)* inspect exact heap
-  allocator behavior inside named regions of your property.
+  `Star.expect_allocs_at_most!`, `Star.expect_no_leaks!`,
+  `Star.check_no_leaks!`)* inspect exact heap allocator behavior inside named
+  regions of your property.
 * *Allocation baselines (`check`, `accept`)* turn each declared example's
   deterministic observations into a ratchet: CI fails if allocations rise above
   the accepted ceiling and highlights improvements when they drop.
@@ -189,7 +190,10 @@ target = Fuzz.target_with!({
 ----
 
 Replace `PLATFORM_URL` with the release's platform URL. Notice that `test!`
-enforces the length limit for mutated encoded seeds as well as generated lists.
+enforces the length limit for mutated encoded seeds as well as generated lists
+(you can also enforce decoded bounds and invariants before `test!` runs with
+`decode_limits` and `valid`; see
+xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately]).
 When you need to start and stop a measurement across multiple statements, use a
 manual window:
 
@@ -255,11 +259,26 @@ checks, or use the built-in helpers:
   falls below `limit`. Use it to verify copy-on-write on shared storage.
 * `Star.expect_no_leaks!(|| ...)` crashes if the callback leaves net live
   allocations behind after its return value is dropped.
+* `Star.check_no_leaks!(|| ...)` runs the callback, checks `live_alloc_count!`
+  before returning the value, and returns it. Use this when the body returns
+  scalars or `{}`; bodies that return heap-allocated values intended to be
+  freed before checking must use `Star.expect_no_leaks!`.
 
-Low-level process counters (`Star.alloc_count!`, `Star.live_alloc_count!`,
-`Star.realloc_count!`, `Star.dealloc_count!`, `Star.requested_bytes!`) are also
-available for tightly focused checks. Always assert on the *difference* between
-two reads, never on a raw process-wide total.
+Low-level process counters are also available for tightly focused checks:
+
+* `Star.counters!()` returns a `Star.Counters` record (`allocs`, `reallocs`,
+  `deallocs`, `live_allocs`, `requested_bytes`) in one call, where `allocs`
+  counts `roc_alloc` calls alone.
+* `Star.fresh_alloc_count!()` returns `allocs` (`roc_alloc` calls alone).
+* `Star.alloc_count!()` returns `allocs + reallocs`, so adding
+  `Star.alloc_count!() + Star.realloc_count!()` double-counts reallocations;
+  prefer `Star.fresh_alloc_count!()` or `Star.counters!()` when counting fresh
+  allocations separately from reallocations.
+* `Star.live_alloc_count!()`, `Star.realloc_count!()`, `Star.dealloc_count!()`,
+  and `Star.requested_bytes!()` expose individual counters.
+
+Always assert on the *difference* between two reads, never on a raw
+process-wide total.
 
 [#declare-logical-trace-rules]
 === Declare logical trace rules
@@ -420,3 +439,14 @@ The console prints each raised ceiling alongside any values it tightened.
 Commit the accepted baseline file after reviewing it. CI runs `check` or `run`
 and never accepts changes automatically. To inspect one input's named region
 statistics as JSON at any time, run `./my-target measure INPUT`.
+
+[#query-lowering-policy]
+== Query the active lowering policy
+
+Targets that vary expectations or branch by compiler backend or optimization
+mode can query `Star.lowering_policy!()` (`[LssSpeed, LssDev, BoxySpeed,
+BoxyDev]`). Because the host supplies the value at runtime from `--policy=MODE`
+or `ROC_STAR_POLICY` (defaulting to `LssSpeed`), matching on it avoids
+compile-time `unconditional condition` warnings. See
+xref:campaigns.adoc#command-reference[the command reference] for valid flag
+values and worker propagation.

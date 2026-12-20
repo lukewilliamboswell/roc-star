@@ -37,15 +37,19 @@ Recording := [].{
 	## the column of its name, by the SQL type the column holds.
 	Format := [Columns].{
 
+		## Report a column value that does not match the requested field type.
 		invalid_value : Format, State -> Problem
 		invalid_value = |_, state| wrong(state, "a value the field's type reads")
 
+		## Report a record field whose column name was not selected by the query.
 		missing_field : Format, Str -> Problem
 		missing_field = |_, name| Lacks(name)
 
+		## Preserve the source field name when matching query columns.
 		rename_field : Format, Str -> Str
 		rename_field = |_, name| name
 
+		## Read a `TEXT` column into a `Str`.
 		parse_str : Format, State -> Try({ value : Str, rest : State }, Problem)
 		parse_str = |_, state| match token(state.bytes, state.at) {
 			Ok({ kind: Text, start, end }) => match text_of(state.bytes, start, end) {
@@ -55,6 +59,7 @@ Recording := [].{
 			_ => Err(wrong(state, "Str"))
 		}
 
+		## Read an `INTEGER` column `0` or `1` into a `Bool`.
 		parse_bool : Format, State -> Try({ value : Bool, rest : State }, Problem)
 		parse_bool = |_, state| {
 			read = integer(state, "Bool")?
@@ -67,81 +72,95 @@ Recording := [].{
 			}
 		}
 
+		## Read a `NULL` column value for `Try(a, [Null])` fields.
 		parse_null : Format, State -> Try(State, Problem)
 		parse_null = |_, state| match token(state.bytes, state.at) {
 			Ok({ kind: Null, end, .. }) => Ok({ ..state, at: end })
 			_ => Err(wrong(state, "NULL"))
 		}
 
+		## Read an `INTEGER` column into a `U8`.
 		parse_u8 : Format, State -> Try({ value : U8, rest : State }, Problem)
 		parse_u8 = |_, state| {
 			read = integer(state, "U8")?
 			Ok({ value: I128.to_u8_try(read.value).map_err(|_| wrong(state, "U8"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into an `I8`.
 		parse_i8 : Format, State -> Try({ value : I8, rest : State }, Problem)
 		parse_i8 = |_, state| {
 			read = integer(state, "I8")?
 			Ok({ value: I128.to_i8_try(read.value).map_err(|_| wrong(state, "I8"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into a `U16`.
 		parse_u16 : Format, State -> Try({ value : U16, rest : State }, Problem)
 		parse_u16 = |_, state| {
 			read = integer(state, "U16")?
 			Ok({ value: I128.to_u16_try(read.value).map_err(|_| wrong(state, "U16"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into an `I16`.
 		parse_i16 : Format, State -> Try({ value : I16, rest : State }, Problem)
 		parse_i16 = |_, state| {
 			read = integer(state, "I16")?
 			Ok({ value: I128.to_i16_try(read.value).map_err(|_| wrong(state, "I16"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into a `U32`.
 		parse_u32 : Format, State -> Try({ value : U32, rest : State }, Problem)
 		parse_u32 = |_, state| {
 			read = integer(state, "U32")?
 			Ok({ value: I128.to_u32_try(read.value).map_err(|_| wrong(state, "U32"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into an `I32`.
 		parse_i32 : Format, State -> Try({ value : I32, rest : State }, Problem)
 		parse_i32 = |_, state| {
 			read = integer(state, "I32")?
 			Ok({ value: I128.to_i32_try(read.value).map_err(|_| wrong(state, "I32"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into a `U64`.
 		parse_u64 : Format, State -> Try({ value : U64, rest : State }, Problem)
 		parse_u64 = |_, state| {
 			read = integer(state, "U64")?
 			Ok({ value: I128.to_u64_try(read.value).map_err(|_| wrong(state, "U64"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into an `I64`.
 		parse_i64 : Format, State -> Try({ value : I64, rest : State }, Problem)
 		parse_i64 = |_, state| {
 			read = integer(state, "I64")?
 			Ok({ value: I128.to_i64_try(read.value).map_err(|_| wrong(state, "I64"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into a `U128`.
 		parse_u128 : Format, State -> Try({ value : U128, rest : State }, Problem)
 		parse_u128 = |_, state| {
 			read = integer(state, "U128")?
 			Ok({ value: I128.to_u128_try(read.value).map_err(|_| wrong(state, "U128"))?, rest: read.rest })
 		}
 
+		## Read an `INTEGER` column into an `I128`.
 		parse_i128 : Format, State -> Try({ value : I128, rest : State }, Problem)
 		parse_i128 = |_, state| integer(state, "I128")
 
+		## Read a `REAL` or exact `INTEGER` column into an `F64`.
 		parse_f64 : Format, State -> Try({ value : F64, rest : State }, Problem)
 		parse_f64 = |_, state| {
 			read = real(state, "F64")?
 			Ok({ value: F64.from_str(read.text).map_err(|_| wrong(state, "F64"))?, rest: { ..state, at: read.end } })
 		}
 
+		## Read a `REAL` or exact `INTEGER` column into an `F32`.
 		parse_f32 : Format, State -> Try({ value : F32, rest : State }, Problem)
 		parse_f32 = |_, state| {
 			read = real(state, "F32")?
 			Ok({ value: F32.from_str(read.text).map_err(|_| wrong(state, "F32"))?, rest: { ..state, at: read.end } })
 		}
 
+		## Read a `REAL` or exact `INTEGER` column into a `Dec`.
 		parse_dec : Format, State -> Try({ value : Dec, rest : State }, Problem)
 		parse_dec = |_, state| match token(state.bytes, state.at) {
 			Ok({ kind: Integer, start, end }) | Ok({ kind: Real, start, end }) => {
@@ -163,6 +182,7 @@ Recording := [].{
 			}
 		}
 
+		## Step to the next byte of a `BLOB` column or finish at `]`.
 		parse_list_next : Format, State -> Try([Item(State), Done(State)], Problem)
 		parse_list_next = |_, state| {
 			found_at = after_spaces(state.bytes, state.at)
@@ -173,6 +193,7 @@ Recording := [].{
 			}
 		}
 
+		## Advance past `,` or finish at `]` after reading a `BLOB` byte.
 		parse_list_after_item : Format, State -> Try([Continue(State), Done(State)], Problem)
 		parse_list_after_item = |_, state| {
 			found_at = after_spaces(state.bytes, state.at)
@@ -200,6 +221,7 @@ Recording := [].{
 			}
 		}
 
+		## Read the next column name in a row object or finish at `}`.
 		parse_record_field : Format, Encoding.FieldName.FieldNames(_shape), State -> Try([Field({ field : Encoding.FieldName(_shape), rest : State }), TryField({ name : Str, rest : State }), TryFieldCaseless({ name : Str, rest : State }), Continue(State), Done(State)], Problem)
 		parse_record_field = |_, _, state| {
 			found_at = after_spaces(state.bytes, state.at)
@@ -212,6 +234,7 @@ Recording := [].{
 			}
 		}
 
+		## Advance past `,` or finish at `}` after reading a row column.
 		parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], Problem)
 		parse_record_after_field = |_, state| {
 			found_at = after_spaces(state.bytes, state.at)
@@ -224,39 +247,50 @@ Recording := [].{
 			}
 		}
 
+		## Skip a selected column that the caller's row record does not name.
 		skip_record_field : Format, State -> Try(State, Problem)
 		skip_record_field = |_, state| match token(state.bytes, state.at) {
 			Ok({ end, .. }) => Ok({ ..state, at: end })
 			Err(_) => Err(cut(state))
 		}
 
+		## Reject tuples; recording columns hold SQL scalars, `List(U8)`, or `Try(a, [Null])`.
 		parse_tuple_start : Format, State, U64 -> Try(State, Problem)
 		parse_tuple_start = |_, state, _| Err(unsuited(state, "a tuple"))
 
+		## Reject tuple elements; recording columns do not hold tuples.
 		parse_tuple_next : Format, State, U64, U64 -> Try(State, Problem)
 		parse_tuple_next = |_, state, _, _| Err(unsuited(state, "a tuple"))
 
+		## Reject tuple endings; recording columns do not hold tuples.
 		parse_tuple_end : Format, State, U64 -> Try(State, Problem)
 		parse_tuple_end = |_, state, _| Err(unsuited(state, "a tuple"))
 
+		## Reject tag unions; recording columns decode in `decode` rather than directly.
 		parse_tag_union : Format, _, State -> Try({ value : a, rest : State }, Problem)
 		parse_tag_union = |_, _, state| Err(unsuited(state, "a tag union"))
 
+		## Reject dictionaries; recording columns do not hold `Dict` values.
 		parse_dict_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], Problem)
 		parse_dict_start = |_, state| Err(unsuited(state, "a Dict"))
 
+		## Reject dictionary entries; recording columns do not hold `Dict` values.
 		parse_dict_next : Format, State -> Try([Entry(State), Done(State)], Problem)
 		parse_dict_next = |_, state| Err(unsuited(state, "a Dict"))
 
+		## Reject dictionary keys; recording columns do not hold `Dict` values.
 		parse_dict_after_key : Format, State -> Try(State, Problem)
 		parse_dict_after_key = |_, state| Err(unsuited(state, "a Dict"))
 
+		## Reject dictionary entry separators; recording columns do not hold `Dict` values.
 		parse_dict_after_entry : Format, State -> Try([Continue(State), Done(State)], Problem)
 		parse_dict_after_entry = |_, state| Err(unsuited(state, "a Dict"))
 
+		## Reject duplicate dictionary keys; recording columns do not hold `Dict` values.
 		parse_dict_duplicate_key : Format, State -> Try([KeepFirst(State), KeepLast(State)], Problem)
 		parse_dict_duplicate_key = |_, state| Err(unsuited(state, "a Dict"))
 
+		## Reject string dictionary keys; recording columns do not hold `Dict` values.
 		parse_key_str : Format, State -> Try({ value : Str, rest : State }, Problem)
 		parse_key_str = |_, state| Err(unsuited(state, "a Dict"))
 	}

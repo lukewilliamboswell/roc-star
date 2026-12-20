@@ -107,7 +107,7 @@ In `platform/Fuzz.roc`, `Fuzz.target` has this signature:
 
 [source,roc]
 ----
-target : { name : Str, examples : List(Example(a)), test : a -> Outcome, show : a -> Str } -> Target
+target : TargetSpec(a) -> Target
 	where [a.generator_for : FuzzEncoding -> Generator(a), a.Fuzz.Encodable, a.Fuzz.Parseable(errs)]
 ----
 
@@ -139,13 +139,15 @@ historical bytes without the reserved `RFZ` prefix are treated as entropy.
 Artifacts whose interpretation changes across platform versions require their
 original executable; cross-version corpus migration is outside this API.
 Unsupported versions, malformed payloads, and exceeded decoding budgets reject
-the input cleanly. The encoded-value parser permits at most 1 MiB, 4096 value
-nodes, and 128 total containers, validating counts before allocating.
+the input cleanly. By default, the encoded-value parser permits at most 1 MiB,
+4096 value nodes, 128 total containers, 4096 list or dict elements, and 1 MiB
+of string bytes, validating counts before allocating; targets can tighten
+these bounds with `decode_limits` (`Fuzz.DecodeLimits`).
 
 Because encoded examples and mutated encoded seeds bypass the generator and
-enter the property directly through the binary parser, enforce validity in
-property preconditions or validated types rather than relying on generator
-bounds alone (see
+enter the property directly through the binary parser, enforce validity with
+`valid` on the target specification, in property preconditions, or in validated
+types rather than relying on generator bounds alone (see
 xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately]).
 Logical encoding is not a memory-layout snapshot: preserve original entropy
 bytes whenever aliasing, list capacity, or slice boundaries matter to a bug.

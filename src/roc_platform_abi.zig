@@ -785,6 +785,58 @@ pub const RocEnv = struct {
     roc_io: RocIo,
 };
 
+/// Element type for __AnonStruct_f61774ef04cf977e
+pub const __AnonStruct_f61774ef04cf977e = if (@sizeOf(usize) == 4) extern struct {
+    allocs: u64,
+    deallocs: u64,
+    live_allocs: u64,
+    reallocs: u64,
+    requested_bytes: u64,
+    /// Recursively decrement Roc-owned fields.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        const value = self;
+        _ = value;
+        _ = roc_host;
+    }
+
+    /// Increment Roc-owned fields.
+    pub fn incref(self: @This(), amount: isize) void {
+        const value = self;
+        _ = value;
+        _ = amount;
+    }
+} else extern struct {
+    allocs: u64,
+    deallocs: u64,
+    live_allocs: u64,
+    reallocs: u64,
+    requested_bytes: u64,
+    /// Recursively decrement Roc-owned fields.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        const value = self;
+        _ = value;
+        _ = roc_host;
+    }
+
+    /// Increment Roc-owned fields.
+    pub fn incref(self: @This(), amount: isize) void {
+        const value = self;
+        _ = value;
+        _ = amount;
+    }
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(__AnonStruct_f61774ef04cf977e) != 40) @compileError("__AnonStruct_f61774ef04cf977e size mismatch");
+        if (@alignOf(__AnonStruct_f61774ef04cf977e) != 8) @compileError("__AnonStruct_f61774ef04cf977e alignment mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(__AnonStruct_f61774ef04cf977e) != 40) @compileError("__AnonStruct_f61774ef04cf977e size mismatch");
+        if (@alignOf(__AnonStruct_f61774ef04cf977e) != 8) @compileError("__AnonStruct_f61774ef04cf977e alignment mismatch");
+    }
+}
+
 /// Element type for __AnonStruct_2466dab754f47a46
 pub const __AnonStruct_2466dab754f47a46 = if (@sizeOf(usize) == 4) extern struct {
     allocs: u64,
@@ -1070,7 +1122,7 @@ pub const __AnonStruct_d3b6baa918f4ba4e = if (@sizeOf(usize) == 4) extern struct
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
         value.max_growth.decref(roc_host);
-        decrefListOfListOfType38(value.cases, roc_host);
+        decrefListOfListOfType40(value.cases, roc_host);
         value.measure.decref(roc_host);
     }
 
@@ -1089,7 +1141,7 @@ pub const __AnonStruct_d3b6baa918f4ba4e = if (@sizeOf(usize) == 4) extern struct
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
         value.max_growth.decref(roc_host);
-        decrefListOfListOfType38(value.cases, roc_host);
+        decrefListOfListOfType40(value.cases, roc_host);
         value.measure.decref(roc_host);
     }
 
@@ -1110,6 +1162,36 @@ comptime {
     if (@sizeOf(usize) == 4) {
         if (@sizeOf(__AnonStruct_d3b6baa918f4ba4e) != 32) @compileError("__AnonStruct_d3b6baa918f4ba4e size mismatch");
         if (@alignOf(__AnonStruct_d3b6baa918f4ba4e) != 8) @compileError("__AnonStruct_d3b6baa918f4ba4e alignment mismatch");
+    }
+}
+
+/// Tag union: BoxyDevOrBoxySpeedOrLssDevOrLssSpeed
+pub const BoxyDevOrBoxySpeedOrLssDevOrLssSpeed = enum(u8) {
+    boxy_dev = 0,
+    boxy_speed = 1,
+    lss_dev = 2,
+    lss_speed = 3,
+    /// Recursively decrement Roc-owned payloads.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        _ = self;
+        _ = roc_host;
+    }
+
+    /// Increment Roc-owned payloads.
+    pub fn incref(self: @This(), amount: isize) void {
+        _ = self;
+        _ = amount;
+    }
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(BoxyDevOrBoxySpeedOrLssDevOrLssSpeed) != 1) @compileError("BoxyDevOrBoxySpeedOrLssDevOrLssSpeed size mismatch");
+        if (@alignOf(BoxyDevOrBoxySpeedOrLssDevOrLssSpeed) != 1) @compileError("BoxyDevOrBoxySpeedOrLssDevOrLssSpeed alignment mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(BoxyDevOrBoxySpeedOrLssDevOrLssSpeed) != 1) @compileError("BoxyDevOrBoxySpeedOrLssDevOrLssSpeed size mismatch");
+        if (@alignOf(BoxyDevOrBoxySpeedOrLssDevOrLssSpeed) != 1) @compileError("BoxyDevOrBoxySpeedOrLssDevOrLssSpeed alignment mismatch");
     }
 }
 
@@ -1444,6 +1526,33 @@ comptime {
     }
 }
 
+/// Return type record for Star.counters!
+/// Fields ordered by compiler-emitted ABI offsets.
+pub const StarCountersRetRecord = if (@sizeOf(usize) == 4) extern struct {
+    allocs: u64,
+    deallocs: u64,
+    live_allocs: u64,
+    reallocs: u64,
+    requested_bytes: u64,
+} else extern struct {
+    allocs: u64,
+    deallocs: u64,
+    live_allocs: u64,
+    reallocs: u64,
+    requested_bytes: u64,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(StarCountersRetRecord) != 40) @compileError("StarCountersRetRecord size mismatch");
+        if (@alignOf(StarCountersRetRecord) != 8) @compileError("StarCountersRetRecord alignment mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(StarCountersRetRecord) != 40) @compileError("StarCountersRetRecord size mismatch");
+        if (@alignOf(StarCountersRetRecord) != 8) @compileError("StarCountersRetRecord alignment mismatch");
+    }
+}
+
 /// Return type record for Star.scope_finish!
 /// Fields ordered by compiler-emitted ABI offsets.
 pub const StarScope_finishRetRecord = if (@sizeOf(usize) == 4) extern struct {
@@ -1591,6 +1700,7 @@ pub const TelemetryEmitArgs = extern struct {
 
 // Platform Type Aliases
 
+pub const StarCounters = __AnonStruct_f61774ef04cf977e;
 pub const StarScope_finish = __AnonStruct_2466dab754f47a46;
 pub const StarScope_finish_return = __AnonStruct_b94d4088b4417d03;
 pub const StarScope_finish_returnStats = __AnonStruct_2466dab754f47a46;
@@ -1677,6 +1787,12 @@ pub const Target_count_for_hostArg0Tag = TargetTag;
 pub const Target_count_for_hostArg0Target = __AnonStruct_55e6fa434fe1058e;
 
 // Generated Refcount Helpers
+
+pub const __AnonStruct_f61774ef04cf977eRelease = struct {
+    pub fn release(value: __AnonStruct_f61774ef04cf977e, roc_host: *RocHost) void {
+        value.decref(roc_host);
+    }
+};
 
 pub const __AnonStruct_2466dab754f47a46Release = struct {
     pub fn release(value: __AnonStruct_2466dab754f47a46, roc_host: *RocHost) void {
@@ -1814,7 +1930,7 @@ pub fn decrefListOfStr(value: RocList(RocStr), roc_host: *RocHost) void {
 ///
 /// The allocation's final reference is claimed atomically before any element
 /// is read, so concurrent owners cannot skip or duplicate element teardown.
-pub fn decrefListOfListOfType38(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
+pub fn decrefListOfListOfType40(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
     value.deinitWith(RocListSpineRelease(RocListWith(u8, false)), roc_host);
 }
 
@@ -1830,11 +1946,11 @@ pub fn decrefListOfTarget(value: RocList(Target), roc_host: *RocHost) void {
 ///
 /// The allocation's final reference is claimed atomically before any element
 /// is read, so concurrent owners cannot skip or duplicate element teardown.
-pub fn decrefListOfListOfType25(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
+pub fn decrefListOfListOfType27(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
     value.deinitWith(RocListSpineRelease(RocListWith(u8, false)), roc_host);
 }
 
-fn decrefBoxPayloadType30(data_ptr: ?*anyopaque, roc_host: *RocHost) callconv(.c) void {
+fn decrefBoxPayloadType32(data_ptr: ?*anyopaque, roc_host: *RocHost) callconv(.c) void {
     const payload: *Target = @ptrCast(@alignCast(data_ptr orelse return));
     payload.*.decref(roc_host);
 }
@@ -1931,6 +2047,10 @@ pub extern fn roc_star_bench_wants_size() callconv(.c) bool;
 ///     arg0.decref(roc_host);
 pub extern fn roc_star_count(arg0: RocStr, arg1: u64) callconv(.c) void;
 
+/// Hosted symbol for Star.counters!
+/// Roc signature: {} => { allocs : U64, deallocs : U64, live_allocs : U64, reallocs : U64, requested_bytes : U64 }
+pub extern fn roc_star_counters() callconv(.c) __AnonStruct_f61774ef04cf977e;
+
 /// Hosted symbol for Star.dealloc_count!
 /// Roc signature: {} => U64
 pub extern fn roc_star_dealloc_count() callconv(.c) u64;
@@ -1957,6 +2077,10 @@ pub extern fn roc_star_forbidden(arg0: RocStr) callconv(.c) void;
 /// Hosted symbol for Star.live_alloc_count!
 /// Roc signature: {} => U64
 pub extern fn roc_star_live_alloc_count() callconv(.c) u64;
+
+/// Hosted symbol for Star.lowering_policy!
+/// Roc signature: {} => [BoxyDev, BoxySpeed, LssDev, LssSpeed]
+pub extern fn roc_star_lowering_policy() callconv(.c) BoxyDevOrBoxySpeedOrLssDevOrLssSpeed;
 
 /// Hosted symbol for Star.mark!
 /// Roc signature: Str => {}

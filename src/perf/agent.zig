@@ -42,14 +42,28 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
     const count: usize = @intCast(argc.*);
     var output: usize = 1;
     var i: usize = 1;
+    var saw_command = false;
     while (i < count) : (i += 1) {
         const arg = std.mem.span(argv.*[i]);
-        if (output == 1 and std.mem.eql(u8, arg, "raw")) {
-            while (i < count) : (i += 1) {
+        if (!saw_command and !std.mem.startsWith(u8, arg, "-")) {
+            saw_command = true;
+            if (std.mem.eql(u8, arg, "raw")) {
+                while (i < count) : (i += 1) {
+                    argv.*[output] = argv.*[i];
+                    output += 1;
+                }
+                break;
+            }
+        }
+        if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "--mutant") or std.mem.eql(u8, arg, "--policy")) {
+            argv.*[output] = argv.*[i];
+            output += 1;
+            if (i + 1 < count) {
+                i += 1;
                 argv.*[output] = argv.*[i];
                 output += 1;
             }
-            break;
+            continue;
         }
         if (std.mem.eql(u8, arg, flag)) {
             enabled = true;

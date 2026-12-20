@@ -56,12 +56,16 @@ Star := [].{
 		combined
 	}
 
-	## Total application allocations the platform has served this process so far.
-	## Private measurement ownership containers are excluded from all counters.
+	## Total application allocations and reallocations (`allocs + reallocs`) the
+	## platform has served this process so far. Private measurement ownership
+	## containers are excluded from all counters.
 	##
 	## Read it before and after a region of code and subtract to count that
-	## region's allocations. Counts every `roc_alloc` and `roc_realloc`; a
-	## reallocation counts as one allocation.
+	## region's allocations. Because `alloc_count!` counts both `roc_alloc` and
+	## `roc_realloc`, `Star.alloc_count!() + Star.realloc_count!()` double-counts
+	## reallocations; use [`fresh_alloc_count!`](#Star.fresh_alloc_count) for
+	## `roc_alloc` alone, or [`counters!`](#Star.counters) to read every counter
+	## in one call.
 	##
 	## The absolute value is meaningless across runs -- the counter is
 	## process-wide and the fuzzer reuses the process for millions of inputs --
@@ -77,8 +81,14 @@ Star := [].{
 
 	## `roc_realloc` calls the platform has served this process so far.
 	##
-	## Like [`alloc_count!`](#Star.alloc_count), it is process-wide and never
-	## reset, so only a difference across a region is meaningful.
+	## Note that [`alloc_count!`](#Star.alloc_count) already includes
+	## reallocations (`allocs + reallocs`), so adding `alloc_count!() +
+	## realloc_count!()` double-counts reallocations; use
+	## [`fresh_alloc_count!`](#Star.fresh_alloc_count) or
+	## [`counters!`](#Star.counters) when you want fresh allocations separate
+	## from reallocations. Like [`alloc_count!`](#Star.alloc_count), this
+	## counter is process-wide and never reset, so only a difference across a
+	## region is meaningful.
 	realloc_count! : () => U64
 
 	## `roc_dealloc` calls the platform has served this process so far.
@@ -98,6 +108,41 @@ Star := [].{
 	## region made is counted. Arithmetic overflow fails explicitly rather than
 	## wrapping or saturating. Only a difference across a region is meaningful.
 	requested_bytes! : () => U64
+
+	## Snapshot of process-wide allocator counters.
+	##
+	## `allocs` counts `roc_alloc` calls alone (matching `Stats.allocs` and
+	## [`fresh_alloc_count!`](#Star.fresh_alloc_count)), while `reallocs`,
+	## `deallocs`, `live_allocs`, and `requested_bytes` match
+	## [`realloc_count!`](#Star.realloc_count),
+	## [`dealloc_count!`](#Star.dealloc_count),
+	## [`live_alloc_count!`](#Star.live_alloc_count), and
+	## [`requested_bytes!`](#Star.requested_bytes).
+	Counters : { allocs : U64, reallocs : U64, deallocs : U64, live_allocs : U64, requested_bytes : U64 }
+
+	## Read all process-wide allocator counters in one call.
+	##
+	## Like the individual counter queries, private measurement ownership
+	## containers are excluded and only differences across a region are
+	## meaningful.
+	counters! : () => Counters
+
+	## Fresh `roc_alloc` calls the platform has served this process so far,
+	## excluding `roc_realloc` (matching `Stats.allocs`).
+	##
+	## Unlike [`alloc_count!`](#Star.alloc_count), this does not include
+	## reallocations. Only a difference across a region is meaningful.
+	fresh_alloc_count! : () => U64
+	fresh_alloc_count! = || Star.counters!().allocs
+
+	## Compiler lowering and optimization policy reported by the host at runtime.
+	LoweringMode : [LssSpeed, LssDev, BoxySpeed, BoxyDev]
+
+	## Return the active lowering policy configured by `--policy` or
+	## `ROC_STAR_POLICY` (defaulting to `LssSpeed`). Because the value comes from
+	## the host at runtime, branching on it avoids `unconditional condition`
+	## compiler warnings.
+	lowering_policy! : () => LoweringMode
 
 	## Inclusive allocator observations for one named region. Only Roc allocator
 	## hooks count; private measurement containers and host bookkeeping are
@@ -257,4 +302,35 @@ Star := [].{
 		}
 		{}
 	}
+
+	## Run `body!`, crash if `live_alloc_count!` increased while `value` is
+	## still live, and return `value`.
+	##
+	## Because `value` remains live across the post-call check, use
+	## `check_no_leaks!` for bodies returning scalars or `{}`. Bodies that
+	## return heap-allocated values intended to be freed before checking must
+	## use [`expect_no_leaks!`](#Star.expect_no_leaks), which drops the result
+	## first.
+	check_no_leaks! : (() => a) => a
+	check_no_leaks! = |body!| {
+		before = Star.live_alloc_count!()
+		value = body!()
+		after = Star.live_alloc_count!()
+		if after > before {
+			crash "expected no leaked allocations, but ${(after - before).to_str()} were still outstanding"
+		}
+		value
+	}
+}
+
+expect {
+	modes : List(LoweringMode)
+	modes = [LssSpeed, LssDev, BoxySpeed, BoxyDev]
+	modes.len() == 4 and LssSpeed != LssDev and BoxySpeed != BoxyDev
+}
+
+expect {
+	c : Counters
+	c = { allocs: 3, reallocs: 1, deallocs: 2, live_allocs: 1, requested_bytes: 64 }
+	c.allocs + c.reallocs == 4 and c.live_allocs == 1 and c.deallocs == 2 and c.requested_bytes == 64
 }

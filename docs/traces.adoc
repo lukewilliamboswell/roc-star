@@ -511,6 +511,8 @@ machine = {
 ----
 
 [#app-payloads]
+=== Decode app payloads
+
 The platform chooses how a payload is encoded and says so in `trace_meta`
 under `payload_encoding`. A payload column arrives as it is stored, `Str` for
 `TEXT` and `List(U8)` for a `BLOB`, and `decode` reads it with the Roc format
