@@ -122,6 +122,9 @@ roc build --fuzz examples/jobTrace/main.roc --output=job-trace
   `Star.fresh_alloc_count!`, `Star.check_no_leaks!`).
 * Restructured the manual around continuous model validation and extracted
   `docs/suite-and-telemetry.adoc`.
+* Removed the compiler builtin oracle targets from `tests/targets/builtins/`
+  and `tests/set-model/`, which now live in `roc-lang/roc` under
+  `test/builtin-oracles/`.
 * Reliability and regression coverage: target executables invoked with no
   arguments no longer crash or panic in `2..argc` loops, and shared list
   operations (`append_sublist`, `sublist`, `fold`) are covered by aliasing and
