@@ -113,10 +113,12 @@ roc build --fuzz examples/jobTrace/main.roc --output=job-trace
   `--per-byte-floor`, other `--max-*` limits, and `--max-growth`) while
   replacing any prior limit on the kept metric; added
   `examples/perf/escapeRescanValid.roc`.
-* Decode invariants and bounds (`Fuzz`): `Fuzz.target`, `Fuzz.target_with`,
-  and `Fuzz.target_with!` accept optional `valid : a -> Bool` and
-  `decode_limits : Fuzz.DecodeLimits` (defaulting to
-  `Fuzz.default_decode_limits`).
+* Decode invariants and bounds (`Fuzz`, `Binary`): `Fuzz.target`,
+  `Fuzz.target_with`, and `Fuzz.target_with!` accept optional
+  `valid : a -> Bool` and `decode_limits : Fuzz.DecodeLimits` (defaulting to
+  `Fuzz.default_decode_limits`), and `Binary.State` adds `max_list_len` and
+  `max_str_bytes` fields (update manual `Binary.State` literals if calling a
+  derived `parser_for(Default)` directly).
 * Runtime lowering policy (`Star.lowering_policy!`, `--policy=MODE`,
   `ROC_STAR_POLICY`) and separated allocation counters (`Star.counters!`,
   `Star.fresh_alloc_count!`, `Star.check_no_leaks!`).
