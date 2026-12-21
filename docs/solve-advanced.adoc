@@ -139,7 +139,20 @@ DRUP certification removes the SAT solver (`rocsat`) from the trusted computing
 base. What remains trusted is the front end that turns your Roc code into CNF:
 `SolveDsl`, term elaboration, and bit-blasting (plus the small DRUP checker
 itself). roc-star validates those front-end layers with exhaustive brute-force
-tests at small bit widths and a Z3 differential validation suite.
+tests at small bit widths and a Z3 differential validation suite (sharing the
+same `EmitSmt2` dual-rail `QF_BV` translator exposed by `Solve.to_smt2`).
+
+=== Binary LRAT checker package (`platform/checker.roc`)
+
+The repository also includes `platform/checker.roc`, a test-only
+zero-dependency package exposing `LratCheck` (a pure-Roc Binary LRAT proof
+checker with flat `List` storage and pre-allocation `Limits`) and `CnfCompile`
+(pure CNF compilation and answer confirmation with no `rocsat` dependency).
+Applications cannot import `checker.roc`, and it is not part of the released
+platform bundle. `Engine.verify_lrat` bridges `LratCheck` errors to
+`InvalidProof(step)`. Built-in certification in `Engine.roc` still checks
+`rocsat` `0.0.2` DRUP proofs via `RupCheck` until `rocsat` `0.1.0` Binary LRAT
+support is published and pinned.
 
 == Tie symbolic proofs to compiled code
 
@@ -174,23 +187,28 @@ They build `given` and `symbolic` once over the declared free variables.
 * `certify` defaults to `Auto`, and `check_necessity: Bool.True` checks whether
   `given` was actually needed.
 
-Here is the paired midpoint target from `examples/midpoint.roc`:
+Here is the paired midpoint target from `examples/midpoint.roc`, using
+`Solve.prove_and_check_derived`:
 
 [source,roc]
 ----
-midpoint_pair = Solve.prove_and_check({
+midpoint_pair = Solve.prove_and_check_derived({
     name: "midpoint",
     vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
     given: |v| v.lo.lte(v.hi),
     symbolic: |v| careful(v.lo, v.hi),
     claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
-    generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
-    assignment: |{ lo, hi }| [lo.to_u64(), hi.to_u64()],
-    concrete: |{ lo, hi }| careful(lo, hi).to_u64(),
-    show: Str.inspect,
-    seed: Seeded(|v| { lo: v.lo.value().to_u32_wrap(), hi: v.hi.value().to_u32_wrap() }),
+    concrete: |v| careful(v.lo.value().to_u32_wrap(), v.hi.value().to_u32_wrap()).to_u64(),
 })
 ----
+
+`Solve.prove_and_check_derived` derives its fuzz generator (`Solve.generator_of`),
+raw assignment extraction (`Solve.values_of`), `Seeded` witness seeding, and
+domain validity guard directly from `vars`. Mutated `Seeded` inputs outside
+`vars`'s declared bounds are rejected as malformed input rather than crashing.
+Use `Solve.prove_and_check` (or `prove_and_check_signed` /
+`prove_and_check_claim`) when you want to supply a custom `generator`,
+`assignment`, and `seed` mapper explicitly.
 
 If you already have a separate proof and only want concrete differential
 checking, use the standalone `Solve.cross_check`, `Solve.cross_check_signed`,

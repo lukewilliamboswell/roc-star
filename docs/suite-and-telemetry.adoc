@@ -46,6 +46,26 @@ roc build --fuzz formats.roc --output=formats
 ./formats --target=json-limits explore .roc-star/corpus/json-limits --time=60
 ----
 
+When a sub-system combines proofs, models, properties, traces, and workloads
+under one name, `Star.spec_suite` packages them from a single
+`SpecBundleConfig` record (see `examples/midpoint.roc`):
+
+[source,roc]
+----
+target = Star.spec_suite({
+    name: "midpoint-suite",
+    proofs: [midpoint_pair],
+    properties: [midpoint_roundtrip],
+    budgets: [MaxInstructionsPerByte(2_000), MaxAllocs(16)],
+})
+----
+
+`Star.spec_suite` concatenates `proofs`, `models`, `properties`, `traces`, and
+`benches` (each defaulting to `[]`), flattens nested `Targets(_)` groups (such
+as paired proof/check targets) before pairing and budget attachment, preserves
+any existing non-empty `paired_target_name` while filling empty ones with
+`config.name`, and attaches `config.budgets` only to `Property` members.
+
 To run *every* member of a suite in sequence and inspect the combined evidence,
 see <<inspect-a-suite-report>>.
 
@@ -225,6 +245,9 @@ symbolic `Model` claim in the suite, including proofs above the default
 check for machine timing drift.
 `--source-dir=DIR`:: Add a source lookup root for the `Bench` and `Profile`
 source views.
+`--crash-probes=MODE`:: Control supervised crash-contract isolation (`auto`,
+`fork`, or `reexec`); see
+xref:target-design.adoc#verify-expected-crashes[Verify expected crashes].
 `--shrink-findings`:: On a `--fuzz` build, try to minimize any captured
 campaign failure and save a smaller witness when it reproduces the same kind of
 finding.
@@ -421,3 +444,24 @@ schema: roc-star-db/2 | db: results.sqlite | instrumented: yes | metric: instruc
 Commands that already emit structured data (`show`, `measure`, `examples`)
 ignore `--agent`. For benchmark diffing with `bench --agent`, see
 xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate].
+
+== Audit public-API coverage traceability
+
+Use `scripts/audit_coverage.roc` to verify that coverage files (`*.txt` under
+`--coverage-dir`) account for every public value documented by `roc docs` and
+reference valid entries from a target inventory (`inventory.txt`,
+`tests/targets.json`, or `TARGET --list-targets` output):
+
+[source,sh]
+----
+roc-stable scripts/audit_coverage.roc \
+  --docs-dir=.docs-out/api \
+  --coverage-dir=coverage \
+  --inventory=tests/targets.json \
+  --format=text
+----
+
+Specify exactly one documentation source (`--docs-dir=DIR`, `--builtins`, or
+`--entrypoint=PATH`). Pass repeatable `--strip-namespace=NAME` flags to omit
+`<NAME>.` prefixes for selected doc directories, and `--format=json` for
+machine-readable output.

@@ -254,6 +254,11 @@ Two helpers check property and witness strength across edits:
 `Fuzz.saved` (`shown_sha256`):: Accepts an optional `shown_sha256` printed by
   `retain`. `check` compares it against the freshly rendered witness to detect
   silent codec or generator drift.
+`Fuzz.differential_target` / `Fuzz.differential_target!`:: Compare
+  `lift(sut(x))` against `reference(x)` through `equivalent` without requiring
+  `is_eq` on either `sut_out` or `ref_out`. On a mismatch, the target emits a
+  `differential_mismatch` breadcrumb (`input`, `sut`, `reference`) via
+  `Health.breadcrumb!` and crashes with both rendered values.
 
 Treat your first target as a starting point and iterate as you learn from its
 reports. Watch the report's `attempted`, `accepted`, and `rejected` counts: if
@@ -262,6 +267,42 @@ directly. When you discover an edge case or uncovered code path, add a
 purposeful `Fuzz.example` seed or declare
 xref:observations.adoc#campaign-goals[campaign goals] to confirm exploration
 reaches it.
+
+[#verify-expected-crashes]
+== Verify expected crashes
+
+When a property checks that an invalid operation really calls `roc_crashed`
+(such as integer overflow or an explicit `crash`), wrap the call in one of
+`Star`'s supervised crash-contract helpers (see
+`tests/targets/fixtures/crashContracts.roc`):
+
+`Star.expect_crash!(tag, body!)`:: Crashes the parent unless `body!` calls
+  `roc_crashed` with any message.
+`Star.expect_crash_matching!(tag, expected_substr, body!)`:: Crashes the parent
+  unless `body!` calls `roc_crashed` containing `expected_substr` (empty
+  matches any `roc_crashed`).
+`Star.expect_crash_report!(tag, expected_substr, body!)`:: Returns a
+  `Star.CrashContractReport` (`{ tag, expected, outcome }`) where `outcome` is
+  `CrashedMatched`, `CrashedWrongMessage`, `DidNotCrash`, `TimedOut`,
+  `Signaled`, or `SkippedInExplore`.
+
+Crash probes obey a single-threaded execution contract:
+
+* During `check`, `replay`, and `suite`, each probe runs `body!` in an isolated
+  child process so the parent continues and records `"crash:<tag>"` when it
+  matches.
+* During libFuzzer `explore` (and `run`'s exploration phase), probes do not
+  fork or spawn child processes: `expect_crash_report!` returns
+  `SkippedInExplore`, and `expect_crash!` / `expect_crash_matching!` are
+  no-ops.
+* Configure isolation with `--crash-probes=auto|fork|reexec` (also
+  `ROC_STAR_CRASH_PROBE_MODE`). `auto` (the default) uses `fork` on POSIX and
+  `reexec` on Windows; `--crash-probes=fork` is rejected on Windows.
+* Bound probes with `--max-crash-probes=N` (default `64`, max `256`) and
+  `--crash-probe-timeout-ms=MS` (default `2000`, max `600000`).
+* Pass `--require-crash-probes` in CI when you want to prevent silent skips:
+  it exits with status `2` if passed to `explore` or `run`, because crash
+  probes execute only in `check`, `replay`, and `suite`.
 
 [#typed-and-coverage-guided]
 == How typed, coverage-guided exploration works

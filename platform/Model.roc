@@ -1481,10 +1481,13 @@ Model := [].{
 	## views. Equality and hashing inspect only `ref` and `lifted`, so callers
 	## never rely on `sut.is_eq` or `sut.to_hash`.
 	RefState(sut, ref) := { sut : sut, lifted : ref, ref : ref }.{
+		## Compare two paired states by their `ref` and `lifted` projections,
+		## ignoring the raw `sut` value.
 		is_eq : RefState(sut, ref), RefState(sut, ref) -> Bool
 			where [ref.is_eq : ref, ref -> Bool]
 		is_eq = |RefState.(a), RefState.(b)| a.ref == b.ref and a.lifted == b.lifted
 
+		## Hash a paired state using only its `ref` and `lifted` projections.
 		to_hash : RefState(sut, ref), Hasher -> Hasher
 			where [ref.to_hash : ref, Hasher -> Hasher]
 		to_hash = |RefState.(s), hasher| s.lifted.to_hash(s.ref.to_hash(hasher))

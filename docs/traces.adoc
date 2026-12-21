@@ -621,6 +621,44 @@ Model.step_always(
 
 One machine then checks the order of events and what they cost.
 
+== Validate Quint `.itf.json` traces and snapshot logs
+
+`TARGET validate` also accepts Quint ADR-015 `.itf.json` trace files (see
+`examples/quintTrace/main.roc` and `examples/quintTrace/Counter.roc`):
+
+[source,sh]
+----
+roc build --fuzz examples/quintTrace/main.roc --output=quint-trace
+./quint-trace validate examples/quintTrace/traces/valid.itf.json --format=itf
+----
+
+Pass `--format=auto|sqlite|itf` (default `auto`, which selects `itf` for paths
+ending in `.itf.json`). Do not mix `.itf.json` files and SQLite databases in
+one invocation. Converted traces record `driver: "quint"` and
+`itf_format: "adr-015"` in `trace_meta`, and reject reserved `#meta` keys, bare
+integers, floats, unknown tags, invalid loops, and empty `states` arrays.
+
+Three helpers support Quint traces and rolling logs in Roc:
+
+`Model.from_itf(text)` and `Model.ItfRow`:: `from_itf` converts an ADR-015
+  `.itf.json` string into canonical sorted-key recording bytes matching the
+  host validator. Each row matches
+  `Model.ItfRow : { seq : U64, state : Str, state_meta : Try(Str, [Null]), in_loop : Bool }`.
+  Parse `#bigint` strings without floating-point conversion using
+  `Model.itf_bigint_i128` (`^-?[0-9]+$`) or `Model.itf_bigint_u64`
+  (`^[0-9]+$`).
+`Model.observed_machine`:: Builds a two-sided `Model.Machine(state, Model.ObservedEvent(action, output))`
+  without expanding the state type: every step checks
+  `equivalent(expected(before, action), observed)` alongside the lifted rules.
+`Model.trace_target_from_snapshot` and `Model.check_trace_from`:: For rolling
+  logs whose row 1 carries a state snapshot rather than starting from
+  `machine.init`, supply `sync_from_snapshot : row -> Try(state, Str)` to
+  `Model.trace_target_from_snapshot` (or pass the starting state directly to
+  `Model.check_trace_from` in `roc test`). Snapshot traces require at least two
+  rows (row 1 snapshot plus at least one event row). Invariants hold relative
+  to row 1; reachability from `machine.init` is not checked, and `show` prints
+  `sync_mode: snapshot`.
+
 == Limits
 
 * A recording covers the runs that were recorded. It says nothing about a

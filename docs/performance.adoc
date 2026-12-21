@@ -135,11 +135,42 @@ rather than how they scale. `Bench.workload!`, `Bench.in_place!`, and
 
 Because every workload is a `Target`, it lives in the same file and the same
 `Star.suite` as the fuzz and model targets for that sub-system (see
-`examples/bench/queueBench.roc`, `examples/bench/jsonBench.roc`, and
+`examples/queue/main.roc`, `examples/bench/jsonBench.roc`, and
 `examples/bench/textBench.roc`). Correctness commands such as `check` and
 `explore` skip workloads and note that they did. `TARGET --list-targets` marks
 each one as a `bench workload` or `bench scenario`, and `TARGET bench --list`
 lists every workload along with its declared cases.
+
+=== Drive a workload from a `Model.Machine`
+
+`Bench.from_model` builds a `Bench.workload` from a `Model.Machine` and a
+`plan : case -> { setup : List(event), timed : List(event) }` function (see
+`examples/queue/main.roc`):
+
+[source,roc]
+----
+Bench.from_model({
+    name: "validated fill then drain",
+    machine: QueueModel.machine,
+    cases: [16, 32, 64, 128],
+    plan: QueueModel.fill_drain_trace,
+    require_goals: ["a pop turns the back list round"],
+    mode: Apply,
+    sut_init: Queue.empty,
+    sut_step,
+    finish: |q| q.front.len() + q.back.len(),
+})
+----
+
+`mode` selects `Replay` (default, enforcing `enabled`) or `Apply` (allowing
+disabled events). Every `require_goals` entry must be reached by the planned
+trace. Model validation (`Model.replay` or `Model.apply`), goal checks, and
+folding `planned.setup` over `sut_init` all run inside `setup`, strictly
+outside `Bench.start!()` / `Bench.stop!()`. Only folding `planned.timed` and
+calling `finish` are measured. Because `Bench.workload` runs `setup` on every
+sample, keep `cases` modest or use a lightweight model when validating in
+`setup`. `from_model` delegates to `Bench.workload`, so `sut` is shared during
+the timed fold rather than uniquely owned.
 
 === Choose the cases
 
@@ -242,7 +273,7 @@ functions and source lines:
 
 [source,sh]
 ----
-roc build --debug examples/bench/queueBench.roc --output=queue-bench
+roc build --debug examples/queue/main.roc --output=queue-bench
 ./queue-bench bench
 ./queue-bench bench 'steady state'
 ----
@@ -322,10 +353,14 @@ steady state  (workload, 6 cases)
     allocations      linear: 4.00 per unit of size
     requested bytes  n^1.99 (quadratic): 61.3 MiB growing at n=8000
     peak live bytes  linear: 3.00 B per unit of size
-  finding: requested bytes grow as n^1.99 (quadratic): 61.3 MiB growing at n=8000, faster than instructions (n^1.38 (super-linear)); they are requested by the closure in turned (queueBench:27) 50.0% (grows as n^1.98 (quadratic)) and push (queueBench:18) 50.0% (grows as n^1.99 (quadratic)) of the largest case
+  finding: requested bytes grow as n^1.99 (quadratic): 61.3 MiB growing at n=8000, faster than instructions (n^1.38 (super-linear)); they are requested by the closure in turned (Queue:19) 50.0% (grows as n^1.98 (quadratic)) and push (Queue:10) 50.0% (grows as n^1.99 (quadratic)) of the largest case
   stacks: 100.0% of 12006 CPU samples reach the entry point; 0 dropped, 0 deeper than 1024 frames (middle left out); 10.0 kHz delivered of 10.0 kHz requested (10.0 kHz sent), 0.2 us per sample in the handler
   self time (size 8000, 2021 samples): memmove 68.1%, ...
 ----
+
+In the consolidated queue example, `Queue.turned` is at
+`examples/queue/Queue.roc:19` and `Queue.push` is at
+`examples/queue/Queue.roc:10`.
 
 Each row summarizes one case. Values are medians across runs, and `±MAD` is the
 *median absolute deviation* as a percentage of the median (a measure of spread
@@ -601,6 +636,10 @@ shape triggers a blowup, let the fuzzer search for it:
 * `examples/perf/escapeRescan.roc` scans ordinary text in one pass, but re-reads
   everything before every `\u` escape, turning a string of `\u` pairs quadratic
   while random bytes rarely contain more than one pair.
+* `examples/perf/escapeRescanValid.roc` adds a `valid` printable-ASCII filter,
+  checks the rescanning implementation against a single-pass linear reference
+  scanner, and attaches `MaxInstructionsPerByte(40)` so worst-case search and
+  `minimize --keep-cost` stay on valid inputs.
 * `examples/perf/naiveSort.roc` uses first-element pivot quicksort: fast on
   random bytes, quadratic (and deeply recursive) on sorted runs or repeated
   byte values.
@@ -654,6 +693,9 @@ expensive witness while keeping at least `PERCENT` of its original cost
 (default `90`, for example `--keep-cost=instructions-per-byte:90`). Internally,
 roc-star converts that threshold into a temporary budget so the minimizer strips
 unrelated padding bytes while preserving the pattern that causes the blowup.
+Any prior limit on the kept metric is replaced by the derived budget, while
+non-conflicting options such as `--per-byte-floor`, limits on other metrics, and
+`--max-growth` are preserved.
 
 === Putting the workflow together
 

@@ -233,6 +233,34 @@ successor. Build terms with symbolic operations such as `.eq` and
 whether a term is concrete can produce different programs for proof and
 replay.
 
+To avoid writing `same`, `choose`, and `share` by hand for a state type that
+implements `Solve.Symbolic` and `Solve.SymbolicDecode`, build the machine with
+`Model.auto_symbolic_machine`. It derives `same` from `Solve.domain(cfg.vars)`,
+`choose` from `Solve.derive_choose`, and `share` from `Solve.derive_share`.
+
+For fixed-shape record states, `Model.symbolic_step(state_vars, event_vars, src)`
+compiles primed transition assignments (`<field>' = <expr>`, one per line; `#`
+starts a comment) into a transition function `s, e -> s`. It checks the state
+and event schemas eagerly and returns `Err(InvalidRule(_))` for tag-union or
+variable-length list states, missing `'`, duplicate assignments, unknown state
+paths, and sort or width mismatches.
+
+[source,roc]
+----
+step = Model.symbolic_step(
+    { count: Solve.u8, armed: Solve.bool }.Solve,
+    Solve.u8,
+    """
+    count' = count + event
+    armed' = count + event < 10
+    """,
+)
+----
+
+Both `Model` and `Solve` suite targets can also be invoked standalone with
+`check` or `run` and optional `--certify` or `--health=PATH` (matching
+`ROC_STAR_SOLVE_CERTIFY=1` and `ROC_STAR_HEALTH_PATH`).
+
 For a parameterized action (`symbolic_action_with`) in an `at_rest` check,
 use full-width event declarations and supply
 `progress_witness: Witness(|state| ...)`. Only an event in the declared

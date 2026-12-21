@@ -1,16 +1,17 @@
 = roc-star 0.11.0
 
-Validate recorded host and application traces against a `Model.Machine`,
-enforce decoding limits and input invariants before mutated corpus seeds
-allocate, and query the host lowering policy and separated allocation counters
-directly from `Star`.
+Validate recorded SQLite and Quint `.itf.json` traces against a
+`Model.Machine`, derive symbolic models and paired proof/fuzz targets from one
+`Vars` declaration, verify expected crashes under supervised isolation, check
+Binary LRAT proofs in pure Roc, and enforce decoding limits before mutated
+corpus seeds allocate.
 
 == Use this release
 
 Use Roc 0.1.0 on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or
 Windows x64. Windows targets require neither Visual Studio nor the Windows SDK,
-and `Blueprint.roc` now declares `x86_64-windows` so shared tooling tasks work
-from Blueprint on Windows.
+and `Blueprint.roc` declares `x86_64-windows` so shared tooling tasks work from
+Blueprint on Windows.
 
 To update your own target, replace its platform URL and keep the imports it
 uses:
@@ -32,44 +33,100 @@ roc build --fuzz examples/jobTrace/main.roc --output=job-trace
 ./job-trace check
 ----
 
-== Validate recorded traces
+== Highlights
+
+=== Trace validation and Quint ITF support
 
 * Record application events with values using `Star.event!` (stored in the
   `trace` table of suite SQLite reports alongside host sequence numbers and
   `trace_integrity`).
 * Check finite event sequences and saved recordings against a `Model.Machine`
-  in `roc test` with `Model.check_trace` and `Model.check_recording`, or build a
-  `Trace` target with `Model.trace_target` (or `Target.as_trace`) and run
-  `TARGET validate DATABASE.sqlite --query-file=QUERY.sql`.
+  in `roc test` with `Model.check_trace`, `Model.check_trace_from`, and
+  `Model.check_recording`, or build a `Trace` target with `Model.trace_target`
+  or `Model.trace_target_from_snapshot` (for rolling logs whose row 1 carries
+  a state snapshot; invariants hold relative to row 1 and reachability from
+  `machine.init` is not checked).
+* Validate Quint ADR-015 `.itf.json` traces directly with
+  `TARGET validate --format=auto|sqlite|itf`, `Model.from_itf`, `Model.ItfRow`,
+  `Model.itf_bigint_i128`, and `Model.itf_bigint_u64` (see
+  `examples/quintTrace/main.roc`).
 * Recordings that lost records, never wrote `run.end`, or omit required
   `trace_meta` settings are refused as `Incomplete` or `Unreadable` before
   evaluating rules.
 
-== Guard decoded seeds and query host state
+=== Spec DSL, derived models, and suite composition
 
+* `Solve.Prop` (`from_quote`, `from_interpolation`, `to_claim`) and
+  `Solve.logic` support compile-time checked boolean DSL literals with
+  `Claim` holes; `update(...)` (`Term.Update`) adds symbolic table updates.
+* User `let` bindings in the DSL are now eager (hoisting and guarding
+  potentially faulting bindings that are not guaranteed to execute in the body),
+  while lowered `Term.Given` / `Term.Ref` definitions remain lazy.
+* Compile string DSL rules and numeric expressions against a `Vars(v)` schema
+  with `Solve.schema_of`, `Solve.compile_rule`, `Solve.compile_term`,
+  `Solve.rule`, and `Solve.term`.
+* Derive fuzz generators, assignment extractors, witness seeds, and domain
+  validity guards from `vars` with `Solve.generator_of`, `Solve.values_of`, and
+  `Solve.prove_and_check_derived` (used in `examples/midpoint.roc`).
+* Derive symbolic machine plumbing with `Model.auto_symbolic_machine` and
+  fixed-shape primed transition steps with `Model.symbolic_step`.
+* Added `Model.seed_examples`, `Model.reference_machine` (with `is_eq`-safe
+  `Model.RefState`), `Model.observed_machine`, and `Model.trace_coverage`.
+* Compose proofs, models, properties, traces, and workloads with
+  `Star.spec_suite`, which flattens nested `Targets(_)` groups before pairing
+  and attaching `budgets` to `Property` members only.
+* Export claims as standalone dual-rail `QF_BV` SMT-LIB2 scripts via
+  `Solve.to_smt2` and `Solve.to_smt2_with_values` (`EmitSmt2`), and run
+  standalone `Model` or `Solve` targets with `check` / `run`, `--certify`, and
+  `--health=PATH`.
+
+=== Binary LRAT proof checker package
+
+* Added the test-only, zero-dependency package `platform/checker.roc` exposing
+  `LratCheck` (pure-Roc Binary LRAT proof checker with flat `List` storage and
+  pre-allocation `Limits`) and `CnfCompile` (zero-`rocsat` CNF compilation),
+  plus `Engine.verify_lrat`.
+* `Engine.roc`'s built-in proof certification still checks `rocsat` `0.0.2`
+  DRUP proofs via `RupCheck` until `rocsat` `0.1.0` Binary LRAT support is
+  published and pinned.
+
+=== Crash contracts and API coverage audit
+
+* Verify expected `roc_crashed` behavior in isolated child processes during
+  `check`, `replay`, and `suite` with `Star.expect_crash!`,
+  `Star.expect_crash_matching!`, and `Star.expect_crash_report!`.
+* Configure isolation with `--crash-probes=auto|fork|reexec` (POSIX uses
+  `fork`, Windows uses `reexec`), `--max-crash-probes=N`,
+  `--crash-probe-timeout-ms=MS`, and `--require-crash-probes` (exits `2` on
+  `explore` or `run`, where probes return `SkippedInExplore` without forking).
+* Added standalone `scripts/audit_coverage.roc` to validate public-API coverage
+  files against `roc docs` output and target inventories.
+
+=== Performance, decode guards, and documentation
+
+* Consolidated the standalone queue model and benchmark examples under
+  `examples/queue/` (`main.roc`, `Queue.roc`, `QueueModel.roc`), and added
+  `Bench.from_model` (running validation and `setup` outside timed measurement).
+* Added `Fuzz.differential_target` and `Fuzz.differential_target!` (requiring
+  no `is_eq` on `sut_out` or `ref_out`).
+* Improved `minimize --keep-cost` to preserve non-conflicting options (such as
+  `--per-byte-floor`, other `--max-*` limits, and `--max-growth`) while
+  replacing any prior limit on the kept metric; added
+  `examples/perf/escapeRescanValid.roc`.
 * Decode invariants and bounds (`Fuzz`): `Fuzz.target`, `Fuzz.target_with`,
-  and `Fuzz.target_with!` now accept optional `valid : a -> Bool` and
+  and `Fuzz.target_with!` accept optional `valid : a -> Bool` and
   `decode_limits : Fuzz.DecodeLimits` (defaulting to
-  `Fuzz.default_decode_limits`) fields. Tighter `DecodeLimits` reject oversized
-  `Encoded` lists, dicts, strings, containers, or bytes before allocation, and
-  `valid` filters mutated `Encoded` inputs before `test!` runs.
-* Runtime lowering policy (`Star.lowering_policy!`): query the active
-  compiler lowering policy (`LssSpeed`, `LssDev`, `BoxySpeed`, `BoxyDev`) at
-  runtime via `Star.lowering_policy!`. Configure it on any executable with
-  `--policy=MODE` (or `--policy MODE`) or `ROC_STAR_POLICY`; the host forwards
-  the active setting to supervised workers and libFuzzer child processes.
-* Separated allocation counters (`Star`): read all process-wide allocator
-  counters together with `Star.counters!` (`Counters`: `allocs`, `reallocs`,
-  `deallocs`, `live_allocs`, `requested_bytes`), read fresh `roc_alloc` calls
-  alone with `Star.fresh_alloc_count!`, and check scalar or `{}` bodies inline
-  with `Star.check_no_leaks!`. Updated documentation on `Star.alloc_count!` and
-  `Star.realloc_count!` clarifies that `alloc_count!` counts `allocs +
-  reallocs`.
+  `Fuzz.default_decode_limits`).
+* Runtime lowering policy (`Star.lowering_policy!`, `--policy=MODE`,
+  `ROC_STAR_POLICY`) and separated allocation counters (`Star.counters!`,
+  `Star.fresh_alloc_count!`, `Star.check_no_leaks!`).
+* Restructured the manual around continuous model validation and extracted
+  `docs/suite-and-telemetry.adoc`.
 * Reliability and regression coverage: target executables invoked with no
   arguments no longer crash or panic in `2..argc` loops, and shared list
   operations (`append_sublist`, `sublist`, `fold`) are covered by aliasing and
   scaling checks.
 
 The supported hosts are Apple Silicon macOS, Linux x86-64 and Windows x64. See
-[the manual]({manual-url}) for worked trace validation examples, decode limits,
-and report options.
+[the manual]({manual-url}) for worked examples, API details, and report
+options.

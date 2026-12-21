@@ -217,7 +217,8 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET examples` |List declared example names, revisions, and input digests.
 |`TARGET show INPUT` |Display the decoded human-readable representative of a saved input.
 |`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace.
-|`TARGET validate DATABASE.sqlite... --query-file=FILE.sql` |Check the recordings in other programs' SQLite databases against a trace target: read each database's `trace_integrity`, run one read-only query, give each recording to the target, save it, and print one verdict and the goals reached per recording; see xref:traces.adoc#check-recorded-runs[Check recorded runs against a model]. A trace target refuses `run`, `explore`, `minimize`, `reduce-corpus` and raw libFuzzer mode with exit status 2.
+|`TARGET validate SOURCE... [--format=MODE] [--query-file=FILE.sql]` |Check recordings from SQLite databases or Quint ADR-015 `.itf.json` trace files against a trace target; see xref:traces.adoc#check-recorded-runs[Check recorded runs against a model]. A trace target refuses `run`, `explore`, `minimize`, `reduce-corpus` and raw libFuzzer mode with exit status 2.
+|`TARGET check --certify --health=PATH` |(Standalone `Model` explore or `Solve` target.) Run `check` or `run` with optional `--certify` (`ROC_STAR_SOLVE_CERTIFY=1`) and `--health=PATH` (`ROC_STAR_HEALTH_PATH`).
 |`TARGET measure INPUT` |Print one input's named allocation observations as JSON.
 |`TARGET retain INPUT --name NAME --output DIR` |Copy original witness bytes into `DIR` and print a `Fuzz.saved` source declaration.
 |`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing failure or cost witness within the campaign budget.
@@ -247,7 +248,12 @@ These flags apply before or alongside a subcommand on any target executable:
 |`--baseline=PATH` |Override `<declared-target-name>_baseline.json` in the working directory.
 |`--profile=NAME` |Select the named baseline profile (default: `default`).
 |`--detailed` |Capture bounded logical traces during `replay`. With `validate`, also list the goals each recording did not reach and cut no list short.
-|`--query-file=FILE` |`validate` only: the file holding the one `SELECT` that returns a recording's rows in order.
+|`--query-file=FILE` |`validate` (SQLite) only: the file holding the one `SELECT` that returns a recording's rows in order.
+|`--format=MODE` |`validate` only: `auto` (default; `*.itf.json` selects `itf`), `sqlite`, or `itf`. Do not mix `.itf.json` and SQLite sources in one invocation.
+|`--crash-probes=MODE` |Crash-contract isolation: `auto` (default; `fork` on POSIX, `reexec` on Windows), `fork`, or `reexec` (also `ROC_STAR_CRASH_PROBE_MODE`); see xref:target-design.adoc#verify-expected-crashes[Verify expected crashes].
+|`--max-crash-probes=N` |Maximum crash probes per input (default `64`, max `256`).
+|`--crash-probe-timeout-ms=MS` |Per-probe timeout in milliseconds (default `2000`, max `600000`).
+|`--require-crash-probes` |Exit `2` when passed to `explore` or `run` (crash probes execute only in `check`, `replay`, and `suite`).
 |`--query=SQL` |`validate` only: the same statement on the command line.
 |`--integrity=SQL` |`validate` only: for a database without `trace_integrity`, one `SELECT` that returns one row with the columns `lost` and `ended`, and optionally `records`.
 |`--integrity-file=FILE` |`validate` only: the same statement in a file.
