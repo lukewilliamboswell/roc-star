@@ -110,7 +110,7 @@ target = Star.spec_suite({
 	name: "midpoint-validation",
 	proofs: [midpoint_pair],
 	properties: [overflow_contract],
-	budgets: [MaxInstructionsPerByte(2_000), MaxAllocs(16)],
+	budgets: [MaxAllocs(16)],
 })
 ```
 

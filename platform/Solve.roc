@@ -143,9 +143,9 @@ Solve := [].{
 		encoder_for = |_| |Uint.(t), out| Ok(out.append(SymbolicShape.word(t)))
 
 		## Decode a symbolic integer leaf from a `SymbolicShape` token stream.
-		parser_for : SymbolicShape.Format -> (SymbolicShape.State -> Try({ value : Uint, rest : SymbolicShape.State }, SymbolicShape.ParseError))
-		parser_for = |fmt| |state| {
-			read = SymbolicShape.Format.parse_word(fmt, state)?
+		parser_for : SymbolicFormat -> (SymbolicState -> Try({ value : Uint, rest : SymbolicState }, SymbolicParseError))
+		parser_for = |_| |state| {
+			read = SymbolicShape.take_word(state)?
 			Ok({ value: Uint.(read.value), rest: read.rest })
 		}
 
@@ -515,9 +515,9 @@ Solve := [].{
 		encoder_for = |_| |Claim.(t), out| Ok(out.append(SymbolicShape.bit(t)))
 
 		## Decode a symbolic Boolean leaf from a `SymbolicShape` token stream.
-		parser_for : SymbolicShape.Format -> (SymbolicShape.State -> Try({ value : Claim, rest : SymbolicShape.State }, SymbolicShape.ParseError))
-		parser_for = |fmt| |state| {
-			read = SymbolicShape.Format.parse_bit(fmt, state)?
+		parser_for : SymbolicFormat -> (SymbolicState -> Try({ value : Claim, rest : SymbolicState }, SymbolicParseError))
+		parser_for = |_| |state| {
+			read = SymbolicShape.take_bit(state)?
 			Ok({ value: Claim.(read.value), rest: read.rest })
 		}
 
@@ -753,15 +753,22 @@ Solve := [].{
 	## with `encoder_for : _` rather than constructing tokens directly.
 	SymbolicToken : SymbolicShape.Token
 
+	## Type-only name for the decoder cursor used by derived symbolic parsers.
+	## Normal types opt in with `parser_for : _` rather than inspecting state directly.
+	SymbolicState : SymbolicShape.State
+
+	## Errors returned by derived symbolic shape decoding and structural helpers.
+	SymbolicParseError : SymbolicShape.ParseError
+
 	## Structural symbolic records, tuples, lists and tagged payloads.
 	## Nominal wrappers must opt into structural derivation with `encoder_for : _`.
-	a.Symbolic : where [a.encoder_for : SymbolicShape.Format -> (a, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))]
+	a.Symbolic : where [a.encoder_for : SymbolicFormat -> (a, List(SymbolicToken) -> Try(List(SymbolicToken), []))]
 
 	## Structural symbolic decoding for [`derive_choose`](#Solve.derive_choose),
 	## [`derive_share`](#Solve.derive_share), and `Model.symbolic_step`. Kept
 	## separate from [`Symbolic`](#Solve.Symbolic) so existing callers that only
 	## implement `encoder_for` remain compatible.
-	a.SymbolicDecode : where [a.parser_for : SymbolicShape.Format -> (SymbolicShape.State -> Try({ value : a, rest : SymbolicShape.State }, SymbolicShape.ParseError))]
+	a.SymbolicDecode : where [a.parser_for : SymbolicFormat -> (SymbolicState -> Try({ value : a, rest : SymbolicState }, SymbolicParseError))]
 
 	## Leaf sort recorded in a derived [`Schema`](#Solve.Schema).
 	FieldSort : SymbolicShape.FieldSort
@@ -841,7 +848,7 @@ Solve := [].{
 	## Derive a structural conditional selection (`Choose`) across matching
 	## `Word` and `Bit` leaves. Returns `Err(ShapeMismatch(_))` if shapes or
 	## tag constructors differ.
-	derive_choose : Claim, a, a -> Try(a, SymbolicShape.ParseError)
+	derive_choose : Claim, a, a -> Try(a, SymbolicParseError)
 		where [a.Symbolic, a.SymbolicDecode]
 	derive_choose = |Claim.(cond), left, right| {
 		chosen = SymbolicShape.choose_tokens(cond, encode_symbolic(left), encode_symbolic(right))?
@@ -849,7 +856,7 @@ Solve := [].{
 	}
 
 	## Derive a structural `share` by wrapping every `Word` and `Bit` leaf in `Term.shared`.
-	derive_share : a -> Try(a, SymbolicShape.ParseError)
+	derive_share : a -> Try(a, SymbolicParseError)
 		where [a.Symbolic, a.SymbolicDecode]
 	derive_share = |value|
 		SymbolicShape.decode_tokens(SymbolicShape.share_tokens(encode_symbolic(value)))

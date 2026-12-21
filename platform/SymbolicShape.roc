@@ -121,14 +121,6 @@ SymbolicShape := [].{
 		rename_field : Format, Str -> Str
 		rename_field = |_, name| name
 
-		## Read a symbolic `Word` leaf term.
-		parse_word : Format, State -> Try({ value : Term, rest : State }, ParseError)
-		parse_word = |_, state| take_word(state)
-
-		## Read a symbolic `Bit` leaf term.
-		parse_bit : Format, State -> Try({ value : Term, rest : State }, ParseError)
-		parse_bit = |_, state| take_bit(state)
-
 		## Encode an empty record marker into the symbolic token stream.
 		encode_null : List(Token) -> Try(List(Token), [])
 		encode_null = |state| Ok(state.append(Token.(Record(0))))

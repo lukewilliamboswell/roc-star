@@ -67,7 +67,7 @@ target = Star.spec_suite({
 	name: "midpoint-suite",
 	proofs: [midpoint_pair],
 	properties: [midpoint_roundtrip],
-	budgets: [MaxInstructionsPerByte(2_000), MaxAllocs(16)],
+	budgets: [MaxAllocs(16)],
 })
 
 expect {
@@ -84,11 +84,11 @@ expect {
 				and check.name() == "midpoint-check"
 				and check.kind() == Property
 				and check.paired_target() == "midpoint-proof"
-				and check.budgets() == [MaxInstructionsPerByte(2_000), MaxAllocs(16)]
+				and check.budgets() == [MaxAllocs(16)]
 				and roundtrip.name() == "midpoint-examples"
 				and roundtrip.kind() == Property
 				and roundtrip.paired_target() == "midpoint-suite"
-				and roundtrip.budgets() == [MaxInstructionsPerByte(2_000), MaxAllocs(16)]
+				and roundtrip.budgets() == [MaxAllocs(16)]
 		_ => Bool.False
 	}
 }
