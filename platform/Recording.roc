@@ -540,9 +540,9 @@ text_of : List(U8), U64, U64 -> Try(Str, [Malformed])
 text_of = |bytes, start, end| {
 	inner = bytes.sublist({ start: start + 1, len: end - start - 2 })
 	if inner.contains(backslash) {
-		quoted = Str.from_utf8(bytes.sublist({ start, len: end - start })).map_err(|_| Malformed)?
+		quoted_str = Str.from_utf8(bytes.sublist({ start, len: end - start })).map_err(|_| Malformed)?
 		unescaped : Try(Str, [InvalidJson(Str)])
-		unescaped = Json.parse(quoted)
+		unescaped = Json.parse(quoted_str)
 		unescaped.map_err(|_| Malformed)
 	} else {
 		Str.from_utf8(inner).map_err(|_| Malformed)
