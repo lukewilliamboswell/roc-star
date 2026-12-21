@@ -75,11 +75,11 @@ BenchRuns := [].{
 										total = Decode.uint(r.timing, "n")
 										binned = r.all_bins.fold(0.U64, |count, bin| count + Decode.uint(bin, "count"))
 										source = if binned > 0 {
-											"Histogram of all ${binned.to_str()} measured runs."
+											"Histogram of all ${Fmt.grouped(binned)} measured runs."
 										} else if total > r.rows.len() {
-											"Histogram of ${r.rows.len().to_str()} displayed samples from ${total.to_str()} runs."
+											"Histogram of ${Fmt.grouped(r.rows.len())} displayed samples from ${Fmt.grouped(total)} runs."
 										} else {
-											"Histogram of ${r.rows.len().to_str()} measured runs."
+											"Histogram of ${Fmt.grouped(r.rows.len())} measured runs."
 										}
 										"${source} The vertical line marks the median. The horizontal lines show the middle half of measurements and the 95% median interval when recorded."
 									},
@@ -89,6 +89,21 @@ BenchRuns := [].{
 						],
 					),
 					|| Engine.text(""),
+				),
+				Html.p_s(
+					rows.map2(
+						timing,
+						|rs, t| {
+							total = Decode.uint(t, "n")
+							if total > rs.len() and !rs.is_empty() {
+								stride = (total + rs.len() - 1) // rs.len()
+								"Showing every ${Fmt.ordinal(stride)} run: ${Fmt.grouped(rs.len())} of ${Fmt.grouped(total)} recorded runs."
+							} else {
+								""
+							}
+						},
+					),
+					[Engine.class("muted")],
 				),
 				ReportTable.named(
 					"Synchronized samples",
@@ -132,9 +147,24 @@ BenchRuns := [].{
 		sorted_y = ys.sort_with(|a, b| if a < b { Before } else if a > b { After } else { Same })
 		med_y = sorted_y.get(sorted_y.len() // 2) ?? lo_y
 		med_line = "<path d='M 68 ${Draw.px(y_at(med_y))} H 578' stroke='var(--muted)' stroke-dasharray='4 3' opacity='0.65'/>"
-		y_ticks = [lo_y, med_y, hi_y].map(|v| {
+		y_lo = y_at(lo_y)
+		y_med = y_at(med_y)
+		y_hi = y_at(hi_y)
+		show_ends = (y_lo - y_hi).abs() >= 14
+		show_med = !show_ends or ((y_med - y_lo).abs() >= 14 and (y_med - y_hi).abs() >= 14)
+		tick_marks = [
+			(lo_y, show_ends),
+			(med_y, show_med),
+			(hi_y, show_ends),
+		]
+		y_ticks = tick_marks.map(|(v, show_label)| {
 			y = Draw.px(y_at(v))
-			"<path class='grid' d='M 68 ${y} H 578'/><text x='62' y='${y}' text-anchor='end' dominant-baseline='middle' font-size='10'>${Fmt.xml(BenchRuns.format_cell(key, v))}</text>"
+			label_svg = if show_label {
+				"<text x='62' y='${y}' text-anchor='end' dominant-baseline='middle' font-size='10'>${Fmt.xml(BenchRuns.format_cell(key, v))}</text>"
+			} else {
+				""
+			}
+			"<path class='grid' d='M 68 ${y} H 578'/>${label_svg}"
 		})
 		poly = if pts.len() > 1 {
 			coords = Str.join_with(pts.map(|p| "${Draw.px(x_at(p.x))},${Draw.px(y_at(p.y))}"), " ")
@@ -249,17 +279,25 @@ BenchRuns := [].{
 			hi + 0.5
 		}
 		x_at = |n| 70 + 500 * (n - min_x) / (max_x - min_x)
-		glyphs = bins.keep_if(|bin| bin.count > 0).map(
+		non_empty = bins.keep_if(|bin| bin.count > 0)
+		peak_bin = non_empty.fold({ lo: min_x, hi: max_x, count: 0.U64 }, |best, bin| if bin.count > best.count { bin } else { best })
+		glyphs = non_empty.map(
 			|bin| {
 				x = x_at((bin.lo + bin.hi) / 2)
 				w = ((x_at(bin.hi) - x_at(bin.lo)) - 1).max(4)
 				h = bin.count.to_f64() * 128 / peak.to_f64()
 				{
 					svg: "<rect x='${Draw.px(x - w / 2)}' y='${Draw.px(158 - h)}' width='${Draw.px(w)}' height='${Draw.px(h)}' rx='2' fill='var(--c0)' opacity='0.68'/>",
-					hit: { id: "", label: "${Fmt.unit(bin.lo, "ns")} to ${Fmt.unit(bin.hi, "ns")} · ${bin.count.to_str()} samples", x: (x * 10000 / 600).round_to_u64_try() ?? 0, y: ((158 - h / 2) * 10000 / 226).round_to_u64_try() ?? 0, half_x: (w * 5000 / 600).round_to_u64_try() ?? 0, half_y: (h * 5000 / 226).round_to_u64_try() ?? 0 },
+					hit: { id: "", label: "${Fmt.unit(bin.lo, "ns")} to ${Fmt.unit(bin.hi, "ns")} · ${Fmt.plural(bin.count, "sample", "samples")}", x: (x * 10000 / 600).round_to_u64_try() ?? 0, y: ((158 - h / 2) * 10000 / 226).round_to_u64_try() ?? 0, half_x: (w * 5000 / 600).round_to_u64_try() ?? 0, half_y: (h * 5000 / 226).round_to_u64_try() ?? 0 },
 				}
 			},
 		)
+		peak_label = if peak_bin.count > 0 {
+			px = x_at((peak_bin.lo + peak_bin.hi) / 2).max(115).min(525)
+			"<text x='${Draw.px(px)}' y='18' text-anchor='middle' font-size='10' fill='var(--muted)'>Peak: ${Fmt.xml(Fmt.unit(peak_bin.lo, "ns"))} (${Fmt.grouped(peak_bin.count)})</text>"
+		} else {
+			""
+		}
 		interval = |a, b, y, width| match (Decode.number(timing, a), Decode.number(timing, b)) {
 			(Ok(lower), Ok(upper)) => "<path d='M ${Draw.px(x_at(lower))} ${y} H ${Draw.px(x_at(upper))}' stroke='var(--ink)' stroke-width='${width}' stroke-linecap='round'/>"
 			_ => ""
@@ -268,8 +306,14 @@ BenchRuns := [].{
 			Ok(value) => "<path d='M ${Draw.px(x_at(value))} 27 V 188' stroke='var(--ink)' stroke-width='1.5'/>"
 			Err(_) => ""
 		}
-		ticks = Chart.ticks(min_x, max_x).map(|val| "<text text-anchor='middle' x='${Draw.px(x_at(val))}' y='211'>${Fmt.xml(Fmt.unit(val, "ns"))}</text>")
-		body = "<path d='M 70 158 H 570' fill='none' stroke='var(--line)'/>${Str.join_with(glyphs.map(|r| r.svg), "")}${interval("q1", "q3", "168", "5")}${interval("ci_low", "ci_high", "182", "2")}${median}${Str.join_with(ticks, "")}"
+		base_ticks = Chart.ticks(min_x, max_x)
+		min_x_tick = if base_ticks.any(|t| (x_at(t) - x_at(min_x)).abs() < 42) {
+			""
+		} else {
+			"<text text-anchor='start' x='70' y='211' fill='var(--muted)'>${Fmt.xml(Fmt.unit(min_x, "ns"))}</text>"
+		}
+		ticks = base_ticks.map(|val| "<text text-anchor='middle' x='${Draw.px(x_at(val))}' y='211'>${Fmt.xml(Fmt.unit(val, "ns"))}</text>")
+		body = "<path d='M 70 158 H 570' fill='none' stroke='var(--line)'/>${Str.join_with(glyphs.map(|r| r.svg), "")}${peak_label}${interval("q1", "q3", "168", "5")}${interval("ci_low", "ci_high", "182", "2")}${median}${min_x_tick}${Str.join_with(ticks, "")}"
 		{ svg: "<svg class='suite-svg' role='img' aria-label='Wall-time distribution with quartiles and median interval' viewBox='0 0 600 226'>${body}</svg>", hits: glyphs.map(|r| r.hit).keep_if(|h| h.half_y > 0) }
 	}
 }
@@ -292,5 +336,5 @@ expect {
 		[[("bin", "0"), ("lo", "2"), ("hi", "5"), ("count", "4000")]],
 		[("median", "3")],
 	)
-	d.hits.len() == 1 and d.hits.any(|h| h.label.contains("4000 samples"))
+	d.hits.len() == 1 and d.hits.any(|h| h.label.contains("4,000 samples"))
 }

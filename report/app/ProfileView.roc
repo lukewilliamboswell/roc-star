@@ -54,7 +54,7 @@ ProfileView := [].{
 					}
 				},
 			)
-			tabs = ["Inputs", "Source & coverage"]
+			tabs = ["Inputs", "Stacks & source"]
 			shown = brush.signal().map(|state| state.lens)
 			Html.div(
 				"suite-discipline",
@@ -244,7 +244,7 @@ ProfileView := [].{
 																	Engine.const("Profile series"),
 																	displayed,
 																	series_options.map(|xs| Engine.Rows.distinct(xs, |s| s)),
-																	{ key: |s| s, label: |s| s.replace_each("_", " ") },
+																	{ key: |s| s, label: Fmt.metric_label },
 																	[],
 																	series.set_value(
 																		|held, change| match change {
@@ -428,13 +428,7 @@ ProfileView := [].{
 	available_metrics = |items| ["ns_median", "insns_median", "alloc_bytes", "peak_live_bytes"].keep_if(|k| items.any(|r| Decode.number(r, k) != Err(Missing)))
 
 	metric_label : Str -> Str
-	metric_label = |key| match key {
-		"ns_median" => "Wall time (ns)"
-		"insns_median" => "Instructions"
-		"alloc_bytes" => "Allocated bytes"
-		"peak_live_bytes" => "Peak live bytes"
-		_ => key.replace_each("_", " ")
-	}
+	metric_label = Fmt.metric_label
 
 	source_label : Str -> Str
 	source_label = |kind| match kind {

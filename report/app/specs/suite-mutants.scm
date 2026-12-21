@@ -12,6 +12,7 @@
     (expect-visible (text "QueueSpec"))
     (expect-visible (text "skip_step"))
     (expect-visible (text "weak_guard"))
-    (expect-visible (text "✓ Killed"))
+    (expect-visible (text "✓ Caught (rule)"))
     (expect-visible (text "! Survived"))
+    (expect-text (test-id "mutants-breakdown") "1 / 0 / 1")
   ))

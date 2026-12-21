@@ -117,8 +117,48 @@ DrawFlame := [].{
 		Chart.view("suite-flame", "Flame graph", geometry, |name| [focus.set(name)])
 	}
 
-	Diff : { left : Flame.Tree, right : Flame.Tree }
-	Settings : { search : Str, fold : Bool, inverted : Bool }
+	Diff : { left : Flame.Tree, right : Flame.Tree, dropped : U64, first : Str, last : Str }
+	Settings : { search : Str, fold : Bool, inverted : Bool, trim : Bool }
+
+	common_prefix : List(U64), List(U64) -> List(U64)
+	common_prefix = |a, b| {
+		var $n = 0
+		while $n < a.len() and $n < b.len() and a.get($n) == b.get($n) {
+			$n = $n + 1
+		}
+		a.take_first($n)
+	}
+
+	trimmed_indexed : DrawFlame.Indexed, Bool -> { rows : DrawFlame.Indexed, dropped : U64, first : Str, last : Str }
+	trimmed_indexed = |rows, diff| {
+		used = rows.samples.fold([], |acc, r| {
+			used_row = if diff { Decode.uint(r, "weight") > 0 or Decode.uint(r, "diff_weight") > 0 } else { Decode.uint(r, "weight") > 0 }
+			if !used_row {
+				acc
+			} else {
+				match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
+					Ok(idx) => match rows.doc.stacks.get(idx) {
+						Ok(s) => acc.append(s)
+						Err(_) => acc
+					}
+					Err(_) => acc
+				}
+			}
+		})
+		common = match used.first() {
+			Ok(s0) => used.fold(s0, DrawFlame.common_prefix)
+			Err(_) => []
+		}
+		k = if common.len() > 1 { common.len() - 1 } else { 0 }
+		name = |fi| Fmt.pretty_fn((rows.doc.frames.get(fi) ?? { name: "?", mod_name: "", line: 0, kind: Unknown, inlined: False }).name)
+		if k == 0 {
+			{ rows, dropped: 0, first: "", last: "" }
+		} else {
+			prefix = common.take_first(k)
+			trimmed_stacks = rows.doc.stacks.map(|s| if s.take_first(k) == prefix { s.drop_first(k) } else { s })
+			{ rows: { ..rows, doc: { ..rows.doc, stacks: trimmed_stacks } }, dropped: k, first: name(common.first() ?? 0), last: name(common.get(k - 1) ?? 0) }
+		}
+	}
 
 	shares : Decode.Slice, Flame.Options -> DrawFlame.Diff
 	shares = |data, opts| {
@@ -126,6 +166,9 @@ DrawFlame := [].{
 		{
 			left: DrawFlame.tree(rows, "", |r| Decode.uint(r, "weight"), opts),
 			right: DrawFlame.tree(rows, "", |r| Decode.uint(r, "diff_weight"), opts),
+			dropped: 0,
+			first: "",
+			last: "",
 		}
 	}
 
@@ -141,18 +184,31 @@ DrawFlame := [].{
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	workbench = |data, series, selection, diff| {
 		initial : DrawFlame.Settings
-		initial = { search: "", fold: False, inverted: False }
+		initial = { search: "", fold: False, inverted: False, trim: True }
 		Engine.state(
 			initial,
 			|cfg| {
 				opts = cfg.signal().map(|s| { fold: s.fold, inverted: s.inverted })
-				trees = { data: data.lift(), series: series.lift(), opts }.Engine.Signal.map(
+				trim_on = cfg.signal().map(|s| s.trim)
+				trees = { data: data.lift(), series: series.lift(), opts, trim_on }.Engine.Signal.map(
 					|d| {
-						if diff {
-							DrawFlame.shares(d.data, d.opts)
+						raw = DrawFlame.indexed(d.data)
+						trimmed = if d.trim_on and !d.opts.inverted {
+							DrawFlame.trimmed_indexed(raw, diff)
 						} else {
-							t = DrawFlame.tree(DrawFlame.indexed(d.data), d.series, |r| Decode.uint(r, "weight"), d.opts)
-							{ left: t, right: t }
+							{ rows: raw, dropped: 0, first: "", last: "" }
+						}
+						if diff {
+							{
+								left: DrawFlame.tree(trimmed.rows, "", |r| Decode.uint(r, "weight"), d.opts),
+								right: DrawFlame.tree(trimmed.rows, "", |r| Decode.uint(r, "diff_weight"), d.opts),
+								dropped: trimmed.dropped,
+								first: trimmed.first,
+								last: trimmed.last,
+							}
+						} else {
+							t = DrawFlame.tree(trimmed.rows, d.series, |r| Decode.uint(r, "weight"), d.opts)
+							{ left: t, right: t, dropped: trimmed.dropped, first: trimmed.first, last: trimmed.last }
 						}
 					},
 				)
@@ -182,7 +238,7 @@ DrawFlame := [].{
 					|d, node| Flame.path(d.right, node).map(
 						|i| {
 							f = Flame.fn_of(d.right, i)
-							{ id: node_key(i, f), label: f.name }
+							{ id: node_key(i, f), label: Fmt.pretty_fn(f.name) }
 						},
 					),
 				)
@@ -227,6 +283,31 @@ DrawFlame := [].{
 										),
 									],
 									cfg.update(|s| { ..s, inverted: !s.inverted }),
+								),
+								Html.button(
+									"Trim outer harness",
+									[
+										Engine.class_s(
+											trim_on.map(
+												|on| if on {
+													"chip active"
+												} else {
+													"chip"
+												},
+											),
+										),
+									],
+									cfg.update(|s| { ..s, trim: !s.trim }),
+								),
+								Html.p_s(
+									trees.map(
+										|d| if d.dropped > 0 {
+											"Collapsed ${Fmt.plural(d.dropped, "outer frame", "outer frames")} (${d.first} … ${d.last})."
+										} else {
+											""
+										},
+									),
+									[Engine.class("muted")],
 								),
 								Html.p_s(
 									trees.map2(
@@ -312,7 +393,7 @@ DrawFlame := [].{
 	}
 
 	layout : DrawFlame.Diff, U64, Str, Str, Bool -> Chart.Layout
-	layout = |{ left, right }, zoom, query, selected, diff| {
+	layout = |{ left, right, .. }, zoom, query, selected, diff| {
 		if right.grand_total == 0 or (diff and left.grand_total == 0) {
 			return {
 				svg: if diff {
@@ -380,12 +461,13 @@ DrawFlame := [].{
 				x = 900 * r.x
 				w = 900 * r.w
 				y = r.depth * row_h
+				shown_name = Fmt.pretty_fn(f.name)
 				name = Fmt.xml(
 					Fmt.clip(
 						if diff and !sign.is_empty() {
-							"${sign} ${f.name}"
+							"${sign} ${shown_name}"
 						} else {
-							f.name
+							shown_name
 						},
 						(w / 7.2).floor_to_u64_try() ?? 0,
 					),
@@ -399,7 +481,7 @@ DrawFlame := [].{
 					svg: "<rect x='${Draw.px(x)}' y='${y.to_str()}' width='${Draw.px(w.max(1) - 1)}' height='19.5' rx='2' fill='${color}' opacity='${Fmt.fixed(opacity, 2)}'${stroke}/>${label}",
 					hit: {
 						id: node_key(r.node, f),
-						label: "${f.name} · ${f.mod_name} · ${
+						label: "${shown_name} · ${f.mod_name} · ${
 							if diff {
 								"${Fmt.share(a)} → ${Fmt.share(b)} (${change})"
 							} else {

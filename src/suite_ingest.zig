@@ -221,7 +221,7 @@ pub const State = struct {
             \\JOIN frames AS f ON f.frame_id=json_extract(k.frame_ids_json,'$[#-1]')
             \\JOIN source_files AS s ON s.module=f.module
             \\WHERE w.target_id=?1 AND w.probe_seq=?2 AND f.line>0 AND w.series IN ('cpu','alloc_bytes')
-            \\AND s.source_id=(SELECT max(source_id) FROM source_files WHERE module=f.module)
+            \\AND s.source_id=(SELECT s2.source_id FROM source_files s2 WHERE s2.module=f.module ORDER BY (CASE WHEN s2.path LIKE 'platform/%' OR s2.path LIKE '%/platform/%' THEN 1 ELSE 0 END), s2.source_id DESC LIMIT 1)
             \\GROUP BY s.source_id,f.line
             \\ON CONFLICT(target_id,probe_seq,source_id,line) DO UPDATE SET cpu_samples=excluded.cpu_samples,alloc_bytes=excluded.alloc_bytes
         , .{ target, self.probe_seq });

@@ -133,6 +133,10 @@ DrawFuzz := [].{
 			y = 22 + i.to_f64() * row_h
 			hits = Decode.uint(r, "hit_inputs")
 			name = Decode.text(r, "name")
+			shown_name = match name.split_first("crash:") {
+				Ok({ before, after }) if before.is_empty() and !after.is_empty() => "${after} (crash)"
+				_ => name
+			}
 			wid = Decode.text(r, "witness_id")
 			src = Decode.text(r, "first_source")
 			frac = if hits == 0 { 0.F64 } else { log10(hits.to_f64() + 1) / max_log }
@@ -145,10 +149,10 @@ DrawFuzz := [].{
 			} else {
 				"<line x1=\"186\" y1=\"${Draw.px(y)}\" x2=\"${Draw.px(x)}\" y2=\"${Draw.px(y)}\" stroke=\"${color}\" stroke-width=\"2\" opacity=\"0.55\"/><circle cx=\"${Draw.px(x)}\" cy=\"${Draw.px(y)}\" r=\"4.5\" fill=\"${color}\"/>"
 			}
-			count_txt = if hits == 0 { "Never reached" } else { "${Fmt.compact(hits.to_f64())} inputs" }
+			count_txt = if hits == 0 { "Never reached" } else { Fmt.plural(hits, "input", "inputs") }
 			count_col = if hits == 0 { "var(--bad)" } else { "var(--muted)" }
-			row_svg = "<text x=\"176\" y=\"${Draw.px(y + 4)}\" text-anchor=\"end\" font-size=\"11\" fill=\"var(--ink)\">${Fmt.xml(Fmt.clip(name, 26))}</text>${mark}${ring}<text x=\"${Draw.px(x + 10)}\" y=\"${Draw.px(y + 4)}\" font-size=\"10.5\" fill=\"${count_col}\">${Fmt.xml(count_txt)}</text>"
-			tip = "${name} · ${count_txt}${if src.is_empty() { "" } else { " · first in ${src}" }}"
+			row_svg = "<text x=\"176\" y=\"${Draw.px(y + 4)}\" text-anchor=\"end\" font-size=\"11\" fill=\"var(--ink)\">${Fmt.xml(Fmt.clip(shown_name, 26))}</text>${mark}${ring}<text x=\"${Draw.px(x + 10)}\" y=\"${Draw.px(y + 4)}\" font-size=\"10.5\" fill=\"${count_col}\">${Fmt.xml(count_txt)}</text>"
+			tip = "${shown_name} · ${count_txt}${if src.is_empty() { "" } else { " · first in ${src}" }}"
 			row_hit = {
 				id: wid,
 				label: tip,

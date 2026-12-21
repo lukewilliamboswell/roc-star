@@ -61,8 +61,8 @@ Chart := [].{
 			1 => "<rect x=\"${Draw.px(x - 4)}\" y=\"${Draw.px(y - 4)}\" width=\"8\" height=\"8\" rx=\"1.5\" fill=\"${fill}\"/>"
 			2 => "<path d=\"M ${sx} ${Draw.px(y - 5.5)} l 5.5 5.5 -5.5 5.5 -5.5 -5.5 Z\" fill=\"${fill}\"/>"
 			3 => "<path d=\"M ${sx} ${Draw.px(y - 5.5)} l 5.5 9.5 h -11 Z\" fill=\"${fill}\"/>"
-			4 => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"4.5\" fill=\"var(--panel)\" stroke=\"${fill}\" stroke-width=\"1.8\"/>"
-			_ => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"4.2\" fill=\"${fill}\"/>"
+			4 => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"5.5\" fill=\"none\" stroke=\"${fill}\" stroke-width=\"1.8\"/>"
+			_ => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"3.2\" fill=\"${fill}\"/>"
 		}
 	}
 
@@ -156,8 +156,9 @@ Chart := [].{
 			Err(NoCeiling) => ""
 		}
 		clip = "plot-${Fmt.xml(uid)}"
-		mode = if scale_ == Log10 { " (log scale)" } else { "" }
-		svg = "<svg class=\"suite-svg scatter-svg\" role=\"img\" aria-label=\"${Fmt.xml(y_label)}\" viewBox=\"0 0 600 230\"><defs><clipPath id=\"${clip}\"><rect x=\"74\" y=\"18\" width=\"496\" height=\"164\"/></clipPath></defs>${Str.join_with(xt, "")}${Str.join_with(yt, "")}<line x1=\"74\" y1=\"182\" x2=\"570\" y2=\"182\" stroke=\"var(--line)\"/><g clip-path=\"url(#${clip})\">${Str.join_with(lines, "")}${ceil_svg}${Str.join_with(marks, "")}</g><text x=\"322\" y=\"218\" text-anchor=\"middle\" fill=\"var(--muted)\">${Fmt.xml(x_label)}${mode}</text><text x=\"16\" y=\"100\" text-anchor=\"middle\" fill=\"var(--muted)\" transform=\"rotate(-90 16 100)\">${Fmt.xml(y_label)}</text></svg>"
+		x_mode = if scale_ == Log10 and !x_label.contains("log") { " (log scale)" } else { "" }
+		y_mode = if scale_ == Log10 and !y_label.contains("log") { " (log scale)" } else { "" }
+		svg = "<svg class=\"suite-svg scatter-svg\" role=\"img\" aria-label=\"${Fmt.xml(y_label)}\" viewBox=\"0 0 600 230\"><defs><clipPath id=\"${clip}\"><rect x=\"74\" y=\"18\" width=\"496\" height=\"164\"/></clipPath></defs>${Str.join_with(xt, "")}${Str.join_with(yt, "")}<line x1=\"74\" y1=\"182\" x2=\"570\" y2=\"182\" stroke=\"var(--line)\"/><g clip-path=\"url(#${clip})\">${Str.join_with(lines, "")}${ceil_svg}${Str.join_with(marks, "")}</g><text x=\"322\" y=\"218\" text-anchor=\"middle\" fill=\"var(--muted)\">${Fmt.xml(x_label)}${x_mode}</text><text x=\"16\" y=\"100\" text-anchor=\"middle\" fill=\"var(--muted)\" transform=\"rotate(-90 16 100)\">${Fmt.xml(y_label)}${y_mode}</text></svg>"
 		hits = ps.map(|p| {
 			x = (x_of(p.x) * 10000 / 600).round_to_u64_try() ?? 0
 			y = (y_of(p.y) * 10000 / 230).round_to_u64_try() ?? 0

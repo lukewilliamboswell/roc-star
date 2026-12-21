@@ -9,11 +9,21 @@ import Route
 SliceUi := [].{
 	Plot : { uid : Str, title : Str, x : Str, y : Str, x_label : Str, y_label : Str, id : Str, label : Str, style : Chart.Style, scale : Chart.Scale }
 	EvidenceTone : [Neutral, Good, Caution, Problem]
-	EvidenceItem : { label : Str, value : Str, tone : SliceUi.EvidenceTone }
+	EvidenceItem : { label : Str, value : Str, tone : SliceUi.EvidenceTone, tooltip : Str }
+
+	item : Str, Str, SliceUi.EvidenceTone -> SliceUi.EvidenceItem
+	item = |label, value, tone| { label, value, tone, tooltip: "" }
+
+	item_tip : Str, Str, SliceUi.EvidenceTone, Str -> SliceUi.EvidenceItem
+	item_tip = |label, value, tone, tooltip| { label, value, tone, tooltip }
 
 	pick : Signal(ctx, List(Decode.Row)), Str, Str, Str, Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	pick = |items, key, label, name, chosen| {
+	pick = |items, key, label, name, chosen| SliceUi.pick_with(items, key, label, name, chosen.signal(), chosen)
+
+	pick_with : Signal(ctx, List(Decode.Row)), Str, Str, Str, Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	pick_with = |items, key, label, name, current_id, chosen| {
 		choices = items.map(|rs| {
 			unique = rs.fold({ seen: Set.empty(), out: [] }, |held, r| {
 				id = Decode.text(r, key)
@@ -21,7 +31,7 @@ SliceUi := [].{
 			})
 			unique.out
 		})
-		value = choices.map2(chosen.signal(), |rs, id| {
+		value = choices.map2(current_id, |rs, id| {
 			rs.find_first(|(k, _)| k == id) ?? (rs.first() ?? ("", ""))
 		})
 		Html.div("toolbar", [
@@ -146,10 +156,16 @@ SliceUi := [].{
 				[
 					Engine.each(
 						props.items.map(|xs| Engine.Rows.distinct(xs, |it| it.label)),
-						|entry| Html.div("suite-evidence-item", [
-							Html.span_s(entry.field(|it| it.label), [Engine.class("suite-evidence-label")]),
-							Html.span_s(entry.field(|it| it.value), [Engine.class_s(entry.field(|it| SliceUi.evidence_tone_class(it.tone)))]),
-						]),
+						|entry| Html.div_attrs(
+							[
+								Engine.class("suite-evidence-item"),
+								Engine.attr_presence("title", entry.field(|it| if it.tooltip.is_empty() { Absent } else { Present(it.tooltip) })),
+							],
+							[
+								Html.span_s(entry.field(|it| it.label), [Engine.class("suite-evidence-label")]),
+								Html.span_s(entry.field(|it| it.value), [Engine.class_s(entry.field(|it| SliceUi.evidence_tone_class(it.tone)))]),
+							],
+						),
 					),
 					Engine.when(
 						props.links.map(|lnks| !lnks.is_empty()),
@@ -160,7 +176,7 @@ SliceUi := [].{
 									props.links.map(|xs| Engine.Rows.distinct(xs, |lnk| if lnk.link_id.is_empty() { "${lnk.link_kind}:${lnk.peer_target_id.to_str()}" } else { lnk.link_id })),
 									|entry| {
 										lnk = entry.item()
-										href = lnk.map2(props.token.lift_row(), |item, key| Route.link(Route.target(item.peer_kind, item.peer_target_id), key))
+										href = lnk.map2(props.token.lift_row(), |peer, key| Route.link(Route.target(peer.peer_kind, peer.peer_target_id), key))
 										Engine.element("a", [
 											Engine.attr_s("href", href),
 											Engine.class_s(lnk.map(SliceUi.link_chip_class)),

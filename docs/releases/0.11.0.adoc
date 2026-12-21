@@ -126,6 +126,10 @@ roc build --fuzz examples/jobTrace/main.roc --output=job-trace
   `Star.fresh_alloc_count!`, `Star.check_no_leaks!`).
 * Restructured the manual around continuous model validation and extracted
   `docs/suite-and-telemetry.adoc`.
+* Overhauled the embedded suite dashboard (`TARGET serve`) with key-finding
+  banners, largest-case default benchmark views, harness-trimmed flame graphs,
+  collapsed `Proved` reachability witnesses, trace-replay and crash-contract
+  status views, and grouped evidence links.
 * Removed the compiler builtin oracle targets from `tests/targets/builtins/`
   and `tests/set-model/`, which now live in `roc-lang/roc` under
   `test/builtin-oracles/`.
