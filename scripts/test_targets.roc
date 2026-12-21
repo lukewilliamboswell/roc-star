@@ -421,7 +421,8 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 	}
 	if stage == Quality {
 		listed = executable.output!(["--list-targets"], directory)?
-		if listed.status != Exited(0) or Str.from_utf8_lossy(listed.stdout_bytes) != Str.join_with(selected_members.map(|member| "${member.0}\n"), "") {
+		listed_properties = Str.split_on(Str.from_utf8_lossy(listed.stdout_bytes), "\n").keep_if(|line| !line.is_empty() and !line.contains("\t"))
+		if listed.status != Exited(0) or listed_properties != selected_members.map(|member| member.0) {
 			return Err(StepFailed("suite inventory changed"))
 		}
 		for args in [["check"], ["--target=missing", "check"], ["--target=numbers", "--target=text", "check"]] {
