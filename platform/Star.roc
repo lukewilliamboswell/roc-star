@@ -56,6 +56,47 @@ Star := [].{
 		combined
 	}
 
+	## Configuration for [`spec_suite`](#Star.spec_suite).
+	SpecBundleConfig := {
+		name : Str,
+		proofs : List(Target) ?? [],
+		models : List(Target) ?? [],
+		properties : List(Target) ?? [],
+		traces : List(Target) ?? [],
+		benches : List(Target) ?? [],
+		budgets : List(Target.Budget) ?? [],
+	}
+
+	## Combine proofs, models, properties, traces, and benches into one flat
+	## suite. Nested `Targets(_)` groups (such as paired proof/check targets)
+	## are flattened before pairing and budget attachment. Existing non-empty
+	## `paired_target_name` links are preserved; empty ones are filled with
+	## `config.name`. `config.budgets` is attached only to `Property` members.
+	spec_suite : SpecBundleConfig -> Target
+	spec_suite = |config| {
+		combined_inputs = config.proofs
+			.concat(config.models)
+			.concat(config.properties)
+			.concat(config.traces)
+			.concat(config.benches)
+		leaves = flatten_targets(combined_inputs)
+		decorated = leaves.map(
+			|member| {
+				paired = if member.paired_target().is_empty() {
+					member.with_paired_target(config.name)
+				} else {
+					member
+				}
+				if !config.budgets.is_empty() and paired.kind() == Property {
+					paired.with_budget(config.budgets)
+				} else {
+					paired
+				}
+			},
+		)
+		Star.suite(decorated)
+	}
+
 	## Total application allocations and reallocations (`allocs + reallocs`) the
 	## platform has served this process so far. Private measurement ownership
 	## containers are excluded from all counters.
@@ -383,6 +424,45 @@ expect {
 	outcomes : List(CrashContractOutcome)
 	outcomes = [CrashedMatched, CrashedWrongMessage, DidNotCrash, TimedOut, Signaled, SkippedInExplore]
 	outcomes.len() == 6 and CrashedMatched != DidNotCrash and TimedOut != Signaled
+}
+
+flatten_targets : List(Target) -> List(Target)
+flatten_targets = |items| {
+	var $out = []
+	for item in items {
+		$out = $out.concat(unwrap_target(item))
+	}
+	$out
+}
+
+unwrap_target : Target -> List(Target)
+unwrap_target = |t| {
+	count = t.count()
+	if count == 0 {
+		[]
+	} else if count == 1 {
+		child = match t.get(0) {
+			Ok(found) => found
+			Err(_) => crash "Star.spec_suite: invalid target inventory"
+		}
+		if child.count() == 1 {
+			[child]
+		} else {
+			unwrap_target(child)
+		}
+	} else {
+		var $out = []
+		var $i = 0.U64
+		while $i < count {
+			child = match t.get($i) {
+				Ok(found) => found
+				Err(_) => crash "Star.spec_suite: invalid target inventory"
+			}
+			$out = $out.concat(unwrap_target(child))
+			$i = $i + 1
+		}
+		$out
+	}
 }
 
 expect {

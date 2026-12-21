@@ -695,6 +695,74 @@ SmtValidate := [].{
 				budget: 200_000,
 				allow_gave_up: Bool.False,
 			},
+			# 24. Eager user `let` forcing in dead branches vs lazy raw `Term.Given`/`Ref`
+			{
+				name: "dsl_eager_let_dead_div",
+				width: w,
+				decls: [
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Flag, lo: 0, hi: 1 },
+				],
+				term: Given(
+					[Arith(Div, x, y)],
+					Compare(Eq, Choose(Compare(Eq, Ref(0), Ref(0)), Choose(Flag(2), Const(0, w), Ref(0)), Const(0, w)), Const(0, w)),
+				),
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "dsl_eager_let_wrapped_div",
+				width: w,
+				decls: [
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Flag, lo: 0, hi: 1 },
+				],
+				term: All([
+					Given(
+						[Compare(Eq, Arith(Div, x, y), Const(0, w))],
+						All([Same(Ref(0), Ref(0)), Choose(Flag(2), Truth(Bool.True), Ref(0))]),
+					),
+					Given(
+						[Arith(Div, x, y), Arith(PlusWrap, Ref(0), Ref(0))],
+						Compare(Eq, Choose(Compare(Eq, Ref(1), Ref(1)), Choose(Flag(2), Const(0, w), Ref(1)), Const(0, w)), Const(0, w)),
+					),
+				]),
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "dsl_eager_let_dead_select",
+				width: w,
+				decls: [
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Flag, lo: 0, hi: 1 },
+				],
+				term: Given(
+					[Select([x, y], z)],
+					Compare(Eq, Choose(Compare(Eq, Ref(0), Ref(0)), Choose(Flag(3), Const(0, w), Ref(0)), Const(0, w)), Const(0, w)),
+				),
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
+			{
+				name: "dsl_lazy_given_sibling",
+				width: w,
+				decls: [
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Number(w), lo: 0, hi: top },
+					{ sort: Flag, lo: 0, hi: 1 },
+				],
+				term: Given(
+					[Arith(Div, x, y)],
+					Choose(Flag(2), Truth(Bool.True), Compare(Eq, Ref(0), Ref(0))),
+				),
+				budget: 200_000,
+				allow_gave_up: Bool.False,
+			},
 		]
 	}
 

@@ -1,8 +1,10 @@
 import Fuzz
 import Health
 import Solve
+import SolveDsl
 import Star
 import SymbolicModel
+import SymbolicShape
 import Target
 import Recording
 import Telemetry
@@ -1851,6 +1853,168 @@ Model := [].{
 		share : state -> state,
 		actions : List(SymbolicAction(state, event)),
 		rules : List(Rule(state, event, Solve.Claim)),
+	}
+
+	## Configuration for [`auto_symbolic_machine`](#Model.auto_symbolic_machine).
+	AutoSymbolicMachine(state, event) : {
+		vars : Solve.Vars(state),
+		init : state,
+		actions : List(SymbolicAction(state, event)),
+		rules : List(Rule(state, event, Solve.Claim)),
+	}
+
+	## Build a [`SymbolicMachine`](#Model.SymbolicMachine) with `same`, `choose`,
+	## and `share` derived structurally from `vars`, [`Solve.derive_choose`](#Solve.derive_choose),
+	## and [`Solve.derive_share`](#Solve.derive_share).
+	auto_symbolic_machine : AutoSymbolicMachine(state, event) -> SymbolicMachine(state, event)
+		where [state.Solve.Symbolic, state.Solve.SymbolicDecode]
+	auto_symbolic_machine = |cfg| {
+		dom = Solve.domain(cfg.vars)
+		{
+			vars: cfg.vars,
+			init: cfg.init,
+			same: dom.equal,
+			choose: |c, a, b| match Solve.derive_choose(c, a, b) {
+				Ok(chosen) => chosen
+				Err(ShapeMismatch(msg)) => crash "Model.auto_symbolic_machine: choose failed (${msg})"
+			},
+			share: |s| match Solve.derive_share(s) {
+				Ok(shared) => shared
+				Err(ShapeMismatch(msg)) => crash "Model.auto_symbolic_machine: share failed (${msg})"
+			},
+			actions: cfg.actions,
+			rules: cfg.rules,
+		}
+	}
+
+	## Compile primed transition assignments (`<field>' = <expr>`) over
+	## fixed-shape record states and symbolic events. Rejects tag-union or
+	## variable-length list states, missing `'`, duplicate assignments, unknown
+	## state paths, and sort or width mismatches with `Err(InvalidRule(_))`.
+	symbolic_step : Solve.Vars(s), Solve.Vars(e), Str -> Try((s, e -> s), [InvalidRule(Str)])
+		where [s.Solve.Symbolic, s.Solve.SymbolicDecode, e.Solve.Symbolic]
+	symbolic_step = |state_vars, event_vars, src| {
+		state_schema = match Solve.schema_of(state_vars) {
+			Ok(sc) => sc
+			Err(err) => return Err(InvalidRule("state schema error: ${Str.inspect(err)}"))
+		}
+		if !SymbolicShape.is_fixed_shape(state_schema.tokens) {
+			return Err(InvalidRule("Model.symbolic_step only supports fixed-shape record states; use Solve.derive_choose for tag unions or lists"))
+		}
+		event_schema = match Solve.schema_of(event_vars) {
+			Ok(sc) => sc
+			Err(err) => return Err(InvalidRule("event schema error: ${Str.inspect(err)}"))
+		}
+		var $env = Dict.empty()
+		var $paths = []
+		for path in state_schema.paths {
+			match state_schema.fields.get(path) {
+				Ok(info) => {
+					$env = $env.insert(path, { leaf_slot: info.leaf_slot, sort: info.sort })
+					$paths = $paths.append(path)
+				}
+				Err(_) => {}
+			}
+		}
+		ev_offset = state_schema.leaf_count
+		if event_schema.leaf_count == 1 and event_schema.paths.is_empty() {
+			match SymbolicShape.single_leaf_sort(event_schema.tokens) {
+				Ok(sort) => {
+					$env = $env.insert("event", { leaf_slot: ev_offset, sort })
+					$paths = $paths.append("event")
+				}
+				Err(_) => {}
+			}
+		}
+		for epath in event_schema.paths {
+			match event_schema.fields.get(epath) {
+				Ok(einfo) => {
+					qualified = "event.${epath}"
+					entry = { leaf_slot: ev_offset + einfo.leaf_slot, sort: einfo.sort }
+					$env = $env.insert(qualified, entry)
+					$paths = $paths.append(qualified)
+					if !$env.contains(epath) {
+						$env = $env.insert(epath, entry)
+						$paths = $paths.append(epath)
+					}
+				}
+				Err(_) => {}
+			}
+		}
+		available_state = if state_schema.paths.is_empty() {
+			"(none)"
+		} else {
+			Str.join_with(state_schema.paths, ", ")
+		}
+		var $assigned = Set.empty()
+		var $updates = []
+		var $line_no = 0.U64
+		for raw_line in src.split_on("\n") {
+			$line_no = $line_no + 1
+			line = trim_ascii(raw_line)
+			if !line.is_empty() and !line.starts_with("#") {
+				{ before, after } = match line.split_first("=") {
+					Ok(parts) => parts
+					Err(_) => return Err(InvalidRule("line ${$line_no.to_str()}: expected \"<path>' = <expr>\""))
+				}
+				lhs = trim_ascii(before)
+				rhs = trim_ascii(after)
+				if !lhs.ends_with("'") {
+					return Err(InvalidRule("line ${$line_no.to_str()}: left-hand side '${lhs}' must end with '\''"))
+				}
+				lhs_bytes = lhs.to_utf8()
+				target_path = trim_ascii(Str.from_utf8_lossy(lhs_bytes.drop_last(1)))
+				target_info = match state_schema.fields.get(target_path) {
+					Ok(info) => info
+					Err(_) => return Err(InvalidRule("line ${$line_no.to_str()}: unknown state field '${target_path}' (available: ${available_state})"))
+				}
+				if $assigned.contains(target_path) {
+					return Err(InvalidRule("line ${$line_no.to_str()}: duplicate assignment to '${target_path}'"))
+				}
+				$assigned = $assigned.insert(target_path)
+				compiled_expr = match SolveDsl.compile_assign_with_schema(rhs, $env, $paths, target_info.sort) {
+					Ok(ast) => ast
+					Err(msg) => return Err(InvalidRule("line ${$line_no.to_str()} (${target_path}'): ${msg}"))
+				}
+				$updates = $updates.append({
+					path: target_path,
+					token_index: target_info.token_index,
+					sort: target_info.sort,
+					expr: compiled_expr,
+				})
+			}
+		}
+		Ok(
+			|s, e| {
+				s_toks = encode_sym(s)
+				e_toks = encode_sym(e)
+				s_leaves = match SymbolicShape.check_runtime_shape(state_schema.tokens, s_toks) {
+					Ok(ls) => ls
+					Err(msg) => crash "Model.symbolic_step: state shape mismatch (${msg})"
+				}
+				e_leaves = match SymbolicShape.check_runtime_shape(event_schema.tokens, e_toks) {
+					Ok(ls) => ls
+					Err(msg) => crash "Model.symbolic_step: event shape mismatch (${msg})"
+				}
+				leaves = s_leaves.concat(e_leaves)
+				var $patched = s_toks
+				for upd in $updates {
+					val_term = SolveDsl.eval_with_leaves(upd.expr, leaves)
+					tok = match upd.sort {
+						Word(_) => SymbolicShape.word(val_term)
+						Bit => SymbolicShape.bit(val_term)
+					}
+					$patched = match $patched.set(upd.token_index, tok) {
+						Ok(next) => next
+						Err(_) => crash "Model.symbolic_step: token index out of bounds for '${upd.path}'"
+					}
+				}
+				match SymbolicShape.decode_tokens($patched) {
+					Ok(next_state) => next_state
+					Err(ShapeMismatch(msg)) => crash "Model.symbolic_step: failed to decode updated state (${msg})"
+				}
+			},
+		)
 	}
 
 	## Problem returned when a symbolic machine or `Solve` query is invalid or unsolvable.
@@ -5905,6 +6069,30 @@ walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
 
 no_probe_events : state -> List(event)
 no_probe_events = |_| []
+
+encode_sym : a -> List(SymbolicShape.Token) where [a.Solve.Symbolic]
+encode_sym = |value| {
+	Shape : a
+	enc = Shape.encoder_for(SymbolicShape.Format.Default)
+	match enc(value, []) {
+		Ok(toks) => toks
+	}
+}
+
+trim_ascii : Str -> Str
+trim_ascii = |s| {
+	bytes = s.to_utf8()
+	is_ws = |b| b == 32 or b == 9 or b == 13 or b == 10
+	var $start = 0.U64
+	var $end = bytes.len()
+	while $start < $end and is_ws(bytes.get($start) ?? 0) {
+		$start = $start + 1
+	}
+	while $end > $start and is_ws(bytes.get($end - 1) ?? 0) {
+		$end = $end - 1
+	}
+	Str.from_utf8_lossy(bytes.sublist({ start: $start, len: $end - $start }))
+}
 
 lower_machine : Model.SymbolicMachine(state, event) -> SymbolicModel.Machine(state, event)
 	where [state.Solve.Symbolic, event.Solve.Symbolic]
