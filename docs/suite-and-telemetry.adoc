@@ -238,7 +238,7 @@ Common `suite` options:
 `--target=NAME`:: Run only one named target from the suite.
 `--time=SECONDS`:: Set the duration of each fuzz campaign.
 `--timeout=SECONDS`:: Bound each target's execution time.
-`--certify`:: Force independent DRUP proof checking for every `Solve` and
+`--certify`:: Force independent Binary LRAT proof checking for every `Solve` and
 symbolic `Model` claim in the suite, including proofs above the default
 `certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
 `--sentinel`:: Remeasure the smallest benchmark case at the end of a sweep to
@@ -309,7 +309,7 @@ diagnostics, model search extent, acceptance ratios, and recording integrity:
 
 |`v_assurance_summary`
 |One row per target: `seq_order`, `name`, `kind`, `status`, `trust_level`,
-vacuity/necessity/DRUP counts, model extent/reduction/dead-event counts,
+vacuity/necessity/Binary LRAT counts, model extent/reduction/dead-event counts,
 `fuzz_goals_reached`, `fuzz_goals_total`, `mutation_score_pct`,
 `paired_fuzz_name`, and `evidence_summary`.
 

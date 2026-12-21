@@ -161,9 +161,9 @@ and upload the resulting SQLite reports as CI artifacts:
     if-no-files-found: error
 ----
 
-Suite proof targets use `certify: Auto`. To require DRUP checks above the
-automatic limits, pass `--certify` or set `ROC_STAR_SOLVE_CERTIFY=1`.
-See xref:solve-advanced.adoc#check-the-solver-itself-with-drup-certification[Check the solver with DRUP].
+Suite proof targets use `certify: Auto`. To require Binary LRAT checks above
+the automatic limits, pass `--certify` or set `ROC_STAR_SOLVE_CERTIFY=1`.
+See xref:solve-advanced.adoc#check-the-solver-itself-with-drup-certification[Check the solver with Binary LRAT].
 
 Use `--agent` to print findings and limits in the job log. To review a
 saved run, use `./quality-bench report verify.sqlite --format=json`.
@@ -197,7 +197,7 @@ Check each claim in `solve_claims` before relying on a group result.
 checks separately. A skipped necessity check leaves the usefulness of the
 whole `given` unresolved. A conditional bridge covers related pairs only.
 A listed assignment is one solution, and reaching the enumeration limit
-leaves open whether more exist. DRUP checks the submitted refutation.
+leaves open whether more exist. Binary LRAT checks the submitted refutation.
 Use concrete replay and independent comparisons to check its connection
 to the program.
 

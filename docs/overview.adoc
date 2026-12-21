@@ -37,7 +37,7 @@ Recorded-run trace validation:: Check the model against recordings captured
 
 Across all three passes, *validation depth* tracks how thoroughly a passing run
 exercised the code and spec: reached goals (`with_goals`, `Star.mark!`),
-spec mutation scores (`mutants_target`), vacuity and necessity audits, DRUP
+spec mutation scores (`mutants_target`), vacuity and necessity audits, Binary LRAT
 proof certificates, model extent, and `v_assurance_summary` in SQLite.
 
 [mermaid]
@@ -97,7 +97,7 @@ xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[advanced m
 |xref:solve.adoc#declare-free-variables-and-a-claim[`Solve`] (and
 xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[audits])
 |Free integer variables and a logical claim
-|Vacuity/necessity status, DRUP certificate, paired fuzz check
+|Vacuity/necessity status, Binary LRAT certificate, paired fuzz check
 
 |How does cost grow with size, and which functions drive it?
 |xref:performance.adoc#measure-and-profile-performance[`Bench`]
@@ -169,7 +169,7 @@ Symbolic models:: Induction checks a symbolic transition system. Compare it to
   comparisons the checker could make. See
   xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Deep states, liveness, and symbolic models].
 Integer proofs:: A claim can pass because no input meets its premises; check
-  for `Vacuous` or `Incomplete`. A DRUP certificate checks the solver's
+  for `Vacuous` or `Incomplete`. A Binary LRAT certificate checks the solver's
   refutation of the encoded query. Use `Solve.prove_and_check` to compare
   symbolic expressions against compiled Roc. See
   xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Specification quality].

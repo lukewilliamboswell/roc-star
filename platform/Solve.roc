@@ -645,7 +645,7 @@ Solve := [].{
 	## - `UnreferencedSymbolic` means a `prove_and_check*` claim did not
 	##   reference its bound symbolic expression argument.
 	## - `OutOfBounds` means `Solve.select` indexed at or past the list length.
-	## - `InvalidProof` means DRUP proof verification failed on a certified UNSAT verdict.
+	## - `InvalidProof` means Binary LRAT proof verification failed on a certified UNSAT verdict.
 	## - `Solver` and `Disagreement` are bugs in roc-star, not in the claim.
 	Problem : [
 		Overflow,
@@ -1088,22 +1088,22 @@ Solve := [].{
 	no_limit : U64
 	no_limit = Engine.no_limit
 
-	## DRUP proof certification policy for suite claims and detailed queries.
-	## - `Off`: skip DRUP proof logging and verification.
+	## Binary LRAT proof certification policy for suite claims and detailed queries.
+	## - `Off`: skip Binary LRAT proof logging and verification.
 	## - `Auto`: certify automatically when the CNF stays within
 	##   `auto_certify_max_clauses` (and `auto_certify_max_conflicts` when
 	##   certifying an unexpected UNSAT search).
-	## - `Always`: always log and verify a DRUP proof on UNSAT.
+	## - `Always`: always log and verify a Binary LRAT proof on UNSAT.
 	Certify : [Off, Auto, Always]
 
-	## Maximum CNF clause count for automatic DRUP certification under `Auto`.
+	## Maximum CNF clause count for automatic Binary LRAT certification under `Auto`.
 	auto_certify_max_clauses : U64
-	auto_certify_max_clauses = 20_000
+	auto_certify_max_clauses = 60_000
 
-	## Maximum solver conflicts for post-hoc automatic DRUP certification of
+	## Maximum solver conflicts for post-hoc automatic Binary LRAT certification of
 	## unexpected UNSAT `find` / `ask` results under `Auto`.
 	auto_certify_max_conflicts : U64
-	auto_certify_max_conflicts = 5_000
+	auto_certify_max_conflicts = 10_000
 
 	## Options for [`prove_detailed_with`](#Solve.prove_detailed_with) and
 	## [`find_detailed_with`](#Solve.find_detailed_with).
@@ -1248,7 +1248,7 @@ Solve := [].{
 	}
 
 	## Like `prove_detailed`, with configurable `budget` and `certify` policy,
-	## returning whether an UNSAT proof was DRUP-certified and its step count.
+	## returning whether an UNSAT proof was Binary LRAT-certified and its step count.
 	prove_detailed_with : Vars(v), (v -> Claim), DetailedOptions -> Try({ outcome : [Proved, Refuted(v), Crashes(v), GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64, certified : Bool, proof_steps : Try(U64, [NotCertified]) }, Problem)
 	prove_detailed_with = |vars, claim, { budget, certify }| {
 		compiled = compile(vars, claim, |_| [])?
@@ -1307,7 +1307,7 @@ Solve := [].{
 	}
 
 	## Like `find_detailed`, with configurable `budget` and `certify` policy,
-	## returning whether an UNSAT (`None`) verdict was DRUP-certified and its
+	## returning whether an UNSAT (`None`) verdict was Binary LRAT-certified and its
 	## step count.
 	find_detailed_with : Vars(v), (v -> Claim), DetailedOptions -> Try({ outcome : [Found(v), None, GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64, certified : Bool, proof_steps : Try(U64, [NotCertified]) }, Problem)
 	find_detailed_with = |vars, claim, { budget, certify }| {
@@ -1420,9 +1420,9 @@ Solve := [].{
 		budget : U64 ?? default_budget,
 	}
 
-	## Prove `claim` with DRUP proof logging and independent proof verification.
+	## Prove `claim` with Binary LRAT proof logging and independent proof verification.
 	## On `Refuted`, `Crashes`, or `GaveUp`, returns without proof checking.
-	## On DRUP verification failure, returns `Err(InvalidProof(step_index))`.
+	## On Binary LRAT verification failure, returns `Err(InvalidProof(step_index))`.
 	prove_certified : ProveCertifiedSpec(v) -> Try([Proved({ proof_steps : U64 }), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
 	prove_certified = |{ vars, claim, budget }| {
 		compiled = compile(vars, claim, |_| [])?
@@ -2190,7 +2190,7 @@ Solve := [].{
 
 	## Run related queries in order and report them under one suite target.
 	## Passing verification flags `[1, ..]` (from `--certify`) forces `Always`
-	## DRUP certification across every claim in the group.
+	## Binary LRAT certification across every claim in the group.
 	group : Str, List(ClaimSpec) -> Target
 	group = |name, claims| Target.new_verification_with({
 		name,
@@ -2523,6 +2523,18 @@ Solve := [].{
 				},
 			)
 		}
+		derived_names = if config.variable_names.is_empty() {
+			match schema_of(vars) {
+				Ok(schema) => if schema.paths.len() == decls.len() {
+					schema.paths
+				} else {
+					[]
+				}
+				Err(_) => []
+			}
+		} else {
+			config.variable_names
+		}
 		prove_and_check_with({
 			name: config.name,
 			vars,
@@ -2541,7 +2553,7 @@ Solve := [].{
 			show: config.show,
 			seed: seed_mode,
 			budget: config.budget,
-			variable_names: config.variable_names,
+			variable_names: derived_names,
 			certify: config.certify,
 			check_necessity: config.check_necessity,
 			valid: |vals| Engine.inside(decls, vals),
@@ -4063,7 +4075,7 @@ auto_certify_skipped_clauses_note = |name, clauses| {
 	severity: "info",
 	code: "solve_auto_certify_skipped",
 	trust_level: "full",
-	message: "Skipped automatic DRUP certification for '${name}' (${clauses.to_str()} clauses exceeds Auto limit ${Solve.auto_certify_max_clauses.to_str()}); set certify: Always or pass --certify to force certification.",
+	message: "Skipped automatic Binary LRAT certification for '${name}' (${clauses.to_str()} clauses exceeds Auto limit ${Solve.auto_certify_max_clauses.to_str()}); set certify: Always or pass --certify to force certification.",
 }
 
 auto_certify_skipped_conflicts_note : Str, U64 -> WorkerNotePayload
@@ -4071,7 +4083,7 @@ auto_certify_skipped_conflicts_note = |name, conflicts| {
 	severity: "info",
 	code: "solve_auto_certify_skipped",
 	trust_level: "full",
-	message: "Skipped automatic DRUP certification for '${name}' (${conflicts.to_str()} conflicts exceeds Auto limit ${Solve.auto_certify_max_conflicts.to_str()}); set certify: Always or pass --certify to force certification.",
+	message: "Skipped automatic Binary LRAT certification for '${name}' (${conflicts.to_str()} conflicts exceeds Auto limit ${Solve.auto_certify_max_conflicts.to_str()}); set certify: Always or pass --certify to force certification.",
 }
 
 evaluate_claim_plan : Engine.Compiled, [None, Terms(Term, Term)], ClaimConfig(v), [Forced, Default] -> Try(ClaimOutcome, Solve.Problem)
@@ -4619,7 +4631,7 @@ eval_find = |compiled, name, proposed, assumed, budget, certify_mode, expect_mod
 								severity: "caveat",
 								code: "solve_certify_budget_exceeded",
 								trust_level: "caveat",
-								message: "DRUP certification replay for '${name}' exceeded conflict budget (${budget.to_str()}); UNSAT verdict is uncertified.",
+								message: "Binary LRAT certification replay for '${name}' exceeded conflict budget (${budget.to_str()}); UNSAT verdict is uncertified.",
 							})
 						}
 					}
@@ -4873,7 +4885,7 @@ expect {
 	}
 }
 
-## `eval_prove_when` handles `Auto`/`Always` DRUP certification, escalates
+## `eval_prove_when` handles `Auto`/`Always` Binary LRAT certification, escalates
 ## `solve_redundant_given` to `trust_level: "caveat"`, folds `nec_eff`,
 ## distinguishes `Necessary` vs `Redundant`, and emits caveat on `BudgetSkipped`.
 expect {

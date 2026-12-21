@@ -116,13 +116,13 @@
     {
       "id": "rocsat",
       "name": "rocsat SAT solver Roc package",
-      "version": "0.0.2",
+      "version": "0.1.0",
       "producer": "Person: Luke Boswell",
       "license": "Apache-2.0",
       "license_url": "",
-      "identity": "pkg:generic/rocsat@0.0.2?download_url=https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst",
-      "download": "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst",
-      "sha256": "14d4b5b9b1bffba544a21f841addeaf7854a919953c033ee927248d931a4d757",
+      "identity": "pkg:generic/rocsat@0.1.0?download_url=https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.0/GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.0/GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc.tar.zst",
+      "sha256": "d251763e809f7d46c6b6b3254fc0bf53fa3d30b220535969f6d55c4545bc24c8",
       "modified": "",
       "target": "",
       "origin": "reviewed"

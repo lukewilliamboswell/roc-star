@@ -13,7 +13,7 @@ platform "roc-star"
 		target : Target
 	}
 	exposes [Arbitrary, Bench, Fuzz, Health, Model, Solve, Star, Target]
-	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
+	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.0/GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc.tar.zst" }
 	provides {
 		"roc_star_bench_floor": bench_floor_for_host!,
 		"roc_star_budgets": budgets_for_host,

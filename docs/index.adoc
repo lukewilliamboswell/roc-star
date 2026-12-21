@@ -48,7 +48,7 @@ then <<check-what-passing-does-not-show>> for goals, trace rules, and
 allocation ratchets.
 Integer proofs:: Read <<prove-facts-about-integer-arithmetic>> for fixed-width
 integer proofs, then <<spec-quality-proof-chains-and-steering>> for vacuity
-and necessity audits, DRUP certificates, lemma chains, and solver steering.
+and necessity audits, Binary LRAT certificates, lemma chains, and solver steering.
 Performance:: Read <<measure-and-profile-performance>> for `Bench` workloads,
 `max_growth`, `Target.with_budget`, cost search, profiling, and `bench --agent`.
 Suites and telemetry:: Read <<suite-and-telemetry>> for `Star.suite` layout,

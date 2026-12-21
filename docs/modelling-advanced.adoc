@@ -307,12 +307,12 @@ without forcing you to invent extra auxiliary invariants.
 
 Three built-in checks keep symbolic proofs honest:
 
-Automatic DRUP certification (`certify`):: On `prove_inductive_target`,
+Automatic Binary LRAT certification (`certify`):: On `prove_inductive_target`,
 `bmc_target`, and `prove_k_inductive_target`, `certify` defaults to `Auto`:
 `prove_inductive_target` and `bmc_target` certify UNSAT proof claims directly
-up to `Solve.auto_certify_max_clauses` (20,000), while `prove_k_inductive_target`
-(winning `k` replay) and UNSAT `find` queries apply both the 20,000-clause and
-`Solve.auto_certify_max_conflicts` (5,000) caps. (Direct pure calls such as
+up to `Solve.auto_certify_max_clauses` (60,000), while `prove_k_inductive_target`
+(winning `k` replay) and UNSAT `find` queries apply both the 60,000-clause and
+`Solve.auto_certify_max_conflicts` (10,000) caps. (Direct pure calls such as
 `Model.prove_inductive` default to `certify: Off` unless you pass `certify: Auto`
 or `certify: Always`.) Pass `--certify` to `TARGET suite` (or set
 `ROC_STAR_SOLVE_CERTIFY=1`) to force `Always` certification on every symbolic

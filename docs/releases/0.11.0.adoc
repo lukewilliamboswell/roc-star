@@ -80,15 +80,17 @@ roc build --fuzz examples/jobTrace/main.roc --output=job-trace
   standalone `Model` or `Solve` targets with `check` / `run`, `--certify`, and
   `--health=PATH`.
 
-=== Binary LRAT proof checker package
+=== Direct Binary LRAT proof certification
 
-* Added the test-only, zero-dependency package `platform/checker.roc` exposing
-  `LratCheck` (pure-Roc Binary LRAT proof checker with flat `List` storage and
-  pre-allocation `Limits`) and `CnfCompile` (zero-`rocsat` CNF compilation),
-  plus `Engine.verify_lrat`.
-* `Engine.roc`'s built-in proof certification still checks `rocsat` `0.0.2`
-  DRUP proofs via `RupCheck` until `rocsat` `0.1.0` Binary LRAT support is
-  published and pinned.
+* Upgraded `rocsat` from `0.0.2` to `0.1.0` to emit Binary LRAT proofs directly.
+* Switched `Engine.roc`'s built-in proof certification to
+  `Rocsat.new_with_lrat_proof({})` + `Rocsat.lrat_proof_bytes` verified by the
+  pure-Roc `LratCheck` checker (`platform/checker.roc`, zero `rocsat`
+  dependency, flat `List` storage, and pre-allocation `Limits`).
+* Raised automatic certification caps (`Solve.auto_certify_max_clauses` to
+  `60_000` and `Solve.auto_certify_max_conflicts` to `10_000`) and updated
+  `Solve.prove_and_check_derived` to derive `variable_names` from
+  `schema_of(vars).paths` when omitted.
 
 === Crash contracts and API coverage audit
 

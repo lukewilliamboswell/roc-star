@@ -3,7 +3,7 @@
 
 A `Proved` verdict is only as trustworthy as the spec and solver behind it.
 Before relying on a proof, validate the premises (`Solve.prove_checked`,
-`Solve.audit_hypotheses`), verify the SAT solver's UNSAT proof with DRUP
+`Solve.audit_hypotheses`), verify the SAT solver's UNSAT proof with Binary LRAT
 certification, cross-check symbolic formulas against compiled Roc code
 (`Solve.prove_and_check*`), split large calculations into checked lemma chains,
 and steer fuzz generators toward rare valid shapes.
@@ -89,7 +89,8 @@ audit = Solve.audit_hypotheses({
 # Proved with used: ["b nonzero"], unused: ["a bounded"]
 ----
 
-== Check the solver itself with DRUP certification
+[#check-the-solver-itself-with-drup-certification]
+== Check the solver itself with Binary LRAT certification
 
 Every counterexample (`Refuted`, `Crashes`, and `Found`) is already verified by
 running the returned numbers through a plain, non-solver evaluator: a bug in
@@ -97,11 +98,12 @@ the SAT solver cannot forge a bad counterexample.
 
 An uncertified `Proved` or `None` answer is different: the solver is claiming
 that *no* bit assignment exists out of billions. To check that claim without
-trusting the SAT solver, `Solve` supports *DRUP proof certification*. The SAT
-solver (`rocsat`) emits a step-by-step unsatisfiability derivation, and an
-independent proof checker written in Roc replays every step against the exact
-bit-blasted CNF clauses. If any step fails validation, `Solve` aborts with
-`Err(InvalidProof(step_index))`.
+trusting the SAT solver, `Solve` supports *Binary LRAT proof certification*.
+The SAT solver (`rocsat`) emits a step-by-step unsatisfiability derivation with
+clause-ID hints, and the pure-Roc checker `LratCheck` replays every step
+against the exact bit-blasted CNF clauses with flat `List` storage and
+pre-allocation `Limits`. If any step fails validation or hits a proof cap,
+`Solve` aborts with `Err(InvalidProof(step_index))`.
 
 Certification is controlled by `Solve.Certify`:
 
@@ -113,19 +115,19 @@ Certification is controlled by `Solve.Certify`:
 |Default on `Solve` suite targets (`prove_target`, `prove_when_target`,
 `find_target`, `ask_target`, `prove_and_check*`, `lemmas_target`) and symbolic
 `Model` suite targets. Certifies automatically when the CNF stays within
-`Solve.auto_certify_max_clauses` (`20_000`) and, for post-hoc certification of
+`Solve.auto_certify_max_clauses` (`60_000`) and, for post-hoc certification of
 UNSAT `find` / `ask` results and the winning k-induction step, within
-`Solve.auto_certify_max_conflicts` (`5_000`). If a claim exceeds an `Auto` cap,
+`Solve.auto_certify_max_conflicts` (`10_000`). If a claim exceeds an `Auto` cap,
 the suite emits an info note (`solve_auto_certify_skipped`) showing the count
 and how to force certification.
 
 |`Always`
-|Always logs and checks a DRUP proof on UNSAT regardless of formula size.
+|Always logs and checks a Binary LRAT proof on UNSAT regardless of formula size.
 Also activated across an entire suite run by passing `--certify` to
 `TARGET suite` or setting `ROC_STAR_SOLVE_CERTIFY=1`.
 
 |`Off`
-|Skips DRUP logging and checking. Default on direct pure helpers such as
+|Skips Binary LRAT logging and checking. Default on direct pure helpers such as
 `Solve.prove_detailed_with` and `Solve.find_detailed_with` unless you pass
 `certify: Auto` or `certify: Always`.
 |===
@@ -135,24 +137,22 @@ which returns `Ok(Proved({ proof_steps }))` when the proof checks out.
 
 === What remains in the trusted computing base
 
-DRUP certification removes the SAT solver (`rocsat`) from the trusted computing
-base. What remains trusted is the front end that turns your Roc code into CNF:
-`SolveDsl`, term elaboration, and bit-blasting (plus the small DRUP checker
-itself). roc-star validates those front-end layers with exhaustive brute-force
-tests at small bit widths and a Z3 differential validation suite (sharing the
-same `EmitSmt2` dual-rail `QF_BV` translator exposed by `Solve.to_smt2`).
+Binary LRAT certification removes the SAT solver (`rocsat`) from the trusted
+computing base. What remains trusted is the front end that turns your Roc code
+into CNF: `SolveDsl`, term elaboration, and bit-blasting (plus the small pure-Roc
+`LratCheck` verifier itself). roc-star validates those front-end layers with
+exhaustive brute-force tests at small bit widths and a Z3 differential
+validation suite (sharing the same `EmitSmt2` dual-rail `QF_BV` translator
+exposed by `Solve.to_smt2`).
 
-=== Binary LRAT checker package (`platform/checker.roc`)
+=== Pure verification package (`platform/checker.roc`)
 
 The repository also includes `platform/checker.roc`, a test-only
-zero-dependency package exposing `LratCheck` (a pure-Roc Binary LRAT proof
-checker with flat `List` storage and pre-allocation `Limits`) and `CnfCompile`
+zero-dependency package exposing `LratCheck`, `RupCheck`, and `CnfCompile`
 (pure CNF compilation and answer confirmation with no `rocsat` dependency).
 Applications cannot import `checker.roc`, and it is not part of the released
-platform bundle. `Engine.verify_lrat` bridges `LratCheck` errors to
-`InvalidProof(step)`. Built-in certification in `Engine.roc` still checks
-`rocsat` `0.0.2` DRUP proofs via `RupCheck` until `rocsat` `0.1.0` Binary LRAT
-support is published and pinned.
+platform bundle. Built-in certification in `Engine.roc` verifies `rocsat`
+`0.1.0` Binary LRAT proofs directly via `Engine.verify_lrat` and `LratCheck`.
 
 == Tie symbolic proofs to compiled code
 
@@ -203,8 +203,9 @@ midpoint_pair = Solve.prove_and_check_derived({
 ----
 
 `Solve.prove_and_check_derived` derives its fuzz generator (`Solve.generator_of`),
-raw assignment extraction (`Solve.values_of`), `Seeded` witness seeding, and
-domain validity guard directly from `vars`. Mutated `Seeded` inputs outside
+raw assignment extraction (`Solve.values_of`), `Seeded` witness seeding, domain
+validity guard, and default `variable_names` (from `schema_of(vars).paths` when
+omitted) directly from `vars`. Mutated `Seeded` inputs outside
 `vars`'s declared bounds are rejected as malformed input rather than crashing.
 Use `Solve.prove_and_check` (or `prove_and_check_signed` /
 `prove_and_check_claim`) when you want to supply a custom `generator`,

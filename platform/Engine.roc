@@ -303,17 +303,17 @@ Engine := [].{
 		TrailingBytes(offset) => offset
 	}
 
-	## Load flat clauses into a proof-logging solver, solve with empty
-	## assumptions, and verify any UNSAT result via `RupCheck.verify`.
+	## Load flat clauses into a Binary LRAT proof-logging solver, solve with
+	## empty assumptions, and verify any UNSAT result via `LratCheck.verify_flat`.
 	prove_certified_clauses : List(I32), List(I32), U64 -> Try(([Unsat(U64), Sat(Rocsat.State), Unknown(Effort)], Effort), Term.Fault)
 	prove_certified_clauses = |flat, preferred, budget| {
-		sat0 = Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) ? Solver
+		sat0 = Rocsat.add_clauses_flat(Rocsat.new_with_lrat_proof({}), flat) ? Solver
 		(sat1, outcome, did) = Rocsat.solve_with(sat0, { assumptions: [], preferred, max_conflicts: budget }) ? Solver
 		spent = cost(did)
 		match outcome {
 			Unsat => {
-				proof = Rocsat.proof_bytes(sat1)
-				steps = RupCheck.verify(flat, proof)?
+				proof = Rocsat.lrat_proof_bytes(sat1).map_err(|_| InvalidProof(0))?
+				steps = verify_lrat(flat, proof)?
 				Ok((Unsat(steps), spent))
 			}
 			Sat => Ok((Sat(sat1), spent))
@@ -321,12 +321,12 @@ Engine := [].{
 		}
 	}
 
-	## Run with DRUP proof verification enabled on UNSAT (no assumptions).
+	## Run with Binary LRAT proof verification enabled on UNSAT (no assumptions).
 	check_certified : Compiled, [Holding, Failing], List(U64), U64 -> Try((Answer, Effort, U64), Term.Fault)
 	check_certified = |compiled, wanted, proposed, budget| check_certified_assuming(compiled, wanted, proposed, [], budget)
 
-	## Run with DRUP proof verification enabled, inlining any `assumed` extras as
-	## unit clauses into the verified CNF.
+	## Run with Binary LRAT proof verification enabled, inlining any `assumed`
+	## extras as unit clauses into the verified CNF.
 	check_certified_assuming : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try((Answer, Effort, U64), Term.Fault)
 	check_certified_assuming = |compiled, wanted, proposed, assumed, budget| {
 		wires = assumptions(compiled.extras, assumed)?
@@ -481,7 +481,7 @@ expect {
 	}
 }
 
-## Engine.check_certified proves and DRUP-verifies UNSAT claims and confirms OutOfBounds crashes.
+## Engine.check_certified proves and Binary LRAT-verifies UNSAT claims and confirms OutOfBounds crashes.
 expect {
 	decls = [{ sort: Number(8), lo: 0, hi: 255 }, { sort: Number(8), lo: 0, hi: 255 }]
 	lo = Var(0, 8)
