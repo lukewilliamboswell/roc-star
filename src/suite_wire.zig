@@ -81,6 +81,13 @@ pub fn active() bool {
     return fd != null;
 }
 
+/// Close the inherited telemetry descriptor copy inside a forked probe child.
+pub fn detachForProbeChild() void {
+    const channel = fd orelse return;
+    if (!native.windows) _ = std.c.close(channel);
+    fd = null;
+}
+
 fn write(channel: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {

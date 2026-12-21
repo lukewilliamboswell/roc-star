@@ -1646,6 +1646,22 @@ pub const StarCountArgs = extern struct {
     arg1: u64,
 };
 
+/// Arguments for Star.crash_probe_did_not_crash!
+/// Roc signature: Str, Str => {}
+/// Refcounted fields are owned by the hosted function.
+pub const StarCrash_probe_did_not_crashArgs = extern struct {
+    arg0: RocStr,
+    arg1: RocStr,
+};
+
+/// Arguments for Star.crash_probe_enter!
+/// Roc signature: Str, Str => U8
+/// Refcounted fields are owned by the hosted function.
+pub const StarCrash_probe_enterArgs = extern struct {
+    arg0: RocStr,
+    arg1: RocStr,
+};
+
 /// Arguments for Star.event_encoded!
 /// Roc signature: Str, List(U8) => {}
 /// Refcounted fields are owned by the hosted function.
@@ -2050,6 +2066,22 @@ pub extern fn roc_star_count(arg0: RocStr, arg1: u64) callconv(.c) void;
 /// Hosted symbol for Star.counters!
 /// Roc signature: {} => { allocs : U64, deallocs : U64, live_allocs : U64, reallocs : U64, requested_bytes : U64 }
 pub extern fn roc_star_counters() callconv(.c) __AnonStruct_f61774ef04cf977e;
+
+/// Hosted symbol for Star.crash_probe_did_not_crash!
+/// Roc signature: Str, Str => {}
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+///     arg1.decref(roc_host);
+pub extern fn roc_star_crash_probe_did_not_crash(arg0: RocStr, arg1: RocStr) callconv(.c) void;
+
+/// Hosted symbol for Star.crash_probe_enter!
+/// Roc signature: Str, Str => U8
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+///     arg1.decref(roc_host);
+pub extern fn roc_star_crash_probe_enter(arg0: RocStr, arg1: RocStr) callconv(.c) u8;
 
 /// Hosted symbol for Star.dealloc_count!
 /// Roc signature: {} => U64

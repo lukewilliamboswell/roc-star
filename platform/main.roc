@@ -44,6 +44,8 @@ platform "roc-star"
 		"roc_star_bench_wants_size": Bench.wants_size!,
 		"roc_star_count": Star.count!,
 		"roc_star_counters": Star.counters!,
+		"roc_star_crash_probe_did_not_crash": Star.crash_probe_did_not_crash!,
+		"roc_star_crash_probe_enter": Star.crash_probe_enter!,
 		"roc_star_dealloc_count": Star.dealloc_count!,
 		"roc_star_diagnostic_mode": Telemetry.diagnostic_mode!,
 		"roc_star_event": Star.event_encoded!,

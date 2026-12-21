@@ -62,6 +62,7 @@ config = [
 	Task("graph", [Use("formal"), Run(["python3", "tests/model/run_graph_diff.py"])]),
 	# Script, platform and target checks.
 	Task("check", [Use("dev"), Run(["roc-stable", "scripts/check_all.roc"])]),
+	Task("audit-coverage", [Use("dev"), Run(["roc-stable", "scripts/audit_coverage.roc"])]),
 	Task("compiler-contracts", [Use("dev"), Run(["release-package", "check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])]),
 	Task("check-supply-chain", [Use("dev"), Run(["roc-stable", "scripts/check_supply_chain.roc"])]),
 	Task("test-quality", [Use("dev"), Run(["roc-stable", "scripts/test_quality.roc"])]),

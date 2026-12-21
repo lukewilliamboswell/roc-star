@@ -10,6 +10,7 @@ app [main!] {
 }
 
 import cli.Stdout
+import src/ApiCoverage
 import src/ReleaseExamples
 import src/LinkInputs
 import src/Archive

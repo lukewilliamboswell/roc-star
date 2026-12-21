@@ -321,6 +321,68 @@ Star := [].{
 		}
 		value
 	}
+
+	## Low-level host hook for crash-contract isolation (`0` run here, `1` matched,
+	## `2` did not crash, `3` wrong message, `4` timed out, `5` signaled,
+	## `6` skipped in libFuzzer `explore`). Prefer the `expect_crash*` wrappers.
+	crash_probe_enter! : Str, Str => U8
+
+	## Called inside a probe child when `body!` returns normally (`_exit(88)`).
+	## Outside a probe child, fails the run loudly.
+	crash_probe_did_not_crash! : Str, Str => {}
+
+	## Outcome reported by [`expect_crash_report!`](#Star.expect_crash_report) for
+	## a supervised crash-contract probe.
+	CrashContractOutcome : [CrashedMatched, CrashedWrongMessage, DidNotCrash, TimedOut, Signaled, SkippedInExplore]
+
+	## Structured result returned by
+	## [`expect_crash_report!`](#Star.expect_crash_report), naming the probe
+	## `tag`, expected `roc_crashed` substring, and observed `outcome`.
+	CrashContractReport : { tag : Str, expected : Str, outcome : CrashContractOutcome }
+
+	## Run `body!` in an isolated child during `check`, `replay`, or `suite` and
+	## check that `roc_crashed` contains `expected_substr` (empty matches any
+	## `roc_crashed`). Returns `SkippedInExplore` during libFuzzer `explore`.
+	expect_crash_report! : Str, Str, (() => a) => CrashContractReport
+	expect_crash_report! = |tag, expected_substr, body!|
+		match Star.crash_probe_enter!(tag, expected_substr) {
+			0 => {
+				_ = body!()
+				Star.crash_probe_did_not_crash!(tag, expected_substr)
+				{ tag, expected: expected_substr, outcome: DidNotCrash }
+			}
+			1 => { tag, expected: expected_substr, outcome: CrashedMatched }
+			2 => { tag, expected: expected_substr, outcome: DidNotCrash }
+			3 => { tag, expected: expected_substr, outcome: CrashedWrongMessage }
+			4 => { tag, expected: expected_substr, outcome: TimedOut }
+			5 => { tag, expected: expected_substr, outcome: Signaled }
+			6 => { tag, expected: expected_substr, outcome: SkippedInExplore }
+			other => crash "crash_probe_enter! returned invalid status ${other.to_str()}"
+		}
+
+	## Crash the parent unless `body!` calls `roc_crashed` containing
+	## `expected_substr`. No-op in `explore` unless `--require-crash-probes`.
+	expect_crash_matching! : Str, Str, (() => a) => {}
+	expect_crash_matching! = |tag, expected_substr, body!| {
+		report = Star.expect_crash_report!(tag, expected_substr, body!)
+		match report.outcome {
+			CrashedMatched | SkippedInExplore => {}
+			CrashedWrongMessage => crash "crash contract \"${tag}\" crashed with wrong message (expected substring \"${expected_substr}\")"
+			DidNotCrash => crash "crash contract \"${tag}\" did not crash"
+			TimedOut => crash "crash contract \"${tag}\" timed out before crashing"
+			Signaled => crash "crash contract \"${tag}\" died from an OS signal instead of roc_crashed"
+		}
+	}
+
+	## Crash the parent unless `body!` calls `roc_crashed` with any message.
+	expect_crash! : Str, (() => a) => {}
+	expect_crash! = |tag, body!| Star.expect_crash_matching!(tag, "", body!)
+}
+
+expect {
+	outcomes : List(CrashContractOutcome)
+	outcomes = [CrashedMatched, CrashedWrongMessage, DidNotCrash, TimedOut, Signaled, SkippedInExplore]
+	outcomes.len() == 6 and CrashedMatched != DidNotCrash and TimedOut != Signaled
 }
 
 expect {

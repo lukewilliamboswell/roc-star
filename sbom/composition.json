@@ -474,6 +474,11 @@
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },
     {
+      "input": "task:audit-coverage",
+      "component": "",
+      "reason": "Public-API coverage traceability audit task; scripts do not ship"
+    },
+    {
       "input": "task:compiler-contracts",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"

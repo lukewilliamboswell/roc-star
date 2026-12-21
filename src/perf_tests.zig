@@ -10,4 +10,5 @@ test {
     _ = @import("suite_command.zig");
     _ = @import("suite_trace.zig");
     _ = @import("trace_validate.zig");
+    _ = @import("crash_probe.zig");
 }
