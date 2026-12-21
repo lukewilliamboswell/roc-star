@@ -2,20 +2,12 @@
 = Deep states, liveness, and symbolic models
 
 The workflow in xref:modelling.adoc#model-a-component-and-check-it[Model a stateful component]
-catches safety bugs in small finite worlds and long random walks. Four harder
-questions come up once a component grows beyond that baseline:
-
-* Can a caller get permanently stuck while another part of the system keeps
-  running?
-* What if a bug sits four billion steps from `init`, right before a 32-bit
-  counter wraps?
-* Can you prove an invariant holds across *every* 64-bit state without
-  enumerating states?
-* How do you keep a large finite search fast without silently pruning real
-  bugs?
-
-Each section below starts with the bug class and introduces the `Model` engine
-built for it.
+covers small-world safety searches and long walks. When a component grows
+past that baseline, four techniques extend the same model without abandoning
+it: recovery and liveness rules (`always_reachable`, `eventually`, `leads_to`),
+symbolic proofs for wide counters and unbounded depths, differential checks
+catching drift between symbolic and concrete definitions, and reductions that
+keep large finite searches tractable without hiding real bugs.
 
 [#can-always-recover]
 == Recovery, liveness, and fairness
@@ -320,48 +312,38 @@ safety succeeds, the detailed APIs report each goal separately. Compact
 `Err(UnreachedGoal({ name, depth }))` for a bounded miss or `Err(GaveUp(..))`
 when a goal query runs out of budget. A miss leaves deeper paths open.
 
-=== Close the encoding gap with zero-SAT differential cross-checking
+=== Detect concrete-versus-symbolic drift with zero-SAT cross-checking
 
-A `Model.SymbolicMachine` is a separate definition from your concrete
-`Model.Machine` (and compiled Roc implementation). Proving an invariant on
-`counter_sym` only proves it for the symbolic encoding: if you wrote `< 4` in
-the symbolic guard and `<= 4` in the concrete implementation, the proof can
-pass while production code fails.
+A `Model.SymbolicMachine` is defined separately from your concrete
+`Model.Machine`. Proving an invariant on `counter_sym` only covers the symbolic
+encoding: if a guard says `< 4` symbolically and `<= 4` concretely, the proof
+passes while compiled code fails.
 
-`Model` provides zero-SAT differential cross-checking that evaluates your
-symbolic machine on concrete values via `.eval()`, with no SAT calls at all. At
-every visited state and step, it checks:
+`Model` cross-checks both machines on concrete values via `.eval()` with zero
+SAT calls. At every visited state and step, it checks `init` (`InitMismatch`),
+domain membership (`StateOutsideDomain`, `EventOutsideDomain`), helper sanity
+(`HelperMismatch` when `check_helpers: Bool.True`), `guard` vs. `enabled`
+(`GuardMismatch`), `step` equality (`StepMismatch`), `at_rest`
+(`AtRestMismatch`), matching rules (`RuleMismatch`,
+`SymbolicInvariantViolated` with `check_symbolic_only_rules: Bool.True`, and
+`RuleInventoryMismatch` with `require_matching_rules: Bool.True`), and crashes
+or out-of-range actions (`SymbolicCrashed`, `InvalidActionIndex`).
 
-* `init` agreement (`InitMismatch`) and domain membership of lifted states
-  and concrete enabled events (`StateOutsideDomain`, `EventOutsideDomain`)
-* `same`, `choose`, and `share` helper sanity (`HelperMismatch`, enabled by
-  `check_helpers: Bool.True`)
-* agreement between `guard` and `enabled` for the enabled events and
-  additional legal probes (`GuardMismatch`)
-* `step` state equality (`StepMismatch`)
-* `at_rest` agreement (`AtRestMismatch`)
-* matching rules across `always`, `step_always`, `sometimes`, `step_sometimes`,
-  and `at_rest` (`RuleMismatch`), symbolic-only auxiliary invariants
-  (`SymbolicInvariantViolated`, enabled by `check_symbolic_only_rules: Bool.True`),
-  and optional exact rule-inventory equality (`require_matching_rules: Bool.True`,
-  reporting `RuleInventoryMismatch`)
-* symbolic crashes or out-of-range action indices (`SymbolicCrashed`,
-  `InvalidActionIndex`)
+For unit event tags, `Model.unit_bridge(symbolic, lift_state)` builds the
+`CrossCheckBridge` and probes every unit event at every state. For
+parameterized events, supply `Model.CrossCheckBridge` (`lift_state`,
+`lift_event`, `action_index`, and optional `probe_events`, including disabled
+events so overly permissive guards are caught).
 
-When both machines share unit event tags, `Model.unit_bridge(symbolic, lift_state)`
-builds the `CrossCheckBridge` with zero boilerplate and automatically probes
-every unit event at every state. For parameterized events, write a
-`Model.CrossCheckBridge` record directly (`lift_state`, `lift_event`,
-`action_index`, and optional `probe_events`).
+Read `extent` carefully in every `Agreed` result:
 
-Read the `extent` in an `Agreed` result. `Trace` covers only the visited
-trace. `Bounded` means a search limit stopped exploration. `Probed` means
-the concrete queue emptied, but parameterized actions, missing unit probes
-or collisions in the supplied state key limit coverage. `Exhausted`
-requires complete unit-action coverage and distinct keys for visited
-states. All of these checks rely on the bridge and the supplied concrete
-machine. Include disabled events in `probe_events` to catch guards that
-accept too much.
+* `Exhausted` requires complete unit-action coverage and distinct keys for all
+  visited states.
+* `Probed` means the concrete queue emptied, but parameterized actions, missing
+  unit probes, or key collisions limited what was compared.
+* `Bounded` stopped at a search limit; `Trace` covers only the visited trace.
+
+All four extents depend on the bridge and supplied concrete machine.
 
 [source,roc]
 ----

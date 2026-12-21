@@ -72,130 +72,8 @@ flowchart LR
 
 Every tool prints a console summary by default, supports `--agent` for compact
 Markdown output suited to a coding agent, and feeds interactive browser reports
-through `TARGET suite` + `TARGET serve` (or live `--serve` during a tuning
-session).
-
-[#inspect-a-suite-report]
-== Run a suite and open its report
-
-Put proofs (`Solve`), state-machine searches (`Model`), properties (`Fuzz`),
-and workloads (`Bench`) together in `Star.suite`. The executable's `suite`
-command runs all five disciplines in series (Solve, Model, Fuzz, Profile, then
-Bench) and records their evidence in one shareable SQLite database. Each target
-finishes before the next one starts. The Profile stage runs over each
-property's declared examples and any corpus collected by its Fuzz campaign.
-
-[source,sh]
-----
-roc build --debug my_suite.roc --output=my-suite
-./my-suite suite --db=results.sqlite
-./my-suite serve results.sqlite
-----
-
-Choose the build mode to match what you want from the run (see
-xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both]
-for the full matrix):
-
-* Build with `roc build --debug` (no `--fuzz`) for undistorted `Bench` and
-  `Profile` numbers with Roc function names and source lines. On this build,
-  `Solve` and `Model` run in full, while `Fuzz` checks declared examples and
-  allocation baselines and records a caveat that `--fuzz` is required to
-  explore new inputs.
-* Build with `roc build --fuzz --debug` (or `--fuzz`) when you want `Fuzz` to
-  explore for new inputs, check `MaxStackBytes` budgets, or record reached
-  edges and source lines in `Profile`. Because `--fuzz` adds comparison-tracing
-  hooks that inflate CPU time unevenly, run a mixed suite's exploration and
-  performance stages from separate builds when you need both full fuzzing and
-  clean benchmark numbers: `suite --only=solve,model,fuzz` on the `--fuzz`
-  build and `suite --only=profile,bench` on the `--debug` build.
-
-Common `suite` options:
-
-`--only=DISCIPLINES`:: Select a comma-separated subset of disciplines, such as
-`--only=solve,model` or `--only=bench`.
-`--target=NAME`:: Run only one named target from the suite.
-`--time=SECONDS`:: Set the duration of each fuzz campaign.
-`--timeout=SECONDS`:: Bound each target's execution time.
-`--certify`:: Force independent DRUP proof checking for every `Solve` and
-symbolic `Model` claim in the suite, including proofs above the default
-`certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
-`--sentinel`:: Remeasure the smallest benchmark case at the end of a sweep to
-check for machine timing drift.
-`--source-dir=DIR`:: Add a source lookup root for the `Bench` and `Profile`
-source views.
-`--shrink-findings`:: On a `--fuzz` build, try to minimize any captured
-campaign failure and save a smaller witness when it reproduces the same kind of
-finding.
-`--db=PATH`:: Choose a new database path for each report. Without `--db`, the
-executable names the file for you in the working directory.
-`--agent`:: Print one compact Markdown repair report on standard output instead
-of the interactive progress lines (also `ROC_STAR_AGENT=1`). You can render
-the same report later from any saved database with
-`TARGET report results.sqlite` (or `--format=json`).
-`--serve`:: Open the interactive report while the suite is running. Once the
-suite finishes, the live `Bench` and `Profile` views let you run follow-up
-probes (re-measuring individual cases or selected saved inputs) and store those
-probes in the same database while keeping the original measurements intact for
-comparison.
-
-The interactive footer shows one row per target from
-`v_assurance_summary`. In the Markdown report, read the findings and
-`Limits` before the `Passed` section. A proof may have an unchecked premise
-or a skipped necessity check even when the solver found no counterexample.
-See xref:quality.adoc#coverage-limits[Coverage limits] for how to interpret
-these results.
-
-Open the browser report with `TARGET serve results.sqlite`.
-
-Start with *Needs attention*. In *Checks*, search for a target or module
-and filter by outcome and type. The match count changes as you filter.
-The headline still describes the entire run. Use *Reset filters* to see
-every target.
-
-Open a check to inspect its evidence. The arrows beside its name step
-through the full run in execution order. *All checks* returns to your
-filtered list. *Coverage by module* shows which kinds of checks each
-module has.
-
-* For a proof, check the certificate and look for `Vacuous`,
-  `Vacuity incomplete` or `Necessity skipped`. A symbolic model can
-  also include certified claims.
-* For a state machine, check the search extent and the assumptions behind
-  any reduction. Follow a paired fuzz link to see the inputs it exercised.
-* A fuzz target with findings opens on *Failures*. Select a finding and
-  inspect the saved input before copying its replay command. When the
-  runner saved both inputs, you can compare the original with the
-  minimized example.
-
-Use *Query data (SQL)* to inspect the saved rows. Select *Repair queue*
-for the failure modes or *Missed fuzz goals* for required goals the run
-didn't reach. Selecting a preset runs it immediately. To run an edited
-`SELECT`, choose *Run query*, press Command+Enter on macOS or press
-Ctrl+Enter on Linux. If you edit the query again, the results stay
-visible until you run it. *Restore last query* recovers the SQL that
-produced them.
-
-Instruction counts use a process-wide hardware counter on macOS and a
-user-space thread counter on Linux; the report falls back to wall time where
-hardware counters are unavailable. A single measurement has unknown dispersion.
-
-The finished `results.sqlite` is a self-contained, shareable artifact that
-includes captured inputs and source text. Open it later with `TARGET serve`, or
-query `v_assurance_summary` directly with SQL:
-
-[source,sql]
-----
-SELECT seq_order, kind, name, status, trust_level, evidence_summary
-FROM v_assurance_summary
-ORDER BY seq_order;
-----
-
-Run the query with `sqlite3 -readonly results.sqlite` or inside the report's
-SQL tab (use `v_suite_overview` for timing columns such as `duration_ms` and
-`v_repair_queue` for prioritized findings). Finished targets remain recorded in
-the database even if a later worker crashes. The server listens on `127.0.0.1`
-only; pass `--port=N` to pick a port and `--no-open` to print the URL without
-launching a browser.
+through xref:suite-and-telemetry.adoc#inspect-a-suite-report[`TARGET suite` and
+`TARGET serve`] (or live `--serve` during a tuning session).
 
 == Write a workload
 
@@ -551,7 +429,7 @@ points straight at excessive copying.
 === Open the report
 
 For a shareable interactive report, run `TARGET suite --only=bench` and open
-the resulting SQLite file with `TARGET serve` (see xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report]).
+the resulting SQLite file with `TARGET serve` (see xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report]).
 The standalone `bench` command writes machine-readable files under
 `.roc-star/bench` (or `--output=DIR`):
 
@@ -860,7 +738,7 @@ offers a filtered view without them.
 
 `--agent` prints a single compact Markdown report in place of standard console
 output, matching the structure described in
-xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
+xref:suite-and-telemetry.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
 It works on `bench`, `profile`, `cost`, and correctness commands (including
 budget and worst-case findings):
 

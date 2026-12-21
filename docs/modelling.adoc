@@ -1,44 +1,31 @@
 [#model-a-component-and-check-it]
 = Model a stateful component
 
-Stateful code (a queue, a cache, an index, a protocol handler, or a workflow)
-breaks in ways single-call tests rarely expose. Every operation can look fine
-on its own and still corrupt internal state after a particular sequence of calls,
-such as pushing twice and popping, or removing a missing key from a non-empty
-index.
-
-Slice the pure stateful component out of your application and describe it once
-as a `Model.Machine`. That single definition drives four complementary checks:
+Stateful code (a queue, cache, index, protocol handler, or workflow) fails
+across call sequences that single-call tests rarely hit. Describe the pure
+component once as a `Model.Machine`, validate the abstract rules in a small
+world first, then run the same machine against compiled code and check rule
+strength with seeded defects.
 
 .Four checks driven by one `Model.Machine`
 [mermaid]
 ....
 flowchart LR
     Machine["Model.Machine: init, enabled, step, rules"]
-    Machine --> Search["Exhaustive search (small world): Model.check / Model.explore"]
+    Machine --> Search["Abstract search (small world): Model.check / Model.explore"]
     Machine --> Suite["Suite report (traces and diffs): Model.explore_exact_target / explore_target"]
     Machine --> Fuzz["Long paths and full-width inputs: Model.walk_target / apply_target"]
-    Machine --> Mutants["Specification strength: Model.check_mutants / mutants_target"]
+    Machine --> Mutants["Rule strength: Model.check_mutants / mutants_target"]
 ....
 
-In practice, models grow in small steps as you learn the domain:
+Grow the model alongside the code: start with `Model.check` or `Model.explore`
+under `roc test`, add `sometimes` and `step_sometimes` goals so passing runs
+prove key states were visited, put the search in a `Star.suite` beside a fuzz
+target, scale up with `Model.walk_target` and `Model.apply_target`, and score
+the rules with `Model.check_mutants` or `Model.mutants_target`.
 
-. Start with a tiny configuration under `roc test` (`Model.check` or
-  `Model.explore`) to visit every reachable state.
-. Add `sometimes` and `step_sometimes` goals so passing confirms the model
-  reached the cases you care about.
-. Save the search in a `Star.suite` beside a fuzz target to inspect traces,
-  frontier depth, and state diffs in one SQLite report.
-. Scale beyond the small world with `Model.walk_target` (longer paths) and
-  `Model.apply_target` (full-width inputs such as 64-bit keys).
-. Test the rules themselves with seeded defects using `Model.check_mutants` or
-  `Model.mutants_target`.
-
-Two runnable examples accompany this chapter. `examples/queueModel.roc` builds
-a complete model in under 60 lines. `examples/indexModel/` models a compressed
-binary radix tree copied unedited from another project, and supplies the
-measurements below. Both are standard Roc applications: `roc test` runs their
-searches and `roc build --fuzz` builds their fuzz targets.
+Two runnable examples accompany this chapter: `examples/queueModel.roc` (under
+60 lines) and `examples/indexModel/` (a compressed binary radix tree).
 
 [source,sh]
 ----
@@ -302,13 +289,9 @@ declared recordings and reports the result as a fuzz member with the note
 `trace_target`. It runs no campaign and no profile for that member, because a
 recording is the member's only input.
 
-Build the executable, run the model targets into SQLite, and open the report:
-
-[source,sh]
-----
-./queue-suite suite --only=model --db=model.sqlite
-./queue-suite serve model.sqlite
-----
+Run `./queue-suite suite --only=model --db=model.sqlite` and inspect the
+evidence with `serve` or `v_model_diagnostics`; see
+xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
 
 Only `Unreached` with extent `Exhausted` establishes impossibility in this model.
 Prefer unique names for rules. If rules share a name, explicit runs append

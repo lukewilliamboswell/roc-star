@@ -1,0 +1,423 @@
+[#suite-and-telemetry]
+= Suites, build modes, and the SQLite observatory
+
+One `Star.suite` compiles every check for a sub-system (proofs, state-machine
+searches, fuzz properties, profiles, and benchmarks) into a single executable.
+Running `TARGET suite` executes those members in series and records verdicts,
+trust levels, goal gaps, mutation scores, solver diagnostics, profiles, and
+benchmarks into one `roc-star-db/2` SQLite database (read-compatible with
+`roc-star-db/1`).
+
+[#combine-tools-with-suite]
+== Combine tools for a sub-system with `Star.suite`
+
+A single sub-system rarely has only one kind of question. You might verify its
+encoding with a `Fuzz` property, exhaustively search its state transitions with
+`Model.explore_target`, prove its index arithmetic with `Solve.prove_target`,
+and track its scaling cost with `Bench.workload` and `Bench.scenario`.
+
+Pass any mix of `Target` values to `Star.suite` to compile shared library code
+once into a single executable while keeping every target independent. Do not
+cram unrelated assertions into one property or add a manual selector byte to
+its input:
+
+[source,roc]
+----
+target = Star.suite([
+    json_roundtrip,
+    json_limits,
+    state_search,
+    offset_proof,
+    encode_and_parse_bench,
+    config_scenario,
+])
+----
+
+Members may use different input types, generators, and target kinds. Names must
+be nonempty and unique across the suite; nested suites flatten into one
+inventory. Select an individual target at runtime, or list what the executable
+contains:
+
+[source,sh]
+----
+roc build --fuzz formats.roc --output=formats
+./formats --list-targets
+./formats --target=json-roundtrip check
+./formats --target=json-limits explore .roc-star/corpus/json-limits --time=60
+----
+
+To run *every* member of a suite in sequence and inspect the combined evidence,
+see <<inspect-a-suite-report>>.
+
+[#organize-and-name-suites]
+=== Organize and name suites
+
+Prefer grouping related targets into a single `Star.suite` rather than creating
+a separate application file for each property, model, proof, or benchmark:
+
+* *One compilation per sub-system.* Shared application modules compile once, so
+  adding a new property, proof, or workload to an existing suite is cheap.
+* *One unified report.* `TARGET suite` runs every discipline in sequence into
+  one SQLite file, and paired targets (such as a `Model.explore_target` linked
+  to its `Model.walk_target` via `paired_target_name`) connect automatically in
+  the report.
+* *Compose across modules with nested suites.* Give each module or domain area
+  its own `targets : List(Target)` or nested `Star.suite(...)`, then combine
+  them in one top-level `main.roc`. Nested suites flatten into one inventory,
+  keeping target definitions close to the modules they test without multiplying
+  executables.
+
+Split into a separate suite application only when two sub-systems are
+independent, carry very different build times or dependencies, or are owned by
+different teams.
+
+A practical repository layout keeps quality suites separate from the shipped
+application:
+
+[source,text]
+----
+src/                         # Shipped application (no roc-star dependency)
+quality/
+  main.roc                   # Top-level Star.suite (or one folder per sub-system)
+  Parser.roc                 # Targets for the parser slice
+  Queue.roc                  # Model + Bench targets for the queue slice
+  regressions/               # Version-controlled Fuzz.saved witnesses from `retain`
+  parser-roundtrip_baseline.json
+.roc-star/                   # Gitignored working corpora, reports, and worst-case caches
+----
+
+For a multi-file suite, give it its own directory with `main.roc` as the
+application root so editor tooling discovers the project naturally.
+
+Clear, stable names make `--target=NAME`, baseline files, and suite reports
+easy to read:
+
+* *Target names:* nonempty and unique across the flattened suite. Prefer short,
+  lowercase kebab-case names prefixed by sub-system (`parser-roundtrip`,
+  `parser-limits`, `queue-search`, `queue-walk`, `queue-drain-bench`). Keep
+  names stable once you commit allocation baselines or maintain persistent
+  corpora, because the default baseline file is `<target-name>_baseline.json`.
+* *Seed and example names (`Fuzz.example`, `Fuzz.saved`):* name them for the
+  domain corner or regression they represent (`empty-input`, `unicode-delimiter`,
+  `issue-42-overflow`), not `case-1` or `case-2`.
+* *Goal and region names (`with_goals`, `Star.mark!`, `Star.measure!`):* use
+  short phrases describing the behavior or stage (`"parsed a document"`,
+  `"refused invalid utf8"`, `"decode"`). Goal names are capped at 128 bytes.
+* *Workload and scenario names (`Bench`):* describe the operation and shape
+  (`"steady state"`, `"parse 500-number document"`).
+
+[#choose-a-build-mode]
+=== Choose `--fuzz`, `--debug`, or both
+
+`roc build` compiles with LLVM optimization (`--opt=speed`) by default. The two
+flags you choose between for roc-star executables are `--fuzz` (which adds
+coverage counters, comparison-tracing hooks, and stack-depth tracking) and
+`--debug` (which embeds DWARF symbol and source-line information without
+changing how the code runs):
+
+[cols="2,2,3,3",options="header"]
+|===
+|Build command |What it includes |Use it for |Trade-off
+
+|`roc build --fuzz`
+|Coverage counters, comparison tracing, stack-depth tracking
+|Coverage-guided exploration (`run`, `explore`), cost-guided search
+(`explore --maximize`), `MaxStackBytes` budgets, and `--shrink-findings`
+|Comparison hooks inflate CPU time and retired instructions several-fold;
+without `--debug`, `profile` and `bench` show raw addresses instead of Roc
+functions and source lines
+
+|`roc build --debug`
+|DWARF function names, inlined frames, and source lines (no coverage hooks)
+|Undistorted `bench` and `profile` measurements with source attribution; also
+runs `Solve`, `Model.explore_target`, `check`, `accept`, `replay`, and
+`measure`
+|No coverage-guided exploration (`suite` checks declared examples and baselines
+only and flags the `fuzz` stage with a caveat) and no `stack_bytes` /
+`MaxStackBytes` tracking
+
+|`roc build --fuzz --debug`
+|Both coverage instrumentation and DWARF debug info
+|Fuzz exploration plus readable coverage views in `profile` (showing which Roc
+functions and lines examples or a corpus reached, and `stack_bytes`), or
+running `suite --only=solve,model,fuzz,profile` for coverage inspection
+|Still carries `--fuzz` instrumentation overhead; do not trust `bench` or raw
+CPU shares from this build
+
+|`roc build --opt=dev`
+|Fast dev backend (no `--fuzz`)
+|Quick local compile loop for `check`, `replay`, and `measure` while iterating
+on target wiring
+|No coverage-guided exploration and slower execution than `--opt=speed`; do not
+compare allocations or timings across different build modes
+|===
+
+For a mixed `Star.suite` that contains both `Fuzz` properties and `Bench`
+workloads, build the same entry point twice (once with `--fuzz --debug` or
+`--fuzz` for exploration, and once with `--debug` for undistorted performance
+measurements), writing to distinct output paths:
+
+[source,sh]
+----
+# 1. Correctness proofs, model search, and coverage-guided fuzz exploration
+roc build --fuzz --debug quality/main.roc --output=quality-fuzz
+./quality-fuzz suite --only=solve,model,fuzz --time=60 --db=verify.sqlite
+
+# 2. Undistorted profiling and benchmark growth checks with full source lines
+roc build --debug quality/main.roc --output=quality-bench
+./quality-bench suite --only=profile,bench --db=perf.sqlite
+----
+
+If you only need a fast single-pass check of proofs, model searches, declared
+examples, allocation baselines, and accurate benchmarks (without fuzz
+exploration), a single `roc build --debug` and `./quality-bench suite` covers
+all of them. Pure `Model.check` and `Solve.prove` `expect` tests need no
+`roc build` at all: run `roc test` (or `roc test --opt=speed` for heavier
+proofs and searches).
+
+Keep the compiler version and build mode consistent whenever you compare
+allocation baselines or benchmark numbers. Single-target executables need no
+`--target` selector.
+
+Runnable suite examples: `examples/multipleTargets/main.roc` groups
+collection and text fuzz properties from separate modules;
+`examples/numberFormats.roc` groups signed and unsigned decimal round trips;
+and `examples/bench/jsonBench.roc` pairs a fuzz property with `Bench.workload`
+and `Bench.scenario` targets.
+
+Each property in a suite keeps its own declared examples, corpus encoding,
+allocation baseline, and report identity. `--target=NAME` propagates across
+supervised workers, `replay`, `minimize`, and `raw` libFuzzer mode. Keep
+separate corpus directories for properties whose inputs have different types or
+meanings.
+
+[#inspect-a-suite-report]
+== Run a suite and open its report
+
+`TARGET suite` runs all five disciplines in series (Solve, Model, Fuzz,
+Profile, then Bench) and records their evidence in one shareable SQLite
+database. Each target finishes before the next one starts. The Profile stage
+runs over each property's declared examples and any corpus collected by its
+Fuzz campaign.
+
+[source,sh]
+----
+roc build --debug my_suite.roc --output=my-suite
+./my-suite suite --db=results.sqlite
+./my-suite serve results.sqlite
+----
+
+Choose `--debug` for clean `Bench` and `Profile` attribution, or pair a
+`--fuzz` build for exploration with a `--debug` build for measurements; see
+<<choose-a-build-mode>>.
+
+Common `suite` options:
+
+`--only=DISCIPLINES`:: Select a comma-separated subset of disciplines, such as
+`--only=solve,model` or `--only=bench`.
+`--target=NAME`:: Run only one named target from the suite.
+`--time=SECONDS`:: Set the duration of each fuzz campaign.
+`--timeout=SECONDS`:: Bound each target's execution time.
+`--certify`:: Force independent DRUP proof checking for every `Solve` and
+symbolic `Model` claim in the suite, including proofs above the default
+`certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
+`--sentinel`:: Remeasure the smallest benchmark case at the end of a sweep to
+check for machine timing drift.
+`--source-dir=DIR`:: Add a source lookup root for the `Bench` and `Profile`
+source views.
+`--shrink-findings`:: On a `--fuzz` build, try to minimize any captured
+campaign failure and save a smaller witness when it reproduces the same kind of
+finding.
+`--db=PATH`:: Choose a new database path for each report. Without `--db`, the
+executable names the file for you in the working directory.
+`--agent`:: Print one compact Markdown repair report on standard output instead
+of interactive progress lines; see <<hand-the-results-to-a-coding-agent>>.
+`--serve`:: Open the interactive report while the suite is running. Once the
+suite finishes, the live `Bench` and `Profile` views let you run follow-up
+probes and store them in the same database without overwriting original rows.
+
+The interactive footer shows one row per target from `v_assurance_summary`. In
+the Markdown report, read the findings and `Limits` before the `Passed`
+section. A proof may have an unchecked premise or a skipped necessity check
+even when the solver found no counterexample. See
+xref:quality.adoc#coverage-limits[Coverage limits] for how to interpret these
+results.
+
+Open the browser report with `TARGET serve results.sqlite`:
+
+* Start with *Needs attention*. In *Checks*, search for a target or module and
+  filter by outcome and type. The match count changes as you filter; the
+  headline still describes the entire run. Use *Reset filters* to see every
+  target.
+* Open a check to inspect its evidence. The arrows beside its name step through
+  the full run in execution order. *All checks* returns to your filtered list.
+  *Coverage by module* shows which kinds of checks each module has.
+* For a proof, check the certificate and look for `Vacuous`,
+  `Vacuity incomplete` or `Necessity skipped`. For a state machine, check the
+  search extent and any reduction assumptions, and follow a paired fuzz link to
+  see the inputs it exercised. A fuzz target with findings opens on *Failures*,
+  where you can inspect the saved input, copy its replay command, and compare
+  original and minimized bytes when both were saved.
+* Use *Query data (SQL)* to inspect the saved rows. Select *Repair queue* or
+  *Missed fuzz goals* to run a preset immediately. To run an edited `SELECT`,
+  choose *Run query*, press Command+Enter on macOS, or press Ctrl+Enter on
+  Linux. *Restore last query* recovers the SQL that produced the current table.
+
+Instruction counts use a process-wide hardware counter on macOS and a
+user-space thread counter on Linux; Windows records `no_pmu` and falls back to
+wall time. A single measurement has unknown dispersion.
+
+The finished `results.sqlite` is a self-contained artifact containing captured
+inputs and source text. Finished targets remain recorded even if a later worker
+crashes. `serve` listens on `127.0.0.1` only; pass `--port=N` to pick a port
+and `--no-open` to print the URL without launching a browser.
+
+[#sqlite-observatory-views]
+=== Built-in SQLite views (`roc-star-db/2`)
+
+Validation depth answers a separate question from pass/fail: how hard did a
+passing check actually test the rule? `results.sqlite` exposes read-only views
+that combine verdict, trust level, goal reachability, mutation scores, solver
+diagnostics, model search extent, acceptance ratios, and recording integrity:
+
+[cols="2,4",options="header"]
+|===
+|View |Key columns and purpose
+
+|`v_assurance_summary`
+|One row per target: `seq_order`, `name`, `kind`, `status`, `trust_level`,
+vacuity/necessity/DRUP counts, model extent/reduction/dead-event counts,
+`fuzz_goals_reached`, `fuzz_goals_total`, `mutation_score_pct`,
+`paired_fuzz_name`, and `evidence_summary`.
+
+|`v_repair_queue`
+|Actionable targets ordered by `priority`: `target_name`, `kind`, `status`,
+`trust_level`, `repair_class`, `failure_mode`, and `summary_line`.
+
+|`v_suite_overview`
+|Execution order and timing: `seq_order`, `name`, `kind`, `module_hint`,
+`status`, `trust_level`, `started_ms`, `duration_ms`, and `summary_line`.
+
+|`v_spec_mutation_score`
+|Per-mutant-target score (`total_mutants`, `killed_mutants`,
+`survived_mutants`, `crashed_mutants`, `mutation_score_pct`) for
+`model_mutants` and `fuzz_mutants`; `spec_mutants` exposes individual mutant
+rows.
+
+|`v_fuzz_health`, `v_fuzz_goal_gaps`
+|Acceptance/rejection counts, `finding_count`, `finding_kinds`,
+`required_goals`, `unreached_goals`, and per-goal `hit_inputs`, `first_source`,
+`first_elapsed_ms`.
+
+|`v_model_diagnostics`
+|`mode`, `verdict`, `extent`, `bounded_reason`, `por_mode`, `dedup_mode`,
+`blamed_rules_json`, `unreached_rules_json`, `dead_events_json`,
+`shortest_counterexample_len`.
+
+|`v_solve_bottlenecks`, `v_solve_pressure`
+|Top bit-blasted op by clause share (`top_op_name`, `clause_share_pct`), fault
+origin (`fault_label`), `unsat_core_json`, `clause_var_ratio`, `budget_pct`,
+and `props_per_decision`.
+
+|`v_bench_health`, `v_bench_case_summary`, `v_bench_run_health`
+|`failed_cases`, `max_growth_over`, `unsettled_reasons`, `machine_busy`,
+`sentinel_drift`, medians, `iqr`, `mad`, `ci_low`/`ci_high`, `unwind_pct`,
+`ipc`, and `effective_ghz`.
+
+|`v_trace_spans`, `trace_integrity`
+|Span begin/end pairs with `duration_ns` plus recording completeness
+(`records`, `lost`, `ended`).
+|===
+
+Query these views directly with `sqlite3 -readonly results.sqlite` or inside
+the report's SQL tab:
+
+[source,sql]
+----
+-- 1. Executive status, trust level, and evidence summary per target
+SELECT seq_order, kind, name, status, trust_level, evidence_summary
+FROM v_assurance_summary
+ORDER BY seq_order;
+
+-- 2. Prioritized repair queue (6 repair_class values)
+SELECT priority, repair_class, failure_mode, target_name, summary_line
+FROM v_repair_queue;
+
+-- 3. Survived spec mutants that show weak invariants or generators
+SELECT target_name, killed_mutants, total_mutants, survived_mutants, mutation_score_pct
+FROM v_spec_mutation_score
+WHERE survived_mutants > 0;
+
+-- 4. Required fuzz goals that no kept input reached
+SELECT target_name, goal_name, hit_inputs, first_source, first_elapsed_ms
+FROM v_fuzz_goal_gaps
+WHERE required = 1 AND reached = 0;
+----
+
+`v_repair_queue` assigns each actionable target one of six `repair_class`
+values: `platform_defect` (solver or model `Disagreement` / `InvalidProof`),
+`code_defect`, `spec_or_invariant_defect`, `search_or_generator_blind_spot`,
+`resource_or_horizon_ceiling`, or `artifact_or_environment_drift`.
+
+[#hand-the-results-to-a-coding-agent]
+== Hand the results to a coding agent
+
+Pass `--agent` (or set `ROC_STAR_AGENT=1`) to `suite`, `check`, `accept`,
+`run`, `explore`, `replay`, `validate`, `minimize`, `reduce-corpus`, `profile`,
+`bench`, or `cost`. You can also render any saved `roc-star-db/1` or
+`roc-star-db/2` database later without re-running targets:
+
+[source,sh]
+----
+TARGET report results.sqlite --agent
+TARGET report results.sqlite --format=json --target=stack-push-pop
+----
+
+Console progress is replaced by one compact Markdown document on standard
+output; exit codes and written files do not change. Standard error is used only
+when the command itself fails. Every report uses the same sections:
+
+* `# roc-star COMMAND: TARGET`, followed by `verdict:` (outcome and exit code);
+* `## Findings`, ordered by priority (`repair_class`, failure mode, saved
+  witness or diagnostic detail, and exact reproduction command);
+* `## Limits`, one line for each factor limiting what the result proves; and
+* `## Next commands` (plus `## Passed` for suites).
+
+Example output from `TARGET report results.sqlite --agent`:
+
+[source,markdown]
+----
+# roc-star suite: results.sqlite
+verdict: findings (exit 1): 3 target(s) (1 verified, 0 bounded, 0 improved, 2 finding, 0 inconclusive, 0 error)
+trust: full
+repair_classes: code_defect, spec_or_invariant_defect
+schema: roc-star-db/2 | db: results.sqlite | instrumented: yes | metric: instructions
+
+## Findings
+
+### 1. [code_defect] stack-push-pop (fuzz): crash
+- where: status `finding` | trust `full`
+- summary: crash on non-empty stack
+- finding `crash`: pop did not undo push (bytes=3, witness=...)
+- verify_fix: `./stack-target --target=stack-push-pop check --agent`
+
+### 2. [spec_or_invariant_defect] stack-mutants (model_mutants): survived_mutants
+- where: status `finding` | trust `full`
+- summary: 1/5 mutants survived
+- verify_fix: `./stack-target suite --target=stack-mutants --agent`
+
+## Limits
+- none
+
+## Passed
+- `stack-drain` (bench_workload): verified
+
+## Next commands
+- re-run suite (agent): `./stack-target suite --agent`
+- inspect saved report JSON: `./stack-target report results.sqlite --format=json`
+- open browser report: `./stack-target serve results.sqlite`
+----
+
+Commands that already emit structured data (`show`, `measure`, `examples`)
+ignore `--agent`. For benchmark diffing with `bench --agent`, see
+xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate].

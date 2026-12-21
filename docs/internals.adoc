@@ -70,7 +70,7 @@ saved witnesses reliable for the same target and generator.
 
 Because each input runs inside that tight loop, fuzz targets work best on fast,
 bounded, terminating operations that return ordinary values on invalid input;
-see xref:overview.adoc#choose-a-good-first-target[Choose a good first target]
+see xref:target-design.adoc#start-from-the-operation[Start from the sub-system and its correctness oracle]
 and xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately].
 
 The host evaluates the application's `target` expression once per process,

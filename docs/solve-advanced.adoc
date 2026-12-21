@@ -1,19 +1,12 @@
 [#spec-quality-proof-chains-and-steering]
 = Specification quality, proof chains, and solver-steered fuzzing
 
-Writing a proof that returns `Proved` is only half the job. Five subtle
-problems show up in real verification work:
-
-* Your preconditions contradict each other, so an implication passes vacuously.
-* You want to verify the SAT solver's own UNSAT proof instead of trusting it.
-* The compiled Roc function drifted from the symbolic formula you proved.
-* A multi-step parser or allocator calculation is too big for one proof, and
-  splitting it by hand risks mismatches between stages.
-* Your fuzz target needs rare valid inputs (such as a sliding window straddling
-  a 16-bit wraparound) that random bytes almost never hit.
-
-Each section below addresses one of those problems with the `Solve` tools built
-for it.
+A `Proved` verdict is only as trustworthy as the spec and solver behind it.
+Before relying on a proof, validate the premises (`Solve.prove_checked`,
+`Solve.audit_hypotheses`), verify the SAT solver's UNSAT proof with DRUP
+certification, cross-check symbolic formulas against compiled Roc code
+(`Solve.prove_and_check*`), split large calculations into checked lemma chains,
+and steer fuzz generators toward rare valid shapes.
 
 == Make sure a proof is not vacuous or over-constrained
 

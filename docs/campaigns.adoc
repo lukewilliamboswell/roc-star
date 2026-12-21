@@ -188,41 +188,6 @@ Before committing substantial CPU time, check that:
 * the corpus, seeds, and fixed regressions have a clear home in the repository
   and CI.
 
-[#hand-the-results-to-a-coding-agent]
-== Hand the results to a coding agent
-
-When a coding agent runs a target, edits code, and runs it again, add `--agent`
-or set `ROC_STAR_AGENT=1` in the environment:
-
-[source,sh]
-----
-TARGET check --agent
-TARGET explore --time=60 --agent
-TARGET replay FAILURE --agent
-----
-
-The command prints one compact Markdown report on standard output in place of
-its usual console output; standard error is used only when the command itself
-fails. The files it writes and its exit code are unchanged. Every report uses
-the same structure:
-
-* `# roc-star COMMAND: TARGET`, followed by a `verdict:` line with the outcome
-  and exit code;
-* `## Findings`, most important first: a failing example or exploration witness
-  with its failure message, saved path, decoded value, and reproduction
-  command; allocation observations above baseline or examples no longer covered
-  by the baseline; or declared goals the campaign never reached;
-* `## Limits`, one line for each thing the result cannot establish; and
-* `## Next commands`, with the re-run command, the path and format of
-  `report.json`, and (when allocations fell below baseline) the `accept`
-  command that tightens it.
-
-`accept`, `run`, `validate`, `minimize`, `reduce-corpus`, and the performance
-commands `profile`, `bench`, and `cost` all accept `--agent`;
-xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate]
-shows a benchmark report. Commands that already emit structured data (`show`,
-`measure`, `examples`) ignore it.
-
 [#command-reference]
 == Command reference
 
@@ -236,7 +201,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`--target=NAME` |Select one named target from a `Star.suite` executable.
 |`--list-targets` |List every independently selectable target and its kind.
 |`--policy=MODE` |Select the lowering policy reported by `Star.lowering_policy!`: `lss-speed` (default), `lss-dev`, `boxy-speed`, or `boxy-dev` (also `ROC_STAR_POLICY`, forwarded to child workers).
-|`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
+|`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see xref:suite-and-telemetry.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
 |`--help`, `-h` |Print usage information for the executable or a subcommand (`TARGET bench --help`, `TARGET suite --help`, `TARGET profile --help`).
 |===
 
@@ -260,7 +225,8 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET bench [WORKLOAD...] [OPTIONS]` |Measure `Bench` workloads for timing, hardware counters, allocations, CPU profiles, and growth; see xref:performance.adoc#run-a-bench[Run a bench].
 |`TARGET profile [PATH...] [OPTIONS]` |Profile CPU, allocations, and coverage over declared examples and saved inputs; see xref:performance.adoc#profile-saved-inputs[Profile saved inputs].
 |`TARGET cost [PATH...] [--runs=N]` |Measure the performance cost of saved inputs (defaults to `.roc-star/worst`).
-|`TARGET suite [OPTIONS]` |Run a `Star.suite` in series (Solve, Model, Fuzz, Profile, Bench) and store all evidence in one SQLite database; see xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
+|`TARGET suite [OPTIONS]` |Run a `Star.suite` in series (Solve, Model, Fuzz, Profile, Bench) and store all evidence in one SQLite database; see xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
+|`TARGET report RESULTS.sqlite [--agent] [--format=FORMAT] [--target=NAME]` |Render a saved `roc-star-db/1` or `roc-star-db/2` suite database (`FORMAT` is `json` or `md`) for an agent or script without re-running targets; see xref:suite-and-telemetry.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
 |`TARGET serve RESULTS.sqlite [--port=N] [--no-open]` |Serve a saved SQLite suite report over `127.0.0.1` in a browser.
 |`TARGET raw [LIBFUZZER_ARG...]` |Pass flags directly to the embedded libFuzzer engine; see xref:internals.adoc#use-the-libfuzzer-interface[Use the libFuzzer interface].
 |===
@@ -347,22 +313,3 @@ for `--baseline`, `--profile`, and `--allow-increase`.
 including the unchanged original if no smaller input reproduces; a failed
 minimization preserves any existing output file. `reduce-corpus` requires an
 absent or empty output directory that does not overlap the input directory.
-
-== Agent-readable suite reports and mutation targets
-
-`TARGET suite --agent` (or `ROC_STAR_AGENT=1`) runs the suite and prints a
-compact Markdown repair report classifying findings (`code_defect`,
-`spec_or_invariant_defect`, `search_or_generator_blind_spot`,
-`resource_or_horizon_ceiling`, `artifact_or_environment_drift`) with exact
-single-target reproduction commands. `TARGET report RESULTS.sqlite --agent` (or
-`--format=json`) renders the same repair summary from any saved `roc-star-db/1`
-or `roc-star-db/2` database without re-running targets.
-
-Two additional features check property and witness integrity across edits:
-
-`Fuzz.mutants_target`:: Runs seeded property mutants in isolated subprocesses
-  after confirming the baseline passes, reporting killed vs. survived mutants
-  in both `--agent` output and the HTML report.
-`Fuzz.saved` (`shown_sha256`):: Accepts an optional `shown_sha256` printed by
-  `retain`. `check` compares it against the freshly rendered witness to detect
-  silent codec or generator drift.

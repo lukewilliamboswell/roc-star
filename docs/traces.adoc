@@ -1,20 +1,17 @@
 [#check-recorded-runs]
 = Check recorded runs against a model
 
-A fuzz target and a model search both run your code inside the target. Some
-behavior cannot run there: a native host, a window loop, an app that talks to a
-network. For that code, record what happened while it ran and check the
-recording against a `Model.Machine`. The machine says which sequences of events
-are allowed; the recording says which sequence took place.
+Fuzz targets and model searches run code directly inside the target binary.
+When behavior lives outside it (a native host, a window loop, or a networked
+app), confront your `Model.Machine` with finished SQLite recordings from real
+runs. A mismatch may reveal a code bug, or it may reveal a stale model rule
+that no longer matches the real system.
 
-Two kinds of author write these checks, with the same API:
-
-An app author:: checks rules about their own application, such as "an order is
-never shipped before it is paid". Their events are the app's own.
-A platform author:: checks rules about the host, such as "every effect request
-gets exactly one answer". Their events are the platform's.
-
-Both read the same recording. The platform decides what is recorded; see
+Use *two-sided recordings* so events carry observed outcomes as well as
+actions (for example, `Completed(id, Outcome)` or call cost), letting one
+machine check both event order and measured cost on the same rows; see
+<<check-cost-with-the-same-rows>>. Both app authors and platform authors use
+the same API over the same recording format; see
 xref:platform-observability.adoc#observability-for-platform-authors[Observability for platform authors].
 
 .From a recording to a verdict
@@ -23,15 +20,15 @@ xref:platform-observability.adoc#observability-for-platform-authors[Observabilit
 flowchart LR
     Run["Program runs and records"] --> Db["Recording (SQLite)"]
     Db -->|"your SQL query"| Rows["Rows, in order"]
-    Db -->|"validate reads"| Whole["Is the recording whole?"]
-    Rows -->|"decode"| Events["List of events"]
+    Db -->|"validate reads"| Whole["trace_integrity"]
+    Rows -->|"decode"| Events["Events with observed outcomes"]
     Whole --> Machine["Model.Machine"]
     Events --> Machine
-    Machine --> Verdict["Accepted, or the first event that breaks a rule"]
+    Machine --> Verdict["Accepted, or first mismatch (code or model)"]
 ....
 
-The snippets in this chapter come from `examples/jobTrace`, a platform
-author's check, and `examples/cartTrace`, an app author's.
+The snippets in this chapter come from `examples/jobTrace` (a platform check)
+and `examples/cartTrace` (an app check).
 
 == Describe what a run may contain
 

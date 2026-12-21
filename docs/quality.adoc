@@ -1,28 +1,14 @@
-[#add-fuzzing-to-ci]
-= Add roc-star to CI
+[#run-validation-in-ci]
+= Run continuous validation in CI
 
-Build your targets with Roc 0.1.0. Choose the build flags for the check
-you want to run. Coverage instrumentation changes instruction counts and
-timings, so run benchmarks in a separate build.
+Build your targets with Roc 0.1.0. For the full `--fuzz` versus `--debug`
+matrix, see xref:suite-and-telemetry.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both];
+for suite reports and SQLite views, see
+xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
 
-Pure model searches and integer proofs::
-Run the file's `expect` checks with `roc test quality/main.roc`.
-
-Examples, allocation baselines and fuzzing::
-Build with `roc build --fuzz quality/main.roc --output=verify`.
-Run `./verify check` for the saved cases and allocation baselines.
-Use `./verify run` to explore new inputs after those checks pass.
-
-Growth limits and profiling::
-Build with `roc build --debug quality/main.roc --output=measure`.
-Run `./measure bench` to check the declared growth limits.
-
-Suite reports::
-If your target is a `Star.suite`, use the fuzz build to run
-`./verify suite --only=solve,model,fuzz --db=results.sqlite`.
-Keep the SQLite file as a CI artifact. Open it locally with
-`./verify serve results.sqlite`. See
-xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
+* *Model searches and integer proofs:* `roc test quality/main.roc`
+* *Examples, baselines, and fuzz exploration:* `roc build --fuzz quality/main.roc --output=verify` then `./verify check` or `./verify run` (or `./verify suite --only=solve,model,fuzz --db=results.sqlite`)
+* *Growth limits and profiling:* `roc build --debug quality/main.roc --output=measure` then `./measure bench`
 
 == Run a bounded campaign in CI
 
@@ -149,7 +135,7 @@ For a project combining `roc test` checks, a multi-discipline `Star.suite`
 with fuzz exploration, and undistorted `Bench` growth checks, build the same
 suite entry point twice (once with `--fuzz --debug` for exploration and once
 with `--debug` for clean profiling and benchmarking; see
-xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both])
+xref:suite-and-telemetry.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both])
 and upload the resulting SQLite reports as CI artifacts:
 
 [source,yaml]

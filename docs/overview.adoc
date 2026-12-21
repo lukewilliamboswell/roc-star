@@ -1,376 +1,187 @@
-[#why-fuzz-a-roc-application]
-= Introduction: correctness and performance from first principles
+[#continuous-model-validation]
+= Continuous model validation
 
-Suppose you already have an `expect` that checks a parser on an empty
-string. You want to know which other inputs break it and how much work
-it does on a long string. A fuzz target can search for inputs that break
-a rule. A benchmark can measure the cost of parsing strings of increasing
-length.
+Most test suites ask whether code matches a fixed example: "does `parse("")`
+return `Err(Empty)`?" That checks one case and says nothing about whether your
+rules describe the right behavior. `roc-star` puts verification ("does this
+code match this rule?") and validation ("is this the right model of the
+system?") in one Roc platform so teams can change code and models together
+without losing confidence.
 
-Start with a pure function and one rule you can check on its result.
-Keep examples of past failures so that every run tests them again. If
-the code keeps state between calls, describe the operations as a state
-machine and check which sequences can reach a bad state.
+Slice pure sub-systems out of your app (a parser, a data structure, a protocol
+state machine, an index calculation, a hot loop) into one `Star.suite` under
+`quality/`. Keep `roc-star` out of the shipped app; see
+xref:suite-and-telemetry.adoc#organize-and-name-suites[Organize and name suites]
+and xref:suite-and-telemetry.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both].
+Slow network, disk, UI, or database I/O, nondeterministic external state,
+unbounded loops, and deliberate aborts belong behind a thin shell tested by
+integration tests instead.
 
-== Beyond golden test tables: rules, oracles, and seeds
+== The continuous validation loop
 
-When you test a function with a table of hardcoded input/output pairs (often
-called *golden test cases*), every new case checks only the exact situation you
-imagined when you wrote it. As the code grows, large golden tables become
-brittle to maintain while still missing unexpected combinations of lengths,
-boundary values, Unicode text, or call sequences.
+Teams typically validate a sub-system in three passes, moving from fast abstract
+checks to compiled code and recorded runs:
 
-A more durable approach replaces most of those pairs with two ideas:
+Abstract models and proofs:: Check the design in a small world before trusting
+  large searches (`Model.check`, `Model.explore`, `Model.explore_exact_target`,
+  `Model.check_mutants`, `Solve.prove`, `Solve.audit_hypotheses`).
+Compiled code fuzzing and benchmarks:: Run the compiled Roc code under test
+  against those same rules over larger inputs and call sequences, and guard
+  scaling on the same target (`Fuzz`, `Model.walk_target`,
+  `Model.apply_target`, `Fuzz.mutants_target`, `Solve.prove_and_check*`,
+  `Model.cross_check_explore`, `Bench`, `Target.with_budget`, `profile`).
+Recorded-run trace validation:: Check the model against recordings captured
+  from real runs (`Model.trace_target`, `TARGET validate`, `trace_integrity`).
+  On Linux and macOS, `Bench` and `profile` also read hardware counters;
+  Windows records `no_pmu` and measures wall time.
 
-* A *correctness oracle* (also called a *property*) is a rule written in
-  ordinary Roc that judges whether any answer is acceptable without hardcoding
-  every input. For example: decoding an encoded value returns the original
-  value; pushing an item onto a stack and popping it returns that item and the
-  original stack; normalizing a value twice gives the same result as
-  normalizing it once; an optimized algorithm agrees with a simple reference
-  implementation; or parsing arbitrary bytes returns either a valid value or an
-  ordinary error without crashing.
-* *Purposeful seeds* (`Fuzz.example` and retained failure *witnesses*, which are
-  concrete inputs that trigger a specific behavior or failure) are a handful of
-  deliberate starting inputs. They run deterministically on every check and also
-  bias typed input generation into the interesting corners of your domain.
+Across all three passes, *validation depth* tracks how thoroughly a passing run
+exercised the code and spec: reached goals (`with_goals`, `Star.mark!`),
+spec mutation scores (`mutants_target`), vacuity and necessity audits, DRUP
+proof certificates, model extent, and `v_assurance_summary` in SQLite.
 
-A small set of purposeful seeds paired with a real correctness oracle explores
-far more behavior and catches far more surprises than a large table of golden
-test cases. Golden `expect` tests still earn their keep for documenting
-canonical examples and pinning known regressions, while oracles and seeds carry
-the search for everything you did not think to list.
+[mermaid]
+....
+flowchart LR
+    Model["Model.Machine (small world)"] -->|"breaking trace"| Expect["expect in roc test"]
+    Model -->|"goal witnesses"| Fuzz["Fuzz & Model.walk_target (compiled code)"]
+    Reality["Recorded runs (TARGET validate)"] -->|"model drift or code bug"| Model
+    Solve["Solve proofs & audits"] -->|"refuting values"| Expect
+    Fuzz -->|"finding or goal witness"| Retain["TARGET retain (Fuzz.saved)"]
+    Retain --> Fuzz
+    Fuzz -->|"slow or budget-breaking witness"| Perf["TARGET profile & Bench"]
+    Model --> Suite["Star.suite (results.sqlite)"]
+    Fuzz --> Suite
+    Reality --> Suite
+    Solve --> Suite
+    Perf --> Suite
+    Suite -->|"v_assurance_summary, v_repair_queue, --agent"| Model
+....
 
-== Slice into sub-systems
+== Choose a tool by question and depth signal
 
-You do not need to rewrite an entire application or test every module the same
-way. Carve pure *sub-systems* out of your larger codebase (a parser, a data
-structure, a protocol state machine, an index or bounds calculation, a hot inner
-loop) and match the technique to each slice. Prefer grouping all targets for a
-sub-system or feature area into one `Star.suite` application under a dedicated
-directory such as `quality/`, separate from the shipped application so the
-shipped app never depends on roc-star; see
-xref:target-design.adoc#organize-and-name-suites[Organize and name suites] and
-xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both].
+`roc-star` puts every tool in one platform so they share a vocabulary, a build
+step, and a report format:
 
-Often the best results come from combining tools on the same sub-system:
-
-* Prove a tricky bounds check with `Solve`, then fuzz the parser around it with
-  `Fuzz`.
-* Verify a cache's small-world call sequences with `Model`, fuzz the same
-  machine over larger worlds, and guard its scaling with `Bench`.
-* Check a hot encoder's round-trip rule with `Fuzz`, enforce a per-input
-  `Target.with_budget` ceiling, and profile any expensive witness with
-  `profile`.
-
-== Tools in the toolbox
-
-`roc-star` puts these tools in one Roc platform so they share a vocabulary, a
-build step, and a report format. Choose a tool by the question you are asking:
-
-[cols="3,2,3,4",options="header"]
+[cols="3,2,3,2",options="header"]
 |===
-|Question |Tool |You supply |You get back
+|Question |Tool |You supply |Depth signal
 
 |Does this specific case give the right answer?
-|An `expect` under `roc test`
+|`expect` under `roc test`
 |One input and its expected result
-|Fast, deterministic pass or fail for that exact case
+|Exact case pass/fail
 
-|Does a correctness oracle hold for inputs I did not think of?
-|A xref:getting-started.adoc#fuzz-your-first-function[fuzz target] (`Fuzz`)
-|A typed generator, purposeful seeds, an operation, and a correctness oracle
-|Saved failing witnesses to show, replay, minimize, and retain; a reusable
-corpus of inputs that reached new behavior
+|Does a stateful design hold across arbitrary sequences of calls?
+|xref:modelling.adoc#describe-the-machine[`Model`] (and
+xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[advanced models])
+|Initial state, enabled events, step function, rules
+|`Exhausted` vs. `Bounded`, goals reached, dead events, `model_mutants`
 
-|Did a passing run actually reach the cases that matter, and behave properly on the way?
-|xref:observations.adoc#check-what-passing-does-not-show[Observations] (`Star`)
-|Named *goals* (events some run must reach), *trace rules* (ordering/count
-rules within one run), and measured allocation regions
-|Which goals were reached with a first witness for each; trace and allocation
-failures; a per-example allocation baseline that tightens like a ratchet
+|Does a correctness oracle hold for compiled inputs I did not list?
+|xref:getting-started.adoc#validate-your-first-subsystem[`Fuzz`]
+|Typed generator, seeds, operation, correctness oracle
+|Acceptance ratio, reached goals, `fuzz_mutants`
 
-|Does a stateful component hold up across arbitrary sequences of calls?
-|A xref:modelling.adoc#describe-the-machine[state-machine model] (`Model`),
-extending to
-xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[deep states, liveness, and symbolic models]
-|A *state machine* (initial state, enabled events, step function, and rules)
-|A search verdict with its coverage and a trace when a rule fails. Use
-the same machine to fuzz a larger set of inputs.
+|Does the model match recordings from real runs?
+|xref:traces.adoc#check-recorded-runs[`Model.trace_target` / `TARGET validate`]
+|Finished SQLite recording, read-only query, `Model.Machine`
+|`trace_integrity` (`records`, `lost`, `ended`), goals reached
 
-|Does this fixed-width integer calculation hold for every possible value?
-|An xref:solve.adoc#declare-free-variables-and-a-claim[integer proof] (`Solve`),
-extending to
-xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[spec quality, proof chains, and steering]
-|*Free variables* (unspecified fixed-width integers) and a logical claim about
-them
-|A proof over the declared inputs, a counterexample or an explanation
-of why the checker stopped
+|Did a passing run hit key branches and stay within trace and heap rules?
+|xref:observations.adoc#check-what-passing-does-not-show[`Star` observations]
+|Goals (`with_goals`, `Star.mark!`), trace rules, measured regions
+|Goal witnesses, trace rule results, allocation ratchet
 
-|How does cost grow as inputs get larger, and which functions carry that cost?
-|xref:performance.adoc#measure-and-profile-performance[Workloads and growth ceilings] (`Bench`)
-|Purpose-built inputs across sizes (`Bench.workload`, `Bench.in_place`, or
-`Bench.scenario`) and an optional `max_growth` ceiling
-|Medians for *retired instructions* (CPU instructions actually completed), wall
-time, and allocations; fitted growth shape; blamed functions and source lines
+|Does a fixed-width integer rule hold for every value at once?
+|xref:solve.adoc#declare-free-variables-and-a-claim[`Solve`] (and
+xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[audits])
+|Free integer variables and a logical claim
+|Vacuity/necessity status, DRUP certificate, paired fuzz check
 
-|Can any generated input blow past a cost ceiling, and where does a slow input spend its time?
-|xref:performance.adoc#performance-budgets[Budgets, cost search, and profiling] (`Target.with_budget`, `explore --maximize`, `cost`, `profile`)
-|Per-input instruction/allocation/stack budgets on a target, or saved inputs to
-profile
-|Budget-breaking witnesses you can minimize and retain; worst-case inputs; CPU
-and allocation profiles attributed to Roc functions and lines
+|How does cost grow with size, and which functions drive it?
+|xref:performance.adoc#measure-and-profile-performance[`Bench`]
+|Workloads/scenarios (`Bench.workload`, `in_place`, `scenario`), `max_growth`
+|CI/spread, `unwind_pct`, `sentinel_drift`, `machine_busy`
 
-|Do all of a sub-system's checks keep holding together over time?
-|xref:performance.adoc#inspect-a-suite-report[Suites],
+|Can any generated input break a cost ceiling, and where does it spend time?
+|xref:performance.adoc#performance-budgets[`Target.with_budget`, `--maximize`, `profile`]
+|Per-input budgets or saved witnesses to profile
+|Worst-case frontier, instruction/alloc/stack counts, source frames
+
+|Do all checks for a sub-system keep holding together in CI?
+|xref:suite-and-telemetry.adoc#inspect-a-suite-report[`Star.suite`],
 xref:campaigns.adoc#tune-a-run[campaigns], and
-xref:quality.adoc#add-fuzzing-to-ci[CI] (`Star.suite`, `suite`, `serve`)
-|Several targets combined in `Star.suite`, run bounds, and a CI job
-|One self-contained executable and one SQLite report (`results.sqlite`) holding
-proofs, model searches, fuzz evidence, profiles, and workloads for browser or
-SQL inspection
+xref:quality.adoc#run-validation-in-ci[CI]
+|Combined `Star.suite`, run bounds, CI workflow
+|`v_assurance_summary`, `v_repair_queue`, `trust_level`
 |===
 
-=== Where each tool stops
+== Oracles and seeds instead of golden tables
 
-Read a result alongside its assumptions and the inputs the check covered.
-For example, a proof about a queue can hold even when the implementation
-handles a full queue differently.
+Hardcoded input/output pairs (*golden test cases*) check only the exact cases
+you wrote down and grow brittle as code changes. Replace most of them with a
+*correctness oracle* written in ordinary Roc (round-trip, inverse, idempotence,
+invariant, differential, or robustness) paired with a few purposeful
+`Fuzz.example` seeds and retained `Fuzz.saved` witnesses. Keep `expect` tests
+for canonical examples and pinned regressions. See
+xref:target-design.adoc#seeds-and-generators[Seeds and generators instead of
+golden tables] for how generators, seeds, `valid`, and `decode_limits` work
+together.
 
-Fuzzing:: A clean run covers the accepted inputs your generator produced.
-Check the acceptance count and use goals to require cases such as a full
-queue. An unreached goal leaves the result `inconclusive`.
+== Evolve models fearlessly
 
-Explicit models:: Start with full-state keys and no reduction. An
-`Exhausted` search covers the reachable graph of the declared model.
-`Bounded` leaves work at a search limit. `Conditional` depends on a
-reduction assumption. `EveryStep` checks state rules on each transition
-the search visits. It cannot recover transitions lost by merging states.
-See xref:modelling.adoc#model-a-component-and-check-it[Model a component].
+Models and code are meant to change together across a feature's life:
 
-Symbolic models:: Induction checks a symbolic transition system. Compare
-its enabled events and successors with the concrete model using
-`Model.cross_check_explore`. A `Probed` result covers only the comparisons
-the checker could make. See
-xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Symbolic models].
+. *Start small.* Sketch a `Model` state machine, a `Solve` claim, or one
+  focused `Fuzz` oracle with two or three purposeful `Fuzz.example` seeds.
+. *Fill blind spots.* Add `with_goals` and `Star.mark!` so passing runs must
+  prove they hit important branches, plus trace rules or allocation assertions
+  where return values alone hide bugs.
+. *Check the spec itself.* Seed defects with `Model.check_mutants` or
+  `Fuzz.mutants_target`, audit solver premises with `Solve.audit_hypotheses`,
+  and compare symbolic rules with compiled code using
+  `Model.cross_check_explore` or `Solve.prove_and_check*`.
+. *Lock in regressions and scaling.* Retain failing or goal witnesses with
+  `TARGET retain` (`Fuzz.saved`), check recorded runs with `TARGET validate`,
+  add `Bench.workload` (`max_growth`) or `Target.with_budget` in the same
+  `Star.suite`, and archive `results.sqlite` in CI.
 
-Integer proofs:: A claim can hold because no input meets its premises.
-Check for `Vacuous` or `Incomplete` before relying on it. A DRUP certificate
-checks the solver's refutation of the encoded query. Use
-`Solve.prove_and_check` to compare the symbolic expression with compiled
-Roc on concrete inputs. See
-xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Check a specification].
+Every artifact feeds the next step without manual translation: `Solve`
+counterexamples become `expect` checks; `Model` breaking traces replay with
+`Model.replay`; model goal witnesses seed fuzz targets; and slow or failing
+fuzz witnesses go straight to `TARGET profile` and `TARGET retain`.
 
-Performance:: Measurements depend on input shape, size and machine.
-Build with `--debug` and omit `--fuzz` when attributing costs to functions
-and source lines.
+== Where each tool stops
 
-== Before, during, and after a feature
+Read every result alongside its assumptions and coverage bounds:
 
-Different tools in roc-star pay off at different stages of a feature's life:
+Fuzzing:: A clean run covers only accepted inputs from your generator. Check
+  acceptance counts and require key cases with goals; an unreached goal marks
+  the run `inconclusive`.
+Explicit models:: Start with full-state keys and no reduction. `Exhausted`
+  covers the reachable graph of the declared model; `Bounded` stops at a limit;
+  `Conditional` depends on a reduction assumption. `EveryStep` checks state
+  rules on transitions the search visits, not transitions lost when states
+  merge. See xref:modelling.adoc#model-a-component-and-check-it[Model a stateful component].
+Symbolic models:: Induction checks a symbolic transition system. Compare it to
+  the concrete model with `Model.cross_check_explore`; `Probed` covers only the
+  comparisons the checker could make. See
+  xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Deep states, liveness, and symbolic models].
+Integer proofs:: A claim can pass because no input meets its premises; check
+  for `Vacuous` or `Incomplete`. A DRUP certificate checks the solver's
+  refutation of the encoded query. Use `Solve.prove_and_check` to compare
+  symbolic expressions against compiled Roc. See
+  xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Specification quality].
+Recorded runs:: Covers only the runs that were recorded, and relies on honest
+  `trace_integrity` plus capturing every event the model reads. See
+  xref:traces.adoc#check-recorded-runs[Check recorded runs against a model].
+Performance:: Measurements depend on input shape, size, and host hardware.
+  Build with `--debug` and omit `--fuzz` when attributing costs to functions
+  and source lines.
 
-* *Before writing the full implementation:* Sketch a small `Model` state
-  machine to test a protocol, queue, or cache design for sequence bugs and
-  deadlocks before investing in production code. Or run `Solve` in an `expect`
-  to verify an arithmetic formula, bit trick, or bounds guard across every
-  possible `U32` or `U64` before wiring it into the rest of the module.
-* *During implementation:* Write a `Fuzz` target with a correctness oracle and
-  a few seeds to shake out edge cases as you code. Add `Star` goals and trace
-  rules to verify that your tests actually exercise tricky branches and
-  internal invariants. Measure hot operations with `Bench` and `profile` to see
-  which functions carry CPU instructions or allocation growth while the design
-  is still easy to change.
-* *After shipping:* Turn every discovered failure into a retained witness
-  (`Fuzz.saved`) or unit `expect` so it can never regress. Lock allocation
-  baselines so accidental regressions fail CI while improvements tighten the
-  ratchet. Guard critical workloads with `max_growth` ceilings and
-  `Target.with_budget` limits, and archive unified `Star.suite` SQLite reports
-  in CI as ongoing evidence.
-
-== Iterate and evolve a sub-system's tests
-
-You rarely know every invariant or performance pitfall of a sub-system on day
-one. Plan to grow a target alongside your understanding of the domain:
-
-. *Start small.* Write one focused correctness oracle (or a tiny `Model`) with
-  two or three purposeful `Fuzz.example` seeds.
-. *Fill blind spots.* As you inspect what the target reaches, add `Star` goals
-  so future runs must prove they still hit important branches, and add trace
-  rules or allocation assertions where the return value alone hides bugs.
-. *Bring in specialized tools where they earn their keep.* When you discover a
-  subtle overflow or bounds expression, extract it into a `Solve` proof. When
-  bugs show up only across multiple calls, promote the sub-system to a `Model`.
-. *Add performance checks in the same file.* Add a `Bench.workload` with a
-  `max_growth` ceiling or attach `Target.with_budget` to the fuzz target, then
-  combine everything in `Star.suite`. One executable now verifies correctness
-  and measures performance together.
-
-== How results feed one another
-
-Every tool produces concrete artifacts that the other tools can consume without
-manual translation:
-
-* A `Solve` counterexample is an ordinary Roc record you can pin directly in an
-  `expect`, and a fuzz target can check the same formula against compiled code.
-* A `Model` search produces a shortest breaking trace that replays with
-  `Model.replay`, and its goal witnesses become examples for the model's fuzz
-  target.
-* A fuzz failure, budget violation, or first goal witness is saved as exact
-  bytes that `TARGET retain` turns into a `Fuzz.saved` declaration in your
-  target's examples. Any slow or budget-breaking witness can also be handed
-  straight to `TARGET profile` to pinpoint the hot lines.
-* `Star.suite` runs proofs, models, fuzz targets, profiles, and benchmark
-  workloads in sequence and records all of their evidence in one SQLite report.
-
-.How results flow between tools
-[mermaid]
-....
-flowchart LR
-    Solve["Solve proof"] -->|"refuting values"| Expect["expect in roc test"]
-    Model["Model search (small world)"] -->|"breaking trace"| Expect
-    Model -->|"goal witness"| Seeds["Target seeds and examples"]
-    Seeds --> Fuzz["Fuzz campaign (large world)"]
-    Fuzz -->|"finding or goal witness"| Retain["TARGET retain"]
-    Retain -->|"Fuzz.saved"| Seeds
-    Fuzz -->|"budget failure or corpus"| Profile["TARGET profile"]
-    Bench["Bench workloads and max_growth"] --> Suite["Star.suite SQLite report"]
-    Solve --> Suite
-    Model --> Suite
-    Fuzz --> Suite
-    Profile --> Suite
-....
-
-[#typed-and-coverage-guided]
-== How typed, coverage-guided exploration works
-
-A *fuzz target* is a small Roc application that connects roc-star to one
-behavior in your code. It combines three pieces:
-
-* a *generator* that turns raw bytes into typed Roc values;
-* an *operation* that calls the sub-system under test; and
-* a *correctness oracle* (property) that decides whether the result is
-  acceptable.
-
-.Anatomy of a fuzz target
-[mermaid]
-....
-flowchart LR
-    Generator["Generator (What values to try)"] --> Target["Fuzz target"]
-    Operation["Operation (What code to run)"] --> Target
-    Oracle["Correctness oracle (What must hold)"] --> Target
-....
-
-*Typed* means your test receives ordinary Roc values (such as a `U64`, a `Str`,
-or a record `{ delimiter : Str, value : Str }`) instead of forcing every target
-to parse raw byte arrays itself. You choose the useful shapes and bounds, and
-purposeful `Fuzz.example` seeds start the search from concrete values you care
-about.
-
-*Coverage-guided* describes how roc-star decides which inputs to try next.
-When you compile with `roc build --fuzz`, the compiler instruments branches and
-comparisons in your code. As each input runs, the embedded engine observes
-which parts of the compiled program it reached. Whenever an input reaches
-behavior not seen before, the engine keeps it in a *corpus* (a folder of
-interesting inputs) and mutates those corpus entries to explore nearby paths.
-Because mutations build on earlier discoveries, coverage-guided search reaches
-deep branches far more reliably than an unguided random loop.
-
-.Coverage-guided search and witness workflow
-[mermaid]
-....
-flowchart LR
-    Seeds["Purposeful seeds and corpus"] --> Mutate["Mutate and generate typed value"]
-    Mutate --> Run["Run application operation"]
-    Run --> Check{"Oracle holds?"}
-    Check -->|"yes"| Observe{"New behavior reached?"}
-    Observe -->|"yes"| Keep["Add input to corpus"]
-    Keep --> Mutate
-    Observe -->|"no"| Mutate
-    Check -->|"no"| Save["Save failing witness"]
-    Save --> Inspect["Show, replay, and minimize"]
-    Inspect --> Retain["Fix bug and retain regression"]
-....
-
-Coverage here is search feedback, not a percentage metric or proof that all
-bugs are gone. Later runs reuse the saved corpus to pick up where earlier
-exploration left off.
-
-[cols="1,2,2",options="header"]
-|===
-|Approach |What it does well |What it leaves to you
-
-|Golden `expect` tests
-|Verify named cases and pin known regressions quickly and deterministically.
-|You must imagine and maintain every input/output pair yourself.
-
-|Ad-hoc random loop
-|Tries more inputs than a short list of examples.
-|You have to build generators, search feedback, repeatability, failure storage,
-and minimization yourself.
-
-|roc-star fuzz target
-|Uses seeds and coverage feedback to reach new code paths, keeps a corpus, and
-saves witnesses you can show, replay, minimize, and retain.
-|You still choose the sub-system, write a strong correctness oracle, and shape
-generators toward useful inputs.
-|===
-
-A target compiles with `roc` into a single self-contained executable, with no
-separate fuzzer, model checker, solver, or profiler to install. Normal usage
-works through roc-star's commands and Roc APIs; the embedded native engine is
-exposed only through the
-xref:internals.adoc#use-the-libfuzzer-interface[expert escape hatch].
-
-[#choose-a-good-first-target]
-== Choose a good first sub-system
-
-The best first slice is a fast, deterministic, in-memory operation with a clear
-correctness rule or a clear scaling expectation.
-
-[cols="2,2,2",options="header"]
-|===
-|Sub-system behavior |Natural check |Why it fits
-
-|Parser or decoder
-|Fuzz oracle: every input returns a value or an ordinary error without crashing
-or hanging.
-|Huge input space and clear acceptable outcomes.
-
-|Encoder and decoder pair
-|Fuzz oracle: decoding an encoded value returns the original value.
-|Strong round-trip rule with minimal setup.
-
-|Data structure or stateful service
-|`Fuzz` invariant or `Model` state machine comparing against a simple reference
-implementation.
-|Multi-step sequences expose subtle state bugs.
-
-|Canonicalization or normalization
-|Fuzz oracle: applying the operation twice equals applying it once.
-|Simple idempotence rule.
-
-|Two implementations of one rule
-|Differential oracle: fast implementation matches plain reference.
-|Each implementation acts as an oracle for the other.
-
-|Bounds guard, bit trick, or index math
-|`Solve` proof over fixed-width integer free variables.
-|Checks every possible integer value at once, including overflow boundaries.
-
-|Hot loop, scanner, or collection update
-|`Bench.workload` with `max_growth`, or `Target.with_budget` plus `profile`.
-|Catches accidental quadratic scaling or unexpected allocations early.
-|===
-
-A sub-system is a poor fit for fuzzing or micro-benchmarking when a single call
-performs slow network, filesystem, UI, or database I/O; depends on
-nondeterministic external state; has no practical time or memory bound; or
-deliberately terminates the process on invalid input. Keep those boundaries
-thin so the pure logic behind them can be sliced out and tested directly, and
-use integration or end-to-end tests for the I/O shell itself.
-
-roc-star currently supports Linux x86-64 with musl, Apple Silicon macOS 11
-or newer, and Windows x64. Continue with
-xref:getting-started.adoc#fuzz-your-first-function[Start with your first sub-system]
-to test a small Roc module, work through a real failure, and evolve the same
-file into a correctness-and-performance suite.
+roc-star currently supports Linux x86-64 with musl, Apple Silicon macOS 11 or
+newer, and Windows x64 (`x64mingw`) on Roc 0.1.0. Continue with
+xref:getting-started.adoc#validate-your-first-subsystem[Validate your first sub-system]
+to test a small Roc module, work through a real failure, and evolve the file
+into a suite.

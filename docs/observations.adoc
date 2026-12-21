@@ -32,7 +32,7 @@ with `Fuzz.target_with!`. A target created from a `Model` declares and marks
 its machine's goals automatically; see
 xref:modelling.adoc#read-goals-in-the-campaign-report[Read goals in the
 campaign report]. Goals, trace results, and allocation observations also appear
-in xref:performance.adoc#inspect-a-suite-report[suite reports].
+in xref:suite-and-telemetry.adoc#inspect-a-suite-report[suite reports].
 
 [#campaign-goals]
 == Declare campaign goals

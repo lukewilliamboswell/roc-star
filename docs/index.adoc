@@ -11,15 +11,15 @@
 :source-highlighter: rouge
 
 [.lead]
-roc-star is a correctness and performance toolbox for pure Roc code.
-Start with a rule such as
-“popping a stack after a push returns the item and the original stack.”
-A fuzz target tries to break the rule. A model can check it across a
-finite set of states. A benchmark shows how much the operations cost
-as the stack grows.
+roc-star brings continuous model validation and performance measurement to
+pure Roc code. Check abstract state machines and integer proofs in a small
+world, run compiled code against those same rules with fuzzing and benchmarks,
+and confront models with recorded runs. Combine every check in one
+`Star.suite` and inspect verdicts, validation depth, and failing witnesses in
+one `roc-star-db/2` SQLite report.
 
-Build with Roc 0.1.0. You can combine these checks in a `Star.suite` and
-inspect the results in one SQLite report.
+Build with Roc 0.1.0 on Linux x86-64 with musl, Apple Silicon macOS 11 or
+later, or Windows x64 (`x64mingw`).
 
 ifdef::backend-html5[]
 link:api/index.html[Browse the generated API reference] ·
@@ -29,45 +29,39 @@ endif::[]
 
 .How to use this manual
 ****
-New to roc-star:: Start with <<why-fuzz-a-roc-application>> to slice a codebase
-into pure sub-systems, move past hardcoded test tables, match each tool to the
-question in front of you, and learn where each tool stops.
-First walkthrough:: Follow <<fuzz-your-first-function>> to test a small Roc
-module with rules and seeds, fix a real failure, and grow it into a suite with a
-benchmark workload.
-Fuzz targets and observations:: Read <<design-effective-targets>> for properties,
-typed generators, seeds, `Star.suite` layout, and `--fuzz` vs. `--debug` builds;
-then read <<check-what-passing-does-not-show>> for goals, trace rules, and
+New to roc-star:: Start with <<continuous-model-validation>> for the three
+validation passes, validation depth signals, tool selection, and where each
+tool stops.
+First walkthrough:: Follow <<validate-your-first-subsystem>> to test a small
+Roc module with a required goal (`Star.mark!`), fix a real failure, and evolve
+it into a suite with a benchmark and SQLite query.
+Stateful models:: Read <<model-a-component-and-check-it>> for `Model.Machine`,
+small-world search, and fuzzing the same machine; continue with
+<<deep-states-liveness-and-symbolic-models>> for recovery, liveness,
+reductions, symbolic proofs, and concrete-versus-symbolic cross-checking.
+Recorded runs:: Read <<check-recorded-runs>> to validate SQLite recordings
+against a model (and check cost on the same rows), and
+<<observability-for-platform-authors>> for what a platform must record.
+Targets and observations:: Read <<design-effective-targets>> for oracles,
+typed generators, seeds, `valid`/`decode_limits`, and coverage-guided search;
+then <<check-what-passing-does-not-show>> for goals, trace rules, and
 allocation ratchets.
-Stateful code (fundamentals):: Read <<model-a-component-and-check-it>> to
-describe a component as a state machine, search every sequence in a small world,
-and fuzz the same machine over a larger one.
-Stateful code (deep models and proofs):: Continue with
-<<deep-states-liveness-and-symbolic-models>> for larger state spaces, recovery
-and liveness rules, mutation checks, partial-order reduction, and symbolic
-models cross-checked against concrete code.
-Recorded runs:: Read <<check-recorded-runs>> to check a recording of a host or
-an app against a model, and <<observability-for-platform-authors>> for what a
-platform must record to make that possible.
-Integer proofs (fundamentals):: Read <<prove-facts-about-integer-arithmetic>> to
-check a claim about fixed-width integers for every value at once, or get exact
-values that break it.
-Integer proofs (spec quality and chains):: Continue with
-<<spec-quality-proof-chains-and-steering>> for vacuity and premise checks, DRUP
-proof certificates, multi-stage `LemmaChain` proofs, concrete cross-checking,
-and solver steering.
-Performance and suite reports:: Read <<measure-and-profile-performance>> for
-`Bench` workloads, `max_growth` ceilings, `Target.with_budget`, worst-case cost
-search, and CPU/allocation profiling; follow <<inspect-a-suite-report>> for
-unified SQLite suite reports, `v_assurance_summary`, and the browser UI.
-Running campaigns:: Continue with <<run-and-maintain-fuzzing-campaigns>> for
-bounds, corpora, status output, failure diagnosis, and the command reference.
-CI maintainer:: Read <<add-fuzzing-to-ci>> for bounded GitHub Actions jobs,
-forced `--certify` suites, and fast triage from SQLite and `--agent` reports.
-How it works:: Read <<understand-roc-star-internals-and-advanced-features>> for
-the runtime model, generator dispatch, binary input format, and raw engine
-options.
-Release verifier:: Read <<release-bundle-provenance>>.
+Integer proofs:: Read <<prove-facts-about-integer-arithmetic>> for fixed-width
+integer proofs, then <<spec-quality-proof-chains-and-steering>> for vacuity
+and necessity audits, DRUP certificates, lemma chains, and solver steering.
+Performance:: Read <<measure-and-profile-performance>> for `Bench` workloads,
+`max_growth`, `Target.with_budget`, cost search, profiling, and `bench --agent`.
+Suites and telemetry:: Read <<suite-and-telemetry>> for `Star.suite` layout,
+`--fuzz` vs. `--debug` builds, <<inspect-a-suite-report>>,
+`roc-star-db/2` SQLite views, `serve`, and `--agent` / `TARGET report`.
+Campaigns and CLI:: Continue with <<run-and-maintain-fuzzing-campaigns>> for
+bounds, corpora, unstable failures, and the command reference.
+CI maintainer:: Read <<run-validation-in-ci>> for GitHub Actions jobs,
+`--certify`, SQLite CI gates, and coverage limits.
+Internals and provenance:: Read
+<<understand-roc-star-internals-and-advanced-features>> for the runtime model
+and raw libFuzzer options, and <<release-bundle-provenance>> for release
+verification.
 Platform contributor:: Read <<contributing-to-roc-star>> for toolchains,
 validation, packaging, and release behavior.
 ****
@@ -75,10 +69,6 @@ validation, packaging, and release behavior.
 include::overview.adoc[leveloffset=+1]
 
 include::getting-started.adoc[leveloffset=+1]
-
-include::target-design.adoc[leveloffset=+1]
-
-include::observations.adoc[leveloffset=+1]
 
 include::modelling.adoc[leveloffset=+1]
 
@@ -88,11 +78,17 @@ include::traces.adoc[leveloffset=+1]
 
 include::platform-observability.adoc[leveloffset=+1]
 
+include::target-design.adoc[leveloffset=+1]
+
+include::observations.adoc[leveloffset=+1]
+
 include::solve.adoc[leveloffset=+1]
 
 include::solve-advanced.adoc[leveloffset=+1]
 
 include::performance.adoc[leveloffset=+1]
+
+include::suite-and-telemetry.adoc[leveloffset=+1]
 
 include::campaigns.adoc[leveloffset=+1]
 

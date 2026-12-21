@@ -381,20 +381,15 @@ wrap_checks = Solve.group(
 target = Star.suite([midpoint_proof, wrap_checks])
 ----
 
-Build the suite, run its `Solve` targets into SQLite, and open the browser
-report:
+Run the suite's `Solve` targets into SQLite (see
+xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report]
+for DRUP certification status, premise checks, and SQLite views):
 
 [source,sh]
 ----
 ./arith-suite suite --only=solve --db=solve.sqlite
 ./arith-suite serve solve.sqlite
 ----
-
-Suite proof targets use `certify: Auto`. The report records whether the
-checker verified a DRUP certificate and how many proof steps it checked.
-A formula can pass while the premise check remains incomplete. With the
-default `vacuity: Check`, inspect `Incomplete` results for paths the
-checker could not cover.
 
 To audit premises and minimal UNSAT cores, control DRUP certification, bind
 symbolic proofs to compiled Roc code, split large proofs into checked lemma

@@ -55,8 +55,10 @@ question:
   value (bounds, wrap-around, bit manipulation) rather than sampled search.
 
 You can combine all of these, along with performance benchmarks, for the same
-sub-system in one executable using xref:target-design.adoc#combine-tools-with-suite[`Star.suite`].
+sub-system in one executable using
+xref:suite-and-telemetry.adoc#combine-tools-with-suite[`Star.suite`].
 
+[#seeds-and-generators]
 == Seeds and generators instead of golden tables
 
 A small handful of purposeful `Fuzz.example` *seeds* starts coverage-guided
@@ -244,6 +246,15 @@ An invalid input is not automatically a bug. Distinguish three outcomes clearly:
   saving, replaying, and minimizing. Never use `crash` or `expect` to discard
   out-of-scope inputs.
 
+Two helpers check property and witness strength across edits:
+
+`Fuzz.mutants_target`:: Runs seeded property mutants in isolated subprocesses
+  after confirming the baseline passes, reporting killed versus survived mutants
+  in both `--agent` output and the SQLite report.
+`Fuzz.saved` (`shown_sha256`):: Accepts an optional `shown_sha256` printed by
+  `retain`. `check` compares it against the freshly rendered witness to detect
+  silent codec or generator drift.
+
 Treat your first target as a starting point and iterate as you learn from its
 reports. Watch the report's `attempted`, `accepted`, and `rejected` counts: if
 most inputs are rejected, tighten the generator so it constructs valid values
@@ -252,194 +263,55 @@ purposeful `Fuzz.example` seed or declare
 xref:observations.adoc#campaign-goals[campaign goals] to confirm exploration
 reaches it.
 
-[#combine-tools-with-suite]
-== Combine tools for a sub-system with `Star.suite`
+[#typed-and-coverage-guided]
+== How typed, coverage-guided exploration works
 
-A single sub-system rarely has only one kind of question. You might verify its
-encoding with a `Fuzz` property, exhaustively search its state transitions with
-`Model.explore_target`, prove its index arithmetic with `Solve.prove_target`,
-and track its scaling cost with `Bench.workload` and `Bench.scenario`.
+A fuzz target connects three pieces: a *generator* turning raw bytes into typed
+Roc values, an *operation* calling the sub-system under test, and a
+*correctness oracle* deciding whether the result holds.
 
-Pass any mix of `Target` values to `Star.suite` to compile shared library code
-once into a single executable while keeping every target independent. Do not
-cram unrelated assertions into one property or add a manual selector byte to
-its input:
+[mermaid]
+....
+flowchart LR
+    Generator["Generator (What values to try)"] --> Target["Fuzz target"]
+    Operation["Operation (What code to run)"] --> Target
+    Oracle["Correctness oracle (What must hold)"] --> Target
+....
 
-[source,roc]
-----
-target = Star.suite([
-    json_roundtrip,
-    json_limits,
-    state_search,
-    offset_proof,
-    encode_and_parse_bench,
-    config_scenario,
-])
-----
+*Typed* means your test receives ordinary Roc values (such as a `U64`, a `Str`,
+or a record) instead of parsing raw byte arrays manually. *Coverage-guided*
+means `roc build --fuzz` instruments branches and comparisons so the embedded
+engine retains inputs reaching new behavior in a *corpus* and mutates them to
+explore nearby paths.
 
-Members may use different input types, generators, and target kinds. Names must
-be nonempty and unique across the suite; nested suites flatten into one
-inventory. Select an individual target at runtime, or list what the executable
-contains:
+[mermaid]
+....
+flowchart LR
+    Seeds["Purposeful seeds and corpus"] --> Mutate["Mutate and generate typed value"]
+    Mutate --> Run["Run application operation"]
+    Run --> Check{"Oracle holds?"}
+    Check -->|"yes"| Observe{"New behavior reached?"}
+    Observe -->|"yes"| Keep["Add input to corpus"]
+    Keep --> Mutate
+    Observe -->|"no"| Mutate
+    Check -->|"no"| Save["Save failing witness"]
+    Save --> Inspect["Show, replay, and minimize"]
+    Inspect --> Retain["Fix bug and retain regression"]
+....
 
-[source,sh]
-----
-roc build --fuzz formats.roc --output=formats
-./formats --list-targets
-./formats --target=json-roundtrip check
-./formats --target=json-limits explore .roc-star/corpus/json-limits --time=60
-----
+Coverage here is search feedback, not a percentage metric or proof that all
+bugs are gone. Golden `expect` tests verify named cases; ad-hoc random loops
+force you to build generators, storage, and shrinking yourself; a roc-star fuzz
+target pairs seeds with coverage feedback and saves witnesses you can show,
+replay, minimize, and retain. Normal usage works through roc-star's commands
+and Roc APIs; the native engine is exposed only through the
+xref:internals.adoc#use-the-libfuzzer-interface[expert escape hatch].
 
-To run *every* member of a suite in sequence (correctness checks, model
-searches, proofs, and benchmarks) and browse the combined evidence, see
-xref:performance.adoc#inspect-a-suite-report[running a suite and opening its
-SQLite report].
-
-[#organize-and-name-suites]
-=== Organize and name suites
-
-Prefer grouping related targets into a single `Star.suite` rather than creating
-a separate application file for each property, model, proof, or benchmark:
-
-* *One compilation per sub-system.* Shared application modules compile once, so
-  adding a new property, proof, or workload to an existing suite is cheap.
-* *One unified report.* `TARGET suite` runs every discipline in sequence into
-  one SQLite file, and paired targets (such as a `Model.explore_target` linked
-  to its `Model.walk_target` via `paired_target_name`) connect automatically in
-  the report.
-* *Compose across modules with nested suites.* Give each module or domain area
-  its own `targets : List(Target)` or nested `Star.suite(...)`, then combine
-  them in one top-level `main.roc`. Nested suites flatten into one inventory,
-  keeping target definitions close to the modules they test without multiplying
-  executables.
-
-Split into a separate suite application only when two sub-systems are
-independent, carry very different build times or dependencies, or are owned by
-different teams.
-
-A practical repository layout keeps quality suites separate from the shipped
-application:
-
-[source,text]
-----
-src/                         # Shipped application (no roc-star dependency)
-quality/
-  main.roc                   # Top-level Star.suite (or one folder per sub-system)
-  Parser.roc                 # Targets for the parser slice
-  Queue.roc                  # Model + Bench targets for the queue slice
-  regressions/               # Version-controlled Fuzz.saved witnesses from `retain`
-  parser-roundtrip_baseline.json
-.roc-star/                   # Gitignored working corpora, reports, and worst-case caches
-----
-
-For a multi-file suite, give it its own directory with `main.roc` as the
-application root so editor tooling discovers the project naturally.
-
-Clear, stable names make `--target=NAME`, baseline files, and suite reports
-easy to read:
-
-* *Target names:* must be nonempty and unique across the flattened suite.
-  Prefer short, lowercase kebab-case names prefixed by sub-system when a suite
-  covers several modules (such as `parser-roundtrip`, `parser-limits`,
-  `queue-search`, `queue-walk`, `queue-drain-bench`). Keep target names stable
-  once you commit allocation baselines or maintain persistent corpora, because
-  the default baseline file is `<target-name>_baseline.json` and `--target`
-  matches the declared name.
-* *Seed and example names (`Fuzz.example`, `Fuzz.saved`):* name them for the
-  domain corner or regression they represent (`empty-input`, `unicode-delimiter`,
-  `issue-42-overflow`), not `case-1` or `case-2`, so baseline diffs and failure
-  summaries explain themselves.
-* *Goal and region names (`with_goals`, `Star.mark!`, `Star.measure!`):* use
-  short phrases describing the behavior or stage (`"parsed a document"`,
-  `"refused invalid utf8"`, `"decode"`). Goal names are capped at 128 bytes.
-* *Workload and scenario names (`Bench`):* describe the operation and shape
-  (`"steady state"`, `"parse 500-number document"`) so growth findings read
-  like plain sentences.
-
-[#choose-a-build-mode]
-=== Choose `--fuzz`, `--debug`, or both
-
-`roc build` compiles with LLVM optimization (`--opt=speed`) by default. The two
-flags you choose between for roc-star executables are `--fuzz` (which adds
-coverage counters, comparison-tracing hooks, and stack-depth tracking) and
-`--debug` (which embeds DWARF symbol and source-line information without
-changing how the code runs):
-
-[cols="2,2,3,3",options="header"]
-|===
-|Build command |What it includes |Use it for |Trade-off
-
-|`roc build --fuzz`
-|Coverage counters, comparison tracing, stack-depth tracking
-|Coverage-guided exploration (`run`, `explore`), cost-guided search
-(`explore --maximize`), `MaxStackBytes` budgets, and `--shrink-findings`
-|Comparison hooks inflate CPU time and retired instructions several-fold;
-without `--debug`, `profile` and `bench` show raw addresses instead of Roc
-functions and source lines
-
-|`roc build --debug`
-|DWARF function names, inlined frames, and source lines (no coverage hooks)
-|Undistorted `bench` and `profile` measurements with source attribution; also
-runs `Solve`, `Model.explore_target`, `check`, `accept`, `replay`, and
-`measure`
-|No coverage-guided exploration (`suite` checks declared examples and baselines
-only and flags the `fuzz` stage with a caveat) and no `stack_bytes` /
-`MaxStackBytes` tracking
-
-|`roc build --fuzz --debug`
-|Both coverage instrumentation and DWARF debug info
-|Fuzz exploration plus readable coverage views in `profile` (showing which Roc
-functions and lines examples or a corpus reached, and `stack_bytes`), or
-running `suite --only=solve,model,fuzz,profile` for coverage inspection
-|Still carries `--fuzz` instrumentation overhead; do not trust `bench` or raw
-CPU shares from this build
-
-|`roc build --opt=dev`
-|Fast dev backend (no `--fuzz`)
-|Quick local compile loop for `check`, `replay`, and `measure` while iterating
-on target wiring
-|No coverage-guided exploration and slower execution than `--opt=speed`; do not
-compare allocations or timings across different build modes
-|===
-
-For a mixed `Star.suite` that contains both `Fuzz` properties and `Bench`
-workloads, build the same entry point twice (once with `--fuzz --debug` or
-`--fuzz` for exploration, and once with `--debug` for undistorted performance
-measurements), writing to distinct output paths:
-
-[source,sh]
-----
-# 1. Correctness proofs, model search, and coverage-guided fuzz exploration
-roc build --fuzz --debug quality/main.roc --output=quality-fuzz
-./quality-fuzz suite --only=solve,model,fuzz --time=60 --db=verify.sqlite
-
-# 2. Undistorted profiling and benchmark growth checks with full source lines
-roc build --debug quality/main.roc --output=quality-bench
-./quality-bench suite --only=profile,bench --db=perf.sqlite
-----
-
-If you only need a fast single-pass check of proofs, model searches, declared
-examples, allocation baselines, and accurate benchmarks (without fuzz
-exploration), a single `roc build --debug` and `./quality-bench suite` covers
-all of them. Pure `Model.check` and `Solve.prove` `expect` tests need no
-`roc build` at all: run `roc test` (or `roc test --opt=speed` for heavier
-proofs and searches).
-
-Keep the compiler version and build mode consistent whenever you compare
-allocation baselines or benchmark numbers. Single-target executables need no
-`--target` selector.
-
-The repository includes runnable suite examples:
-`examples/multipleTargets/main.roc` groups collection and text fuzz properties
-from separate modules; `examples/numberFormats.roc` groups signed and unsigned
-decimal round trips; and `examples/bench/jsonBench.roc` pairs a fuzz property
-with `Bench.workload` and `Bench.scenario` targets in the same suite.
-
-Each property in a suite keeps its own declared examples, corpus encoding,
-allocation baseline, and report identity. `--target=NAME` propagates across
-supervised workers, `replay`, `minimize`, and `raw` libFuzzer mode. Keep
-separate corpus directories for properties whose inputs have different types or
-meanings.
+To combine targets into one executable, organize `quality/` directories, choose
+`--fuzz` versus `--debug` builds, and inspect SQLite reports, see
+xref:suite-and-telemetry.adoc#combine-tools-with-suite[Combine tools with `Star.suite`],
+xref:suite-and-telemetry.adoc#organize-and-name-suites[Organize and name suites],
+and xref:suite-and-telemetry.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both].
 
 == Keep saved inputs meaningful
 
