@@ -876,7 +876,7 @@
     },
     {
       "name": "queueModel",
-      "path": "examples/queueModel.roc",
+      "path": "examples/queue/main.roc",
       "seed_hex": "00010000020202",
       "libfuzzer_seed": 2246,
       "expected_failure": false,
@@ -935,6 +935,15 @@
       "libfuzzer_seed": 2259,
       "expected_failure": false,
       "skip_seed": false,
+      "skip_fuzz": true
+    },
+    {
+      "name": "quintTrace",
+      "path": "examples/quintTrace/main.roc",
+      "seed_hex": "",
+      "libfuzzer_seed": 2261,
+      "expected_failure": false,
+      "skip_seed": true,
       "skip_fuzz": true
     },
     {

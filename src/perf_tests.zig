@@ -4,6 +4,7 @@ test {
     _ = @import("perf/bench_stats.zig");
     _ = @import("perf/counters.zig");
     _ = @import("perf/report.zig");
+    _ = @import("perf/search.zig");
     _ = @import("perf/suite_serve.zig");
     _ = @import("report_db.zig");
     _ = @import("suite_ingest.zig");

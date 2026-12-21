@@ -1,0 +1,10 @@
+{
+  "#meta": { "source": "quint-run", "spec": "counter.qnt" },
+  "vars": ["balance", "seen", "limits", "cursor"],
+  "loop": 1,
+  "states": [
+    { "#meta": { "index": 0 }, "balance": { "#bigint": "9007199254740993" }, "seen": { "#set": [{ "#bigint": "1" }] }, "limits": { "#map": [["max", { "#bigint": "9007199254740995" }]] }, "cursor": { "#tup": [{ "#bigint": "0" }, "ok"] } },
+    { "#meta": { "index": 1 }, "balance": { "#bigint": "9007199254740994" }, "seen": { "#set": [{ "#bigint": "1" }, { "#bigint": "2" }] }, "limits": { "#map": [["max", { "#bigint": "9007199254740995" }]] }, "cursor": { "#tup": [{ "#bigint": "1" }, "ok"] } },
+    { "#meta": { "index": 2 }, "balance": { "#bigint": "9007199254740995" }, "seen": { "#set": [{ "#bigint": "1" }, { "#bigint": "2" }, { "#bigint": "3" }] }, "limits": { "#map": [["max", { "#bigint": "9007199254740995" }]] }, "cursor": { "#tup": [{ "#bigint": "2" }, "cap"] } }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "vars": ["balance"],
+  "loop": 5,
+  "states": [
+    { "balance": { "#bigint": "1" } }
+  ]
+}

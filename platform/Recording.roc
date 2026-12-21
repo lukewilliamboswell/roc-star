@@ -403,6 +403,31 @@ Recording := [].{
 		}
 		$lines
 	}
+
+	## Parse an ADR-015 `#bigint` decimal string (`^-?[0-9]+$`) into `I128`
+	## with zero floating-point conversion.
+	parse_itf_bigint : Str -> Try(I128, [InvalidBigInt, OutOfRange])
+	parse_itf_bigint = |text| {
+		if !is_signed_decimal(text) {
+			return Err(InvalidBigInt)
+		}
+		I128.from_str(text).map_err(|_| OutOfRange)
+	}
+
+	## Parse an ADR-015 `#bigint` decimal string (`^[0-9]+$`) into `U64`
+	## with zero floating-point conversion.
+	parse_itf_bigint_u64 : Str -> Try(U64, [InvalidBigInt, OutOfRange])
+	parse_itf_bigint_u64 = |text| {
+		if !is_unsigned_decimal(text) {
+			return Err(InvalidBigInt)
+		}
+		U64.from_str(text).map_err(|_| OutOfRange)
+	}
+
+	## Validate and convert a Quint ADR-015 `.itf.json` trace into canonical
+	## sorted-key `Recording` JSONL bytes matching `src/trace_validate.zig`.
+	from_itf : Str -> Try(List(U8), Str)
+	from_itf = |text| convert_itf(text)
 }
 
 quote : U8
@@ -769,3 +794,833 @@ expect columns("{\"seq\":1,\"op\":\"a,b\",\"data\":[1,2],\"none\":null}".to_utf8
 expect cells("{\"seq\": 1, \"op\": \"up\"}".to_utf8()) == "seq: INTEGER 1, op: TEXT \"up\""
 expect repeated(["a", "b", "a"]) == Ok("a")
 expect repeated(["a", "b"]) == Err(None)
+
+# ---------------------------------------------------------------------------
+# ADR-015 Quint `.itf.json` ingestion and FIPS 180-4 SHA-256
+
+max_itf_bytes : U64
+max_itf_bytes = 32 * 1024 * 1024
+
+max_itf_vars : U64
+max_itf_vars = 256
+
+is_ascii_digit : U8 -> Bool
+is_ascii_digit = |b| b >= '0' and b <= '9'
+
+is_unsigned_decimal : Str -> Bool
+is_unsigned_decimal = |text| {
+	bytes = text.to_utf8()
+	if bytes.is_empty() {
+		return Bool.False
+	}
+	bytes.all(is_ascii_digit)
+}
+
+is_signed_decimal : Str -> Bool
+is_signed_decimal = |text| {
+	bytes = text.to_utf8()
+	if bytes.is_empty() {
+		return Bool.False
+	}
+	if bytes.get(0) == Ok('-') {
+		rest = bytes.drop_first(1)
+		!rest.is_empty() and rest.all(is_ascii_digit)
+	} else {
+		bytes.all(is_ascii_digit)
+	}
+}
+
+reserved_itf_meta_key : Str -> Bool
+reserved_itf_meta_key = |key|
+	key == "driver"
+		or key == "payload_encoding"
+		or key == "payloads"
+		or key == "itf_format"
+		or key == "itf_loop"
+		or key == "itf_vars"
+		or key == "source_sha256"
+
+utf8_less_than : Str, Str -> Bool
+utf8_less_than = |a, b| {
+	ab = a.to_utf8()
+	bb = b.to_utf8()
+	limit = U64.min(ab.len(), bb.len())
+	var $i = 0.U64
+	while $i < limit {
+		xa = ab.get($i) ?? 0
+		xb = bb.get($i) ?? 0
+		if xa != xb {
+			return xa < xb
+		}
+		$i = $i + 1
+	}
+	ab.len() < bb.len()
+}
+
+sort_pairs : List((Str, Str)) -> List((Str, Str))
+sort_pairs = |pairs| {
+	var $out = List.with_capacity(pairs.len())
+	for pair in pairs {
+		var $inserted = Bool.False
+		var $next = List.with_capacity($out.len() + 1)
+		for existing in $out {
+			if !$inserted and utf8_less_than(pair.0, existing.0) {
+				$next = $next.append(pair)
+				$inserted = Bool.True
+			}
+			$next = $next.append(existing)
+		}
+		if !$inserted {
+			$next = $next.append(pair)
+		}
+		$out = $next
+	}
+	$out
+}
+
+json_escape_str : Str -> Str
+json_escape_str = |text| {
+	digits = "0123456789abcdef".to_utf8()
+	var $out = [quote]
+	for byte in text.to_utf8() {
+		if byte == quote {
+			$out = $out.append(backslash).append(quote)
+		} else if byte == backslash {
+			$out = $out.append(backslash).append(backslash)
+		} else if byte == 8 {
+			$out = $out.append(backslash).append('b')
+		} else if byte == 12 {
+			$out = $out.append(backslash).append('f')
+		} else if byte == '\n' {
+			$out = $out.append(backslash).append('n')
+		} else if byte == '\r' {
+			$out = $out.append(backslash).append('r')
+		} else if byte == '\t' {
+			$out = $out.append(backslash).append('t')
+		} else if byte < 32 {
+			hi = digits.get((byte // 16).to_u64()) ?? '0'
+			lo = digits.get((byte % 16).to_u64()) ?? '0'
+			$out = $out.append(backslash).append('u').append('0').append('0').append(hi).append(lo)
+		} else {
+			$out = $out.append(byte)
+		}
+	}
+	Str.from_utf8_lossy($out.append(quote))
+}
+
+json_object_from_pairs : List((Str, Str)) -> Str
+json_object_from_pairs = |pairs| {
+	sorted = sort_pairs(pairs)
+	entries_str = sorted.map(|(k, v)| "${json_escape_str(k)}:${v}")
+	"{${Str.join_with(entries_str, ",")}}"
+}
+
+expect_byte : List(U8), U64, U8 -> Try(U64, Str)
+expect_byte = |bytes, at, want| {
+	found = after_spaces(bytes, at)
+	if found.byte == want {
+		Ok(found.at + 1)
+	} else {
+		Err("expected '${Str.from_utf8_lossy([want])}' in ITF JSON")
+	}
+}
+
+parse_json_str : List(U8), U64 -> Try((Str, U64), Str)
+parse_json_str = |bytes, at| {
+	first = after_spaces(bytes, at)
+	if first.byte != quote {
+		return Err("expected JSON string in ITF document")
+	}
+	end = text_end(bytes, first.at).map_err(|_| "unterminated JSON string in ITF document")?
+	value = text_of(bytes, first.at, end).map_err(|_| "invalid JSON string or UTF-8 escape in ITF document")?
+	Ok((value, end))
+}
+
+scan_json_number : List(U8), U64 -> Try({ raw : Str, is_float : Bool, end : U64 }, Str)
+scan_json_number = |bytes, at| {
+	start = after_spaces(bytes, at).at
+	var $i = start
+	if bytes.get($i) == Ok('-') {
+		$i = $i + 1
+	}
+	int_start = $i
+	while $i < bytes.len() and is_ascii_digit(bytes.get($i) ?? 0) {
+		$i = $i + 1
+	}
+	if $i == int_start {
+		return Err("invalid JSON number in ITF document")
+	}
+	if $i - int_start > 1 and bytes.get(int_start) == Ok('0') {
+		return Err("invalid JSON number with leading zero in ITF document")
+	}
+	var $is_float = Bool.False
+	if bytes.get($i) == Ok('.') {
+		$is_float = Bool.True
+		$i = $i + 1
+		frac_start = $i
+		while $i < bytes.len() and is_ascii_digit(bytes.get($i) ?? 0) {
+			$i = $i + 1
+		}
+		if $i == frac_start {
+			return Err("invalid JSON fraction in ITF document")
+		}
+	}
+	b_exp = bytes.get($i) ?? 0
+	if b_exp == 'e' or b_exp == 'E' {
+		$is_float = Bool.True
+		$i = $i + 1
+		b_sign = bytes.get($i) ?? 0
+		if b_sign == '+' or b_sign == '-' {
+			$i = $i + 1
+		}
+		exp_start = $i
+		while $i < bytes.len() and is_ascii_digit(bytes.get($i) ?? 0) {
+			$i = $i + 1
+		}
+		if $i == exp_start {
+			return Err("invalid JSON exponent in ITF document")
+		}
+	}
+	raw = Str.from_utf8(bytes.sublist({ start, len: $i - start })).map_err(|_| "invalid UTF-8 in JSON number")?
+	Ok({ raw, is_float: $is_float, end: $i })
+}
+
+## Validate and canonicalize generic JSON (used for `#meta` values and ignored top-level fields).
+parse_generic_json : List(U8), U64 -> Try((Str, U64), Str)
+parse_generic_json = |bytes, at| {
+	first = after_spaces(bytes, at)
+	if first.byte == quote {
+		(s, end) = parse_json_str(bytes, first.at)?
+		Ok((json_escape_str(s), end))
+	} else if first.byte == '-' or is_ascii_digit(first.byte) {
+		num = scan_json_number(bytes, first.at)?
+		Ok((num.raw, num.end))
+	} else if word_at(bytes, first.at, "true") {
+		Ok(("true", first.at + 4))
+	} else if word_at(bytes, first.at, "false") {
+		Ok(("false", first.at + 5))
+	} else if word_at(bytes, first.at, "null") {
+		Ok(("null", first.at + 4))
+	} else if first.byte == '[' {
+		var $at = first.at + 1
+		var $items = []
+		if after_spaces(bytes, $at).byte == ']' {
+			return Ok(("[]", after_spaces(bytes, $at).at + 1))
+		}
+		while Bool.True {
+			(item, next) = parse_generic_json(bytes, $at)?
+			$items = $items.append(item)
+			sep = after_spaces(bytes, next)
+			if sep.byte == ',' {
+				$at = sep.at + 1
+			} else if sep.byte == ']' {
+				return Ok(("[${Str.join_with($items, ",")}]", sep.at + 1))
+			} else {
+				return Err("expected ',' or ']' in JSON array")
+			}
+		}
+	} else if first.byte == '{' {
+		var $at = first.at + 1
+		var $pairs = []
+		var $seen = []
+		if after_spaces(bytes, $at).byte == '}' {
+			return Ok(("{}", after_spaces(bytes, $at).at + 1))
+		}
+		while Bool.True {
+			(key, after_key) = parse_json_str(bytes, $at)?
+			if $seen.contains(key) {
+				return Err("duplicate object key \"${key}\" in ITF document")
+			}
+			$seen = $seen.append(key)
+			after_colon = expect_byte(bytes, after_key, ':')?
+			(val, next) = parse_generic_json(bytes, after_colon)?
+			$pairs = $pairs.append((key, val))
+			sep = after_spaces(bytes, next)
+			if sep.byte == ',' {
+				$at = sep.at + 1
+			} else if sep.byte == '}' {
+				return Ok((json_object_from_pairs($pairs), sep.at + 1))
+			} else {
+				return Err("expected ',' or '}' in JSON object")
+			}
+		}
+	} else {
+		Err("unexpected token in JSON value")
+	}
+}
+
+parse_itf_array : List(U8), U64 -> Try((List(Str), U64), Str)
+parse_itf_array = |bytes, at| {
+	start = expect_byte(bytes, at, '[')?
+	var $at = start
+	var $items = []
+	if after_spaces(bytes, $at).byte == ']' {
+		return Ok(([], after_spaces(bytes, $at).at + 1))
+	}
+	while Bool.True {
+		(item, next) = parse_itf_value(bytes, $at)?
+		$items = $items.append(item)
+		sep = after_spaces(bytes, next)
+		if sep.byte == ',' {
+			$at = sep.at + 1
+		} else if sep.byte == ']' {
+			return Ok(($items, sep.at + 1))
+		} else {
+			return Err("expected ',' or ']' in ITF array")
+		}
+	}
+}
+
+parse_itf_map_entries : List(U8), U64 -> Try((List(Str), U64), Str)
+parse_itf_map_entries = |bytes, at| {
+	start = expect_byte(bytes, at, '[')?
+	var $at = start
+	var $entries = []
+	if after_spaces(bytes, $at).byte == ']' {
+		return Ok(([], after_spaces(bytes, $at).at + 1))
+	}
+	while Bool.True {
+		pair_start = expect_byte(bytes, $at, '[')?
+		(k, after_k) = parse_itf_value(bytes, pair_start)?
+		after_comma = expect_byte(bytes, after_k, ',')?
+		(v, after_v) = parse_itf_value(bytes, after_comma)?
+		pair_end = expect_byte(bytes, after_v, ']')?
+		$entries = $entries.append("[${k},${v}]")
+		sep = after_spaces(bytes, pair_end)
+		if sep.byte == ',' {
+			$at = sep.at + 1
+		} else if sep.byte == ']' {
+			return Ok(($entries, sep.at + 1))
+		} else {
+			return Err("expected ',' or ']' in ITF #map")
+		}
+	}
+}
+
+parse_itf_value : List(U8), U64 -> Try((Str, U64), Str)
+parse_itf_value = |bytes, at| {
+	first = after_spaces(bytes, at)
+	if first.byte == quote {
+		(s, end) = parse_json_str(bytes, first.at)?
+		Ok((json_escape_str(s), end))
+	} else if first.byte == '-' or is_ascii_digit(first.byte) {
+		num = scan_json_number(bytes, first.at)?
+		if num.is_float {
+			Err("ITF float rejected: ${num.raw}")
+		} else {
+			Err("ITF bare integer rejected: ${num.raw}; encode integers as {\"#bigint\":\"...\"}")
+		}
+	} else if word_at(bytes, first.at, "true") {
+		Ok(("true", first.at + 4))
+	} else if word_at(bytes, first.at, "false") {
+		Ok(("false", first.at + 5))
+	} else if word_at(bytes, first.at, "null") {
+		Ok(("null", first.at + 4))
+	} else if first.byte == '[' {
+		(items, end) = parse_itf_array(bytes, first.at)?
+		Ok(("[${Str.join_with(items, ",")}]", end))
+	} else if first.byte == '{' {
+		var $at = first.at + 1
+		if after_spaces(bytes, $at).byte == '}' {
+			return Ok(("{}", after_spaces(bytes, $at).at + 1))
+		}
+		(first_key, after_first_key) = parse_json_str(bytes, $at)?
+		if first_key.starts_with("#") {
+			after_colon = expect_byte(bytes, after_first_key, ':')?
+			(encoded, after_val) = if first_key == "#bigint" {
+				(s, end) = parse_json_str(bytes, after_colon)?
+				if !is_signed_decimal(s) {
+					return Err("invalid ITF #bigint value: ${s}")
+				}
+				("{\"#bigint\":${json_escape_str(s)}}", end)
+			} else if first_key == "#set" or first_key == "#tup" {
+				(items, end) = parse_itf_array(bytes, after_colon)?
+				("{\"${first_key}\":[${Str.join_with(items, ",")}]}", end)
+			} else if first_key == "#map" {
+				(entries_list, end) = parse_itf_map_entries(bytes, after_colon)?
+				("{\"#map\":[${Str.join_with(entries_list, ",")}]}", end)
+			} else {
+				return Err("unknown ITF tag: ${first_key}")
+			}
+			close = after_spaces(bytes, after_val)
+			if close.byte != '}' {
+				return Err("ITF tagged object \"${first_key}\" must have exactly one key")
+			}
+			return Ok((encoded, close.at + 1))
+		}
+		after_first_colon = expect_byte(bytes, after_first_key, ':')?
+		(first_val, after_first_val) = parse_itf_value(bytes, after_first_colon)?
+		var $pairs = [(first_key, first_val)]
+		var $seen = [first_key]
+		$at = after_first_val
+		while Bool.True {
+			sep = after_spaces(bytes, $at)
+			if sep.byte == '}' {
+				return Ok((json_object_from_pairs($pairs), sep.at + 1))
+			} else if sep.byte == ',' {
+				(key, after_key) = parse_json_str(bytes, sep.at + 1)?
+				if key.starts_with("#") {
+					return Err("ITF tagged key \"${key}\" cannot appear with other keys")
+				}
+				if $seen.contains(key) {
+					return Err("duplicate object key \"${key}\" in ITF record")
+				}
+				$seen = $seen.append(key)
+				after_colon = expect_byte(bytes, after_key, ':')?
+				(val, next) = parse_itf_value(bytes, after_colon)?
+				$pairs = $pairs.append((key, val))
+				$at = next
+			} else {
+				return Err("expected ',' or '}' in ITF record")
+			}
+		}
+	} else {
+		Err("unexpected token in ITF value")
+	}
+}
+
+parse_itf_vars : List(U8), U64 -> Try((List(Str), U64), Str)
+parse_itf_vars = |bytes, at| {
+	start = expect_byte(bytes, at, '[')?
+	var $at = start
+	var $vars = []
+	if after_spaces(bytes, $at).byte == ']' {
+		return Err("ITF vars must be a non-empty array")
+	}
+	while Bool.True {
+		(name, next) = parse_json_str(bytes, $at)?
+		if name.is_empty() {
+			return Err("ITF vars entry must be non-empty")
+		}
+		if name.starts_with("#") {
+			return Err("ITF vars entry cannot start with '#': ${name}")
+		}
+		if $vars.contains(name) {
+			return Err("duplicate ITF var: ${name}")
+		}
+		if $vars.len() >= max_itf_vars {
+			return Err("ITF vars exceeds limit of ${max_itf_vars.to_str()}")
+		}
+		$vars = $vars.append(name)
+		sep = after_spaces(bytes, next)
+		if sep.byte == ',' {
+			$at = sep.at + 1
+		} else if sep.byte == ']' {
+			return Ok(($vars, sep.at + 1))
+		} else {
+			return Err("expected ',' or ']' in ITF vars")
+		}
+	}
+}
+
+parse_itf_top_meta : List(U8), U64 -> Try((List((Str, Str)), U64), Str)
+parse_itf_top_meta = |bytes, at| {
+	start = expect_byte(bytes, at, '{')?
+	var $at = start
+	var $meta = []
+	var $seen = []
+	if after_spaces(bytes, $at).byte == '}' {
+		return Ok(([], after_spaces(bytes, $at).at + 1))
+	}
+	while Bool.True {
+		(key, after_key) = parse_json_str(bytes, $at)?
+		if reserved_itf_meta_key(key) {
+			return Err("ITF top-level #meta cannot use reserved key \"${key}\"")
+		}
+		if $seen.contains(key) {
+			return Err("duplicate key \"${key}\" in ITF #meta")
+		}
+		$seen = $seen.append(key)
+		after_colon = expect_byte(bytes, after_key, ':')?
+		first = after_spaces(bytes, after_colon)
+		(rendered, next) = if first.byte == quote {
+			parse_json_str(bytes, first.at)?
+		} else {
+			parse_generic_json(bytes, first.at)?
+		}
+		$meta = $meta.append(("itf_meta_${key}", json_escape_str(rendered)))
+		sep = after_spaces(bytes, next)
+		if sep.byte == ',' {
+			$at = sep.at + 1
+		} else if sep.byte == '}' {
+			return Ok(($meta, sep.at + 1))
+		} else {
+			return Err("expected ',' or '}' in ITF #meta")
+		}
+	}
+}
+
+parse_itf_state : List(U8), U64 -> Try(({ vars_pairs : List((Str, Str)), meta_json : Try(Str, [Null]) }, U64), Str)
+parse_itf_state = |bytes, at| {
+	start = expect_byte(bytes, at, '{')?
+	var $at = start
+	var $pairs = []
+	var $seen = []
+	var $meta_json = Err(Null)
+	var $has_meta = Bool.False
+	if after_spaces(bytes, $at).byte == '}' {
+		return Ok(({ vars_pairs: [], meta_json: Err(Null) }, after_spaces(bytes, $at).at + 1))
+	}
+	while Bool.True {
+		(key, after_key) = parse_json_str(bytes, $at)?
+		if $seen.contains(key) {
+			return Err("duplicate key \"${key}\" in ITF state")
+		}
+		$seen = $seen.append(key)
+		after_colon = expect_byte(bytes, after_key, ':')?
+		if key == "#meta" {
+			if $has_meta {
+				return Err("duplicate #meta in ITF state")
+			}
+			$has_meta = Bool.True
+			(meta_val, next) = parse_generic_json(bytes, after_colon)?
+			$meta_json = if meta_val == "null" {
+				Err(Null)
+			} else {
+				Ok(meta_val)
+			}
+			$at = next
+		} else if key.starts_with("#") {
+			return Err("unknown ITF state metadata key: ${key}")
+		} else {
+			(val, next) = parse_itf_value(bytes, after_colon)?
+			$pairs = $pairs.append((key, val))
+			$at = next
+		}
+		sep = after_spaces(bytes, $at)
+		if sep.byte == ',' {
+			$at = sep.at + 1
+		} else if sep.byte == '}' {
+			return Ok(({ vars_pairs: $pairs, meta_json: $meta_json }, sep.at + 1))
+		} else {
+			return Err("expected ',' or '}' in ITF state")
+		}
+	}
+}
+
+parse_itf_states : List(U8), U64 -> Try((List({ vars_pairs : List((Str, Str)), meta_json : Try(Str, [Null]) }), U64), Str)
+parse_itf_states = |bytes, at| {
+	start = expect_byte(bytes, at, '[')?
+	var $at = start
+	var $states = []
+	if after_spaces(bytes, $at).byte == ']' {
+		return Err("ITF states must be non-empty")
+	}
+	while Bool.True {
+		(st, next) = parse_itf_state(bytes, $at)?
+		$states = $states.append(st)
+		sep = after_spaces(bytes, next)
+		if sep.byte == ',' {
+			$at = sep.at + 1
+		} else if sep.byte == ']' {
+			return Ok(($states, sep.at + 1))
+		} else {
+			return Err("expected ',' or ']' in ITF states")
+		}
+	}
+}
+
+convert_itf : Str -> Try(List(U8), Str)
+convert_itf = |text| {
+	bytes = text.to_utf8()
+	if bytes.len() > max_itf_bytes {
+		return Err("ITF input exceeds ${max_itf_bytes.to_str()} bytes")
+	}
+	_ = Str.from_utf8(bytes).map_err(|_| "ITF input is not valid UTF-8")?
+	start = expect_byte(bytes, 0, '{')?
+	var $at = start
+	var $has_vars = Bool.False
+	var $vars = []
+	var $has_states = Bool.False
+	var $states = []
+	var $has_loop = Bool.False
+	var $loop_idx = 0.U64
+	var $extra_meta = []
+	var $seen_top = []
+	if after_spaces(bytes, $at).byte == '}' {
+		return Err("ITF document is empty; vars and states are required")
+	}
+	while Bool.True {
+		(key, after_key) = parse_json_str(bytes, $at)?
+		if $seen_top.contains(key) {
+			return Err("duplicate top-level key \"${key}\" in ITF document")
+		}
+		$seen_top = $seen_top.append(key)
+		after_colon = expect_byte(bytes, after_key, ':')?
+		next = if key == "vars" {
+			$has_vars = Bool.True
+			(parsed, end) = parse_itf_vars(bytes, after_colon)?
+			$vars = parsed
+			end
+		} else if key == "states" {
+			$has_states = Bool.True
+			(parsed, end) = parse_itf_states(bytes, after_colon)?
+			$states = parsed
+			end
+		} else if key == "loop" {
+			$has_loop = Bool.True
+			num = scan_json_number(bytes, after_colon)?
+			if num.is_float or !is_unsigned_decimal(num.raw) {
+				return Err("invalid ITF loop index: ${num.raw}")
+			}
+			$loop_idx = U64.from_str(num.raw).map_err(|_| "ITF loop index out of range")?
+			num.end
+		} else if key == "#meta" {
+			(parsed, end) = parse_itf_top_meta(bytes, after_colon)?
+			$extra_meta = parsed
+			end
+		} else {
+			(_, end) = parse_generic_json(bytes, after_colon)?
+			end
+		}
+		sep = after_spaces(bytes, next)
+		if sep.byte == ',' {
+			$at = sep.at + 1
+		} else if sep.byte == '}' {
+			$at = sep.at + 1
+			break
+		} else {
+			return Err("expected ',' or '}' in ITF document")
+		}
+	}
+	if after_spaces(bytes, $at).at < bytes.len() {
+		return Err("trailing characters after ITF document")
+	}
+	if !$has_vars or $vars.is_empty() {
+		return Err("ITF document is missing required non-empty vars array")
+	}
+	if !$has_states or $states.is_empty() {
+		return Err("ITF states must be non-empty")
+	}
+	if $has_loop and $loop_idx >= $states.len() {
+		return Err("ITF loop index ${$loop_idx.to_str()} is out of range for ${$states.len().to_str()} states")
+	}
+	var $state_index = 0.U64
+	for st in $states {
+		for (k, _) in st.vars_pairs {
+			if !$vars.contains(k) {
+				return Err("ITF state ${$state_index.to_str()} has undeclared var \"${k}\"")
+			}
+		}
+		for v in $vars {
+			if !st.vars_pairs.any(|(k, _)| k == v) {
+				return Err("ITF state ${$state_index.to_str()} is missing declared var \"${v}\"")
+			}
+		}
+		$state_index = $state_index + 1
+	}
+	n_str = $states.len().to_str()
+	loop_str = if ($has_loop) $loop_idx.to_str() else ""
+	digest = sha256_hex(bytes)
+	meta_pairs = [
+		("driver", json_escape_str("quint")),
+		("itf_format", json_escape_str("adr-015")),
+		("itf_loop", json_escape_str(loop_str)),
+		("itf_vars", json_escape_str(Str.join_with($vars, ","))),
+		("payload_encoding", json_escape_str("json")),
+		("payloads", json_escape_str("full")),
+		("source_sha256", json_escape_str(digest)),
+	].concat($extra_meta)
+	header = "{\"recording\":{\"version\":1,\"records\":${n_str},\"lost\":0,\"ended\":1,\"rows\":${n_str},\"meta\":${json_object_from_pairs(meta_pairs)}}}"
+	var $lines = List.with_capacity($states.len() + 1)
+	$lines = $lines.append(header)
+	var $idx = 0.U64
+	for st in $states {
+		seq = $idx + 1
+		state_canon = json_object_from_pairs(st.vars_pairs)
+		meta_field = match st.meta_json {
+			Ok(m) => json_escape_str(m)
+			Err(Null) => "null"
+		}
+		in_loop = if ($has_loop and $idx >= $loop_idx) "1" else "0"
+		$lines = $lines.append("{\"seq\":${seq.to_str()},\"state\":${json_escape_str(state_canon)},\"state_meta\":${meta_field},\"in_loop\":${in_loop}}")
+		$idx = $idx + 1
+	}
+	out = Str.join_with($lines, "\n").concat("\n").to_utf8()
+	if out.len() > max_itf_bytes {
+		return Err("converted ITF JSONL exceeds ${max_itf_bytes.to_str()} bytes")
+	}
+	Ok(out)
+}
+
+rotr32 : U32, U8 -> U32
+rotr32 = |x, n| x.shr_wrap(n).bitwise_or(x.shl_wrap(32 - n))
+
+read_be_u32 : List(U8), U64 -> U32
+read_be_u32 = |bytes, at| {
+	b0 = (bytes.get(at) ?? 0).to_u32()
+	b1 = (bytes.get(at + 1) ?? 0).to_u32()
+	b2 = (bytes.get(at + 2) ?? 0).to_u32()
+	b3 = (bytes.get(at + 3) ?? 0).to_u32()
+	b0.shl_wrap(24).bitwise_or(b1.shl_wrap(16)).bitwise_or(b2.shl_wrap(8)).bitwise_or(b3)
+}
+
+append_be_u32 : List(U8), U32 -> List(U8)
+append_be_u32 = |out, x|
+	out
+		.append(x.shr_wrap(24).to_u8_wrap())
+		.append(x.shr_wrap(16).to_u8_wrap())
+		.append(x.shr_wrap(8).to_u8_wrap())
+		.append(x.to_u8_wrap())
+
+sha256_k : List(U32)
+sha256_k = [
+	0x428a2f98,
+	0x71374491,
+	0xb5c0fbcf,
+	0xe9b5dba5,
+	0x3956c25b,
+	0x59f111f1,
+	0x923f82a4,
+	0xab1c5ed5,
+	0xd807aa98,
+	0x12835b01,
+	0x243185be,
+	0x550c7dc3,
+	0x72be5d74,
+	0x80deb1fe,
+	0x9bdc06a7,
+	0xc19bf174,
+	0xe49b69c1,
+	0xefbe4786,
+	0x0fc19dc6,
+	0x240ca1cc,
+	0x2de92c6f,
+	0x4a7484aa,
+	0x5cb0a9dc,
+	0x76f988da,
+	0x983e5152,
+	0xa831c66d,
+	0xb00327c8,
+	0xbf597fc7,
+	0xc6e00bf3,
+	0xd5a79147,
+	0x06ca6351,
+	0x14292967,
+	0x27b70a85,
+	0x2e1b2138,
+	0x4d2c6dfc,
+	0x53380d13,
+	0x650a7354,
+	0x766a0abb,
+	0x81c2c92e,
+	0x92722c85,
+	0xa2bfe8a1,
+	0xa81a664b,
+	0xc24b8b70,
+	0xc76c51a3,
+	0xd192e819,
+	0xd6990624,
+	0xf40e3585,
+	0x106aa070,
+	0x19a4c116,
+	0x1e376c08,
+	0x2748774c,
+	0x34b0bcb5,
+	0x391c0cb3,
+	0x4ed8aa4a,
+	0x5b9cca4f,
+	0x682e6ff3,
+	0x748f82ee,
+	0x78a5636f,
+	0x84c87814,
+	0x8cc70208,
+	0x90befffa,
+	0xa4506ceb,
+	0xbef9a3f7,
+	0xc67178f2,
+]
+
+sha256_hex : List(U8) -> Str
+sha256_hex = |input| {
+	bit_len = input.len() * 8
+	var $msg = input.append(0x80)
+	while ($msg.len() % 64) != 56 {
+		$msg = $msg.append(0)
+	}
+	$msg = append_be_u32($msg, bit_len.shr_wrap(32).to_u32_wrap())
+	$msg = append_be_u32($msg, bit_len.to_u32_wrap())
+
+	var $h0 = 0x6a09e667.U32
+	var $h1 = 0xbb67ae85.U32
+	var $h2 = 0x3c6ef372.U32
+	var $h3 = 0xa54ff53a.U32
+	var $h4 = 0x510e527f.U32
+	var $h5 = 0x9b05688c.U32
+	var $h6 = 0x1f83d9ab.U32
+	var $h7 = 0x5be0cd19.U32
+
+	var $offset = 0.U64
+	while $offset < $msg.len() {
+		var $w = List.with_capacity(64)
+		var $i = 0.U64
+		while $i < 16 {
+			$w = $w.append(read_be_u32($msg, $offset + $i * 4))
+			$i = $i + 1
+		}
+		while $i < 64 {
+			w15 = $w.get($i - 15) ?? 0
+			w2 = $w.get($i - 2) ?? 0
+			s0 = rotr32(w15, 7).bitwise_xor(rotr32(w15, 18)).bitwise_xor(w15.shr_wrap(3))
+			s1 = rotr32(w2, 17).bitwise_xor(rotr32(w2, 19)).bitwise_xor(w2.shr_wrap(10))
+			next = ($w.get($i - 16) ?? 0).plus_wrap(s0).plus_wrap($w.get($i - 7) ?? 0).plus_wrap(s1)
+			$w = $w.append(next)
+			$i = $i + 1
+		}
+		var $a = $h0
+		var $b = $h1
+		var $c = $h2
+		var $d = $h3
+		var $e = $h4
+		var $f = $h5
+		var $g = $h6
+		var $h = $h7
+		var $t = 0.U64
+		while $t < 64 {
+			big_s1 = rotr32($e, 6).bitwise_xor(rotr32($e, 11)).bitwise_xor(rotr32($e, 25))
+			ch = $e.bitwise_and($f).bitwise_xor($e.bitwise_not().bitwise_and($g))
+			temp1 = $h.plus_wrap(big_s1).plus_wrap(ch).plus_wrap(sha256_k.get($t) ?? 0).plus_wrap($w.get($t) ?? 0)
+			big_s0 = rotr32($a, 2).bitwise_xor(rotr32($a, 13)).bitwise_xor(rotr32($a, 22))
+			maj = $a.bitwise_and($b).bitwise_xor($a.bitwise_and($c)).bitwise_xor($b.bitwise_and($c))
+			temp2 = big_s0.plus_wrap(maj)
+			$h = $g
+			$g = $f
+			$f = $e
+			$e = $d.plus_wrap(temp1)
+			$d = $c
+			$c = $b
+			$b = $a
+			$a = temp1.plus_wrap(temp2)
+			$t = $t + 1
+		}
+		$h0 = $h0.plus_wrap($a)
+		$h1 = $h1.plus_wrap($b)
+		$h2 = $h2.plus_wrap($c)
+		$h3 = $h3.plus_wrap($d)
+		$h4 = $h4.plus_wrap($e)
+		$h5 = $h5.plus_wrap($f)
+		$h6 = $h6.plus_wrap($g)
+		$h7 = $h7.plus_wrap($h)
+		$offset = $offset + 64
+	}
+	digest =
+		[]
+			|> append_be_u32($h0)
+			|> append_be_u32($h1)
+			|> append_be_u32($h2)
+			|> append_be_u32($h3)
+			|> append_be_u32($h4)
+			|> append_be_u32($h5)
+			|> append_be_u32($h6)
+			|> append_be_u32($h7)
+	hex(digest)
+}
+
+expect sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+expect sha256_hex("abc".to_utf8()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+expect Recording.parse_itf_bigint("9007199254740993") == Ok(9007199254740993)
+expect Recording.parse_itf_bigint("-42") == Ok(-42)
+expect Recording.parse_itf_bigint("+42") == Err(InvalidBigInt)
+expect Recording.parse_itf_bigint_u64("42") == Ok(42)
+expect Recording.parse_itf_bigint_u64("-1") == Err(InvalidBigInt)
+expect Recording.from_itf("{\"vars\":[\"#meta\"],\"states\":[{\"#meta\":{\"index\":0}}]}").is_err()

@@ -114,6 +114,7 @@
 ## tests compare the solver with brute-force enumeration at small widths: the
 ## answers, the order `find_near` promises, the answers under a budget, and
 ## shared terms against the same terms written out.
+import EmitSmt2
 import Term
 import SymbolicShape
 import Engine
@@ -2442,6 +2443,24 @@ Solve := [].{
 		}
 		spent = Engine.spend(compiled, wanted, default_budget)?
 		Ok(spent)
+	}
+
+	## Emit a standalone `QF_BV` SMT-LIB2 script for `claim` over `vars`
+	## ending with `(check-sat)`.
+	to_smt2 : Vars(v), (v -> Claim), [Holding, Failing] -> Try(Str, Problem)
+	to_smt2 = |Vars.(vars), claim, mode| {
+		declared = vars(symbolic)
+		Claim.(raw) = claim(declared.value)
+		Ok(EmitSmt2.to_smt2(declared.source.decls, raw, mode)?)
+	}
+
+	## Like [`to_smt2`](#Solve.to_smt2), also appending `(get-value (...))`
+	## for every declared variable plus the root `(def, val)` rails.
+	to_smt2_with_values : Vars(v), (v -> Claim), [Holding, Failing] -> Try(Str, Problem)
+	to_smt2_with_values = |Vars.(vars), claim, mode| {
+		declared = vars(symbolic)
+		Claim.(raw) = claim(declared.value)
+		Ok(EmitSmt2.to_smt2_with_values(declared.source.decls, raw, mode)?)
 	}
 }
 

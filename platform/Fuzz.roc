@@ -1,5 +1,6 @@
 import Arbitrary
 import Binary
+import Health
 import Star
 import Target
 
@@ -344,6 +345,99 @@ Fuzz := [].{
 			generator: Fuzz.raw_bytes,
 			test: |input| if (property(input) == 0) Keep else Reject,
 			show: Str.inspect,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Configuration for [`differential_target`](#Fuzz.differential_target).
+	## Requires neither `sut_out.is_eq` nor `ref_out.is_eq`: comparison goes
+	## solely through `lift` and `equivalent`.
+	DifferentialSpec(input, sut_out, ref_out) := {
+		name : Str,
+		examples : List(Example(input)),
+		generator : Generator(input),
+		sut : input -> sut_out,
+		reference : input -> ref_out,
+		lift : sut_out -> ref_out,
+		equivalent : ref_out, ref_out -> Bool,
+		show : input -> Str,
+		valid : input -> Bool ?? always_valid,
+		decode_limits : DecodeLimits ?? default_decode_limits,
+		paired_target_name : Str ?? "",
+	}
+
+	## Effectful sibling of [`DifferentialSpec`](#Fuzz.DifferentialSpec).
+	DifferentialEffectSpec(input, sut_out, ref_out) := {
+		name : Str,
+		examples : List(Example(input)),
+		generator : Generator(input),
+		sut! : input => sut_out,
+		reference! : input => ref_out,
+		lift : sut_out -> ref_out,
+		equivalent : ref_out, ref_out -> Bool,
+		show : input -> Str,
+		valid : input -> Bool ?? always_valid,
+		decode_limits : DecodeLimits ?? default_decode_limits,
+		paired_target_name : Str ?? "",
+	}
+
+	## Differential fuzz target comparing `lift(sut(x))` against `reference(x)`
+	## via `equivalent`, with no `sut_out.is_eq` constraint. On mismatch, logs
+	## a structured `Health.breadcrumb!` and crashes with both rendered values.
+	differential_target : DifferentialSpec(input, sut_out, ref_out) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	differential_target = |config| {
+		sut = config.sut
+		reference = config.reference
+		Fuzz.differential_target!({
+			name: config.name,
+			examples: config.examples,
+			generator: config.generator,
+			sut!: |x| sut(x),
+			reference!: |x| reference(x),
+			lift: config.lift,
+			equivalent: config.equivalent,
+			show: config.show,
+			valid: config.valid,
+			decode_limits: config.decode_limits,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Effectful sibling of [`differential_target`](#Fuzz.differential_target).
+	differential_target! : DifferentialEffectSpec(input, sut_out, ref_out) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	differential_target! = |config| {
+		sut! = config.sut!
+		reference! = config.reference!
+		lift = config.lift
+		equivalent = config.equivalent
+		show_input = config.show
+		Fuzz.target_with!({
+			name: config.name,
+			examples: config.examples,
+			generator: config.generator,
+			test!: |x| {
+				lifted = lift(sut!(x))
+				expected = reference!(x)
+				if !equivalent(lifted, expected) {
+					sut_text = Str.inspect(lifted)
+					ref_text = Str.inspect(expected)
+					Health.breadcrumb!(
+						"differential_mismatch",
+						[
+							{ key: "input", value: show_input(x) },
+							{ key: "sut", value: sut_text },
+							{ key: "reference", value: ref_text },
+						],
+					)
+					crash "differential mismatch: sut=${sut_text}, reference=${ref_text}"
+				}
+				Keep
+			},
+			show: show_input,
+			valid: config.valid,
+			decode_limits: config.decode_limits,
 			paired_target_name: config.paired_target_name,
 		})
 	}
