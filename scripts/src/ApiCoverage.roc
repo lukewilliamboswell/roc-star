@@ -59,9 +59,13 @@ ApiCoverage := [].{
 			for raw_line in Str.split_on(content, "\n") {
 				line = Script.trim(raw_line)
 				if !line.is_empty() and !Script.starts_with(line, "#") {
-					target_name = match Str.split_first(line, "\t") {
+					before_tab = match Str.split_first(line, "\t") {
 						Ok({ before, after: _ }) => Script.trim(before)
 						Err(_) => line
+					}
+					target_name = match Str.split_first(before_tab, " ") {
+						Ok({ before, after: _ }) => Script.trim(before)
+						Err(_) => before_tab
 					}
 					if !target_name.is_empty() {
 						$names = $names.append(target_name)
@@ -460,3 +464,6 @@ expect {
 		and rendered.contains("\"api_traceability_pct\": 80.0")
 		and rendered.contains("\"Queue.peek_back is listed in no coverage file\"")
 }
+
+## parse_inventory handles space-separated inventory.txt rows as well as tab-separated --list-targets output.
+expect ApiCoverage.parse_inventory("inventory.txt", "arctangentDec targets/arctangentDec.roc 00ff\nintBits-demorgan-proof\tsolve\n# comment\n") == Ok(["arctangentDec", "intBits-demorgan-proof"])
