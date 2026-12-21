@@ -206,7 +206,9 @@ ExifWalker := [].{
 	## of the entry count.
 	directory = |tiff, end, len, offset| {
 		ifd = tiff + offset
-		{ ifd, passes: Solve.any([offset.gt(end - tiff), (end - (tiff + offset)).lt(2)]).not(), reads: (ifd + 1).lt(len) }
+		offset_too_far = offset.gt(end - tiff)
+		ifd_too_short = (end - (tiff + offset)).lt(2)
+		{ ifd, passes: Solve.logic("not (${offset_too_far} or ${ifd_too_short})"), reads: (ifd + 1).lt(len) }
 	}
 
 	## Lines 468 to 471 and the product on line 482: the size of the entry
@@ -234,9 +236,15 @@ ExifWalker := [].{
 		d = directory(h.tiff, h.end, len, offset)
 		p = products(count, index)
 		e = entries(d.ifd, h.end, len, p.table_bytes, p.step)
+		index_in_loop = index.lt(count)
 		{
-			reaches_loop: Solve.all([h.passes, d.passes, e.passes]),
-			is_safe: h.passes.implies(Solve.all([h.reads, d.passes.implies(Solve.all([d.reads, e.passes.implies(index.lt(count).implies(e.reads))]))])),
+			reaches_loop: Solve.logic("${h.passes} and ${d.passes} and ${e.passes}"),
+			is_safe: Solve.logic(
+				\\${h.passes} => (
+				\\  ${h.reads}
+				\\  and (${d.passes} => (${d.reads} and (${e.passes} => (${index_in_loop} => ${e.reads}))))
+				\\)
+			),
 		}
 	}
 
@@ -359,7 +367,11 @@ ExifWalker := [].{
 			# 181: `read_u16_be(bytes, $code_index + 1)`
 			length_reads: (code_index + 1 + 1).lt(len),
 			# 183: `if segment_length < 2 or segment_length - 2 > bytes.len() - data_start { return Err(..) }`
-			fits: Solve.any([segment_length.lt(2), (segment_length - 2).gt(len - data_start)]).not(),
+			fits: {
+				too_short = segment_length.lt(2)
+				past_end = (segment_length - 2).gt(len - data_start)
+				Solve.logic("not (${too_short} or ${past_end})")
+			},
 		}
 	}
 

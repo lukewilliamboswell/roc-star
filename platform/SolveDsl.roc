@@ -48,6 +48,7 @@ SolveDsl := [].{
 		LBracket,
 		RBracket,
 		Comma,
+		Dot,
 		Eof,
 	]
 
@@ -93,6 +94,7 @@ SolveDsl := [].{
 		NumLit(U64, Span),
 		BoolLit(Bool, Span),
 		Var(Str, Span),
+		SchemaSlot(U64, Sort, Span),
 		Paren(Expr, Span),
 		ListLit(List(Expr), Span),
 		Let(Str, Expr, Expr, U64, Span),
@@ -105,8 +107,9 @@ SolveDsl := [].{
 		Bits(Expr, U8, U8, Span),
 		Concat(Expr, Expr, Span),
 		BitCount(BitCountOp, Expr, Span),
-		Select(List(Expr), Expr, Span),
-		SelectOr(List(Expr), Expr, Expr, Span),
+		Select(Expr, Expr, Span),
+		SelectOr(Expr, Expr, Expr, Span),
+		Update(Expr, Expr, Expr, Span),
 		Resize([Checked, Wrap, Signed], Expr, U8, Span),
 		Overflows(OverflowOp, Expr, Expr, Span),
 		OrdChain(List(Expr), List(OrdOp), Span),
@@ -119,21 +122,60 @@ SolveDsl := [].{
 		AnyMany(List(Expr), Span),
 	]
 
-	Val : [U(Term), C(Term)]
+	Val : [U(Term), C(Term), UList(List(Term))]
+
+	FlexLit : { value : U64, span : Span }
+
+	FlexBound : [Empty, Max(FlexLit)]
+
+	WidthInfo : [Known(U8), Flex(FlexBound)]
+
+	TypeInfo : [NumT(WidthInfo), FlagT, NumListT(WidthInfo)]
+
+	SchemaEntry : { leaf_slot : U64, sort : [Word(U8), Bit] }
+
+	SchemaEnv : Dict(Str, SchemaEntry)
 
 	EvalOut : { val : Val, defs : List(Term) }
 
-	# -- Public hooks for `Solve.Claim` and `Solve.Uint` ----------------------
+	# -- Public hooks for `Solve.Claim`, `Solve.Prop`, and `Solve.Uint` -------
 
 	compile_claim : List(Str) -> Try(Expr, Str)
-	compile_claim = |parts| compile(parts, Flag)
+	compile_claim = |parts| compile(parts, Flag, Num)
+
+	compile_prop : List(Str) -> Try(Expr, Str)
+	compile_prop = |parts| compile(parts, Flag, Flag)
 
 	compile_uint : List(Str) -> Try(Expr, Str)
-	compile_uint = |parts| compile(parts, Num)
+	compile_uint = |parts| compile(parts, Num, Num)
+
+	compile_rule_with_schema : Str, SchemaEnv, List(Str) -> Try(Expr, Str)
+	compile_rule_with_schema = |src, schema, paths| compile_with_schema(src, schema, paths, ExpectedFlag)
+
+	compile_term_with_schema : Str, SchemaEnv, List(Str) -> Try(Expr, Str)
+	compile_term_with_schema = |src, schema, paths| compile_with_schema(src, schema, paths, ExpectedNum)
+
+	compile_assign_with_schema : Str, SchemaEnv, List(Str), [Word(U8), Bit] -> Try(Expr, Str)
+	compile_assign_with_schema = |src, schema, paths, target_sort| {
+		expected = match target_sort {
+			Word(w) => ExpectedWord(w)
+			Bit => ExpectedFlag
+		}
+		compile_with_schema(src, schema, paths, expected)
+	}
 
 	eval_claim : Expr, List(Term) -> Term
-	eval_claim = |expr, holes| {
-		{ val, defs } = eval(expr, holes, Dict.empty(), [])
+	eval_claim = |expr, holes| eval_root(expr, holes, Num)
+
+	eval_prop : Expr, List(Term) -> Term
+	eval_prop = |expr, holes| eval_root(expr, holes, Flag)
+
+	eval_uint : Expr, List(Term) -> Term
+	eval_uint = |expr, holes| eval_root(expr, holes, Num)
+
+	eval_with_leaves : Expr, List(Term) -> Term
+	eval_with_leaves = |expr, leaves| {
+		{ val, defs } = eval(expr, [], Dict.empty(), [], Num, leaves)
 		body = as_term(val)
 		if defs.is_empty() {
 			body
@@ -142,9 +184,9 @@ SolveDsl := [].{
 		}
 	}
 
-	eval_uint : Expr, List(Term) -> Term
-	eval_uint = |expr, holes| {
-		{ val, defs } = eval(expr, holes, Dict.empty(), [])
+	eval_root : Expr, List(Term), Sort -> Term
+	eval_root = |expr, holes, hole_sort| {
+		{ val, defs } = eval(expr, holes, Dict.empty(), [], hole_sort, [])
 		body = as_term(val)
 		if defs.is_empty() {
 			body
@@ -155,8 +197,8 @@ SolveDsl := [].{
 
 	# -- Compile-time pipeline: lex -> parse -> resolve/typecheck -------------
 
-	compile : List(Str), Sort -> Try(Expr, Str)
-	compile = |parts, expected_sort| {
+	compile : List(Str), Sort, Sort -> Try(Expr, Str)
+	compile = |parts, expected_sort, hole_sort| {
 		tokens = tokenize_parts(parts)?
 		(raw_ast, next_pos) = parse_expr(tokens, 0, Bool.False)?
 		match tokens.get(next_pos) {
@@ -164,17 +206,48 @@ SolveDsl := [].{
 			Ok({ kind, span }) => return Err(fmt_err(span, "unexpected trailing ${tok_desc(kind)}"))
 			Err(_) => {}
 		}
-		(ast, actual) = resolve(raw_ast, Dict.empty())?
+		(ast, actual) = resolve(raw_ast, Dict.empty(), hole_sort)?
 		if actual != expected_sort {
 			span = expr_span(ast)
 			match (expected_sort, actual) {
 				(Flag, Num) => Err(fmt_err(span, "expected a Claim (boolean expression), got a Uint (numeric expression)"))
 				(Num, Flag) => Err(fmt_err(span, "expected a Uint (numeric expression), got a Claim (boolean expression)"))
-				(_, NumList) => Err(fmt_err(span, "list literal is only allowed as the first argument to 'select' or 'select_or'"))
+				(_, NumList) => Err(fmt_err(span, "list literal is only allowed as the first argument to 'select', 'select_or', or 'update'"))
 				_ => Err(fmt_err(span, "unexpected expression type"))
 			}
 		} else {
 			Ok(ast)
+		}
+	}
+
+	ExpectedSchemaSort : [ExpectedFlag, ExpectedNum, ExpectedWord(U8)]
+
+	compile_with_schema : Str, SchemaEnv, List(Str), ExpectedSchemaSort -> Try(Expr, Str)
+	compile_with_schema = |src, schema, paths, expected| {
+		tokens = tokenize_parts([src])?
+		(raw_ast, next_pos) = parse_expr(tokens, 0, Bool.False)?
+		match tokens.get(next_pos) {
+			Ok({ kind: Eof, span: _ }) => {}
+			Ok({ kind, span }) => return Err(fmt_err(span, "unexpected trailing ${tok_desc(kind)}"))
+			Err(_) => {}
+		}
+		(ast, actual) = resolve_typed(raw_ast, Dict.empty(), schema, paths)?
+		span = expr_span(ast)
+		match (expected, actual) {
+			(ExpectedFlag, FlagT) => Ok(ast)
+			(ExpectedNum, NumT(_)) => Ok(ast)
+			(ExpectedWord(w), NumT(Known(rw))) if rw == w => Ok(ast)
+			(ExpectedWord(w), NumT(Known(rw))) =>
+				Err(fmt_err(span, "width mismatch: expected ${w.to_str()}-bit Uint, got ${rw.to_str()}-bit Uint"))
+			(ExpectedWord(w), NumT(Flex(fb))) => {
+				check_flex_bound(fb, w)?
+				Ok(ast)
+			}
+			(ExpectedFlag, NumT(_)) => Err(fmt_err(span, "expected a Claim (boolean expression), got a Uint (numeric expression)"))
+			(ExpectedNum, FlagT) | (ExpectedWord(_), FlagT) =>
+				Err(fmt_err(span, "expected a Uint (numeric expression), got a Claim (boolean expression)"))
+			(_, NumListT(_)) =>
+				Err(fmt_err(span, "list literal is only allowed as the first argument to 'select', 'select_or', or 'update'"))
 		}
 	}
 
@@ -221,6 +294,7 @@ SolveDsl := [].{
 		LBracket => "'['"
 		RBracket => "']'"
 		Comma => "','"
+		Dot => "'.'"
 		Eof => "end of input"
 	}
 
@@ -237,6 +311,7 @@ SolveDsl := [].{
 		NumLit(_, s) => s
 		BoolLit(_, s) => s
 		Var(_, s) => s
+		SchemaSlot(_, _, s) => s
 		Paren(_, s) => s
 		ListLit(_, s) => s
 		Let(_, _, _, _, s) => s
@@ -251,6 +326,7 @@ SolveDsl := [].{
 		BitCount(_, _, s) => s
 		Select(_, _, s) => s
 		SelectOr(_, _, _, s) => s
+		Update(_, _, _, s) => s
 		Resize(_, _, _, s) => s
 		Overflows(_, _, _, s) => s
 		OrdChain(_, _, s) => s
@@ -438,6 +514,7 @@ SolveDsl := [].{
 							91 => Ok(LBracket)
 							93 => Ok(RBracket)
 							44 => Ok(Comma)
+							46 => Ok(Dot)
 							_ => Err(fmt_err(span, "unexpected character '${Str.from_utf8_lossy([b])}'"))
 						}
 						kind = single?
@@ -995,6 +1072,23 @@ SolveDsl := [].{
 			next = peek(tokens, pos + 1)
 			if next.kind == LParen and next.span.line == span.line {
 				parse_call(tokens, pos + 2, name, span)
+			} else if next.kind == Dot {
+				var $path = name
+				var $p = pos + 1
+				while peek(tokens, $p).kind == Dot {
+					dot_tok = peek(tokens, $p)
+					seg_tok = peek(tokens, $p + 1)
+					match seg_tok.kind {
+						Ident(seg) => {
+							$path = "${$path}.${seg}"
+							$p = $p + 2
+						}
+						Dot => return Err(fmt_err(seg_tok.span, "unexpected '..' in field path"))
+						Int(n) => return Err(fmt_err(seg_tok.span, "numeric field segment '.${n.to_str()}' is not allowed in field path"))
+						_ => return Err(fmt_err(dot_tok.span, "expected field name after '.'"))
+					}
+				}
+				Ok((Expr.(Var($path, span)), $p))
 			} else {
 				Ok((Expr.(Var(name, span)), pos + 1))
 			}
@@ -1100,18 +1194,20 @@ SolveDsl := [].{
 				_ => Err(fmt_err(span, "'bits' expects 3 arguments (value, lo, hi), got ${args.len().to_str()}"))
 			}
 			"select" => match args {
-				[Expr.(ListLit(items, lspan)), idx] => if items.is_empty() {
+				[Expr.(ListLit([], lspan)), _] =>
 					Err(fmt_err(lspan, "'select' requires a non-empty list of items (use 'select_or' for an empty-list fallback)"))
-				} else {
-					Ok((Expr.(Select(items, idx, span)), p1))
-				}
-				[bad, _] => Err(fmt_err(expr_span(bad), "'select' first argument must be a list literal '[...]'"))
+				[items, idx] => Ok((Expr.(Select(items, idx, span)), p1))
 				_ => Err(fmt_err(span, "'select' expects 2 arguments ([items...], idx), got ${args.len().to_str()}"))
 			}
 			"select_or" => match args {
-				[Expr.(ListLit(items, _)), idx, fb] => Ok((Expr.(SelectOr(items, idx, fb, span)), p1))
-				[bad, _, _] => Err(fmt_err(expr_span(bad), "'select_or' first argument must be a list literal '[...]'"))
+				[items, idx, fb] => Ok((Expr.(SelectOr(items, idx, fb, span)), p1))
 				_ => Err(fmt_err(span, "'select_or' expects 3 arguments ([items...], idx, fallback), got ${args.len().to_str()}"))
+			}
+			"update" => match args {
+				[Expr.(ListLit([], lspan)), _, _] =>
+					Err(fmt_err(lspan, "'update' requires a non-empty list of items"))
+				[items, idx, val] => Ok((Expr.(Update(items, idx, val, span)), p1))
+				_ => Err(fmt_err(span, "'update' expects 3 arguments ([items...], idx, value), got ${args.len().to_str()}"))
 			}
 			_ => Err(fmt_err(span, "unknown function '${name}'"))
 		}
@@ -1119,9 +1215,9 @@ SolveDsl := [].{
 
 	# -- Compile-time resolution, sort checking & unused-binding check --------
 
-	expect_resolved : Expr, Dict(Str, Sort), Sort, Str -> Try(Expr, Str)
-	expect_resolved = |expr, env, wanted, ctx| {
-		(out, got) = resolve(expr, env)?
+	expect_resolved : Expr, Dict(Str, Sort), Sort, Sort, Str -> Try(Expr, Str)
+	expect_resolved = |expr, env, hole_sort, wanted, ctx| {
+		(out, got) = resolve(expr, env, hole_sort)?
 		if got == wanted {
 			Ok(out)
 		} else {
@@ -1143,27 +1239,38 @@ SolveDsl := [].{
 		_ => Err(NotChain)
 	}
 
-	resolve : Expr, Dict(Str, Sort) -> Try((Expr, Sort), Str)
-	resolve = |expr, env| match expr {
-		Hole(idx, s) => Ok((Expr.(Hole(idx, s)), Num))
+	is_empty_list : Expr -> Bool
+	is_empty_list = |expr| match expr {
+		ListLit(items, _) => items.is_empty()
+		Paren(inner, _) => is_empty_list(inner)
+		_ => Bool.False
+	}
+
+	resolve : Expr, Dict(Str, Sort), Sort -> Try((Expr, Sort), Str)
+	resolve = |expr, env, hole_sort| match expr {
+		Hole(idx, s) => Ok((Expr.(Hole(idx, s)), hole_sort))
 		NumLit(n, s) => Ok((Expr.(NumLit(n, s)), Num))
 		BoolLit(b, s) => Ok((Expr.(BoolLit(b, s)), Flag))
 		Var(name, span) => match env.get(name) {
 			Ok(sort) => Ok((Expr.(Var(name, span)), sort))
 			Err(_) => Err(fmt_err(span, "unbound variable '${name}' (bind Roc values with 'let ${name} = \${...}')"))
 		}
-		Paren(inner, _) => resolve(inner, env)
+		SchemaSlot(_, _, span) => Err(fmt_err(span, "internal schema slot outside schema resolver"))
+		Paren(inner, _) => resolve(inner, env, hole_sort)
 		ListLit(items, span) => {
 			var $out = List.with_capacity(items.len())
 			for item in items {
-				r = expect_resolved(item, env, Num, "list element")?
+				r = expect_resolved(item, env, hole_sort, Num, "list element")?
 				$out = $out.append(r)
 			}
 			Ok((Expr.(ListLit($out, span)), NumList))
 		}
 		Let(name, rhs, body, _, span) => {
-			(rhs1, rhs_sort) = resolve(rhs, env)?
-			(body1, body_sort) = resolve(body, env.insert(name, rhs_sort))?
+			(rhs1, rhs_sort) = resolve(rhs, env, hole_sort)?
+			if rhs_sort == NumList {
+				return Err(fmt_err(span, "cannot bind a list expression with 'let'"))
+			}
+			(body1, body_sort) = resolve(body, env.insert(name, rhs_sort), hole_sort)?
 			uses = count_uses(body1, name)
 			if uses == 0 {
 				return Err(fmt_err(span, "unused binding '${name}'"))
@@ -1171,9 +1278,9 @@ SolveDsl := [].{
 			Ok((Expr.(Let(name, rhs1, body1, uses, span)), body_sort))
 		}
 		If(cond, t, e, span) => {
-			cond1 = expect_resolved(cond, env, Flag, "if condition")?
-			(t1, ts) = resolve(t, env)?
-			(e1, es) = resolve(e, env)?
+			cond1 = expect_resolved(cond, env, hole_sort, Flag, "if condition")?
+			(t1, ts) = resolve(t, env, hole_sort)?
+			(e1, es) = resolve(e, env, hole_sort)?
 			if ts != es or ts == NumList {
 				Err(fmt_err(span, "if branches must have the same type (both Uint or both Claim), got ${sort_name(ts)} and ${sort_name(es)}"))
 			} else {
@@ -1181,79 +1288,83 @@ SolveDsl := [].{
 			}
 		}
 		BitNot(a, s) => {
-			a1 = expect_resolved(a, env, Num, "bitwise '~'")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "bitwise '~'")?
 			Ok((Expr.(BitNot(a1, s)), Num))
 		}
 		LogNot(a, s) => {
-			a1 = expect_resolved(a, env, Flag, "logical 'not'")?
+			a1 = expect_resolved(a, env, hole_sort, Flag, "logical 'not'")?
 			Ok((Expr.(LogNot(a1, s)), Flag))
 		}
 		BinArith(op, a, b, s) => {
-			a1 = expect_resolved(a, env, Num, "arithmetic operand")?
-			b1 = expect_resolved(b, env, Num, "arithmetic operand")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "arithmetic operand")?
+			b1 = expect_resolved(b, env, hole_sort, Num, "arithmetic operand")?
 			Ok((Expr.(BinArith(op, a1, b1, s)), Num))
 		}
 		Shift(dir, a, cnt, s) => {
-			a1 = expect_resolved(a, env, Num, "shift operand")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "shift operand")?
 			Ok((Expr.(Shift(dir, a1, cnt, s)), Num))
 		}
 		ShiftBy(dir, a, c, s) => {
-			a1 = expect_resolved(a, env, Num, "shift value")?
-			c1 = expect_resolved(c, env, Num, "shift count")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "shift value")?
+			c1 = expect_resolved(c, env, hole_sort, Num, "shift count")?
 			Ok((Expr.(ShiftBy(dir, a1, c1, s)), Num))
 		}
 		Bits(a, lo, hi, s) => {
-			a1 = expect_resolved(a, env, Num, "'bits' operand")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "'bits' operand")?
 			Ok((Expr.(Bits(a1, lo, hi, s)), Num))
 		}
 		Concat(hi, lo, s) => {
-			hi1 = expect_resolved(hi, env, Num, "'concat' high operand")?
-			lo1 = expect_resolved(lo, env, Num, "'concat' low operand")?
+			hi1 = expect_resolved(hi, env, hole_sort, Num, "'concat' high operand")?
+			lo1 = expect_resolved(lo, env, hole_sort, Num, "'concat' low operand")?
 			Ok((Expr.(Concat(hi1, lo1, s)), Num))
 		}
 		BitCount(op, a, s) => {
-			a1 = expect_resolved(a, env, Num, "bit-count operand")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "bit-count operand")?
 			Ok((Expr.(BitCount(op, a1, s)), Num))
 		}
 		Select(items, idx, s) => {
-			var $out = List.with_capacity(items.len())
-			for item in items {
-				r = expect_resolved(item, env, Num, "'select' element")?
-				$out = $out.append(r)
+			items1 = expect_resolved(items, env, hole_sort, NumList, "'select' items")?
+			if is_empty_list(items1) {
+				return Err(fmt_err(expr_span(items), "'select' requires a non-empty list of items (use 'select_or' for an empty-list fallback)"))
 			}
-			idx1 = expect_resolved(idx, env, Num, "'select' index")?
-			Ok((Expr.(Select($out, idx1, s)), Num))
+			idx1 = expect_resolved(idx, env, hole_sort, Num, "'select' index")?
+			Ok((Expr.(Select(items1, idx1, s)), Num))
 		}
 		SelectOr(items, idx, fb, s) => {
-			var $out = List.with_capacity(items.len())
-			for item in items {
-				r = expect_resolved(item, env, Num, "'select_or' element")?
-				$out = $out.append(r)
+			items1 = expect_resolved(items, env, hole_sort, NumList, "'select_or' items")?
+			idx1 = expect_resolved(idx, env, hole_sort, Num, "'select_or' index")?
+			fb1 = expect_resolved(fb, env, hole_sort, Num, "'select_or' fallback")?
+			Ok((Expr.(SelectOr(items1, idx1, fb1, s)), Num))
+		}
+		Update(items, idx, val, s) => {
+			items1 = expect_resolved(items, env, hole_sort, NumList, "'update' items")?
+			if is_empty_list(items1) {
+				return Err(fmt_err(expr_span(items), "'update' requires a non-empty list of items"))
 			}
-			idx1 = expect_resolved(idx, env, Num, "'select_or' index")?
-			fb1 = expect_resolved(fb, env, Num, "'select_or' fallback")?
-			Ok((Expr.(SelectOr($out, idx1, fb1, s)), Num))
+			idx1 = expect_resolved(idx, env, hole_sort, Num, "'update' index")?
+			val1 = expect_resolved(val, env, hole_sort, Num, "'update' value")?
+			Ok((Expr.(Update(items1, idx1, val1, s)), NumList))
 		}
 		Resize(mode, a, w, s) => {
-			a1 = expect_resolved(a, env, Num, "resize operand")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "resize operand")?
 			Ok((Expr.(Resize(mode, a1, w, s)), Num))
 		}
 		Overflows(op, a, b, s) => {
-			a1 = expect_resolved(a, env, Num, "overflow check operand")?
-			b1 = expect_resolved(b, env, Num, "overflow check operand")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "overflow check operand")?
+			b1 = expect_resolved(b, env, hole_sort, Num, "overflow check operand")?
 			Ok((Expr.(Overflows(op, a1, b1, s)), Flag))
 		}
 		OrdChain(exprs, ops, s) => {
 			var $out = List.with_capacity(exprs.len())
 			for e in exprs {
-				r = expect_resolved(e, env, Num, "comparison operand")?
+				r = expect_resolved(e, env, hole_sort, Num, "comparison operand")?
 				$out = $out.append(r)
 			}
 			Ok((Expr.(CmpChain($out, ops.map(ord_to_cmp), s)), Flag))
 		}
 		NeqPair(a, b, span) => {
-			(a1, sa) = resolve(a, env)?
-			(b1, sb) = resolve(b, env)?
+			(a1, sa) = resolve(a, env, hole_sort)?
+			(b1, sb) = resolve(b, env, hole_sort)?
 			if sa == NumList or sb == NumList {
 				return Err(fmt_err(span, "list literal is not valid in '!='"))
 			}
@@ -1269,8 +1380,8 @@ SolveDsl := [].{
 			if items.len() == 2 {
 				raw_a = items.get(0) ?? Expr.(BoolLit(Bool.True, span))
 				raw_b = items.get(1) ?? Expr.(BoolLit(Bool.True, span))
-				(a1, sa) = resolve(raw_a, env)?
-				(b1, sb) = resolve(raw_b, env)?
+				(a1, sa) = resolve(raw_a, env, hole_sort)?
+				(b1, sb) = resolve(raw_b, env, hole_sort)?
 				if sa == NumList or sb == NumList {
 					return Err(fmt_err(span, "list literal is not valid in '=='"))
 				}
@@ -1299,7 +1410,7 @@ SolveDsl := [].{
 				var $idx = 0.U64
 				var $prev_was_ord = Bool.False
 				for raw_item in items {
-					(r, s) = resolve(raw_item, env)?
+					(r, s) = resolve(raw_item, env, hole_sort)?
 					if s == NumList {
 						return Err(fmt_err(span, "list literal is not valid in '=='"))
 					}
@@ -1330,25 +1441,25 @@ SolveDsl := [].{
 		CmpChain(exprs, ops, s) => {
 			var $out = List.with_capacity(exprs.len())
 			for e in exprs {
-				r = expect_resolved(e, env, Num, "comparison operand")?
+				r = expect_resolved(e, env, hole_sort, Num, "comparison operand")?
 				$out = $out.append(r)
 			}
 			Ok((Expr.(CmpChain($out, ops, s)), Flag))
 		}
 		SignedCmp(op, a, b, s) => {
-			a1 = expect_resolved(a, env, Num, "signed comparison operand")?
-			b1 = expect_resolved(b, env, Num, "signed comparison operand")?
+			a1 = expect_resolved(a, env, hole_sort, Num, "signed comparison operand")?
+			b1 = expect_resolved(b, env, hole_sort, Num, "signed comparison operand")?
 			Ok((Expr.(SignedCmp(op, a1, b1, s)), Flag))
 		}
 		Logic(op, a, b, s) => {
-			a1 = expect_resolved(a, env, Flag, "logical operand")?
-			b1 = expect_resolved(b, env, Flag, "logical operand")?
+			a1 = expect_resolved(a, env, hole_sort, Flag, "logical operand")?
+			b1 = expect_resolved(b, env, hole_sort, Flag, "logical operand")?
 			Ok((Expr.(Logic(op, a1, b1, s)), Flag))
 		}
 		AllMany(items, s) => {
 			var $out = List.with_capacity(items.len())
 			for item in items {
-				r = expect_resolved(item, env, Flag, "'and' operand")?
+				r = expect_resolved(item, env, hole_sort, Flag, "'and' operand")?
 				$out = $out.append(r)
 			}
 			Ok((Expr.(AllMany($out, s)), Flag))
@@ -1356,16 +1467,440 @@ SolveDsl := [].{
 		AnyMany(items, s) => {
 			var $out = List.with_capacity(items.len())
 			for item in items {
-				r = expect_resolved(item, env, Flag, "'or' operand")?
+				r = expect_resolved(item, env, hole_sort, Flag, "'or' operand")?
 				$out = $out.append(r)
 			}
 			Ok((Expr.(AnyMany($out, s)), Flag))
 		}
 	}
 
+	# -- Schema-aware resolution with bit-width & Flex range checking ---------
+
+	type_sort_name : TypeInfo -> Str
+	type_sort_name = |t| match t {
+		NumT(Known(w)) => "${w.to_str()}-bit Uint"
+		NumT(Flex(_)) => "Uint"
+		FlagT => "Claim"
+		NumListT(_) => "list literal"
+	}
+
+	path_root : Str -> Str
+	path_root = |path| match path.split_first(".") {
+		Ok({ before, after: _ }) => before
+		Err(_) => path
+	}
+
+	join_paths : List(Str) -> Str
+	join_paths = |paths| if paths.is_empty() {
+		"(none)"
+	} else {
+		Str.join_with(paths, ", ")
+	}
+
+	merge_flex : FlexBound, FlexBound -> FlexBound
+	merge_flex = |a, b| match (a, b) {
+		(Empty, other) => other
+		(other, Empty) => other
+		(Max(x), Max(y)) => if y.value > x.value {
+			Max(y)
+		} else {
+			Max(x)
+		}
+	}
+
+	check_flex_bound : FlexBound, U8 -> Try({}, Str)
+	check_flex_bound = |bound, width| match bound {
+		Empty => Ok({})
+		Max({ value, span }) => {
+			max = Term.mask(width)
+			if value > max {
+				Err(fmt_err(span, "literal ${value.to_str()} does not fit in ${width.to_str()}-bit Uint (max ${max.to_str()})"))
+			} else {
+				Ok({})
+			}
+		}
+	}
+
+	unify_widths : WidthInfo, WidthInfo, Span -> Try(WidthInfo, Str)
+	unify_widths = |wa, wb, span| match (wa, wb) {
+		(Flex(fa), Flex(fb)) => Ok(Flex(merge_flex(fa, fb)))
+		(Known(w), Flex(fb)) => {
+			check_flex_bound(fb, w)?
+			Ok(Known(w))
+		}
+		(Flex(fa), Known(w)) => {
+			check_flex_bound(fa, w)?
+			Ok(Known(w))
+		}
+		(Known(a), Known(b)) if a == b => Ok(Known(a))
+		(Known(a), Known(b)) => Err(fmt_err(span, "width mismatch: ${a.to_str()}-bit Uint vs ${b.to_str()}-bit Uint"))
+	}
+
+	expect_typed_flag : Expr, Dict(Str, TypeInfo), SchemaEnv, List(Str), Str -> Try(Expr, Str)
+	expect_typed_flag = |expr, env, schema, paths, ctx| {
+		(out, got) = resolve_typed(expr, env, schema, paths)?
+		match got {
+			FlagT => Ok(out)
+			other => Err(fmt_err(expr_span(expr), "${ctx}: expected Claim, got ${type_sort_name(other)}"))
+		}
+	}
+
+	expect_typed_num : Expr, Dict(Str, TypeInfo), SchemaEnv, List(Str), Str -> Try((Expr, WidthInfo), Str)
+	expect_typed_num = |expr, env, schema, paths, ctx| {
+		(out, got) = resolve_typed(expr, env, schema, paths)?
+		match got {
+			NumT(w) => Ok((out, w))
+			other => Err(fmt_err(expr_span(expr), "${ctx}: expected Uint, got ${type_sort_name(other)}"))
+		}
+	}
+
+	expect_typed_list : Expr, Dict(Str, TypeInfo), SchemaEnv, List(Str), Str -> Try((Expr, WidthInfo), Str)
+	expect_typed_list = |expr, env, schema, paths, ctx| {
+		(out, got) = resolve_typed(expr, env, schema, paths)?
+		match got {
+			NumListT(w) => Ok((out, w))
+			other => Err(fmt_err(expr_span(expr), "${ctx}: expected list literal, got ${type_sort_name(other)}"))
+		}
+	}
+
+	resolve_typed : Expr, Dict(Str, TypeInfo), SchemaEnv, List(Str) -> Try((Expr, TypeInfo), Str)
+	resolve_typed = |expr, env, schema, paths| match expr {
+		Hole(_, span) => Err(fmt_err(span, "interpolation '\${...}' is not supported inside schema-compiled rules"))
+		NumLit(n, s) => Ok((Expr.(NumLit(n, s)), NumT(Flex(Max({ value: n, span: s })))))
+		BoolLit(b, s) => Ok((Expr.(BoolLit(b, s)), FlagT))
+		Var(name, span) => match env.get(name) {
+			Ok(type) => Ok((Expr.(Var(name, span)), type))
+			Err(_) => {
+				root = path_root(name)
+				if name.contains(".") and env.contains(root) {
+					return Err(fmt_err(span, "local binding '${root}' shadows schema path '${name}'"))
+				}
+				match schema.get(name) {
+					Ok({ leaf_slot, sort: Word(w) }) => Ok((Expr.(SchemaSlot(leaf_slot, Num, span)), NumT(Known(w))))
+					Ok({ leaf_slot, sort: Bit }) => Ok((Expr.(SchemaSlot(leaf_slot, Flag, span)), FlagT))
+					Err(_) => Err(fmt_err(span, "unknown field '${name}' (available: ${join_paths(paths)})"))
+				}
+			}
+		}
+		SchemaSlot(_, _, span) => Err(fmt_err(span, "internal schema slot before resolution"))
+		Paren(inner, _) => resolve_typed(inner, env, schema, paths)
+		ListLit(items, span) => {
+			var $out = List.with_capacity(items.len())
+			var $shared_w = Flex(Empty)
+			for item in items {
+				(r, w) = expect_typed_num(item, env, schema, paths, "list element")?
+				$shared_w = unify_widths($shared_w, w, expr_span(item))?
+				$out = $out.append(r)
+			}
+			Ok((Expr.(ListLit($out, span)), NumListT($shared_w)))
+		}
+		Let(name, rhs, body, _, span) => {
+			(rhs1, rhs_t) = resolve_typed(rhs, env, schema, paths)?
+			if match rhs_t {
+				NumListT(_) => Bool.True
+				_ => Bool.False
+			} {
+				return Err(fmt_err(span, "cannot bind a list expression with 'let'"))
+			}
+			(body1, body_t) = resolve_typed(body, env.insert(name, rhs_t), schema, paths)?
+			uses = count_uses(body1, name)
+			if uses == 0 {
+				return Err(fmt_err(span, "unused binding '${name}'"))
+			}
+			Ok((Expr.(Let(name, rhs1, body1, uses, span)), body_t))
+		}
+		If(cond, t, e, span) => {
+			cond1 = expect_typed_flag(cond, env, schema, paths, "if condition")?
+			(t1, tt) = resolve_typed(t, env, schema, paths)?
+			(e1, et) = resolve_typed(e, env, schema, paths)?
+			res_t = match (tt, et) {
+				(FlagT, FlagT) => FlagT
+				(NumT(wt), NumT(we)) => NumT(unify_widths(wt, we, span)?)
+				_ => return Err(fmt_err(span, "if branches must have the same type (both Uint or both Claim), got ${type_sort_name(tt)} and ${type_sort_name(et)}"))
+			}
+			Ok((Expr.(If(cond1, t1, e1, span)), res_t))
+		}
+		BitNot(a, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "bitwise '~'")?
+			Ok((Expr.(BitNot(a1, s)), NumT(wa)))
+		}
+		LogNot(a, s) => {
+			a1 = expect_typed_flag(a, env, schema, paths, "logical 'not'")?
+			Ok((Expr.(LogNot(a1, s)), FlagT))
+		}
+		BinArith(op, a, b, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "arithmetic operand")?
+			(b1, wb) = expect_typed_num(b, env, schema, paths, "arithmetic operand")?
+			w = unify_widths(wa, wb, s)?
+			Ok((Expr.(BinArith(op, a1, b1, s)), NumT(w)))
+		}
+		Shift(dir, a, cnt, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "shift operand")?
+			Ok((Expr.(Shift(dir, a1, cnt, s)), NumT(wa)))
+		}
+		ShiftBy(dir, a, c, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "shift value")?
+			(c1, _) = expect_typed_num(c, env, schema, paths, "shift count")?
+			Ok((Expr.(ShiftBy(dir, a1, c1, s)), NumT(wa)))
+		}
+		Bits(a, lo, hi, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "'bits' operand")?
+			match wa {
+				Known(aw) => if hi > aw {
+					return Err(fmt_err(s, "'bits' upper bound ${hi.to_str()} exceeds ${aw.to_str()}-bit operand width"))
+				}
+				Flex(_) => {}
+			}
+			Ok((Expr.(Bits(a1, lo, hi, s)), NumT(Known(hi - lo))))
+		}
+		Concat(hi, lo, s) => {
+			(hi1, wh) = expect_typed_num(hi, env, schema, paths, "'concat' high operand")?
+			(lo1, wl) = expect_typed_num(lo, env, schema, paths, "'concat' low operand")?
+			match (wh, wl) {
+				(Known(ah), Known(al)) => {
+					total = ah.to_u16() + al.to_u16()
+					if total > 64 {
+						Err(fmt_err(s, "'concat' combined width ${total.to_str()} exceeds 64 bits"))
+					} else {
+						Ok((Expr.(Concat(hi1, lo1, s)), NumT(Known(ah + al))))
+					}
+				}
+				_ => Err(fmt_err(s, "'concat' operands must have known bit widths (unsized literal is not allowed)"))
+			}
+		}
+		BitCount(op, a, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "bit-count operand")?
+			Ok((Expr.(BitCount(op, a1, s)), NumT(wa)))
+		}
+		Select(items, idx, s) => {
+			(items1, wi) = expect_typed_list(items, env, schema, paths, "'select' items")?
+			if is_empty_list(items1) {
+				return Err(fmt_err(expr_span(items), "'select' requires a non-empty list of items (use 'select_or' for an empty-list fallback)"))
+			}
+			(idx1, _) = expect_typed_num(idx, env, schema, paths, "'select' index")?
+			Ok((Expr.(Select(items1, idx1, s)), NumT(wi)))
+		}
+		SelectOr(items, idx, fb, s) => {
+			(items1, wi) = expect_typed_list(items, env, schema, paths, "'select_or' items")?
+			(idx1, _) = expect_typed_num(idx, env, schema, paths, "'select_or' index")?
+			(fb1, wf) = expect_typed_num(fb, env, schema, paths, "'select_or' fallback")?
+			w = unify_widths(wi, wf, s)?
+			Ok((Expr.(SelectOr(items1, idx1, fb1, s)), NumT(w)))
+		}
+		Update(items, idx, val, s) => {
+			(items1, wi) = expect_typed_list(items, env, schema, paths, "'update' items")?
+			if is_empty_list(items1) {
+				return Err(fmt_err(expr_span(items), "'update' requires a non-empty list of items"))
+			}
+			(idx1, _) = expect_typed_num(idx, env, schema, paths, "'update' index")?
+			(val1, wv) = expect_typed_num(val, env, schema, paths, "'update' value")?
+			w = unify_widths(wi, wv, s)?
+			Ok((Expr.(Update(items1, idx1, val1, s)), NumListT(w)))
+		}
+		Resize(mode, a, w, s) => {
+			(a1, _) = expect_typed_num(a, env, schema, paths, "resize operand")?
+			Ok((Expr.(Resize(mode, a1, w, s)), NumT(Known(w))))
+		}
+		Overflows(op, a, b, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "overflow check operand")?
+			(b1, wb) = expect_typed_num(b, env, schema, paths, "overflow check operand")?
+			_ = unify_widths(wa, wb, s)?
+			Ok((Expr.(Overflows(op, a1, b1, s)), FlagT))
+		}
+		OrdChain(exprs, ops, s) => {
+			var $out = List.with_capacity(exprs.len())
+			var $shared_w = Flex(Empty)
+			for e in exprs {
+				(r, w) = expect_typed_num(e, env, schema, paths, "comparison operand")?
+				$shared_w = unify_widths($shared_w, w, expr_span(e))?
+				$out = $out.append(r)
+			}
+			Ok((Expr.(CmpChain($out, ops.map(ord_to_cmp), s)), FlagT))
+		}
+		NeqPair(a, b, span) => {
+			(a1, ta) = resolve_typed(a, env, schema, paths)?
+			(b1, tb) = resolve_typed(b, env, schema, paths)?
+			match (ta, tb) {
+				(NumListT(_), _) | (_, NumListT(_)) => Err(fmt_err(span, "list literal is not valid in '!='"))
+				(NumT(wa), NumT(wb)) => {
+					_ = unify_widths(wa, wb, span)?
+					Ok((Expr.(CmpChain([a1, b1], [Neq], span)), FlagT))
+				}
+				(FlagT, FlagT) => Ok((Expr.(LogNot(Expr.(Logic(Iff, a1, b1, span)), span)), FlagT))
+				_ => Err(fmt_err(span, "cannot compare ${type_sort_name(ta)} and ${type_sort_name(tb)} with '!='"))
+			}
+		}
+		EqSeq(items, span) => {
+			if items.len() == 2 {
+				raw_a = items.get(0) ?? Expr.(BoolLit(Bool.True, span))
+				raw_b = items.get(1) ?? Expr.(BoolLit(Bool.True, span))
+				(a1, ta) = resolve_typed(raw_a, env, schema, paths)?
+				(b1, tb) = resolve_typed(raw_b, env, schema, paths)?
+				match (ta, tb) {
+					(NumListT(_), _) | (_, NumListT(_)) =>
+						Err(fmt_err(span, "list literal is not valid in '=='"))
+					(FlagT, FlagT) => match (is_unparen_ord_chain(raw_a), is_unparen_ord_chain(raw_b)) {
+						(Ok(_), Ok(_)) =>
+							Err(fmt_err(span, "ambiguous '==' between unparenthesized comparisons; add parentheses or use '<=>'"))
+						_ => Ok((Expr.(Logic(Iff, a1, b1, span)), FlagT))
+					}
+					(NumT(wa), NumT(wb)) => {
+						_ = unify_widths(wa, wb, span)?
+						Ok((Expr.(CmpChain([a1, b1], [Eq], span)), FlagT))
+					}
+					(NumT(wa), FlagT) => match (is_unparen_ord_chain(raw_b), b1) {
+						(Ok(_), CmpChain(sub_e, sub_ops, _)) => {
+							all_e = [a1].concat(sub_e)
+							_ = check_cmp_chain_widths([wa].concat(sub_e.map(|se| typed_expr_width(se, env, schema))), span)?
+							Ok((Expr.(CmpChain(all_e, [Eq].concat(sub_ops), span)), FlagT))
+						}
+						_ => Err(fmt_err(span, "cannot compare ${type_sort_name(ta)} and ${type_sort_name(tb)} with '=='"))
+					}
+					(FlagT, NumT(wb)) => match (is_unparen_ord_chain(raw_a), a1) {
+						(Ok(_), CmpChain(sub_e, sub_ops, _)) => {
+							all_e = sub_e.append(b1)
+							_ = check_cmp_chain_widths(sub_e.map(|se| typed_expr_width(se, env, schema)).append(wb), span)?
+							Ok((Expr.(CmpChain(all_e, sub_ops.append(Eq), span)), FlagT))
+						}
+						_ => Err(fmt_err(span, "cannot compare ${type_sort_name(ta)} and ${type_sort_name(tb)} with '=='"))
+					}
+				}
+			} else {
+				var $flat_exprs = []
+				var $flat_ops = []
+				var $flat_widths = []
+				var $idx = 0.U64
+				var $prev_was_ord = Bool.False
+				for raw_item in items {
+					(r, t) = resolve_typed(raw_item, env, schema, paths)?
+					if $idx > 0 {
+						$flat_ops = $flat_ops.append(Eq)
+					}
+					match t {
+						NumListT(_) => return Err(fmt_err(span, "list literal is not valid in '=='"))
+						NumT(w) => {
+							$flat_exprs = $flat_exprs.append(r)
+							$flat_widths = $flat_widths.append(w)
+							$prev_was_ord = Bool.False
+						}
+						FlagT => match (is_unparen_ord_chain(raw_item), r) {
+							(Ok(_), CmpChain(sub_e, sub_ops, _)) => {
+								if $prev_was_ord {
+									return Err(fmt_err(span, "ambiguous '==' between unparenthesized comparisons; add parentheses or use '<=>'"))
+								}
+								$flat_exprs = $flat_exprs.concat(sub_e)
+								$flat_widths = $flat_widths.concat(sub_e.map(|se| typed_expr_width(se, env, schema)))
+								$flat_ops = $flat_ops.concat(sub_ops)
+								$prev_was_ord = Bool.True
+							}
+							_ => return Err(fmt_err(span, "cannot chain '==' on Claim; use parentheses or 'and'"))
+						}
+					}
+					$idx = $idx + 1
+				}
+				_ = check_cmp_chain_widths($flat_widths, span)?
+				Ok((Expr.(CmpChain($flat_exprs, $flat_ops, span)), FlagT))
+			}
+		}
+		CmpChain(exprs, ops, s) => {
+			var $out = List.with_capacity(exprs.len())
+			var $shared_w = Flex(Empty)
+			for e in exprs {
+				(r, w) = expect_typed_num(e, env, schema, paths, "comparison operand")?
+				$shared_w = unify_widths($shared_w, w, expr_span(e))?
+				$out = $out.append(r)
+			}
+			Ok((Expr.(CmpChain($out, ops, s)), FlagT))
+		}
+		SignedCmp(op, a, b, s) => {
+			(a1, wa) = expect_typed_num(a, env, schema, paths, "signed comparison operand")?
+			(b1, wb) = expect_typed_num(b, env, schema, paths, "signed comparison operand")?
+			_ = unify_widths(wa, wb, s)?
+			Ok((Expr.(SignedCmp(op, a1, b1, s)), FlagT))
+		}
+		Logic(op, a, b, s) => {
+			a1 = expect_typed_flag(a, env, schema, paths, "logical operand")?
+			b1 = expect_typed_flag(b, env, schema, paths, "logical operand")?
+			Ok((Expr.(Logic(op, a1, b1, s)), FlagT))
+		}
+		AllMany(items, s) => {
+			var $out = List.with_capacity(items.len())
+			for item in items {
+				r = expect_typed_flag(item, env, schema, paths, "'and' operand")?
+				$out = $out.append(r)
+			}
+			Ok((Expr.(AllMany($out, s)), FlagT))
+		}
+		AnyMany(items, s) => {
+			var $out = List.with_capacity(items.len())
+			for item in items {
+				r = expect_typed_flag(item, env, schema, paths, "'or' operand")?
+				$out = $out.append(r)
+			}
+			Ok((Expr.(AnyMany($out, s)), FlagT))
+		}
+	}
+
+	check_cmp_chain_widths : List(WidthInfo), Span -> Try(WidthInfo, Str)
+	check_cmp_chain_widths = |widths, span| {
+		var $shared_w = Flex(Empty)
+		for w in widths {
+			$shared_w = unify_widths($shared_w, w, span)?
+		}
+		Ok($shared_w)
+	}
+
+	typed_expr_width : Expr, Dict(Str, TypeInfo), SchemaEnv -> WidthInfo
+	typed_expr_width = |expr, env, schema| match expr {
+		NumLit(n, s) => Flex(Max({ value: n, span: s }))
+		Var(name, _) => match env.get(name) {
+			Ok(NumT(w)) => w
+			_ => match schema.get(name) {
+				Ok({ leaf_slot: _, sort: Word(w) }) => Known(w)
+				_ => Flex(Empty)
+			}
+		}
+		SchemaSlot(slot, _, _) => match Dict.to_list(schema).find_first(|(_, entry)| entry.leaf_slot == slot) {
+			Ok((_, { leaf_slot: _, sort: Word(w) })) => Known(w)
+			_ => Flex(Empty)
+		}
+		Paren(a, _) | BitNot(a, _) | Shift(_, a, _, _) | ShiftBy(_, a, _, _) | BitCount(_, a, _) =>
+			typed_expr_width(a, env, schema)
+		Bits(_, lo, hi, _) => Known(hi - lo)
+		Resize(_, _, w, _) => Known(w)
+		Concat(hi, lo, _) => match (typed_expr_width(hi, env, schema), typed_expr_width(lo, env, schema)) {
+			(Known(wh), Known(wl)) => Known(wh + wl)
+			_ => Flex(Empty)
+		}
+		BinArith(_, a, b, _) | If(_, a, b, _) | SelectOr(a, _, b, _) | Update(a, _, b, _) =>
+			match (typed_expr_width(a, env, schema), typed_expr_width(b, env, schema)) {
+				(Known(w), _) => Known(w)
+				(_, Known(w)) => Known(w)
+				(Flex(fa), Flex(fb)) => Flex(merge_flex(fa, fb))
+			}
+		Select(items, _, _) => typed_expr_width(items, env, schema)
+		ListLit(items, _) => {
+			var $w = Flex(Empty)
+			for item in items {
+				iw = typed_expr_width(item, env, schema)
+				$w = match ($w, iw) {
+					(Known(kw), _) => Known(kw)
+					(_, Known(kw)) => Known(kw)
+					(Flex(fa), Flex(fb)) => Flex(merge_flex(fa, fb))
+				}
+			}
+			$w
+		}
+		Let(name, rhs, body, _, _) => {
+			rw = typed_expr_width(rhs, env, schema)
+			typed_expr_width(body, env.insert(name, NumT(rw)), schema)
+		}
+		_ => Flex(Empty)
+	}
+
 	count_uses : Expr, Str -> U64
 	count_uses = |expr, target| match expr {
-		Hole(_, _) | NumLit(_, _) | BoolLit(_, _) => 0
+		Hole(_, _) | NumLit(_, _) | BoolLit(_, _) | SchemaSlot(_, _, _) => 0
 		Var(n, _) => if n == target {
 			1
 		} else {
@@ -1383,10 +1918,10 @@ SolveDsl := [].{
 			in_rhs + in_body
 		}
 		If(cond, th, el, _) => count_uses(cond, target) + count_uses(th, target) + count_uses(el, target)
-		SelectOr(items, idx, fb, _) => count_uses_list(items, target) + count_uses(idx, target) + count_uses(fb, target)
-		BinArith(_, a, b, _) | ShiftBy(_, a, b, _) | Concat(a, b, _) | Overflows(_, a, b, _) | SignedCmp(_, a, b, _) | Logic(_, a, b, _) | NeqPair(a, b, _) =>
+		SelectOr(items, idx, fb, _) => count_uses(items, target) + count_uses(idx, target) + count_uses(fb, target)
+		Update(items, idx, val, _) => count_uses(items, target) + count_uses(idx, target) + count_uses(val, target)
+		BinArith(_, a, b, _) | ShiftBy(_, a, b, _) | Concat(a, b, _) | Overflows(_, a, b, _) | SignedCmp(_, a, b, _) | Logic(_, a, b, _) | NeqPair(a, b, _) | Select(a, b, _) =>
 			count_uses(a, target) + count_uses(b, target)
-		Select(items, idx, _) => count_uses_list(items, target) + count_uses(idx, target)
 		ListLit(items, _) | OrdChain(items, _, _) | EqSeq(items, _) | CmpChain(items, _, _) | AllMany(items, _) | AnyMany(items, _) =>
 			count_uses_list(items, target)
 	}
@@ -1400,12 +1935,19 @@ SolveDsl := [].{
 		$sum
 	}
 
-	# -- Runtime lowering to `Term` with `Term.Given` sharing -----------------
+	# -- Runtime lowering to `Term` with eager `let` and `Term.Given` sharing -
 
 	as_term : Val -> Term
 	as_term = |v| match v {
 		U(t) => t
 		C(t) => t
+		UList(_) => crash "SolveDsl internal error: list value where scalar term expected"
+	}
+
+	as_list : Val -> List(Term)
+	as_list = |v| match v {
+		UList(ts) => ts
+		_ => crash "SolveDsl internal error: scalar value where list expected"
 	}
 
 	is_trivial_term : Term -> Bool
@@ -1414,36 +1956,185 @@ SolveDsl := [].{
 		_ => Bool.False
 	}
 
-	eval : Expr, List(Term), Dict(Str, Val), List(Term) -> EvalOut
-	eval = |expr, holes, env, defs0| match expr {
-		Hole(idx, _) => { val: U(holes.get(idx) ?? Lit(0)), defs: defs0 }
+	has_var_flag_ref : Term -> Bool
+	has_var_flag_ref = |term| match term {
+		Var(_, _) | Flag(_) | Ref(_) | Given(_, _) => Bool.True
+		Lit(_) | Const(_, _) | Truth(_) => Bool.False
+		Shared(_, a) | BitNot(a) | Shift(_, a, _) | Resize(_, a, _) | SignedResize(a, _) | Not(a) | Bits(a, _, _) | BitCount(_, a) =>
+			has_var_flag_ref(a)
+		Arith(_, a, b) | Overflows(_, a, b) | Compare(_, a, b) | Signed(_, a, b) | SignedOverflows(_, a, b) | SignedCompare(_, a, b) | Implies(a, b) | Same(a, b) | ShiftBy(_, a, b) | Concat(a, b) | SignedDiv(_, a, b) =>
+			has_var_flag_ref(a) or has_var_flag_ref(b)
+		Choose(c, a, b) => has_var_flag_ref(c) or has_var_flag_ref(a) or has_var_flag_ref(b)
+		All(items) | Any(items) => items.any(has_var_flag_ref)
+		Select(items, idx) => has_var_flag_ref(idx) or items.any(has_var_flag_ref)
+		SelectOr(items, idx, fb) => has_var_flag_ref(idx) or has_var_flag_ref(fb) or items.any(has_var_flag_ref)
+		Update(items, idx, val, _) => has_var_flag_ref(idx) or has_var_flag_ref(val) or items.any(has_var_flag_ref)
+	}
+
+	closed_literal_only : Term -> Bool
+	closed_literal_only = |term| Term.literal_only(term) and !has_var_flag_ref(term)
+
+	may_fault : Term, List(Term) -> Bool
+	may_fault = |term, defs| may_fault_in(term, defs, defs.len() + 1)
+
+	may_fault_in : Term, List(Term), U64 -> Bool
+	may_fault_in = |term, defs, fuel| match term {
+		Lit(_) | Const(_, _) | Var(_, _) | Flag(_) | Truth(_) => Bool.False
+		Arith(op, a, b) => match op {
+			Div | Rem | Plus | Minus | Times => Bool.True
+			PlusWrap | MinusWrap | TimesWrap | BitAnd | BitOr | BitXor =>
+				may_fault_in(a, defs, fuel) or may_fault_in(b, defs, fuel)
+		}
+		Signed(_, _, _) | SignedDiv(_, _, _) | Resize(Checked, _, _) | SignedResize(_, _) | Select(_, _) | Update(_, _, _, _) | Bits(_, _, _) | Concat(_, _) =>
+			Bool.True
+		Ref(idx) => if fuel == 0 {
+			Bool.True
+		} else {
+			match defs.get(idx) {
+				Ok(def) => may_fault_in(def, defs, fuel - 1)
+				Err(_) => Bool.True
+			}
+		}
+		Given(local_defs, body) => may_fault_in(body, local_defs, local_defs.len() + 1)
+		Compare(_, a, b) | SignedCompare(_, a, b) | Overflows(_, a, b) | SignedOverflows(_, a, b) | Same(a, b) | Implies(a, b) | ShiftBy(_, a, b) =>
+			may_fault_in(a, defs, fuel) or may_fault_in(b, defs, fuel)
+		BitNot(a) | Shift(_, a, _) | BitCount(_, a) | Resize(Wrap, a, _) | Not(a) | Shared(_, a) =>
+			may_fault_in(a, defs, fuel)
+		All(items) | Any(items) => items.any(|item| may_fault_in(item, defs, fuel))
+		Choose(c, a, b) =>
+			may_fault_in(c, defs, fuel)
+				or may_fault_in(a, defs, fuel)
+				or may_fault_in(b, defs, fuel)
+		SelectOr(items, idx, fb) =>
+			may_fault_in(idx, defs, fuel)
+				or may_fault_in(fb, defs, fuel)
+				or items.any(|item| may_fault_in(item, defs, fuel))
+	}
+
+	always_evaluated : Expr, Str -> Bool
+	always_evaluated = |expr, name| match expr {
+		Hole(_, _) | NumLit(_, _) | BoolLit(_, _) | SchemaSlot(_, _, _) | ListLit(_, _) => Bool.False
+		Var(n, _) => n == name
+		Paren(a, _) | BitNot(a, _) | LogNot(a, _) | Shift(_, a, _, _) | BitCount(_, a, _) | Resize(_, a, _, _) | Bits(a, _, _, _) =>
+			always_evaluated(a, name)
+		Let(n, rhs, body, _, _) =>
+			always_evaluated(rhs, name) or (n != name and always_evaluated(body, name))
+		If(cond, th, el, _) =>
+			always_evaluated(cond, name) or (always_evaluated(th, name) and always_evaluated(el, name))
+		BinArith(_, a, b, _) | ShiftBy(_, a, b, _) | Concat(a, b, _) | Overflows(_, a, b, _) | SignedCmp(_, a, b, _) | NeqPair(a, b, _) =>
+			always_evaluated(a, name) or always_evaluated(b, name)
+		Logic(_, a, _, _) => always_evaluated(a, name)
+		AllMany(items, _) | AnyMany(items, _) => match items.first() {
+			Ok(first) => always_evaluated(first, name)
+			Err(_) => Bool.False
+		}
+		CmpChain(exprs, _, _) => match exprs {
+			[a, b, ..] => always_evaluated(a, name) or always_evaluated(b, name)
+			[a] => always_evaluated(a, name)
+			[] => Bool.False
+		}
+		Select(_, idx, _) | SelectOr(_, idx, _, _) | Update(_, idx, _, _) => always_evaluated(idx, name)
+		OrdChain(_, _, _) | EqSeq(_, _) => Bool.False
+	}
+
+	eval : Expr, List(Term), Dict(Str, Val), List(Term), Sort, List(Term) -> EvalOut
+	eval = |expr, holes, env, defs0, hole_sort, leaves| match expr {
+		Hole(idx, _) => match hole_sort {
+			Num => { val: U(holes.get(idx) ?? Lit(0)), defs: defs0 }
+			Flag => { val: C(holes.get(idx) ?? Truth(Bool.True)), defs: defs0 }
+			NumList => crash "SolveDsl internal error: NumList hole sort"
+		}
 		NumLit(n, _) => { val: U(Lit(n)), defs: defs0 }
 		BoolLit(b, _) => { val: C(Truth(b)), defs: defs0 }
 		Var(name, _) => match env.get(name) {
 			Ok(v) => { val: v, defs: defs0 }
 			Err(_) => crash "SolveDsl internal error: unbound variable after compile-time check"
 		}
-		Paren(inner, _) => eval(inner, holes, env, defs0)
-		ListLit(_, _) => crash "SolveDsl internal error: bare list literal reached eval"
-		Let(name, rhs, body, uses, _) => {
-			r_out = eval(rhs, holes, env, defs0)
-			rhs_term = as_term(r_out.val)
-			if uses >= 2 and !is_trivial_term(rhs_term) and !Term.literal_only(rhs_term) {
-				idx = r_out.defs.len()
-				defs1 = r_out.defs.append(rhs_term)
-				ref_val = match r_out.val {
-					U(_) => U(Ref(idx))
-					C(_) => C(Ref(idx))
+		SchemaSlot(slot, sort, _) => match leaves.get(slot) {
+			Ok(leaf) => {
+				val = match sort {
+					Num => U(leaf)
+					Flag => C(leaf)
+					NumList => crash "SolveDsl internal error: NumList schema slot"
 				}
-				eval(body, holes, env.insert(name, ref_val), defs1)
+				{ val, defs: defs0 }
+			}
+			Err(_) => crash "SolveDsl internal error: schema leaf slot ${slot.to_str()} out of bounds"
+		}
+		Paren(inner, _) => eval(inner, holes, env, defs0, hole_sort, leaves)
+		ListLit(items, _) => {
+			(item_terms, defs1) = eval_list(items, holes, env, defs0, hole_sort, leaves)
+			{ val: UList(item_terms), defs: defs1 }
+		}
+		Let(name, rhs, body, uses, _) => {
+			r_out = eval(rhs, holes, env, defs0, hole_sort, leaves)
+			rhs_term = as_term(r_out.val)
+			if closed_literal_only(rhs_term) {
+				eval_ok = match Term.elaborate(rhs_term) {
+					Ok(elab) => match Term.eval(elab, []) {
+						Ok(_) => Bool.True
+						Err(_) => Bool.False
+					}
+					Err(_) => Bool.False
+				}
+				if eval_ok {
+					eval(body, holes, env.insert(name, r_out.val), r_out.defs, hole_sort, leaves)
+				} else {
+					idx = r_out.defs.len()
+					defs1 = r_out.defs.append(rhs_term)
+					ref_term = Ref(idx)
+					guard = match r_out.val {
+						U(_) => Compare(Eq, ref_term, ref_term)
+						C(_) => Same(ref_term, ref_term)
+						UList(_) => crash "SolveDsl internal error: list bound in let"
+					}
+					b_out = eval(body, holes, env.insert(name, r_out.val), defs1, hole_sort, leaves)
+					body_term = as_term(b_out.val)
+					wrapped = match b_out.val {
+						C(_) => C(All([guard, body_term]))
+						U(_) => U(Choose(guard, body_term, Lit(0)))
+						UList(_) => crash "SolveDsl internal error: list body"
+					}
+					{ val: wrapped, defs: b_out.defs }
+				}
 			} else {
-				eval(body, holes, env.insert(name, r_out.val), r_out.defs)
+				needs_force = may_fault(rhs_term, r_out.defs) and !always_evaluated(body, name)
+				should_hoist = !is_trivial_term(rhs_term) and (uses >= 2 or needs_force)
+				(bound_val, defs1) = if should_hoist {
+					idx = r_out.defs.len()
+					ref_val = match r_out.val {
+						U(_) => U(Ref(idx))
+						C(_) => C(Ref(idx))
+						UList(_) => crash "SolveDsl internal error: list bound in let"
+					}
+					(ref_val, r_out.defs.append(rhs_term))
+				} else {
+					(r_out.val, r_out.defs)
+				}
+				b_out = eval(body, holes, env.insert(name, bound_val), defs1, hole_sort, leaves)
+				if needs_force {
+					bound_term = as_term(bound_val)
+					guard = match bound_val {
+						U(_) => Compare(Eq, bound_term, bound_term)
+						C(_) => Same(bound_term, bound_term)
+						UList(_) => crash "SolveDsl internal error: list bound in let"
+					}
+					body_term = as_term(b_out.val)
+					wrapped = match b_out.val {
+						C(_) => C(All([guard, body_term]))
+						U(_) => U(Choose(guard, body_term, Lit(0)))
+						UList(_) => crash "SolveDsl internal error: list body"
+					}
+					{ val: wrapped, defs: b_out.defs }
+				} else {
+					b_out
+				}
 			}
 		}
 		If(cond, t, e, _) => {
-			c_out = eval(cond, holes, env, defs0)
-			t_out = eval(t, holes, env, c_out.defs)
-			e_out = eval(e, holes, env, t_out.defs)
+			c_out = eval(cond, holes, env, defs0, hole_sort, leaves)
+			t_out = eval(t, holes, env, c_out.defs, hole_sort, leaves)
+			e_out = eval(e, holes, env, t_out.defs, hole_sort, leaves)
 			c_term = as_term(c_out.val)
 			t_term = as_term(t_out.val)
 			e_term = as_term(e_out.val)
@@ -1455,16 +2146,16 @@ SolveDsl := [].{
 			{ val: res, defs: e_out.defs }
 		}
 		BitNot(a, _) => {
-			a_out = eval(a, holes, env, defs0)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
 			{ val: U(BitNot(as_term(a_out.val))), defs: a_out.defs }
 		}
 		LogNot(a, _) => {
-			a_out = eval(a, holes, env, defs0)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
 			{ val: C(Not(as_term(a_out.val))), defs: a_out.defs }
 		}
 		BinArith(op, a, b, _) => {
-			a_out = eval(a, holes, env, defs0)
-			b_out = eval(b, holes, env, a_out.defs)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
+			b_out = eval(b, holes, env, a_out.defs, hole_sort, leaves)
 			x = as_term(a_out.val)
 			y = as_term(b_out.val)
 			term = match op {
@@ -1488,40 +2179,46 @@ SolveDsl := [].{
 			{ val: U(term), defs: b_out.defs }
 		}
 		Shift(dir, a, count, _) => {
-			a_out = eval(a, holes, env, defs0)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
 			{ val: U(Shift(dir, as_term(a_out.val), count)), defs: a_out.defs }
 		}
 		ShiftBy(dir, a, count, _) => {
-			a_out = eval(a, holes, env, defs0)
-			c_out = eval(count, holes, env, a_out.defs)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
+			c_out = eval(count, holes, env, a_out.defs, hole_sort, leaves)
 			{ val: U(ShiftBy(dir, as_term(a_out.val), as_term(c_out.val))), defs: c_out.defs }
 		}
 		Bits(a, lo, hi, _) => {
-			a_out = eval(a, holes, env, defs0)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
 			{ val: U(Bits(as_term(a_out.val), lo, hi)), defs: a_out.defs }
 		}
 		Concat(hi, lo, _) => {
-			hi_out = eval(hi, holes, env, defs0)
-			lo_out = eval(lo, holes, env, hi_out.defs)
+			hi_out = eval(hi, holes, env, defs0, hole_sort, leaves)
+			lo_out = eval(lo, holes, env, hi_out.defs, hole_sort, leaves)
 			{ val: U(Concat(as_term(hi_out.val), as_term(lo_out.val))), defs: lo_out.defs }
 		}
 		BitCount(op, a, _) => {
-			a_out = eval(a, holes, env, defs0)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
 			{ val: U(BitCount(op, as_term(a_out.val))), defs: a_out.defs }
 		}
 		Select(items, idx, _) => {
-			(item_terms, defs1) = eval_list(items, holes, env, defs0)
-			idx_out = eval(idx, holes, env, defs1)
-			{ val: U(Select(item_terms, as_term(idx_out.val))), defs: idx_out.defs }
+			items_out = eval(items, holes, env, defs0, hole_sort, leaves)
+			idx_out = eval(idx, holes, env, items_out.defs, hole_sort, leaves)
+			{ val: U(Select(as_list(items_out.val), as_term(idx_out.val))), defs: idx_out.defs }
 		}
 		SelectOr(items, idx, fb, _) => {
-			(item_terms, defs1) = eval_list(items, holes, env, defs0)
-			idx_out = eval(idx, holes, env, defs1)
-			fb_out = eval(fb, holes, env, idx_out.defs)
-			{ val: U(SelectOr(item_terms, as_term(idx_out.val), as_term(fb_out.val))), defs: fb_out.defs }
+			items_out = eval(items, holes, env, defs0, hole_sort, leaves)
+			idx_out = eval(idx, holes, env, items_out.defs, hole_sort, leaves)
+			fb_out = eval(fb, holes, env, idx_out.defs, hole_sort, leaves)
+			{ val: U(SelectOr(as_list(items_out.val), as_term(idx_out.val), as_term(fb_out.val))), defs: fb_out.defs }
+		}
+		Update(items, idx, val, _) => {
+			items_out = eval(items, holes, env, defs0, hole_sort, leaves)
+			idx_out = eval(idx, holes, env, items_out.defs, hole_sort, leaves)
+			val_out = eval(val, holes, env, idx_out.defs, hole_sort, leaves)
+			{ val: UList(Term.update(as_list(items_out.val), as_term(idx_out.val), as_term(val_out.val))), defs: val_out.defs }
 		}
 		Resize(mode, a, width, _) => {
-			a_out = eval(a, holes, env, defs0)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
 			x = as_term(a_out.val)
 			term = match mode {
 				Checked => Resize(Checked, x, width)
@@ -1531,8 +2228,8 @@ SolveDsl := [].{
 			{ val: U(term), defs: a_out.defs }
 		}
 		Overflows(op, a, b, _) => {
-			a_out = eval(a, holes, env, defs0)
-			b_out = eval(b, holes, env, a_out.defs)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
+			b_out = eval(b, holes, env, a_out.defs, hole_sort, leaves)
 			x = as_term(a_out.val)
 			y = as_term(b_out.val)
 			term = match op {
@@ -1553,7 +2250,7 @@ SolveDsl := [].{
 			var $idx = 0.U64
 			last_idx = exprs.len() - 1
 			for e in exprs {
-				e_out = eval(e, holes, env, $defs)
+				e_out = eval(e, holes, env, $defs, hole_sort, leaves)
 				u = as_term(e_out.val)
 				if $idx > 0 and $idx < last_idx and !is_trivial_term(u) and !Term.literal_only(u) {
 					def_idx = e_out.defs.len()
@@ -1589,8 +2286,8 @@ SolveDsl := [].{
 			{ val: C(res), defs: $defs }
 		}
 		SignedCmp(op, a, b, _) => {
-			a_out = eval(a, holes, env, defs0)
-			b_out = eval(b, holes, env, a_out.defs)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
+			b_out = eval(b, holes, env, a_out.defs, hole_sort, leaves)
 			x = as_term(a_out.val)
 			y = as_term(b_out.val)
 			term = match op {
@@ -1602,8 +2299,8 @@ SolveDsl := [].{
 			{ val: C(term), defs: b_out.defs }
 		}
 		Logic(op, a, b, _) => {
-			a_out = eval(a, holes, env, defs0)
-			b_out = eval(b, holes, env, a_out.defs)
+			a_out = eval(a, holes, env, defs0, hole_sort, leaves)
+			b_out = eval(b, holes, env, a_out.defs, hole_sort, leaves)
 			x = as_term(a_out.val)
 			y = as_term(b_out.val)
 			term = match op {
@@ -1615,21 +2312,21 @@ SolveDsl := [].{
 			{ val: C(term), defs: b_out.defs }
 		}
 		AllMany(items, _) => {
-			(terms, defs1) = eval_list(items, holes, env, defs0)
+			(terms, defs1) = eval_list(items, holes, env, defs0, hole_sort, leaves)
 			{ val: C(All(terms)), defs: defs1 }
 		}
 		AnyMany(items, _) => {
-			(terms, defs1) = eval_list(items, holes, env, defs0)
+			(terms, defs1) = eval_list(items, holes, env, defs0, hole_sort, leaves)
 			{ val: C(Any(terms)), defs: defs1 }
 		}
 	}
 
-	eval_list : List(Expr), List(Term), Dict(Str, Val), List(Term) -> (List(Term), List(Term))
-	eval_list = |items, holes, env, defs0| {
+	eval_list : List(Expr), List(Term), Dict(Str, Val), List(Term), Sort, List(Term) -> (List(Term), List(Term))
+	eval_list = |items, holes, env, defs0, hole_sort, leaves| {
 		var $defs = defs0
 		var $out = List.with_capacity(items.len())
 		for item in items {
-			out = eval(item, holes, env, $defs)
+			out = eval(item, holes, env, $defs, hole_sort, leaves)
 			$defs = out.defs
 			$out = $out.append(as_term(out.val))
 		}
@@ -1739,4 +2436,56 @@ expect {
 		and is_err(SolveDsl.compile_claim(["select([], 0) == 0"]))
 		and is_err(SolveDsl.compile_claim(["bits(1, 5, 5) == 0"]))
 		and is_err(SolveDsl.compile_claim(["true == false == true"]))
+}
+
+## M1/M2/M3: `compile_prop`, `Update`, eager `let` recursive `may_fault`, and `eval_with_leaves`.
+expect {
+	a = Term.Var(0, 8)
+	b = Term.Var(1, 8)
+	c = Term.Var(2, 8)
+	cond = Term.Flag(2)
+	prop_ok = match SolveDsl.compile_prop(["", " => not ", ""]) {
+		Ok(ast) => SolveDsl.eval_prop(ast, [Compare(Lt, a, b), Truth(Bool.False)]) == Implies(Compare(Lt, a, b), Not(Truth(Bool.False)))
+		Err(_) => Bool.False
+	}
+	dead_cmp_ok = match SolveDsl.compile_claim(["let q = (", " // ", ") == 0\nif ", " != 0 then true else q"]) {
+		Ok(ast) =>
+			SolveDsl.eval_claim(ast, [a, b, c])
+				== Given([Compare(Eq, Arith(Div, a, b), Lit(0))], All([Same(Ref(0), Ref(0)), Choose(Not(Compare(Eq, c, Lit(0))), Truth(Bool.True), Ref(0))]))
+		Err(_) => Bool.False
+	}
+	dead_wrap_ok = match SolveDsl.compile_uint(["let x = ", " // ", "\nlet q = plus_wrap(x, 1)\nif ", " != 0 then 0 else q"]) {
+		Ok(ast) =>
+			SolveDsl.eval_uint(ast, [a, b, c])
+				== Given([Arith(PlusWrap, Arith(Div, a, b), Lit(1))], Choose(Compare(Eq, Ref(0), Ref(0)), Choose(Not(Compare(Eq, c, Lit(0))), Lit(0), Ref(0)), Lit(0)))
+		Err(_) => Bool.False
+	}
+	dead_bits_ok = match SolveDsl.compile_uint(["let s = bits(", ", 0, 4)\nif ", " != 0 then 0 else s"]) {
+		Ok(ast) =>
+			SolveDsl.eval_uint(ast, [a, c])
+				== Given([Bits(a, 0, 4)], Choose(Compare(Eq, Ref(0), Ref(0)), Choose(Not(Compare(Eq, c, Lit(0))), Lit(0), Ref(0)), Lit(0)))
+		Err(_) => Bool.False
+	}
+	dead_concat_ok = match SolveDsl.compile_uint(["let s = concat(", ", ", ")\nif ", " != 0 then 0 else s"]) {
+		Ok(ast) =>
+			SolveDsl.eval_uint(ast, [a, b, c])
+				== Given([Concat(a, b)], Choose(Compare(Eq, Ref(0), Ref(0)), Choose(Not(Compare(Eq, c, Lit(0))), Lit(0), Ref(0)), Lit(0)))
+		Err(_) => Bool.False
+	}
+	local_div_no_given = match SolveDsl.compile_claim(["let q = ", " // ", "\nq == 0"]) {
+		Ok(ast) => SolveDsl.eval_claim(ast, [a, b]) == Compare(Eq, Arith(Div, a, b), Lit(0))
+		Err(_) => Bool.False
+	}
+	schema = Dict.from_list([("w.x", { leaf_slot: 0, sort: Word(8) }), ("w.y", { leaf_slot: 1, sort: Word(8) }), ("w.cond", { leaf_slot: 2, sort: Bit })])
+	schema_ok = match SolveDsl.compile_rule_with_schema("w.x <= w.y", schema, ["w.x", "w.y", "w.cond"]) {
+		Ok(ast) => SolveDsl.eval_with_leaves(ast, [a, b, cond]) == Compare(Lte, a, b)
+		Err(_) => Bool.False
+	}
+	schema_eager_ok = match SolveDsl.compile_rule_with_schema("let q = (w.x // w.y) == 0\nif w.cond then true else q", schema, ["w.x", "w.y", "w.cond"]) {
+		Ok(ast) =>
+			SolveDsl.eval_with_leaves(ast, [a, b, cond])
+				== Given([Compare(Eq, Arith(Div, a, b), Lit(0))], All([Same(Ref(0), Ref(0)), Choose(cond, Truth(Bool.True), Ref(0))]))
+		Err(_) => Bool.False
+	}
+	prop_ok and dead_cmp_ok and dead_wrap_ok and dead_bits_ok and dead_concat_ok and local_div_no_given and schema_ok and schema_eager_ok
 }

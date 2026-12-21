@@ -17,25 +17,18 @@ WindowEvent : [Send, Receive, Ack]
 window_bound : U64
 window_bound = 4
 
-window_same : WindowState(Solve.Uint), WindowState(Solve.Uint) -> Solve.Claim
-window_same = |a, b| Solve.all([a.acked.eq(b.acked), a.got.eq(b.got), a.sent.eq(b.sent)])
-
-window_choose : Solve.Claim, WindowState(Solve.Uint), WindowState(Solve.Uint) -> WindowState(Solve.Uint)
-window_choose = |c, a, b| {
-	acked: Solve.if_else(c, a.acked, b.acked),
-	got: Solve.if_else(c, a.got, b.got),
-	sent: Solve.if_else(c, a.sent, b.sent),
-}
-
-window_share : WindowState(Solve.Uint) -> WindowState(Solve.Uint)
-window_share = |s| { acked: s.acked.shared(), got: s.got.shared(), sent: s.sent.shared() }
-
-## Shared unannotated arithmetic helpers: identical for concrete `U64` and symbolic `Solve.Uint`.
+## Shared unannotated arithmetic helper for concrete `U64` and symbolic `Solve.Uint`.
 bump_sent = |s| { acked: s.acked, got: s.got, sent: s.sent + 1 }
 
 bump_got = |s| { acked: s.acked, got: s.got + 1, sent: s.sent }
 
 bump_acked = |s| { acked: s.acked + 1, got: s.got, sent: s.sent }
+
+compile_window_step : Solve.Vars(WindowState(Solve.Uint)), WindowEvent, Str -> (WindowState(Solve.Uint) -> WindowState(Solve.Uint))
+compile_window_step = |vars, ev, src| match Model.symbolic_step(vars, Solve.pure(ev), src) {
+	Ok(step_fn) => |s| step_fn(s, ev)
+	Err(InvalidRule(msg)) => crash "window step failed to compile: ${msg}"
+}
 
 WindowSpec : {
 	vars : Solve.Vars(WindowState(Solve.Uint)),
@@ -100,19 +93,16 @@ mk_window_spec = |uint_var, zero, highest, wire_bits, full_bits| {
 }
 
 mk_window : WindowSpec, Model.SymbolicAction(WindowState(Solve.Uint), WindowEvent), List(Model.Rule(WindowState(Solve.Uint), WindowEvent, Solve.Claim)) -> Model.SymbolicMachine(WindowState(Solve.Uint), WindowEvent)
-mk_window = |spec, send_act, rules| {
+mk_window = |spec, send_act, rules| Model.auto_symbolic_machine({
 	vars: spec.vars,
 	init: spec.init,
-	same: window_same,
-	choose: window_choose,
-	share: window_share,
 	actions: [
 		send_act,
-		Model.symbolic_action(Receive, |s| s.got.lt(s.sent), bump_got),
-		Model.symbolic_action(Ack, |s| s.acked.lt(s.got), bump_acked),
+		Model.symbolic_action(Receive, |s| s.got.lt(s.sent), compile_window_step(spec.vars, Receive, "got' = got + 1")),
+		Model.symbolic_action(Ack, |s| s.acked.lt(s.got), compile_window_step(spec.vars, Ack, "acked' = acked + 1")),
 	],
 	rules,
-}
+})
 
 concrete_off_by_one_window : Model.Machine(WindowState(U64), WindowEvent)
 concrete_off_by_one_window = {
@@ -1401,4 +1391,80 @@ expect {
 		\\crash: Disagreed({ discrepancy: SymbolicCrashed({ context: "always:underflow", problem: Overflow, state: 0 }), trace: [] })
 
 	actual == expected
+}
+
+# ===========================================================================
+# M4 Tests: `derive_choose`, `derive_share`, `symbolic_step`
+# ===========================================================================
+
+WindowMode : [Idle, Active(Solve.Uint), Pair(Solve.Uint, Solve.Claim)]
+
+RichWindow : { window : { sent : Solve.Uint, acked : Solve.Uint }, mode : WindowMode }
+
+rich_vars : Solve.Vars(RichWindow)
+rich_vars = {
+	window: { sent: Solve.u16, acked: Solve.u16 }.Solve,
+	mode: Solve.map(Solve.u16, |x| Active(x)),
+}.Solve
+
+expect {
+	active_a : RichWindow
+	active_a = { window: { sent: Solve.Uint.from_u16(10), acked: Solve.Uint.from_u16(3) }, mode: Active(Solve.Uint.from_u16(99)) }
+	active_b : RichWindow
+	active_b = { window: { sent: Solve.Uint.from_u16(20), acked: Solve.Uint.from_u16(5) }, mode: Active(Solve.Uint.from_u16(42)) }
+	idle : RichWindow
+	idle = { ..active_b, mode: Idle }
+
+	same_tag_ok = match Solve.derive_choose(Solve.truth(Bool.True), active_a, active_b) {
+		Ok(picked) => (Solve.domain(rich_vars).equal)(picked, active_a).eval() == Ok(Bool.True)
+		Err(_) => Bool.False
+	}
+	share_ok = match Solve.derive_share(active_a) {
+		Ok(shared) => (Solve.domain(rich_vars).equal)(shared, active_a).eval() == Ok(Bool.True)
+		Err(_) => Bool.False
+	}
+	mismatch_ok = match Solve.derive_choose(Solve.truth(Bool.True), idle, active_a) {
+		Err(ShapeMismatch("tag mismatch in choose: Idle vs Active")) => Bool.True
+		_ => Bool.False
+	}
+	same_tag_ok and share_ok and mismatch_ok
+}
+
+expect {
+	is_invalid = |res, needle| match res {
+		Err(InvalidRule(msg)) => msg.contains(needle)
+		_ => Bool.False
+	}
+	tag_vars : Solve.Vars([Off, On(Solve.Uint)])
+	tag_vars = Solve.map(Solve.u8, |x| On(x))
+	list_vars : Solve.Vars({ xs : List(Solve.Uint) })
+	list_vars = Solve.map(Solve.map2(Solve.u8, Solve.u8, |a, b| [a, b]), |xs| { xs: xs })
+	u8_rec = { a: Solve.u8, b: Solve.u16 }.Solve
+	ev_rec = Solve.map(Solve.u8, |delta| { delta: delta })
+	ev_single = Solve.u8
+
+	ev_rec_ok = match Model.symbolic_step(u8_rec, ev_rec, "a' = plus_wrap(a, event.delta)\n# comment\nb' = plus_wrap(b, 1)") {
+		Ok(step_fn) => {
+			next = step_fn({ a: Solve.Uint.from_u8(250), b: Solve.Uint.from_u16(10) }, { delta: Solve.Uint.from_u8(10) })
+			next.a.eval() == Ok(4) and next.b.eval() == Ok(11)
+		}
+		Err(_) => Bool.False
+	}
+	ev_single_ok = match Model.symbolic_step(u8_rec, ev_single, "a' = plus_wrap(a, event)") {
+		Ok(step_fn) => {
+			next = step_fn({ a: Solve.Uint.from_u8(5), b: Solve.Uint.from_u16(9) }, Solve.Uint.from_u8(7))
+			next.a.eval() == Ok(12) and next.b.eval() == Ok(9)
+		}
+		Err(_) => Bool.False
+	}
+	is_invalid(Model.symbolic_step(tag_vars, Solve.pure({}), "a' = 1"), "fixed-shape record states")
+		and is_invalid(Model.symbolic_step(list_vars, Solve.pure({}), "xs' = 1"), "fixed-shape record states")
+		and is_invalid(Model.symbolic_step(u8_rec, Solve.pure({}), "a = 1"), "must end with")
+		and is_invalid(Model.symbolic_step(u8_rec, Solve.pure({}), "a' = 1\na' = 2"), "duplicate assignment")
+		and is_invalid(Model.symbolic_step(u8_rec, Solve.pure({}), "nope' = 1"), "unknown state field")
+		and is_invalid(Model.symbolic_step(u8_rec, Solve.pure({}), "a' = b"), "width mismatch")
+		and is_invalid(Model.symbolic_step(u8_rec, Solve.pure({}), "a' = 300"), "literal 300 does not fit")
+		and is_invalid(Model.symbolic_step(u8_rec, Solve.pure({}), "a' = let x = 300 in x"), "literal 300 does not fit")
+		and ev_rec_ok
+		and ev_single_ok
 }
