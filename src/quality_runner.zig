@@ -703,6 +703,12 @@ pub fn attachHealth(path: []const u8) !void {
     worker_regions = mapping.regions;
 }
 
+/// Detach inherited shared supervisor mappings inside a forked probe child.
+pub fn detachForProbeChild() void {
+    worker_health = null;
+    worker_regions = null;
+}
+
 /// Only suite exploration maps a region inventory. The caller has checked
 /// that this input was accepted and completed every region.
 pub fn healthObserveRegions(engine: *const observation.Engine) void {

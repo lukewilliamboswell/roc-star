@@ -17,6 +17,7 @@ const suite = @import("suite_command.zig");
 const suite_wire = @import("suite_wire.zig");
 const perf_capture = @import("perf/capture.zig");
 const trace_validate = @import("trace_validate.zig");
+const crash_probe = @import("crash_probe.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -29,6 +30,7 @@ extern "c" fn __sanitizer_cov_8bit_counters_init(start: [*]u8, stop: [*]u8) void
 extern "c" fn __sanitizer_cov_pcs_init(begin: [*]const usize, end: [*]const usize) void;
 
 var local_engine: observation.Engine = .{};
+var child_local_engine: observation.Engine = .{};
 var engine: *observation.Engine = &local_engine;
 
 comptime {
@@ -502,6 +504,81 @@ fn hostedLoweringPolicy() callconv(.c) LoweringPolicy {
     return g_lowering_policy;
 }
 
+fn detachForCrashProbeChild() void {
+    child_local_engine = engine.*;
+    engine = &child_local_engine;
+    quality.detachForProbeChild();
+    suite_wire.detachForProbeChild();
+}
+
+fn crashProbeTargetArg() []const u8 {
+    return std.mem.span(@as([*:0]const u8, @ptrCast(&target_argument)));
+}
+
+fn crashProbeCurrentInput() []const u8 {
+    return if (current_input_len == 0) &.{} else current_input_ptr.?[0..current_input_len];
+}
+
+fn crashProbeGoalMatched(tag: []const u8) void {
+    var goal_buf: [goals.max_name_bytes]u8 = undefined;
+    const goal_name = std.fmt.bufPrint(&goal_buf, "crash:{s}", .{tag}) catch return;
+    // Direct event call avoids polluting healthUnmatchedMark for undeclared crash tags.
+    goal_tracker.event(goal_name);
+}
+
+fn crashProbeFailInput(msg: []const u8) noreturn {
+    writeErr("[roc-star crash probe] ");
+    writeErr(msg);
+    writeErr("\n");
+    finishRocFailure();
+}
+
+/// Star.crash_probe_enter! (hosted): Str, Str => U8.
+fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 {
+    var tag_buf: [crash_probe.max_tag_bytes]u8 = undefined;
+    var expected_buf: [crash_probe.max_expected_bytes]u8 = undefined;
+    const tag_slice = tag.asSlice();
+    const expected_slice = expected.asSlice();
+    if (tag_slice.len == 0 or tag_slice.len > tag_buf.len) {
+        tag.decref(&roc_host);
+        expected.decref(&roc_host);
+        crashProbeFailInput("crash probe tag must be 1..122 UTF-8 bytes");
+    }
+    if (expected_slice.len > expected_buf.len) {
+        tag.decref(&roc_host);
+        expected.decref(&roc_host);
+        crashProbeFailInput("crash probe expected substring exceeds 4096 bytes");
+    }
+    const tag_len = tag_slice.len;
+    const expected_len = expected_slice.len;
+    @memcpy(tag_buf[0..tag_len], tag_slice);
+    @memcpy(expected_buf[0..expected_len], expected_slice);
+    tag.decref(&roc_host);
+    expected.decref(&roc_host);
+    return crash_probe.enter(
+        tag_buf[0..tag_len],
+        expected_buf[0..expected_len],
+        standalone_worker,
+        bench_command.measuring,
+        engine,
+        .{
+            .detach_for_child = &detachForCrashProbeChild,
+            .target_arg = &crashProbeTargetArg,
+            .current_input = &crashProbeCurrentInput,
+            .on_goal_matched = &crashProbeGoalMatched,
+            .on_fail_input = &crashProbeFailInput,
+        },
+    );
+}
+
+/// Star.crash_probe_did_not_crash! (hosted): Str, Str => {}.
+fn hostedCrashProbeDidNotCrash(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) void {
+    tag.decref(&roc_host);
+    expected.decref(&roc_host);
+    if (crash_probe.inChild()) crash_probe.childDidNotCrash();
+    crashProbeFailInput("crash_probe_did_not_crash! called outside a probe child");
+}
+
 fn hostedScopeStart(label: abi.RocStr) callconv(.c) u64 {
     var copy: [observation.max_name_bytes]u8 = undefined;
     const bytes = label.asSlice();
@@ -678,6 +755,8 @@ comptime {
     @export(&hostedRequestedBytes, .{ .name = "roc_star_requested_bytes", .visibility = .hidden });
     @export(&hostedCounters, .{ .name = "roc_star_counters", .visibility = .hidden });
     @export(&hostedLoweringPolicy, .{ .name = "roc_star_lowering_policy", .visibility = .hidden });
+    @export(&hostedCrashProbeEnter, .{ .name = "roc_star_crash_probe_enter", .visibility = .hidden });
+    @export(&hostedCrashProbeDidNotCrash, .{ .name = "roc_star_crash_probe_did_not_crash", .visibility = .hidden });
 }
 
 pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
@@ -687,6 +766,8 @@ pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
 }
 
 pub export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) void {
+    if (crash_probe.inChild()) crash_probe.childExpectFailed(bytes[0..len]);
+    if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
     writeErr("[roc expect failed] ");
     writeErr(bytes[0..len]);
     writeErr("\n");
@@ -694,6 +775,8 @@ pub export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) voi
 }
 
 pub export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
+    if (crash_probe.inChild()) crash_probe.childCrashed(bytes[0..len]);
+    if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
     writeErr("[roc crashed] ");
     writeErr(bytes[0..len]);
     writeErr("\n");
@@ -747,6 +830,8 @@ fn printFailureSuggestions() void {
 }
 
 fn finishRocFailure() noreturn {
+    if (crash_probe.inChild()) crash_probe.childUnexpectedFailure();
+    if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
     perf.flushWitnesses();
     if (bench_command.current_case) |name| {
         // A bench case runs in a process of its own; the bench marks the
@@ -908,6 +993,7 @@ fn originalSnapshot(allocator: std.mem.Allocator, storage: []align(64) const u8)
 fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capture) !quality.WorkerResult {
     bindSharedEngine();
     standalone_worker = true;
+    crash_probe.beginInput();
     loadGoals();
     current_input_ptr = if (input.len > 0) input.ptr else null;
     current_input_len = input.len;
@@ -1108,6 +1194,49 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
     } else if (std.mem.eql(u8, command, "__suite_probe")) {
         suite.probeCli(@intCast(argc.*), argv.*);
     }
+}
+
+fn dispatchCrashProbe(argc: c_int, argv: [*][*:0]u8) void {
+    if (argc < 2 or !std.mem.eql(u8, std.mem.span(argv[1]), "__crash_probe")) return;
+    var frame_path: ?[]const u8 = null;
+    var status_path: ?[]const u8 = null;
+    var i: usize = 2;
+    const count: usize = @intCast(argc);
+    while (i < count) : (i += 1) {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.startsWith(u8, arg, "--probe-frame=")) {
+            frame_path = arg["--probe-frame=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--probe-status=")) {
+            status_path = arg["--probe-status=".len..];
+        } else {
+            selectionError("unknown __crash_probe argument");
+        }
+    }
+    const fp = frame_path orelse selectionError("missing --probe-frame for __crash_probe");
+    const sp = status_path orelse selectionError("missing --probe-status for __crash_probe");
+    if (fp.len == 0 or sp.len == 0) selectionError("empty path argument for __crash_probe");
+
+    const allocator = std.heap.c_allocator;
+    const max_frame = crash_probe.frame_header_size + crash_probe.max_tag_bytes + crash_probe.max_expected_bytes + quality.max_recording_len + crash_probe.hard_max_probes;
+    const raw = crash_probe.readFrameFile(allocator, fp, max_frame) catch {
+        writeErr("[roc-star crash probe] cannot read probe frame\n");
+        std.c._exit(crash_probe.exit_nondeterminism);
+    };
+    const frame = crash_probe.decodeFrame(raw, quality.max_recording_len) catch {
+        writeErr("[roc-star crash probe] invalid RCP1 probe frame\n");
+        std.c._exit(crash_probe.exit_nondeterminism);
+    };
+    const status_fd = crash_probe.openStatusFd(sp) catch {
+        writeErr("[roc-star crash probe] cannot open probe status file\n");
+        std.c._exit(crash_probe.exit_nondeterminism);
+    };
+    standalone_worker = true;
+    current_input_ptr = if (frame.input.len > 0) frame.input.ptr else null;
+    current_input_len = frame.input.len;
+    engine.reset(engine.live_allocs, engine.live_bytes);
+    crash_probe.enterReexecChild(frame, status_fd);
+    _ = abi.roc_star_run(heldTarget(), selected_target, makeInput(frame.input));
+    crash_probe.reexecDidNotReachTarget();
 }
 
 fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
@@ -1380,6 +1509,11 @@ fn printHelp() void {
         \\  --policy=MODE       lowering policy reported by Star.lowering_policy!:
         \\                      lss-speed (default), lss-dev, boxy-speed, boxy-dev
         \\                      (also ROC_STAR_POLICY)
+        \\  --crash-probes=MODE crash-contract isolation: auto (default), fork, or reexec
+        \\                      (also ROC_STAR_CRASH_PROBE_MODE)
+        \\  --max-crash-probes=N max crash probes per input (default: 64, max: 256)
+        \\  --crash-probe-timeout-ms=MS per-probe timeout in milliseconds (default: 2000)
+        \\  --require-crash-probes exit 2 when passed to explore or run
         \\  --report-dir=DIR    write one report and original-run evidence to an empty directory
         \\  --time=SECONDS      campaign budget (default: 60; exploration 0: unbounded)
         \\  --runs=COUNT        bound exploration by executions
@@ -1649,6 +1783,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     @memcpy(selected_name[0..name.asSlice().len], name.asSlice());
     selected_name[name.asSlice().len] = 0;
     const argument = std.fmt.bufPrint(&target_argument, "--target={s}", .{name.asSlice()}) catch selectionError("fuzz target name is too long");
+    target_argument[argument.len] = 0;
     quality.setTargetArgument(argument);
     quality.setSelectorNeeded(count > 1);
     quality.setRecordedInput(isTrace(selected_target));
@@ -1707,15 +1842,19 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
     agent.configure(argc, argv);
     configurePolicy(argc, argv);
+    crash_probe.configure(argc, argv);
+    syncZigGlobalEnviron();
     quality.setDisplayExecutable(executable_name);
     dispatchSuite(argc, argv);
     initHost();
     dispatchBench(argc, argv);
     selectTarget(argc, argv);
     selectMutant(argc, argv);
+    dispatchCrashProbe(argc.*, argv.*);
     dispatchVerification(argc.*, argv.*);
     skipBenchTargets(argc.*, argv.*);
     refuseTraceCampaign(argc.*, argv.*);
+    crash_probe.validateCommand(argc.*, argv.*, suite_wire.active());
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
     perf.configure(argc, argv);
     syncZigGlobalEnviron();

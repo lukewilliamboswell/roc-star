@@ -27,6 +27,7 @@ pub extern fn star_pread(c_int, [*]u8, usize, i64) isize;
 pub extern fn star_same_file([*:0]const u8, [*:0]const u8) c_int;
 pub extern fn star_replace([*:0]const u8, [*:0]const u8) c_int;
 pub extern fn star_job(*anyopaque) ?*anyopaque;
+pub extern fn star_job_limited(*anyopaque, u64, u32) ?*anyopaque;
 pub extern fn star_read_pipe(*anyopaque, [*]u8, c_uint) c_int;
 pub extern fn star_memory() u64;
 pub extern fn star_interrupt(*const fn () callconv(.c) void) void;
