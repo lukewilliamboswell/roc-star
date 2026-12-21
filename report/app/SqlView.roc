@@ -12,13 +12,13 @@ SqlView := [].{
 	presets : List({ label : Str, sql : Str })
 	presets = [
 		{ label: "Suite overview", sql: SqlView.overview },
-		{ label: "Assurance summary", sql: "SELECT name, status, trust_level, evidence_summary\nFROM v_assurance_summary ORDER BY seq_order" },
-		{ label: "Repair queue", sql: "SELECT target_name, status, repair_class, failure_mode, summary_line\nFROM v_repair_queue ORDER BY priority, seq_order" },
+		{ label: "Evidence summary", sql: "SELECT name, status, trust_level, evidence_summary\nFROM v_assurance_summary ORDER BY seq_order" },
+		{ label: "Failures to fix", sql: "SELECT target_name, status, repair_class, failure_mode, summary_line\nFROM v_repair_queue ORDER BY priority, seq_order" },
 		{ label: "Mutation scores", sql: "SELECT target_name, baseline_ok, total_mutants, killed_mutants, survived_mutants, mutation_score_pct\nFROM v_spec_mutation_score ORDER BY mutation_score_pct, target_id" },
 		{ label: "CPU speed & IPC health", sql: "SELECT target_id, case_id, label, x_value, run_idx, ns, instructions, cycles, ipc, effective_ghz\nFROM v_bench_run_health ORDER BY case_id, run_idx" },
 		{ label: "Bench case summary", sql: "SELECT target_id, case_id, label, x_value, runs, metric, median, iqr, ci_low, ci_high\nFROM v_bench_case_summary ORDER BY case_id, metric" },
 		{ label: "Missed fuzz goals", sql: "SELECT target_name, goal_name, hit_inputs\nFROM v_fuzz_goal_gaps WHERE required = 1 AND reached = 0\nORDER BY target_name, goal_name" },
-		{ label: "Solver effort", sql: "SELECT target_name, claim_name, verdict, clauses, conflicts, conflict_budget, budget_pct\nFROM v_solve_pressure ORDER BY budget_pct DESC, claim_id" },
+		{ label: "Proof solver usage", sql: "SELECT target_name, claim_name, verdict, clauses, conflicts, conflict_budget, budget_pct\nFROM v_solve_pressure ORDER BY budget_pct DESC, claim_id" },
 		{ label: "List all tables", sql: "SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'view') ORDER BY type, name" },
 	]
 
@@ -58,8 +58,8 @@ SqlView := [].{
 									entry.label,
 									[
 										Engine.class_s(
-											query.map(
-												|text| if text == entry.sql {
+											state.map(
+												|s| if s.serial > 0 and s.execute == entry.sql {
 													"chip active"
 												} else {
 													"chip"
@@ -87,7 +87,10 @@ SqlView := [].{
 							"toolbar",
 							[
 								Html.action_button(Engine.const("Run query"), query.map(|text| text.trim().is_empty()), [Engine.test_id("suite-sql-run"), Engine.class("suite-sql-run")], panel.update(SqlView.run)),
-								Html.span_s(Engine.const(shortcut), [Engine.class("muted")]),
+								match shortcut.split_first(" ") {
+									Ok({ before, after }) => Engine.element("span", [Engine.class("muted")], [Engine.element("kbd", [], [Engine.text(before)]), Engine.text(" ${after}")])
+									Err(_) => Engine.element("kbd", [], [Engine.text(shortcut)])
+								},
 								Engine.when(
 									state.map(|s| s.serial > 0 and s.query != s.execute),
 									|| Html.div(

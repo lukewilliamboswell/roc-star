@@ -1,0 +1,6 @@
+{
+  "vars": ["balance"],
+  "states": [
+    { "balance": { "#bogus": "1" } }
+  ]
+}

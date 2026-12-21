@@ -1,0 +1,143 @@
+= roc-star 0.11.0
+
+Validate recorded SQLite and Quint `.itf.json` traces against a
+`Model.Machine`, derive symbolic models and paired proof/fuzz targets from one
+`Vars` declaration, verify expected crashes under supervised isolation, check
+Binary LRAT proofs in pure Roc, and enforce decoding limits before mutated
+corpus seeds allocate.
+
+== Use this release
+
+Use Roc 0.1.0 on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or
+Windows x64. Windows targets require neither Visual Studio nor the Windows SDK,
+and `Blueprint.roc` declares `x86_64-windows` so shared tooling tasks work from
+Blueprint on Windows.
+
+To update your own target, replace its platform URL and keep the imports it
+uses:
+
+[source,roc]
+----
+app [target] { star: platform "{platform-url}" }
+
+import star.Fuzz
+import star.Star
+----
+
+From an unpacked examples archive, check a recorded job-runner trace against
+its state machine model:
+
+[source,sh]
+----
+roc build --fuzz examples/jobTrace/main.roc --output=job-trace
+./job-trace check
+----
+
+== Highlights
+
+=== Trace validation and Quint ITF support
+
+* Record application events with values using `Star.event!` (stored in the
+  `trace` table of suite SQLite reports alongside host sequence numbers and
+  `trace_integrity`).
+* Check finite event sequences and saved recordings against a `Model.Machine`
+  in `roc test` with `Model.check_trace`, `Model.check_trace_from`, and
+  `Model.check_recording`, or build a `Trace` target with `Model.trace_target`
+  or `Model.trace_target_from_snapshot` (for rolling logs whose row 1 carries
+  a state snapshot; invariants hold relative to row 1 and reachability from
+  `machine.init` is not checked).
+* Validate Quint ADR-015 `.itf.json` traces directly with
+  `TARGET validate --format=auto|sqlite|itf`, `Model.from_itf`, `Model.ItfRow`,
+  `Model.itf_bigint_i128`, and `Model.itf_bigint_u64` (see
+  `examples/quintTrace/main.roc`).
+* Recordings that lost records, never wrote `run.end`, or omit required
+  `trace_meta` settings are refused as `Incomplete` or `Unreadable` before
+  evaluating rules.
+
+=== Spec DSL, derived models, and suite composition
+
+* `Solve.Prop` (`from_quote`, `from_interpolation`, `to_claim`) and
+  `Solve.logic` support compile-time checked boolean DSL literals with
+  `Claim` holes; `update(...)` (`Term.Update`) adds symbolic table updates.
+* User `let` bindings in the DSL are now eager (hoisting and guarding
+  potentially faulting bindings that are not guaranteed to execute in the body),
+  while lowered `Term.Given` / `Term.Ref` definitions remain lazy.
+* Compile string DSL rules and numeric expressions against a `Vars(v)` schema
+  with `Solve.schema_of`, `Solve.compile_rule`, `Solve.compile_term`,
+  `Solve.rule`, and `Solve.term`.
+* Derive fuzz generators, assignment extractors, witness seeds, and domain
+  validity guards from `vars` with `Solve.generator_of`, `Solve.values_of`, and
+  `Solve.prove_and_check_derived` (used in `examples/midpoint.roc`).
+* Derive symbolic machine plumbing with `Model.auto_symbolic_machine` and
+  fixed-shape primed transition steps with `Model.symbolic_step`.
+* Added `Model.seed_examples`, `Model.reference_machine` (with `is_eq`-safe
+  `Model.RefState`), `Model.observed_machine`, and `Model.trace_coverage`.
+* Compose proofs, models, properties, traces, and workloads with
+  `Star.spec_suite`, which flattens nested `Targets(_)` groups before pairing
+  and attaching `budgets` to `Property` members only.
+* Export claims as standalone dual-rail `QF_BV` SMT-LIB2 scripts via
+  `Solve.to_smt2` and `Solve.to_smt2_with_values` (`EmitSmt2`), and run
+  standalone `Model` or `Solve` targets with `check` / `run`, `--certify`, and
+  `--health=PATH`.
+
+=== Direct Binary LRAT proof certification
+
+* Upgraded `rocsat` from `0.0.2` to `0.1.0` to emit Binary LRAT proofs directly.
+* Switched `Engine.roc`'s built-in proof certification to
+  `Rocsat.new_with_lrat_proof({})` + `Rocsat.lrat_proof_bytes` verified by the
+  pure-Roc `LratCheck` checker (`platform/checker.roc`, zero `rocsat`
+  dependency, flat `List` storage, and pre-allocation `Limits`).
+* Raised automatic certification caps (`Solve.auto_certify_max_clauses` to
+  `60_000` and `Solve.auto_certify_max_conflicts` to `10_000`) and updated
+  `Solve.prove_and_check_derived` to derive `variable_names` from
+  `schema_of(vars).paths` when omitted.
+
+=== Crash contracts and API coverage audit
+
+* Verify expected `roc_crashed` behavior in isolated child processes during
+  `check`, `replay`, and `suite` with `Star.expect_crash!`,
+  `Star.expect_crash_matching!`, and `Star.expect_crash_report!`.
+* Configure isolation with `--crash-probes=auto|fork|reexec` (POSIX uses
+  `fork`, Windows uses `reexec`), `--max-crash-probes=N`,
+  `--crash-probe-timeout-ms=MS`, and `--require-crash-probes` (exits `2` on
+  `explore` or `run`, where probes return `SkippedInExplore` without forking).
+* Added standalone `scripts/audit_coverage.roc` to validate public-API coverage
+  files against `roc docs` output and target inventories.
+
+=== Performance, decode guards, and documentation
+
+* Consolidated the standalone queue model and benchmark examples under
+  `examples/queue/` (`main.roc`, `Queue.roc`, `QueueModel.roc`), and added
+  `Bench.from_model` (running validation and `setup` outside timed measurement).
+* Added `Fuzz.differential_target` and `Fuzz.differential_target!` (requiring
+  no `is_eq` on `sut_out` or `ref_out`).
+* Improved `minimize --keep-cost` to preserve non-conflicting options (such as
+  `--per-byte-floor`, other `--max-*` limits, and `--max-growth`) while
+  replacing any prior limit on the kept metric; added
+  `examples/perf/escapeRescanValid.roc`.
+* Decode invariants and bounds (`Fuzz`, `Binary`): `Fuzz.target`,
+  `Fuzz.target_with`, and `Fuzz.target_with!` accept optional
+  `valid : a -> Bool` and `decode_limits : Fuzz.DecodeLimits` (defaulting to
+  `Fuzz.default_decode_limits`), and `Binary.State` adds `max_list_len` and
+  `max_str_bytes` fields (update manual `Binary.State` literals if calling a
+  derived `parser_for(Default)` directly).
+* Runtime lowering policy (`Star.lowering_policy!`, `--policy=MODE`,
+  `ROC_STAR_POLICY`) and separated allocation counters (`Star.counters!`,
+  `Star.fresh_alloc_count!`, `Star.check_no_leaks!`).
+* Restructured the manual around continuous model validation and extracted
+  `docs/suite-and-telemetry.adoc`.
+* Overhauled the embedded suite dashboard (`TARGET serve`) with key-finding
+  banners, largest-case default benchmark views, harness-trimmed flame graphs,
+  collapsed `Proved` reachability witnesses, trace-replay and crash-contract
+  status views, and grouped evidence links.
+* Removed the compiler builtin oracle targets from `tests/targets/builtins/`
+  and `tests/set-model/`, which now live in `roc-lang/roc` under
+  `test/builtin-oracles/`.
+* Reliability and regression coverage: target executables invoked with no
+  arguments no longer crash or panic in `2..argc` loops, and shared list
+  operations (`append_sublist`, `sublist`, `fold`) are covered by aliasing and
+  scaling checks.
+
+The supported hosts are Apple Silicon macOS, Linux x86-64 and Windows x64. See
+[the manual]({manual-url}) for worked examples, API details, and report
+options.

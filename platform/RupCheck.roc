@@ -1,10 +1,6 @@
 ## Internal forward DRUP (RUP + deletion) proof verifier.
 ## Audits `rocsat`'s `new_with_proof` / `proof_bytes` output against
 ## flat DIMACS clauses without trusting the SAT solver.
-import sat.Rocsat
-import Term
-import Circuit
-import Blast
 
 RupCheck := [].{
 	Step : [Add(List(I32)), Del(List(I32))]
@@ -490,96 +486,4 @@ expect {
 		and RupCheck.verify_drup(unsat_cnf, "999999999 0\n0\n".to_utf8()) == Err(BadProof)
 		and RupCheck.verify_drup(unsat_cnf, "d 2 0\n0\n".to_utf8()) == Err(BadProof)
 		and RupCheck.verify(unsat_cnf, "2 0\n0\n".to_utf8()) == Err(InvalidProof(0))
-}
-
-## Real `Rocsat.new_with_proof` round-trip over a bit-blasted `Blast.holds` claim.
-expect {
-	lo = Var(0, 8)
-	hi = Var(1, 8)
-	mid = Arith(Plus, lo, Arith(Div, Arith(Minus, hi, lo), Const(2, 8)))
-	claim = Implies(Compare(Lte, lo, hi), All([Compare(Lte, lo, mid), Compare(Lte, mid, hi)]))
-	net0 = Circuit.new({})
-	(net1, w_lo) = Circuit.input(net0, 8)
-	(net2, w_hi) = Circuit.input(net1, 8)
-	match Term.elaborate(claim) {
-		Ok(elab) => match Blast.holds(net2, [w_lo, w_hi], elab) {
-			Ok((net3, holds)) => {
-				flat = net3.clauses.append(-holds).append(0)
-				match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) {
-					Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
-						Ok((sat1, Unsat, _)) => match RupCheck.verify(flat, Rocsat.proof_bytes(sat1)) {
-							Ok(steps) => steps > 0
-							Err(_) => Bool.False
-						}
-						_ => Bool.False
-					}
-					Err(_) => Bool.False
-				}
-			}
-			Err(_) => Bool.False
-		}
-		Err(_) => Bool.False
-	}
-}
-
-## Real `Rocsat.new_with_proof` zero-conflict level-0 UNSAT `"0\n"` and 0-conflict
-## bit-blasted UNSAT round-trips.
-expect {
-	empty_flat = [0]
-	empty_ok = match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), empty_flat) {
-		Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
-			Ok((sat1, Unsat, spent)) => {
-				proof = Rocsat.proof_bytes(sat1)
-				spent.conflicts == 0 and proof == "0\n".to_utf8() and RupCheck.verify(empty_flat, proof) == Ok(1)
-			}
-			_ => Bool.False
-		}
-		Err(_) => Bool.False
-	}
-	net0 = Circuit.new({})
-	(net1, w_x) = Circuit.input(net0, 8)
-	claim = Compare(Lt, Var(0, 8), Var(0, 8))
-	blast_ok = match Blast.holds(net1, [w_x], claim) {
-		Ok((net2, holds)) => {
-			flat = net2.clauses.append(holds).append(0)
-			match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) {
-				Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
-					Ok((sat1, Unsat, spent)) => match RupCheck.verify(flat, Rocsat.proof_bytes(sat1)) {
-						Ok(steps) => spent.conflicts == 0 and steps > 0
-						Err(_) => Bool.False
-					}
-					_ => Bool.False
-				}
-				Err(_) => Bool.False
-			}
-		}
-		Err(_) => Bool.False
-	}
-	empty_ok and blast_ok
-}
-
-## Real multi-hundred-conflict 5-bit `TimesWrap` commutativity DRUP proof (with deletions).
-expect {
-	net0 = Circuit.new({})
-	(net1, wa) = Circuit.input(net0, 5)
-	(net2, wb) = Circuit.input(net1, 5)
-	a = Var(0, 5)
-	b = Var(1, 5)
-	claim = Compare(Eq, Arith(TimesWrap, a, b), Arith(TimesWrap, b, a))
-	match Blast.holds(net2, [wa, wb], claim) {
-		Ok((net3, holds)) => {
-			flat = net3.clauses.append(-holds).append(0)
-			match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) {
-				Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
-					Ok((sat1, Unsat, spent)) => match RupCheck.verify_drup(flat, Rocsat.proof_bytes(sat1)) {
-						Ok(steps) => spent.conflicts > 100 and steps > 100
-						Err(_) => Bool.False
-					}
-					_ => Bool.False
-				}
-				Err(_) => Bool.False
-			}
-		}
-		Err(_) => Bool.False
-	}
 }

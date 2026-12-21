@@ -20,9 +20,15 @@ main! = |_args| {
 	zig.run!(["test", "src/quality_runner.zig", "-lc"])?
 	# SQLite calls libm functions. Use the supported target libc on Linux CI.
 	host = Project.host_target!()?
-	zig.run!(["test", "src/perf_tests.zig", "-target", OsStr.from_str(host.spec().zig_target), "-lc", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c"])?
 	Env.with_temp_dir!(
 		|temporary| {
+			suite_fixture = Path.join(temporary, "suite-worker-fixture")
+			zig.run!(["build-exe", "-OReleaseSafe", OsStr.from_str("-femit-bin=${Path.display(suite_fixture)}"), "tests/native/suite_worker_fixture.zig", "-lc"])?
+			Script.info!("RUN", "zig test src/perf_tests.zig -target ${host.spec().zig_target} -lc -cflags -O2 -- src/sqlite/report_sqlite.c")?
+			zig
+				.cmd(["test", "src/perf_tests.zig", "-target", OsStr.from_str(host.spec().zig_target), "-lc", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c"])
+				.env("ROC_STAR_SUITE_WORKER_FIXTURE", Path.to_os_str(suite_fixture))
+				.call!()?
 			fixture = Path.join(temporary, "quality-runner-fixture")
 			zig.run!(["build-exe", "--dep", "quality_runner", "-Mroot=tests/native/quality_runner_fixture.zig", "-Mquality_runner=src/quality_runner.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(fixture)}")])?
 			zig.run!(["run", "tests/native/quality_runner_integration.zig", "-lc", "--", Path.to_os_str(fixture)])

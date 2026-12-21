@@ -27,6 +27,7 @@ pub extern fn star_pread(c_int, [*]u8, usize, i64) isize;
 pub extern fn star_same_file([*:0]const u8, [*:0]const u8) c_int;
 pub extern fn star_replace([*:0]const u8, [*:0]const u8) c_int;
 pub extern fn star_job(*anyopaque) ?*anyopaque;
+pub extern fn star_job_limited(*anyopaque, u64, u32) ?*anyopaque;
 pub extern fn star_read_pipe(*anyopaque, [*]u8, c_uint) c_int;
 pub extern fn star_memory() u64;
 pub extern fn star_interrupt(*const fn () callconv(.c) void) void;
@@ -34,6 +35,8 @@ pub extern "kernel32" fn CloseHandle(*anyopaque) callconv(.winapi) c_int;
 pub extern "kernel32" fn WaitForSingleObject(*anyopaque, u32) callconv(.winapi) u32;
 pub extern "kernel32" fn GetExitCodeProcess(*anyopaque, *u32) callconv(.winapi) c_int;
 pub extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+pub extern "kernel32" fn GetProcessId(*anyopaque) callconv(.winapi) u32;
+extern "kernel32" fn PeekNamedPipe(*anyopaque, ?*anyopaque, u32, ?*u32, ?*u32, ?*u32) callconv(.winapi) c_int;
 extern "kernel32" fn QueryPerformanceFrequency(*u64) callconv(.winapi) c_int;
 extern "kernel32" fn QueryPerformanceCounter(*u64) callconv(.winapi) c_int;
 
@@ -52,6 +55,12 @@ pub fn write(fd: c_int, buf: [*]const u8, len: usize) isize {
 
 pub fn file(fd: c_int) std.Io.File {
     return .{ .handle = if (windows) @ptrFromInt(@as(usize, @bitCast(_get_osfhandle(fd)))) else fd, .flags = .{ .nonblocking = false } };
+}
+
+/// Bytes written to a pipe and not yet read, or null if the pipe cannot say.
+pub fn pipeUnread(pipe: *anyopaque) ?u32 {
+    var ready: u32 = 0;
+    return if (PeekNamedPipe(pipe, null, 0, null, &ready, null) != 0) ready else null;
 }
 
 pub fn frequency() u64 {

@@ -26,6 +26,16 @@
         "invalid string",
         "ambiguous '==' between unparenthesized comparisons"
       ]
+    },
+    {
+      "name": "solve-dsl-prop-arith",
+      "path": "tests/compiler-contracts/dsl_prop_arith.roc",
+      "control": "platform-ok",
+      "expected_exit": 1,
+      "required_diagnostics": [
+        "invalid string",
+        "expected a Claim (boolean expression), got a Uint"
+      ]
     }
   ]
 }

@@ -75,7 +75,8 @@ SuiteApp := [].{
 			loaded = SuiteApp.lookup(r.cache, r.loc).map_ok(|entry| entry.revision == r.refresh) ?? False
 			{ path: Route.api(r.loc), token: r.loc.token, revision: r.refresh, needed: !loaded and r.loc.page != Sql and r.loc.page != Unknown }
 		})
-		discipline = page.map(|p| match p { Suite => "suite", Sql => "sql", Bench(_) => "bench", Fuzz(_) => "fuzz", Model(_) => "model", Solve(_) => "solve", Profile(_) => "profile", Mutants(_) => "mutants", Unknown => "unknown" })
+		discipline = page.map(|p| match p { Suite | Modules => "suite", Sql => "sql", Bench(_) => "bench", Fuzz(_) => "fuzz", Model(_) => "model", Solve(_) => "solve", Profile(_) => "profile", Mutants(_) => "mutants", Unknown => "unknown" })
+		suite_cached = location.map2(cells.cache.signal(), |loc, stored| (SuiteApp.lookup(stored, Route.parse(Route.link(Suite, loc.token))).map_ok(|entry| entry.content)) ?? Waiting)
 		Html.div_attrs([Engine.class("suite-report"), Engine.attr_s("data-suite-theme", cells.theme.signal())], [
 			Engine.watch(Engine.const({}), |_| [Engine.popstate({})], Engine.react(|_, response| match response {
 				Ok(url) => SuiteApp.clear(cells, Route.parse(url))
@@ -87,7 +88,7 @@ SuiteApp := [].{
 				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
 			})),
 			SuiteApp.navigation(location, answer.map(Api.contents), cells),
-			Engine.when(page.map(|p| p == Suite), || SuiteApp.welcome(cells.welcome_dismissed), || Engine.text("")),
+			Engine.when(page.map(|p| p == Suite or p == Modules), || SuiteApp.welcome(cells.welcome_dismissed), || Engine.text("")),
 			Engine.when(
 				answer.map(|a| match a { Failed(_) => True, _ => False }),
 				|| Html.div("suite-retry", [
@@ -97,7 +98,13 @@ SuiteApp := [].{
 			),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "mutants", "unknown"], |kind| {
 				if kind == "sql" {
-					Html.div("suite-document", [SqlView.view(token, shortcut)])
+					Html.div("suite-document", [
+						Engine.when(
+							suite_cached.map(|a| match a { Loaded(_) => True, _ => False }),
+							|| SuiteView.overview(suite_cached.map(Api.contents), location, cells.panel.state(), shortcut, |loc| SuiteApp.clear(cells, loc)),
+							|| SqlView.view(token, shortcut),
+						),
+					])
 				} else if kind == "unknown" {
 					Html.p("This report link does not identify a suite page.", "status error")
 				} else {
@@ -116,7 +123,7 @@ SuiteApp := [].{
 							if mid == 0 { rows } else { rows.keep_if(|n| Decode.text(n, "target_id") == mid.to_str()) }
 						})
 						detail = match kind {
-							"suite" => SuiteView.overview(document, token, cells.panel.state(), shortcut)
+							"suite" => SuiteView.overview(document, location, cells.panel.state(), shortcut, |loc| SuiteApp.clear(cells, loc))
 							"bench" => Html.div("suite-lenses", [
 								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
 								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
@@ -128,7 +135,7 @@ SuiteApp := [].{
 							_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus)
 						}
 						Html.div("suite-document", [
-							Engine.when(target_header.map(|r| !r.is_empty()), || SuiteApp.header(target_header), || Engine.text("")),
+							Engine.when(target_header.map(|r| !r.is_empty()), || SuiteApp.header(document, target_header), || Engine.text("")),
 							detail,
 							SuiteApp.notes(target_notes, target_header),
 						])
@@ -200,7 +207,7 @@ SuiteApp := [].{
 					"suite-crumb",
 					[
 						Engine.when(
-							page.map(|p| p == Suite),
+							page.map(|p| p == Suite or p == Modules),
 							|| Html.div(
 								"suite-crumb",
 								[
@@ -224,7 +231,7 @@ SuiteApp := [].{
 							|| SuiteApp.link(Suite, "← All checks", location, cells),
 						),
 						Engine.when(
-							page.map(|p| p != Suite and p != Sql),
+							page.map(|p| p != Suite and p != Modules and p != Sql),
 							|| Engine.remount_on(
 								page.map(Route.path),
 								|| {
@@ -474,17 +481,17 @@ SuiteApp := [].{
 		]), || Engine.text(""))
 	}
 
-	header : Signal(ctx, Decode.Row) -> Elem(ctx)
-	header = |row| Html.div("suite-document-header", [
-		Html.p_s(row.map(|r| {
-			kind = SuiteView.kind_name(Decode.text(r, "kind"))
+	header : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
+	header = |data, row| Html.div("suite-document-header", [
+		Html.p_s(data.map2(row, |d, r| {
+			kind = SuiteView.kind_name(SuiteView.effective_kind(d, r))
 			module_ = Decode.text(r, "module_hint")
 			time = Decode.number(r, "duration_ms").map_ok(SuiteView.duration) ?? ""
 			Str.join_with([kind, if module_.is_empty() { "" } else { "Module ${module_}" }, time].drop_if(Str.is_empty), " · ")
 		}), [Engine.class("suite-kind")]),
 		Html.div("suite-title-row", [
 			Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
-			SuiteView.badge(row),
+			SuiteView.badge(data, row),
 			Engine.when(row.map(|r| ["caveat", "degraded"].contains(Decode.text(r, "trust_level"))), || Html.span_s(row.map(|r| SuiteView.trust(Decode.text(r, "trust_level"))), [Engine.class("suite-badge caution")]), || Engine.text("")),
 		]),
 		Engine.when(row.map(|r| !SuiteView.description(r).is_empty()), || Html.p_s(row.map(SuiteView.description), [Engine.class("muted")]), || Engine.text("")),

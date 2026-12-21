@@ -18,6 +18,13 @@ pub const report_format = "roc-star-quality/2";
 pub const preparation_format = "roc-star-examples/1";
 pub const metric_version = "roc-star-allocations/1";
 pub const max_input_len = 2 * 1024 * 1024;
+/// The largest single input `replay`, `show`, `measure` and `validate` give a
+/// worker: a recording of a run, which is far longer than an input a campaign
+/// mutates. It is the budget every JSON file exchanged with a worker already
+/// has, and a recording is JSON lines. `max_input_len` still sizes the shared
+/// `Health.input` buffer, which keeps the first 2 MiB of a longer input, and
+/// bounds corpus inputs, declared examples and `--max-input-size`.
+pub const max_recording_len = max_json_len;
 /// Keep equal to the host's goal inventory capacity.
 pub const max_goals = 1024;
 pub const max_goal_name_bytes = 128;
@@ -89,6 +96,9 @@ const WorkerWire = struct {
 };
 
 const PreparationWire = struct { format: []const u8, examples: []const Example, goals: []const []const u8 = &.{} };
+
+const goals_format = "roc-star-goals/1";
+const GoalsWire = struct { format: []const u8, goals: []const []const u8 };
 
 pub const BaselineExample = struct {
     name: []const u8,
@@ -693,6 +703,12 @@ pub fn attachHealth(path: []const u8) !void {
     worker_regions = mapping.regions;
 }
 
+/// Detach inherited shared supervisor mappings inside a forked probe child.
+pub fn detachForProbeChild() void {
+    worker_health = null;
+    worker_regions = null;
+}
+
 /// Only suite exploration maps a region inventory. The caller has checked
 /// that this input was accepted and completed every region.
 pub fn healthObserveRegions(engine: *const observation.Engine) void {
@@ -894,6 +910,7 @@ fn monotonicMilliseconds() u64 {
 
 var target_argument: ?[]const u8 = null;
 var performance_arguments: []const []const u8 = &.{};
+var require_budget_exceeded = false;
 /// The executable as the user named it, for the commands an agent report
 /// prints, and whether a suite needs `--target=NAME` to select this member.
 var display_executable: []const u8 = "TARGET";
@@ -907,10 +924,34 @@ pub fn setSelectorNeeded(needed: bool) void {
     selector_needed = needed;
 }
 
+/// Whether the target's input is a recording of a run (`Model.trace_target`).
+/// Its declared recordings are then all that `check` and a suite run.
+var recorded_input = false;
+
+pub fn setRecordedInput(recorded: bool) void {
+    recorded_input = recorded;
+}
+
+/// What a trace target with no declared recording is told.
+const no_recording_message = "the trace target declares no recording, so nothing was checked; declare one in `examples`, or check a database with `validate`";
+
+/// A trace target is never fuzzed, so with no declared recording this
+/// command ran no input at all. That is no evidence, and it is not reported
+/// as a pass.
+fn checkedNothing(report: Report) bool {
+    return recorded_input and report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
+}
+
 /// Budgets and worst-case search options (src/perf/search.zig), forwarded to
 /// every supervised child like the target selector.
 pub fn setPerformanceArguments(arguments: []const []const u8) void {
     performance_arguments = arguments;
+}
+
+/// When `minimize --keep-cost` derived a budget, require the minimized output
+/// to fail specifically with `[roc-star budget exceeded]` before writing it.
+pub fn setRequireBudgetExceeded(required: bool) void {
+    require_budget_exceeded = required;
 }
 
 /// Borrow a stable selector to forward to each supervised invocation.
@@ -985,9 +1026,11 @@ const CoverageProgress = struct {
             if (i >= self.tally.goals.len or self.first_reported[i]) continue;
             self.first_reported[i] = true;
             const digest = std.fmt.bytesToHex(goal.first_sha256, .lower);
+            // The frame names the witness only when it was sent.
+            var sent = false;
             if (goal.witness_saved != 0) {
                 const path = goalWitnessPath(self.allocator, self.witnesses, i) catch continue;
-                emitSuiteWitness(self.allocator, path);
+                sent = emitSuiteWitness(self.allocator, path, goal.first_sha256);
             }
             suite_wire.emit(.fuzz_goal, .{
                 .name = self.tally.goals[i].name,
@@ -998,7 +1041,7 @@ const CoverageProgress = struct {
                     .source = if (containsDigest(self.initial_corpus, goal.first_sha256)) "corpus" else "exploration",
                     .attempt = goal.first_attempt,
                     .elapsed_ms = elapsed_ms,
-                    .input_sha256 = &digest,
+                    .input_sha256 = if (sent) @as(?[]const u8, &digest) else null,
                 },
             });
         }
@@ -1534,6 +1577,7 @@ const Options = struct {
     allow_unreached_goals: bool = false,
     allow_increase: bool = false,
     suite_shrink: bool = false,
+    require_budget_exceeded: bool = false,
     corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
@@ -1676,7 +1720,7 @@ fn pathsOverlap(allocator: Allocator, left: []const u8, right: []const u8) !bool
         (std.mem.startsWith(u8, b, a) and b.len > a.len and b[a.len] == std.fs.path.sep);
 }
 
-fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]const u8 {
+pub fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]const u8 {
     const path = override orelse try std.fmt.allocPrint(allocator, ".roc-star/reports/{d}-{d}", .{ native.getpid(), monotonicMilliseconds() });
     if (override != null) {
         var dir = std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true }) catch |err| switch (err) {
@@ -1697,7 +1741,7 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
     if (argc < 5 or argc > 8) fail("invalid worker protocol");
     if (argc == 8) attachHealth(std.mem.span(argv[7])) catch |err| failError(err);
     if (argc >= 7) worker_leaks = !commandIs(std.mem.span(argv[6]), "no-leaks");
-    const input = readFile(allocator, std.mem.span(argv[2]), max_input_len) catch |err| failError(err);
+    const input = readFile(allocator, std.mem.span(argv[2]), max_recording_len) catch |err| failError(err);
     const output = std.mem.span(argv[3]);
     const mode = std.mem.span(argv[4]);
     var capture: Capture = .normal;
@@ -1739,6 +1783,34 @@ fn prepareWorker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: A
     if (encoded.len > max_json_len) fail("prepared example inventory exceeds transport budget");
     atomicWrite(allocator, std.mem.span(argv[2]), encoded) catch |err| failError(err);
     std.c._exit(0);
+}
+
+fn goalsWorker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter) noreturn {
+    if (argc != 3) fail("invalid goal inventory protocol");
+    const goals: []const []const u8 = if (adapter.prepare_goals) |prepare| prepare(allocator) catch |err| failError(err) else &.{};
+    validateGoals(goals) catch |err| failError(err);
+    const encoded = json(allocator, GoalsWire{ .format = goals_format, .goals = goals }) catch |err| failError(err);
+    atomicWrite(allocator, std.mem.span(argv[2]), encoded) catch |err| failError(err);
+    std.c._exit(0);
+}
+
+/// The selected target's goals, in declaration order, read in a fresh
+/// supervised process, for a command that prepares no examples (`validate`).
+/// A worker's result names the goals its input reached and only counts the
+/// rest, and a worker that fails names none. `output_path` is scratch,
+/// removed before returning.
+pub fn declaredGoals(allocator: Allocator, executable: []const u8, output_path: []const u8, log_path: []const u8, timeout_ms: u64) ![]const []const u8 {
+    std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
+    const argv = [_][]const u8{ executable, "__quality-goals", output_path };
+    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    if (termination.timed_out) return error.GoalInventoryTimeout;
+    if (!termination.passed()) return error.GoalInventoryFailed;
+    const bytes = try readFile(allocator, output_path, max_json_len);
+    const wire = (try std.json.parseFromSlice(GoalsWire, allocator, bytes, .{ .allocate = .alloc_always })).value;
+    if (!std.mem.eql(u8, wire.format, goals_format)) return error.UnsupportedGoalInventoryFormat;
+    try validateGoals(wire.goals);
+    return wire.goals;
 }
 
 fn prepareSupervised(allocator: Allocator, executable: []const u8, report_dir: []const u8, log_path: []const u8, timeout_ms: u64) !PreparedInventory {
@@ -1885,6 +1957,76 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     }
     if (diag_out) |out| out.* = diag;
     return report;
+}
+
+/// How one saved input fared under `runSavedInput`.
+pub const SavedInputRun = struct {
+    /// `passed`, or why not, in the words of `ExampleReport.outcome`.
+    outcome: []const u8,
+    finding_kind: ?[]const u8 = null,
+    exit_code: ?u8 = null,
+    signal: ?u32 = null,
+    timed_out: bool = false,
+    duration_ms: u64 = 0,
+    reject_reason: RejectReason = .none,
+    goals_declared: u64 = 0,
+    goals_reached: []const []const u8 = &.{},
+    /// The failure lines the worker wrote, or its last lines when none is
+    /// marked as one.
+    messages: []const []const u8 = &.{},
+    log_offset: u64 = 0,
+    log_length: u64 = 0,
+
+    pub fn passed(self: SavedInputRun) bool {
+        return commandIs(self.outcome, "passed");
+    }
+};
+
+/// Run the input at `input_path` in a fresh supervised worker, as `replay`
+/// does, for a command that checks many inputs in one invocation
+/// (`validate`). The worker reads the caller's file, so nothing is copied,
+/// and maps no shared `Health` file: that file is 3.3 MB for each input and
+/// serves crash snapshots this caller does not report. `result_path` is
+/// scratch, removed before returning.
+pub fn runSavedInput(allocator: Allocator, executable: []const u8, input_path: []const u8, result_path: []const u8, log_path: []const u8, timeout_ms: u64, detect_leaks: bool) !SavedInputRun {
+    // A result left by an earlier worker must never be read as this one's.
+    std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", if (detect_leaks) "leaks" else "no-leaks" };
+    const log_start = try logSize(log_path);
+    const started = monotonicMilliseconds();
+    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    const span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
+    var run = SavedInputRun{
+        .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed",
+        .finding_kind = try classifyFinding(allocator, log_path, span, termination),
+        .exit_code = termination.exit_code,
+        .signal = termination.signal,
+        .timed_out = termination.timed_out,
+        .duration_ms = monotonicMilliseconds() - started,
+        .log_offset = span.offset,
+        .log_length = span.length,
+    };
+    const facts = logFacts(allocator, log_path, span);
+    run.messages = if (facts.messages.len != 0) facts.messages else facts.tail;
+    if (!termination.passed()) return run;
+    const bytes = readFile(allocator, result_path, max_json_len) catch {
+        run.outcome = "incomplete_observations";
+        run.finding_kind = "invalid_observation";
+        return run;
+    };
+    const wire = (std.json.parseFromSlice(WorkerWire, allocator, bytes, .{ .allocate = .alloc_always }) catch {
+        run.outcome = "invalid_observations";
+        run.finding_kind = "invalid_observation";
+        return run;
+    }).value;
+    run.reject_reason = wire.reject_reason;
+    run.goals_declared = wire.goals_declared;
+    // As in `runExample`: only a kept input reaches a goal.
+    run.goals_reached = if (wire.accepted) wire.goals_reached else &.{};
+    run.outcome = if (!wire.accepted) "rejected" else if (!wire.metric_valid) "invalid_metrics" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "incomplete_observations" else "passed";
+    run.finding_kind = if (!wire.accepted) null else if (!wire.metric_valid) "invalid_observation" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "invalid_observation" else null;
+    return run;
 }
 
 /// The SHA-256 of each input exploration starts from, so a goal the saved
@@ -2062,6 +2204,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
     try message.print(allocator, "{s}: {s}; baseline {s}; examples {d}; exploration {s} (attempted {d}, accepted {d}, rejected {d})", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
     if (report.goals.declared != 0) try message.print(allocator, "; {s} {d} of {d} goals", .{ if (commandIs(report.goals.status, "not_graded")) "this input reached" else "reached", report.goals.reached, report.goals.declared });
     try message.append(allocator, '\n');
+    if (recorded_input and report.examples.len == 0 and commandIs(report.outcome, "inconclusive")) try message.print(allocator, "Inconclusive: {s}\n", .{no_recording_message});
     for (diag.examples) |ex| {
         if (ex.shown_mismatch) |drift| {
             if (drift.show_failed) {
@@ -2088,6 +2231,18 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
         try message.print(allocator, "  {s}\n", .{goal});
     }
     try baselineConsole(allocator, report, &message);
+    // One replayed input that failed is told why here: its report holds the
+    // kind of failure and the log holds the words, which for a recording
+    // (`Model.trace_target`) are the whole verdict.
+    if (commandIs(report.command, "replay") and report.examples.len == 1 and !commandIs(report.examples[0].outcome, "passed")) {
+        const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
+        const line_limit = 1500;
+        for (logFacts(allocator, log_path, report.examples[0].log).messages) |line| {
+            try message.appendSlice(allocator, agent.cut(line, line_limit));
+            if (line.len > line_limit) try message.print(allocator, " ... ({d} more bytes in {s})", .{ line.len - line_limit, log_path });
+            try message.append(allocator, '\n');
+        }
+    }
     // One replayed input is no campaign, so it is told what it reached.
     if (commandIs(report.goals.status, "not_graded") and report.examples.len == 1) {
         const reached = report.examples[0].goals_reached orelse &.{};
@@ -2158,9 +2313,13 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     try atomicWrite(allocator, summary_path, summary);
 }
 
-fn emitSuiteWitness(allocator: Allocator, path: []const u8) void {
-    const bytes = readFile(allocator, path, max_input_len) catch return;
+/// Send a saved input as a witness, and say whether it was sent. With
+/// `expected`, only the input that digest names is sent.
+fn emitSuiteWitness(allocator: Allocator, path: []const u8, expected: ?[32]u8) bool {
+    const bytes = readFile(allocator, path, max_input_len) catch return false;
+    if (expected) |digest| if (!std.mem.eql(u8, &(hashBytes(bytes) catch return false), &digest)) return false;
     suite_wire.emitRaw(.fuzz_witness, bytes);
+    return true;
 }
 
 const SuiteWitnessPreview = struct {
@@ -2439,7 +2598,7 @@ fn baselineConsole(allocator: Allocator, report: Report, message: *std.ArrayList
 }
 
 /// `EXE [--target=NAME] PART...`, every part one shell word.
-fn agentCommand(allocator: Allocator, target: []const u8, parts: []const []const u8) []const u8 {
+pub fn agentCommand(allocator: Allocator, target: []const u8, parts: []const []const u8) []const u8 {
     var text: std.ArrayList(u8) = .empty;
     text.appendSlice(allocator, agent.shellWord(allocator, display_executable)) catch {};
     if (selector_needed) text.print(allocator, " {s}", .{agent.targetWord(allocator, target)}) catch {};
@@ -2562,7 +2721,7 @@ fn agentMessages(doc: *agent.Doc, facts: LogFacts) void {
 }
 
 fn agentInput(doc: *agent.Doc, allocator: Allocator, label: []const u8, path: []const u8) void {
-    const bytes = readFile(allocator, path, max_input_len) catch {
+    const bytes = readFile(allocator, path, max_recording_len) catch {
         doc.p("- {s}: `{s}` (unreadable)\n", .{ label, path });
         return;
     };
@@ -2813,7 +2972,9 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         const changed = report.baseline_comparison.changed_examples;
         doc.p(": {d} example{s} need{s} acceptance: the accepted ceilings describe another input or other regions", .{ changed.len, if (changed.len == 1) "" else "s", if (changed.len == 1) "s" else "" });
     } else if (commandIs(report.outcome, "inconclusive")) {
-        if (exploring and report.exploration.accepted == 0) {
+        if (recorded_input and report.examples.len == 0) {
+            doc.p(": {s}", .{no_recording_message});
+        } else if (exploring and report.exploration.accepted == 0) {
             doc.raw(": exploration kept no input, so nothing was tested");
         } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
     } else if (report.error_message) |message| {
@@ -3005,7 +3166,9 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         limits += 1;
     }
     if (commandIs(report.command, "check") and !commandIs(report.outcome, "infrastructure_error")) {
-        doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
+        if (recorded_input) {
+            doc.p("- check runs only the declared recordings; `{s}` checks the recordings a query makes from a database\n", .{agentCommand(allocator, target, &.{ "validate", "DB", "--query-file=QUERY.sql", agent.flag })});
+        } else doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
         limits += 1;
     }
     if (commandIs(report.baseline_status, "unbaselined")) {
@@ -3013,7 +3176,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         limits += 1;
     }
     if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error")) {
-        doc.raw("- the target declares no examples\n");
+        doc.raw(if (recorded_input) "- the target declares no recording\n" else "- the target declares no examples\n");
         limits += 1;
     }
     if (high_reject) {
@@ -3097,7 +3260,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             var ex_diag: ExampleDiagnostics = .{};
             const result = try runExample(allocator, executable, example, index, report_dir, log_path, options, adapter, null, &ex_diag);
             if (suite_wire.active()) {
-                emitSuiteWitness(allocator, result.input_path);
+                _ = emitSuiteWitness(allocator, result.input_path, null);
                 suite_wire.emit(.fuzz_example, result);
             }
             try example_reports.append(allocator, result);
@@ -3200,6 +3363,10 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         report.goals = try tally.report(allocator, goals_required);
         if (!commandIs(report.exploration.status, "passed")) report.outcome = if (commandIs(report.exploration.status, "inconclusive")) "inconclusive" else "finding";
     }
+    if (checkedNothing(report)) {
+        report.outcome = "inconclusive";
+        report.error_message = no_recording_message;
+    }
     // No rule broke, and the campaign did not exercise what the target says a
     // campaign must. That is missing evidence, never a finding.
     if (commandIs(report.outcome, "passed") and report.goals.required and commandIs(report.goals.status, "unreached")) report.outcome = "inconclusive";
@@ -3289,7 +3456,7 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
     if (options.arguments.len != 1) return error.ExpectedOneInput;
     const report_dir = try createReportDirectory(allocator, options.report_dir);
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
-    const bytes = try readFile(allocator, options.arguments[0], max_input_len);
+    const bytes = try readFile(allocator, options.arguments[0], max_recording_len);
     const example = Example{ .name = options.arguments[0], .revision = "replay", .bytes = bytes };
     if (commandIs(options.command, "show")) {
         const input_path = try std.fs.path.join(allocator, &.{ report_dir, "input.bin" });
@@ -3482,6 +3649,32 @@ fn printLog(path: []const u8, allocator: Allocator) !void {
     if (ferror(file) != 0) return error.CannotReadLog;
 }
 
+/// Verify in one fresh supervised worker that `candidate_path` fails with
+/// `[roc-star budget exceeded]`. Returns null when verified, or a diagnostic
+/// describing what happened instead.
+fn verifyBudgetExceeded(allocator: Allocator, executable: []const u8, candidate_path: []const u8, staging: []const u8, timeout_ms: u64) !?[]const u8 {
+    const verify_out = try std.fs.path.join(allocator, &.{ staging, "budget-verify.json" });
+    const verify_log = try std.fs.path.join(allocator, &.{ staging, "budget-verify.log" });
+    const verify_deadline = try std.math.add(u64, timeout_ms, 5000);
+    const verify_result = try runChild(allocator, &.{ executable, "__quality-worker", candidate_path, verify_out, "run" }, verify_log, verify_deadline);
+    const span: LogSpan = .{ .length = try logSize(verify_log) };
+    const facts = logFacts(allocator, verify_log, span);
+    if (verify_result.timed_out) {
+        return "minimization candidate timed out instead of failing with [roc-star budget exceeded]";
+    }
+    if (verify_result.passed()) {
+        return "minimization candidate exited 0 instead of failing with [roc-star budget exceeded]";
+    }
+    const kind = (try classifyFinding(allocator, verify_log, span, verify_result)) orelse "";
+    const saw_budget = for (facts.messages) |message| {
+        if (std.mem.indexOf(u8, message, "[roc-star budget exceeded]") != null) break true;
+    } else false;
+    if (saw_budget and commandIs(kind, "performance_budget")) return null;
+    if (facts.messages.len > 0) return facts.messages[0];
+    if (kind.len > 0) return try std.fmt.allocPrint(allocator, "minimization candidate failed with {s} instead of [roc-star budget exceeded]", .{kind});
+    return "minimization candidate did not fail with [roc-star budget exceeded]";
+}
+
 fn findingCommand(allocator: Allocator, executable: []const u8, options: Options) !u8 {
     if (options.arguments.len != 2) return error.ExpectedInputAndOutput;
     if (options.baseline != null or !commandIs(options.profile, "default") or options.detailed or options.no_detect_leaks) return error.UnsupportedFindingOption;
@@ -3547,6 +3740,16 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
         // witness (possibly not yet re-verified by a fresh process). Keep it.
         if (result.timed_out) if (readFile(allocator, staged_output, max_input_len)) |partial| {
             if (partial.len < original.len) {
+                if (options.require_budget_exceeded) {
+                    if (try verifyBudgetExceeded(allocator, executable, staged_output, staging, options.timeout_ms)) |reason| {
+                        finding.exit = 1;
+                        finding.error_message = reason;
+                        if (agent.enabled) {
+                            printFindingRun(allocator, finding);
+                        } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize --keep-cost rejected partial witness ({d} of {d} bytes): {s}\n", .{ partial.len, original.len, reason }));
+                        return 1;
+                    }
+                }
                 try atomicWrite(allocator, output, partial);
                 if (agent.enabled) {
                     finding.reduced_len = partial.len;
@@ -3563,10 +3766,23 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
         error.FileNotFound => original,
         else => return err,
     };
+    const is_smaller = reduced.len < original.len;
+    const candidate = if (is_smaller) reduced else original;
+    const candidate_path = if (is_smaller) staged_output else staged_input;
+    if (options.require_budget_exceeded) {
+        if (try verifyBudgetExceeded(allocator, executable, candidate_path, staging, options.timeout_ms)) |reason| {
+            finding.exit = 1;
+            finding.error_message = reason;
+            if (agent.enabled) {
+                printFindingRun(allocator, finding);
+            } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize --keep-cost rejected witness ({d} of {d} bytes): {s}\n", .{ candidate.len, original.len, reason }));
+            return 1;
+        }
+    }
     // libFuzzer may succeed without writing a smaller witness. The command's
     // output contract still holds, with the exact original storage witness.
-    try atomicWrite(allocator, output, if (reduced.len < original.len) reduced else original);
-    finding.reduced_len = @min(reduced.len, original.len);
+    try atomicWrite(allocator, output, candidate);
+    finding.reduced_len = candidate.len;
     if (agent.enabled) printFindingRun(allocator, finding);
     return 0;
 }
@@ -3582,6 +3798,7 @@ const FindingRun = struct {
     reduced_len: ?usize = null,
     timed_out: bool = false,
     exit: u8 = 0,
+    error_message: ?[]const u8 = null,
 };
 
 fn countFiles(path: []const u8) usize {
@@ -3627,6 +3844,10 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
         doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", run.output }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
     } else if (run.exit != 0) {
         doc.raw("### 1. no result\n");
+        if (run.error_message) |message| {
+            doc.raw("- message: ");
+            doc.block("", message, 1, 1500);
+        }
         agentMessages(&doc, facts);
     } else doc.raw("none\n");
 
@@ -3656,6 +3877,7 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     const allocator = arena.allocator();
     if (commandIs(command, "__quality-worker")) worker(allocator, argc, argv, adapter);
     if (commandIs(command, "__quality-prepare")) prepareWorker(allocator, argc, argv, adapter);
+    if (commandIs(command, "__quality-goals")) goalsWorker(allocator, argc, argv, adapter);
     const executable = std.process.executablePathAlloc(io(), allocator) catch |err| failError(err);
     supervisor_executable = executable;
     current_target = target_name;
@@ -3691,7 +3913,8 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
         }
         std.c._exit(0);
     }
-    const options = parseOptions(allocator, argc, argv) catch |err| failError(err);
+    var options = parseOptions(allocator, argc, argv) catch |err| failError(err);
+    options.require_budget_exceeded = require_budget_exceeded;
     if (commandIs(command, "minimize") or commandIs(command, "reduce-corpus")) std.c._exit(findingCommand(allocator, executable, options) catch |err| failError(err));
     if (commandIs(options.command, "run") or commandIs(options.command, "check") or commandIs(options.command, "accept") or commandIs(options.command, "explore")) std.c._exit(checkAndExplore(allocator, executable, target_name, options, adapter) catch |err| failError(err));
     if (commandIs(options.command, "replay") or commandIs(options.command, "measure") or commandIs(options.command, "show")) std.c._exit(runInputCommand(allocator, executable, target_name, options, adapter) catch |err| failError(err));
@@ -4121,4 +4344,20 @@ test "formatAgentReport renders decode_failed, drift, breadcrumbs, 3-way rejects
     try std.testing.expect(std.mem.indexOf(u8, md, "possible typo for `parsed`: observed unmatched mark/region `parse`") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "coverage plateau: no new edges/features after 200 ms of 1000 ms elapsed") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "always` rule #4 rejected 48 of 60") != null);
+}
+
+test "a trace target that declares no recording has checked nothing" {
+    const checked = Report{ .target = "t", .host_target = "h", .profile = "p", .command = "check", .outcome = "passed", .baseline_path = "b" };
+    // A fuzz target with no example is not told this: `run` explores for it.
+    try std.testing.expect(!checkedNothing(checked));
+    recorded_input = true;
+    defer recorded_input = false;
+    try std.testing.expect(checkedNothing(checked));
+    // A recording given on the command line is an input that ran.
+    var replayed = checked;
+    replayed.command = "replay";
+    try std.testing.expect(!checkedNothing(replayed));
+    var failed = checked;
+    failed.outcome = "finding";
+    try std.testing.expect(!checkedNothing(failed));
 }

@@ -341,8 +341,10 @@ jobs:
           zig test -target x86_64-windows-gnu src/observation.zig
           zig test -target x86_64-windows-gnu src/goals.zig
           zig test -target x86_64-windows-gnu src/quality_runner.zig out/windows/host-obj/windows.o -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
-          zig test -target x86_64-windows-gnu src/perf_tests.zig out/windows/host-obj/windows.o out/windows/host-obj/report_sqlite.o -Isrc/sqlite -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
           New-Item -ItemType Directory -Force out/ci | Out-Null
+          zig build-exe -target x86_64-windows-gnu -OReleaseSafe "-femit-bin=out/ci/suite-worker-fixture.exe" tests/native/suite_worker_fixture.zig -lc
+          $env:ROC_STAR_SUITE_WORKER_FIXTURE = "$PWD/out/ci/suite-worker-fixture.exe"
+          zig test -target x86_64-windows-gnu src/perf_tests.zig out/windows/host-obj/windows.o out/windows/host-obj/report_sqlite.o -Isrc/sqlite -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
           zig build-exe -target x86_64-windows-gnu -OReleaseSafe "-femit-bin=out/ci/quality-runner-fixture.exe" --dep quality_runner "-Mroot=tests/native/quality_runner_fixture.zig" "-Mquality_runner=src/quality_runner.zig" out/windows/host-obj/windows.o -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
           zig build-exe -target x86_64-windows-gnu -OReleaseSafe "-femit-bin=out/ci/quality-runner-integration.exe" --dep quality_runner "-Mroot=tests/native/quality_runner_integration.zig" "-Mquality_runner=src/quality_runner.zig" out/windows/host-obj/windows.o -lws2_32 -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt -lc
           ./out/ci/quality-runner-integration.exe out/ci/quality-runner-fixture.exe

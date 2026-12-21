@@ -15,8 +15,9 @@ expect Solve.prove(
 	|v|
 		\\let lo = ${v.lo}
 		\\let hi = ${v.hi}
-		\\let mid = ${naive_midpoint(v.lo, v.hi)}
-		\\lo <= hi => lo <= mid <= hi
+		\\lo <= hi =>
+		\\  let mid = ${naive_midpoint(v.lo, v.hi)}
+		\\  lo <= mid <= hi
 ) == Ok(Crashes({ lo: 1, hi: 4_294_967_295 }))
 
 expect Solve.prove(
@@ -24,8 +25,9 @@ expect Solve.prove(
 	|v|
 		\\let lo = ${v.lo}
 		\\let hi = ${v.hi}
-		\\let mid = ${careful_midpoint(v.lo, v.hi)}
-		\\lo <= hi => lo <= mid <= hi
+		\\lo <= hi =>
+		\\  let mid = ${careful_midpoint(v.lo, v.hi)}
+		\\  lo <= mid <= hi
 ) == Ok(Proved)
 
 # -- 2. Midpoint widening equivalence (`to_width`) ----------------------------
@@ -197,12 +199,11 @@ expect Solve.prove(
 expect Solve.prove(
 	{ a: Solve.u8, b: Solve.u8 }.Solve,
 	|v|
-		\\let sum = ${v.a} +
-		\\  # comment inside continued RHS
-		\\  ${v.b}
-		\\
 		\\# comment before body
 		\\not plus_overflows(${v.a}, ${v.b}) =>
+		\\  let sum = ${v.a} +
+		\\    # comment inside continued RHS
+		\\    ${v.b}
 		\\  if sum >= ${v.a} then
 		\\    let doubled = plus_wrap(sum, sum)
 		\\    doubled == (sum << 1)
@@ -329,8 +330,9 @@ expect Solve.prove(
 	|v|
 		\\let a = ${v.a}
 		\\let idx = ${v.idx}
-		\\let v_sel = select_or([a, 1 // 0, 77], idx, 42)
-		\\(idx != 1 => (idx == 0 => v_sel == a) and (idx == 2 => v_sel == 77) and (idx >= 3 => v_sel == 42))
+		\\(idx != 1 =>
+		\\  let v_sel = select_or([a, 1 // 0, 77], idx, 42)
+		\\  (idx == 0 => v_sel == a) and (idx == 2 => v_sel == 77) and (idx >= 3 => v_sel == 42))
 		\\and select_or([], idx, 55) == 55
 ) == Ok(Proved)
 
@@ -374,4 +376,187 @@ expect {
 		and is_bad_quote(Solve.Uint.from_quote("select([], 0)"), "non-empty")
 		and is_bad_quote(Solve.Uint.from_quote("[1, 2]"), "list literal")
 		and is_bad_quote(Solve.Claim.from_quote("let a = 1 a + 1 == 2"), "expected 'in' or newline")
+}
+
+# -- 10. M1: `Solve.Prop` / `Solve.logic`, `update`, and empty/let rejections -
+
+expect Solve.prove(
+	{ a: Solve.u8, b: Solve.u8, c: Solve.u8 }.Solve,
+	|v| {
+		ab = v.a.lt(v.b)
+		bc = v.b.lt(v.c)
+		ac = v.a.lt(v.c)
+		Solve.logic("(${ab} and ${bc}) => ${ac}")
+	},
+) == Ok(Proved)
+
+expect Solve.logic("true and (not false) and (true <=> true)").eval() == Ok(Bool.True)
+
+expect Solve.prove(
+	{ s0: Solve.u16, s1: Solve.u16, i: Solve.uint(1), j: Solve.uint(1), val: Solve.u16 }.Solve,
+	|v|
+		\\let got = select(update([${v.s0}, ${v.s1}], ${v.i}, ${v.val}), ${v.j})
+		\\let orig = select([${v.s0}, ${v.s1}], ${v.j})
+		\\got == (if ${v.i} == ${v.j} then ${v.val} else orig)
+) == Ok(Proved)
+
+expect Solve.prove(
+	{ s0: Solve.u8, s1: Solve.u8, i: Solve.uint(1), v1: Solve.u8, v2: Solve.u8 }.Solve,
+	|v| "select(update(update([${v.s0}, ${v.s1}], ${v.i}, ${v.v1}), ${v.i}, ${v.v2}), ${v.i}) == ${v.v2}",
+) == Ok(Proved)
+
+expect Solve.prove(
+	{ a: Solve.u8, b: Solve.u8, idx: Solve.u8 }.Solve,
+	|v| "select(update([${v.a}, ${v.b}], ${v.idx}, 99), ${v.idx}) >= 0",
+) == Ok(Crashes({ a: 0, b: 0, idx: 2 }))
+
+expect {
+	is_bad_quote = |res, needle| match res {
+		Err(BadQuotedBytes(msg)) => msg.contains(needle)
+		_ => Bool.False
+	}
+	is_bad_quote(Solve.Uint.from_quote("update([], 0, 1)"), "non-empty")
+		and is_bad_quote(Solve.Uint.from_quote("let xs = [1, 2]\nselect(xs, 0)"), "list expression")
+		and is_bad_quote(Solve.Uint.from_quote("select(([]), 0)"), "non-empty")
+		and is_bad_quote(Solve.Uint.from_quote("update(([]), 0, 1)"), "non-empty")
+		and is_bad_quote(Solve.Prop.from_quote("1 + 2"), "expected a Claim")
+}
+
+# -- 11. M2: Eager user `let` with recursive `may_fault` ----------------------
+
+expect {
+	vars = { a: Solve.u8, b: Solve.u8, cond: Solve.bool }.Solve
+	r = Solve.rule(vars, "let q = (a // b) == 0\nif cond then true else q")
+	Solve.evaluate(vars, r, [0, 0, 1]) == Err(DivByZero)
+		and match Solve.prove(vars, r) {
+			Ok(Crashes(_)) => Bool.True
+			_ => Bool.False
+		}
+}
+
+expect {
+	vars = { a: Solve.u8, b: Solve.u8, cond: Solve.bool }.Solve
+	r = Solve.rule(vars, "let x = a // b\nlet q = plus_wrap(x, 1)\n(if cond then 0 else q) == 0")
+	Solve.evaluate(vars, r, [0, 0, 1]) == Err(DivByZero)
+		and match Solve.prove(vars, r) {
+			Ok(Crashes(_)) => Bool.True
+			_ => Bool.False
+		}
+}
+
+expect {
+	vars = { a: Solve.u8, b: Solve.u8, cond: Solve.bool }.Solve
+	r = Solve.rule(vars, "let x = a // b\nlet q = plus_wrap(x, x)\n(if cond then 0 else q) == 0")
+	Solve.evaluate(vars, r, [0, 0, 1]) == Err(DivByZero)
+		and match Solve.prove(vars, r) {
+			Ok(Crashes(_)) => Bool.True
+			_ => Bool.False
+		}
+}
+
+expect {
+	vars = Solve.map(Solve.bool, |cond| { cond: cond })
+	r = Solve.rule(vars, "let bad = 1 // 0\n(if cond then 0 else bad) == 0")
+	Solve.evaluate(vars, r, [1]) == Err(DivByZero)
+		and match Solve.prove(vars, r) {
+			Ok(Crashes(_)) => Bool.True
+			_ => Bool.False
+		}
+}
+
+expect {
+	vars = { a: Solve.u8, b: Solve.u8, idx: Solve.u8, cond: Solve.bool }.Solve
+	r = Solve.rule(vars, "let s = select([a, b], idx)\n(if cond then 0 else s) == 0")
+	Solve.evaluate(vars, r, [0, 0, 2, 1]) == Err(OutOfBounds)
+		and match Solve.prove(vars, r) {
+			Ok(Crashes(_)) => Bool.True
+			_ => Bool.False
+		}
+}
+
+# Branch-local `let q = a // b` inside a guarded branch does not hoist or fault eagerly.
+expect Solve.prove(
+	{ a: Solve.u8, b: Solve.u8 }.Solve,
+	|v|
+		\\if ${v.b} != 0 then
+		\\  let q = ${v.a} // ${v.b}
+		\\  q <= ${v.a}
+		\\else
+		\\  true
+) == Ok(Proved)
+
+# -- 12. M3: `schema_of`, `compile_rule`, `rule`, `compile_term`, `term` ------
+
+nested_vars = {
+	window: { sent: Solve.u16, acked: Solve.u16, got: Solve.u16 }.Solve,
+	pair: Solve.map2(Solve.u8, Solve.bool, |x, y| (x, y)),
+	items: Solve.map2(Solve.u8, Solve.u8, |a, b| [a, b]),
+	u8: Solve.u8,
+	u64: Solve.u64,
+}.Solve
+
+expect match Solve.schema_of(nested_vars) {
+	Ok(schema) =>
+		schema.paths == ["u64", "u8", "window.acked", "window.got", "window.sent"]
+			and schema.leaf_count == 9
+			and match (schema.fields.get("window.sent"), schema.fields.get("u8")) {
+				(Ok(ws), Ok(u8f)) => ws.leaf_slot == 8 and u8f.leaf_slot == 5 and u8f.token_index > u8f.leaf_slot
+				_ => Bool.False
+			}
+	Err(_) => Bool.False
+}
+
+expect {
+	ordered_rule = Solve.rule(nested_vars, "window.acked <= window.got <= window.sent")
+	next_sent = Solve.term(nested_vars, "plus_wrap(window.sent, 1)")
+	Solve.prove(
+		nested_vars,
+		|v| Solve.logic("${ordered_rule(v)} => (${next_sent(v).gte(v.window.sent)} or ${v.window.sent.eq(65_535)})"),
+	) == Ok(Proved)
+}
+
+expect {
+	is_invalid = |res, needle| match res {
+		Err(InvalidRule(msg)) => msg.contains(needle)
+		_ => Bool.False
+	}
+	is_invalid(Solve.compile_term(nested_vars, "select(update([0, 300], 0, u8), 0)"), "literal 300 does not fit in 8-bit Uint (max 255)")
+		and is_invalid(Solve.compile_term(nested_vars, "select(update([0, 1], 0, 300), 0) + u8"), "literal 300 does not fit in 8-bit Uint (max 255)")
+		and is_invalid(Solve.compile_rule(nested_vars, "window.nope == 0"), "unknown field 'window.nope'")
+		and is_invalid(Solve.compile_rule(nested_vars, "let window = 1\nwindow.sent == 0"), "shadows schema path 'window.sent'")
+		and is_invalid(Solve.compile_rule(nested_vars, "u8 == window.sent"), "width mismatch")
+		and is_invalid(Solve.compile_term(nested_vars, "bits(u8, 0, 9)"), "exceeds 8-bit")
+		and is_invalid(Solve.compile_term(nested_vars, "concat(1, u8)"), "known bit widths")
+		and is_invalid(Solve.compile_term(nested_vars, "concat(u64, u8)"), "exceeds 64 bits")
+		and is_invalid(Solve.compile_rule(nested_vars, "window. == 0"), "expected field name after '.'")
+		and is_invalid(Solve.compile_rule(nested_vars, "window..sent == 0"), "unexpected '..'")
+		and is_invalid(Solve.compile_rule(nested_vars, "window.0 == 0"), "numeric field segment")
+}
+
+# Valid `update` with `Flex` elements fitting inside `U8` succeeds.
+expect match Solve.compile_term(nested_vars, "select(update([0, 255], 0, u8), 0)") {
+	Ok(fn) => Solve.prove(nested_vars, |v| fn(v).eq(v.u8)) == Ok(Proved)
+	Err(_) => Bool.False
+}
+
+# Regression: shadowed `let` cycles terminate, `Flex` bounds capture lexically, and `Let.rhs` is checked.
+expect {
+	is_invalid = |res, needle| match res {
+		Err(InvalidRule(msg)) => msg.contains(needle)
+		_ => Bool.False
+	}
+	is_ok_term = |res| match res {
+		Ok(_) => Bool.True
+		Err(_) => Bool.False
+	}
+	is_ok_rule = |res| match res {
+		Ok(_) => Bool.True
+		Err(_) => Bool.False
+	}
+	u8_u16 = { a: Solve.u8, b: Solve.u16 }.Solve
+	is_ok_term(Solve.compile_term(u8_u16, "let x = 1\nlet y = x\nlet x = y + 1\nx + a"))
+		and is_invalid(Solve.compile_term(u8_u16, "let x = 300\nlet y = x\nlet x = 1\ny + x + a"), "literal 300 does not fit in 8-bit Uint (max 255)")
+		and is_ok_rule(Solve.compile_rule(u8_u16, "let x = 1\nlet y = x\nlet x = 300\n(y + a) == 1 and (x + b) == 300"))
+		and is_invalid(Solve.compile_term(u8_u16, "(let x = 300\nx) + a"), "literal 300 does not fit in 8-bit Uint (max 255)")
+		and is_invalid(Solve.compile_term(u8_u16, "select(update([0, (let x = 300\nx)], 0, a), 0)"), "literal 300 does not fit in 8-bit Uint (max 255)")
 }

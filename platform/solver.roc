@@ -2,4 +2,4 @@
 # in tests/solve/validate, which needs the raw terms that `Solve` hides. No
 # application can import it: a platform dependency resolves to main.roc. It is
 # test-only and does not belong in the released bundle.
-package [Engine, Term] { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
+package [EmitSmt2, Engine, Term] { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.0/GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc.tar.zst" }

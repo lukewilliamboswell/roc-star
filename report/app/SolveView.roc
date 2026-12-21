@@ -140,7 +140,7 @@ SolveView := [].{
 																SolveView.col("rest_fmt", "Restarts"),
 																SolveView.col("wall_fmt", "Wall time"),
 																SolveView.col("assump_fmt", "Assumptions"),
-																SolveView.col("proof_fmt", "DRUP certificate"),
+																SolveView.col("proof_fmt", "Proof certificate"),
 																SolveView.col("expect_fmt", "Expectation"),
 															],
 														),
@@ -182,9 +182,17 @@ SolveView := [].{
 												Engine.when(
 													property.map(|c| Decode.text(c, "certified") == "1"),
 													|| Html.span_s(property.map(|c| {
-														steps = Decode.text(c, "proof_steps")
-														if steps.is_empty() { "✓ DRUP-certified" } else { "✓ DRUP-certified · ${Fmt.grouped(Decode.uint(c, "proof_steps"))} steps" }
-													}), [Engine.class("suite-badge pass"), Engine.test_id("solve-certified-badge")]),
+														fmt = SolveView.proof_format(c)
+														if fmt == "LRAT" { "✓ Proof checked (LRAT)" } else { "✓ Proof checked" }
+													}), [
+														Engine.class("suite-badge pass"),
+														Engine.test_id("solve-certified-badge"),
+														Engine.attr_s("title", property.map(|c| {
+															steps = Decode.text(c, "proof_steps")
+															fmt = SolveView.proof_format(c)
+															if steps.is_empty() { "Independent ${fmt} UNSAT certificate verified." } else { "Independent ${fmt} UNSAT certificate verified in ${Fmt.grouped(Decode.uint(c, "proof_steps"))} steps." }
+														})),
+													]),
 													|| Engine.text(""),
 												),
 												Engine.when(
@@ -229,12 +237,16 @@ SolveView := [].{
 											SolveView.diagnostic_panel(property),
 											Engine.when(
 												variables.map(|rs| !rs.is_empty()),
-												|| Html.section(
-													"Recorded assignment",
-													"suite-panel",
-													[
-														Html.h3("Recorded assignment", ""),
-														Html.p("Bit cells are grouped in 4-bit nibbles from the least significant bit (matching hex digits). Red top border = sign/MSB · hatched = fixed 0 by range · amber = differs from target.", "bench-section-note"),
+												|| {
+													is_proved = property.map(|c| Decode.text(c, "verdict") == "Proved")
+													example_summary = variables.map(|rs| Str.join_with(rs.map(|r| "${Decode.text(r, "name")} = ${if Decode.text(r, "sort") == "flag" { if Decode.text(r, "value_u64") == "1" { "True" } else { "False" } } else { Decode.text(r, "value_u64") }}"), ", "))
+													bit_legend = variables.map(SolveView.bit_legend_text)
+													assignment_body = Html.div("", [
+														Engine.when(
+															bit_legend.map(|t| !t.is_empty()),
+															|| Html.p_s(bit_legend, [Engine.class("bench-section-note")]),
+															|| Engine.text(""),
+														),
 														Engine.when(options.map(|items| items.len() > 1), || SliceUi.pick(options, "solution_index", "label", "Solution", active_solution), || Engine.text("")),
 														Engine.each(
 															variables.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "var_order"))),
@@ -250,20 +262,46 @@ SolveView := [].{
 																)
 															},
 														),
-														SolveView.copy_assignment(variables, property),
-													],
-												),
+														Engine.when(
+															is_proved.map(|p| !p),
+															|| SolveView.copy_assignment(variables, property),
+															|| Engine.text(""),
+														),
+													])
+													Engine.when(
+														is_proved,
+														|| Engine.element("details", [Engine.class("suite-panel suite-proof-witness")], [
+															Engine.element("summary", [], [Engine.text_s(example_summary.map(|s| "Example valid input (confirms preconditions can hold: ${s})"))]),
+															assignment_body,
+														]),
+														|| Html.section(
+															"Recorded assignment",
+															"suite-panel",
+															[
+																Html.h3("Recorded assignment", ""),
+																assignment_body,
+															],
+														),
+													)
+												},
 												|| Engine.text(""),
 											),
 											Engine.when(
 												expressions.map(|ns| !ns.is_empty()),
-												|| Html.section(
-													"Concrete expression",
-													"suite-panel",
-													[
-														Html.h3("Concrete expression", ""),
+												|| Engine.when(
+													property.map(|c| Decode.text(c, "verdict") == "Proved"),
+													|| Engine.element("details", [Engine.class("suite-panel")], [
+														Engine.element("summary", [], [Engine.text("Example evaluation (for valid input above)")]),
 														Html.unsafe_html("div", [], expressions.map(SolveView.tree)),
-													],
+													]),
+													|| Html.section(
+														"Concrete expression",
+														"suite-panel",
+														[
+															Html.h3("Concrete expression", ""),
+															Html.unsafe_html("div", [], expressions.map(SolveView.tree)),
+														],
+													),
 												),
 												|| Engine.text(""),
 											),
@@ -391,15 +429,15 @@ SolveView := [].{
 			"Crashes" => "This assignment makes the claim undefined."
 			"Vacuous" => "The preconditions are mutually unsatisfiable; the claim holds vacuously over zero valid inputs."
 			"Disabled" => "This claim has a literal-False premise and was skipped rather than proved."
-			"GaveUp" => "The solver stopped at its conflict budget. The claim remains unresolved."
-			"InvalidProof" => "The DRUP proof certificate failed independent verification. Treat this result as a solver defect."
+			"GaveUp" => "Budget reached — the solver stopped at its conflict limit. The claim remains unresolved."
+			"InvalidProof" => "The proof certificate failed independent verification. Treat this result as a solver defect."
 			"Disagreement" => "The concrete evaluator rejected the solver’s model. Treat this result as a tool defect."
 			"Problem" => "The solver could not construct this query."
 			"Incomplete" => "Some premise paths could not be checked. Review the recorded limits."
 			"Listed" => {
 				detail = Decode.object_text(Decode.text(r, "diagnostic_json"))
 				match Decode.text(detail, "exhausted") {
-					"true" => "Enumeration exhausted the satisfying assignments."
+					"true" => "All satisfying assignments were enumerated."
 					"false" => "Enumeration reached the assignment limit. More solutions may exist."
 					_ => "Enumeration returned assignments within the requested limit."
 				}
@@ -430,22 +468,40 @@ SolveView := [].{
 		)
 	}
 
+	proof_format : Decode.Row -> Str
+	proof_format = |claim| {
+		fmt = Decode.text(claim, "proof_format")
+		diag = Decode.text(claim, "diagnostic_json")
+		if fmt.contains("LRAT") or fmt.contains("lrat") or diag.contains("LRAT") or diag.contains("lrat") {
+			"LRAT"
+		} else {
+			"DRUP"
+		}
+	}
+
 	## Both the evidence strip and the effort panel describe the same property.
 	certificate : Decode.Row -> SliceUi.EvidenceItem
 	certificate = |claim| {
 		verdict_ = Decode.text(claim, "verdict")
 		if Decode.text(claim, "certified") == "1" {
+			fmt = SolveView.proof_format(claim)
 			steps = Decode.text(claim, "proof_steps")
-			val = if steps.is_empty() { "DRUP" } else { "DRUP · ${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps" }
-			{ label: "Certification", value: val, tone: Good }
+			val = if steps.is_empty() {
+				if fmt == "LRAT" { "Proof checked (LRAT)" } else { "Proof checked" }
+			} else if fmt == "LRAT" {
+				"Proof checked (LRAT · ${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps)"
+			} else {
+				"Proof checked (${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps)"
+			}
+			SliceUi.item_tip("Certification", val, Good, "Independent ${fmt} UNSAT certificate verified.")
 		} else if verdict_ == "InvalidProof" {
-			{ label: "Certification", value: "Invalid proof", tone: Problem }
+			SliceUi.item("Certification", "Invalid proof", Problem)
 		} else if ["Found", "Refuted", "Crashes", "Listed"].contains(verdict_) {
-			{ label: "Certification", value: "N/A", tone: Neutral }
+			SliceUi.item("Certification", "N/A", Neutral)
 		} else if Decode.text(claim, "certify_requested") == "1" {
-			{ label: "Certification", value: "Requested, unverified", tone: Caution }
+			SliceUi.item("Certification", "Requested, unverified", Caution)
 		} else {
-			{ label: "Certification", value: "Uncertified", tone: Neutral }
+			SliceUi.item("Certification", "Uncertified", Neutral)
 		}
 	}
 
@@ -457,57 +513,57 @@ SolveView := [].{
 			total = Decode.uint(assurance, "certifiable_claims")
 			cert = Decode.uint(assurance, "certified_claims")
 			if total > 0 and cert == total {
-				{ label: "Certification", value: "DRUP", tone: Good }
+				SliceUi.item("Certification", "Proof checked", Good)
 			} else {
-				{ label: "Certification", value: "Uncertified", tone: Neutral }
+				SliceUi.item("Certification", "Uncertified", Neutral)
 			}
 		}
 		vac_item = if Decode.text(claim, "verdict") == "Vacuous" or Decode.text(claim, "vacuous") == "1" {
-			{ label: "Vacuity", value: "Vacuous", tone: Problem }
+			SliceUi.item_tip("Preconditions", "Unreachable", Problem, "No input satisfies all preconditions, so the claim holds vacuously.")
 		} else if Decode.text(claim, "verdict") == "Incomplete" or Decode.text(claim, "vacuity_status") == "incomplete" or (claim.is_empty() and Decode.uint(assurance, "capped") > 0 and Decode.uint(assurance, "vacuity_incomplete_claims") == 0) {
-			{ label: "Vacuity", value: "Incomplete", tone: Caution }
+			SliceUi.item("Preconditions", "Incomplete", Caution)
 		} else match Decode.text(claim, "vacuity_status") {
-			"checked_witnessed" => { label: "Vacuity", value: "Witnessed", tone: Good }
-			"checked_sat" => { label: "Vacuity", value: "Checked", tone: Good }
-			"ignored" => { label: "Vacuity", value: "Ignored", tone: Caution }
-			"vacuous" => { label: "Vacuity", value: "Vacuous", tone: Problem }
-			"skipped_literal_false" => { label: "Vacuity", value: "Disabled", tone: Caution }
-			"not_applicable" => { label: "Vacuity", value: "N/A", tone: Neutral }
+			"checked_witnessed" => SliceUi.item_tip("Preconditions", "Reachable", Good, "Found an input matching all assumptions, so the proof is not trivially true.")
+			"checked_sat" => SliceUi.item_tip("Preconditions", "Satisfiable", Good, "Preconditions can be satisfied together.")
+			"ignored" => SliceUi.item("Preconditions", "Not checked", Caution)
+			"vacuous" => SliceUi.item_tip("Preconditions", "Unreachable", Problem, "No input satisfies all preconditions, so the claim holds vacuously.")
+			"skipped_literal_false" => SliceUi.item("Preconditions", "Disabled", Caution)
+			"not_applicable" => SliceUi.item("Preconditions", "N/A", Neutral)
 			_ => if Decode.text(claim, "verdict") == "Disabled" {
-				{ label: "Vacuity", value: "Disabled", tone: Caution }
+				SliceUi.item("Preconditions", "Disabled", Caution)
 			} else {
-				{ label: "Vacuity", value: "Unknown", tone: Neutral }
+				SliceUi.item("Preconditions", "Unknown", Neutral)
 			}
 		}
 		dropped = Decode.text(claim, "dropped_hypotheses_json")
 		has_dropped = !dropped.is_empty() and !["[]", "null"].contains(dropped)
 		nec_item = match Decode.text(claim, "necessity_status") {
-			"necessary" => { label: "Necessity", value: "Necessary", tone: Good }
-			"redundant" => { label: "Necessity", value: "Redundant", tone: Caution }
-			"budget_skipped" => { label: "Necessity", value: "Budget skipped", tone: Caution }
+			"necessary" => SliceUi.item("Necessity", "Necessary", Good)
+			"redundant" => SliceUi.item("Necessity", "Redundant", Caution)
+			"budget_skipped" => SliceUi.item("Necessity", "Budget skipped", Caution)
 			_ => if has_dropped {
-				{ label: "Necessity", value: "Redundant", tone: Caution }
+				SliceUi.item("Necessity", "Redundant", Caution)
 			} else {
-				{ label: "Necessity", value: "Not checked", tone: Neutral }
+				SliceUi.item("Necessity", "Not checked", Neutral)
 			}
 		}
 		limit = Decode.uint(claim, "conflict_budget")
 		actual = Decode.uint(claim, "conflicts")
 		budget_item = if limit > 0 and !Decode.text(claim, "conflicts").is_empty() {
 			used_pct = (actual.to_f64() * 100.0 / limit.to_f64()).min(100.0)
-			headroom = (100.0 - used_pct).max(0.0)
+			val = if actual == 0 { "0% used" } else if used_pct < 1.0 { "<1% used" } else { "${Fmt.fixed(used_pct, 0)}% used" }
 			tone = if actual >= limit { Problem } else if used_pct >= 75.0 { Caution } else { Good }
-			{ label: "Budget headroom", value: "${Fmt.fixed(headroom, 0)}%", tone }
+			SliceUi.item_tip("Conflict budget", val, tone, "${Fmt.grouped(actual)} / ${Fmt.grouped(limit)} conflicts used")
 		} else if !claim.is_empty() {
-			{ label: "Budget headroom", value: "—", tone: Neutral }
+			SliceUi.item("Conflict budget", "—", Neutral)
 		} else {
 			match Decode.number(assurance, "max_budget_pct") {
 				Ok(used_pct) => {
-					headroom = (100.0 - used_pct).max(0.0)
+					val = if used_pct == 0 { "0% used" } else if used_pct < 1.0 { "<1% used" } else { "${Fmt.fixed(used_pct, 0)}% used" }
 					tone = if used_pct >= 100.0 { Problem } else if used_pct >= 75.0 { Caution } else { Good }
-					{ label: "Budget headroom", value: "${Fmt.fixed(headroom, 0)}%", tone }
+					SliceUi.item("Conflict budget", val, tone)
 				}
-				Err(_) => { label: "Budget headroom", value: "—", tone: Neutral }
+				Err(_) => SliceUi.item("Conflict budget", "—", Neutral)
 			}
 		}
 		[cert_item, vac_item, nec_item, budget_item]
@@ -596,20 +652,64 @@ SolveView := [].{
 		}
 	}
 
+	pow2 : U64 -> U64
+	pow2 = |exp| {
+		var $out = 1.U64
+		var $i = 0.U64
+		while $i < exp and $i < 63 {
+			$out = $out * 2
+			$i = $i + 1
+		}
+		$out
+	}
+
+	bit_legend_text : List(Decode.Row) -> Str
+	bit_legend_text = |rows| {
+		bits = rows.keep_if(|r| Decode.text(r, "sort") != "flag" and Decode.uint(r, "width_bits") > 0 and !Decode.text(r, "value_u64").is_empty())
+		if bits.is_empty() {
+			return ""
+		}
+		has_msb = bits.any(|r| {
+			w = Decode.uint(r, "width_bits").min(64)
+			n = Decode.uint(r, "value_u64")
+			w > 0 and (n // SolveView.pow2(w - 1)) % 2 == 1
+		})
+		has_hatch = bits.any(|r| {
+			rhi = U64.from_str(Decode.text(r, "range_hi"))
+			match rhi {
+				Ok(hi) => {
+					w = Decode.uint(r, "width_bits").min(64)
+					if w == 0 or w >= 64 { False } else { hi < SolveView.pow2(w) - 1 }
+				}
+				Err(_) => False
+			}
+		})
+		has_diff = bits.any(|r| !Decode.text(r, "near_proposal_u64").is_empty() and Decode.text(r, "near_proposal_u64") != Decode.text(r, "value_u64"))
+		parts = [
+			"Bit cells are grouped in 4-bit nibbles from the least significant bit.",
+			if has_msb { "Red top border = sign/MSB." } else { "" },
+			if has_hatch { "Hatched = fixed 0 by range." } else { "" },
+			if has_diff { "Amber = differs from target." } else { "" },
+		].drop_if(Str.is_empty)
+		Str.join_with(parts, " ")
+	}
+
 	var_grid : Decode.Row -> Str
 	var_grid = |r| {
 		if Decode.text(r, "sort") == "flag" { return "" }
 		width = Decode.uint(r, "width_bits").min(64)
 		u = Decode.text(r, "value_u64")
 		signed = Decode.text(r, "signed_i64")
+		rlo = Decode.text(r, "range_lo")
+		rhi = Decode.text(r, "range_hi")
+		sort = Decode.text(r, "sort")
+		show_signed = !signed.is_empty() and (signed != u or rlo.starts_with("-") or sort.starts_with("int") or sort.starts_with("signed"))
 		hex_val = SolveView.hex(U64.from_str(u) ?? 0, width)
 		tag = Decode.text(r, "boundary_tag")
 		near = Decode.text(r, "near_proposal_u64")
-		rlo = Decode.text(r, "range_lo")
-		rhi = Decode.text(r, "range_hi")
 		cell = |k, v| if v.is_empty() { "" } else { "<div><span class=\"muted\">${k}</span> <span class=\"mono\">${Fmt.xml(v)}</span></div>" }
 		range_txt = if rlo.is_empty() or rhi.is_empty() { "" } else { "${rlo} to ${rhi}" }
-		"<div class=\"suite-var-grid\">${cell("Unsigned", u)}${cell("Signed", signed)}${cell("Hex", hex_val)}${cell("Range", range_txt)}${cell("Near target", near)}${cell("Boundary", tag)}</div>"
+		"<div class=\"suite-var-grid\">${cell("Unsigned", u)}${if show_signed { cell("Signed", signed) } else { "" }}${cell("Hex", hex_val)}${cell("Range", range_txt)}${cell("Near target", near)}${cell("Boundary", tag)}</div>"
 	}
 
 	bit_tape : Decode.Row -> Str
@@ -682,14 +782,17 @@ SolveView := [].{
 	expression : Decode.Row, Dict(Str, List(Decode.Row)), Set(Str), U64 -> Str
 	expression = |node, groups, expand_ids, depth| {
 		id = Decode.text(node, "node_id")
-		name = Fmt.xml(Decode.text(node, "label"))
+		raw_label = Decode.text(node, "label")
+		name = Fmt.xml(raw_label)
 		op = Decode.text(node, "op_name")
 		w_bits = Decode.text(node, "width_bits")
-		op_meta = if op.is_empty() and w_bits.is_empty() {
+		show_op = !op.is_empty() and op != raw_label and op.replace_each("_", " ") != raw_label and !raw_label.contains(op)
+		type_txt = if w_bits == "1" { "Bool" } else if w_bits.is_empty() { "" } else { "${w_bits}-bit" }
+		op_meta = if !show_op and type_txt.is_empty() {
 			""
 		} else {
-			meta_txt = Str.join_with([op, if w_bits.is_empty() { "" } else { "${w_bits}b" }].drop_if(Str.is_empty), " · ")
-			" <span class=\"muted mono\">[${Fmt.xml(meta_txt)}]</span>"
+			meta_txt = Str.join_with([if show_op { op } else { "" }, type_txt].drop_if(Str.is_empty), " · ")
+			" <span class=\"muted\">· ${Fmt.xml(meta_txt)}</span>"
 		}
 		is_fault = Decode.text(node, "is_fault_origin") == "1"
 		undefined = Decode.text(node, "defined") == "0"
@@ -721,7 +824,7 @@ SolveView := [].{
 	expect {
 		limited = [("verdict", "Listed"), ("diagnostic_json", "{\"exhausted\":false}")]
 		full = [("verdict", "Listed"), ("diagnostic_json", "{\"exhausted\":true}")]
-		SolveView.verdict(limited).contains("limit") and SolveView.verdict(full).contains("exhausted")
+		SolveView.verdict(limited).contains("limit") and SolveView.verdict(full).contains("All satisfying assignments")
 	}
 
 	# A sibling result cannot supply evidence for the selected claim.
@@ -730,7 +833,7 @@ SolveView := [].{
 		missing = SolveView.evidence_items([("verdict", "Proved")], group)
 		partial = SolveView.evidence_items([("verdict", "Incomplete"), ("necessity_status", "budget_skipped")], group)
 		witnessed = SolveView.evidence_items([("vacuity_status", "checked_witnessed")], [("capped", "1"), ("vacuity_incomplete_claims", "1")])
-		witnessed.any(|i| i.value == "Witnessed")
+		witnessed.any(|i| i.value == "Reachable")
 			and missing.map(|i| i.value) == ["Uncertified", "Unknown", "Not checked", "—"]
 			and partial.map(|i| i.value) == ["Uncertified", "Incomplete", "Budget skipped", "—"]
 	}

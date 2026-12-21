@@ -32,6 +32,7 @@ pub const blob = 4;
 
 pub const open_readonly = 0x00000001;
 pub const open_readwrite = 0x00000002;
+pub const open_create = 0x00000004;
 pub const open_nofollow = 0x01000000;
 pub const prepare_no_vtab = 0x04;
 pub const checkpoint_truncate = 3;
@@ -45,6 +46,10 @@ pub const limit_expr_depth = 3;
 pub const limit_compound_select = 4;
 pub const limit_vdbe_ops = 5;
 pub const limit_attached = 7;
+
+// sqlite3_db_config verbs; each takes an int and an optional int* result.
+pub const dbconfig_enable_trigger = 1003;
+pub const dbconfig_defensive = 1010;
 
 pub const deny = 1;
 pub const read = 20;
@@ -82,3 +87,6 @@ pub extern "c" fn sqlite3_set_authorizer(*Db, Authorizer, ?*anyopaque) c_int;
 pub extern "c" fn sqlite3_progress_handler(*Db, c_int, Progress, ?*anyopaque) void;
 pub extern "c" fn sqlite3_stmt_readonly(*Stmt) c_int;
 pub extern "c" fn sqlite3_limit(*Db, c_int, c_int) c_int;
+pub extern "c" fn sqlite3_db_config(*Db, c_int, ...) c_int;
+/// Process-wide; a negative argument only reads the limit.
+pub extern "c" fn sqlite3_hard_heap_limit64(i64) i64;

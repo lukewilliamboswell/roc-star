@@ -220,15 +220,35 @@ expect Solve.prove(
 
 Key rules of the expression DSL:
 
-* Interpolations accept `Solve.Uint` values. Syntax, arity, and type errors are
-  reported at the string literal span during `roc check`.
+* Interpolations in `Solve.Claim` and `Solve.Uint` literals accept `Solve.Uint`
+  values. For boolean literals whose `${...}` holes are `Solve.Claim` values,
+  use `Solve.Prop` (`Solve.Prop.from_quote`, `Solve.Prop.from_interpolation`,
+  and `Solve.Prop.to_claim`) or convert back with `Solve.logic(prop)`.
+* Syntax, arity, and type errors are reported at the string literal span during
+  `roc check`.
 * `+`, `-`, `*`, `//`, and `%` are checked arithmetic, matching Roc; wrapping
   operations use function calls (`plus_wrap`, `minus_wrap`, `times_wrap`).
+  Table updates use `update(elems, idx, val)` (`Term.Update`), matching
+  `Solve.update`.
 * Prefix `not` binds looser than comparisons (`not a < b` parses as
   `not (a < b)`), `<=>` binds tighter than right-associative `=>`, and `!=`
   does not chain.
-* Non-literal `let` bindings used more than once are lifted into shared
-  definitions automatically; literal-only `let` bindings stay width-polymorphic.
+* User `let` bindings are eager: a closed literal-only binding that fails
+  evaluation, or a non-trivial binding whose RHS may fault (such as checked
+  arithmetic, division, `select`, `update`, `bits`, or `concat`) and is not
+  guaranteed to run in the body, is hoisted and forced with a guard before the
+  body evaluates so faults trigger even on untaken branches. Non-literal `let`
+  bindings used more than once are also hoisted to shared definitions;
+  literal-only bindings that evaluate cleanly stay width-polymorphic. By
+  contrast, internal lowered `Term.Given` / `Term.Ref` definitions are lazy:
+  `Ref(n)` faults only where it is used.
+
+When a formula is stored as a string against a `Vars(v)` record declaration
+rather than a literal with `${...}` interpolations, extract its dotted-path
+schema with `Solve.schema_of(vars)` and compile it eagerly with
+`Solve.compile_rule(vars, src)` / `Solve.compile_term(vars, src)` (or the
+crashing conveniences `Solve.rule` / `Solve.term`). The returned closure checks
+the runtime token shape before evaluating leaf slots.
 
 === Tables, shifts, bit slicing, and bit counts
 
@@ -381,8 +401,9 @@ wrap_checks = Solve.group(
 target = Star.suite([midpoint_proof, wrap_checks])
 ----
 
-Build the suite, run its `Solve` targets into SQLite, and open the browser
-report:
+Run the suite's `Solve` targets into SQLite (see
+xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report]
+for certification status, premise checks, and SQLite views):
 
 [source,sh]
 ----
@@ -390,13 +411,23 @@ report:
 ./arith-suite serve solve.sqlite
 ----
 
-Suite proof targets use `certify: Auto`. The report records whether the
-checker verified a DRUP certificate and how many proof steps it checked.
-A formula can pass while the premise check remains incomplete. With the
-default `vacuity: Check`, inspect `Incomplete` results for paths the
-checker could not cover.
+A standalone `Solve.prove_target` (or `Model` explore target) executable also
+accepts `check` or `run` with optional `--certify` (equivalent to
+`ROC_STAR_SOLVE_CERTIFY=1`) and `--health=PATH` (equivalent to
+`ROC_STAR_HEALTH_PATH`):
 
-To audit premises and minimal UNSAT cores, control DRUP certification, bind
+[source,sh]
+----
+./midpoint check --certify --health=/tmp/midpoint.health
+----
+
+To export any claim as a standalone dual-rail `QF_BV` SMT-LIB2 script (for
+example, to inspect it with Z3 or Bitwuzla), call
+`Solve.to_smt2(vars, claim, mode)` or
+`Solve.to_smt2_with_values(vars, claim, mode)` (passing `Holding` or `Failing`).
+The underlying `EmitSmt2` translator has no `rocsat` or `Engine` dependency.
+
+To audit premises and minimal UNSAT cores, control proof certification, bind
 symbolic proofs to compiled Roc code, split large proofs into checked lemma
 chains, or steer fuzz generators with `Solve`, continue to
 xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Specification quality, proof chains, and solver-steered fuzzing].

@@ -274,8 +274,10 @@ try {
 
     $rawHost = Join-Path $hostWork 'zig_host.lib'
     $stripFlag = if ($Optimize -eq 'Debug') { '-fno-strip' } else { '-fstrip' }
-    & $Zig build-lib -j1 "-Mroot=$root\src\main.zig" -target x86_64-windows-gnu -mcpu=baseline `
-        -O $Optimize $stripFlag "-femit-bin=$rawHost" -fcompiler-rt -lc "-I$root\src\sqlite"
+    # Zig applies the target, the optimisation mode and the other per-module
+    # options only to the modules named after them, so they come before -M.
+    & $Zig build-lib -j1 -target x86_64-windows-gnu -mcpu=baseline -O $Optimize $stripFlag `
+        "-I$root\src\sqlite" "-Mroot=$root\src\main.zig" "-femit-bin=$rawHost" -fcompiler-rt -lc
     if ($LASTEXITCODE -ne 0) { throw 'Cannot compile roc-star Zig host.' }
 
     # Flatten Zig's temporary archive member path to a stable filename.

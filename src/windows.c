@@ -220,17 +220,34 @@ int star_attach(void) {
     return channel;
 }
 
-HANDLE star_job(HANDLE child) {
+HANDLE star_job_limited(
+    HANDLE child,
+    unsigned __int64 max_job_bytes,
+    unsigned int max_active_processes
+) {
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (!job) return NULL;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    DWORD flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (max_job_bytes > 0) {
+        flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = (SIZE_T)max_job_bytes;
+    }
+    if (max_active_processes > 0) {
+        flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.BasicLimitInformation.ActiveProcessLimit = max_active_processes;
+    }
+    limits.BasicLimitInformation.LimitFlags = flags;
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
         !AssignProcessToJobObject(job, child)) {
         CloseHandle(job);
         return NULL;
     }
     return job;
+}
+
+HANDLE star_job(HANDLE child) {
+    return star_job_limited(child, 0, 0);
 }
 
 // -2 means no bytes available yet, 0 means end of stream.

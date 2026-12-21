@@ -54,9 +54,10 @@ build_bundles! = |root, specs, output, compression, roc| {
 			Path.create_all!(generated_dir)?
 			Path.copy_dir!(Path.join(root, "platform"), bundle_root)?
 
-			# The solver's internal package root serves tests/solve/validate
-			# alone. No application can import it, so it is not released.
+			# The solver's and checker's internal package roots serve internal
+			# tests alone. No application can import them, so they are not released.
 			Path.delete!(Path.join(bundle_root, "solver.roc"))?
+			Path.delete!(Path.join(bundle_root, "checker.roc"))?
 
 			# Begin with the complete platform tree, then remove unselected targets
 			# and their declarations from the staged platform header.

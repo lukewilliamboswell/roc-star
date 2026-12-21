@@ -73,16 +73,16 @@ FontDirectory := [].{
 
 	rejects_after_term : Record(Solve.Uint) -> Solve.Claim
 	rejects_after_term = |{ offset, length, directory_length, len }|
-		Solve.any([(offset % 4).neq(0), offset.lt(directory_length), offset.gt(len), length.gt(len - offset)])
+		"${offset} % 4 != 0 or ${offset} < ${directory_length} or ${offset} > ${len} or ${length} > ${len} - ${offset}"
 
 	rejects_before_term : Record(Solve.Uint) -> Solve.Claim
 	rejects_before_term = |{ offset, length, directory_length, len }|
-		Solve.any([(offset % 4).neq(0), offset.lt(directory_length), length.gt(len - offset)])
+		"${offset} % 4 != 0 or ${offset} < ${directory_length} or ${length} > ${len} - ${offset}"
 
 	## The guard before the fix on a compiler whose `-` wraps around.
 	rejects_before_wrapping_term : Record(Solve.Uint) -> Solve.Claim
 	rejects_before_wrapping_term = |{ offset, length, directory_length, len }|
-		Solve.any([(offset % 4).neq(0), offset.lt(directory_length), length.gt(len.minus_wrap(offset))])
+		"${offset} % 4 != 0 or ${offset} < ${directory_length} or ${length} > minus_wrap(${len}, ${offset})"
 
 	# -- The claim ------------------------------------------------------------
 
@@ -102,13 +102,13 @@ FontDirectory := [].{
 	## Without this the solver may answer with a state the function never
 	## reaches.
 	reached : Record(Solve.Uint) -> Solve.Claim
-	reached = |v| Solve.all([((v.directory_length - 12) % 16).eq(0), v.directory_length.lte(v.len)])
+	reached = |v| "(${v.directory_length} - 12) % 16 == 0 and ${v.directory_length} <= ${v.len}"
 
 	## The table lies inside the bytes. The sum is Roc's `+`, so the claim
 	## crashes, and is not proved, if the end of the table does not fit a
 	## `U64`.
 	lies_inside : Record(Solve.Uint) -> Solve.Claim
-	lies_inside = |v| Solve.all([v.offset.lte(v.len), (v.offset + v.length).lte(v.len)])
+	lies_inside = |v| "${v.offset} <= ${v.len} and ${v.offset} + ${v.length} <= ${v.len}"
 
 	Answer : Try([Proved, Refuted(Record(Solve.Uint)), Crashes(Record(Solve.Uint))], Solve.Problem)
 
@@ -116,14 +116,14 @@ FontDirectory := [].{
 	accepted_tables_lie_inside : (Record(Solve.Uint) -> Solve.Claim) -> Answer
 	accepted_tables_lie_inside = |rejects| Solve.prove(
 		reachable,
-		|v| reached(v).implies(rejects(v).not().implies(lies_inside(v))),
+		|v| Solve.logic("${reached(v)} => not ${rejects(v)} => ${lies_inside(v)}"),
 	)
 
 	## The same question with nothing assumed: any four `U64`s.
 	accepted_tables_lie_inside_always : (Record(Solve.Uint) -> Solve.Claim) -> Answer
 	accepted_tables_lie_inside_always = |rejects| Solve.prove(
 		{ offset: Solve.u64, length: Solve.u64, directory_length: Solve.u64, len: Solve.u64 }.Solve,
-		|v| rejects(v).not().implies(lies_inside(v)),
+		|v| Solve.logic("not ${rejects(v)} => ${lies_inside(v)}"),
 	)
 
 	# -- Tying the terms to the copies ----------------------------------------

@@ -21,7 +21,7 @@
     (expect-text (test-id "suite-match-count") "1 of 3")
     (expect-visible (text "Overflow"))
     (expect-visible (text "Needs attention (1)"))
-    (click (text "Coverage by module"))
+    (click (text "Checks by module"))
     (expect-visible (text "Collections"))
     (click (text "Checks"))
     (expect-text (test-id "suite-match-count") "1 of 3")

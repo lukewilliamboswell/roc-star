@@ -124,6 +124,53 @@ Fmt := [].{
 			""
 		}
 
+	## Human-readable name for a metric or series key.
+	metric_label : Str -> Str
+	metric_label = |key| match key {
+		"ns" | "ns_median" => "Wall time"
+		"instructions" | "insns_median" => "Instructions"
+		"instructions-per-byte" | "instructions_per_byte" => "Instructions per byte"
+		"cycles" => "CPU cycles"
+		"ipc" => "Instructions per cycle"
+		"effective_ghz" => "Effective frequency (GHz)"
+		"alloc_bytes" | "requested_bytes" => "Requested bytes"
+		"realloc_moved_bytes" | "moved_bytes" => "Copied on grow"
+		"peak_live_bytes" => "Peak live bytes"
+		"allocs" => "Allocation calls"
+		"short_lived_allocs" => "Short-lived allocations"
+		"cpu" => "CPU"
+		"cpu_uninstrumented" => "CPU (uninstrumented)"
+		_ => key.replace_each("_", " ").replace_each("-", " ")
+	}
+
+	## Compiler-generated anonymous functions `module:line#hash` read as `lambda at module:line`.
+	pretty_fn : Str -> Str
+	pretty_fn = |name| match name.split_first("#") {
+		Ok({ before, after }) if before.contains(":") and !after.is_empty() and !after.contains(" ") => "lambda at ${before.replace_each("~", "")}"
+		_ => name
+	}
+
+	## Singular or plural label with grouped count.
+	plural : U64, Str, Str -> Str
+	plural = |n, one, many| "${Fmt.grouped(n)} ${if n == 1 { one } else { many }}"
+
+	## Ordinal suffix (`1st`, `2nd`, `3rd`, `11th`, `21st`).
+	ordinal : U64 -> Str
+	ordinal = |n| {
+		mod100 = n % 100
+		suffix = if mod100 >= 11 and mod100 <= 13 {
+			"th"
+		} else {
+			match n % 10 {
+				1 => "st"
+				2 => "nd"
+				3 => "rd"
+				_ => "th"
+			}
+		}
+		"${Fmt.grouped(n)}${suffix}"
+	}
+
 	## Escape text for XML (SVG) content and attributes.
 	xml : Str -> Str
 	xml = |s| s.replace_each("&", "&amp;").replace_each("<", "&lt;").replace_each(">", "&gt;").replace_each("\"", "&quot;")
@@ -175,3 +222,11 @@ expect Fmt.clip("abc", 4) == "abc"
 expect Fmt.short_name("../host/corpus_q/3a9d") == "corpus_q/3a9d"
 expect Fmt.short_name("example/empty") == "example/empty"
 expect Fmt.xml("a<b&\"c\"") == "a&lt;b&amp;&quot;c&quot;"
+expect Fmt.metric_label("alloc_bytes") == "Requested bytes"
+expect Fmt.metric_label("cpu_uninstrumented") == "CPU (uninstrumented)"
+expect Fmt.metric_label("instructions-per-byte") == "Instructions per byte"
+expect Fmt.pretty_fn("Queue:19#1") == "lambda at Queue:19"
+expect Fmt.pretty_fn("Queue.push") == "Queue.push"
+expect Fmt.plural(1, "input", "inputs") == "1 input"
+expect Fmt.plural(3, "input", "inputs") == "3 inputs"
+expect [Fmt.ordinal(1), Fmt.ordinal(2), Fmt.ordinal(3), Fmt.ordinal(11), Fmt.ordinal(22)] == ["1st", "2nd", "3rd", "11th", "22nd"]

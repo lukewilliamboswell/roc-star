@@ -5,7 +5,7 @@
     (run-effect 1)
     (expect-text (test-id "suite-target-title") "ProtocolSpec")
     (expect-text (test-id "solve-verdict") "vacuous_rule · Vacuous")
-    (expect-text (test-id "solve-certified-badge") "✓ DRUP-certified · 42 steps")
+    (expect-text (test-id "solve-certified-badge") "✓ Proof checked")
     (expect-text (test-id "solve-vacuous-badge") "! Vacuous premise")
     (expect-text (test-id "solve-expect-badge") "Expect: Satisfiable")
     (expect-visible (text "Minimal unsatisfiable core (UNSAT core)"))

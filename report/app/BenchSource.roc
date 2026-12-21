@@ -7,25 +7,28 @@ import Fmt
 
 BenchSource := [].{
 	Heat : { cpu : F64, bytes : U64 }
-	Pick : { source : Str, line : U64, name : Str, module_ : Str }
+	Pick : { source : Str, path_label : Str, line : U64, name : Str, module_ : Str }
+	AllocPeak : { frame_id : Str, name : Str, line : U64, bytes : U64 }
 	Selection : { expanded : Bool, jump : U64 }
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, focus, case_id| {
-		selected = data.map2(focus, BenchSource.selected_frame)
+	view = |data, token, focus_cell, case_id, series| {
+		focus = focus_cell.signal()
+		selected = { data, focused: focus, case_id, series }.Engine.Signal.map(|v| BenchSource.selected_frame(v.data, v.focused, v.case_id, v.series))
 		source = selected.map(|v| v.source)
 		heat = { data, selected, case_id }.Engine.Signal.map(|s| BenchSource.rollup(s.data, s.case_id, s.selected.module_))
+		alloc_peak = data.map2(case_id, BenchSource.global_alloc_peak)
 		Engine.when(
 			selected.map(|v| !v.name.is_empty()),
 			|| Html.section(
 				"Source code",
 				"suite-panel bench-source-panel",
 				[
-					Engine.element("h2", [], [Engine.text_s(selected.map(|v| "Source code (${v.module_})"))]),
+					Engine.element("h2", [], [Engine.text_s(selected.map(|v| "Source code (${v.path_label})"))]),
 					Html.p_s(
 						selected.map(
-							|v| "${v.name}${
+							|v| "${Fmt.pretty_fn(v.name)}${
 								if v.line > 0 {
 									" · line ${v.line.to_str()}"
 								} else {
@@ -49,7 +52,7 @@ BenchSource := [].{
 											"",
 											[
 												Engine.when(file.map(|r| Decode.text(r, "mtime_mismatch") == "1"), || Html.p("The source differed from the file used to build the executable.", "banner warn"), || Engine.text("")),
-												BenchSource.lines(file.map(|r| Decode.text(r, "content").split_on("\n")), selected.lift().map(|v| v.line), heat.lift()),
+												BenchSource.lines(file.map(|r| Decode.text(r, "content").split_on("\n")), selected.lift().map(|v| v.line), heat.lift(), alloc_peak.lift(), focus_cell),
 											],
 										)
 									},
@@ -66,20 +69,84 @@ BenchSource := [].{
 		)
 	}
 
-	selected_frame : Decode.Slice, Str -> BenchSource.Pick
-	selected_frame = |data, focused| {
+	is_platform_path : Str -> Bool
+	is_platform_path = |path| path.starts_with("platform/") or path.contains("/platform/") or path.starts_with("stdlib/")
+
+	preferred_sources : Decode.Slice -> Dict(Str, Decode.Row)
+	preferred_sources = |data| Decode.rows(data, "sources").fold(
+		Dict.empty(),
+		|acc, r| {
+			mod_ = Decode.text(r, "module")
+			path = Decode.text(r, "path")
+			if mod_.is_empty() {
+				acc
+			} else {
+				match acc.get(mod_) {
+					Err(_) => acc.insert(mod_, r)
+					Ok(existing) => {
+						if BenchSource.is_platform_path(Decode.text(existing, "path")) and !BenchSource.is_platform_path(path) {
+							acc.insert(mod_, r)
+						} else {
+							acc
+						}
+					}
+				}
+			}
+		},
+	)
+
+	global_alloc_peak : Decode.Slice, Str -> BenchSource.AllocPeak
+	global_alloc_peak = |data, case_id| {
+		frames = Dict.from_list(Decode.rows(data, "frames").map(|r| (Decode.text(r, "frame_id"), r)))
+		Decode.rows(data, "alloc_sites").fold(
+			{ frame_id: "", name: "", line: 0.U64, bytes: 0.U64 },
+			|best, r| {
+				bytes = Decode.uint(r, "requested_bytes")
+				if Decode.text(r, "case_id") != case_id or bytes <= best.bytes {
+					best
+				} else {
+					fid = Decode.text(r, "frame_id")
+					f = frames.get(fid) ?? r
+					{ frame_id: fid, name: Decode.text(f, "name"), line: Decode.uint(f, "line"), bytes }
+				}
+			},
+		)
+	}
+
+	selected_frame : Decode.Slice, Str, Str, Str -> BenchSource.Pick
+	selected_frame = |data, focused, case_id, series| {
 		key = DrawFlame.focus_key(focused)
 		frames = Decode.rows(data, "functions").concat(Decode.rows(data, "frames"))
-		sources = Dict.from_list(Decode.rows(data, "sources").map(|r| (Decode.text(r, "module"), Decode.text(r, "source_id"))))
-		chosen = if key.is_empty() {
-			frames.find_first(|r| sources.contains(Decode.text(r, "module")) and Decode.uint(r, "line") > 0) ?? []
-		} else {
+		sources = BenchSource.preferred_sources(data)
+		has_src = |r| sources.contains(Decode.text(r, "module"))
+		is_app = |r| Decode.text(r, "kind") == "roc" and !BenchSource.is_platform_path(Decode.text(sources.get(Decode.text(r, "module")) ?? [], "path"))
+		chosen = if !key.is_empty() {
 			frames.find_first(|r| Decode.text(r, "frame_id") == key or DrawFlame.frame_key(r) == key or Decode.text(r, "name") == key) ?? []
+		} else if series == "alloc_bytes" {
+			sites = Decode.rows(data, "alloc_sites").keep_if(|r| Decode.text(r, "case_id") == case_id and has_src(r))
+			top_app_site = sites.keep_if(is_app).sort_with(|a, b| if Decode.uint(b, "requested_bytes") < Decode.uint(a, "requested_bytes") { Before } else if Decode.uint(b, "requested_bytes") > Decode.uint(a, "requested_bytes") { After } else { Same }).first()
+			top_any_site = sites.sort_with(|a, b| if Decode.uint(b, "requested_bytes") < Decode.uint(a, "requested_bytes") { Before } else if Decode.uint(b, "requested_bytes") > Decode.uint(a, "requested_bytes") { After } else { Same }).first()
+			match top_app_site {
+				Ok(r) => r
+				Err(_) => match top_any_site {
+					Ok(r) => r
+					Err(_) => frames.find_first(|r| has_src(r) and is_app(r) and Decode.uint(r, "line") > 0) ?? (frames.find_first(|r| has_src(r) and Decode.uint(r, "line") > 0) ?? [])
+				}
+			}
+		} else {
+			fns = Decode.rows(data, "functions").keep_if(|r| Decode.text(r, "series") == series and has_src(r))
+			match fns.find_first(is_app) {
+				Ok(r) => r
+				Err(_) => frames.find_first(|r| has_src(r) and is_app(r) and Decode.uint(r, "line") > 0) ?? (frames.find_first(|r| has_src(r) and Decode.uint(r, "line") > 0) ?? [])
+			}
 		}
 		module_ = Decode.text(chosen, "module")
+		src_row = sources.get(module_) ?? []
+		path = Decode.text(src_row, "path")
 		decl = Decode.uint(chosen, "decl_line")
 		{
-			source: sources.get(module_) ?? "",
+			source: Decode.text(src_row, "source_id"),
+			path_label: if path.is_empty() { module_ } else { path },
 			line: if decl > 0 {
 				decl
 			} else {
@@ -121,8 +188,9 @@ BenchSource := [].{
 		)
 	}
 
-	lines : Signal(ctx, List(Str)), Signal(ctx, U64), Signal(ctx, Dict(U64, BenchSource.Heat)) -> Elem(ctx)
-	lines = |text, declaration, data| {
+	lines : Signal(ctx, List(Str)), Signal(ctx, U64), Signal(ctx, Dict(U64, BenchSource.Heat)), Signal(ctx, BenchSource.AllocPeak), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	lines = |text, declaration, data, alloc_peak, focus_cell| {
 		start : BenchSource.Selection
 		start = { expanded: False, jump: 0 }
 		Engine.state(
@@ -208,7 +276,22 @@ BenchSource := [].{
 							[
 								Html.button("Declaration", [], pane.update(|s| { ..s, jump: 0 })),
 								Html.action_button(Engine.const("Highest CPU share"), hots.map(|h| h.cpu_at == 0), [], pane.update_by(hots, |s, h| { ..s, jump: h.cpu_at })),
-								Html.action_button(Engine.const("Most allocated bytes"), hots.map(|h| h.bytes_at == 0), [], pane.update_by(hots, |s, h| { ..s, jump: h.bytes_at })),
+								Html.action_button(
+									Engine.const("Most allocated bytes"),
+									hots.map(|h| h.bytes_at == 0),
+									[],
+									pane.update_by(hots, |s, h| { ..s, jump: h.bytes_at }),
+								),
+								Engine.when(
+									hots.map2(alloc_peak.lift(), |h, peak| h.bytes_at == 0 and !peak.frame_id.is_empty()),
+									|| Html.action_button(
+										alloc_peak.lift().map(|peak| "Jump to ${Fmt.pretty_fn(peak.name)}"),
+										Engine.const(False),
+										[],
+										Engine.handle_by(alloc_peak.lift(), |peak, _| [focus_cell.set(peak.frame_id)]),
+									),
+									|| Engine.text(""),
+								),
 								Html.action_button(
 									pane.signal().map(
 										|s| if s.expanded {
@@ -228,7 +311,7 @@ BenchSource := [].{
 							"suite-source",
 							[
 								Html.div_attrs(
-									[Engine.class("suite-source-row suite-source-head"), Engine.attr("style", "grid-template-columns:4em 6em 9em minmax(20em,1fr)")],
+									[Engine.class("suite-source-row suite-source-head"), Engine.attr("style", "grid-template-columns:4em 6em 9em minmax(max-content,1fr)")],
 									[
 										Html.span_s(Engine.const("Line"), [Engine.class("suite-line-number")]),
 										Html.span_s(Engine.const("CPU %"), []),
@@ -245,7 +328,7 @@ BenchSource := [].{
 												Engine.attr_s(
 													"style",
 													row.field(
-														|r| "grid-template-columns:4em 6em 9em minmax(20em,1fr)${
+														|r| "grid-template-columns:4em 6em 9em minmax(max-content,1fr)${
 															if r.anchor {
 																";outline:1px solid var(--c0);outline-offset:-1px"
 															} else {
@@ -321,4 +404,17 @@ expect {
 		("alloc_sites", [[("case_id", "1"), ("frame_id", "3"), ("requested_bytes", "128")]]),
 	]
 	BenchSource.rollup(fixture, "1", "Array").get(14) == Ok({ cpu: 0.75, bytes: 128 })
+}
+
+expect {
+	src_fixture = [
+		("sources", [
+			[("source_id", "1"), ("module", "main"), ("path", "examples/queue/main.roc")],
+			[("source_id", "2"), ("module", "main"), ("path", "platform/main.roc")],
+		]),
+		("frames", [
+			[("frame_id", "9"), ("name", "fill_and_drain"), ("module", "main"), ("line", "12"), ("kind", "roc")],
+		]),
+	]
+	BenchSource.selected_frame(src_fixture, "", "1", "cpu").path_label == "examples/queue/main.roc"
 }

@@ -3,19 +3,20 @@
 
 == Project goals
 
-roc-star exists to help Roc programmers deliver quality software. Judge a
-change by these goals:
+roc-star exists for continuous model validation and performance measurement
+of pure Roc code. Judge a change by these goals:
 
 * *Correctness and performance together.* Correctness fixes can regress
   scaling, and optimizations can break invariants. A tool for one should not
   make the other harder to see.
-* *Tools that work well together.* One target file, one executable, one
-  vocabulary and one shape of report. A result from one tool should be usable
-  by another without conversion.
+* *Models, compiled code, and recorded runs together.* One target file, one
+  executable, one vocabulary, and one SQLite report shape. Results from
+  proofs, models, fuzzing, recorded runs, and benchmarks should feed one
+  another without conversion.
 * *The toolchain Roc developers already have.* A user needs `roc` and this
-  platform. Do not require a separate fuzzer, solver or profiler.
-* *The best experience we can provide.* Output states what was found, where,
-  and what to run next, for a person or a coding agent.
+  platform. Do not require a separate fuzzer, solver, or profiler.
+* *Actionable evidence.* Output states what was found, how thoroughly passing
+  checks tested the rule, and what to run next, for a person or a coding agent.
 
 Some of these tools may later move into the `roc` command itself. Until then
 roc-star is free to try things, so prefer the design that serves these goals
@@ -54,14 +55,15 @@ Install https://nixos.org/download[Nix] and the release of
 https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] named
 in the platform URL at the top of `Blueprint.roc`. For example, run
 `nix profile install github:lukewilliamboswell/roc-blueprint/0.15.0`
-or verify the prebuilt binary against its published SHA-256.
+or verify the prebuilt binary against its published SHA-256. Windows uses
+no Nix: see xref:development.adoc#run-tasks-on-windows[Run tasks on Windows].
 
 Blueprint supplies *Roc 0.1.0* under two command names. Script shebangs
-use `roc-stable`. The platform, examples, tests and documentation use
-`roc`. Both commands use the same release archive on each host.
-`Blueprint.lock` records the digests for Linux x86-64, Linux arm64 and
-Apple Silicon macOS. Enter `blueprint shell` before running `roc` directly
-to avoid picking up a different compiler from your usual shell.
+and tasks use `roc-stable`. The platform, examples, tests and documentation
+use `roc`. Both commands use the same release archive on each host.
+`Blueprint.lock` records the digests for Linux x86-64, Linux arm64,
+Apple Silicon macOS and Windows x64. Enter `blueprint shell` before running
+`roc` directly to avoid picking up a different compiler from your usual shell.
 
 Blueprint fetches Zig from the official release archive in `Blueprint.roc`
 and verifies it against `Blueprint.lock`. Zig builds the host and linker
@@ -81,6 +83,37 @@ blueprint shell          # enter the environment and run scripts/*.roc directly
 Pass task arguments after `--`, as in
 `+blueprint run build-platform -- --target x64musl+`. To see which
 compiler a task uses, run `blueprint run roc-path`.
+
+[#run-tasks-on-windows]
+=== Run tasks on Windows
+
+Install Blueprint with the `install.ps1` of its release, and
+https://git-scm.com/download/win[Git for Windows]. Run `blueprint` from Git
+Bash: every task expects `sh`, and the scripts start `git`, `curl`, `mktemp`
+and `rm` from the machine. `check-glue` also needs `gh`. Blueprint fetches
+Roc, Zig, `roc-docs`, `roc-policy` and `release-package` by the digests in
+`Blueprint.lock`.
+
+Blueprint 0.15.0 copies a fetched program into a task's `PATH` on Windows
+without the files beside it, so the fetched `zig` cannot find its standard
+library: `zig version` and `zig fmt` work, and compiling fails with `unable to
+find zig installation directory`. On Windows today:
+
+* `check-supply-chain`, `compiler-contracts`, `check-glue`, `docs`,
+  `check-docs` and `site` work, and so does `blueprint shell`.
+* `test-targets` runs once `scripts\build_windows.ps1` has built the host
+  with the Zig on `PATH`; see
+  xref:development.adoc#generate-platform-inputs[Generate platform inputs].
+  Six goal and suite fixtures fail their `quality` stage there; every other
+  case passes.
+* `check` passes its script, pin and policy checks and stops at
+  `test-quality`, which compiles with Zig. Run the Roc tests that follow it
+  from `blueprint shell`, as the Windows job in `ci.yml` lists them.
+* `build-platform` and `run-target`, which build the host, `bundle` and the
+  release tasks run on Linux and macOS. So do `lean`, `z3`, `graph` and
+  `native-sanitizers`, whose tools Windows does not have, and `roc-path`,
+  `docs-path` and `release-package-path`, which refuse to print the path of
+  a copy.
 
 Linker inputs have an independent, content-addressed release cycle;
 `libhost.a` is deliberately outside that cycle and is built with each platform
@@ -136,13 +169,15 @@ https://lukewilliamboswell.github.io/roc-automation/actions.html[shared action
 guidance]. Pin the shared actions and nightly workflow in `.github/` to the
 same reviewed full commit SHA, and update the tools release tag for `roc-docs`,
 `roc-policy`, and `release-package` in `Blueprint.roc` along with the workflow
-labels. Run `blueprint update` and review the digests for all three development
-hosts, then build the manual with `blueprint run docs`. Check the CI,
+labels. Run `blueprint update` and review the digests for every system in
+`Systems`, then build the manual with `blueprint run docs`. Check the CI,
 documentation, and release dry run before merging. The shared nightly validates
 the published examples after the upgrade reaches `trunk`.
 
 Update the lock:: Run `blueprint update`, or `blueprint update INPUT` to move
-one input, then `blueprint run check`.
+one input, then `blueprint run check`. Update on Linux or macOS: Nix resolves
+the package source, and Windows can refresh fetched programs only, with
+`blueprint update PROGRAM`.
 Change the Roc release:: Update the `roc` and `roc-stable` fetches in
 `Blueprint.roc`, every script's `roc` field and `ROC_RELEASE_VERSION` in
 `.github/workflows/release.yml`. Run `blueprint update roc` and
@@ -166,9 +201,10 @@ as its `download`, its SHA-256 and license, and a `dependsOn` relationship from
 one. `THIRD_PARTY_LICENSES.md` lists only what the bundle contains or links, and
 editing it changes the linker-input fingerprint.
 Keep the SBOM composition current:: `sbom/composition.json` gives every input
-`Blueprint.roc` declares (each source, tool, fetched program, script package
-and task) a disposition. A new task or tool needs an entry there too, or the
-release dry run's SBOM step refuses the composition. A change to what the
+`Blueprint.roc` declares (each source, tool, fetched program on each system,
+script package and task) a disposition. A new task, tool or system needs an
+entry there too, or the release dry run's SBOM step refuses the composition.
+A change to what the
 native inputs contain, such as a new library or a new Zig release, changes its
 components.
 Regenerate the host bindings:: See xref:development.adoc#host-bindings[Host bindings].
@@ -183,11 +219,12 @@ around compiler behavior. Keep workflow YAML limited to job orchestration and
 small environment/output plumbing; substantive automation belongs in Roc.
 
 Every entry point starts with the `#!/usr/bin/env roc-stable` shebang, is
-committed as executable, and is declared as a `Task` in `Blueprint.roc`. CI
-calls tasks, never script paths, so a workflow and a contributor run the same
-command. A script starts another script through `Script.roc_stable!` and runs
-package work through `Script.roc!`. Return zero on success and propagate
-the exit status of failed commands.
+committed as executable, and is declared as a `Task` in `Blueprint.roc` whose
+command is `roc-stable` and the script, because Windows does not read a
+shebang. CI calls tasks, never script paths, so a workflow and a contributor
+run the same command. A script starts another script through
+`Script.roc_stable!` and runs package work through `Script.roc!`. Return zero
+on success and propagate the exit status of failed commands.
 
 A script references every dependency by immutable release URL, and the same URL
 is listed under `RocPackages` in `Blueprint.roc`. `scripts/check_supply_chain.roc`
@@ -198,7 +235,8 @@ SHA.
 
 Roc scripts may invoke standard tools such as Git and curl via argument lists,
 without shell evaluation. Roc owns selection, validation, and control flow.
-Declare a program a script starts under `Tools` in `Blueprint.roc`.
+Declare a program a script starts among the Nix tools in `Blueprint.roc`.
+Windows has no Nix, so there the machine must supply it.
 
 Archives are read and written in Roc, by `scripts/src/Archive.roc` with the
 tar, ZIP and gzip packages under `RocPackages`; no script starts an archiver.
@@ -550,10 +588,10 @@ the SBOM, the documentation archive and the release notes, and tests the
 archive against the bundle on Linux and macOS. `Release required` aggregates it.
 `nightly.yml`:: Does the latest release still work with today's compiler? It
 runs daily; see xref:development.adoc#release-bundle[Release bundle].
-`fuzz.yml`:: Can a longer search find a failing builtin input? Once a day
-on `trunk`, the job fuzzes each builtin in `tests/targets.json` for a few
+`fuzz.yml`:: Can a longer search find a failing example input? Once a day
+on `trunk`, the job fuzzes each example in `tests/targets.json` for a few
 seconds with the pinned compiler. It runs
-`blueprint run test-targets -- --operation fuzz --campaign-dir DIR --path-prefix tests/targets/builtins/`. The corpus
+`blueprint run test-targets -- --operation fuzz --campaign-dir DIR --path-prefix examples/`. The corpus
 under `DIR/corpus/` carries over between runs through the Actions cache. Each
 target's failing inputs are kept under `DIR/failures/` and uploaded as the
 `fuzz-failures` artifact. Every target runs before the job fails. Reproduce a
@@ -601,53 +639,13 @@ Separately, the runner checks after every input that the target freed
 everything it allocated, and fails the input otherwise. Pass
 `--no-detect-leaks` to a run to turn that off.
 
-The byte-oriented builtin targets live under `tests/targets/builtins/`
-and use explicit byte generators and `Fuzz.keep` outcomes. Their original
-byte-valued probe results keep aliases alive and are not rejection statuses.
-They are regression tests for the compiler and its
-builtins: `tests/targets.json` lists them beside the examples, pull-request CI
-runs them, and a release's examples archive leaves them out. The applications
-under `examples/` are an end-user gallery and should
+The applications under `examples/` are an end-user gallery and should
 prefer `Fuzz.target`, typed generators, and the `.Fuzz` record builder.
+Compiler builtin oracles now live in `roc-lang/roc` under
+`test/builtin-oracles/`.
 A multi-file example must live in its own directory with `main.roc` as
 its app root; the test driver enforces this so editor tooling can
 discover the project naturally.
-
-=== Arctangent builtin properties
-
-The `tests/targets/builtins/arctangentDec.roc`, `arctangentF32.roc`, and
-`arctangentF64.roc` targets check `atan` and `atan2` with composed numeric
-generators. They also assert that the numeric checks allocate no heap memory;
-input generation and diagnostic rendering are outside that measurement.
-
-The float targets check NaN propagation, signed zeros, infinities, range,
-quadrants, and odd symmetry. F32 results are compared with F64 results rounded
-to F32, allowing two ULP. F64 angles are checked against normalized input
-coordinates using sine and cosine, with absolute tolerance `3e-15`. Quadrant
-checks allow two ULP at the rounded half-pi boundary, while zero and infinity
-cases require exact result bits.
-
-The Dec generator composes two U64 values into a signed 128-bit attosecond
-payload and varies its magnitude with a shift. It checks axes, range, symmetry,
-and agreement between `atan(y)` and `atan2({ x: 1, y })`, allowing 128 attoseconds.
-Comparison with the separate F64 implementation allows `4e-15` for conversion
-and floating-point error. `Dec.lowest` is tested but excluded from negation
-checks because its negation overflows.
-
-These checks supplement the compiler's high-precision unit tests; shared
-algorithms and finite tolerances mean they do not prove correct rounding.
-To run just these inventory entries, with a `roc` on `PATH` that includes the
-`atan2` builtins:
-
-[source,sh]
-----
-blueprint run test-targets -- --operation all --max-total-time 60 \
-  --target arctangentDec --target arctangentF32 --target arctangentF64
-----
-
-Use the normal runner's `show`, `replay`, and `minimize` commands to investigate
-saved failures, as
-xref:campaigns.adoc#diagnose-an-unstable-failure[the campaign chapter] describes.
 
 [#release-bundle]
 == Release bundle

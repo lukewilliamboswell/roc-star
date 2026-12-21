@@ -13,7 +13,7 @@ platform "roc-star"
 		target : Target
 	}
 	exposes [Arbitrary, Bench, Fuzz, Health, Model, Solve, Star, Target]
-	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
+	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.0/GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc.tar.zst" }
 	provides {
 		"roc_star_bench_floor": bench_floor_for_host!,
 		"roc_star_budgets": budgets_for_host,
@@ -43,10 +43,15 @@ platform "roc-star"
 		"roc_star_bench_stop": Bench.stop!,
 		"roc_star_bench_wants_size": Bench.wants_size!,
 		"roc_star_count": Star.count!,
+		"roc_star_counters": Star.counters!,
+		"roc_star_crash_probe_did_not_crash": Star.crash_probe_did_not_crash!,
+		"roc_star_crash_probe_enter": Star.crash_probe_enter!,
 		"roc_star_dealloc_count": Star.dealloc_count!,
 		"roc_star_diagnostic_mode": Telemetry.diagnostic_mode!,
+		"roc_star_event": Star.event_encoded!,
 		"roc_star_forbidden": Star.forbidden!,
 		"roc_star_live_alloc_count": Star.live_alloc_count!,
+		"roc_star_lowering_policy": Star.lowering_policy!,
 		"roc_star_mark": Star.mark!,
 		"roc_star_prepare_return_box": Star.prepare_return_box!,
 		"roc_star_realloc_count": Star.realloc_count!,

@@ -1,6 +1,6 @@
 ## Report routes live in the fragment alongside the local API token.
 Route := [].{
-	Page : [Suite, Sql, Bench(U64), Fuzz(U64), Model(U64), Solve(U64), Profile(U64), Mutants(U64), Unknown]
+	Page : [Suite, Modules, Sql, Bench(U64), Fuzz(U64), Model(U64), Solve(U64), Profile(U64), Mutants(U64), Unknown]
 	Location : { page : Page, token : Str, query : List((Str, Str)) }
 
 	parse : Str -> Route.Location
@@ -13,6 +13,7 @@ Route := [].{
 		})
 		page = match parts.before.split_on("/") {
 			["", "suite"] => Suite
+			["", "modules"] => Modules
 			["", "sql"] => Sql
 			["", discipline, id_text] => {
 				id = U64.from_str(id_text) ?? 0
@@ -42,6 +43,7 @@ Route := [].{
 	path : Route.Page -> Str
 	path = |page| match page {
 		Suite => "/suite"
+		Modules => "/modules"
 		Sql => "/sql"
 		Bench(id) => "/bench/${id.to_str()}"
 		Fuzz(id) => "/fuzz/${id.to_str()}"
@@ -67,6 +69,7 @@ Route := [].{
 	api : Route.Location -> Str
 	api = |loc| match loc.page {
 		Mutants(_) => "/api/suite"
+		Modules => "/api/suite"
 		_ => {
 			id = Route.probe_id(loc)
 			path_ = "/api${Route.path(loc.page)}"
@@ -92,6 +95,8 @@ Route := [].{
 
 	expect Route.parse("http://localhost/#/bench/24?metric=ns&token=abc") == { page: Bench(24), token: "abc", query: [("metric", "ns"), ("token", "abc")] }
 	expect Route.parse(Route.link(Model(42), "123")).page == Model(42)
+	expect Route.parse(Route.link(Modules, "123")).page == Modules
+	expect Route.api(Route.parse(Route.link(Modules, "123"))) == "/api/suite"
 	expect Route.parse(Route.link(Mutants(7), "123")).page == Mutants(7)
 	expect Route.target("model_mutants", 7) == Mutants(7)
 	expect Route.target("fuzz_mutants", 8) == Mutants(8)

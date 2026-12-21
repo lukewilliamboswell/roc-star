@@ -33,7 +33,7 @@ ReleaseExamples := [].{
 		}
 		var $names = []
 		for item in inventory.cases {
-			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/targets/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
+			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/targets/") or Script.starts_with(item.path, "tests/trace/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
 				return Err(InvalidTargetInventory)
 			}
 			if item.seed_hex.to_utf8().len() % 2 != 0 or !Integrity.is_hex(item.seed_hex, item.seed_hex.to_utf8().len()) {
@@ -139,9 +139,11 @@ ReleaseExamples := [].{
 						selector = if (member.name.is_empty()) [] else ["--target=${member.name}"]
 						suffix = if (member.name.is_empty()) "" else "-${member.name}"
 						code = if (member.expected_failure) 1 else 0
+						replay_skip = shared_skip(item.skip_seed, item.name, "seed", notes)?
+						fuzz_skip = shared_skip(item.skip_fuzz, item.name, "fuzz", notes)?
 						$checks = $checks.concat([
-							{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: shared_skip(item.skip_seed, item.name, "seed", notes)? },
-							{ name: "smoke${suffix}", args: selector.concat(["run", corpus, "--time=1", "--seed=1"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: shared_skip(item.skip_fuzz, item.name, "fuzz", notes)? },
+							{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: replay_skip },
+							shared_campaign_case(selector, suffix, corpus, code, fuzz_skip),
 						])
 					}
 					$apps = $apps.append({ path: item.path, build_args: ["--fuzz"], cases: $checks })
@@ -220,12 +222,14 @@ ReleaseExamples := [].{
 	}
 
 	## Pack a built documentation site into a release's documentation archive:
-	## every file under `site`, named relative to it, in byte order.
+	## every file under `site`, named relative to it with `/`, in byte order.
 	package_docs! : Path, Path => Try({}, _)
 	package_docs! = |site, output| {
 		prefix = if (Script.ends_with(Path.display(site), "/")) Path.display(site) else "${Path.display(site)}/"
-		names = Files.files!(site)?.map(|path| Str.from_utf8_lossy(Path.display(path).to_utf8().drop_first(prefix.to_utf8().len())))
-		Archive.pack!(Archive.Format.Zip, site, names, output)
+		# Windows lists the files with `\`, which also sorts after the letters
+		# `/` sorts before, so the names are ordered again once they are portable.
+		names = Files.files!(site)?.map(|path| Path.utf8(Str.replace_each(Str.from_utf8_lossy(Path.display(path).to_utf8().drop_first(prefix.to_utf8().len())), "\\", "/")))
+		Archive.pack!(Archive.Format.Zip, site, Files.sort_paths(names)?.map(Path.display), output)
 	}
 
 	## Download a release's documentation archive, check it against the digest
@@ -401,6 +405,15 @@ fixture_release = |version, draft, prerelease| { id: 1, tag_name: version, draft
 ## select_release chooses the newest stable release over drafts, prereleases, and non-version tags.
 expect ReleaseExamples.select_release([fixture_release("1.2.0", Bool.False, Bool.False), fixture_release("1.10.0", Bool.False, Bool.False), fixture_release("9.0.0", Bool.True, Bool.False), fixture_release("2.0.0-rc1", Bool.False, Bool.True), fixture_release("linker-inputs-sha256-abc", Bool.False, Bool.False)]).map_ok(|release| release.tag_name) == Ok("1.10.0")
 
+shared_campaign_case : List(Str), Str, Str, I32, Try({ reason : Str, issue : Str }, [Missing]) -> ReleaseExamples.SharedCase
+shared_campaign_case = |selector, suffix, corpus, code, fuzz_skip|
+	match fuzz_skip {
+		Ok(note) if Script.ends_with(note.issue, "/docs/traces.adoc") =>
+			{ name: "check${suffix}", args: selector.concat(["check"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: Err(Missing) }
+		_ =>
+			{ name: "smoke${suffix}", args: selector.concat(["run", corpus, "--time=1", "--seed=1"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: fuzz_skip }
+	}
+
 shared_skip = |disabled, name, operation, notes| {
 	if !disabled {
 		return Ok(Err(Missing))
@@ -434,3 +447,9 @@ expect shared_skip(Bool.True, "example", "seed", []) == Err(MissingSharedSkipNot
 
 ## shared_skip returns the matching skip note when a disabled operation is documented.
 expect shared_skip(Bool.True, "example", "seed", [{ name: "example", operation: "seed", reason: "broken", issue: "https://github.com/o/r/issues/1" }]) == Ok(Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" }))
+
+## Trace targets run `check` in the archived suite instead of declaring a skipped fuzz smoke case.
+expect shared_campaign_case([], "", "corpus", 0, Ok({ reason: "trace", issue: "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc" })) == { name: "check", args: ["check"], stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }
+
+## Issue-backed fuzz skips remain skipped smoke cases so the shared runner never reports a silent pass.
+expect shared_campaign_case([], "", "corpus", 0, Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })).skip == Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })

@@ -1,5 +1,6 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
+import pf.Clipboard
 import Chart
 import Decode
 import Draw
@@ -267,7 +268,7 @@ ModelView := [].{
 		} else {
 			match extent {
 				"Conditional" => "Search depends on reduction assumptions · review the verification notes"
-				"Exhausted" => "Exhausted · no open states · ${states} unique states"
+				"Exhausted" => "All states checked · no open states · ${states} unique states"
 				"Bounded" => "Bounded at depth ${depth_lim} · ${states} unique states · the search made no claim beyond this depth"
 				_ => verdict_
 			}
@@ -317,17 +318,17 @@ ModelView := [].{
 		por = pick(Decode.text(run, "por_mode"), Decode.text(assurance, "por_mode"))
 		por_why = pick(Decode.text(run, "por_disabled_reason"), Decode.text(assurance, "por_disabled_reason"))
 		cov_items = if extent == "Conditional" or Decode.uint(assurance, "assumed_symmetry") > 0 {
-			[{ label: "Coverage", value: "Conditional", tone: Caution }]
+			[SliceUi.item("Coverage", "Conditional", Caution)]
 		} else if extent == "Exhausted" {
-			[{ label: "Coverage", value: "Exhausted", tone: Good }]
+			[SliceUi.item("Coverage", "All states checked", Good)]
 		} else if extent == "Bounded" {
-			[{ label: "Coverage", value: "Bounded", tone: Caution }]
+			[SliceUi.item("Coverage", "Bounded", Caution)]
 		} else if mode.starts_with("symbolic_") and verdict_ == "Proved" {
-			[{ label: "Coverage", value: "Proved", tone: Good }]
+			[SliceUi.item("Coverage", "Proved", Good)]
 		} else if !extent.is_empty() {
-			[{ label: "Coverage", value: extent, tone: if extent == "Inconclusive" { Caution } else { Neutral } }]
+			[SliceUi.item("Coverage", extent, if extent == "Inconclusive" { Caution } else { Neutral })]
 		} else if !verdict_.is_empty() {
-			[{ label: "Coverage", value: verdict_, tone: Neutral }]
+			[SliceUi.item("Coverage", verdict_, Neutral)]
 		} else {
 			[]
 		}
@@ -340,34 +341,37 @@ ModelView := [].{
 			} else {
 				cert_n = certifiable.keep_if(|c| Decode.text(c, "certified") == "1").len()
 				total_steps = certifiable.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
+				has_lrat = certifiable.any(|c| Decode.text(c, "proof_format").contains("LRAT") or Decode.text(c, "diagnostic_json").contains("lrat"))
+				fmt = if has_lrat { "LRAT" } else { "DRUP" }
+				val_txt = if has_lrat { "Proof checked (LRAT · ${Fmt.grouped(total_steps)} steps)" } else { "Proof checked (${Fmt.grouped(total_steps)} steps)" }
 				if cert_n >= certifiable.len() {
-					[{ label: "Certification", value: "DRUP · ${Fmt.grouped(total_steps)} steps", tone: Good }]
+					[SliceUi.item_tip("Certification", val_txt, Good, "Independent ${fmt} UNSAT certificate verified.")]
 				} else if cert_n > 0 {
-					[{ label: "Certification", value: "${cert_n.to_str()}/${certifiable.len().to_str()} DRUP", tone: Caution }]
+					[SliceUi.item("Certification", "${cert_n.to_str()}/${certifiable.len().to_str()} checked", Caution)]
 				} else {
-					[{ label: "Certification", value: "Uncertified", tone: Neutral }]
+					[SliceUi.item("Certification", "Uncertified", Neutral)]
 				}
 			}
 		}
 		dedup_items = if dedup.is_empty() {
 			[]
 		} else {
-			[{ label: "Dedup", value: dedup, tone: if dedup == "Fingerprint128" { Caution } else { Neutral } }]
+			[SliceUi.item("Dedup", dedup, if dedup == "Fingerprint128" { Caution } else { Neutral })]
 		}
 		verify_items = if verify.is_empty() {
 			[]
 		} else {
-			[{ label: "Verify", value: verify, tone: Neutral }]
+			[SliceUi.item("Verify", verify, Neutral)]
 		}
 		por_items = if Decode.uint(assurance, "validated_por") > 0 {
-			[{ label: "POR", value: "Validated", tone: Good }]
+			[SliceUi.item("POR", "Validated", Good)]
 		} else if por == "active" {
-			[{ label: "POR", value: "Conditional", tone: Caution }]
+			[SliceUi.item("POR", "Conditional", Caution)]
 		} else if por == "auto_disabled" or (!por_why.is_empty() and por != "active") {
 			val = if por_why.is_empty() { "Auto-disabled" } else { "Auto-disabled (${por_why})" }
-			[{ label: "POR", value: val, tone: Caution }]
+			[SliceUi.item("POR", val, Caution)]
 		} else if por == "disabled" {
-			[{ label: "POR", value: "Off", tone: Neutral }]
+			[SliceUi.item("POR", "Off", Neutral)]
 		} else {
 			[]
 		}
@@ -383,13 +387,13 @@ ModelView := [].{
 			Ok(n) => n
 			Err(_) => events.keep_if(|e| Decode.text(e, "times_enabled") == "0").len()
 		}
-		dead_txt = if dead_events > 0 { "${dead_events.to_str()} dead ${if dead_events == 1 { "event" } else { "events" }}" } else { "" }
+		dead_txt = if dead_events > 0 { "${Fmt.plural(dead_events, "dead event", "dead events")}" } else { "" }
 		goal_items = if goals_total > 0 and dead_events > 0 {
-			[{ label: "Goals", value: "${goals_reached.to_str()}/${goals_total.to_str()} · ${dead_txt}", tone: Caution }]
+			[SliceUi.item("Goals", "${goals_reached.to_str()}/${goals_total.to_str()} · ${dead_txt}", Caution)]
 		} else if goals_total > 0 {
-			[{ label: "Goals", value: "${goals_reached.to_str()}/${goals_total.to_str()}", tone: if goals_reached == goals_total { Good } else { Caution } }]
+			[SliceUi.item("Goals", "${goals_reached.to_str()}/${goals_total.to_str()}", if goals_reached == goals_total { Good } else { Caution })]
 		} else if dead_events > 0 {
-			[{ label: "Goals", value: dead_txt, tone: Caution }]
+			[SliceUi.item("Goals", dead_txt, Caution)]
 		} else {
 			[]
 		}
@@ -406,9 +410,14 @@ ModelView := [].{
 			(badge_txt, badge_cls) = if certifiable.is_empty() {
 				("SAT only", "suite-badge")
 			} else if cert >= certifiable.len() {
-				("✓ DRUP-certified · ${Fmt.grouped(steps)} steps", "suite-badge pass")
+				has_lrat = certifiable.any(|c| Decode.text(c, "proof_format").contains("LRAT") or Decode.text(c, "diagnostic_json").contains("lrat"))
+				if has_lrat {
+					("✓ Proof checked (LRAT · ${Fmt.grouped(steps)} steps)", "suite-badge pass")
+				} else {
+					("✓ Proof checked (${Fmt.grouped(steps)} steps)", "suite-badge pass")
+				}
 			} else if cert > 0 {
-				("${cert.to_str()}/${certifiable.len().to_str()} DRUP-certified", "suite-badge caution")
+				("${cert.to_str()}/${certifiable.len().to_str()} checked", "suite-badge caution")
 			} else {
 				("Uncertified", "suite-badge")
 			}
@@ -418,7 +427,7 @@ ModelView := [].{
 			verdict_c = Decode.text(c, "verdict")
 			cert_txt = if Decode.text(c, "certified") == "1" {
 				s = Decode.text(c, "proof_steps")
-				if s.is_empty() { "✓ DRUP" } else { "✓ DRUP (${Fmt.grouped(Decode.uint(c, "proof_steps"))})" }
+				if s.is_empty() { "✓ Checked" } else { "✓ Checked (${Fmt.grouped(Decode.uint(c, "proof_steps"))})" }
 			} else if !["Proved", "None"].contains(verdict_c) or Decode.text(c, "vacuous") == "1" {
 				"—"
 			} else {
@@ -440,7 +449,7 @@ ModelView := [].{
 						Html.span_s(summary_info.map(|s| s.badge_txt), [Engine.class_s(summary_info.map(|s| s.badge_cls)), Engine.test_id("model-certified-badge")]),
 					]),
 				]),
-				ReportTable.view(["Claim", "Verdict", "DRUP", "Clauses", "Conflicts / Budget", "Wall time"], table_rows),
+				ReportTable.view(["Claim", "Verdict", "Proof", "Clauses", "Conflicts / Budget", "Wall time"], table_rows),
 			]),
 			|| Engine.text(""),
 		)
@@ -496,9 +505,12 @@ ModelView := [].{
 					Html.p_s(position.map(|pos| "Step ${pos.index.to_str()} of ${pos.last.to_str()}"), [Engine.class("muted")]),
 					Engine.when(lasso_info.map(|s| !s.is_empty()), || Html.span_s(lasso_info, [Engine.class("suite-event-chip warn"), Engine.test_id("model-lasso-summary")]), || Engine.text("")),
 				]),
-				Html.div("bench-segment", [
-					Html.action_button(Engine.const("← Previous"), position.map(|pos| pos.index == 0), [Engine.attr("aria-label", "Previous step")], cursor.update_by(position, |_, pos| pos.index.max(1) - 1)),
-					Html.action_button(Engine.const("Next →"), position.map(|pos| pos.index == pos.last), [Engine.attr("aria-label", "Next step"), Engine.test_id("model-next-step")], cursor.update_by(position, |_, pos| (pos.index + 1).min(pos.last))),
+				Html.div("toolbar", [
+					ModelView.copy_replay_snippet(rows),
+					Html.div("bench-segment", [
+						Html.action_button(Engine.const("← Previous"), position.map(|pos| pos.index == 0), [Engine.attr("aria-label", "Previous step")], cursor.update_by(position, |_, pos| pos.index.max(1) - 1)),
+						Html.action_button(Engine.const("Next →"), position.map(|pos| pos.index == pos.last), [Engine.attr("aria-label", "Next step"), Engine.test_id("model-next-step")], cursor.update_by(position, |_, pos| (pos.index + 1).min(pos.last))),
+					]),
 				]),
 			]),
 			Html.div("suite-step-buttons suite-trace-cards", [
@@ -522,10 +534,14 @@ ModelView := [].{
 						else { "suite-trace-card" }
 						if c.cycle { "${base_} lasso-cycle" } else { base_ }
 					})
-					phase_label = entry.field(|(i, r)| {
+					phase_label = { fin: finding.lift().lift_row(), pos: position.lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
+						(i, r) = x.item
 						purpose = Decode.text(r, "trace_purpose")
+						rule = Decode.text(r, "rule_name")
 						if purpose == "crash_trace" and Decode.text(r, "state_after_json") == "\"<crashed>\"" {
-							"Crash"
+							if rule.is_empty() { "Crash" } else { "Crash: ${rule}" }
+						} else if x.fin and i == x.pos.last and !rule.is_empty() {
+							"Violated: ${rule}"
 						} else if i > 0 and purpose == "lasso_cycle" {
 							"Cycle"
 						} else if i > 0 and purpose == "lasso_stem" {
@@ -588,6 +604,23 @@ ModelView := [].{
 		])
 	}))
 
+	copy_replay_snippet : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	copy_replay_snippet = |rows| {
+		snippet = rows.map(|rs| {
+			rule = Decode.text(rs.first() ?? [], "rule_name")
+			events = rs.drop_first(1).map(|r| "\"${Decode.text(r, "event_name")}\"").drop_if(|e| e == "\"\"")
+			header = if rule.is_empty() { "# Model trace replay" } else { "# Replay trace for ${rule}" }
+			"${header}\nexpect {\n    events = [${Str.join_with(events, ", ")}]\n    replay_model_trace(events)\n}"
+		})
+		Engine.state({ box: Engine.outbox({}), notice: "" }, |copied| Html.div("suite-crumb", [
+			Html.button("Copy replay snippet", [Engine.class("small"), Engine.test_id("model-copy-replay")], copied.update_by(snippet.lift(), |s, text| { box: s.box.post(text), notice: "" })),
+			Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
+			Engine.on_post(copied.signal().map(|s| s.box), |text| [Clipboard.text(text)], copied.on_result(|s, _, res| {
+				{ ..s, notice: if res.is_ok() { "Copied!" } else { "Copy blocked." } }
+			})),
+		]))
+	}
+
 	Change : { field : Str, before : Str, after : Str }
 
 	changes : Decode.Row -> List(ModelView.Change)
@@ -615,7 +648,7 @@ ModelView := [].{
 					before = if c.before.is_empty() { "—" } else { c.before }
 					after = if c.after.is_empty() { "—" } else { c.after }
 					"${c.field} · ${before} → ${after}"
-				}), [Engine.class_s(cl), Engine.test_id("model-field-change")])
+				}), [Engine.class_s(cl), Engine.attr("style", "font-weight:600"), Engine.test_id("model-field-change")])
 			}),
 		]),
 		Engine.element("details", [Engine.class("suite-trace-before")], [

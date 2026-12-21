@@ -24,6 +24,14 @@
 		(system "aarch64-darwin")
 		(urls ("https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz"))
 		(witness "")) (
+		(name "zig")
+		(obtained Computed)
+		(served ("ziglang.org"))
+		(sha256 "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e")
+		(size 100343666)
+		(system "x86_64-windows")
+		(urls ("https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip"))
+		(witness "")) (
 		(name "roc-stable")
 		(obtained Published)
 		(served ())
@@ -48,6 +56,14 @@
 		(system "aarch64-darwin")
 		(urls ("https://github.com/roc-lang/roc/releases/download/0.1.0/roc-macos_apple_silicon-0.1.0.tar.gz"))
 		(witness "https://api.github.com/repos/roc-lang/roc/releases/tags/0.1.0")) (
+		(name "roc-stable")
+		(obtained Both)
+		(served ("release-assets.githubusercontent.com"))
+		(sha256 "32ec57fc3a22303877043b6e0a8a45d10700624abb8ff3ddee180cb176d259ae")
+		(size 92938776)
+		(system "x86_64-windows")
+		(urls ("https://github.com/roc-lang/roc/releases/download/0.1.0/roc-windows_x86_64-0.1.0.zip"))
+		(witness "https://api.github.com/repos/roc-lang/roc/releases/tags/0.1.0")) (
 		(name "roc")
 		(obtained Published)
 		(served ())
@@ -71,6 +87,14 @@
 		(size 92613033)
 		(system "aarch64-darwin")
 		(urls ("https://github.com/roc-lang/roc/releases/download/0.1.0/roc-macos_apple_silicon-0.1.0.tar.gz"))
+		(witness "https://api.github.com/repos/roc-lang/roc/releases/tags/0.1.0")) (
+		(name "roc")
+		(obtained Both)
+		(served ("release-assets.githubusercontent.com"))
+		(sha256 "32ec57fc3a22303877043b6e0a8a45d10700624abb8ff3ddee180cb176d259ae")
+		(size 92938776)
+		(system "x86_64-windows")
+		(urls ("https://github.com/roc-lang/roc/releases/download/0.1.0/roc-windows_x86_64-0.1.0.zip"))
 		(witness "https://api.github.com/repos/roc-lang/roc/releases/tags/0.1.0")) (
 		(name "roc-docs")
 		(obtained Published)
@@ -96,6 +120,14 @@
 		(system "aarch64-darwin")
 		(urls ("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-docs-aarch64-darwin"))
 		(witness "https://api.github.com/repos/lukewilliamboswell/roc-automation/releases/tags/tools-0.14.0")) (
+		(name "roc-docs")
+		(obtained Both)
+		(served ("release-assets.githubusercontent.com"))
+		(sha256 "352f270f6aa827f7b4948111285e85f52663d9f85498441ea1488f416ee86c7e")
+		(size 43587584)
+		(system "x86_64-windows")
+		(urls ("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-docs-x86_64-windows"))
+		(witness "https://api.github.com/repos/lukewilliamboswell/roc-automation/releases/tags/tools-0.14.0")) (
 		(name "roc-policy")
 		(obtained Published)
 		(served ())
@@ -120,6 +152,14 @@
 		(system "aarch64-darwin")
 		(urls ("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-policy-aarch64-darwin"))
 		(witness "https://api.github.com/repos/lukewilliamboswell/roc-automation/releases/tags/tools-0.14.0")) (
+		(name "roc-policy")
+		(obtained Both)
+		(served ("release-assets.githubusercontent.com"))
+		(sha256 "3a39c3d612a43ff609efe138c81857652d35c262f32a3e1bb876212ae6c5d143")
+		(size 6176256)
+		(system "x86_64-windows")
+		(urls ("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-policy-x86_64-windows"))
+		(witness "https://api.github.com/repos/lukewilliamboswell/roc-automation/releases/tags/tools-0.14.0")) (
 		(name "release-package")
 		(obtained Published)
 		(served ())
@@ -143,6 +183,14 @@
 		(size 3923408)
 		(system "aarch64-darwin")
 		(urls ("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/release-package-aarch64-darwin"))
+		(witness "https://api.github.com/repos/lukewilliamboswell/roc-automation/releases/tags/tools-0.14.0")) (
+		(name "release-package")
+		(obtained Both)
+		(served ("release-assets.githubusercontent.com"))
+		(sha256 "9aca199d63fb1b5d51a05b69cf7ad911d59559c21f74a1dd2a9274f6c8fb4771")
+		(size 4387840)
+		(system "x86_64-windows")
+		(urls ("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/release-package-x86_64-windows"))
 		(witness "https://api.github.com/repos/lukewilliamboswell/roc-automation/releases/tags/tools-0.14.0"))))
 	(format (
 		(major 2)

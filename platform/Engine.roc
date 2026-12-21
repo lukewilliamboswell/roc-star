@@ -9,37 +9,20 @@ import sat.Rocsat
 import Term
 import Circuit
 import Blast
+import CnfCompile
+import LratCheck
 import RupCheck
 
 Engine := [].{
 
 	## One free variable: a number of some width within `lo..=hi`, or a truth value.
-	Decl : { sort : [Number(U8), Flag], lo : U64, hi : U64 }
+	Decl : CnfCompile.Decl
 
 	## A claim built into the formula but not forced: the elaborated term and
 	## the wire that is true when it holds. A question may assume it.
-	Extra : { term : Term, holds : I32 }
+	Extra : CnfCompile.Extra
 
-	Compiled : {
-		net : Circuit.Net,
-
-		## The wires of each free variable, by position, low bit first.
-		inputs : List(List(I32)),
-
-		## Every wire the solver is free to choose.
-		free : List(I32),
-		decls : List(Decl),
-
-		## The elaborated claim.
-		term : Term,
-
-		## True when every free variable is inside its declared range.
-		domain : I32,
-
-		## True when the claim holds.
-		holds : I32,
-		extras : List(Extra),
-	}
+	Compiled : CnfCompile.Compiled
 
 	## What a run of the solver cost: its own counters. They do not depend on
 	## the machine or the build, so the same question always costs the same.
@@ -53,88 +36,36 @@ Engine := [].{
 	## wire per bit its range can use; bits above the highest bit of `hi` are
 	## fixed to zero, so a narrow range in a wide type costs the solver little.
 	compile : List(Decl), Term -> Try(Compiled, Term.Fault)
-	compile = |decls, raw| compile_with(decls, raw, [])
+	compile = |decls, raw| CnfCompile.compile(decls, raw)
 
 	## `compile`, with further claims built over the same free variables for
 	## questions to assume.
 	compile_with : List(Decl), Term, List(Term) -> Try(Compiled, Term.Fault)
-	compile_with = |decls, raw, raw_extras| build(decls, raw, raw_extras, Circuit.new({}))
+	compile_with = |decls, raw, raw_extras| CnfCompile.compile_with(decls, raw, raw_extras)
 
 	## Compile once with operator-level clause accounting enabled.
 	compile_report : List(Decl), Term, List(Term) -> Try(Compiled, Term.Fault)
-	compile_report = |decls, raw, extras| build(decls, raw, extras, { ..Circuit.new({}), profile: Tracked({ attributed: 0, ops: Dict.empty() }) })
+	compile_report = |decls, raw, extras| CnfCompile.compile_report(decls, raw, extras)
 
 	build : List(Decl), Term, List(Term), Circuit.Net -> Try(Compiled, Term.Fault)
-	build = |decls, raw, raw_extras, initial| {
-		term = Term.elaborate(raw)?
-		var $net = initial
-		var $inputs = List.with_capacity(decls.len())
-		var $free = []
-		var $domain = Circuit.yes
-		for decl in decls {
-			match decl.sort {
-				Flag => {
-					(net1, wire) = Circuit.fresh($net)
-					$net = net1
-					$inputs = $inputs.append([wire])
-					$free = $free.append(wire)
-				}
-				Number(width) => {
-					Term.good_width(width)?
-					if decl.lo > decl.hi or decl.hi > Term.mask(width) {
-						return Err(BadRange({ lo: decl.lo, hi: decl.hi, width }))
-					}
-					wide = width.to_u64()
-					used = 64 - decl.hi.count_leading_zero_bits().to_u64()
-					(net1, low) = Circuit.input($net, used)
-					wires = low.concat(List.repeat(Circuit.no, wide - used))
-					(net2, under) = Circuit.less(net1, wires, Circuit.constant(decl.lo, wide))
-					(net3, over) = Circuit.less(net2, Circuit.constant(decl.hi, wide), wires)
-					(net4, within) = Circuit.and_gate(net3, -under, -over)
-					(net5, domain) = Circuit.and_gate(net4, $domain, within)
-					$net = net5
-					$domain = domain
-					$inputs = $inputs.append(wires)
-					$free = $free.concat(low)
-				}
-			}
-		}
-		(net9, holds) = Blast.holds($net, $inputs, term)?
-		$net = net9
-		var $extras = List.with_capacity(raw_extras.len())
-		for raw_extra in raw_extras {
-			extra = Term.elaborate(raw_extra)?
-			(next, wire) = Blast.holds($net, $inputs, extra)?
-			$net = next
-			$extras = $extras.append({ term: extra, holds: wire })
-		}
-		Ok({ net: $net, inputs: $inputs, free: $free, decls, term, domain: $domain, holds, extras: $extras })
-	}
+	build = |decls, raw, raw_extras, initial| CnfCompile.build(decls, raw, raw_extras, initial)
 
 	## What the solver is given: free variables, the bits it is free to
 	## choose, and the solver variables and clauses of the formula (with the
 	## two that state the question).
 	size : Compiled -> { free_variables : U64, bits : U64, solver_variables : U64, clauses : U64 }
-	size = |compiled| {
-		free_variables: compiled.decls.len(),
-		bits: compiled.free.len(),
-		solver_variables: Circuit.variables(compiled.net),
-		clauses: compiled.net.count + 2,
-	}
+	size = |compiled| CnfCompile.size(compiled)
 
 	## The wire to force for each question: values where the claim holds, or
 	## values where it does not (false or crashing).
 	goal : Compiled, [Holding, Failing] -> I32
-	goal = |compiled, wanted| match wanted {
-		Holding => compiled.holds
-		Failing => -compiled.holds
-	}
+	goal = |compiled, wanted| CnfCompile.goal(compiled, wanted)
 
 	## The formula as the solver takes it: every clause in one list, each
 	## ended by a zero, the last two being the ones that put the free variables in
 	## range and force the question.
 	clauses : Compiled, [Holding, Failing] -> List(I32)
-	clauses = |compiled, wanted| compiled.net.clauses.append(compiled.domain).append(0).append(goal(compiled, wanted)).append(0)
+	clauses = |compiled, wanted| CnfCompile.clauses(compiled, wanted)
 
 	## A solver holding the formula, with the free variables in range and the
 	## question forced. Every clause goes in with one call, in the form the
@@ -147,29 +78,13 @@ Engine := [].{
 
 	## What answers are read from and checked against, once the formula is in
 	## a solver.
-	Asked : {
-		inputs : List(List(I32)),
-		free : List(I32),
-		decls : List(Decl),
-		term : Term,
-		wanted : [Holding, Failing],
-		extras : List(Extra),
-		extra_names : List(Str),
-	}
+	Asked : CnfCompile.Asked
 
 	asked : Compiled, [Holding, Failing] -> Asked
-	asked = |compiled, wanted| asked_named(compiled, wanted, [])
+	asked = |compiled, wanted| CnfCompile.asked(compiled, wanted)
 
 	asked_named : Compiled, [Holding, Failing], List(Str) -> Asked
-	asked_named = |compiled, wanted, extra_names| {
-		inputs: compiled.inputs,
-		free: compiled.free,
-		decls: compiled.decls,
-		term: compiled.term,
-		wanted,
-		extras: compiled.extras,
-		extra_names,
-	}
+	asked_named = |compiled, wanted, extra_names| CnfCompile.asked_named(compiled, wanted, extra_names)
 
 	## A formula compiled and loaded once, to be asked any number of times.
 	## Nothing in it is a function.
@@ -193,53 +108,11 @@ Engine := [].{
 	## variables past the end of `proposed` are not listed, and neither are
 	## bits the range fixes.
 	preferences : List(List(I32)), List(Decl), List(U64) -> List(I32)
-	preferences = |inputs, decls, proposed| {
-		var $lits = []
-		var $id = 0
-		for decl in decls {
-			match proposed.get($id) {
-				Ok(proposal) => {
-					nearest = U64.max(decl.lo, U64.min(decl.hi, proposal))
-					wires = match inputs.get($id) {
-						Ok(found) => found
-						Err(_) => crash "Engine.preferences: input index out of bounds"
-					}
-					var $place = wires.len()
-					while $place > 0 {
-						$place = $place - 1
-						wire = match wires.get($place) {
-							Ok(found) => found
-							Err(_) => crash "Engine.preferences: wire index out of bounds"
-						}
-						if wire != Circuit.no and wire != Circuit.yes {
-							set = nearest.shr_wrap($place.to_u8_wrap()).bitwise_and(1) == 1
-							$lits = $lits.append(if (set) wire else -wire)
-						}
-					}
-				}
-				Err(_) => {}
-			}
-			$id = $id + 1
-		}
-		$lits
-	}
+	preferences = |inputs, decls, proposed| CnfCompile.preferences(inputs, decls, proposed)
 
 	## The wires of the extra claims a question assumes, by their positions.
 	assumptions : List(Extra), List(U64) -> Try(List(I32), Term.Fault)
-	assumptions = |extras, assumed| {
-		var $wires = List.with_capacity(assumed.len())
-		for index in assumed {
-			match extras.get(index) {
-				Ok(extra) => {
-					$wires = $wires.append(extra.holds)
-				}
-				Err(_) => {
-					return Err(NoSuchExtra(index))
-				}
-			}
-		}
-		Ok($wires)
-	}
+	assumptions = |extras, assumed| CnfCompile.assumptions(extras, assumed)
 
 	## The value the solver gave each free variable.
 	read : Rocsat.State, List(List(I32)) -> List(U64)
@@ -266,105 +139,25 @@ Engine := [].{
 
 	## Is every value inside the range its free variable was declared with?
 	inside : List(Decl), List(U64) -> Bool
-	inside = |decls, values| {
-		if decls.len() != values.len() {
-			return Bool.False
-		}
-		var $ok = Bool.True
-		var $id = 0
-		for decl in decls {
-			# Differential checks call inside before building a SAT instance.
-			# Reject malformed domains here too, even for unused variables.
-			match decl.sort {
-				Flag => if decl.lo != 0 or decl.hi != 1 {
-					return Bool.False
-				}
-				Number(width) => if width == 0 or width > 64 or decl.hi > Term.mask(width) {
-					return Bool.False
-				}
-			}
-			number = match values.get($id) {
-				Ok(found) => found
-				Err(_) => crash "Engine.inside: value index out of bounds"
-			}
-			if number < decl.lo or number > decl.hi {
-				$ok = Bool.False
-			}
-			$id = $id + 1
-		}
-		$ok
-	}
+	inside = |decls, values| CnfCompile.inside(decls, values)
 
 	## Signed assumption on a declared `Flag` variable.
-	FlagAssumption : { id : U64, polarity : Bool }
+	FlagAssumption : CnfCompile.FlagAssumption
 
 	## Expose the SAT literal for a declared `Flag` variable.
 	flag_literal : Compiled, U64 -> Try(I32, Term.Fault)
-	flag_literal = |compiled, id| match compiled.decls.get(id) {
-		Ok(decl) => match decl.sort {
-			Flag => Blast.flag_wire(compiled.inputs, id)
-			Number(_) => Err(Malformed)
-		}
-		Err(_) => Err(Unbound(id))
-	}
+	flag_literal = |compiled, id| CnfCompile.flag_literal(compiled, id)
 
 	flag_assumptions : List(Decl), List(List(I32)), List(FlagAssumption) -> Try(List(I32), Term.Fault)
-	flag_assumptions = |decls, inputs, flags| {
-		var $wires = List.with_capacity(flags.len())
-		for { id, polarity } in flags {
-			match decls.get(id) {
-				Ok(decl) => match decl.sort {
-					Flag => {
-						wire = Blast.flag_wire(inputs, id)?
-						$wires = $wires.append(
-							if polarity {
-								wire
-							} else {
-								-wire
-							},
-						)
-					}
-					Number(_) => return Err(Malformed)
-				}
-				Err(_) => return Err(Unbound(id))
-			}
-		}
-		Ok($wires)
-	}
+	flag_assumptions = |decls, inputs, flags| CnfCompile.flag_assumptions(decls, inputs, flags)
 
 	confirmed_flags : List(U64), List(FlagAssumption) -> Bool
-	confirmed_flags = |values, flags| flags.all(
-		|{ id, polarity }| {
-			expected = if polarity {
-				1
-			} else {
-				0
-			}
-			match values.get(id) {
-				Ok(actual) => actual == expected
-				Err(_) => Bool.False
-			}
-		},
-	)
+	confirmed_flags = |values, flags| CnfCompile.confirmed_flags(values, flags)
 
 	## Do these values answer the question, according to the evaluator? They
 	## must also make every assumed extra claim hold.
 	confirmed : Asked, List(U64), List(U64) -> Bool
-	confirmed = |question, values, assumed| inside(question.decls, values) and (
-		match (question.wanted, Term.holds(question.term, values)) {
-			(Holding, Ok(held)) => held
-			(Failing, Ok(held)) => !held
-			(Failing, Err(Overflow)) => Bool.True
-			(Failing, Err(DivByZero)) => Bool.True
-			(Failing, Err(OutOfBounds)) => Bool.True
-			_ => Bool.False
-		}
-	) and assumed.all(
-		|index| match question.extras.get(index) {
-			Ok(extra) => Term.holds(extra.term, values) == Ok(Bool.True)
-			Err(_) => Bool.False
-		},
-	)
+	confirmed = |question, values, assumed| CnfCompile.confirmed(question, values, assumed)
 
 	## What one call to the solver did, as `Effort`.
 	cost : Rocsat.Counters -> Effort
@@ -483,17 +276,44 @@ Engine := [].{
 		Ok({ ..session, sat: sat2 })
 	}
 
-	## Load flat clauses into a proof-logging solver, solve with empty
-	## assumptions, and verify any UNSAT result via `RupCheck.verify`.
+	## Verify a Binary LRAT proof against flat zero-terminated clauses and map
+	## any `LratCheck.Err` into `Term.Fault.InvalidProof(step)`.
+	verify_lrat : List(I32), List(U8) -> Try(U64, Term.Fault)
+	verify_lrat = |flat, proof| LratCheck.verify_flat(flat, proof, LratCheck.Limits.{}).map_err(|err| InvalidProof(lrat_error_step(err)))
+
+	lrat_error_step : LratCheck.Err -> U64
+	lrat_error_step = |err| match err {
+		LimitExceeded(_) => 0
+		FuelExhausted(step) => step
+		MalformedCnf(offset) => offset
+		BadTag(offset, _) => offset
+		TruncatedVarint(offset) => offset
+		VarintOverflow(offset) => offset
+		NonCanonicalVarint(offset) => offset
+		BadLiteral(step, _) => step
+		BadId(step, _) => step
+		BadHint(step, _) => step
+		BadDelete(step, _) => step
+		DuplicateClauseId(step, _) => step
+		MissingHint(step, _) => step
+		DeletedHint(step, _) => step
+		RatUnsupported(step, _) => step
+		NotRup(step) => step
+		MissingEmptyClause(step) => step
+		TrailingBytes(offset) => offset
+	}
+
+	## Load flat clauses into a Binary LRAT proof-logging solver, solve with
+	## empty assumptions, and verify any UNSAT result via `LratCheck.verify_flat`.
 	prove_certified_clauses : List(I32), List(I32), U64 -> Try(([Unsat(U64), Sat(Rocsat.State), Unknown(Effort)], Effort), Term.Fault)
 	prove_certified_clauses = |flat, preferred, budget| {
-		sat0 = Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) ? Solver
+		sat0 = Rocsat.add_clauses_flat(Rocsat.new_with_lrat_proof({}), flat) ? Solver
 		(sat1, outcome, did) = Rocsat.solve_with(sat0, { assumptions: [], preferred, max_conflicts: budget }) ? Solver
 		spent = cost(did)
 		match outcome {
 			Unsat => {
-				proof = Rocsat.proof_bytes(sat1)
-				steps = RupCheck.verify(flat, proof)?
+				proof = Rocsat.lrat_proof_bytes(sat1).map_err(|_| InvalidProof(0))?
+				steps = verify_lrat(flat, proof)?
 				Ok((Unsat(steps), spent))
 			}
 			Sat => Ok((Sat(sat1), spent))
@@ -501,12 +321,12 @@ Engine := [].{
 		}
 	}
 
-	## Run with DRUP proof verification enabled on UNSAT (no assumptions).
+	## Run with Binary LRAT proof verification enabled on UNSAT (no assumptions).
 	check_certified : Compiled, [Holding, Failing], List(U64), U64 -> Try((Answer, Effort, U64), Term.Fault)
 	check_certified = |compiled, wanted, proposed, budget| check_certified_assuming(compiled, wanted, proposed, [], budget)
 
-	## Run with DRUP proof verification enabled, inlining any `assumed` extras as
-	## unit clauses into the verified CNF.
+	## Run with Binary LRAT proof verification enabled, inlining any `assumed`
+	## extras as unit clauses into the verified CNF.
 	check_certified_assuming : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try((Answer, Effort, U64), Term.Fault)
 	check_certified_assuming = |compiled, wanted, proposed, assumed, budget| {
 		wires = assumptions(compiled.extras, assumed)?
@@ -661,7 +481,7 @@ expect {
 	}
 }
 
-## Engine.check_certified proves and DRUP-verifies UNSAT claims and confirms OutOfBounds crashes.
+## Engine.check_certified proves and Binary LRAT-verifies UNSAT claims and confirms OutOfBounds crashes.
 expect {
 	decls = [{ sort: Number(8), lo: 0, hi: 255 }, { sort: Number(8), lo: 0, hi: 255 }]
 	lo = Var(0, 8)
@@ -675,6 +495,145 @@ expect {
 			_ => Bool.False
 		}
 		_ => Bool.False
+	}
+}
+
+## Engine.verify_lrat accepts valid Binary LRAT proofs and maps failures to InvalidProof(step).
+expect {
+	cnf = [1, 2, 0, 1, -2, 0, -1, 2, 0, -1, -2, 0]
+	proof = [
+		0x61,
+		0x0A,
+		0x02,
+		0x00,
+		0x02,
+		0x04,
+		0x00,
+		0x64,
+		0x02,
+		0x04,
+		0x00,
+		0x61,
+		0x0C,
+		0x00,
+		0x0A,
+		0x06,
+		0x08,
+		0x00,
+	]
+	tampered = [
+		0x61,
+		0x0A,
+		0x02,
+		0x00,
+		0x02,
+		0x04,
+		0x00,
+		0x64,
+		0x02,
+		0x04,
+		0x00,
+		0x61,
+		0x0C,
+		0x00,
+		0x02,
+		0x06,
+		0x08,
+		0x00,
+	]
+	Engine.verify_lrat(cnf, proof) == Ok(2)
+		and Engine.verify_lrat(cnf, tampered) == Err(InvalidProof(2))
+}
+
+## Real `Rocsat.new_with_proof` round-trip over a bit-blasted `Blast.holds` claim.
+expect {
+	lo = Var(0, 8)
+	hi = Var(1, 8)
+	mid = Arith(Plus, lo, Arith(Div, Arith(Minus, hi, lo), Const(2, 8)))
+	claim = Implies(Compare(Lte, lo, hi), All([Compare(Lte, lo, mid), Compare(Lte, mid, hi)]))
+	net0 = Circuit.new({})
+	(net1, w_lo) = Circuit.input(net0, 8)
+	(net2, w_hi) = Circuit.input(net1, 8)
+	match Term.elaborate(claim) {
+		Ok(elab) => match Blast.holds(net2, [w_lo, w_hi], elab) {
+			Ok((net3, holds)) => {
+				flat = net3.clauses.append(-holds).append(0)
+				match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) {
+					Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
+						Ok((sat1, Unsat, _)) => match RupCheck.verify(flat, Rocsat.proof_bytes(sat1)) {
+							Ok(steps) => steps > 0
+							Err(_) => Bool.False
+						}
+						_ => Bool.False
+					}
+					Err(_) => Bool.False
+				}
+			}
+			Err(_) => Bool.False
+		}
+		Err(_) => Bool.False
+	}
+}
+
+## Real `Rocsat.new_with_proof` zero-conflict level-0 UNSAT `"0\n"` and 0-conflict
+## bit-blasted UNSAT round-trips.
+expect {
+	empty_flat = [0]
+	empty_ok = match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), empty_flat) {
+		Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
+			Ok((sat1, Unsat, spent)) => {
+				proof = Rocsat.proof_bytes(sat1)
+				spent.conflicts == 0 and proof == "0\n".to_utf8() and RupCheck.verify(empty_flat, proof) == Ok(1)
+			}
+			_ => Bool.False
+		}
+		Err(_) => Bool.False
+	}
+	net0 = Circuit.new({})
+	(net1, w_x) = Circuit.input(net0, 8)
+	claim = Compare(Lt, Var(0, 8), Var(0, 8))
+	blast_ok = match Blast.holds(net1, [w_x], claim) {
+		Ok((net2, holds)) => {
+			flat = net2.clauses.append(holds).append(0)
+			match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) {
+				Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
+					Ok((sat1, Unsat, spent)) => match RupCheck.verify(flat, Rocsat.proof_bytes(sat1)) {
+						Ok(steps) => spent.conflicts == 0 and steps > 0
+						Err(_) => Bool.False
+					}
+					_ => Bool.False
+				}
+				Err(_) => Bool.False
+			}
+		}
+		Err(_) => Bool.False
+	}
+	empty_ok and blast_ok
+}
+
+## Real multi-hundred-conflict 5-bit `TimesWrap` commutativity DRUP proof (with deletions).
+expect {
+	net0 = Circuit.new({})
+	(net1, wa) = Circuit.input(net0, 5)
+	(net2, wb) = Circuit.input(net1, 5)
+	a = Var(0, 5)
+	b = Var(1, 5)
+	claim = Compare(Eq, Arith(TimesWrap, a, b), Arith(TimesWrap, b, a))
+	match Blast.holds(net2, [wa, wb], claim) {
+		Ok((net3, holds)) => {
+			flat = net3.clauses.append(-holds).append(0)
+			match Rocsat.add_clauses_flat(Rocsat.new_with_proof({}), flat) {
+				Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
+					Ok((sat1, Unsat, spent)) => match RupCheck.verify_drup(flat, Rocsat.proof_bytes(sat1)) {
+						Ok(steps) => spent.conflicts > 100 and steps > 100
+						Err(_) => Bool.False
+					}
+					_ => Bool.False
+				}
+				Err(_) => Bool.False
+			}
+		}
+		Err(_) => Bool.False
 	}
 }
 

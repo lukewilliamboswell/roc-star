@@ -1,9 +1,11 @@
-[#fuzz-your-first-function]
-= Start with your first sub-system
+[#validate-your-first-subsystem]
+= Validate your first sub-system
 
-Test a stack by checking one rule. Push an item and pop it again. You
-should get back both the item and the original stack. You will find a bug,
-save the failing input, fix the stack and measure its performance.
+Test a stack by checking one rule: pushing an item and popping it again
+returns both the item and the original stack. You will declare a required goal
+so `check` marks the run `inconclusive` if key cases go unreached, find a real
+bug, save and fix the failing input, and evolve the file into a suite with a
+benchmark and a SQLite report.
 
 Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
 on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or Windows x64.
@@ -40,8 +42,9 @@ The roc-star target is a separate development application that imports
 == Write a correctness oracle and two seeds
 
 Write one correctness oracle that checks the push-then-pop rule for *any*
-initial stack, and give it two small `Fuzz.example` seeds (`empty` and
-`single-zero`) that run deterministically and seed the search corpus.
+initial stack, give it two small `Fuzz.example` seeds (`empty` and
+`single-zero`), and mark a required goal with `Star.mark!` so passing requires
+at least one kept non-empty stack.
 
 Create `quality/stack/main.roc`:
 
@@ -50,30 +53,36 @@ Create `quality/stack/main.roc`:
 app [target] { star: platform "PLATFORM_URL" }
 
 import star.Fuzz
+import star.Star
 import Stack
 
-test : List(U8) -> Fuzz.Outcome
-test = |initial| {
+test! : List(U8) => Fuzz.Outcome
+test! = |initial| {
     item = 0
     pushed = Stack.push(initial, item)
 
     match Stack.pop(pushed) {
-        Ok({ value, rest }) if value == item and rest == initial => Fuzz.keep
+        Ok({ value, rest }) if value == item and rest == initial => {
+            if !initial.is_empty() {
+                Star.mark!("pushed onto non-empty stack")
+            }
+            Fuzz.keep
+        }
         Ok(_) => crash "pop did not undo push"
         Err(Empty) => crash "the stack was empty after push"
     }
 }
 
-target = Fuzz.target_with({
+target = Fuzz.target_with!({
     examples: [
         Fuzz.example({ name: "empty", revision: "1", make: || [] }),
         Fuzz.example({ name: "single-zero", revision: "1", make: || [0] }),
     ],
     name: "stack-push-pop",
     generator: Fuzz.list(Fuzz.u8, 8),
-    test,
+    test!,
     show: |initial| Str.inspect(initial),
-})
+}).with_goals(["pushed onto non-empty stack"])
 ----
 
 Replace `PLATFORM_URL` with the platform URL in the notes of the
@@ -93,7 +102,8 @@ This target connects the pieces introduced in the previous chapter:
 and seed coverage-guided exploration with both empty and non-empty lists.
 
 |Operation
-|`test` calls `Stack.push` followed by `Stack.pop`.
+|`test!` calls `Stack.push` followed by `Stack.pop`, marking the goal when
+`initial` is non-empty and the rule holds.
 
 |Correctness oracle
 |After pushing `0`, the popped value must be `0` and the remaining stack must
@@ -101,8 +111,13 @@ equal `initial`.
 |===
 
 `Fuzz.keep` tells roc-star that the input completed normally and satisfied the
-oracle. `crash` tells roc-star to stop and save that input as a failing
-witness. `show` formats a saved input as a readable Roc value.
+oracle. Marking a goal inside the kept branch means a crashing or rejected
+input does not count toward reaching it. `crash` tells roc-star to stop and
+save that input as a failing witness. `show` formats a saved input as a
+readable Roc value.
+
+If you remove `single-zero` and run `check` alone, `roc-star` marks the run
+`inconclusive` because `"pushed onto non-empty stack"` stays at `0/1`.
 
 Roc downloads the platform bundle named in the application header
 when you build the target.
@@ -264,13 +279,18 @@ import star.Fuzz
 import star.Star
 import Stack
 
-test : List(U8) -> Fuzz.Outcome
-test = |initial| {
+test! : List(U8) => Fuzz.Outcome
+test! = |initial| {
     item = 0
     pushed = Stack.push(initial, item)
 
     match Stack.pop(pushed) {
-        Ok({ value, rest }) if value == item and rest == initial => Fuzz.keep
+        Ok({ value, rest }) if value == item and rest == initial => {
+            if !initial.is_empty() {
+                Star.mark!("pushed onto non-empty stack")
+            }
+            Fuzz.keep
+        }
         Ok(_) => crash "pop did not undo push"
         Err(Empty) => crash "the stack was empty after push"
     }
@@ -295,16 +315,16 @@ drain = |items| {
     $count
 }
 
-push_pop_target = Fuzz.target_with({
+push_pop_target = Fuzz.target_with!({
     examples: [
         Fuzz.example({ name: "empty", revision: "1", make: || [] }),
         Fuzz.example({ name: "single-zero", revision: "1", make: || [0] }),
     ],
     name: "stack-push-pop",
     generator: Fuzz.list(Fuzz.u8, 8),
-    test,
+    test!,
     show: |initial| Str.inspect(initial),
-})
+}).with_goals(["pushed onto non-empty stack"])
 
 drain_workload = Bench.workload({
     name: "stack-drain",
@@ -317,43 +337,47 @@ drain_workload = Bench.workload({
 target = Star.suite([push_pop_target, drain_workload])
 ----
 
-To get undistorted performance numbers with Roc function and source-line
-attribution, build without `--fuzz` and with `--debug`, run the suite into a
-SQLite report, and open it in your browser:
+Build with `--debug` (exploration disabled), run the suite into SQLite, and
+inspect validation depth directly:
 
 [source,sh]
 ----
 roc build --debug quality/stack/main.roc --output=stack-target
 ./stack-target suite --db=stack.sqlite
-./stack-target serve stack.sqlite
+sqlite3 -readonly stack.sqlite \
+  "SELECT name, status, trust_level, fuzz_goals_reached, fuzz_goals_total, evidence_summary FROM v_assurance_summary;"
 ----
 
-On a `--debug` build, `suite` checks the fuzz target's declared examples,
-profiles them, and measures `stack-drain` across all four sizes, confirming
-that draining scales linearly (`max_growth: Linear`). As a quick experiment,
-add a second workload that calls `Stack.push` `n` times with
-`max_growth: Linear`: `bench` flags quadratic growth because `List.prepend`
-copies the list on every push.
+On a `--debug` build, `stack-push-pop` reports `trust_level` as `caveat`
+(because exploration is disabled and only the declared examples ran, with
+`fuzz_goals_reached = 1` of `1` and `2 examples only · goals 1/1` in
+`evidence_summary` alongside the retained witness count), while the benchmark
+target `stack-drain` stays `full`. See
+xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report]
+for dual `--fuzz` and `--debug` builds, the browser UI, and all SQLite views.
 
 == Where to go next
 
 Match the next chapter to the question you want to answer on your own code:
 
-* xref:target-design.adoc#start-from-the-operation[Design effective targets]
-  for choosing correctness oracles, building typed generators for records and
-  domain types, adding seeds, and organizing multi-target suites.
-* xref:observations.adoc#check-what-passing-does-not-show[Check what passing does not show]
-  to declare campaign goals, enforce trace rules, and lock allocation baselines.
-* xref:modelling.adoc#model-a-component-and-check-it[Model a component and check it]
+* xref:modelling.adoc#model-a-component-and-check-it[Model a stateful component]
   when bugs hide in multi-step sequences of calls on stateful code.
+* xref:traces.adoc#check-recorded-runs[Check recorded runs against a model]
+  to validate a model against recordings from real runs.
+* xref:target-design.adoc#start-from-the-operation[Design effective targets]
+  for correctness oracles, typed generators, seeds, and `valid`/`decode_limits`.
+* xref:observations.adoc#check-what-passing-does-not-show[Check what passing does not show]
+  for campaign goals, trace rules, and allocation baselines.
 * xref:solve.adoc#prove-facts-about-integer-arithmetic[Prove facts about integer arithmetic]
-  to prove fixed-width integer formulas and guards for every possible value.
+  for fixed-width integer formulas and guards checked for every value.
 * xref:performance.adoc#measure-and-profile-performance[Measure and profile performance]
-  and xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report]
   for `Bench` workloads, `Target.with_budget` ceilings, worst-case cost search,
-  CPU/allocation profiling, and SQLite suite reports.
+  and profiling.
+* xref:suite-and-telemetry.adoc#inspect-a-suite-report[Suites, build modes, and the SQLite observatory]
+  for `Star.suite` layout, `--fuzz` versus `--debug`, SQLite views, `serve`,
+  and `--agent` / `TARGET report`.
 * xref:campaigns.adoc#run-and-maintain-fuzzing-campaigns[Run campaigns, corpora, and commands]
-  for corpora, run bounds, diagnosing unstable failures, and the full command
+  for corpora, run bounds, diagnosing unstable failures, and the command
   reference.
 
 Run `TARGET --help` for a quick command summary and browse the

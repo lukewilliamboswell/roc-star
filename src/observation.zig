@@ -9,6 +9,19 @@ pub const max_depth = 64;
 pub const max_rules = 512;
 pub const max_trace_events = 1024;
 pub const max_name_bytes = 128;
+/// The longest value one event keeps, as the platform encoded it. A longer
+/// one is kept as its length and SHA-256, `{"len":n,"hash":"..."}`, so its
+/// place and name are still in the trace.
+pub const max_value_bytes = 4096;
+/// The values one input's events keep between them.
+pub const max_trace_value_bytes = 256 * 1024;
+/// How deeply a value's arrays and objects may nest.
+pub const max_value_depth = 64;
+
+/// The monotonic clock an event's time is read from, in nanoseconds. Unset,
+/// every event has time zero. Process state, never part of an `Engine`, which
+/// another process may read.
+pub var clock: ?*const fn () u64 = null;
 
 pub const Error = error{
     Overflow,
@@ -21,6 +34,7 @@ pub const Error = error{
     RuleCapacity,
     LateRule,
     InvalidRule,
+    InvalidValue,
 };
 
 pub const Stats = extern struct {
@@ -121,6 +135,20 @@ const Event = struct {
     kind: EventKind,
     region_id: u64,
     name: Name,
+    /// Nanoseconds since the input began, read when the event was made.
+    ns: u64 = 0,
+    /// Where the event's value is in `Engine.values`; no value has length zero.
+    value_start: u32 = 0,
+    value_len: u32 = 0,
+};
+
+/// JSON text that enters a document as it stands.
+pub const RawJson = struct {
+    text: []const u8,
+
+    pub fn jsonStringify(self: RawJson, jw: anytype) !void {
+        try jw.print("{s}", .{self.text});
+    }
 };
 
 pub const TraceEvent = struct {
@@ -128,7 +156,37 @@ pub const TraceEvent = struct {
     kind: EventKind,
     region_id: u64,
     name: []const u8,
+    ns: u64,
+    /// The event's value, or null for an event without one.
+    value: ?RawJson,
 };
+
+/// Whether `text` is one value in the encoding events carry, which is JSON
+/// nested no deeper than `max_value_depth`. This is the one place that knows
+/// the encoding on the worker's side.
+pub fn wellFormedValue(text: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (text) |byte| {
+        if (in_string) {
+            if (escaped) escaped = false else if (byte == '\\') escaped = true else if (byte == '"') in_string = false;
+        } else switch (byte) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > max_value_depth) return false;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    // The scanner allocates one bit for each level of nesting, and nothing
+    // else, so the bound above is what keeps it inside this storage.
+    var nesting: [256]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&nesting);
+    return std.json.validate(fixed.allocator(), text) catch false;
+}
 
 pub const Gap = struct {
     first_sequence: u64,
@@ -160,6 +218,10 @@ pub const Engine = struct {
     event_count: usize = 0,
     sequence: u64 = 0,
     gap: ?Gap = null,
+    values: [max_trace_value_bytes]u8 = undefined,
+    value_bytes: usize = 0,
+    /// The clock's reading when this input began.
+    origin_ns: u64 = 0,
 
     pub fn reset(self: *Engine, live_allocs: u64, live_bytes: u64) void {
         self.live_allocs = live_allocs;
@@ -175,6 +237,8 @@ pub const Engine = struct {
         self.event_count = 0;
         self.sequence = 0;
         self.gap = null;
+        self.value_bytes = 0;
+        self.origin_ns = if (clock) |now| now() else 0;
     }
 
     fn fail(self: *Engine, err: Error) Error {
@@ -272,7 +336,7 @@ pub const Engine = struct {
         self.region_count += 1;
         self.stack[self.depth] = index;
         self.depth += 1;
-        try self.capture(.begin, id, label);
+        try self.capture(.begin, id, label, null);
         return id;
     }
 
@@ -299,7 +363,7 @@ pub const Engine = struct {
             }
         }
         self.depth -= 1;
-        try self.capture(.end, id, region.name.slice());
+        try self.capture(.end, id, region.name.slice(), null);
         // A completed immediate child is a single event in its parent. Marks
         // inside that child are visible to rules on that child alone.
         if (self.depth != 0) try self.event(region.name.slice());
@@ -312,15 +376,29 @@ pub const Engine = struct {
         return self.regions[@intCast(id - 1)].name.slice();
     }
 
-    fn capture(self: *Engine, kind: EventKind, region_id: u64, label: []const u8) Error!void {
+    /// Number the event and read its time, then keep it while there is room
+    /// for it and for its value. The kept events are a prefix of the input's
+    /// events: once one is dropped, the gap takes every later one.
+    fn capture(self: *Engine, kind: EventKind, region_id: u64, label: []const u8, value: ?[]const u8) Error!void {
         self.sequence = try self.add(self.sequence, 1);
-        if (self.event_count < @min(self.trace_limit, max_trace_events)) {
+        var summary: [128]u8 = undefined;
+        const kept: []const u8 = if (value) |bytes| if (bytes.len <= max_value_bytes) bytes else large: {
+            var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            break :large std.fmt.bufPrint(&summary, "{{\"len\":{d},\"hash\":\"{x}\"}}", .{ bytes.len, &digest }) catch unreachable;
+        } else "";
+        if (self.gap == null and self.event_count < @min(self.trace_limit, max_trace_events) and kept.len <= max_trace_value_bytes - self.value_bytes) {
+            @memcpy(self.values[self.value_bytes..][0..kept.len], kept);
             self.events[self.event_count] = .{
                 .sequence = self.sequence,
                 .kind = kind,
                 .region_id = region_id,
                 .name = Name.init(label) catch |err| return self.fail(err),
+                .ns = if (clock) |now| now() -| self.origin_ns else 0,
+                .value_start = @intCast(self.value_bytes),
+                .value_len = @intCast(kept.len),
             };
+            self.value_bytes += kept.len;
             self.event_count += 1;
         } else {
             self.capture_complete = false;
@@ -356,10 +434,21 @@ pub const Engine = struct {
     }
 
     pub fn mark(self: *Engine, label: []const u8) Error!void {
+        return self.direct(label, null);
+    }
+
+    /// A direct event that carries a value, as the platform encoded it.
+    /// Rules and goals see the event as they see a mark of the same name.
+    pub fn emit(self: *Engine, label: []const u8, encoded: []const u8) Error!void {
+        if (!wellFormedValue(encoded)) return self.failTrace(error.InvalidValue);
+        return self.direct(label, encoded);
+    }
+
+    fn direct(self: *Engine, label: []const u8, value: ?[]const u8) Error!void {
         const region = try self.traceCurrent();
         if (label.len > max_name_bytes) return self.failTrace(error.NameTooLong);
         try self.event(label);
-        try self.capture(.mark, region.id, label);
+        try self.capture(.mark, region.id, label, value);
     }
 
     fn register(self: *Engine, kind: RuleKind, a: []const u8, b: []const u8, expected: u64) Error!void {
@@ -387,6 +476,18 @@ pub const Engine = struct {
 
     pub fn complete(self: *const Engine) bool {
         return self.depth == 0 and self.metric_valid;
+    }
+
+    /// An event's value, when it has one. The engine may be the storage of a
+    /// writer that was killed inside `capture`, so the bounds and the value
+    /// are checked again before the value enters a document.
+    fn valueOf(self: *const Engine, event_value: *const Event) ?RawJson {
+        if (event_value.value_len == 0) return null;
+        const offset: usize = event_value.value_start;
+        const len: usize = event_value.value_len;
+        if (offset > max_trace_value_bytes or len > max_trace_value_bytes - offset) return null;
+        const text = self.values[offset..][0..len];
+        return if (wellFormedValue(text)) .{ .text = text } else null;
     }
 
     /// Return a zero-based view without copying the region inventory.
@@ -425,7 +526,7 @@ pub const Engine = struct {
         const event_views = try allocator.alloc(TraceEvent, self.event_count);
         defer allocator.free(event_views);
         for (self.events[0..self.event_count], event_views) |*event_value, *view| {
-            view.* = .{ .sequence = event_value.sequence, .kind = event_value.kind, .region_id = event_value.region_id, .name = event_value.name.slice() };
+            view.* = .{ .sequence = event_value.sequence, .kind = event_value.kind, .region_id = event_value.region_id, .name = event_value.name.slice(), .ns = event_value.ns, .value = self.valueOf(event_value) };
         }
         const rule_views = try allocator.alloc(RuleResult, self.rule_count);
         defer allocator.free(rule_views);
@@ -792,4 +893,93 @@ test "invalid trace event context or names leave allocator validity separate" {
     try std.testing.expectError(error.NameTooLong, engine.mark(&oversized));
     try std.testing.expect(engine.metric_valid);
     try std.testing.expect(!engine.trace_rules_valid);
+}
+
+test "an event keeps its value and its time, and a value over the limit keeps its length and hash" {
+    const allocator = std.testing.allocator;
+    const engine = try allocator.create(Engine);
+    defer allocator.destroy(engine);
+    const ticks = struct {
+        var now: u64 = 1000;
+        fn read() u64 {
+            now += 10;
+            return now;
+        }
+    };
+    clock = &ticks.read;
+    defer clock = null;
+    engine.* = .{};
+    engine.reset(0, 0);
+    const scope = try engine.start("$property");
+    try engine.count("reserved", 2);
+    try engine.emit("reserved", "{\"id\":7,\"amount\":18446744073709551615}");
+    try engine.mark("reserved");
+    // A number of 4,097 digits.
+    const large = try allocator.alloc(u8, max_value_bytes + 1);
+    defer allocator.free(large);
+    @memset(large, '1');
+    try engine.emit("large", large);
+    try std.testing.expect(engine.trace_rules_valid);
+    try std.testing.expectError(error.InvalidValue, engine.emit("broken", "{\"id\":"));
+    try std.testing.expect(!engine.trace_rules_valid);
+    _ = try engine.finish(scope);
+
+    const json = try engine.traceJson(allocator);
+    defer allocator.free(json);
+    // The value is in the document as the app's platform wrote it.
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"value\":{\"id\":7,\"amount\":18446744073709551615}") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const events = parsed.value.object.get("events").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), events.len);
+    try std.testing.expectEqual(@as(i64, 10), events[0].object.get("ns").?.integer);
+    try std.testing.expect(events[0].object.get("value").? == .null);
+    try std.testing.expectEqual(@as(i64, 7), events[1].object.get("value").?.object.get("id").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), events[1].object.get("ns").?.integer);
+    try std.testing.expect(events[2].object.get("value").? == .null);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(large, &digest, .{});
+    try std.testing.expectEqual(@as(i64, max_value_bytes + 1), events[3].object.get("value").?.object.get("len").?.integer);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), events[3].object.get("value").?.object.get("hash").?.string);
+    try std.testing.expectEqualStrings("end", events[4].object.get("kind").?.string);
+}
+
+test "events whose values do not fit widen the gap and still count for rules" {
+    const allocator = std.testing.allocator;
+    const engine = try allocator.create(Engine);
+    defer allocator.destroy(engine);
+    engine.* = .{};
+    engine.reset(0, 0);
+    const scope = try engine.start("$property");
+    // A number that fills one value.
+    const value = try allocator.alloc(u8, max_value_bytes);
+    defer allocator.free(value);
+    @memset(value, '7');
+    const fit = max_trace_value_bytes / max_value_bytes;
+    try engine.count("big", fit + 2);
+    for (0..fit + 2) |_| try engine.emit("big", value);
+    _ = try engine.finish(scope);
+    try std.testing.expect(engine.trace_rules_passed);
+    try std.testing.expect(!engine.capture_complete);
+    // The region's end follows the gap in the worker's order, so the gap takes it too.
+    try std.testing.expectEqual(@as(u64, 3), engine.gap.?.dropped);
+    try std.testing.expectEqual(@as(u64, fit + 2), engine.gap.?.first_sequence);
+    try std.testing.expectEqual(@as(u64, fit + 4), engine.gap.?.last_sequence);
+    try std.testing.expectEqual(@as(usize, fit + 1), engine.event_count);
+}
+
+test "only one whole JSON value is an event's value" {
+    const good = [_][]const u8{
+        "0",                                        "-1.5e3", "18446744073709551616", "\"\"", "\"a\\\"b\"", "true", "null", "[]", "{}", " [1, 2] ",
+        "{\"Reserved\":{\"amount\":300,\"id\":7}}", "[[[]]]", "\"\\u00e9\"",
+    };
+    for (good) |text| try std.testing.expect(wellFormedValue(text));
+    const bad = [_][]const u8{ "", " ", "1 2", "{", "[1,]", "{\"a\"}", "{a:1}", "'a'", "\"a", "nul", "01", "\xff", "\"\xff\"" };
+    for (bad) |text| try std.testing.expect(!wellFormedValue(text));
+    // Nesting has a bound.
+    var deep: [2 * (max_value_depth + 1)]u8 = undefined;
+    @memset(deep[0 .. max_value_depth + 1], '[');
+    @memset(deep[max_value_depth + 1 ..], ']');
+    try std.testing.expect(wellFormedValue(deep[1 .. deep.len - 1]));
+    try std.testing.expect(!wellFormedValue(&deep));
 }

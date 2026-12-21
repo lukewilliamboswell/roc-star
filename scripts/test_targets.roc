@@ -7,6 +7,7 @@ app [main!] {
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 }
 
+import cli.Cmd
 import cli.Duration
 import cli.Env
 import cli.Monotonic
@@ -84,6 +85,10 @@ main! = |raw_args| {
 				if Path.is_file!(fixture)? {
 					suite_report_step!(settings.verbose, roc, fixture, work)?
 				}
+				bench_fixture = Path.join(fixture_root, "examples/bench/escapeScan.roc")
+				if Path.is_file!(bench_fixture)? {
+					bench_no_arg_step!(settings.verbose, roc, bench_fixture, work)?
+				}
 			}
 			Ok({})
 		},
@@ -98,7 +103,7 @@ cli_parser = Cli.assert_valid(
 			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
-			path_prefix: Opt.maybe_str({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as tests/targets/builtins/." }),
+			path_prefix: Opt.maybe_str({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/." }),
 			verbose: Opt.flag({ short: "v", long: "verbose", help: "Print commands and runner statistics." }),
 			campaign_dir: Opt.maybe({ short: "", long: "campaign-dir", help: "Keep each fuzz target's corpus in DIR/corpus/NAME and its failures in DIR/failures/NAME across runs, and fuzz every target before reporting the ones that failed.", type: "path", parser: CliValues.path }),
 		}.Cli,
@@ -416,7 +421,8 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 	}
 	if stage == Quality {
 		listed = executable.output!(["--list-targets"], directory)?
-		if listed.status != Exited(0) or Str.from_utf8_lossy(listed.stdout_bytes) != Str.join_with(selected_members.map(|member| "${member.0}\n"), "") {
+		listed_properties = Str.split_on(Str.from_utf8_lossy(listed.stdout_bytes), "\n").keep_if(|line| !line.is_empty() and !line.contains("\t"))
+		if listed.status != Exited(0) or listed_properties != selected_members.map(|member| member.0) {
 			return Err(StepFailed("suite inventory changed"))
 		}
 		for args in [["check"], ["--target=missing", "check"], ["--target=numbers", "--target=text", "check"]] {
@@ -431,6 +437,9 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 			if accepted.status != Exited(0) or !Path.is_file!(Path.join(directory, "${name}_baseline.json"))? {
 				return Err(StepFailed("suite did not keep independent baselines"))
 			}
+		}
+		if item.name == "starLoweringPolicy" {
+			lowering_policy_checks!(executable, directory)?
 		}
 	}
 	if stage == Fuzz {
@@ -486,6 +495,162 @@ suite_report_step! = |verbose, roc, fixture, work| {
 	)?
 	run_quiet!(verbose, Script.command(Path.to_os_str(verifier)), [Path.to_os_str(plain_db), Path.to_os_str(instrumented_db)], 0)?
 	Script.pass!("Suite reporting passed against both fixture builds.")
+}
+
+## Verify a standalone Bench target invoked with zero arguments exits 0 cleanly.
+bench_no_arg_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "bench-no-arg")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "escape-scan")
+	run_quiet!(verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	cleared = Script.sealed_command!(Path.to_os_str(binary), [])?
+	output = cleared.output!([], directory)?
+	stdout = Str.from_utf8_lossy(output.stdout_bytes)
+	if output.status != Exited(0) or !stdout.contains("skipped") or !stdout.contains("bench") {
+		return Err(StepFailed("standalone bench target failed on no-arg invocation\n${tail(output)}"))
+	}
+	Ok({})
+}
+
+## Verify --policy, ROC_STAR_POLICY, suite worker inheritance, raw passthrough, and invalid policy errors.
+lowering_policy_checks! = |executable, directory| {
+	policy_dir = Path.join(directory, "policy-checks")
+	Path.create_all!(policy_dir)?
+
+	check_mode! = |idx, target_name, event_name, region_prefix, extra_args, env_mode| {
+		rep_name = "check-${idx}"
+		rep_dir = Path.join(policy_dir, rep_name)
+		base_args = [OsStr.from_str("--target=${target_name}"), "check", OsStr.from_str("--report-dir=${rep_name}")].concat(extra_args)
+		output = match env_mode {
+			Ok(mode) => Cmd.new(executable.program).env("ROC_STAR_POLICY", OsStr.from_str(mode)).args(base_args).cwd(policy_dir).run!().map_err(|err| CommandRunFailed(err))?
+			Err(NoValue) => executable.output!(base_args, policy_dir)?
+		}
+		if output.status != Exited(0) {
+			return Err(StepFailed("lowering policy check ${rep_name} failed\n${tail(output)}"))
+		}
+		expected_mode = match env_mode {
+			Ok(mode) => mode
+			Err(NoValue) => match idx {
+				"lss-dev" => "lss-dev"
+				"boxy-speed-space" => "boxy-speed"
+				"boxy-dev" => "boxy-dev"
+				_ => "boxy-dev"
+			}
+		}
+		report : { examples : List({ observations : List(Observation) }) }
+		report = Json.parse(Path.read_utf8!(Path.join(rep_dir, "report.json"))?)?
+		expected_region = "${region_prefix}:${expected_mode}"
+		if !report.examples.any(|ex| ex.observations.any(|obs| obs.name == expected_region)) {
+			return Err(StepFailed("expected observation region ${expected_region} missing in ${rep_name}"))
+		}
+		trace_text = Path.read_utf8!(Path.join(rep_dir, "example-0-original-trace.json"))?
+		if !trace_text.contains("\"name\":\"${event_name}\"") or !trace_text.contains("\"value\":\"${expected_mode}\"") {
+			return Err(StepFailed("expected trace event ${event_name}=${expected_mode} missing in ${rep_name}"))
+		}
+		Ok({})
+	}
+
+	check_mode!("lss-dev", "policy-property", "lowering_policy", "policy", ["--policy=lss-dev"], Err(NoValue))?
+	check_mode!("boxy-speed-space", "policy-property", "lowering_policy", "policy", ["--policy", "boxy-speed"], Err(NoValue))?
+	check_mode!("boxy-speed-env", "policy-property", "lowering_policy", "policy", [], Ok("boxy-speed"))?
+	check_mode!("boxy-dev", "policy-property", "lowering_policy", "policy", ["--policy=boxy-dev"], Err(NoValue))?
+	check_mode!("worker-boxy-dev", "policy-worker", "worker_policy", "worker-policy", ["--policy=boxy-dev"], Err(NoValue))?
+
+	raw_out = executable.output!(["--target=policy-property", "raw", "--policy=bogus", "-runs=0"], policy_dir)?
+	if raw_out.status != Exited(0) {
+		return Err(StepFailed("raw mode rejected --policy passthrough\n${tail(raw_out)}"))
+	}
+
+	for bad_args in [
+		["--target=policy-property", "--policy=invalid-mode", "check"],
+		["--target=policy-property", "--policy=", "check"],
+		["--target=policy-property", "--policy=lss-dev", "--policy=boxy-dev", "check"],
+	] {
+		rejected = executable.output!(bad_args, policy_dir)?
+		if rejected.status != Exited(2) {
+			return Err(StepFailed("invalid policy CLI flags were accepted: ${Str.join_with(bad_args.map(OsStr.display), " ")}"))
+		}
+	}
+
+	bad_env = Cmd.new(executable.program).env("ROC_STAR_POLICY", "invalid-mode").args(["--target=policy-property", "check"]).cwd(policy_dir).run!().map_err(|err| CommandRunFailed(err))?
+	if bad_env.status != Exited(2) {
+		return Err(StepFailed("invalid ROC_STAR_POLICY was accepted"))
+	}
+
+	suite_runs = [
+		("boxy-dev", ["suite", "--policy=boxy-dev", "--db=suite-boxy-dev.sqlite", "--time=1"], Err(NoValue)),
+		("lss-dev", ["suite", "--policy=lss-dev", "--db=suite-lss-dev.sqlite", "--time=1"], Err(NoValue)),
+		("boxy-speed", ["suite", "--db=suite-boxy-speed.sqlite", "--time=1"], Ok("boxy-speed")),
+	]
+	for (mode, suite_args, env_mode) in suite_runs {
+		out = match env_mode {
+			Ok(val) => Cmd.new(executable.program).env("ROC_STAR_POLICY", val).args(suite_args).cwd(policy_dir).run!().map_err(|err| CommandRunFailed(err))?
+			Err(NoValue) => executable.output!(suite_args, policy_dir)?
+		}
+		if out.status != Exited(0) {
+			return Err(StepFailed("suite --policy=${mode} failed\n${tail(out)}"))
+		}
+	}
+
+	if Path.is_file!(Path.utf8("src/report_db.zig"))? {
+		verifier_src = Path.join(policy_dir, "verify_policy_db.zig")
+		verifier_bin = Path.join(policy_dir, "verify_policy_db")
+		Path.write_utf8!(
+			verifier_src,
+			Str.join_with(
+				[
+					"const std = @import(\"std\");",
+					"const report_db = @import(\"report_db\");",
+					"pub fn main(init: std.process.Init) !void {",
+					"    const args = try init.minimal.args.toSlice(init.arena.allocator());",
+					"    if (args.len != 3) return error.BadArgs;",
+					"    const db = try report_db.Database.openReadOnly(args[1]);",
+					"    defer db.close();",
+					"    const quoted = try std.fmt.allocPrintSentinel(init.arena.allocator(), \"\\\"{s}\\\"\", .{args[2]}, 0);",
+					"    for ([_][:0]const u8{ \"lowering_policy\", \"worker_policy\" }) |ev| {",
+					"        const stmt = try db.prepare(\"SELECT count(*) FROM trace WHERE name=?1 AND payload=?2\");",
+					"        defer stmt.finalize();",
+					"        try stmt.bindText(1, ev);",
+					"        try stmt.bindText(2, quoted);",
+					"        if (try stmt.step() != .row) return error.MissingPolicyTrace;",
+					"        if (stmt.column(0).integer < 1) return error.MissingPolicyTrace;",
+					"    }",
+					"}",
+				],
+				"\n",
+			),
+		)?
+		zig = Script.command("zig")
+		host = Project.host_target!()?
+		run_quiet!(
+			Bool.False,
+			zig,
+			[
+				"build-exe",
+				"-target",
+				OsStr.from_str(host.spec().zig_target),
+				"--dep",
+				"report_db",
+				"-cflags",
+				"-O2",
+				"--",
+				"src/sqlite/report_sqlite.c",
+				OsStr.from_str("-Mroot=${Path.display(verifier_src)}"),
+				"-Mreport_db=src/report_db.zig",
+				"-lc",
+				OsStr.from_str("-femit-bin=${Path.display(verifier_bin)}"),
+			],
+			0,
+		)?
+		for (db_name, mode) in [("suite-boxy-dev.sqlite", "boxy-dev"), ("suite-lss-dev.sqlite", "lss-dev"), ("suite-boxy-speed.sqlite", "boxy-speed")] {
+			db_path = Path.join(policy_dir, db_name)
+			verified = Script.command(Path.to_os_str(verifier_bin)).output!([Path.to_os_str(db_path), OsStr.from_str(mode)], policy_dir)?
+			if verified.status != Exited(0) {
+				return Err(StepFailed("suite worker policy inheritance check failed for ${mode}\n${tail(verified)}"))
+			}
+		}
+	}
+	Ok({})
 }
 
 ## A case that is expected to fail must fail the way a target failure does.
@@ -626,6 +791,26 @@ quality_step! = |item, work, stated| {
 			return Err(StepFailed("a target without goals registered more than its own coverage\n${tail(explored)}"))
 		}
 	}
+	if item.name == "starCounters" {
+		cleared = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?
+		no_arg = cleared.output!([], directory)?
+		if no_arg.status != Exited(0) {
+			return Err(StepFailed("single-target no-arg invocation failed under cleared env\n${tail(no_arg)}"))
+		}
+		for help_args in [["--help"], ["run", "--help"]] {
+			helped = cleared.output!(help_args, directory)?
+			if helped.status != Exited(0) or !Str.from_utf8_lossy(helped.stdout_bytes).contains("roc-star:") {
+				return Err(StepFailed("help invocation failed under cleared env\n${tail(helped)}"))
+			}
+		}
+		raw_out = executable.output!(["raw", "--policy=bogus", "-runs=0"], directory)?
+		if raw_out.status != Exited(0) {
+			return Err(StepFailed("single-target raw mode rejected --policy passthrough\n${tail(raw_out)}"))
+		}
+	}
+	if item.name == "fuzzDecodeValidation" {
+		decode_validation_checks!(executable, directory)?
+	}
 	if !Script.trim(Str.from_utf8_lossy(listed.stdout_bytes)).is_empty() {
 		accepted = executable.output!(["accept", "--report-dir=accept"], directory)?
 		if accepted.status != Exited(0) {
@@ -641,6 +826,112 @@ quality_step! = |item, work, stated| {
 			return Err(StepFailed("baseline was not matched"))
 		}
 		ratchet!(executable, directory, wanted.outcome)?
+	}
+	Ok({})
+}
+
+## Encode RFZ v1 BoundedItem payloads and verify live host decode rejection semantics.
+decode_validation_checks! = |executable, directory| {
+	encode_u64_le : U64 -> List(U8)
+	encode_u64_le = |value| {
+		var $out = []
+		var $rem = value
+		var $i = 0
+		while $i < 8 {
+			$out = $out.append(U64.to_u8_wrap($rem))
+			$rem = $rem // 256
+			$i = $i + 1
+		}
+		$out
+	}
+
+	encode_str_field : Str -> List(U8)
+	encode_str_field = |text| {
+		bytes = text.to_utf8()
+		[0].concat(encode_u64_le(bytes.len())).concat(bytes)
+	}
+
+	encode_list_u8 : List(U8) -> List(U8)
+	encode_list_u8 = |items| {
+		var $out = [20].concat(encode_u64_le(items.len()))
+		for x in items {
+			$out = $out.append(2).append(x)
+		}
+		$out
+	}
+
+	encode_record : List((Str, List(U8))) -> List(U8)
+	encode_record = |fields| {
+		var $out = [82, 70, 90, 1, 1, 21].concat(encode_u64_le(fields.len()))
+		for (k, v) in fields {
+			kb = k.to_utf8()
+			$out = $out.concat(encode_u64_le(kb.len())).concat(kb).concat(v)
+		}
+		$out
+	}
+
+	cases = [
+		(
+			"bad-valid",
+			"decode_malformed",
+			encode_record([
+				("values", encode_list_u8([1])),
+				("label", encode_str_field("ok")),
+				("minimum", [2, 90]),
+				("maximum", [2, 10]),
+			]),
+		),
+		(
+			"bad-list",
+			"decode_budget",
+			encode_record([
+				("values", encode_list_u8(List.repeat(1.U8, 9))),
+				("label", encode_str_field("ok")),
+				("minimum", [2, 10]),
+				("maximum", [2, 20]),
+			]),
+		),
+		(
+			"bad-str",
+			"decode_budget",
+			encode_record([
+				("values", encode_list_u8([1])),
+				("label", encode_str_field(Str.repeat("x", 33))),
+				("minimum", [2, 10]),
+				("maximum", [2, 20]),
+			]),
+		),
+		(
+			"bad-unknown-str",
+			"decode_budget",
+			encode_record([
+				("values", encode_list_u8([1])),
+				("label", encode_str_field("ok")),
+				("minimum", [2, 10]),
+				("maximum", [2, 20]),
+				("unknown_extra", encode_str_field(Str.repeat("z", 33))),
+			]),
+		),
+	]
+
+	rejected_text = "<rejected: malformed input or decoding budget exceeded>"
+	for (name, expected_reason, payload) in cases {
+		bin_path = Path.join(directory, "${name}.bin")
+		Path.write_bytes!(bin_path, payload)?
+		shown = executable.output!(["show", Path.to_os_str(bin_path)], directory)?
+		if shown.status != Exited(0) or Script.trim(Str.from_utf8_lossy(shown.stdout_bytes)) != rejected_text {
+			return Err(StepFailed("show did not render rejection for ${name}\n${tail(shown)}"))
+		}
+		rep_dir = "replay-${name}"
+		replayed = executable.output!(["replay", Path.to_os_str(bin_path), OsStr.from_str("--report-dir=${rep_dir}")], directory)?
+		if replayed.status != Exited(1) or !Str.from_utf8_lossy(replayed.stderr_bytes).contains("(${expected_reason})") {
+			return Err(StepFailed("replay did not report ${expected_reason} for ${name}\n${tail(replayed)}"))
+		}
+		report : { outcome : Str, examples : List({ outcome : Str, observations : List(Observation) }) }
+		report = Json.parse(Path.read_utf8!(Path.join(Path.join(directory, rep_dir), "report.json"))?)?
+		if report.outcome != "finding" or report.examples.len() != 1 or report.examples.any(|ex| ex.outcome != "rejected" or !ex.observations.is_empty()) {
+			return Err(StepFailed("rejected input ${name} entered test! or produced unexpected report"))
+		}
 	}
 	Ok({})
 }

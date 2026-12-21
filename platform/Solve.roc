@@ -114,6 +114,8 @@
 ## tests compare the solver with brute-force enumeration at small widths: the
 ## answers, the order `find_near` promises, the answers under a budget, and
 ## shared terms against the same terms written out.
+import Arbitrary
+import EmitSmt2
 import Term
 import SymbolicShape
 import Engine
@@ -138,7 +140,14 @@ Solve := [].{
 		## Preserve the integer expression and its width when deriving the shape
 		## of a symbolic state or event.
 		encoder_for : SymbolicShape.Format -> (Uint, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
-		encoder_for = |_| |Uint.(term), out| Ok(out.append(SymbolicShape.word(term)))
+		encoder_for = |_| |Uint.(t), out| Ok(out.append(SymbolicShape.word(t)))
+
+		## Decode a symbolic integer leaf from a `SymbolicShape` token stream.
+		parser_for : SymbolicFormat -> (SymbolicState -> Try({ value : Uint, rest : SymbolicState }, SymbolicParseError))
+		parser_for = |_| |state| {
+			read = SymbolicShape.take_word(state)?
+			Ok({ value: Uint.(read.value), rest: read.rest })
+		}
 
 		## Compile-time checked DSL literal for a `Uint`.
 		from_quote : Str -> Try(Uint, [BadQuotedBytes(Str)])
@@ -370,8 +379,8 @@ Solve := [].{
 		## `(Solve.Uint.from_u8(250) + 6).eval() == Err(Overflow)`.
 		eval : Uint -> Try(U64, Problem)
 		eval = |Uint.(raw)| {
-			term = Term.elaborate(raw)?
-			match Term.eval(term, [])? {
+			t = Term.elaborate(raw)?
+			match Term.eval(t, [])? {
 				Word(number, _) => Ok(number)
 				Bit(_) => Err(Malformed)
 			}
@@ -384,10 +393,10 @@ Solve := [].{
 		## Crashes on a term that still has free variables in it or that
 		## overflows; use `eval` when that can happen.
 		value : Uint -> U64
-		value = |Uint.(term)| match term {
+		value = |Uint.(t)| match t {
 			Const(number, _) => number
 			Lit(number) => number
-			_ => match eval(Uint.(term)) {
+			_ => match eval(Uint.(t)) {
 				Ok(number) => number
 				Err(_) => {
 					crash "Solve.Uint.value: the term has no value; use Uint.eval"
@@ -398,8 +407,8 @@ Solve := [].{
 		## `eval`, with the number read as a signed integer of its width.
 		eval_signed : Uint -> Try(I64, Problem)
 		eval_signed = |Uint.(raw)| {
-			term = Term.elaborate(raw)?
-			match Term.eval(term, [])? {
+			t = Term.elaborate(raw)?
+			match Term.eval(t, [])? {
 				Word(number, width) => match Term.signed_resized(number, width, 64) {
 					Ok(wide) => Ok(wide.to_i64_wrap())
 					Err(Overflow) => Err(Overflow)
@@ -433,10 +442,10 @@ Solve := [].{
 		## How `Str.inspect` and a failing `expect` show a term: a solved
 		## number as its digits.
 		to_inspect : Uint -> Str
-		to_inspect = |Uint.(term)| match term {
+		to_inspect = |Uint.(t)| match t {
 			Const(number, _) => number.to_str()
 			Lit(number) => number.to_str()
-			_ => Str.inspect(term)
+			_ => Str.inspect(t)
 		}
 
 		## Logical left shift by a symbolic `count` (taken modulo the width of
@@ -503,7 +512,14 @@ Solve := [].{
 		## Preserve a Boolean expression when deriving the shape of a symbolic
 		## state or event.
 		encoder_for : SymbolicShape.Format -> (Claim, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))
-		encoder_for = |_| |Claim.(term), out| Ok(out.append(SymbolicShape.bit(term)))
+		encoder_for = |_| |Claim.(t), out| Ok(out.append(SymbolicShape.bit(t)))
+
+		## Decode a symbolic Boolean leaf from a `SymbolicShape` token stream.
+		parser_for : SymbolicFormat -> (SymbolicState -> Try({ value : Claim, rest : SymbolicState }, SymbolicParseError))
+		parser_for = |_| |state| {
+			read = SymbolicShape.take_bit(state)?
+			Ok({ value: Claim.(read.value), rest: read.rest })
+		}
 
 		## Compile-time checked DSL literal for a `Claim`.
 		from_quote : Str -> Try(Claim, [BadQuotedBytes(Str)])
@@ -558,17 +574,17 @@ Solve := [].{
 		## `Solve.Uint.from_u8(3).lt(4).eval() == Ok(Bool.True)`.
 		eval : Claim -> Try(Bool, Problem)
 		eval = |Claim.(raw)| {
-			term = Term.elaborate(raw)?
-			answer = Term.holds(term, [])?
+			t = Term.elaborate(raw)?
+			answer = Term.holds(t, [])?
 			Ok(answer)
 		}
 
 		## The answer a solved truth value stands for: `v.urgent.value()` on
 		## a `Found` record. Crashes like `Uint.value`.
 		value : Claim -> Bool
-		value = |Claim.(term)| match term {
+		value = |Claim.(t)| match t {
 			Truth(answer) => answer
-			_ => match eval(Claim.(term)) {
+			_ => match eval(Claim.(t)) {
 				Ok(answer) => answer
 				Err(_) => {
 					crash "Solve.Claim.value: the term has no value; use Claim.eval"
@@ -579,14 +595,38 @@ Solve := [].{
 		## How `Str.inspect` and a failing `expect` show a claim: a solved
 		## truth value as `True` or `False`.
 		to_inspect : Claim -> Str
-		to_inspect = |Claim.(term)| match term {
+		to_inspect = |Claim.(t)| match t {
 			Truth(answer) => if answer {
 				"True"
 			} else {
 				"False"
 			}
-			_ => Str.inspect(term)
+			_ => Str.inspect(t)
 		}
+	}
+
+	## Compile-time checked boolean DSL literal whose `${...}` holes are
+	## [`Claim`](#Solve.Claim) values. Convert back with [`logic`](#Solve.logic)
+	## or [`to_claim`](#Solve.Prop.to_claim).
+	Prop :: Term.{
+
+		## Compile-time checked boolean DSL literal with no interpolations.
+		from_quote : Str -> Try(Prop, [BadQuotedBytes(Str)])
+		from_quote = |src| match SolveDsl.compile_prop([src]) {
+			Ok(ast) => Ok(Prop.(SolveDsl.eval_prop(ast, [])))
+			Err(msg) => Err(BadQuotedBytes(msg))
+		}
+
+		## Compile-time checked interpolated boolean DSL literal accepting `Claim` holes.
+		from_interpolation : List(Str) -> Try((Iter(Claim) -> Prop), [InvalidInterpolation(Str)])
+		from_interpolation = |parts| match SolveDsl.compile_prop(parts) {
+			Ok(ast) => Ok(|iter| Prop.(SolveDsl.eval_prop(ast, List.from_iter(iter).map(|Claim.(t)| t))))
+			Err(msg) => Err(InvalidInterpolation(msg))
+		}
+
+		## Unwrap a compiled `Prop` into a [`Claim`](#Solve.Claim).
+		to_claim : Prop -> Claim
+		to_claim = |Prop.(t)| Claim.(t)
 	}
 
 	## Why a question could not be answered.
@@ -605,7 +645,7 @@ Solve := [].{
 	## - `UnreferencedSymbolic` means a `prove_and_check*` claim did not
 	##   reference its bound symbolic expression argument.
 	## - `OutOfBounds` means `Solve.select` indexed at or past the list length.
-	## - `InvalidProof` means DRUP proof verification failed on a certified UNSAT verdict.
+	## - `InvalidProof` means Binary LRAT proof verification failed on a certified UNSAT verdict.
 	## - `Solver` and `Disagreement` are bugs in roc-star, not in the claim.
 	Problem : [
 		Overflow,
@@ -641,12 +681,12 @@ Solve := [].{
 	## Every claim is true. Later claims are only evaluated while the earlier
 	## ones are true, as with `and`: `Solve.all([v.y.neq(0), (v.x // v.y).eq(3)])`.
 	all : List(Claim) -> Claim
-	all = |claims| Claim.(All(claims.map(|Claim.(term)| term)))
+	all = |claims| Claim.(All(claims.map(|Claim.(t)| t)))
 
 	## At least one claim is true. Later claims are only evaluated while the
 	## earlier ones are false, as with `or`: `Solve.any([v.x.eq(7), v.x.eq(12)])`.
 	any : List(Claim) -> Claim
-	any = |claims| Claim.(Any(claims.map(|Claim.(term)| term)))
+	any = |claims| Claim.(Any(claims.map(|Claim.(t)| t)))
 
 	## `if condition { then } else { otherwise }` on numbers. Only the chosen
 	## side is evaluated: `Solve.if_else(v.a.gt(v.b), v.a, v.b)` is the larger.
@@ -684,6 +724,10 @@ Solve := [].{
 	let_claim : Claim, (Claim -> a) -> a
 	let_claim = |Claim.(raw), body| body(Claim.(share_non_atomic(raw)))
 
+	## Convert a compile-time checked boolean [`Prop`](#Solve.Prop) literal into a [`Claim`](#Solve.Claim).
+	logic : Prop -> Claim
+	logic = |Prop.(t)| Claim.(t)
+
 	# -- Declaring free variables --------------------------------------------
 
 	## A description of the free variables of a question, giving a value of
@@ -709,9 +753,159 @@ Solve := [].{
 	## with `encoder_for : _` rather than constructing tokens directly.
 	SymbolicToken : SymbolicShape.Token
 
+	## Type-only name for the decoder cursor used by derived symbolic parsers.
+	## Normal types opt in with `parser_for : _` rather than inspecting state directly.
+	SymbolicState : SymbolicShape.State
+
+	## Errors returned by derived symbolic shape decoding and structural helpers.
+	SymbolicParseError : SymbolicShape.ParseError
+
 	## Structural symbolic records, tuples, lists and tagged payloads.
 	## Nominal wrappers must opt into structural derivation with `encoder_for : _`.
-	a.Symbolic : where [a.encoder_for : SymbolicShape.Format -> (a, List(SymbolicShape.Token) -> Try(List(SymbolicShape.Token), []))]
+	a.Symbolic : where [a.encoder_for : SymbolicFormat -> (a, List(SymbolicToken) -> Try(List(SymbolicToken), []))]
+
+	## Structural symbolic decoding for [`derive_choose`](#Solve.derive_choose),
+	## [`derive_share`](#Solve.derive_share), and `Model.symbolic_step`. Kept
+	## separate from [`Symbolic`](#Solve.Symbolic) so existing callers that only
+	## implement `encoder_for` remain compatible.
+	a.SymbolicDecode : where [a.parser_for : SymbolicFormat -> (SymbolicState -> Try({ value : a, rest : SymbolicState }, SymbolicParseError))]
+
+	## Leaf sort recorded in a derived [`Schema`](#Solve.Schema).
+	FieldSort : SymbolicShape.FieldSort
+
+	## Position, width, and bounds of one named field in a derived [`Schema`](#Solve.Schema).
+	FieldInfo : SymbolicShape.FieldInfo
+
+	## Flat dotted-path schema extracted from a canonical `Vars(v)` declaration.
+	Schema : SymbolicShape.Schema
+
+	## Extract a flat dotted-path [`Schema`](#Solve.Schema) from a canonical `Vars(v)` declaration.
+	schema_of : Vars(v) -> Try(Schema, [NonCanonicalSchema, MissingDecl(U64), BadLeafWidth(U8)]) where [v.Symbolic]
+	schema_of = |Vars.(declare)| {
+		built = declare(symbolic)
+		tokens = encode_symbolic(built.value)
+		SymbolicShape.extract_schema(tokens, built.source.decls)
+	}
+
+	## Compile a boolean DSL rule against the dotted-path schema of `vars`.
+	## Validation runs eagerly when called; the returned closure verifies runtime
+	## token shape before evaluating leaf terms by `leaf_slot`.
+	compile_rule : Vars(v), Str -> Try((v -> Claim), [InvalidRule(Str)]) where [v.Symbolic]
+	compile_rule = |vars, src| {
+		schema = match schema_of(vars) {
+			Ok(sc) => sc
+			Err(err) => return Err(InvalidRule("invalid schema: ${Str.inspect(err)}"))
+		}
+		schema_env = build_schema_env(schema)
+		ast = match SolveDsl.compile_rule_with_schema(src, schema_env, schema.paths) {
+			Ok(compiled) => compiled
+			Err(msg) => return Err(InvalidRule(msg))
+		}
+		Ok(
+			|v| match SymbolicShape.check_runtime_shape(schema.tokens, encode_symbolic(v)) {
+				Ok(leaves) => Claim.(SolveDsl.eval_with_leaves(ast, leaves))
+				Err(msg) => crash "Solve.rule: input shape mismatch (${msg})"
+			},
+		)
+	}
+
+	## Compile a numeric DSL expression against the dotted-path schema of `vars`.
+	## Validation runs eagerly when called; the returned closure verifies runtime
+	## token shape before evaluating leaf terms by `leaf_slot`.
+	compile_term : Vars(v), Str -> Try((v -> Uint), [InvalidRule(Str)]) where [v.Symbolic]
+	compile_term = |vars, src| {
+		schema = match schema_of(vars) {
+			Ok(sc) => sc
+			Err(err) => return Err(InvalidRule("invalid schema: ${Str.inspect(err)}"))
+		}
+		schema_env = build_schema_env(schema)
+		ast = match SolveDsl.compile_term_with_schema(src, schema_env, schema.paths) {
+			Ok(compiled) => compiled
+			Err(msg) => return Err(InvalidRule(msg))
+		}
+		Ok(
+			|v| match SymbolicShape.check_runtime_shape(schema.tokens, encode_symbolic(v)) {
+				Ok(leaves) => Uint.(SolveDsl.eval_with_leaves(ast, leaves))
+				Err(msg) => crash "Solve.term: input shape mismatch (${msg})"
+			},
+		)
+	}
+
+	## Convenience wrapper around [`compile_rule`](#Solve.compile_rule) that crashes on `Err(InvalidRule(msg))`.
+	rule : Vars(v), Str -> (v -> Claim) where [v.Symbolic]
+	rule = |vars, src| match compile_rule(vars, src) {
+		Ok(fn) => fn
+		Err(InvalidRule(msg)) => crash "Solve.rule: ${msg}"
+	}
+
+	## Convenience wrapper around [`compile_term`](#Solve.compile_term) that crashes on `Err(InvalidRule(msg))`.
+	term : Vars(v), Str -> (v -> Uint) where [v.Symbolic]
+	term = |vars, src| match compile_term(vars, src) {
+		Ok(fn) => fn
+		Err(InvalidRule(msg)) => crash "Solve.term: ${msg}"
+	}
+
+	## Derive a structural conditional selection (`Choose`) across matching
+	## `Word` and `Bit` leaves. Returns `Err(ShapeMismatch(_))` if shapes or
+	## tag constructors differ.
+	derive_choose : Claim, a, a -> Try(a, SymbolicParseError)
+		where [a.Symbolic, a.SymbolicDecode]
+	derive_choose = |Claim.(cond), left, right| {
+		chosen = SymbolicShape.choose_tokens(cond, encode_symbolic(left), encode_symbolic(right))?
+		SymbolicShape.decode_tokens(chosen)
+	}
+
+	## Derive a structural `share` by wrapping every `Word` and `Bit` leaf in `Term.shared`.
+	derive_share : a -> Try(a, SymbolicParseError)
+		where [a.Symbolic, a.SymbolicDecode]
+	derive_share = |value|
+		SymbolicShape.decode_tokens(SymbolicShape.share_tokens(encode_symbolic(value)))
+
+	## Derive a `Fuzz.Generator(List(U64))` directly from the bounds declared in `vars`.
+	generator_of : Vars(v) -> Try(Fuzz.Generator(List(U64)), Problem)
+	generator_of = |Vars.(declare)| {
+		decls = declare(symbolic).source.decls
+		for decl in decls {
+			match decl.sort {
+				Number(width) => {
+					Term.good_width(width)?
+					if decl.lo > decl.hi or decl.hi > Term.mask(width) {
+						return Err(BadRange({ lo: decl.lo, hi: decl.hi, width }))
+					}
+				}
+				Flag => {
+					if decl.lo > decl.hi or decl.hi > 1 {
+						return Err(BadRange({ lo: decl.lo, hi: decl.hi, width: 1 }))
+					}
+				}
+			}
+		}
+		Ok(
+			|state0| {
+				var $state = state0
+				var $vals = List.with_capacity(decls.len())
+				for decl in decls {
+					draw = $state.u64_in_inclusive_range(decl.lo, decl.hi)
+					$vals = $vals.append(draw.value)
+					$state = draw.state
+				}
+				{ value: $vals, state: $state }
+			},
+		)
+	}
+
+	## Extract one `U64` per declared free variable by walking the schema and
+	## concrete value token streams in lockstep. Rejects container mismatches,
+	## width mismatches, `Lit`, `Shared`, open variables, and compound terms
+	## with `Err(Malformed)`.
+	values_of : Vars(v), v -> Try(List(U64), Problem)
+		where [v.Symbolic]
+	values_of = |Vars.(declare), value| {
+		declared = declare(symbolic)
+		schema = encode_symbolic(declared.value)
+		actual = encode_symbolic(value)
+		SymbolicShape.extract_values(schema, declared.source.decls, actual)
+	}
 
 	## The domain of a symbolic model value. Each free variable must occupy
 	## exactly one leaf, so the declared bounds describe the entire image.
@@ -901,22 +1095,22 @@ Solve := [].{
 	no_limit : U64
 	no_limit = Engine.no_limit
 
-	## DRUP proof certification policy for suite claims and detailed queries.
-	## - `Off`: skip DRUP proof logging and verification.
+	## Binary LRAT proof certification policy for suite claims and detailed queries.
+	## - `Off`: skip Binary LRAT proof logging and verification.
 	## - `Auto`: certify automatically when the CNF stays within
 	##   `auto_certify_max_clauses` (and `auto_certify_max_conflicts` when
 	##   certifying an unexpected UNSAT search).
-	## - `Always`: always log and verify a DRUP proof on UNSAT.
+	## - `Always`: always log and verify a Binary LRAT proof on UNSAT.
 	Certify : [Off, Auto, Always]
 
-	## Maximum CNF clause count for automatic DRUP certification under `Auto`.
+	## Maximum CNF clause count for automatic Binary LRAT certification under `Auto`.
 	auto_certify_max_clauses : U64
-	auto_certify_max_clauses = 20_000
+	auto_certify_max_clauses = 60_000
 
-	## Maximum solver conflicts for post-hoc automatic DRUP certification of
+	## Maximum solver conflicts for post-hoc automatic Binary LRAT certification of
 	## unexpected UNSAT `find` / `ask` results under `Auto`.
 	auto_certify_max_conflicts : U64
-	auto_certify_max_conflicts = 5_000
+	auto_certify_max_conflicts = 10_000
 
 	## Options for [`prove_detailed_with`](#Solve.prove_detailed_with) and
 	## [`find_detailed_with`](#Solve.find_detailed_with).
@@ -1061,7 +1255,7 @@ Solve := [].{
 	}
 
 	## Like `prove_detailed`, with configurable `budget` and `certify` policy,
-	## returning whether an UNSAT proof was DRUP-certified and its step count.
+	## returning whether an UNSAT proof was Binary LRAT-certified and its step count.
 	prove_detailed_with : Vars(v), (v -> Claim), DetailedOptions -> Try({ outcome : [Proved, Refuted(v), Crashes(v), GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64, certified : Bool, proof_steps : Try(U64, [NotCertified]) }, Problem)
 	prove_detailed_with = |vars, claim, { budget, certify }| {
 		compiled = compile(vars, claim, |_| [])?
@@ -1120,7 +1314,7 @@ Solve := [].{
 	}
 
 	## Like `find_detailed`, with configurable `budget` and `certify` policy,
-	## returning whether an UNSAT (`None`) verdict was DRUP-certified and its
+	## returning whether an UNSAT (`None`) verdict was Binary LRAT-certified and its
 	## step count.
 	find_detailed_with : Vars(v), (v -> Claim), DetailedOptions -> Try({ outcome : [Found(v), None, GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64, certified : Bool, proof_steps : Try(U64, [NotCertified]) }, Problem)
 	find_detailed_with = |vars, claim, { budget, certify }| {
@@ -1233,9 +1427,9 @@ Solve := [].{
 		budget : U64 ?? default_budget,
 	}
 
-	## Prove `claim` with DRUP proof logging and independent proof verification.
+	## Prove `claim` with Binary LRAT proof logging and independent proof verification.
 	## On `Refuted`, `Crashes`, or `GaveUp`, returns without proof checking.
-	## On DRUP verification failure, returns `Err(InvalidProof(step_index))`.
+	## On Binary LRAT verification failure, returns `Err(InvalidProof(step_index))`.
 	prove_certified : ProveCertifiedSpec(v) -> Try([Proved({ proof_steps : U64 }), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
 	prove_certified = |{ vars, claim, budget }| {
 		compiled = compile(vars, claim, |_| [])?
@@ -2003,7 +2197,7 @@ Solve := [].{
 
 	## Run related queries in order and report them under one suite target.
 	## Passing verification flags `[1, ..]` (from `--certify`) forces `Always`
-	## DRUP certification across every claim in the group.
+	## Binary LRAT certification across every claim in the group.
 	group : Str, List(ClaimSpec) -> Target
 	group = |name, claims| Target.new_verification_with({
 		name,
@@ -2083,6 +2277,7 @@ Solve := [].{
 			examples: config.examples,
 			show: config.show,
 			paired_target_name: config.paired_target_name,
+			valid: |_| Bool.True,
 		})
 	}
 
@@ -2103,6 +2298,7 @@ Solve := [].{
 			examples: config.examples,
 			show: config.show,
 			paired_target_name: config.paired_target_name,
+			valid: |_| Bool.True,
 		})
 	}
 
@@ -2127,6 +2323,7 @@ Solve := [].{
 			examples: config.examples,
 			show: config.show,
 			paired_target_name: config.paired_target_name,
+			valid: |_| Bool.True,
 		})
 	}
 
@@ -2220,6 +2417,7 @@ Solve := [].{
 			variable_names: config.variable_names,
 			certify: config.certify,
 			check_necessity: config.check_necessity,
+			valid: |_| Bool.True,
 		})
 	}
 
@@ -2250,6 +2448,7 @@ Solve := [].{
 			variable_names: config.variable_names,
 			certify: config.certify,
 			check_necessity: config.check_necessity,
+			valid: |_| Bool.True,
 		})
 	}
 
@@ -2284,6 +2483,87 @@ Solve := [].{
 			variable_names: config.variable_names,
 			certify: config.certify,
 			check_necessity: config.check_necessity,
+			valid: |_| Bool.True,
+		})
+	}
+
+	## Configuration for [`prove_and_check_derived`](#Solve.prove_and_check_derived).
+	ProveAndCheckDerivedTarget(v) := {
+		name : Str,
+		vars : Vars(v),
+		given : v -> Claim,
+		symbolic : v -> Uint,
+		claim : v, Uint -> Claim,
+		concrete : v -> U64,
+		examples : List(Fuzz.Example(List(U64))) ?? [],
+		show : List(U64) -> Str ?? Str.inspect,
+		seed : [Unseeded, Seeded] ?? Seeded,
+		budget : U64 ?? default_budget,
+		variable_names : List(Str) ?? [],
+		certify : Certify ?? Auto,
+		check_necessity : Bool ?? Bool.False,
+	}
+
+	## Paired conditional proof and differential fuzz cross-check target whose
+	## generator, assignment, witness seeding, and domain validity guard are
+	## derived directly from `vars`. Mutated `Seeded` inputs outside `vars`'s
+	## bounds are rejected as `MalformedInput` rather than crashing.
+	prove_and_check_derived : ProveAndCheckDerivedTarget(v) -> Target
+		where [v.Symbolic]
+	prove_and_check_derived = |config| {
+		vars = config.vars
+		Vars.(declare) = vars
+		decls = declare(symbolic).source.decls
+		gen = match generator_of(vars) {
+			Ok(g) => g
+			Err(prob) => crash "Solve.prove_and_check_derived: invalid vars for \"${config.name}\" (${Str.inspect(prob)})"
+		}
+		sym = config.symbolic
+		user_claim = config.claim
+		user_concrete = config.concrete
+		seed_mode = match config.seed {
+			Unseeded => Unseeded
+			Seeded => Seeded(
+				|witness| match values_of(vars, witness) {
+					Ok(vals) => vals
+					Err(prob) => crash "Solve.prove_and_check_derived: failed to extract witness values for \"${config.name}\" (${Str.inspect(prob)})"
+				},
+			)
+		}
+		derived_names = if config.variable_names.is_empty() {
+			match schema_of(vars) {
+				Ok(schema) => if schema.paths.len() == decls.len() {
+					schema.paths
+				} else {
+					[]
+				}
+				Err(_) => []
+			}
+		} else {
+			config.variable_names
+		}
+		prove_and_check_with({
+			name: config.name,
+			vars,
+			given: config.given,
+			sym_term: |v| {
+				Uint.(t) = sym(v)
+				t
+			},
+			bind_claim: |v, t| user_claim(v, Uint.(t)),
+			read: read_unsigned,
+			show_out: U64.to_str,
+			generator: gen,
+			assignment: |vals| vals,
+			concrete: |vals| user_concrete(fill(vars, vals)),
+			examples: config.examples,
+			show: config.show,
+			seed: seed_mode,
+			budget: config.budget,
+			variable_names: derived_names,
+			certify: config.certify,
+			check_necessity: config.check_necessity,
+			valid: |vals| Engine.inside(decls, vals),
 		})
 	}
 
@@ -2410,8 +2690,8 @@ Solve := [].{
 	evaluate = |Vars.(vars), claim, values| {
 		declared = vars(symbolic)
 		Claim.(raw) = claim(declared.value)
-		term = Term.elaborate(raw)?
-		answer = Term.holds(term, values)?
+		t = Term.elaborate(raw)?
+		answer = Term.holds(t, values)?
 		Ok(answer)
 	}
 
@@ -2443,9 +2723,41 @@ Solve := [].{
 		spent = Engine.spend(compiled, wanted, default_budget)?
 		Ok(spent)
 	}
+
+	## Emit a standalone `QF_BV` SMT-LIB2 script for `claim` over `vars`
+	## ending with `(check-sat)`.
+	to_smt2 : Vars(v), (v -> Claim), [Holding, Failing] -> Try(Str, Problem)
+	to_smt2 = |Vars.(vars), claim, mode| {
+		declared = vars(symbolic)
+		Claim.(raw) = claim(declared.value)
+		Ok(EmitSmt2.to_smt2(declared.source.decls, raw, mode)?)
+	}
+
+	## Like [`to_smt2`](#Solve.to_smt2), also appending `(get-value (...))`
+	## for every declared variable plus the root `(def, val)` rails.
+	to_smt2_with_values : Vars(v), (v -> Claim), [Holding, Failing] -> Try(Str, Problem)
+	to_smt2_with_values = |Vars.(vars), claim, mode| {
+		declared = vars(symbolic)
+		Claim.(raw) = claim(declared.value)
+		Ok(EmitSmt2.to_smt2_with_values(declared.source.decls, raw, mode)?)
+	}
 }
 
 # -- Internals -------------------------------------------------------------
+
+build_schema_env : SymbolicShape.Schema -> SolveDsl.SchemaEnv
+build_schema_env = |schema| {
+	var $env = Dict.empty()
+	for path in schema.paths {
+		match schema.fields.get(path) {
+			Ok(info) => {
+				$env = $env.insert(path, { leaf_slot: info.leaf_slot, sort: info.sort })
+			}
+			Err(_) => {}
+		}
+	}
+	$env
+}
 
 encode_symbolic : a -> List(SymbolicShape.Token) where [a.Solve.Symbolic]
 encode_symbolic = |value| {
@@ -2516,11 +2828,17 @@ uses_output = |claim, marker| match marker {
 ## Does `term` reference `target` anywhere reachable from its body?
 ## Follows `Given`/`Ref` chains with bounded fuel so unused `let` bindings
 ## inside `SolveDsl` do not satisfy the containment guard.
+add_sat : U64, U64 -> U64
+add_sat = |a, b| match a.plus_try(b) {
+	Ok(sum) => sum
+	Err(Overflow) => U64.highest
+}
+
 term_contains : Term, Term -> Bool
 term_contains = |term, target| term_contains_in(term, target, [], 0)
 
-term_contains_in : Term, Term, List(Term), U64 -> Bool
-term_contains_in = |term, target, defs, fuel| if term == target {
+term_contains_in : Term, Term, List(List(Term)), U64 -> Bool
+term_contains_in = |term, target, frames, fuel| if term == target {
 	Bool.True
 } else {
 	match term {
@@ -2528,32 +2846,36 @@ term_contains_in = |term, target, defs, fuel| if term == target {
 		Ref(index) => if fuel == 0 {
 			Bool.False
 		} else {
-			match defs.get(index) {
-				Ok(def) => term_contains_in(def, target, defs, fuel - 1)
+			match frames.last() {
+				Ok(defs) => match defs.get(index) {
+					Ok(def) => term_contains_in(def, target, frames, fuel - 1)
+					Err(_) => Bool.False
+				}
 				Err(_) => Bool.False
 			}
 		}
-		Given(local_defs, body) => term_contains_in(body, target, local_defs, local_defs.len() + 1)
-		Shared(_, inner) => term_contains_in(inner, target, defs, fuel)
+		Given(local_defs, body) =>
+			term_contains_in(body, target, frames.append(local_defs), add_sat(fuel, add_sat(local_defs.len(), 1)))
+		Shared(_, inner) => term_contains_in(inner, target, frames, fuel)
 		BitNot(a) | Shift(_, a, _) | Resize(_, a, _) | SignedResize(a, _) | Not(a) | Bits(a, _, _) | BitCount(_, a) =>
-			term_contains_in(a, target, defs, fuel)
+			term_contains_in(a, target, frames, fuel)
 		Arith(_, a, b) | Overflows(_, a, b) | Compare(_, a, b) | Signed(_, a, b) | SignedOverflows(_, a, b) | SignedCompare(_, a, b) | Implies(a, b) | Same(a, b) | ShiftBy(_, a, b) | Concat(a, b) | SignedDiv(_, a, b) =>
-			term_contains_in(a, target, defs, fuel) or term_contains_in(b, target, defs, fuel)
+			term_contains_in(a, target, frames, fuel) or term_contains_in(b, target, frames, fuel)
 		Choose(c, a, b) =>
-			term_contains_in(c, target, defs, fuel)
-				or term_contains_in(a, target, defs, fuel)
-				or term_contains_in(b, target, defs, fuel)
-		All(items) | Any(items) => items.any(|item| term_contains_in(item, target, defs, fuel))
+			term_contains_in(c, target, frames, fuel)
+				or term_contains_in(a, target, frames, fuel)
+				or term_contains_in(b, target, frames, fuel)
+		All(items) | Any(items) => items.any(|item| term_contains_in(item, target, frames, fuel))
 		Select(items, idx) =>
-			term_contains_in(idx, target, defs, fuel) or items.any(|item| term_contains_in(item, target, defs, fuel))
+			term_contains_in(idx, target, frames, fuel) or items.any(|item| term_contains_in(item, target, frames, fuel))
 		SelectOr(items, idx, fallback) =>
-			term_contains_in(idx, target, defs, fuel)
-				or term_contains_in(fallback, target, defs, fuel)
-				or items.any(|item| term_contains_in(item, target, defs, fuel))
+			term_contains_in(idx, target, frames, fuel)
+				or term_contains_in(fallback, target, frames, fuel)
+				or items.any(|item| term_contains_in(item, target, frames, fuel))
 		Update(items, idx, val, _) =>
-			term_contains_in(idx, target, defs, fuel)
-				or term_contains_in(val, target, defs, fuel)
-				or items.any(|item| term_contains_in(item, target, defs, fuel))
+			term_contains_in(idx, target, frames, fuel)
+				or term_contains_in(val, target, frames, fuel)
+				or items.any(|item| term_contains_in(item, target, frames, fuel))
 	}
 }
 
@@ -2864,6 +3186,7 @@ CrossCheckTargetInternal(input, out) : {
 	examples : List(Fuzz.Example(input)),
 	show : input -> Str,
 	paired_target_name : Str,
+	valid : input -> Bool,
 }
 
 cross_check_target_with : CrossCheckTargetInternal(input, out) -> Target
@@ -2879,6 +3202,7 @@ cross_check_target_with = |config| {
 		name: config.name,
 		examples: config.examples,
 		generator: config.generator,
+		valid: config.valid,
 		test!: |input| {
 			values = assignment(input)
 			if !Engine.inside(frozen.decls, values) {
@@ -2926,6 +3250,7 @@ ProveAndCheckInternal(input, v, out) : {
 	variable_names : List(Str),
 	certify : Solve.Certify,
 	check_necessity : Bool,
+	valid : input -> Bool,
 }
 
 # Term.shared is idempotent. A nested pair of Shared nodes can only be
@@ -3004,6 +3329,7 @@ prove_and_check_with = |config| {
 		examples,
 		show: config.show,
 		paired_target_name: proof_name,
+		valid: config.valid,
 	})
 	Target.new_suite([proof_target, check_target])
 }
@@ -3756,7 +4082,7 @@ auto_certify_skipped_clauses_note = |name, clauses| {
 	severity: "info",
 	code: "solve_auto_certify_skipped",
 	trust_level: "full",
-	message: "Skipped automatic DRUP certification for '${name}' (${clauses.to_str()} clauses exceeds Auto limit ${Solve.auto_certify_max_clauses.to_str()}); set certify: Always or pass --certify to force certification.",
+	message: "Skipped automatic Binary LRAT certification for '${name}' (${clauses.to_str()} clauses exceeds Auto limit ${Solve.auto_certify_max_clauses.to_str()}); set certify: Always or pass --certify to force certification.",
 }
 
 auto_certify_skipped_conflicts_note : Str, U64 -> WorkerNotePayload
@@ -3764,7 +4090,7 @@ auto_certify_skipped_conflicts_note = |name, conflicts| {
 	severity: "info",
 	code: "solve_auto_certify_skipped",
 	trust_level: "full",
-	message: "Skipped automatic DRUP certification for '${name}' (${conflicts.to_str()} conflicts exceeds Auto limit ${Solve.auto_certify_max_conflicts.to_str()}); set certify: Always or pass --certify to force certification.",
+	message: "Skipped automatic Binary LRAT certification for '${name}' (${conflicts.to_str()} conflicts exceeds Auto limit ${Solve.auto_certify_max_conflicts.to_str()}); set certify: Always or pass --certify to force certification.",
 }
 
 evaluate_claim_plan : Engine.Compiled, [None, Terms(Term, Term)], ClaimConfig(v), [Forced, Default] -> Try(ClaimOutcome, Solve.Problem)
@@ -4312,7 +4638,7 @@ eval_find = |compiled, name, proposed, assumed, budget, certify_mode, expect_mod
 								severity: "caveat",
 								code: "solve_certify_budget_exceeded",
 								trust_level: "caveat",
-								message: "DRUP certification replay for '${name}' exceeded conflict budget (${budget.to_str()}); UNSAT verdict is uncertified.",
+								message: "Binary LRAT certification replay for '${name}' exceeded conflict budget (${budget.to_str()}); UNSAT verdict is uncertified.",
 							})
 						}
 					}
@@ -4566,7 +4892,7 @@ expect {
 	}
 }
 
-## `eval_prove_when` handles `Auto`/`Always` DRUP certification, escalates
+## `eval_prove_when` handles `Auto`/`Always` Binary LRAT certification, escalates
 ## `solve_redundant_given` to `trust_level: "caveat"`, folds `nec_eff`,
 ## distinguishes `Necessary` vs `Redundant`, and emits caveat on `BudgetSkipped`.
 expect {
@@ -4967,4 +5293,31 @@ expect {
 	check(Lit(0)) and check(Var(0, 8)) and check(Arith(Plus, Var(0, 8), Lit(1)))
 		and has_free_variable(Term.shared(Var(0, 8))) and has_free_variable(Not(Flag(0)))
 		and !has_free_variable(Truth(Bool.True))
+}
+
+## `term_contains_in` preserves outer `Given` frames while keeping inner `Ref` indexing scoped.
+expect {
+	marked = mark_output(Var(0, 8))
+	uses_output(Given([Given([marked], Ref(0))], Ref(0)), marked)
+		and uses_output(Given([marked], All([Given([Lit(1)], Ref(0)), Ref(0)])), marked)
+		and !uses_output(Given([marked], Given([Lit(1)], Ref(0))), marked)
+		and !uses_output(Given([marked], Given([], Ref(0))), marked)
+}
+
+## `generator_of`, `values_of`, and `prove_and_check_derived` bounds guard.
+expect {
+	vars = { a: Solve.u8_in(2, 10), b: Solve.bool }.Solve
+	Solve.Vars.(declare) = vars
+	decls = declare(symbolic).source.decls
+	gen_ok = match Solve.generator_of(vars) {
+		Ok(gen) => {
+			drawn = gen(Arbitrary.new([3, 1]))
+			Engine.inside(decls, drawn.value)
+		}
+		Err(_) => Bool.False
+	}
+	vals_ok = Solve.values_of(vars, { a: Solve.Uint.from_u8(5), b: Solve.truth(Bool.True) }) == Ok([5, 1])
+	bad_vals = Solve.values_of(vars, { a: Solve.Uint.from_u8(1), b: Solve.truth(Bool.True) }) == Err(Malformed)
+	inside_rejects = !Engine.inside(decls, [0]) and !Engine.inside(decls, [5, 1, 2]) and !Engine.inside(decls, [1, 0])
+	gen_ok and vals_ok and bad_vals and inside_rejects
 }

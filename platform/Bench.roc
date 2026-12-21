@@ -1,5 +1,6 @@
 import Binary
 import Fuzz
+import Model
 import Target
 
 ## Benchmark workloads: code run on purpose-built inputs to measure what it
@@ -180,6 +181,80 @@ Bench := [].{
 		update! = config.update!
 		measure = config.measure
 		cases(config.name, config.cases, config.max_growth, kind_of(measure), |case| owned!(setup!(case), measure, update!))
+	}
+
+	## Settings for [`from_model`](#Bench.from_model).
+	FromModelSpec(state, event, case, sut) := {
+		name : Str,
+		machine : Model.Machine(state, event),
+		cases : List(case),
+		plan : case -> { setup : List(event), timed : List(event) },
+		require_goals : List(Str) ?? [],
+		mode : [Replay, Apply] ?? Replay,
+		sut_init : sut,
+		sut_step : sut, event -> sut,
+		finish : sut -> U64,
+		max_growth : Target.Growth ?? Unlimited,
+	}
+
+	## Build a workload from a `Model.Machine` trace plan.
+	##
+	## Validation (`Model.replay` or `Model.apply`), `require_goals` checks,
+	## and folding `setup` over `sut_init` all run strictly outside
+	## `Bench.start!()` / `Bench.stop!()`. Because `Bench.workload` executes
+	## `setup` on every sample, keep `cases` modest or use a lightweight model
+	## when validating inside `setup`. Only folding `timed` over the
+	## prepared SUT state and calling `finish` are measured.
+	##
+	## Note: `from_model` delegates to `Bench.workload` (`shared!`), so `sut`
+	## is shared during the timed fold rather than uniquely owned.
+	from_model : Bench.FromModelSpec(state, event, case, sut) -> Target
+		where [case.Fuzz.Encodable, case.Fuzz.Parseable(errs), state.is_eq : state, state -> Bool, event.is_eq : event, event -> Bool]
+	from_model = |config| {
+		name = config.name
+		machine = config.machine
+		plan = config.plan
+		require_goals = config.require_goals
+		mode = config.mode
+		sut_init = config.sut_init
+		sut_step = config.sut_step
+		finish = config.finish
+		Bench.workload({
+			name,
+			cases: config.cases,
+			max_growth: config.max_growth,
+			setup: |case| {
+				planned = plan(case)
+				if planned.timed.is_empty() {
+					crash "Bench.from_model (${name}): plan produced an empty timed event list"
+				}
+				full = planned.setup.concat(planned.timed)
+				reached = match mode {
+					Replay => {
+						replayed = Model.replay(machine, full)
+						match replayed.verdict {
+							Completed => replayed.reached
+							other => crash "Bench.from_model (${name}): replay failed: ${Str.inspect(other)}"
+						}
+					}
+					Apply => {
+						applied = Model.apply(machine, full)
+						match applied.verdict {
+							Completed => applied.reached
+							other => crash "Bench.from_model (${name}): apply failed: ${Str.inspect(other)}"
+						}
+					}
+				}
+				for goal in require_goals {
+					if !reached.contains(goal) {
+						crash "Bench.from_model (${name}): required goal \"${goal}\" was not reached"
+					}
+				}
+				start = planned.setup.fold(sut_init, sut_step)
+				{ start, timed: planned.timed }
+			},
+			run: |prepared| finish(prepared.timed.fold(prepared.start, sut_step)),
+		})
 	}
 
 	## One fixed case with no size, such as a realistic document.

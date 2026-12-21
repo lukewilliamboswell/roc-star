@@ -127,6 +127,86 @@ pub const Database = struct {
         return db;
     }
 
+    /// Open a database that some other program wrote, for `TARGET validate`.
+    /// No roc-star schema is expected, and the file is not trusted: its
+    /// schema may define views, and its pages may be damaged or crafted.
+    ///
+    /// The name is a plain path. `open` passes no `SQLITE_OPEN_URI`, so a
+    /// name cannot select another VFS or `immutable=1`, which would skip a
+    /// write-ahead log that holds the end of the recording.
+    pub fn openForeign(path: [:0]const u8) Error!Database {
+        // SQLite opens a private temporary database for either name.
+        if (path.len == 0 or std.mem.eql(u8, path, ":memory:")) return error.DatabaseOpen;
+        const db = try open(path, sqlite.open_readonly);
+        errdefer db.close();
+        // Defence in depth on a connection that cannot write: no writes to
+        // the schema or shadow tables, and no trigger ever runs.
+        _ = sqlite.sqlite3_db_config(db.handle, sqlite.dbconfig_defensive, @as(c_int, 1), @as(?*c_int, null));
+        _ = sqlite.sqlite3_db_config(db.handle, sqlite.dbconfig_enable_trigger, @as(c_int, 0), @as(?*c_int, null));
+        try db.exec("PRAGMA query_only=ON; PRAGMA cell_size_check=ON; PRAGMA mmap_size=0;");
+        // Reading the schema is what tells a database from any other file.
+        const stmt = try db.prepare("SELECT count(*) FROM sqlite_schema");
+        defer stmt.finalize();
+        if (try stmt.step() != .row) return error.DatabaseCorrupt;
+        return db;
+    }
+
+    /// SQLite's `quick_check`, which its guidance for untrusted files asks
+    /// for before any other statement: the first problem found, or null. It
+    /// reads every page once and stops at `deadline_ms`.
+    pub fn quickCheck(self: Database, allocator: std.mem.Allocator, deadline_ms: usize) Error!?[]u8 {
+        sqlite.sqlite3_progress_handler(self.handle, 1000, queryProgress, @ptrFromInt(monotonicMs() + deadline_ms));
+        defer sqlite.sqlite3_progress_handler(self.handle, 0, null, null);
+        const stmt = try self.prepare("PRAGMA quick_check(1)");
+        defer stmt.finalize();
+        if (try stmt.step() != .row) return error.DatabaseCorrupt;
+        const first = stmt.column(0);
+        if (first == .text and std.mem.eql(u8, first.text, "ok")) return null;
+        return try allocator.dupe(u8, if (first == .text) first.text else "quick_check reported a problem");
+    }
+
+    /// What `prepareExtraction` allows one query: a deadline in milliseconds
+    /// from now, the bytes of one value or row, and the bytes of the SQL.
+    pub const Extraction = struct { deadline_ms: usize, max_value_bytes: usize, max_sql_bytes: usize = 1024 * 1024 };
+
+    /// Prepare the one read-only statement that selects a recording's rows
+    /// from a foreign database. Unlike `prepareUserQuery`, whose SQL arrives
+    /// over HTTP, the SQL here is the user's own file: every built-in
+    /// function and table-valued function (`json_each`) may be used, and the
+    /// result is as large as the limits given. The statement owns the
+    /// authorizer and deadline until it is finalized.
+    pub fn prepareExtraction(self: Database, sql: [:0]const u8, limits: Extraction) Error!Statement {
+        if (!self.read_only or sql.len > limits.max_sql_bytes or std.mem.indexOfScalar(u8, sql, 0) != null) return error.InvalidQuery;
+        // The schema is already loaded, so these bound the query and its
+        // values, never the foreign schema's own statements.
+        _ = sqlite.sqlite3_limit(self.handle, sqlite.limit_length, std.math.cast(c_int, limits.max_value_bytes) orelse std.math.maxInt(c_int));
+        _ = sqlite.sqlite3_limit(self.handle, sqlite.limit_sql_length, std.math.cast(c_int, limits.max_sql_bytes) orelse std.math.maxInt(c_int));
+
+        try check(sqlite.sqlite3_set_authorizer(self.handle, permitExtraction, null));
+        sqlite.sqlite3_progress_handler(self.handle, 1000, queryProgress, @ptrFromInt(monotonicMs() + limits.deadline_ms));
+
+        var tail: [*:0]const u8 = undefined;
+        var stmt = self.compile(sql, 0, &tail) catch |err| {
+            releaseQueryControls(self.handle);
+            return err;
+        };
+        stmt.query_db = self.handle;
+        errdefer stmt.finalize();
+
+        if (sqlite.sqlite3_stmt_readonly(stmt.handle) == 0 or stmt.columns() == 0 or
+            sqlite.sqlite3_bind_parameter_count(stmt.handle) != 0) return error.InvalidQuery;
+
+        // As in `prepareUserQuery`: trivia compiles to no statement.
+        var extra: ?*sqlite.Stmt = null;
+        const rc = sqlite.sqlite3_prepare_v3(self.handle, tail, -1, 0, &extra, null);
+        if (extra) |second| {
+            _ = sqlite.sqlite3_finalize(second);
+            return error.InvalidQuery;
+        }
+        try check(rc);
+        return stmt;
+    }
+
     fn open(path: [:0]const u8, mode: c_int) Error!Database {
         var handle: ?*sqlite.Db = null;
         const rc = sqlite.sqlite3_open_v2(path, &handle, mode, null);
@@ -371,6 +451,13 @@ fn check(rc: c_int) Error!void {
     };
 }
 
+/// Bound SQLite's heap for the whole process, which then gets an
+/// out-of-memory error from the statement that would pass it. For a command
+/// that reads a file it does not trust.
+pub fn limitHeap(bytes: usize) void {
+    _ = sqlite.sqlite3_hard_heap_limit64(std.math.cast(i64, bytes) orelse std.math.maxInt(i64));
+}
+
 fn releaseQueryControls(db: *sqlite.Db) void {
     sqlite.sqlite3_progress_handler(db, 0, null, null);
     _ = sqlite.sqlite3_set_authorizer(db, null, null);
@@ -408,6 +495,25 @@ fn permitQuery(_: ?*anyopaque, action: c_int, _: ?[*:0]const u8, detail: ?[*:0]c
             };
             for (functions) |function| {
                 if (std.ascii.eqlIgnoreCase(std.mem.span(name), function)) return sqlite.ok;
+            }
+        },
+        else => {},
+    }
+    return sqlite.deny;
+}
+
+/// The authorizer of `prepareExtraction`: reads of the opened file through
+/// any built-in function. A write, a PRAGMA (also as `pragma_NAME(...)`), an
+/// ATTACH and a transaction statement are all refused.
+fn permitExtraction(_: ?*anyopaque, action: c_int, _: ?[*:0]const u8, detail: ?[*:0]const u8, database: ?[*:0]const u8, _: ?[*:0]const u8) callconv(.c) c_int {
+    switch (action) {
+        sqlite.select, sqlite.recursive, sqlite.function => return sqlite.ok,
+        sqlite.read => {
+            if (database) |name| {
+                if (std.mem.eql(u8, std.mem.span(name), "main")) return sqlite.ok;
+            } else if (detail) |column| {
+                // See `permitQuery`: a table whose columns are not read.
+                if (column[0] == 0) return sqlite.ok;
             }
         },
         else => {},
@@ -711,6 +817,152 @@ test "openReadOnly accepts both roc-star-db/1 and roc-star-db/2 and rejects unkn
         );
     }
     try std.testing.expectError(error.UnsupportedSchema, Database.openReadOnly(bad_path));
+}
+
+test "a foreign database opens read-only without the roc-star schema, and only reads compile" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const path = try std.fs.path.joinZ(allocator, &.{ root, "capture.db" });
+    defer allocator.free(path);
+    {
+        const writer = try createRawSqlite(path);
+        defer writer.close();
+        try writer.exec(
+            \\CREATE TABLE events(seq INTEGER PRIMARY KEY, name TEXT NOT NULL, payload TEXT);
+            \\INSERT INTO events VALUES (1,'job.requested','{"id":7,"tags":["a","b"]}'), (2,'run.end',NULL);
+            \\CREATE VIEW trace AS SELECT seq, name, payload FROM events;
+            \\CREATE TRIGGER no_delete BEFORE DELETE ON events BEGIN SELECT raise(ABORT, 'kept'); END;
+        );
+    }
+    // The suite reader wants its own schema; the foreign reader does not.
+    try std.testing.expectError(error.UnsupportedSchema, Database.openReadOnly(path));
+    const db = try Database.openForeign(path);
+    defer db.close();
+    try std.testing.expect(db.read_only);
+    try std.testing.expectEqual(null, try db.quickCheck(allocator, 10_000));
+    const limits: Database.Extraction = .{ .deadline_ms = 10_000, .max_value_bytes = 1024 * 1024 };
+
+    {
+        // A view, a JSON operator, a table-valued JSON function and a CTE.
+        const stmt = try db.prepareExtraction(
+            \\WITH tagged AS (SELECT t.seq, j.value AS tag FROM trace AS t, json_each(t.payload, '$.tags') AS j)
+            \\SELECT trace.seq, name, payload ->> 'id' AS id, (SELECT group_concat(tag) FROM tagged WHERE tagged.seq = trace.seq) AS tags,
+            \\       sqlite_version() AS version
+            \\FROM trace ORDER BY seq; -- one statement
+        , limits);
+        defer stmt.finalize();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqualStrings("job.requested", stmt.column(1).text);
+        try std.testing.expectEqual(@as(i64, 7), stmt.column(2).integer);
+        try std.testing.expectEqualStrings("a,b", stmt.column(3).text);
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqual(Value.null_value, stmt.column(2));
+        try std.testing.expectEqual(.done, try stmt.step());
+    }
+
+    // Nothing that writes, changes the connection or reaches another file.
+    for ([_][:0]const u8{
+        "",
+        "-- nothing",
+        "DELETE FROM events",
+        "INSERT INTO events VALUES (3,'x',NULL)",
+        "UPDATE events SET name='x'",
+        "CREATE TABLE more(x)",
+        "DROP VIEW trace",
+        "PRAGMA query_only=OFF",
+        "PRAGMA writable_schema",
+        "ATTACH DATABASE 'other.db' AS other",
+        "VACUUM INTO 'copy.db'",
+        "BEGIN",
+        "SELECT 1; SELECT 2",
+        "SELECT seq FROM trace; DELETE FROM events",
+        "SELECT ?",
+        "SELECT seq FROM trace WHERE name = :name",
+    }) |sql| try std.testing.expectError(error.InvalidQuery, db.prepareExtraction(sql, limits));
+    {
+        // A pragma as a table compiles, and is refused when it runs.
+        const pragma = try db.prepareExtraction("SELECT * FROM pragma_table_info('events')", limits);
+        defer pragma.finalize();
+        try std.testing.expectError(error.InvalidQuery, pragma.step());
+    }
+    try std.testing.expectError(error.Sql, db.prepareExtraction("SELECT missing FROM trace", limits));
+    try std.testing.expectError(error.Sql, db.prepareExtraction("SELECT load_extension('x')", limits));
+    try std.testing.expectError(error.InvalidQuery, db.prepareExtraction("SELECT 1 -- long", .{ .deadline_ms = 10_000, .max_value_bytes = 1024, .max_sql_bytes = 8 }));
+    // The connection refuses a write that reaches it some other way.
+    try std.testing.expectError(error.Sql, db.exec("DELETE FROM events"));
+
+    // The deadline and the value limit end a statement that is running.
+    {
+        const endless = try db.prepareExtraction("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n", .{ .deadline_ms = 50, .max_value_bytes = 1024 * 1024 });
+        defer endless.finalize();
+        try std.testing.expectError(error.QueryTimeout, endless.step());
+    }
+    {
+        const large = try db.prepareExtraction("SELECT zeroblob(4096)", .{ .deadline_ms = 10_000, .max_value_bytes = 1024 });
+        defer large.finalize();
+        try std.testing.expectError(error.ResultTooLarge, large.step());
+    }
+    // A statement that ended leaves no authorizer or deadline behind.
+    try std.testing.expectEqual(null, try db.quickCheck(allocator, 10_000));
+
+    // The heap limit is the process's, so put back "no limit" for other tests.
+    {
+        limitHeap(2 * 1024 * 1024);
+        defer _ = sqlite.sqlite3_hard_heap_limit64(0);
+        try std.testing.expectEqual(@as(i64, 2 * 1024 * 1024), sqlite.sqlite3_hard_heap_limit64(-1));
+        const hungry = try db.prepareExtraction("SELECT length(hex(zeroblob(4000000)))", .{ .deadline_ms = 10_000, .max_value_bytes = 64 * 1024 * 1024 });
+        defer hungry.finalize();
+        try std.testing.expectError(error.OutOfMemory, hungry.step());
+    }
+}
+
+test "a file that is not a database, a missing file and a damaged page are told apart" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+
+    const missing = try std.fs.path.joinZ(allocator, &.{ root, "missing.db" });
+    defer allocator.free(missing);
+    try std.testing.expectError(error.DatabaseOpen, Database.openForeign(missing));
+    // Opening for reading never creates the file.
+    try std.testing.expectError(error.FileNotFound, dir.dir.statFile(std.testing.io, "missing.db", .{}));
+    try std.testing.expectError(error.DatabaseOpen, Database.openForeign(":memory:"));
+    try std.testing.expectError(error.DatabaseOpen, Database.openForeign(""));
+
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "notes.db", .data = "these are notes, not a database, and they are longer than one hundred bytes so that SQLite reads a whole header from them" });
+    const notes = try std.fs.path.joinZ(allocator, &.{ root, "notes.db" });
+    defer allocator.free(notes);
+    try std.testing.expectError(error.DatabaseCorrupt, Database.openForeign(notes));
+
+    const path = try std.fs.path.joinZ(allocator, &.{ root, "damaged.db" });
+    defer allocator.free(path);
+    {
+        const writer = try createRawSqlite(path);
+        defer writer.close();
+        try writer.exec(
+            \\PRAGMA page_size=1024;
+            \\CREATE TABLE events(seq INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            \\WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000) INSERT INTO events SELECT i, 'event ' || i FROM n;
+        );
+    }
+    {
+        // Overwrite one page in the middle of the table.
+        const bytes = try dir.dir.readFileAlloc(std.testing.io, "damaged.db", allocator, .unlimited);
+        defer allocator.free(bytes);
+        try std.testing.expect(bytes.len > 16 * 1024);
+        @memset(bytes[8 * 1024 ..][0..1024], 0xA5);
+        try dir.dir.writeFile(std.testing.io, .{ .sub_path = "damaged.db", .data = bytes });
+    }
+    const db = try Database.openForeign(path);
+    defer db.close();
+    const problem = (try db.quickCheck(allocator, 10_000)) orelse return error.TestExpectedDamage;
+    defer allocator.free(problem);
+    try std.testing.expect(problem.len != 0);
 }
 
 test "v2 schema views query cleanly over mutant, solve, model, fuzz, and bench data" {

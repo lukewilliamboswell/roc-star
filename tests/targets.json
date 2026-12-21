@@ -2,312 +2,6 @@
   "schema": 1,
   "cases": [
     {
-      "name": "iterCustom",
-      "path": "tests/targets/builtins/iterCustom.roc",
-      "seed_hex": "0003616263000102",
-      "libfuzzer_seed": 1055,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "jsonToDec",
-      "path": "tests/targets/builtins/jsonToDec.roc",
-      "seed_hex": "7b226e223a312e357d0901",
-      "libfuzzer_seed": 1001,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "jsonToStr",
-      "path": "tests/targets/builtins/jsonToStr.roc",
-      "seed_hex": "22526f63f09f90a6220901",
-      "libfuzzer_seed": 1002,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "jsonToU64",
-      "path": "tests/targets/builtins/jsonToU64.roc",
-      "seed_hex": "31383434363734343037333730393535313631350901",
-      "libfuzzer_seed": 1003,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listConcat",
-      "path": "tests/targets/builtins/listConcat.roc",
-      "seed_hex": "000102030405060708090a0b0c0d0e0f",
-      "libfuzzer_seed": 1004,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listLen",
-      "path": "tests/targets/builtins/listLen.roc",
-      "seed_hex": "00010203040506070809",
-      "libfuzzer_seed": 1005,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listRange",
-      "path": "tests/targets/builtins/listRange.roc",
-      "seed_hex": "052a00",
-      "libfuzzer_seed": 1006,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "noop",
-      "path": "tests/targets/builtins/noop.roc",
-      "seed_hex": "00",
-      "libfuzzer_seed": 1007,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "setInsert",
-      "path": "tests/targets/builtins/setInsert.roc",
-      "seed_hex": "010201030205080d152237",
-      "libfuzzer_seed": 1008,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "setOps",
-      "path": "tests/targets/builtins/setOps/main.roc",
-      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
-      "libfuzzer_seed": 2201,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "setCollisions",
-      "path": "tests/targets/builtins/setCollisions/main.roc",
-      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
-      "libfuzzer_seed": 2202,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strConcat",
-      "path": "tests/targets/builtins/strConcat.roc",
-      "seed_hex": "48656c6c6f2c20e4b896e7958c2108070605",
-      "libfuzzer_seed": 1009,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strEndsWith",
-      "path": "tests/targets/builtins/strEndsWith.roc",
-      "seed_hex": "726f632e726f630908070605",
-      "libfuzzer_seed": 1010,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strFromUtf8",
-      "path": "tests/targets/builtins/strFromUtf8.roc",
-      "seed_hex": "526f63f09f90a6ff08070605",
-      "libfuzzer_seed": 1011,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strIsEmpty",
-      "path": "tests/targets/builtins/strIsEmpty.roc",
-      "seed_hex": "000102030405",
-      "libfuzzer_seed": 1012,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strRepeat",
-      "path": "tests/targets/builtins/strRepeat.roc",
-      "seed_hex": "61626308070605040302",
-      "libfuzzer_seed": 1013,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strSplit",
-      "path": "tests/targets/builtins/strSplit.roc",
-      "seed_hex": "612c622c6309080706050403",
-      "libfuzzer_seed": 1014,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strStartsWith",
-      "path": "tests/targets/builtins/strStartsWith.roc",
-      "seed_hex": "726f632d66757a7a0908070605",
-      "libfuzzer_seed": 1015,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToDec",
-      "path": "tests/targets/builtins/strToDec.roc",
-      "seed_hex": "2d3132332e3435300807",
-      "libfuzzer_seed": 1016,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToF32",
-      "path": "tests/targets/builtins/strToF32.roc",
-      "seed_hex": "312e3235652d31300807",
-      "libfuzzer_seed": 1017,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToF64",
-      "path": "tests/targets/builtins/strToF64.roc",
-      "seed_hex": "2d312e37393736393331333438363233313537653330380807",
-      "libfuzzer_seed": 1018,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToI128",
-      "path": "tests/targets/builtins/strToI128.roc",
-      "seed_hex": "2d3137303134313138333436303436393233313733313638373330333731353838343130353732380807",
-      "libfuzzer_seed": 1019,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToI16",
-      "path": "tests/targets/builtins/strToI16.roc",
-      "seed_hex": "2d33323736380807",
-      "libfuzzer_seed": 1020,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToI32",
-      "path": "tests/targets/builtins/strToI32.roc",
-      "seed_hex": "323134373438333634370807",
-      "libfuzzer_seed": 1021,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToI64",
-      "path": "tests/targets/builtins/strToI64.roc",
-      "seed_hex": "2d393232333337323033363835343737353830380807",
-      "libfuzzer_seed": 1022,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToI8",
-      "path": "tests/targets/builtins/strToI8.roc",
-      "seed_hex": "2d3132380807",
-      "libfuzzer_seed": 1023,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToU128",
-      "path": "tests/targets/builtins/strToU128.roc",
-      "seed_hex": "3334303238323336363932303933383436333436333337343630373433313736383231313435350807",
-      "libfuzzer_seed": 1024,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToU16",
-      "path": "tests/targets/builtins/strToU16.roc",
-      "seed_hex": "36353533350807",
-      "libfuzzer_seed": 1025,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToU32",
-      "path": "tests/targets/builtins/strToU32.roc",
-      "seed_hex": "343239343936373239350807",
-      "libfuzzer_seed": 1026,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToU64",
-      "path": "tests/targets/builtins/strToU64.roc",
-      "seed_hex": "31383434363734343037333730393535313631350807",
-      "libfuzzer_seed": 1027,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strToU8",
-      "path": "tests/targets/builtins/strToU8.roc",
-      "seed_hex": "3235350807",
-      "libfuzzer_seed": 1028,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strTrim",
-      "path": "tests/targets/builtins/strTrim.roc",
-      "seed_hex": "202009526f63c2a0090807",
-      "libfuzzer_seed": 1029,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strTrimLeft",
-      "path": "tests/targets/builtins/strTrimLeft.roc",
-      "seed_hex": "20090a526f63090807",
-      "libfuzzer_seed": 1030,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strTrimRight",
-      "path": "tests/targets/builtins/strTrimRight.roc",
-      "seed_hex": "526f63200d0a090807",
-      "libfuzzer_seed": 1031,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
       "name": "floatMinMax",
       "path": "examples/floatMinMax.roc",
       "seed_hex": "000000000000000000000000000000000000",
@@ -380,379 +74,10 @@
       "skip_fuzz": false
     },
     {
-      "name": "dictOps",
-      "path": "tests/targets/builtins/dictOps.roc",
-      "seed_hex": "0000010203000102",
-      "libfuzzer_seed": 1039,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "dictInsertAlias",
-      "path": "tests/targets/builtins/dictInsertAlias.roc",
-      "seed_hex": "000102030405060708090a0b",
-      "libfuzzer_seed": 1052,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": true
-    },
-    {
-      "name": "dictRefcountAlias",
-      "path": "tests/targets/builtins/dictRefcountAlias.roc",
-      "seed_hex": "000102030405060708090a0b",
-      "libfuzzer_seed": 1053,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "dictInsertUniqueness",
-      "path": "tests/targets/builtins/dictInsertUniqueness.roc",
-      "seed_hex": "0001020304050607",
-      "libfuzzer_seed": 1054,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
       "name": "dictIterRoundTrip",
       "path": "examples/dictIterRoundTrip.roc",
       "seed_hex": "0001020304050607",
       "libfuzzer_seed": 1040,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortNumbers",
-      "path": "tests/targets/builtins/listSortNumbers.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1041,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortReversed",
-      "path": "tests/targets/builtins/listSortReversed.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1042,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortBy",
-      "path": "tests/targets/builtins/listSortBy.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1043,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortByReversed",
-      "path": "tests/targets/builtins/listSortByReversed.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1044,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortWith",
-      "path": "tests/targets/builtins/listSortWith.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1045,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortWithReversed",
-      "path": "tests/targets/builtins/listSortWithReversed.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1046,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortStrings",
-      "path": "tests/targets/builtins/listSortStrings.roc",
-      "seed_hex": "0100f780010400",
-      "libfuzzer_seed": 1047,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortWideElements",
-      "path": "tests/targets/builtins/listSortWideElements.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1048,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortInconsistentCmp",
-      "path": "tests/targets/builtins/listSortInconsistentCmp.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1049,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortAliasing",
-      "path": "tests/targets/builtins/listSortAliasing.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1050,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "listSortPatterns",
-      "path": "tests/targets/builtins/listSortPatterns.roc",
-      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-      "libfuzzer_seed": 1051,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "arctangentDec",
-      "path": "tests/targets/builtins/arctangentDec.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 1052,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "arctangentF32",
-      "path": "tests/targets/builtins/arctangentF32.roc",
-      "seed_hex": "00000000000000000000",
-      "libfuzzer_seed": 1053,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "arctangentF64",
-      "path": "tests/targets/builtins/arctangentF64.roc",
-      "seed_hex": "000000000000000000000000000000000000",
-      "libfuzzer_seed": 1054,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "decIsApproxEq",
-      "path": "tests/targets/builtins/decIsApproxEq.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2203,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "decRound",
-      "path": "tests/targets/builtins/decRound.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2204,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "decRoundTo",
-      "path": "tests/targets/builtins/decRoundTo.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2205,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "f32IsApproxEq",
-      "path": "tests/targets/builtins/f32IsApproxEq.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2206,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "f64IsApproxEq",
-      "path": "tests/targets/builtins/f64IsApproxEq.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2207,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "jsonNumberPrefix",
-      "path": "tests/targets/builtins/numFromStrPrefix/jsonNumberPrefix.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2208,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "numPrefixAlloc",
-      "path": "tests/targets/builtins/numFromStrPrefix/numPrefixAlloc.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2209,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "numPrefixDec",
-      "path": "tests/targets/builtins/numFromStrPrefix/numPrefixDec.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2210,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "numPrefixFloat",
-      "path": "tests/targets/builtins/numFromStrPrefix/numPrefixFloat.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2211,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "numPrefixInt",
-      "path": "tests/targets/builtins/numFromStrPrefix/numPrefixInt.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2212,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "numPrefixRoundTrip",
-      "path": "tests/targets/builtins/numFromStrPrefix/numPrefixRoundTrip.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2213,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "streamCustomBadHint",
-      "path": "tests/targets/builtins/streamCustomBadHint.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2222,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "streamCustomCollect",
-      "path": "tests/targets/builtins/streamCustomCollect.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2223,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "streamCustomLazyMap",
-      "path": "tests/targets/builtins/streamCustomLazyMap.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2224,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "streamCustomLeaks",
-      "path": "tests/targets/builtins/streamCustomLeaks.roc",
-      "seed_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-      "libfuzzer_seed": 2225,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "dictInsertOverwrite",
-      "path": "tests/targets/builtins/dictInsertOverwrite.roc",
-      "seed_hex": "0001020304050607",
-      "libfuzzer_seed": 2226,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "dictInsertOverwriteRefcounted",
-      "path": "tests/targets/builtins/dictInsertOverwriteRefcounted.roc",
-      "seed_hex": "0001020304050607",
-      "libfuzzer_seed": 2227,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strFromUtf16",
-      "path": "tests/targets/builtins/strFromUtf/strFromUtf16.roc",
-      "seed_hex": "cf3d3188004da1a1582758a121304514f90145ed",
-      "libfuzzer_seed": 2228,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strFromUtf32",
-      "path": "tests/targets/builtins/strFromUtf/strFromUtf32.roc",
-      "seed_hex": "06ff001200ff00be0000000e0ea701bffa",
-      "libfuzzer_seed": 2229,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strFromUtfBoundaries",
-      "path": "tests/targets/builtins/strFromUtf/strFromUtfBoundaries.roc",
-      "seed_hex": "fdfdfdfdfdfdfdfd0000",
-      "libfuzzer_seed": 2230,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strFromUtfSlices",
-      "path": "tests/targets/builtins/strFromUtf/strFromUtfSlices.roc",
-      "seed_hex": "0001de5d00de00dede16ffff00faf72bf7cd00",
-      "libfuzzer_seed": 2231,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "strUtfRoundTrip",
-      "path": "tests/targets/builtins/strFromUtf/strUtfRoundTrip.roc",
-      "seed_hex": "d3882440404061192161616161696119216161616169616114141414141461611414141414141414010014141414144d144040d398006c",
-      "libfuzzer_seed": 2232,
-      "expected_failure": false,
-      "skip_seed": false,
-      "skip_fuzz": false
-    },
-    {
-      "name": "simdLoadUnits",
-      "path": "tests/targets/builtins/strFromUtf/simdLoadUnits.roc",
-      "seed_hex": "98ffffffff2198",
-      "libfuzzer_seed": 2233,
       "expected_failure": false,
       "skip_seed": false,
       "skip_fuzz": false
@@ -867,7 +192,7 @@
     },
     {
       "name": "queueModel",
-      "path": "examples/queueModel.roc",
+      "path": "examples/queue/main.roc",
       "seed_hex": "00010000020202",
       "libfuzzer_seed": 2246,
       "expected_failure": false,
@@ -891,6 +216,60 @@
       "expected_failure": true,
       "skip_seed": false,
       "skip_fuzz": false
+    },
+    {
+      "name": "modelTraceRule",
+      "path": "tests/targets/fixtures/modelTraceRule.roc",
+      "seed_hex": "7b227265636f7264696e67223a7b2276657273696f6e223a312c227265636f726473223a352c226c6f7374223a302c22656e646564223a312c22726f7773223a352c226d657461223a7b2264657461696c223a2264656661756c74227d7d7d0a7b22736571223a312c226f70223a227570227d0a7b22736571223a322c226f70223a227570227d0a7b22736571223a332c226f70223a227570227d0a7b22736571223a342c226f70223a227570227d0a7b22736571223a352c226f70223a22656e64227d0a",
+      "libfuzzer_seed": 2256,
+      "expected_failure": true,
+      "skip_seed": false,
+      "skip_fuzz": true
+    },
+    {
+      "name": "modelSharedRules",
+      "path": "tests/targets/fixtures/modelSharedRules.roc",
+      "seed_hex": "7b227265636f7264696e67223a7b2276657273696f6e223a312c227265636f726473223a362c226c6f7374223a302c22656e646564223a312c22726f7773223a362c226d657461223a7b7d7d7d0a7b22736571223a317d0a7b22736571223a327d0a7b22736571223a337d0a7b22736571223a347d0a7b22736571223a357d0a7b22736571223a367d0a",
+      "libfuzzer_seed": 2257,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": true
+    },
+    {
+      "name": "jobTrace",
+      "path": "examples/jobTrace/main.roc",
+      "seed_hex": "7b227265636f7264696e67223a7b2276657273696f6e223a312c227265636f726473223a31322c226c6f7374223a302c22656e646564223a312c22726f7773223a392c226d657461223a7b22617070223a226a6f62732d64656d6f222c226170705f6275696c64223a2230303030303030303030303030303030222c2264657461696c223a2264656661756c74222c22686f73745f6275696c64223a22302e302e30222c227061796c6f61645f656e636f64696e67223a226a736f6e222c227061796c6f616473223a2266756c6c222c2274726163655f76657273696f6e223a2231227d7d7d0a7b22736571223a332c226e616d65223a226a6f622e726571756573746564222c226964223a312c226f7574636f6d65223a6e756c6c7d0a7b22736571223a352c226e616d65223a226a6f622e73746172746564222c226964223a312c226f7574636f6d65223a6e756c6c7d0a7b22736571223a362c226e616d65223a226a6f622e726571756573746564222c226964223a322c226f7574636f6d65223a6e756c6c7d0a7b22736571223a372c226e616d65223a226a6f622e73746172746564222c226964223a322c226f7574636f6d65223a6e756c6c7d0a7b22736571223a382c226e616d65223a226a6f622e636f6d706c65746564222c226964223a312c226f7574636f6d65223a226f6b227d0a7b22736571223a392c226e616d65223a226a6f622e64656c697665726564222c226964223a312c226f7574636f6d65223a6e756c6c7d0a7b22736571223a31302c226e616d65223a226a6f622e636f6d706c65746564222c226964223a322c226f7574636f6d65223a226572726f72227d0a7b22736571223a31312c226e616d65223a226a6f622e64656c697665726564222c226964223a322c226f7574636f6d65223a6e756c6c7d0a7b22736571223a31322c226e616d65223a2272756e2e656e64222c226964223a6e756c6c2c226f7574636f6d65223a6e756c6c7d0a",
+      "libfuzzer_seed": 2258,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": true
+    },
+    {
+      "name": "cartTrace",
+      "path": "examples/cartTrace/main.roc",
+      "seed_hex": "7b227265636f7264696e67223a7b2276657273696f6e223a312c227265636f726473223a32322c226c6f7374223a302c22656e646564223a312c22726f7773223a392c226d657461223a7b22617070223a22636172742d64656d6f222c226170705f6275696c64223a2230303030303030303030303030303030222c2264657461696c223a2264656661756c74222c22686f73745f6275696c64223a22302e302e30222c227061796c6f61645f656e636f64696e67223a226a736f6e222c227061796c6f616473223a2266756c6c222c2274726163655f76657273696f6e223a2231227d7d7d0a7b22736571223a322c227061796c6f6164223a227b5c224164645c223a7b5c226974656d5c223a5c226375705c222c5c2263656e74735c223a3530307d7d227d0a7b22736571223a332c227061796c6f6164223a227b5c224164645c223a7b5c226974656d5c223a5c227465615c222c5c2263656e74735c223a3330307d7d227d0a7b22736571223a342c227061796c6f6164223a227b5c224164645c223a7b5c226974656d5c223a5c22706f745c222c5c2263656e74735c223a3930307d7d227d0a7b22736571223a372c227061796c6f6164223a227b5c2252656d6f76655c223a5c22706f745c227d227d0a7b22736571223a31302c227061796c6f6164223a225c22436865636b6f75745c22227d0a7b22736571223a31312c227061796c6f6164223a225c22536869705c22227d0a7b22736571223a31342c227061796c6f6164223a227b5c225061795c223a3330307d227d0a7b22736571223a31372c227061796c6f6164223a227b5c225061795c223a3530307d227d0a7b22736571223a32302c227061796c6f6164223a225c22536869705c22227d0a",
+      "libfuzzer_seed": 2259,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": true
+    },
+    {
+      "name": "quintTrace",
+      "path": "examples/quintTrace/main.roc",
+      "seed_hex": "7b227265636f7264696e67223a7b2276657273696f6e223a312c227265636f726473223a332c226c6f7374223a302c22656e646564223a312c22726f7773223a332c226d657461223a7b22647269766572223a227175696e74222c226974665f666f726d6174223a226164722d303135222c226974665f6c6f6f70223a2231222c226974665f6d6574615f736f75726365223a227175696e742d72756e222c226974665f6d6574615f73706563223a22636f756e7465722e716e74222c226974665f76617273223a2262616c616e63652c7365656e2c6c696d6974732c637572736f72222c22736f757263655f736861323536223a2262343866333633346536663934313236383364633934353736303863626236333038376137623331653935393862396532643933376533643631326366366437227d7d7d0a7b22736571223a312c227374617465223a227b5c2262616c616e63655c223a7b5c2223626967696e745c223a5c22393030373139393235343734303939335c227d2c5c22637572736f725c223a7b5c22237475705c223a5b7b5c2223626967696e745c223a5c22305c227d2c5c226f6b5c225d7d2c5c226c696d6974735c223a7b5c22236d61705c223a5b5b5c226d61785c222c7b5c2223626967696e745c223a5c22393030373139393235343734303939355c227d5d5d7d2c5c227365656e5c223a7b5c22237365745c223a5b7b5c2223626967696e745c223a5c22315c227d5d7d7d222c2273746174655f6d657461223a227b5c22696e6465785c223a307d222c22696e5f6c6f6f70223a307d0a7b22736571223a322c227374617465223a227b5c2262616c616e63655c223a7b5c2223626967696e745c223a5c22393030373139393235343734303939345c227d2c5c22637572736f725c223a7b5c22237475705c223a5b7b5c2223626967696e745c223a5c22315c227d2c5c226f6b5c225d7d2c5c226c696d6974735c223a7b5c22236d61705c223a5b5b5c226d61785c222c7b5c2223626967696e745c223a5c22393030373139393235343734303939355c227d5d5d7d2c5c227365656e5c223a7b5c22237365745c223a5b7b5c2223626967696e745c223a5c22315c227d2c7b5c2223626967696e745c223a5c22325c227d5d7d7d222c2273746174655f6d657461223a227b5c22696e6465785c223a317d222c22696e5f6c6f6f70223a317d0a7b22736571223a332c227374617465223a227b5c2262616c616e63655c223a7b5c2223626967696e745c223a5c22393030373139393235343734303939355c227d2c5c22637572736f725c223a7b5c22237475705c223a5b7b5c2223626967696e745c223a5c22325c227d2c5c226361705c225d7d2c5c226c696d6974735c223a7b5c22236d61705c223a5b5b5c226d61785c222c7b5c2223626967696e745c223a5c22393030373139393235343734303939355c227d5d5d7d2c5c227365656e5c223a7b5c22237365745c223a5b7b5c2223626967696e745c223a5c22315c227d2c7b5c2223626967696e745c223a5c22325c227d2c7b5c2223626967696e745c223a5c22335c227d5d7d7d222c2273746174655f6d657461223a227b5c22696e6465785c223a327d222c22696e5f6c6f6f70223a317d0a",
+      "libfuzzer_seed": 2261,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": true
+    },
+    {
+      "name": "suiteTrace",
+      "path": "tests/trace/main.roc",
+      "seed_hex": "7b227265636f7264696e67223a7b2276657273696f6e223a312c227265636f726473223a3134312c226c6f7374223a302c22656e646564223a312c22726f7773223a31352c226d657461223a7b22617070223a226d756c74692e657865222c226170705f6275696c64223a2232353530353737613564663666363638383466393134613334316136643761316264373433623461636439383565376266356532326561313133613738616239222c226170705f6576656e745f6c696d6974223a2231303234222c226170705f66756c6c5f627566666572223a2264726f70222c226170705f696e70757473223a226578616d706c65732c66696e64696e6773222c226170705f6f72646572223a2272656c61796564222c226170705f76616c75655f6c696d6974223a2234303936222c226170705f76616c7565735f6c696d6974223a22323632313434222c2264657461696c223a226672616d6573222c22647269766572223a2273706563222c226672616d655f626f64696573223a226661637473222c2266756c6c5f627566666572223a2277616974222c22686f73745f6275696c64223a22756e72656c65617365642b77696e646f77732d7838365f36342d676e752b7a6967302e31372e312b66617374222c22686f73745f6f73223a2277696e646f7773222c227061796c6f61645f656e636f64696e67223a226a736f6e222c227061796c6f616473223a2266756c6c222c2274726163655f76657273696f6e223a22726f632d737461722d73756974652d74726163652f31227d7d7d0a7b22736571223a312c227068617365223a22626567696e222c226e616d65223a227375697465222c226d656d62657273223a362c22737461747573223a22222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a322c227068617365223a22626567696e222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a22222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a33342c227068617365223a22656e64222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a227665726966696564222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a2276657264696374227d0a7b22736571223a33352c227068617365223a22626567696e222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a22222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a36372c227068617365223a22656e64222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a227665726966696564222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a2276657264696374227d0a7b22736571223a36382c227068617365223a22626567696e222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a22222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a3130302c227068617365223a22656e64222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a227665726966696564222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a2276657264696374227d0a7b22736571223a3130312c227068617365223a22626567696e222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a22222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a3131332c227068617365223a22656e64222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a227665726966696564222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22657869745f636f6465227d0a7b22736571223a3131342c227068617365223a22626567696e222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a22222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a3132362c227068617365223a22656e64222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a227665726966696564222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22657869745f636f6465227d0a7b22736571223a3132372c227068617365223a22626567696e222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a22222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a3133392c227068617365223a22656e64222c226e616d65223a226d656d626572222c226d656d62657273223a302c22737461747573223a227665726966696564222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22657869745f636f6465227d0a7b22736571223a3134302c227068617365223a22656e64222c226e616d65223a227375697465222c226d656d62657273223a302c22737461747573223a22636f6d706c65746564222c22656e64696e67223a22222c22657869745f636f6465223a302c22726561736f6e223a22227d0a7b22736571223a3134312c227068617365223a22706f696e74222c226e616d65223a2272756e2e656e64222c226d656d62657273223a302c22737461747573223a22222c22656e64696e67223a2265786974222c22657869745f636f6465223a302c22726561736f6e223a22636f6d706c65746564227d0a",
+      "libfuzzer_seed": 2260,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": true
     },
     {
       "name": "modelStepGoals",
@@ -945,14 +324,71 @@
       "expected_failure": false,
       "skip_seed": false,
       "skip_fuzz": false
+    },
+    {
+      "name": "fuzzDecodeValidation",
+      "path": "tests/targets/fixtures/fuzzDecodeValidation.roc",
+      "seed_hex": "0102030405060708",
+      "libfuzzer_seed": 2261,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
+      "name": "starLoweringPolicy",
+      "path": "tests/targets/fixtures/starLoweringPolicy.roc",
+      "seed_hex": "01",
+      "libfuzzer_seed": 2262,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
+      "name": "starCounters",
+      "path": "tests/targets/fixtures/starCounters.roc",
+      "seed_hex": "010203",
+      "libfuzzer_seed": 2263,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": false
     }
   ],
   "skips": [
     {
-      "name": "dictInsertAlias",
+      "name": "modelTraceRule",
       "operation": "fuzz",
-      "reason": "Retained primitive Dict aliases still change contents on nightly-2026-11-13-03dce41, despite the fix for refcounted aliases. A short campaign reproduces the drift; seed replay, measurement and quality still run.",
-      "issue": "https://github.com/roc-lang/roc/issues/13031"
+      "reason": "A trace target's input is a recording of a run, so the runner refuses to fuzz it: there is nothing to generate. Seed replay, measurement and quality still run. The link is to the guide, since no issue will turn this back on.",
+      "issue": "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc"
+    },
+    {
+      "name": "modelSharedRules",
+      "operation": "fuzz",
+      "reason": "A trace target's input is a recording of a run, so the runner refuses to fuzz it: there is nothing to generate. Seed replay, measurement and quality still run. The link is to the guide, since no issue will turn this back on.",
+      "issue": "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc"
+    },
+    {
+      "name": "jobTrace",
+      "operation": "fuzz",
+      "reason": "A trace target's input is a recording of a run, so the runner refuses to fuzz it: there is nothing to generate. Seed replay, measurement and quality still run. The link is to the guide, since no issue will turn this back on.",
+      "issue": "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc"
+    },
+    {
+      "name": "cartTrace",
+      "operation": "fuzz",
+      "reason": "A trace target's input is a recording of a run, so the runner refuses to fuzz it: there is nothing to generate. Seed replay, measurement and quality still run. The link is to the guide, since no issue will turn this back on.",
+      "issue": "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc"
+    },
+    {
+      "name": "quintTrace",
+      "operation": "fuzz",
+      "reason": "A trace target's input is a recording of a run, so the runner refuses to fuzz it: there is nothing to generate. Seed replay, measurement and quality still run. The link is to the guide, since no issue will turn this back on.",
+      "issue": "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc"
+    },
+    {
+      "name": "suiteTrace",
+      "operation": "fuzz",
+      "reason": "A trace target's input is a recording of a run, so the runner refuses to fuzz it: there is nothing to generate. Seed replay, measurement and quality still run. The link is to the guide, since no issue will turn this back on.",
+      "issue": "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc"
     }
   ],
   "retired": [
@@ -1033,6 +469,66 @@
           "expected_failure": false
         }
       ]
+    },
+    {
+      "name": "modelSharedRules",
+      "members": [
+        {
+          "name": "steady",
+          "expected_failure": false
+        },
+        {
+          "name": "narrow",
+          "expected_failure": true
+        },
+        {
+          "name": "wide",
+          "expected_failure": true
+        }
+      ]
+    },
+    {
+      "name": "suiteTrace",
+      "members": [
+        {
+          "name": "suite-member-stream",
+          "expected_failure": true
+        },
+        {
+          "name": "suite-run",
+          "expected_failure": false
+        },
+        {
+          "name": "transfer-order",
+          "expected_failure": true
+        }
+      ]
+    },
+    {
+      "name": "midpoint",
+      "members": [
+        {
+          "name": "midpoint-check",
+          "expected_failure": false
+        },
+        {
+          "name": "midpoint-examples",
+          "expected_failure": false
+        }
+      ]
+    },
+    {
+      "name": "starLoweringPolicy",
+      "members": [
+        {
+          "name": "policy-property",
+          "expected_failure": false
+        },
+        {
+          "name": "policy-worker",
+          "expected_failure": false
+        }
+      ]
     }
   ],
   "outcomes": [
@@ -1067,6 +563,28 @@
       "fuzz": {
         "outcome": "inconclusive",
         "goals": "unreached"
+      }
+    },
+    {
+      "target": "suiteTrace/suite-member-stream",
+      "check": {
+        "outcome": "passed",
+        "goals": "reached"
+      },
+      "fuzz": {
+        "outcome": "passed",
+        "goals": "reached"
+      }
+    },
+    {
+      "target": "suiteTrace/transfer-order",
+      "check": {
+        "outcome": "passed",
+        "goals": "reached"
+      },
+      "fuzz": {
+        "outcome": "passed",
+        "goals": "reached"
       }
     }
   ]

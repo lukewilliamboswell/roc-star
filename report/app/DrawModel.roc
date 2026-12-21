@@ -47,7 +47,7 @@ DrawModel := [].{
 		})
 		extent = Decode.text(run, "extent")
 		horizon = match extent {
-			"Exhausted" => "<line x1=\"549\" x2=\"549\" y1=\"32\" y2=\"185\" stroke=\"var(--ok)\" stroke-width=\"2\"/><text x=\"545\" y=\"28\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--ok)\">Exhausted</text>"
+			"Exhausted" => "<line x1=\"549\" x2=\"549\" y1=\"32\" y2=\"185\" stroke=\"var(--ok)\" stroke-width=\"2\"/><text x=\"545\" y=\"28\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--ok)\">All states reached</text>"
 			"Bounded" => "<line x1=\"549\" x2=\"549\" y1=\"32\" y2=\"185\" stroke=\"var(--warnc)\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/><text x=\"545\" y=\"28\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--warnc)\">Depth limit</text>"
 			_ => ""
 		}

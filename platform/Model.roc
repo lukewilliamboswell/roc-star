@@ -1,9 +1,12 @@
 import Fuzz
 import Health
 import Solve
+import SolveDsl
 import Star
 import SymbolicModel
+import SymbolicShape
 import Target
+import Recording
 import Telemetry
 
 ## Describe a system as a state machine, say what must be true of it, and check
@@ -66,6 +69,17 @@ import Telemetry
 ## declaration it prints to the target's `examples`, after which
 ## `TARGET check` reaches that goal every time.
 ##
+## ## A recorded run
+##
+## Code that cannot run inside a target, such as a native host or an app
+## that talks to a network, can record what it did.
+## [`check_trace`](#Model.check_trace) checks the recorded events against a
+## machine. [`check_recording`](#Model.check_recording) checks a recording
+## file: it reads what the file says of its own integrity before any row,
+## and accepts only a recording that lost no record and whose run ended.
+## [`trace_target`](#Model.trace_target) makes the same check a target, so
+## `TARGET validate` and `TARGET replay FILE` give a recording's verdict.
+##
 ## ## Rules about steps
 ##
 ## A rule is about a state or about one step. A rule about a step is handed
@@ -112,6 +126,8 @@ Model := [].{
 	## ([`step_always`](#Model.step_always), [`step_sometimes`](#Model.step_sometimes)). Every
 	## engine checks state and step rules, while only a search checks
 	## `always_reachable`, liveness, and fairness rules.
+	## [`check_trace`](#Model.check_trace) leaves `at_rest` alone as well: a
+	## recording says where a run stopped, not what else was enabled there.
 	##
 	## `truth` is what a rule's check returns. Every engine here takes rules
 	## whose checks return `Bool`.
@@ -833,6 +849,154 @@ Model := [].{
 		}
 	}
 
+	## What [`check_trace`](#Model.check_trace) concluded about a list of
+	## events, or [`check_recording`](#Model.check_recording) about a
+	## recording. `at` is the index of an event in the list, counted from zero.
+	##
+	## - `Accepted`: every event was allowed, no rule broke, and the run
+	##   ended where it may. `state` is where it ended. `reached` names the
+	##   goals met and `unreached` the others, both in the order their rules
+	##   are written, so that together they are [`goals`](#Model.goals).
+	## - `Violated`: the event at `at` broke `rule`: a `step_always` rule on
+	##   the step from `before` to `after`, or an `always` rule in `after`.
+	## - `ViolatedAtStart`: the machine's `init` breaks this `always` rule, so
+	##   no event was read. The machine is wrong, not the recording.
+	## - `Refused`: `allows` refused the event at `at` in `state`, and `why`
+	##   is the reason it gave.
+	## - `Unfinished`: the events ran out in `state`, where `finished` is
+	##   false.
+	##
+	## Only a recording gives the last two, and the machine saw none of its
+	## events:
+	##
+	## - `Incomplete`: the recording says it is not the whole run. `lost` is
+	##   the number of records the recorder dropped, and `ended` is false
+	##   when the run's last record is missing.
+	## - `Unreadable`: the recording cannot be checked, for the reason given:
+	##   it does not state its integrity, it was made at a setting the
+	##   machine cannot use, a row is not what `decode` reads, or it holds no
+	##   events.
+	##
+	## ```roc
+	## expect Model.check_trace(counter, checks, [Up, Down]).is_accepted()
+	## ```
+	TraceVerdict(state, event) := [
+		Accepted({ state : state, reached : List(Str), unreached : List(Str) }),
+		Violated({ rule : Str, at : U64, event : event, before : state, after : state }),
+		ViolatedAtStart({ rule : Str, state : state }),
+		Refused({ at : U64, event : event, state : state, why : Str }),
+		Unfinished({ state : state }),
+		Incomplete({ lost : U64, ended : Bool }),
+		Unreadable(Str),
+	].{
+
+		## Compare two trace verdicts for equality.
+		is_eq : _
+
+		## Whether the run was `Accepted`. An accepted run can still have
+		## reached none of the machine's goals: read `reached`.
+		is_accepted : TraceVerdict(state, event) -> Bool
+		is_accepted = |verdict| match verdict {
+			Accepted(_) => Bool.True
+			_ => Bool.False
+		}
+	}
+
+	## Check a recorded run: the events a program was seen to take, in order,
+	## against a machine that says which runs are allowed.
+	##
+	## A search asks `enabled` for the events of a small world. A recording
+	## holds ids and sizes from ranges too wide to list, so this asks two
+	## questions instead. `allows` says whether an event may happen in a state:
+	## `Ok({})` when it may, and otherwise `Err` with the reason, which the
+	## `Refused` verdict carries as `why`. It is asked before `step` is called
+	## with the event. `finished` says whether a run may stop in a state, and
+	## is asked once, when the events run out.
+	## Have `finished` require the record that ends a run, so that a recording
+	## cut short is `Unfinished` and an empty one cannot pass.
+	##
+	## Every `always` rule is checked in `init` and in the state after each
+	## event, and every `step_always` rule on each step. The first failure
+	## ends the check. `sometimes` and `step_sometimes` goals are reported as
+	## `reached` or `unreached` and never fail a run. The other kinds of rule
+	## say nothing about one finite recording and are ignored: `at_rest`
+	## (where a recording may stop is `finished`'s question), and
+	## `always_reachable`, `eventually`, `leads_to` and the fairness rules
+	## (only a search checks those). `enabled` is not asked.
+	##
+	## ```roc
+	## checks = { allows: Model.allows_enabled(counter), finished: |n| n == 0 }
+	##
+	## expect Model.check_trace(counter, checks, [Up, Up, Up, Down, Down, Down]) == Accepted({ state: 0, reached: ["reaches three"], unreached: [] })
+	## expect Model.check_trace(counter, checks, [Up, Down, Down]) == Refused({ at: 2, event: Down, state: 0, why: "not among the events enabled here" })
+	## expect Model.check_trace(counter, checks, [Up, Up]) == Unfinished({ state: 2 })
+	## ```
+	check_trace : Machine(state, event), { allows : state, event -> Try({}, Str), finished : state -> Bool }, List(event) -> TraceVerdict(state, event)
+	check_trace = |machine, checks, events| check_trace_from(machine, machine.init, checks, events)
+
+	## Like [`check_trace`](#Model.check_trace), starting from an explicit
+	## snapshot state instead of `machine.init`.
+	check_trace_from : Machine(state, event), state, { allows : state, event -> Try({}, Str), finished : state -> Bool }, List(event) -> TraceVerdict(state, event)
+	check_trace_from = |machine, start_state, { allows, finished }, events| {
+		rules = sorted(machine.rules)
+		var $state = start_state
+		match first_broken(rules.always, $state) {
+			Broken(rule) => {
+				return ViolatedAtStart({ rule, state: $state })
+			}
+			Fine => {}
+		}
+		var $reached = reached(rules.goals, $state, [])
+		var $at = 0.U64
+		for event in events {
+			match allows($state, event) {
+				Err(why) => {
+					return Refused({ at: $at, event, state: $state, why })
+				}
+				Ok(_) => {}
+			}
+			step = { before: $state, event, after: (machine.step)($state, event) }
+			broken = match first_broken(rules.always, step.after) {
+				Fine => first_broken(rules.step_always, step)
+				Broken(rule) => Broken(rule)
+			}
+			match broken {
+				Broken(rule) => {
+					return Violated({ rule, at: $at, event, before: step.before, after: step.after })
+				}
+				Fine => {}
+			}
+			$reached = reached(rules.step_goals, step, reached(rules.goals, step.after, $reached))
+			$state = step.after
+			$at = $at + 1
+		}
+		if finished($state) {
+			met = $reached
+			goals_in_order = waiting(rules.goals, rules.step_goals)
+			Accepted({ state: $state, reached: goals_in_order.keep_if(|name| met.contains(name)), unreached: goals_in_order.drop_if(|name| met.contains(name)) })
+		} else {
+			Unfinished({ state: $state })
+		}
+	}
+
+	## An `allows` for [`check_trace`](#Model.check_trace) that asks the
+	## machine's `enabled`: an event is allowed in a state when `enabled`
+	## lists it there, and refused with the same reason everywhere else. Use
+	## it when the recorded events come from the small world `enabled` lists.
+	## A recording with ids or sizes outside that world needs an `allows` of
+	## its own, which can also give a reason for each refusal.
+	##
+	## ```roc
+	## expect Model.allows_enabled(counter)(0, Up) == Ok({})
+	## expect Model.allows_enabled(counter)(0, Down) == Err("not among the events enabled here")
+	## ```
+	allows_enabled : Machine(state, event) -> (state, event -> Try({}, Str))
+		where [event.is_eq : event, event -> Bool]
+	allows_enabled = |machine| {
+		enabled = machine.enabled
+		|state, event| if (enabled(state).contains(event)) Ok({}) else Err("not among the events enabled here")
+	}
+
 	## What [`step_from`](#Model.step_from) concluded about one step from a given state.
 	##
 	## - `Outside`: the state itself breaks this `always` rule, so it says nothing. A fuzz target rejects it.
@@ -966,6 +1130,417 @@ Model := [].{
 		},
 		show: |bytes| Str.inspect(decode(bytes)),
 	}).with_goals(goals(machine))
+
+	## What [`check_recording`](#Model.check_recording) and
+	## [`trace_target`](#Model.trace_target) check a recording with.
+	##
+	## - `needs` says which settings the machine can use. Each entry names a
+	##   key of the recording's `meta` and the values the machine accepts
+	##   for it, such as `("detail", ["debug"])` for a machine that reads
+	##   records only the debug level holds. A recording made at another
+	##   value, or one that does not state the key, is `Unreadable`. Write
+	##   `needs: []` for a machine that reads the same records at every
+	##   setting.
+	## - `decode` turns the recording's rows into events, or says why it
+	##   cannot. `rows` holds one `row` for each row of the query, in order,
+	##   and `meta` holds the recording's `trace_meta` values by key. An
+	##   `Err`, and an empty list of events, make the recording
+	##   `Unreadable`. [`map_rows`](#Model.map_rows) names the row in an
+	##   error.
+	## - `allows` and `finished` are those of [`check_trace`](#Model.check_trace).
+	## - `name` and `examples` are the target's. `examples` are recordings to
+	##   check on every run of `TARGET check`, each one a run the machine
+	##   accepts. Embed a file's bytes with
+	##   `import "recordings/run.recording" as run : List(U8)` and declare them
+	##   with `Fuzz.saved({ name: "a full run", revision: "1", bytes: run })`.
+	##
+	## `row` is a record whose fields name the columns the query selects.
+	## Columns the record does not name are skipped. Each field's type says
+	## what the column holds:
+	##
+	## - `INTEGER` reads into any integer type that the value fits, into
+	##   `Bool` when it is 0 or 1, and into `F64` or `Dec` when that is exact.
+	## - `REAL` reads into `F64`, `F32` or `Dec`.
+	## - `TEXT` reads into `Str`.
+	## - `BLOB` reads into `List(U8)`.
+	## - A column that can be `NULL` has the type `Try(a, [Null])`.
+	##
+	## ```roc
+	## Row : { seq : U64, name : Str, id : Try(U64, [Null]), took : F64, payload : List(U8) }
+	## ```
+	##
+	## A value the app encoded, such as an event's payload, arrives as the
+	## `Str` or `List(U8)` its column holds. `decode` reads it with the
+	## format the platform wrote it in.
+	##
+	## A value used in two places needs its type written, because `examples`
+	## may be left out only where the type is known:
+	##
+	## ```roc
+	## config : Model.TraceTarget(State, Event, Row)
+	## config = { name: "job lifecycle", machine, needs: [], decode, allows, finished }
+	## ```
+	TraceTarget(state, event, row) := {
+		name : Str,
+		machine : Machine(state, event),
+		needs : List((Str, List(Str))),
+		decode : { meta : Dict(Str, Str), rows : List(row) } -> Try(List(event), Str),
+		allows : state, event -> Try({}, Str),
+		finished : state -> Bool,
+		examples : List(Fuzz.Example(List(U8))) ?? [],
+		snapshot_sync : SnapshotSync(state, row) ?? FromInit,
+	}
+
+	## Type-only name for a recording row's codec marker. Roc resolves this
+	## through `parser_for` derivation; applications need no codec value.
+	RowFormat : Recording.Format
+
+	## Type-only name for a recording row parser cursor. Normal rows opt in with
+	## `parser_for : _` rather than constructing or manipulating a cursor.
+	RowState : Recording.State
+
+	## Error reported when a recording row cannot be decoded into the target
+	## record type.
+	RowProblem : Recording.Problem
+
+	## A type a recording's rows are read into: a record whose fields name
+	## columns, as [`TraceTarget`](#Model.TraceTarget) describes. A record of
+	## your own made with `:=` opts in with `parser_for : _`.
+	a.Columns : where [a.parser_for : RowFormat -> (RowState -> Try({ value : a, rest : RowState }, RowProblem))]
+
+	## Check a recording: the bytes `TARGET validate` saves for one recorded
+	## run. A recording states its own integrity ahead of its rows: how many
+	## records the source holds, how many its recorder lost, whether the run
+	## ended, how many rows follow, and the settings it was made at.
+	## `TARGET show FILE` prints a recording.
+	##
+	## What it states is read before any row. The machine sees the events,
+	## and the verdict is [`check_trace`](#Model.check_trace)'s, only when
+	## all of this holds, checked in this order:
+	##
+	## - The recording states its integrity. Bytes that do not are
+	##   `Unreadable`: nothing says whether they are the whole run.
+	## - It lost no record and the run ended. Otherwise the verdict is
+	##   `Incomplete`, because a lost record can be the one that broke a
+	##   rule.
+	## - Its `meta` has an accepted value for every key in `needs`.
+	## - Every row reads into `row`, there is at least one, and there are as
+	##   many as the recording counts. A file that lost a row after it was
+	##   saved is `Unreadable`.
+	## - `decode` returns at least one event. A run with no events breaks no
+	##   rule, so it is `Unreadable` and never `Accepted`.
+	##
+	## ```roc
+	## import "recordings/refused.recording" as refused : List(U8)
+	##
+	## expect Model.check_recording(config, refused) == Refused({ at: 2, event: Down, state: 0, why: "not among the events enabled here" })
+	## ```
+	##
+	## A row that does not read into `row` is named with its column and what
+	## the column holds, counting rows from 1:
+	##
+	## ```text
+	## row 12, column id: expected U64, found TEXT "7"
+	## row 3, column id: expected U64, found NULL; a column that can be NULL has the type Try(U64, [Null])
+	## row 1, column tries: expected U8, found INTEGER 256
+	## the query selects no column named outcome; it selects seq, name, id
+	## ```
+	check_recording : TraceTarget(state, event, row), List(U8) -> TraceVerdict(state, event)
+		where [row.Columns]
+	check_recording = |config, bytes| recorded(config, bytes).verdict
+
+	## A recording as a target's input: [`check_recording`](#Model.check_recording)
+	## as a target. `TARGET validate DATABASE --query-file=FILE` gives the
+	## verdict for the rows a query selects, and `TARGET replay FILE` for a
+	## recording it saved.
+	##
+	## ```roc
+	## target = Model.trace_target({ name: "job lifecycle", machine, needs: [], decode, allows, finished })
+	## ```
+	##
+	## A recording that is not `Accepted` fails the target, and the failure
+	## is one line that begins with what kind it is:
+	##
+	## ```text
+	## recording incomplete: lost 3 of 679 records
+	## recording incomplete: the run did not end
+	## recording unreadable: the recording's detail is "default", and this machine needs "debug"
+	## recording rejected: Violated({ rule: "never above three", at: 3 }) of 5 events; event 3: Up; before: 3; after: 4
+	## recording rejected: Refused({ at: 2, why: "not among the events enabled here" }) of 4 events; event 2: Down; state: 0
+	## recording rejected: Unfinished after 2 events; state: 2
+	## ```
+	##
+	## A rejection gives the verdict with the index of the event and the rule
+	## broken or the reason for a refusal, the number of events decoded, then
+	## the event and the machine's state around it. The events before the
+	## one named are not printed.
+	##
+	## The runner writes that line to `run.log` in the report directory it
+	## names, and `--agent` prints it. `TARGET show FILE` prints what the
+	## recording states, the verdict, every row with its number and every
+	## decoded event with its index. For an accepted recording the verdict's
+	## line names the goals it did not reach.
+	##
+	## The machine's goals are declared to the runner as they are for
+	## [`apply_target`](#Model.apply_target), so `replay` names the goals an
+	## accepted recording reached, and `check` grades them over the
+	## `examples`. A campaign is not this target's use: bytes a fuzzer makes
+	## are an unreadable recording, and so a finding. The target says so to
+	## the runner, which refuses `run`, `explore`, `minimize` and
+	## `reduce-corpus` for it and names `validate`, `replay`, `show` and
+	## `check`.
+	trace_target : TraceTarget(state, event, row) -> Target
+		where [row.Columns]
+	trace_target = |config| {
+		machine = config.machine
+		Fuzz.target_with!({
+			name: config.name,
+			examples: config.examples,
+			generator: Fuzz.raw_bytes,
+			test!: |bytes| {
+				found = recorded(config, bytes)
+				match found.verdict {
+					Accepted(run) => {
+						fuzz_coverage!(Apply, found.events.len())
+						kept!(run.reached)
+					}
+					refused => crash trace_rejection(refused, { events: found.events.len(), records: found.records })
+				}
+			},
+			show: |bytes| recording_listing(recorded(config, bytes), bytes),
+		}).with_goals(goals(machine)).as_trace()
+	}
+
+	## Turn each row into an event, for a `decode` that reads one row at a
+	## time. An error is given the number of its row, counting from 1 as
+	## `TARGET show FILE` does:
+	##
+	## ```roc
+	## decode = |{ meta: _, rows }| Model.map_rows(rows, |row| match row.op {
+	## 	"up" => Ok(Up)
+	## 	"down" => Ok(Down)
+	## 	other => Err("unknown op ${other}")
+	## })
+	## ```
+	##
+	## The third row with the op `left` gives `Err("row 3: unknown op left")`.
+	map_rows : List(row), (row -> Try(event, Str)) -> Try(List(event), Str)
+	map_rows = |rows, event_of| {
+		var $events = List.with_capacity(rows.len())
+		var $number = 0.U64
+		for row in rows {
+			$number = $number + 1
+			match event_of(row) {
+				Ok(event) => {
+					$events = $events.append(event)
+				}
+				Err(problem) => {
+					return Err("row ${$number.to_str()}: ${problem}")
+				}
+			}
+		}
+		Ok($events)
+	}
+
+	## Build lazy `Fuzz.Example(List(U8))` seeds from goal witness traces in
+	## an exploration `Report`. Crashes during example preparation if a named
+	## goal was not reached or its trace contains a disabled event.
+	seed_examples : Machine(state, event), Report(event), List(Str) -> List(Fuzz.Example(List(U8)))
+		where [event.is_eq : event, event -> Bool]
+	seed_examples = |machine, report, goal_names| goal_names.map(
+		|name| Fuzz.example({
+			name,
+			revision: "1",
+			make: || match witness(report, name) {
+				Err(NotReached) => crash "Model.seed_examples: goal \"${name}\" was not reached"
+				Ok(trace) => match walk_bytes(machine, trace) {
+					Ok(bytes) => bytes
+					Err(Disabled(stopped)) => crash "Model.seed_examples: goal \"${name}\": event ${stopped.at.to_str()} of its trace is not enabled"
+				}
+			},
+		}),
+	)
+
+	## Row schema emitted by [`from_itf`](#Model.from_itf) and
+	## `TARGET validate --format=itf`.
+	ItfRow : { seq : U64, state : Str, state_meta : Try(Str, [Null]), in_loop : Bool }
+
+	## Convert a Quint ADR-015 `.itf.json` document into canonical sorted-key
+	## `Recording` JSONL bytes matching `src/trace_validate.zig`.
+	from_itf : Str -> Try(List(U8), Str)
+	from_itf = |text| Recording.from_itf(text)
+
+	## Parse an ADR-015 `#bigint` string (`^-?[0-9]+$`) into `I128` without
+	## floating-point conversion.
+	itf_bigint_i128 : Str -> Try(I128, [InvalidBigInt, OutOfRange])
+	itf_bigint_i128 = |text| Recording.parse_itf_bigint(text)
+
+	## Parse an ADR-015 `#bigint` string (`^[0-9]+$`) into `U64` without
+	## floating-point conversion.
+	itf_bigint_u64 : Str -> Try(U64, [InvalidBigInt, OutOfRange])
+	itf_bigint_u64 = |text| Recording.parse_itf_bigint_u64(text)
+
+	## Event pairing an action with the observed output produced by the SUT.
+	ObservedEvent(action, output) : { action : action, observed : output }
+
+	## Settings for [`observed_machine`](#Model.observed_machine).
+	ObservedStepConfig(state, action, output) : {
+		init : state,
+		enabled : state -> List(ObservedEvent(action, output)),
+		step : state, action -> state,
+		expected : state, action -> output,
+		equivalent : output, output -> Bool,
+		rules : List(Rule(state, action, Bool)),
+	}
+
+	## Build a two-sided checking machine without expanding the state type:
+	## every step checks `equivalent(expected(before, action), observed)`
+	## alongside the lifted `rules`.
+	observed_machine : ObservedStepConfig(state, action, output) -> Machine(state, ObservedEvent(action, output))
+	observed_machine = |cfg| {
+		step_fn = cfg.step
+		expected_fn = cfg.expected
+		equiv_fn = cfg.equivalent
+		obs_rule = Model.step_always(
+			"observed output matches model",
+			|{ before, event, after: _ }| equiv_fn(expected_fn(before, event.action), event.observed),
+		)
+		{
+			init: cfg.init,
+			enabled: cfg.enabled,
+			step: |state, ev| step_fn(state, ev.action),
+			rules: [obs_rule].concat(cfg.rules.map(lift_observed_rule)),
+		}
+	}
+
+	## Replay `events` against `machine` and summarize action label counts,
+	## reached/unreached goals, and whether the pass was vacuous (declared
+	## goals non-empty and none reached).
+	trace_coverage : Machine(state, event), List(event), (event -> Str) -> { actions : Dict(Str, U64), reached : List(Str), unreached : List(Str), vacuous_pass : Bool }
+	trace_coverage = |machine, events, label| {
+		rules = sorted(machine.rules)
+		var $state = machine.init
+		var $reached = reached(rules.goals, $state, [])
+		var $actions = Dict.empty()
+		for event in events {
+			name = label(event)
+			prev = $actions.get(name) ?? 0
+			$actions = $actions.insert(name, prev + 1)
+			step = { before: $state, event, after: (machine.step)($state, event) }
+			$reached = reached(rules.step_goals, step, reached(rules.goals, step.after, $reached))
+			$state = step.after
+		}
+		goals_in_order = waiting(rules.goals, rules.step_goals)
+		met = $reached
+		hit = goals_in_order.keep_if(|name| met.contains(name))
+		missed = goals_in_order.drop_if(|name| met.contains(name))
+		{
+			actions: $actions,
+			reached: hit,
+			unreached: missed,
+			vacuous_pass: !goals_in_order.is_empty() and hit.is_empty(),
+		}
+	}
+
+	## Whether a `TraceTarget` starts from `machine.init` or from row 1 of
+	## the recording via `sync_from_snapshot`.
+	SnapshotSync(state, row) := [FromInit, FromSnapshot(row -> Try(state, Str))]
+
+	## Settings for [`trace_target_from_snapshot`](#Model.trace_target_from_snapshot).
+	TraceSnapshotSpec(state, event, row) : {
+		name : Str,
+		machine : Machine(state, event),
+		needs : List((Str, List(Str))),
+		sync_from_snapshot : row -> Try(state, Str),
+		decode : { meta : Dict(Str, Str), rows : List(row) } -> Try(List(event), Str),
+		allows : state, event -> Try({}, Str),
+		finished : state -> Bool,
+		examples : List(Fuzz.Example(List(U8))),
+	}
+
+	## Build a trace target for rolling logs whose row 1 carries a state
+	## snapshot. Invariants hold relative to row 1; reachability from
+	## `machine.init` is not checked.
+	trace_target_from_snapshot : TraceSnapshotSpec(state, event, row) -> Target
+		where [row.Columns]
+	trace_target_from_snapshot = |spec| {
+		sync_fn = spec.sync_from_snapshot
+		trace_target({
+			name: spec.name,
+			machine: spec.machine,
+			needs: spec.needs,
+			decode: spec.decode,
+			allows: spec.allows,
+			finished: spec.finished,
+			examples: spec.examples,
+			snapshot_sync: FromSnapshot(sync_fn),
+		})
+	}
+
+	## Nominal wrapper pairing an SUT state with its lifted and reference
+	## views. Equality and hashing inspect only `ref` and `lifted`, so callers
+	## never rely on `sut.is_eq` or `sut.to_hash`.
+	RefState(sut, ref) := { sut : sut, lifted : ref, ref : ref }.{
+
+		## Compare two paired states by their `ref` and `lifted` projections,
+		## ignoring the raw `sut` value.
+		is_eq : RefState(sut, ref), RefState(sut, ref) -> Bool
+			where [ref.is_eq : ref, ref -> Bool]
+		is_eq = |RefState.(a), RefState.(b)| a.ref == b.ref and a.lifted == b.lifted
+
+		## Hash a paired state using only its `ref` and `lifted` projections.
+		to_hash : RefState(sut, ref), Hasher -> Hasher
+			where [ref.to_hash : ref, Hasher -> Hasher]
+		to_hash = |RefState.(s), hasher| s.lifted.to_hash(s.ref.to_hash(hasher))
+	}
+
+	## Settings for [`reference_machine`](#Model.reference_machine).
+	ReferenceMachineSpec(sut, ref, event, obs) : {
+		init_sut : sut,
+		init_reference : ref,
+		enabled : ref -> List(event),
+		step_sut : sut, event -> sut,
+		step_reference : ref, event -> ref,
+		lift : sut -> ref,
+		states_equivalent : ref, ref -> Bool,
+		observe_sut : sut, event -> obs,
+		observe_reference : ref, event -> obs,
+		obs_equivalent : obs, obs -> Bool,
+		rules : List(Rule(ref, event, Bool)),
+	}
+
+	## Build a differential model machine that never touches `sut.is_eq`.
+	## Prepends invariants asserting lifted SUT state equivalence and
+	## pre-step observed output equivalence.
+	reference_machine : ReferenceMachineSpec(sut, ref, event, obs) -> Machine(RefState(sut, ref), event)
+	reference_machine = |cfg| {
+		enabled_fn = cfg.enabled
+		step_sut = cfg.step_sut
+		step_ref = cfg.step_reference
+		lift_fn = cfg.lift
+		states_eq = cfg.states_equivalent
+		obs_sut = cfg.observe_sut
+		obs_ref = cfg.observe_reference
+		obs_eq = cfg.obs_equivalent
+		state_rule = Model.always(
+			"lifted SUT state matches reference",
+			|RefState.(s)| states_eq(s.lifted, s.ref),
+		)
+		obs_rule = Model.step_always(
+			"observed SUT output matches reference",
+			|{ before: RefState.(b), event, after: _ }| obs_eq(obs_sut(b.sut, event), obs_ref(b.ref, event)),
+		)
+		{
+			init: RefState.{ sut: cfg.init_sut, lifted: lift_fn(cfg.init_sut), ref: cfg.init_reference },
+			enabled: |RefState.(s)| enabled_fn(s.ref),
+			step: |RefState.(s), event| {
+				next_sut = step_sut(s.sut, event)
+				next_ref = step_ref(s.ref, event)
+				RefState.{ sut: next_sut, lifted: lift_fn(next_sut), ref: next_ref }
+			},
+			rules: [state_rule, obs_rule].concat(cfg.rules.map(lift_ref_rule)),
+		}
+	}
 
 	## One step from a generated state as a fuzz target:
 	## [`step_from`](#Model.step_from) on whatever `generator` makes. A state
@@ -1284,6 +1859,168 @@ Model := [].{
 		rules : List(Rule(state, event, Solve.Claim)),
 	}
 
+	## Configuration for [`auto_symbolic_machine`](#Model.auto_symbolic_machine).
+	AutoSymbolicMachine(state, event) : {
+		vars : Solve.Vars(state),
+		init : state,
+		actions : List(SymbolicAction(state, event)),
+		rules : List(Rule(state, event, Solve.Claim)),
+	}
+
+	## Build a [`SymbolicMachine`](#Model.SymbolicMachine) with `same`, `choose`,
+	## and `share` derived structurally from `vars`, [`Solve.derive_choose`](#Solve.derive_choose),
+	## and [`Solve.derive_share`](#Solve.derive_share).
+	auto_symbolic_machine : AutoSymbolicMachine(state, event) -> SymbolicMachine(state, event)
+		where [state.Solve.Symbolic, state.Solve.SymbolicDecode]
+	auto_symbolic_machine = |cfg| {
+		dom = Solve.domain(cfg.vars)
+		{
+			vars: cfg.vars,
+			init: cfg.init,
+			same: dom.equal,
+			choose: |c, a, b| match Solve.derive_choose(c, a, b) {
+				Ok(chosen) => chosen
+				Err(ShapeMismatch(msg)) => crash "Model.auto_symbolic_machine: choose failed (${msg})"
+			},
+			share: |s| match Solve.derive_share(s) {
+				Ok(shared) => shared
+				Err(ShapeMismatch(msg)) => crash "Model.auto_symbolic_machine: share failed (${msg})"
+			},
+			actions: cfg.actions,
+			rules: cfg.rules,
+		}
+	}
+
+	## Compile primed transition assignments (`<field>' = <expr>`) over
+	## fixed-shape record states and symbolic events. Rejects tag-union or
+	## variable-length list states, missing `'`, duplicate assignments, unknown
+	## state paths, and sort or width mismatches with `Err(InvalidRule(_))`.
+	symbolic_step : Solve.Vars(s), Solve.Vars(e), Str -> Try((s, e -> s), [InvalidRule(Str)])
+		where [s.Solve.Symbolic, s.Solve.SymbolicDecode, e.Solve.Symbolic]
+	symbolic_step = |state_vars, event_vars, src| {
+		state_schema = match Solve.schema_of(state_vars) {
+			Ok(sc) => sc
+			Err(err) => return Err(InvalidRule("state schema error: ${Str.inspect(err)}"))
+		}
+		if !SymbolicShape.is_fixed_shape(state_schema.tokens) {
+			return Err(InvalidRule("Model.symbolic_step only supports fixed-shape record states; use Solve.derive_choose for tag unions or lists"))
+		}
+		event_schema = match Solve.schema_of(event_vars) {
+			Ok(sc) => sc
+			Err(err) => return Err(InvalidRule("event schema error: ${Str.inspect(err)}"))
+		}
+		var $env = Dict.empty()
+		var $paths = []
+		for path in state_schema.paths {
+			match state_schema.fields.get(path) {
+				Ok(info) => {
+					$env = $env.insert(path, { leaf_slot: info.leaf_slot, sort: info.sort })
+					$paths = $paths.append(path)
+				}
+				Err(_) => {}
+			}
+		}
+		ev_offset = state_schema.leaf_count
+		if event_schema.leaf_count == 1 and event_schema.paths.is_empty() {
+			match SymbolicShape.single_leaf_sort(event_schema.tokens) {
+				Ok(sort) => {
+					$env = $env.insert("event", { leaf_slot: ev_offset, sort })
+					$paths = $paths.append("event")
+				}
+				Err(_) => {}
+			}
+		}
+		for epath in event_schema.paths {
+			match event_schema.fields.get(epath) {
+				Ok(einfo) => {
+					qualified = "event.${epath}"
+					entry = { leaf_slot: ev_offset + einfo.leaf_slot, sort: einfo.sort }
+					$env = $env.insert(qualified, entry)
+					$paths = $paths.append(qualified)
+					if !$env.contains(epath) {
+						$env = $env.insert(epath, entry)
+						$paths = $paths.append(epath)
+					}
+				}
+				Err(_) => {}
+			}
+		}
+		available_state = if state_schema.paths.is_empty() {
+			"(none)"
+		} else {
+			Str.join_with(state_schema.paths, ", ")
+		}
+		var $assigned = Set.empty()
+		var $updates = []
+		var $line_no = 0.U64
+		for raw_line in src.split_on("\n") {
+			$line_no = $line_no + 1
+			line = trim_ascii(raw_line)
+			if !line.is_empty() and !line.starts_with("#") {
+				{ before, after } = match line.split_first("=") {
+					Ok(parts) => parts
+					Err(_) => return Err(InvalidRule("line ${$line_no.to_str()}: expected \"<path>' = <expr>\""))
+				}
+				lhs = trim_ascii(before)
+				rhs = trim_ascii(after)
+				if !lhs.ends_with("'") {
+					return Err(InvalidRule("line ${$line_no.to_str()}: left-hand side '${lhs}' must end with '\''"))
+				}
+				lhs_bytes = lhs.to_utf8()
+				target_path = trim_ascii(Str.from_utf8_lossy(lhs_bytes.drop_last(1)))
+				target_info = match state_schema.fields.get(target_path) {
+					Ok(info) => info
+					Err(_) => return Err(InvalidRule("line ${$line_no.to_str()}: unknown state field '${target_path}' (available: ${available_state})"))
+				}
+				if $assigned.contains(target_path) {
+					return Err(InvalidRule("line ${$line_no.to_str()}: duplicate assignment to '${target_path}'"))
+				}
+				$assigned = $assigned.insert(target_path)
+				compiled_expr = match SolveDsl.compile_assign_with_schema(rhs, $env, $paths, target_info.sort) {
+					Ok(ast) => ast
+					Err(msg) => return Err(InvalidRule("line ${$line_no.to_str()} (${target_path}'): ${msg}"))
+				}
+				$updates = $updates.append({
+					path: target_path,
+					token_index: target_info.token_index,
+					sort: target_info.sort,
+					expr: compiled_expr,
+				})
+			}
+		}
+		Ok(
+			|s, e| {
+				s_toks = encode_sym(s)
+				e_toks = encode_sym(e)
+				s_leaves = match SymbolicShape.check_runtime_shape(state_schema.tokens, s_toks) {
+					Ok(ls) => ls
+					Err(msg) => crash "Model.symbolic_step: state shape mismatch (${msg})"
+				}
+				e_leaves = match SymbolicShape.check_runtime_shape(event_schema.tokens, e_toks) {
+					Ok(ls) => ls
+					Err(msg) => crash "Model.symbolic_step: event shape mismatch (${msg})"
+				}
+				leaves = s_leaves.concat(e_leaves)
+				var $patched = s_toks
+				for upd in $updates {
+					val_term = SolveDsl.eval_with_leaves(upd.expr, leaves)
+					tok = match upd.sort {
+						Word(_) => SymbolicShape.word(val_term)
+						Bit => SymbolicShape.bit(val_term)
+					}
+					$patched = match $patched.set(upd.token_index, tok) {
+						Ok(next) => next
+						Err(_) => crash "Model.symbolic_step: token index out of bounds for '${upd.path}'"
+					}
+				}
+				match SymbolicShape.decode_tokens($patched) {
+					Ok(next_state) => next_state
+					Err(ShapeMismatch(msg)) => crash "Model.symbolic_step: failed to decode updated state (${msg})"
+				}
+			},
+		)
+	}
+
 	## Problem returned when a symbolic machine or `Solve` query is invalid or unsolvable.
 	SymbolicProblem : SymbolicModel.Problem
 
@@ -1324,19 +2061,19 @@ Model := [].{
 		for rule in rules {
 			match rule {
 				Always(name, test) => {
-					$always = $always.append({ id: $id, name, test })
+					$always = $always.append({ id: $id, name, test: erased(test) })
 				}
 				Sometimes(name, test) => {
-					$goals = $goals.append({ id: $id, name, test })
+					$goals = $goals.append({ id: $id, name, test: erased(test) })
 				}
 				AtRest(name, test) => {
-					$rest = $rest.append({ id: $id, name, test })
+					$rest = $rest.append({ id: $id, name, test: erased(test) })
 				}
 				StepAlways(name, test) => {
-					$step_always = $step_always.append({ id: $id, name, test })
+					$step_always = $step_always.append({ id: $id, name, test: erased(test) })
 				}
 				StepSometimes(name, test) => {
-					$step_goals = $step_goals.append({ id: $id, name, test })
+					$step_goals = $step_goals.append({ id: $id, name, test: erased(test) })
 				}
 				AlwaysReachable(name, _) => {
 					$unsupported = $unsupported.append({ name, kind: "always_reachable" })
@@ -3499,6 +4236,21 @@ rule_names = |rules| {
 	$names
 }
 
+## A rule's test as the engines hold it: taken through a `Box`.
+##
+## This works around a fault in the Roc compiler's lambda-set specialization,
+## the default of `roc build`. A top-level list of closures that two
+## expressions each extend with the same number of closures of their own is
+## compiled once for both, and one of the two then calls the wrong closures.
+## Two machines in one suite that shared a top-level list of rules had one
+## machine's rules checked with another rule's test under the right rule's
+## name, so a compiled target passed a run that broke a rule, and `roc test`
+## did not. A closure that goes through a `Box` is held as a plain function
+## value from where it is made, which the fault does not reach. The suite
+## in `tests/targets/fixtures/modelSharedRules.roc` fails without this.
+erased : (subject -> truth) -> (subject -> truth)
+erased = |test| Box.unbox(Box.box(test))
+
 sorted : List(Model.Rule(state, event, Bool)) -> Sorted(state, event)
 sorted = |rules| {
 	var $always = []
@@ -3516,34 +4268,34 @@ sorted = |rules| {
 		name = names.get($id) ?? ""
 		match rule {
 			Always(_, test) => {
-				$always = $always.append({ id: $id, name, test })
+				$always = $always.append({ id: $id, name, test: erased(test) })
 			}
 			Sometimes(_, test) => {
-				$goals = $goals.append({ id: $id, name, test })
+				$goals = $goals.append({ id: $id, name, test: erased(test) })
 			}
 			AtRest(_, test) => {
-				$rest = $rest.append({ id: $id, name, test })
+				$rest = $rest.append({ id: $id, name, test: erased(test) })
 			}
 			AlwaysReachable(_, test) => {
-				$reachable = $reachable.append({ id: $id, name, test })
+				$reachable = $reachable.append({ id: $id, name, test: erased(test) })
 			}
 			Eventually(_, target) => {
-				$liveness = $liveness.append({ id: $id, name, kind: Eventually(target) })
+				$liveness = $liveness.append({ id: $id, name, kind: Eventually(erased(target)) })
 			}
 			LeadsTo(_, trigger, response) => {
-				$liveness = $liveness.append({ id: $id, name, kind: LeadsTo(trigger, response) })
+				$liveness = $liveness.append({ id: $id, name, kind: LeadsTo(erased(trigger), erased(response)) })
 			}
 			WeaklyFair(_, matches) => {
-				$weakly_fair = $weakly_fair.append({ id: $id, name, test: matches })
+				$weakly_fair = $weakly_fair.append({ id: $id, name, test: erased(matches) })
 			}
 			StronglyFair(_, matches) => {
-				$strongly_fair = $strongly_fair.append({ id: $id, name, test: matches })
+				$strongly_fair = $strongly_fair.append({ id: $id, name, test: erased(matches) })
 			}
 			StepAlways(_, test) => {
-				$step_always = $step_always.append({ id: $id, name, test })
+				$step_always = $step_always.append({ id: $id, name, test: erased(test) })
 			}
 			StepSometimes(_, test) => {
-				$step_goals = $step_goals.append({ id: $id, name, test })
+				$step_goals = $step_goals.append({ id: $id, name, test: erased(test) })
 			}
 		}
 		$id = $id + 1
@@ -4749,6 +5501,242 @@ drive = |machine, choices, choose| {
 	{ trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: Nothing }
 }
 
+## How a recording gets the header it lacks.
+header_advice : Str
+header_advice = "`TARGET validate` writes that when it saves a recording, from the `trace_integrity` view of the database it reads, so save the recording again with it"
+
+## A recording's verdict, with the events the machine was given and the
+## number of records the header counts, which a report quotes beside it.
+## This is all of [`check_recording`](#Model.check_recording), and a
+## `trace_target` reports what it returns, so the two cannot disagree.
+lift_observed_rule : Model.Rule(state, action, Bool) -> Model.Rule(state, Model.ObservedEvent(action, output), Bool)
+lift_observed_rule = |rule| match rule {
+	Always(name, fn) => Always(name, fn)
+	Sometimes(name, fn) => Sometimes(name, fn)
+	AtRest(name, fn) => AtRest(name, fn)
+	AlwaysReachable(name, fn) => AlwaysReachable(name, fn)
+	Eventually(name, fn) => Eventually(name, fn)
+	LeadsTo(name, p, q) => LeadsTo(name, p, q)
+	WeaklyFair(name, fn) => WeaklyFair(name, |ev| fn(ev.action))
+	StronglyFair(name, fn) => StronglyFair(name, |ev| fn(ev.action))
+	StepAlways(name, fn) => StepAlways(name, |{ before, event, after }| fn({ before, event: event.action, after }))
+	StepSometimes(name, fn) => StepSometimes(name, |{ before, event, after }| fn({ before, event: event.action, after }))
+}
+
+lift_ref_rule : Model.Rule(ref, event, Bool) -> Model.Rule(Model.RefState(sut, ref), event, Bool)
+lift_ref_rule = |rule| match rule {
+	Always(name, fn) => Always(name, |RefState.(s)| fn(s.ref))
+	Sometimes(name, fn) => Sometimes(name, |RefState.(s)| fn(s.ref))
+	AtRest(name, fn) => AtRest(name, |RefState.(s)| fn(s.ref))
+	AlwaysReachable(name, fn) => AlwaysReachable(name, |RefState.(s)| fn(s.ref))
+	Eventually(name, fn) => Eventually(name, |RefState.(s)| fn(s.ref))
+	LeadsTo(name, p, q) => LeadsTo(name, |RefState.(s)| p(s.ref), |RefState.(s)| q(s.ref))
+	WeaklyFair(name, fn) => WeaklyFair(name, fn)
+	StronglyFair(name, fn) => StronglyFair(name, fn)
+	StepAlways(name, fn) => StepAlways(name, |{ before: RefState.(b), event, after: RefState.(a) }| fn({ before: b.ref, event, after: a.ref }))
+	StepSometimes(name, fn) => StepSometimes(name, |{ before: RefState.(b), event, after: RefState.(a) }| fn({ before: b.ref, event, after: a.ref }))
+}
+
+recorded : Model.TraceTarget(state, event, row), List(U8) -> { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }
+	where [row.Model.Columns]
+recorded = |config, bytes| {
+	is_snapshot = match config.snapshot_sync {
+		FromInit => Bool.False
+		FromSnapshot(_) => Bool.True
+	}
+	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null), snapshot_mode: is_snapshot }
+	if bytes.is_empty() {
+		return unreadable("the recording does not state its integrity: the file is empty. ${header_advice}")
+	}
+	# `Recording` is the one place that knows how a recording is held as
+	# bytes. It reads lines of JSON for now, and says there why and what a
+	# sequence of CBOR items would carry better.
+	match Recording.stated(bytes) {
+		Err(NoHeader) => unreadable("the recording does not state its integrity: it does not begin with a recording's header. ${header_advice}")
+		Err(NoRowCount) => unreadable("the recording does not count its rows, so nothing says whether a row was removed from the file after it was saved. `TARGET validate` writes the count, so save the recording again with it")
+		Ok(stated) => {
+			match header_refusal(stated, config.needs) {
+				Err(verdict) => {
+					return { verdict, events: [], records: stated.records, snapshot_mode: is_snapshot }
+				}
+				Ok({}) => {}
+			}
+			match Recording.rows(bytes, stated.rows_at) {
+				Err(problem) => unreadable(problem)
+				Ok(rows) => {
+					held = rows.len()
+					if stated.rows != held {
+						return unreadable("the recording counts ${rows_of(stated.rows)} and holds ${held.to_str()}, so the file was cut or changed after it was saved")
+					}
+					if held == 0 {
+						return unreadable("the recording holds no rows, so the query selected nothing for the machine to check")
+					}
+					decode = config.decode
+					match config.snapshot_sync {
+						FromInit => match decode({ meta: stated.meta, rows }) {
+							Err(reason) => unreadable(reason)
+							Ok([]) => unreadable("`decode` made no events of ${rows_of(held)}, and a run with no events breaks no rule")
+							Ok(events) => {
+								verdict = Model.check_trace(config.machine, { allows: config.allows, finished: config.finished }, events)
+								{ verdict, events, records: stated.records, snapshot_mode: Bool.False }
+							}
+						}
+						FromSnapshot(sync_fn) => {
+							if held < 2 {
+								return unreadable("snapshot trace requires at least 2 rows (row 1 snapshot plus at least 1 event row)")
+							}
+							row0 = match rows.get(0) {
+								Ok(r) => r
+								Err(_) => return unreadable("snapshot trace is missing row 1")
+							}
+							start_state = match sync_fn(row0) {
+								Ok(s) => s
+								Err(msg) => return unreadable("snapshot sync failed: ${msg}")
+							}
+							match decode({ meta: stated.meta, rows: rows.drop_first(1) }) {
+								Err(reason) => unreadable(reason)
+								Ok([]) => unreadable("`decode` made no events from the rows after the snapshot, and a run with no events breaks no rule")
+								Ok(events) => {
+									verdict = Model.check_trace_from(config.machine, start_state, { allows: config.allows, finished: config.finished }, events)
+									{ verdict, events, records: stated.records, snapshot_mode: Bool.True }
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+## `1 row` or `N rows`.
+rows_of : U64 -> Str
+rows_of = |count| if (count == 1) "1 row" else "${count.to_str()} rows"
+
+## Why a recording with this header is not given to the machine: it is not
+## the whole run, or it was made at a setting the machine cannot use.
+header_refusal : Recording.Stated, List((Str, List(Str))) -> Try({}, Model.TraceVerdict(state, event))
+header_refusal = |stated, needs| {
+	if stated.version != 1 {
+		return Err(Unreadable("the recording's header has version ${stated.version.to_str()}, and this platform reads version 1"))
+	}
+	if stated.ended > 1 {
+		return Err(Unreadable("the recording's header gives ended as ${stated.ended.to_str()}, which is neither 0 nor 1"))
+	}
+	if stated.lost != 0 or stated.ended == 0 {
+		return Err(Incomplete({ lost: stated.lost, ended: stated.ended == 1 }))
+	}
+	for (key, accepted) in needs {
+		wanted = if (accepted.is_empty()) "this machine accepts no value of it" else "this machine needs ${any_of(accepted)}"
+		match stated.meta.get(key) {
+			Ok(found) => if !accepted.contains(found) {
+				return Err(Unreadable("the recording's ${key} is ${Str.inspect(found)}, and ${wanted}"))
+			}
+			Err(_) => {
+				return Err(Unreadable("the recording does not state its ${key}, and ${wanted}"))
+			}
+		}
+	}
+	Ok({})
+}
+
+## Values in quotes as a choice: `"a"`, `"a" or "b"`, `"a", "b" or "c"`.
+any_of : List(Str) -> Str
+any_of = |values| {
+	shown = values.map(|value| Str.inspect(value))
+	match shown {
+		[] => ""
+		[only] => only
+		[.. as first, last] => "${Str.join_with(first, ", ")} or ${last}"
+	}
+}
+
+## What a `trace_target` says of a recording that was not accepted, on one
+## line, the most telling part first, because the runner's reports quote
+## the line that a failure starts with. An incomplete recording is told by
+## what it lacks and an unreadable one by the reason. A rejection is the
+## verdict with the index of its event and the number of events decoded,
+## then the event and the states around it; the events before it are left
+## out, because a recording holds thousands.
+trace_rejection : Model.TraceVerdict(state, event), { events : U64, records : Try(U64, [Null]) } -> Str
+trace_rejection = |verdict, { events: count, records }| {
+	events = if (count == 1) "1 event" else "${count.to_str()} events"
+	match verdict {
+		Accepted(_) => "recording accepted: ${events}"
+		Violated({ rule, at, event, before, after }) => "recording rejected: Violated({ rule: ${Str.inspect(rule)}, at: ${at.to_str()} }) of ${events}; event ${at.to_str()}: ${Str.inspect(event)}; before: ${Str.inspect(before)}; after: ${Str.inspect(after)}"
+		ViolatedAtStart({ rule, state }) => "recording rejected: ViolatedAtStart({ rule: ${Str.inspect(rule)} }) before any of ${events}; state: ${Str.inspect(state)}"
+		Refused({ at, event, state, why }) => "recording rejected: Refused({ at: ${at.to_str()}, why: ${Str.inspect(why)} }) of ${events}; event ${at.to_str()}: ${Str.inspect(event)}; state: ${Str.inspect(state)}"
+		Unfinished({ state }) => "recording rejected: Unfinished after ${events}; state: ${Str.inspect(state)}"
+		Incomplete({ lost, ended }) => {
+			all = match records {
+				Ok(kept) => if (kept <= U64.highest - lost) "${lost.to_str()} of ${(kept + lost).to_str()} records" else "${lost.to_str()} records"
+				Err(Null) => if (lost == 1) "1 record" else "${lost.to_str()} records"
+			}
+			if lost == 0 {
+				"recording incomplete: the run did not end"
+			} else if ended {
+				"recording incomplete: lost ${all}"
+			} else {
+				"recording incomplete: lost ${all}, and the run did not end"
+			}
+		}
+		Unreadable(problem) => "recording unreadable: ${problem}"
+	}
+}
+
+## What a `trace_target` shows for a recording, which is not a file to read
+## in an editor: what it states of itself, its verdict on one line, every
+## row as it was saved beside its number, and every decoded event beside
+## its index, the `at` of a rejection. The line for an accepted recording
+## counts the goals it reached and names the others, so a run that reached
+## none says so.
+recording_listing : { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }, List(U8) -> Str
+recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
+	told = match verdict {
+		Accepted({ state: _, reached: met, unreached }) => {
+			all = met.len() + unreached.len()
+			if all == 0 {
+				"recording accepted: the machine has no goals"
+			} else if unreached.is_empty() {
+				"recording accepted: reached ${all.to_str()} of ${all.to_str()} goals"
+			} else {
+				count = if (met.is_empty()) "none" else met.len().to_str()
+				"recording accepted: reached ${count} of ${all.to_str()} goals; not reached: ${quoted(unreached)}"
+			}
+		}
+		refused => trace_rejection(refused, { events: events.len(), records })
+	}
+	saved = match Recording.stated(bytes) {
+		Err(_) => []
+		Ok(stated) => {
+			count = match stated.records {
+				Ok(number) => if (number == 1) "1 record" else "${number.to_str()} records"
+				Err(Null) => "an unknown number of records"
+			}
+			ending = if (stated.ended == 1) "the run ended" else "the run did not end"
+			settings = stated.meta.to_list().map(|(key, value)| "${key}: ${Str.inspect(value)}")
+			lines = Recording.listing(bytes, stated.rows_at)
+			["states: version ${stated.version.to_str()}, ${count}, ${stated.lost.to_str()} lost, ${ending}", "meta: ${Str.join_with(settings, ", ")}", rows_of(lines.len())].concat(lines)
+		}
+	}
+	shown = if (events.is_empty()) [] else [trace_listing(events)]
+	prefix = if (snapshot_mode) ["sync_mode: snapshot (verdict holds relative to row 1; reachability from init not checked)"] else []
+	Str.join_with(prefix.concat([told]).concat(saved).concat(shown), "\n")
+}
+
+## How many events a recording decodes to, then each event beside its index.
+trace_listing : List(event) -> Str
+trace_listing = |events| {
+	var $lines = List.with_capacity(events.len() + 1)
+	$lines = $lines.append(if (events.len() == 1) "1 event" else "${events.len().to_str()} events")
+	var $at = 0.U64
+	for event in events {
+		$lines = $lines.append("${$at.to_str()}: ${Str.inspect(event)}")
+		$at = $at + 1
+	}
+	Str.join_with($lines, "\n")
+}
+
 # ---------------------------------------------------------------------------
 # The toolbox checked against a machine small enough to work out by hand: a
 # counter that may go up to `top`, and a rule that says it stays below `limit`.
@@ -4815,6 +5803,44 @@ expect Model.check(lift, { depth: 10 }) == { verdict: Deadlock({ rule: "the lift
 expect Model.walk(lift, [0, 1, 0, 0, 1, 1]).verdict == Deadlock({ rule: "the lift never jams" })
 expect Model.walk(lift, [0, 1, 0]).verdict == Completed
 expect Model.step_from(lift, 2) == Stuck({ rule: "the lift never jams" })
+
+# A recorded run: `allows` is asked before each event and `finished` at the end.
+counted : { allows : U64, [Up, Down] -> Try({}, Str), finished : U64 -> Bool }
+counted = { allows: Model.allows_enabled(counter(9, 5)), finished: |n| n == 0 }
+
+expect Model.check_trace(counter(9, 5), counted, [Up, Up, Up, Down, Down, Down]) == Accepted({ state: 0, reached: ["reaches three"], unreached: [] })
+expect Model.check_trace(counter(9, 5), counted, [Up, Down]) == Accepted({ state: 0, reached: [], unreached: ["reaches three"] })
+expect Model.check_trace(counter(9, 5), counted, [Up, Up, Up, Up, Up, Up]) == Violated({ rule: "stays below the limit", at: 4, event: Up, before: 4, after: 5 })
+expect Model.check_trace(counter(9, 5), counted, [Up, Down, Down, Up]) == Refused({ at: 2, event: Down, state: 0, why: "not among the events enabled here" })
+expect Model.check_trace(counter(9, 5), counted, [Up, Up]) == Unfinished({ state: 2 })
+expect Model.check_trace(counter(9, 0), counted, [Up]) == ViolatedAtStart({ rule: "stays below the limit", state: 0 })
+expect Model.check_trace(counter(9, 5), counted, []).is_accepted()
+expect !Model.check_trace(counter(9, 5), counted, [Up]).is_accepted()
+
+# A rejection names its event by index and leaves the events before it out.
+expect trace_rejection(Model.check_trace(counter(9, 5), counted, [Up, Up, Up, Up, Up, Up]), { events: 6, records: Err(Null) }) == "recording rejected: Violated({ rule: \"stays below the limit\", at: 4 }) of 6 events; event 4: Up; before: 4; after: 5"
+expect trace_rejection(Model.check_trace(counter(9, 5), counted, [Up, Down, Down, Up]), { events: 4, records: Err(Null) }) == "recording rejected: Refused({ at: 2, why: \"not among the events enabled here\" }) of 4 events; event 2: Down; state: 0"
+expect trace_rejection(Model.check_trace(counter(9, 5), counted, [Up]), { events: 1, records: Err(Null) }) == "recording rejected: Unfinished after 1 event; state: 1"
+expect trace_rejection(Model.check_trace(counter(9, 0), counted, [Up]), { events: 1, records: Err(Null) }) == "recording rejected: ViolatedAtStart({ rule: \"stays below the limit\" }) before any of 1 event; state: 0"
+expect trace_listing([Up, Down]) == "2 events\n0: Up\n1: Down"
+expect trace_listing(counted_none) == "0 events"
+
+# A recording the machine was not given: what it lacks.
+partial : { lost : U64, ended : Bool } -> Model.TraceVerdict(U64, [Up, Down])
+partial = |found| Incomplete(found)
+
+expect trace_rejection(partial({ lost: 3, ended: Bool.True }), { events: 0, records: Ok(676) }) == "recording incomplete: lost 3 of 679 records"
+expect trace_rejection(partial({ lost: 1, ended: Bool.True }), { events: 0, records: Ok(13) }) == "recording incomplete: lost 1 of 14 records"
+expect trace_rejection(partial({ lost: 1, ended: Bool.True }), { events: 0, records: Err(Null) }) == "recording incomplete: lost 1 record"
+expect trace_rejection(partial({ lost: 2, ended: Bool.True }), { events: 0, records: Ok(U64.highest) }) == "recording incomplete: lost 2 records"
+expect trace_rejection(partial({ lost: 0, ended: Bool.False }), { events: 0, records: Ok(9) }) == "recording incomplete: the run did not end"
+expect trace_rejection(partial({ lost: 2, ended: Bool.False }), { events: 0, records: Ok(5) }) == "recording incomplete: lost 2 of 7 records, and the run did not end"
+expect any_of(["debug"]) == "\"debug\""
+expect any_of(["debug", "frames"]) == "\"debug\" or \"frames\""
+expect any_of(["full", "hashed", "none"]) == "\"full\", \"hashed\" or \"none\""
+
+counted_none : List([Up, Down])
+counted_none = []
 
 # Telemetry lasso step-purpose alignment (`cycle_start_step = stem.len() + 1`).
 expect step_trace_purpose("counterexample", Bool.False, 0, 0) == "counterexample"
@@ -5047,6 +6073,30 @@ walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
 
 no_probe_events : state -> List(event)
 no_probe_events = |_| []
+
+encode_sym : a -> List(SymbolicShape.Token) where [a.Solve.Symbolic]
+encode_sym = |value| {
+	Shape : a
+	enc = Shape.encoder_for(SymbolicShape.Format.Default)
+	match enc(value, []) {
+		Ok(toks) => toks
+	}
+}
+
+trim_ascii : Str -> Str
+trim_ascii = |s| {
+	bytes = s.to_utf8()
+	is_ws = |b| b == 32 or b == 9 or b == 13 or b == 10
+	var $start = 0.U64
+	var $end = bytes.len()
+	while $start < $end and is_ws(bytes.get($start) ?? 0) {
+		$start = $start + 1
+	}
+	while $end > $start and is_ws(bytes.get($end - 1) ?? 0) {
+		$end = $end - 1
+	}
+	Str.from_utf8_lossy(bytes.sublist({ start: $start, len: $end - $start }))
+}
 
 lower_machine : Model.SymbolicMachine(state, event) -> SymbolicModel.Machine(state, event)
 	where [state.Solve.Symbolic, event.Solve.Symbolic]

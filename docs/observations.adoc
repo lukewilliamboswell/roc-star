@@ -19,8 +19,9 @@ to lock in:
   named events within a single input (for example, "decode before check, check
   exactly once, and never hit the fallback") without brittle timestamps.
 * *Allocation measurements and assertions (`Star.measure!`,
-  `Star.expect_allocs_at_most!`, `Star.expect_no_leaks!`)* inspect exact heap
-  allocator behavior inside named regions of your property.
+  `Star.expect_allocs_at_most!`, `Star.expect_no_leaks!`,
+  `Star.check_no_leaks!`)* inspect exact heap allocator behavior inside named
+  regions of your property.
 * *Allocation baselines (`check`, `accept`)* turn each declared example's
   deterministic observations into a ratchet: CI fails if allocations rise above
   the accepted ceiling and highlights improvements when they drop.
@@ -31,7 +32,7 @@ with `Fuzz.target_with!`. A target created from a `Model` declares and marks
 its machine's goals automatically; see
 xref:modelling.adoc#read-goals-in-the-campaign-report[Read goals in the
 campaign report]. Goals, trace results, and allocation observations also appear
-in xref:performance.adoc#inspect-a-suite-report[suite reports].
+in xref:suite-and-telemetry.adoc#inspect-a-suite-report[suite reports].
 
 [#campaign-goals]
 == Declare campaign goals
@@ -189,7 +190,10 @@ target = Fuzz.target_with!({
 ----
 
 Replace `PLATFORM_URL` with the release's platform URL. Notice that `test!`
-enforces the length limit for mutated encoded seeds as well as generated lists.
+enforces the length limit for mutated encoded seeds as well as generated lists
+(you can also enforce decoded bounds and invariants before `test!` runs with
+`decode_limits` and `valid`; see
+xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately]).
 When you need to start and stop a measurement across multiple statements, use a
 manual window:
 
@@ -255,11 +259,26 @@ checks, or use the built-in helpers:
   falls below `limit`. Use it to verify copy-on-write on shared storage.
 * `Star.expect_no_leaks!(|| ...)` crashes if the callback leaves net live
   allocations behind after its return value is dropped.
+* `Star.check_no_leaks!(|| ...)` runs the callback, checks `live_alloc_count!`
+  before returning the value, and returns it. Use this when the body returns
+  scalars or `{}`; bodies that return heap-allocated values intended to be
+  freed before checking must use `Star.expect_no_leaks!`.
 
-Low-level process counters (`Star.alloc_count!`, `Star.live_alloc_count!`,
-`Star.realloc_count!`, `Star.dealloc_count!`, `Star.requested_bytes!`) are also
-available for tightly focused checks. Always assert on the *difference* between
-two reads, never on a raw process-wide total.
+Low-level process counters are also available for tightly focused checks:
+
+* `Star.counters!()` returns a `Star.Counters` record (`allocs`, `reallocs`,
+  `deallocs`, `live_allocs`, `requested_bytes`) in one call, where `allocs`
+  counts `roc_alloc` calls alone.
+* `Star.fresh_alloc_count!()` returns `allocs` (`roc_alloc` calls alone).
+* `Star.alloc_count!()` returns `allocs + reallocs`, so adding
+  `Star.alloc_count!() + Star.realloc_count!()` double-counts reallocations;
+  prefer `Star.fresh_alloc_count!()` or `Star.counters!()` when counting fresh
+  allocations separately from reallocations.
+* `Star.live_alloc_count!()`, `Star.realloc_count!()`, `Star.dealloc_count!()`,
+  and `Star.requested_bytes!()` expose individual counters.
+
+Always assert on the *difference* between two reads, never on a raw
+process-wide total.
 
 [#declare-logical-trace-rules]
 === Declare logical trace rules
@@ -283,7 +302,7 @@ Star.mark!("checked")
 
 Register rules before the region's first event (you can also register one rule
 at a time with `Star.before!`, `Star.count!`, and `Star.forbidden!`). Events in
-a region are direct `Star.mark!` calls and completed immediate-child
+a region are direct `Star.mark!` and `Star.event!` calls and completed immediate-child
 `Star.measure!` or `Star.start_measure!` regions; a grandchild completion
 belongs to its immediate parent.
 
@@ -297,6 +316,44 @@ capture truncation never turns an invalid trace into a passing one and never
 invalidates completed allocation statistics. Run
 `./my-target replay INPUT --detailed` to inspect ordered events, explicit gaps,
 and unfinished regions.
+
+[#events-with-values]
+== Record events with values
+
+`Star.mark!` records that something happened. `Star.event!` also records a
+value, so that a rule checked later can be about amounts, ids and results as
+well as order:
+
+[source,roc]
+----
+Star.event!("reserved", { transfer: id, account: from, amount: amount })
+----
+
+The value is any Roc value that can be encoded by its type: a record, a tag
+union, a list, a string or a number. Trace rules and goals treat the event as
+a `Star.mark!` of the same name.
+
+A suite records the events of each declared example and of each failing input
+in the `trace` table of its report. The row has `scope` `app`, `phase`
+`point`, the event's name, and the encoded value as its `payload`, with
+nothing wrapped around it. `worker_seq` is the event's number within its
+input, from 1, and `worker_ns` is its time since the input began; both are
+taken when the app makes the event. `trace_meta` names the encoding under
+`payload_encoding`. To check the values, read them back into the same Roc type
+in a trace target's `decode`; see
+xref:traces.adoc#check-recorded-runs[Check recorded runs against a model].
+`tests/trace/ledger.roc` and `tests/trace/TransferOrder.roc` show the whole
+check, with one rule about order and one about amounts.
+
+One input keeps its first 1,024 events and 262,144 bytes of values, and a
+value over 4,096 bytes is recorded as its length and SHA-256,
+`{"len":n,"hash":"..."}`. Later events still count for trace rules and goals.
+A `host` record named `app.gap` says how many were left out, so refuse a
+recording that has one before trusting a rule about a whole input. A
+campaign's generated inputs are not recorded.
+
+Name the field of a one-field record: `{ amount: amount }`. Roc 0.1.0 encodes
+the shorthand `{ amount }` as the bare value.
 
 [#allocation-ratchets]
 == Hold allocations under a baseline
@@ -382,3 +439,14 @@ The console prints each raised ceiling alongside any values it tightened.
 Commit the accepted baseline file after reviewing it. CI runs `check` or `run`
 and never accepts changes automatically. To inspect one input's named region
 statistics as JSON at any time, run `./my-target measure INPUT`.
+
+[#query-lowering-policy]
+== Query the active lowering policy
+
+Targets that vary expectations or branch by compiler backend or optimization
+mode can query `Star.lowering_policy!()` (`[LssSpeed, LssDev, BoxySpeed,
+BoxyDev]`). Because the host supplies the value at runtime from `--policy=MODE`
+or `ROC_STAR_POLICY` (defaulting to `LssSpeed`), matching on it avoids
+compile-time `unconditional condition` warnings. See
+xref:campaigns.adoc#command-reference[the command reference] for valid flag
+values and worker propagation.

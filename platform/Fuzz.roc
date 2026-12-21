@@ -1,23 +1,52 @@
 import Arbitrary
 import Binary
+import Health
 import Star
 import Target
+
+to_binary_limits : Fuzz.DecodeLimits -> Binary.Limits
+to_binary_limits = |limits| {
+	max_bytes: limits.max_bytes,
+	max_nodes: limits.max_nodes,
+	max_containers: limits.max_containers,
+	max_list_len: limits.max_list_len,
+	max_str_bytes: limits.max_str_bytes,
+}
+
+decode_input_with : Fuzz.Generator(a), Fuzz.DecodeLimits, (a -> Bool), List(U8) -> Try(a, Binary.DecodeError)
+	where [a.Fuzz.Parseable(errs)]
+decode_input_with = |generator, limits, valid, input| {
+	value = match Binary.form(input) {
+		Ok(Entropy(bytes)) => generator(Arbitrary.new(bytes)).value
+		Ok(Encoded) => Binary.decode_with(input, to_binary_limits(limits))?
+		Err(UnsupportedVersion(version)) => return Err(UnsupportedVersion(version))
+		Err(MalformedInput) => return Err(MalformedInput)
+	}
+	if valid(value) {
+		Ok(value)
+	} else {
+		Err(MalformedInput)
+	}
+}
 
 decode_input : Fuzz.Generator(a), List(U8) -> Try(a, Binary.DecodeError)
 	where [a.Fuzz.Parseable(errs)]
 decode_input = |generator, input|
-	match Binary.form(input) {
-		Ok(Entropy(bytes)) => Ok(generator(Arbitrary.new(bytes)).value)
-		Ok(Encoded) => Binary.decode(input)
-		Err(UnsupportedVersion(version)) => Err(UnsupportedVersion(version))
-		Err(MalformedInput) => Err(MalformedInput)
-	}
+	decode_input_with(generator, Fuzz.default_decode_limits, Fuzz.always_valid, input)
 
 # Sequence decoder ownership cleanup before the first scope effect. A pure
 # decoder's cursor drops may otherwise move past scope_start! into the region.
-prepare_input! : Fuzz.Generator(a), List(U8) => Try(a, Binary.DecodeError)
+prepare_input! : Fuzz.Generator(a), Fuzz.DecodeLimits, (a -> Bool), List(U8) => Try(a, Binary.DecodeError)
 	where [a.Fuzz.Parseable(errs)]
-prepare_input! = |generator, input| decode_input(generator, input)
+prepare_input! = |generator, limits, valid, input|
+	decode_input_with(generator, limits, valid, input)
+
+decode_error_status : Binary.DecodeError -> U8
+decode_error_status = |err| match err {
+	MalformedInput => 1
+	BudgetExceeded => 3
+	UnsupportedVersion(_) => 4
+}
 
 ## Define typed, deterministic inputs and the pure property that roc-star tests.
 ##
@@ -128,14 +157,62 @@ Fuzz := [].{
 	entropy : List(U8) -> List(U8)
 	entropy = |input| Binary.entropy(input)
 
+	## Resource limits enforced when decoding mutated `Encoded` corpus inputs.
+	##
+	## Defaults match the platform's standard binary decoder budgets (`1 MiB`
+	## raw bytes, `4,096` value nodes, `128` containers, `4,096` list/dict
+	## elements, and `1 MiB` string bytes). Tighter limits fail decoding with
+	## status `3` (`BudgetExceeded`) before allocating oversized containers.
+	DecodeLimits := {
+		max_bytes : U64 ?? 1048576,
+		max_nodes : U64 ?? 4096,
+		max_containers : U64 ?? 128,
+		max_list_len : U64 ?? 4096,
+		max_str_bytes : U64 ?? 1048576,
+	}
+
+	## Default binary decode resource limits matching `Binary.decode`.
+	default_decode_limits : DecodeLimits
+	default_decode_limits = DecodeLimits.{}
+
+	## Default input validator that accepts every generated or decoded value.
+	always_valid : a -> Bool
+	always_valid = |_| Bool.True
+
 	## Configuration for [`target`](#Fuzz.target).
-	TargetSpec(a) := { name : Str, examples : List(Example(a)), test : a -> Outcome, show : a -> Str, paired_target_name : Str ?? "" }
+	TargetSpec(a) := {
+		name : Str,
+		examples : List(Example(a)),
+		test : a -> Outcome,
+		show : a -> Str,
+		valid : a -> Bool ?? always_valid,
+		decode_limits : DecodeLimits ?? default_decode_limits,
+		paired_target_name : Str ?? "",
+	}
 
 	## Configuration for [`target_with`](#Fuzz.target_with).
-	TargetWithSpec(a) := { name : Str, examples : List(Example(a)), generator : Generator(a), test : a -> Outcome, show : a -> Str, paired_target_name : Str ?? "" }
+	TargetWithSpec(a) := {
+		name : Str,
+		examples : List(Example(a)),
+		generator : Generator(a),
+		test : a -> Outcome,
+		show : a -> Str,
+		valid : a -> Bool ?? always_valid,
+		decode_limits : DecodeLimits ?? default_decode_limits,
+		paired_target_name : Str ?? "",
+	}
 
 	## Configuration for [`target_with!`](#Fuzz.target_with!).
-	TargetWithEffectSpec(a) := { name : Str, examples : List(Example(a)), generator : Generator(a), test! : a => Outcome, show : a -> Str, paired_target_name : Str ?? "" }
+	TargetWithEffectSpec(a) := {
+		name : Str,
+		examples : List(Example(a)),
+		generator : Generator(a),
+		test! : a => Outcome,
+		show : a -> Str,
+		valid : a -> Bool ?? always_valid,
+		decode_limits : DecodeLimits ?? default_decode_limits,
+		paired_target_name : Str ?? "",
+	}
 
 	## Configuration for [`from_bytes!`](#Fuzz.from_bytes!).
 	FromBytesEffectSpec := { name : Str, examples : List(Example(List(U8))), test! : List(U8) => U8, paired_target_name : Str ?? "" }
@@ -168,6 +245,8 @@ Fuzz := [].{
 			generator,
 			test: config.test,
 			show: config.show,
+			valid: config.valid,
+			decode_limits: config.decode_limits,
 			paired_target_name: config.paired_target_name,
 		})
 	}
@@ -187,6 +266,8 @@ Fuzz := [].{
 			generator: config.generator,
 			test!: |value| property(value),
 			show: config.show,
+			valid: config.valid,
+			decode_limits: config.decode_limits,
 			paired_target_name: config.paired_target_name,
 		})
 	}
@@ -205,6 +286,8 @@ Fuzz := [].{
 		generator = config.generator
 		property! = config.test!
 		show_value = config.show
+		valid = config.valid
+		decode_limits = config.decode_limits
 		built = Target.new({
 			name: config.name,
 			example_count: || declared_examples.len(),
@@ -213,7 +296,7 @@ Fuzz := [].{
 				Ok(Saved(declared)) => declared
 				Err(_) => crash "Fuzz.target_with!: example index is outside the declared inventory"
 			},
-			run!: |input| match prepare_input!(generator, input) {
+			run!: |input| match prepare_input!(generator, decode_limits, valid, input) {
 				Ok(value) => {
 					measured = Star.measure!("$property", || property!(value))
 					match measured.value {
@@ -221,11 +304,9 @@ Fuzz := [].{
 						Reject => 2
 					}
 				}
-				Err(MalformedInput) => 1
-				Err(BudgetExceeded) => 3
-				Err(UnsupportedVersion(_)) => 4
+				Err(err) => decode_error_status(err)
 			},
-			show: |input| match decode_input(generator, input) {
+			show: |input| match decode_input_with(generator, decode_limits, valid, input) {
 				Ok(value) => show_value(value)
 				Err(_) => "<rejected: malformed input or decoding budget exceeded>"
 			},
@@ -264,6 +345,99 @@ Fuzz := [].{
 			generator: Fuzz.raw_bytes,
 			test: |input| if (property(input) == 0) Keep else Reject,
 			show: Str.inspect,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Configuration for [`differential_target`](#Fuzz.differential_target).
+	## Requires neither `sut_out.is_eq` nor `ref_out.is_eq`: comparison goes
+	## solely through `lift` and `equivalent`.
+	DifferentialSpec(input, sut_out, ref_out) := {
+		name : Str,
+		examples : List(Example(input)),
+		generator : Generator(input),
+		sut : input -> sut_out,
+		reference : input -> ref_out,
+		lift : sut_out -> ref_out,
+		equivalent : ref_out, ref_out -> Bool,
+		show : input -> Str,
+		valid : input -> Bool ?? always_valid,
+		decode_limits : DecodeLimits ?? default_decode_limits,
+		paired_target_name : Str ?? "",
+	}
+
+	## Effectful sibling of [`DifferentialSpec`](#Fuzz.DifferentialSpec).
+	DifferentialEffectSpec(input, sut_out, ref_out) := {
+		name : Str,
+		examples : List(Example(input)),
+		generator : Generator(input),
+		sut! : input => sut_out,
+		reference! : input => ref_out,
+		lift : sut_out -> ref_out,
+		equivalent : ref_out, ref_out -> Bool,
+		show : input -> Str,
+		valid : input -> Bool ?? always_valid,
+		decode_limits : DecodeLimits ?? default_decode_limits,
+		paired_target_name : Str ?? "",
+	}
+
+	## Differential fuzz target comparing `lift(sut(x))` against `reference(x)`
+	## via `equivalent`, with no `sut_out.is_eq` constraint. On mismatch, logs
+	## a structured `Health.breadcrumb!` and crashes with both rendered values.
+	differential_target : DifferentialSpec(input, sut_out, ref_out) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	differential_target = |config| {
+		sut = config.sut
+		reference = config.reference
+		Fuzz.differential_target!({
+			name: config.name,
+			examples: config.examples,
+			generator: config.generator,
+			sut!: |x| sut(x),
+			reference!: |x| reference(x),
+			lift: config.lift,
+			equivalent: config.equivalent,
+			show: config.show,
+			valid: config.valid,
+			decode_limits: config.decode_limits,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Effectful sibling of [`differential_target`](#Fuzz.differential_target).
+	differential_target! : DifferentialEffectSpec(input, sut_out, ref_out) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	differential_target! = |config| {
+		sut! = config.sut!
+		reference! = config.reference!
+		lift = config.lift
+		equivalent = config.equivalent
+		show_input = config.show
+		Fuzz.target_with!({
+			name: config.name,
+			examples: config.examples,
+			generator: config.generator,
+			test!: |x| {
+				lifted = lift(sut!(x))
+				expected = reference!(x)
+				if !equivalent(lifted, expected) {
+					sut_text = Str.inspect(lifted)
+					ref_text = Str.inspect(expected)
+					Health.breadcrumb!(
+						"differential_mismatch",
+						[
+							{ key: "input", value: show_input(x) },
+							{ key: "sut", value: sut_text },
+							{ key: "reference", value: ref_text },
+						],
+					)
+					crash "differential mismatch: sut=${sut_text}, reference=${ref_text}"
+				}
+				Keep
+			},
+			show: show_input,
+			valid: config.valid,
+			decode_limits: config.decode_limits,
 			paired_target_name: config.paired_target_name,
 		})
 	}
@@ -782,4 +956,111 @@ expect {
 		paired_target_name: "base",
 	})
 	mt.kind() == FuzzMutants and mt.mutant_count() == 1 and mt.mutant_name(0) == "baseline" and mt.mutant_name(1) == "m1" and mt.mutant_seconds() == 3 and mt.paired_target() == "base" and mt.mutant_target(1).name() == "off-by-one"
+}
+
+## DecodeLimits defaults match Binary.decode and allow partial field overrides.
+expect {
+	d = Fuzz.default_decode_limits
+	custom = Fuzz.DecodeLimits.{ max_list_len: 8, max_str_bytes: 16 }
+	d.max_bytes == 1048576
+		and d.max_nodes == 4096
+		and d.max_containers == 128
+		and d.max_list_len == 4096
+		and d.max_str_bytes == 1048576
+		and custom.max_bytes == 1048576
+		and custom.max_list_len == 8
+		and custom.max_str_bytes == 16
+		and Fuzz.always_valid(42.U64)
+}
+
+BoundedTargetInput := { items : List(U8), label : Str }.{
+	parser_for : _
+	encoder_for : _
+	is_eq : _
+
+	generator_for = |_| {
+		{ items: Fuzz.list(Fuzz.u8, 2), label: Fuzz.str }.Fuzz
+	}
+}
+
+## valid rejects mutated Encoded and invalid Entropy inputs as MalformedInput (status 1)
+## before test! or Star.measure!, and show reports them as rejected.
+expect {
+	valid_fn = |n| n >= 2 and n <= 10
+	t = Fuzz.target_with!({
+		name: "guarded-invariant",
+		examples: [],
+		generator: Fuzz.u8,
+		valid: valid_fn,
+		test!: |_| crash "test! must not run when valid returns False",
+		show: Str.inspect,
+	})
+	bad_encoded = Fuzz.encode(99.U8)
+	bad_entropy = [0]
+	good_encoded = Fuzz.encode(5.U8)
+	decode_bad_encoded = decode_input_with(Fuzz.u8, Fuzz.default_decode_limits, valid_fn, bad_encoded)
+	decode_bad_entropy = decode_input_with(Fuzz.u8, Fuzz.default_decode_limits, valid_fn, bad_entropy)
+	decode_good_encoded = decode_input_with(Fuzz.u8, Fuzz.default_decode_limits, valid_fn, good_encoded)
+	decode_bad_encoded == Err(MalformedInput)
+		and decode_bad_entropy == Err(MalformedInput)
+		and decode_good_encoded == Ok(5)
+		and decode_error_status(MalformedInput) == 1
+		and t.show(bad_encoded) == "<rejected: malformed input or decoding budget exceeded>"
+		and t.show(bad_entropy) == "<rejected: malformed input or decoding budget exceeded>"
+		and t.show(good_encoded) == "5"
+}
+
+## decode_limits rejects oversized Encoded lists and strings as BudgetExceeded (status 3)
+## across target, target_with, and show.
+expect {
+	list_limits = Fuzz.DecodeLimits.{ max_list_len: 2 }
+	str_limits = Fuzz.DecodeLimits.{ max_str_bytes: 3 }
+	bounded_limits = Fuzz.DecodeLimits.{ max_list_len: 2, max_str_bytes: 3 }
+	valid_bounded : BoundedTargetInput -> Bool
+	valid_bounded = |v| v.items.len() <= 2
+	nominal_target = Fuzz.target({
+		name: "bounded-nominal",
+		examples: [],
+		valid: valid_bounded,
+		decode_limits: bounded_limits,
+		test: |_| Fuzz.keep,
+		show: Str.inspect,
+	})
+	list_target = Fuzz.target_with({
+		name: "bounded-list",
+		examples: [],
+		generator: Fuzz.list(Fuzz.u8, 2),
+		decode_limits: list_limits,
+		test: |_| Fuzz.keep,
+		show: Str.inspect,
+	})
+	str_target = Fuzz.target_with({
+		name: "bounded-str",
+		examples: [],
+		generator: Fuzz.str,
+		decode_limits: str_limits,
+		test: |_| Fuzz.keep,
+		show: Str.inspect,
+	})
+	over_list = Fuzz.encode([1.U8, 2, 3])
+	over_str = Fuzz.encode("abcd")
+	over_nominal = Fuzz.encode(BoundedTargetInput.{ items: [1, 2, 3], label: "ok" })
+	ok_nominal = Fuzz.encode(BoundedTargetInput.{ items: [1, 2], label: "ok" })
+	decode_over_list : Try(List(U8), _)
+	decode_over_list = decode_input_with(Fuzz.list(Fuzz.u8, 2), list_limits, Fuzz.always_valid, over_list)
+	decode_over_str : Try(Str, _)
+	decode_over_str = decode_input_with(Fuzz.str, str_limits, Fuzz.always_valid, over_str)
+	decode_over_nominal : Try(BoundedTargetInput, _)
+	decode_over_nominal = decode_input_with(BoundedTargetInput.generator_for(Default), bounded_limits, Fuzz.always_valid, over_nominal)
+	decode_over_list == Err(BudgetExceeded)
+		and decode_over_str == Err(BudgetExceeded)
+		and decode_over_nominal == Err(BudgetExceeded)
+		and decode_error_status(BudgetExceeded) == 3
+		and decode_error_status(UnsupportedVersion(2)) == 4
+		and list_target.show(over_list) == "<rejected: malformed input or decoding budget exceeded>"
+		and str_target.show(over_str) == "<rejected: malformed input or decoding budget exceeded>"
+		and nominal_target.show(over_nominal) == "<rejected: malformed input or decoding budget exceeded>"
+		and list_target.show(Fuzz.encode([1.U8, 2])) == "[1, 2]"
+		and str_target.show(Fuzz.encode("abc")) == "\"abc\""
+		and nominal_target.show(ok_nominal) != "<rejected: malformed input or decoding budget exceeded>"
 }

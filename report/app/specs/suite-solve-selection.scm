@@ -6,6 +6,6 @@
     (expect-text (test-id "solve-verdict") "missing · None")
     (expect-visible (text "Requested, unverified"))
     (click (text "Solver effort"))
-    (expect-visible (text "DRUP certificate"))
+    (expect-visible (text "Proof certificate"))
     (expect-visible (text "Requested, unverified"))
   ))

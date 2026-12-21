@@ -12,6 +12,7 @@ SuiteView := [].{
 		"model_explore" => "State machine"
 		"model_mutants" => "Model mutants"
 		"fuzz" => "Fuzz"
+		"trace_replay" => "Trace"
 		"fuzz_mutants" => "Fuzz mutants"
 		"bench_workload" => "Benchmark"
 		"bench_scenario" => "Benchmark scenario"
@@ -19,17 +20,46 @@ SuiteView := [].{
 		_ => kind
 	}
 
+	effective_kind : Decode.Slice, Decode.Row -> Str
+	effective_kind = |data, row| {
+		tid = Decode.text(row, "target_id")
+		is_trace = Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == tid and Decode.text(n, "code") == "trace_target")
+		if is_trace { "trace_replay" } else { Decode.text(row, "kind") }
+	}
+
 	status : Str -> Str
 	status = |code| match code {
 		"pending" => "○ Waiting"
 		"running" => "▷ Running"
-		"verified" => "✓ Verified"
+		"verified" => "✓ Passed"
 		"passed_bounded" => "◐ Passed within bounds"
 		"improved" => "↑ Improved"
 		"inconclusive" => "◇ Inconclusive"
-		"finding" => "! Finding"
+		"finding" => "! Issue found"
 		"error" => "× Error"
 		_ => if code.is_empty() { "Unknown status" } else { code }
+	}
+
+	status_for : Decode.Slice, Decode.Row -> Str
+	status_for = |data, row| {
+		code = Decode.text(row, "status")
+		trust_code = Decode.text(row, "trust_level")
+		kind = SuiteView.effective_kind(data, row)
+		if code == "verified" and trust_code == "caveat" {
+			assurance = Decode.assurance_for(data, Decode.text(row, "target_id"))
+			examples_only = kind == "fuzz" and Decode.uint(assurance, "fuzz_attempted") == 0 and Decode.uint(assurance, "fuzz_examples_total") > 0
+			if examples_only { "◐ Examples only" } else { "◐ Passed with caveats" }
+		} else if code == "verified" and trust_code != "degraded" {
+			match kind {
+				"solve" => "✓ Proved"
+				"trace_replay" => "✓ Replayed"
+				"bench_workload" | "bench_scenario" | "profile" => "✓ Recorded"
+				"model_explore" => "✓ Checked"
+				_ => "✓ Passed"
+			}
+		} else {
+			SuiteView.status(code)
+		}
 	}
 
 	trust : Str -> Str
@@ -166,10 +196,15 @@ SuiteView := [].{
 	timeline : List(Decode.Row), Str -> Str
 	timeline = |entries, token| {
 		started = entries.keep_if(|row| !Decode.text(row, "started_ms").is_empty() or (Decode.number(row, "duration_ms") ?? 0) > 0)
-		if started.is_empty() { return "" }
+		if started.len() < 2 { return "" }
+		raw_starts = started.fold([], |acc, row| match Decode.number(row, "started_ms") { Ok(s) => acc.append(s), Err(_) => acc })
+		origin = raw_starts.fold(raw_starts.first() ?? 0.F64, |lo, s| lo.min(s))
 		laid = started.fold({ cursor: 0.F64, items: [] }, |acc, row| {
 			dur = (Decode.number(row, "duration_ms") ?? 0).max(1)
-			start = Decode.number(row, "started_ms") ?? acc.cursor
+			start = match Decode.number(row, "started_ms") {
+				Ok(s) => (s - origin).max(0)
+				Err(_) => acc.cursor
+			}
 			{ cursor: (start + dur).max(acc.cursor), items: acc.items.append({ row, start, dur }) }
 		})
 		extent = laid.cursor.max(1)
@@ -194,7 +229,7 @@ SuiteView := [].{
 		}), " · ")
 	}
 
-	filters = [("", "All"), ("solve", "Proofs"), ("model", "State machines"), ("fuzz", "Fuzz"), ("bench", "Benchmarks"), ("profile", "Profiles")]
+	filters = [("", "All"), ("solve", "Proofs"), ("model", "State machines"), ("fuzz", "Fuzz"), ("trace_replay", "Traces"), ("bench", "Benchmarks"), ("profile", "Profiles")]
 
 	group : Decode.Row -> Str
 	group = |row| {
@@ -255,8 +290,8 @@ SuiteView := [].{
 		if times.is_empty() { "" } else { "${SuiteView.duration(ms)} of checks" }
 	}
 
-	badge : Signal(ctx, Decode.Row) -> Elem(ctx)
-	badge = |row| Html.span_s(row.map(|r| SuiteView.status(Decode.text(r, "status"))), [
+	badge : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
+	badge = |data, row| Html.span_s(data.map2(row, SuiteView.status_for), [
 		Engine.class_s(row.map(|r| "suite-badge ${SuiteView.tone(r)}")),
 	])
 
@@ -273,10 +308,13 @@ SuiteView := [].{
 
 	check_summary : Decode.Slice, Decode.Row -> Str
 	check_summary = |data, record| {
+		tid = Decode.text(record, "target_id")
+		kind = SuiteView.effective_kind(data, record)
+		caveat_note = Decode.rows(data, "notes").find_first(|n| Decode.text(n, "target_id") == tid and !["", "info"].contains(Decode.text(n, "severity"))).map_ok(|n| Decode.text(n, "message")) ?? ""
 		summary = SuiteView.description(record)
 		status_ = Decode.text(record, "status")
 		if ["finding", "error", "inconclusive"].contains(status_) {
-			repair = Decode.rows(data, "repairs").find_first(|r| Decode.text(r, "target_id") == Decode.text(record, "target_id")) ?? []
+			repair = Decode.rows(data, "repairs").find_first(|r| Decode.text(r, "target_id") == tid) ?? []
 			mode = Decode.text(repair, "failure_mode")
 			if !mode.is_empty() and mode != status_ {
 				cause = if mode == "roc_crash" { "Roc crash" } else { mode.replace_each("_", " ") }
@@ -284,39 +322,80 @@ SuiteView := [].{
 			}
 		}
 		if !summary.is_empty() {
-			return summary
+			return if !caveat_note.is_empty() and !summary.contains(caveat_note) { "${summary} · ${caveat_note}" } else { summary }
 		}
-		assurance = Decode.assurance_for(data, Decode.text(record, "target_id"))
-		evidence = Decode.text(assurance, "evidence_summary")
-		if !evidence.is_empty() and evidence != status_ {
+		assurance = Decode.assurance_for(data, tid)
+		raw_evidence = Decode.text(assurance, "evidence_summary")
+		if !raw_evidence.is_empty() and raw_evidence != status_ {
+			cleaned = raw_evidence
+				.replace_each("DRUP certified", "proof checked")
+				.replace_each("vacuity witnessed", "preconditions reachable")
+				.replace_each("Exhausted (", "All states checked (")
 			# The stored summary rounds to whole percent. The chart shows
 			# low but nonzero usage using the individual conflict counts.
-			if Decode.text(record, "kind") == "solve" and evidence.ends_with(" · 0% budget") {
-				return evidence.drop_suffix(" · 0% budget")
+			no_zero_budget = if kind == "solve" and cleaned.ends_with(" · 0% budget") {
+				cleaned.drop_suffix(" · 0% budget")
+			} else {
+				cleaned
 			}
-			return evidence
+			return if !caveat_note.is_empty() and !no_zero_budget.contains(caveat_note) { "${no_zero_budget} · ${caveat_note}" } else { no_zero_budget }
 		}
-		if Decode.text(record, "kind").starts_with("bench") {
+		if kind == "profile" {
+			pts = Decode.rows(data, "profile_points").keep_if(|r| Decode.text(r, "target_id") == tid)
+			if !pts.is_empty() {
+				times = pts.fold([], |acc, r| match Decode.number(r, "ns_median") { Ok(ns) => acc.append(ns), Err(_) => acc })
+				count_txt = "${Fmt.plural(pts.len(), "input", "inputs")} profiled"
+				return match (times.first(), times.fold(Err(Missing), |lo, n| match lo { Ok(a) => Ok(a.min(n)), Err(_) => Ok(n) }), times.fold(Err(Missing), |hi, n| match hi { Ok(a) => Ok(a.max(n)), Err(_) => Ok(n) })) {
+					(Ok(_), Ok(lo), Ok(hi)) => if lo == hi { "${count_txt} · ${Fmt.unit(lo, "ns")}" } else { "${count_txt} · ${Fmt.unit(lo, "ns")}–${Fmt.unit(hi, "ns")}" }
+					_ => count_txt
+				}
+			}
+		}
+		if kind.starts_with("bench") {
 			validity = Decode.slice("{\"validity\":[${Decode.text(record, "validity_json")}]}") ?? []
 			quality = Decode.first(validity, "validity")
-			if ["1", "true"].contains(Decode.text(quality, "machine_busy")) {
-				return "Noisy wall-clock timings"
-			}
-			drift = Decode.number(quality, "sentinel_drift") ?? 0
-			if drift.abs() > 0.05 {
-				return "Repeat timing shifted by ${Fmt.share(drift.abs())}"
-			}
 			series = SuiteView.card_points(data, record)
 			metric = Decode.text(Decode.first(data, "run_meta"), "headline_metric")
-			match (series.first(), series.last()) {
+			base_bench = match (series.first(), series.last()) {
 				(Ok(first), Ok(last)) => {
-					format = |value| if metric == "ns" { Fmt.unit(value, "ns") } else { "${Fmt.compact(value)} instructions" }
-					return if series.len() == 1 { format(first) } else { "${format(first)} → ${format(last)}" }
+					format = |value| if metric == "ns" { Fmt.unit(value, "ns") } else { "${Fmt.compact(value)} insns" }
+					if series.len() == 1 { format(first) } else { "${format(first)} → ${format(last)}" }
 				}
-				_ => {}
+				_ => ""
+			}
+			worst_growth = Decode.rows(data, "bench_growth").keep_if(|r| Decode.text(r, "target_id") == tid).fold([], |best, r| {
+				exp = Decode.number(r, "exponent") ?? -1.0
+				best_exp = Decode.number(best, "exponent") ?? -1.0
+				over = Decode.text(r, "max_growth_over") == "1"
+				best_over = Decode.text(best, "max_growth_over") == "1"
+				if best.is_empty() or (over and !best_over) or (over == best_over and exp > best_exp) { r } else { best }
+			})
+			growth_txt = match Decode.number(worst_growth, "exponent") {
+				Ok(exp) => if exp >= 1.35 or Decode.text(worst_growth, "max_growth_over") == "1" {
+					"${Fmt.metric_label(Decode.text(worst_growth, "metric"))} n^${Fmt.fixed(exp, 2)} (${Decode.text(worst_growth, "class")})"
+				} else {
+					""
+				}
+				Err(_) => ""
+			}
+			warn_txt = if ["1", "true"].contains(Decode.text(quality, "machine_busy")) {
+				"Noisy wall-clock timings"
+			} else {
+				drift = Decode.number(quality, "sentinel_drift") ?? 0
+				if drift.abs() > 0.05 { "Repeat timing shifted by ${Fmt.share(drift.abs())}" } else { "" }
+			}
+			parts = [base_bench, growth_txt, warn_txt, caveat_note].drop_if(Str.is_empty)
+			if !parts.is_empty() {
+				return Str.join_with(parts, " · ")
 			}
 		}
-		if ["caveat", "degraded"].contains(Decode.text(record, "trust_level")) { SuiteView.trust(Decode.text(record, "trust_level")) } else { "" }
+		if !caveat_note.is_empty() {
+			caveat_note
+		} else if ["caveat", "degraded"].contains(Decode.text(record, "trust_level")) {
+			SuiteView.trust(Decode.text(record, "trust_level"))
+		} else {
+			""
+		}
 	}
 
 	Chip : { label : Str, tone : Str }
@@ -358,7 +437,7 @@ SuiteView := [].{
 				[]
 			},
 			if Decode.uint(assurance, "vacuity_incomplete_claims") > 0 or Decode.uint(assurance, "capped") > 0 {
-				[{ label: "Vacuity incomplete", tone: "warn" }]
+				[{ label: "Preconditions incomplete", tone: "warn" }]
 			} else {
 				[]
 			},
@@ -379,8 +458,8 @@ SuiteView := [].{
 			} else {
 				[]
 			},
-			if vac_ignored > 0 { [{ label: "Vacuity ignored", tone: "warn" }] } else { [] },
-			if max_budget >= 75.0 { [{ label: "Budget >=75%", tone: "warn" }] } else { [] },
+			if vac_ignored > 0 { [{ label: "Preconditions ignored", tone: "warn" }] } else { [] },
+			if max_budget >= 75.0 { [{ label: "Budget ≥75%", tone: "warn" }] } else { [] },
 			if extent == "Bounded" { [{ label: "Bounded", tone: "warn" }] } else { [] },
 			if dedup == "Fingerprint128" { [{ label: "Fingerprint128", tone: "warn" }] } else { [] },
 			if dead_events > 0 { [{ label: "Dead events", tone: "warn" }] } else { [] },
@@ -388,8 +467,8 @@ SuiteView := [].{
 			if (match mut_score { Ok(pct) => pct < 100.0, Err(_) => False }) { [{ label: "Mutants <100%", tone: "warn" }] } else { [] },
 		].fold([], |acc, xs| acc.concat(xs))
 		positive = [
-			if certifiable > 0 and certified >= certifiable { [{ label: "DRUP", tone: "ok" }] } else { [] },
-			if extent == "Exhausted" { [{ label: "Exhausted", tone: "ok" }] } else { [] },
+			if certifiable > 0 and certified >= certifiable { [{ label: "Proof checked", tone: "ok" }] } else { [] },
+			if extent == "Exhausted" { [{ label: "All states checked", tone: "ok" }] } else { [] },
 			if !paired_fuzz_id.is_empty() and ["verified", "improved", "passed_bounded"].contains(paired_fuzz_status) { [{ label: "Paired fuzz passed", tone: "ok" }] } else { [] },
 			if (match mut_score { Ok(pct) => pct >= 100.0, Err(_) => False }) { [{ label: "Mutants 100%", tone: "ok" }] } else { [] },
 		].fold([], |acc, xs| acc.concat(xs))
@@ -416,13 +495,13 @@ SuiteView := [].{
 		Engine.element("a", [Engine.attr_s("href", href), Engine.class_s(item.map(|r| "suite-target ${SuiteView.tone(r)}")), Engine.test_id("suite-target")], [
 			Html.div("suite-target-identity", [
 				Html.span_s(item.map(|row| Decode.text(row, "name")), [Engine.class("suite-target-name")]),
-				Html.span_s(item.map(|row| {
-					kind = SuiteView.kind_name(Decode.text(row, "kind"))
+				Html.span_s(data.map2(item, |doc, row| {
+					kind = SuiteView.kind_name(SuiteView.effective_kind(doc, row))
 					module_ = Decode.text(row, "module_hint")
 					if module_.is_empty() { kind } else { "${kind} · ${module_}" }
 				}), [Engine.class("suite-kind")]),
 			]),
-			SuiteView.badge(item),
+			SuiteView.badge(data, item),
 			Engine.element("span", [Engine.class("suite-summary")], [
 				Engine.when(summary_text.map(|txt| !txt.is_empty()), || Html.span_s(summary_text, []), || Engine.text("")),
 				Engine.when(
@@ -449,8 +528,8 @@ SuiteView := [].{
 		])
 	}
 
-	matrix : Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
-	matrix = |inventory, token| {
+	matrix : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
+	matrix = |data, inventory, token| {
 		modules = inventory.map(|rows| {
 			named = rows.fold([], |seen, row| {
 				name = Decode.text(row, "module_hint")
@@ -459,11 +538,26 @@ SuiteView := [].{
 			has_unassigned = rows.any(|r| Decode.text(r, "module_hint").is_empty())
 			if has_unassigned and !named.is_empty() { named.append("") } else { named }
 		})
-		columns = SuiteView.filters.drop_first(1)
+		debug_off = data.map(|d| Decode.text(Decode.first(d, "run_meta"), "debug_info") == "0")
+		columns = SuiteView.filters.drop_first(1).keep_if(|(kind, _)| kind != "trace_replay")
 		Html.div("suite-panel", [
 			Html.h2("What each module is checked with", ""),
-			Html.p("Blank cells show where a module has no check of that kind yet. Click any result to open it.", "muted"),
-			Engine.when(modules.map(|names| names.is_empty()), || Html.p("This run has no recorded module associations.", "muted"), || {
+			Engine.when(
+				modules.map(|names| !names.is_empty()),
+				|| Html.p("Blank cells show where a module has no check of that kind yet. Click any result to open it.", "muted"),
+				|| Engine.text(""),
+			),
+			Engine.when(
+				modules.map(|names| names.is_empty()),
+				|| Html.p_s(
+					debug_off.map(|off| if off {
+						"No Roc module names were captured because debug symbols were off. Rebuild with --debug to map checks to modules."
+					} else {
+						"This run has no recorded module associations."
+					}),
+					[Engine.class("muted")],
+				),
+				|| {
 				Html.div("suite-table-wrap", [
 					Engine.element("table", [Engine.class("suite-table")], [
 						Engine.element("thead", [], [Engine.element("tr", [], [Engine.element("th", [], [Engine.text("Module")])].concat(columns.map(|(_, label)| Engine.element("th", [], [Engine.text(label)]))))]),
@@ -507,10 +601,20 @@ SuiteView := [].{
 		_ => kind.replace_each("_", " ")
 	}
 
-	resolve_link : List(Decode.Row), Str, Str -> { name : Str, href : Str }
-	resolve_link = |rows, tid, key| match rows.find_first(|t| Decode.text(t, "target_id") == tid) {
-		Ok(t) => { name: Decode.text(t, "name"), href: SuiteView.target_href(t, key) }
+	resolve_link : Decode.Slice, List(Decode.Row), Str, Str -> { name : Str, href : Str }
+	resolve_link = |data, rows, tid, key| match rows.find_first(|t| Decode.text(t, "target_id") == tid) {
+		Ok(t) => {
+			kind = SuiteView.kind_name(SuiteView.effective_kind(data, t))
+			{ name: "${Decode.text(t, "name")} (${kind})", href: SuiteView.target_href(t, key) }
+		}
 		Err(_) => { name: tid, href: "" }
+	}
+
+	link_note : Str -> Str
+	link_note = |note| if note == "1 witness" {
+		"1 shared input"
+	} else {
+		note.replace_each(" witnesses", " shared inputs")
 	}
 
 	link_cell : Signal(ctx, { name : Str, href : Str }) -> Elem(ctx)
@@ -541,13 +645,13 @@ SuiteView := [].{
 					Engine.element("tbody", [], [
 						Engine.each(links.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "link_id"))), |entry| {
 							row = entry.field(|r| r)
-							from_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "from_target_id"), x.key))
-							to_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "to_target_id"), x.key))
+							from_info = { doc: data.lift_row(), row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.doc, x.rows, Decode.text(x.row, "from_target_id"), x.key))
+							to_info = { doc: data.lift_row(), row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.doc, x.rows, Decode.text(x.row, "to_target_id"), x.key))
 							Engine.element("tr", [], [
 								Engine.element("td", [], [SuiteView.link_cell(from_info)]),
 								Engine.element("td", [], [SuiteView.link_cell(to_info)]),
 								Engine.element("td", [], [Engine.text_s(row.map(|r| SuiteView.link_label(Decode.text(r, "link_kind"))))]),
-								Engine.element("td", [], [Engine.text_s(row.map(|r| Decode.text(r, "note")))]),
+								Engine.element("td", [], [Engine.text_s(row.map(|r| SuiteView.link_note(Decode.text(r, "note"))))]),
 							])
 						}),
 					]),
@@ -561,11 +665,11 @@ SuiteView := [].{
 	fold_case : Str -> Str
 	fold_case = |s| Str.from_utf8_lossy(s.to_utf8().map(|b| if b >= 'A' and b <= 'Z' { b + 32 } else { b }))
 
-	visible : List(Decode.Row), Str, Str, Str -> List(Decode.Row)
-	visible = |rows, kind, outcome, query| {
+	visible : Decode.Slice, List(Decode.Row), Str, Str, Str -> List(Decode.Row)
+	visible = |data, rows, kind, outcome, query| {
 		needle = SuiteView.fold_case(query.trim())
 		rows.keep_if(|r|
-			Decode.text(r, "kind").starts_with(kind)
+			(kind.is_empty() or SuiteView.effective_kind(data, r).starts_with(kind))
 				and (outcome == "All outcomes" or SuiteView.group(r) == outcome)
 				and (needle.is_empty()
 					or SuiteView.fold_case(Decode.text(r, "name")).contains(needle)
@@ -578,11 +682,33 @@ SuiteView := [].{
 	initial : SuiteView.Panel
 	initial = { tab: "checks", filter: "", outcome: "All outcomes", query: "" }
 
-	overview : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, SuiteView.Panel), Str -> Elem(ctx)
-	overview = |data, token, panel, shortcut| {
+	overview_tab : Route.Page -> Str
+	overview_tab = |page| match page {
+		Modules => "coverage"
+		Sql => "sql"
+		_ => "checks"
+	}
+
+	overview_tab_link : Route.Page, Str, Signal(ctx, Str), Signal(ctx, Str), Str, (Route.Location -> List(Engine.Write(st))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	overview_tab_link = |page, id, active_tab, token, label, go| {
+		href = token.map(|tok| Route.link(page, tok))
+		Engine.element("a", [
+			Engine.attr_s("href", href),
+			Engine.attr_s("aria-pressed", active_tab.map(|t| if t == id { "true" } else { "false" })),
+			Engine.class_s(active_tab.map(|t| if t == id { "tab active" } else { "tab" })),
+			Engine.on_click(Engine.handle_by(href, |url, click| if click.ctrl or click.meta or click.shift or click.alt { [] } else { go(Route.parse(url)) })),
+		], [Engine.text(label)])
+	}
+
+	overview : Signal(ctx, Decode.Slice), Signal(ctx, Route.Location), Engine.State(ctx, SuiteView.Panel), Str, (Route.Location -> List(Engine.Write(st))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	overview = |data, location, panel, shortcut, go| {
 		inventory = data.map(|d| Decode.rows(d, "targets"))
+		token = location.map(|loc| loc.token)
+		active_tab = location.map(|loc| SuiteView.overview_tab(loc.page))
 		state = panel.signal()
-		shown = inventory.map2(state, |rows, s| SuiteView.visible(rows, s.filter, s.outcome, s.query))
+		shown = { data, inventory, state }.Engine.Signal.map(|v| SuiteView.visible(v.data, v.inventory, v.state.filter, v.state.outcome, v.state.query))
 		Html.div("suite-hub", [
 			Html.div("suite-run-heading", [
 				Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(inventory.map(SuiteView.headline))]),
@@ -591,41 +717,49 @@ SuiteView := [].{
 			Html.p_s(inventory.map(SuiteView.counts), [Engine.class("suite-takeaway")]),
 			Html.unsafe_html("div", [Engine.class("suite-timeline")], inventory.map2(token, SuiteView.timeline)),
 			Html.div("tabs suite-lens-tabs", [
-				Html.button("Checks", [Engine.attr_s("aria-pressed", state.map(|s| if s.tab == "checks" { "true" } else { "false" })), Engine.class_s(state.map(|s| if s.tab == "checks" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "checks" })),
-				Html.button("Coverage by module", [Engine.attr_s("aria-pressed", state.map(|s| if s.tab == "coverage" { "true" } else { "false" })), Engine.class_s(state.map(|s| if s.tab == "coverage" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "coverage" })),
-				Html.button("Query data (SQL)", [Engine.attr_s("aria-pressed", state.map(|s| if s.tab == "sql" { "true" } else { "false" })), Engine.class_s(state.map(|s| if s.tab == "sql" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "sql" })),
+				SuiteView.overview_tab_link(Suite, "checks", active_tab, token, "Checks", go),
+				SuiteView.overview_tab_link(Modules, "coverage", active_tab, token, "Checks by module", go),
+				SuiteView.overview_tab_link(Sql, "sql", active_tab, token, "Query data (SQL)", go),
 			]),
-			Engine.switch(state.map(|s| s.tab), ["checks", "coverage", "sql"], |tab| if tab == "sql" {
+			Engine.switch(active_tab, ["checks", "coverage", "sql"], |tab| if tab == "sql" {
 				SqlView.view(token, shortcut)
 			} else if tab == "coverage" {
-				SuiteView.matrix(inventory, token)
+				SuiteView.matrix(data, inventory, token)
 			} else {
 				Html.div("suite-checks", [
-					Html.div("suite-check-tools", [
-						Html.div("suite-filters", SuiteView.filters.map(|(kind, label)| Html.button(label, [
-							Engine.class_s(state.map(|s| if s.filter == kind { "active" } else { "" })),
-							Engine.attr_s("aria-pressed", state.map(|s| if s.filter == kind { "true" } else { "false" })),
-						], panel.update(|s| { ..s, filter: kind })))),
-						Html.select(
-							Engine.const("Filter by outcome"), state.map(|s| s.outcome),
-							Engine.const(Engine.Rows.distinct(SuiteView.outcomes.prepend("All outcomes"), |v| v)),
-							{ key: |v| v, label: |v| v },
-							[Engine.class("suite-outcome"), Engine.test_id("suite-outcome")],
-							panel.set_value(|s, event| match event {
-								Chose(outcome) => { ..s, outcome }
-								NotOffered => s
-							}),
-						),
-						Html.text_input(Engine.const("Search checks by name or module"), "search", state.map(|s| s.query), [
-							Engine.class("suite-search"), Engine.test_id("suite-search"), Engine.attr("placeholder", "Search name or module"),
-						], panel.set_value(|s, query| { ..s, query })),
-						Html.span_s(shown.map2(inventory, |rows, all| "${rows.len().to_str()} of ${all.len().to_str()}"), [
-							Engine.class("suite-match-count"), Engine.test_id("suite-match-count"), Engine.attr("role", "status"),
+					Engine.when(
+						inventory.map(|all| all.len() > 2),
+						|| Html.div("suite-check-tools", [
+							Html.div("suite-filters", SuiteView.filters.map(|(kind, label)| Engine.when(
+								data.map2(inventory, |d, all| kind.is_empty() or all.any(|r| SuiteView.effective_kind(d, r).starts_with(kind))),
+								|| Html.button(label, [
+									Engine.class_s(state.map(|s| if s.filter == kind { "active" } else { "" })),
+									Engine.attr_s("aria-pressed", state.map(|s| if s.filter == kind { "true" } else { "false" })),
+								], panel.update(|s| { ..s, filter: kind })),
+								|| Engine.text(""),
+							))),
+							Html.select(
+								Engine.const("Filter by outcome"), state.map(|s| s.outcome),
+								Engine.const(Engine.Rows.distinct(SuiteView.outcomes.prepend("All outcomes"), |v| v)),
+								{ key: |v| v, label: |v| v },
+								[Engine.class("suite-outcome"), Engine.test_id("suite-outcome")],
+								panel.set_value(|s, event| match event {
+									Chose(outcome) => { ..s, outcome }
+									NotOffered => s
+								}),
+							),
+							Html.text_input(Engine.const("Search checks by name or module"), "search", state.map(|s| s.query), [
+								Engine.class("suite-search"), Engine.test_id("suite-search"), Engine.attr("placeholder", "Search name or module"),
+							], panel.set_value(|s, query| { ..s, query })),
+							Html.span_s(shown.map2(inventory, |rows, all| "${rows.len().to_str()} of ${all.len().to_str()}"), [
+								Engine.class("suite-match-count"), Engine.test_id("suite-match-count"), Engine.attr("role", "status"),
+							]),
+							Engine.when(state.map(|s| s != SuiteView.initial), || Html.button("Reset filters", [
+								Engine.class("suite-reset"), Engine.test_id("suite-reset"),
+							], panel.update(|_| SuiteView.initial)), || Engine.text("")),
 						]),
-						Engine.when(state.map(|s| s != SuiteView.initial), || Html.button("Reset filters", [
-							Engine.class("suite-reset"), Engine.test_id("suite-reset"),
-						], panel.update(|_| SuiteView.initial)), || Engine.text("")),
-					]),
+						|| Engine.text(""),
+					),
 					Engine.when(shown.map2(inventory, |rows, all| rows.is_empty() and !all.is_empty()), || Html.p("No checks match these filters.", "muted"), || Engine.text("")),
 					Html.div("", SuiteView.outcomes.map(|label| {
 						rows = shown.map(|all| all.keep_if(|row| SuiteView.group(row) == label))

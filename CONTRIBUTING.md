@@ -19,3 +19,6 @@ checks and build the manual and API reference with the same tools as CI.
 blueprint run check
 blueprint run docs
 ```
+
+Windows needs Git for Windows in place of Nix, and `check` does not complete
+there yet: the development chapter says which tasks do.

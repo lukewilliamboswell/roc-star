@@ -1,48 +1,36 @@
 [#model-a-component-and-check-it]
 = Model a stateful component
 
-Stateful code (a queue, a cache, an index, a protocol handler, or a workflow)
-breaks in ways single-call tests rarely expose. Every operation can look fine
-on its own and still corrupt internal state after a particular sequence of calls,
-such as pushing twice and popping, or removing a missing key from a non-empty
-index.
-
-Slice the pure stateful component out of your application and describe it once
-as a `Model.Machine`. That single definition drives four complementary checks:
+Stateful code (a queue, cache, index, protocol handler, or workflow) fails
+across call sequences that single-call tests rarely hit. Describe the pure
+component once as a `Model.Machine`, validate the abstract rules in a small
+world first, then run the same machine against compiled code and check rule
+strength with seeded defects.
 
 .Four checks driven by one `Model.Machine`
 [mermaid]
 ....
 flowchart LR
     Machine["Model.Machine: init, enabled, step, rules"]
-    Machine --> Search["Exhaustive search (small world): Model.check / Model.explore"]
+    Machine --> Search["Abstract search (small world): Model.check / Model.explore"]
     Machine --> Suite["Suite report (traces and diffs): Model.explore_exact_target / explore_target"]
     Machine --> Fuzz["Long paths and full-width inputs: Model.walk_target / apply_target"]
-    Machine --> Mutants["Specification strength: Model.check_mutants / mutants_target"]
+    Machine --> Mutants["Rule strength: Model.check_mutants / mutants_target"]
 ....
 
-In practice, models grow in small steps as you learn the domain:
+Grow the model alongside the code: start with `Model.check` or `Model.explore`
+under `roc test`, add `sometimes` and `step_sometimes` goals so passing runs
+prove key states were visited, put the search in a `Star.suite` beside a fuzz
+target, scale up with `Model.walk_target` and `Model.apply_target`, and score
+the rules with `Model.check_mutants` or `Model.mutants_target`.
 
-. Start with a tiny configuration under `roc test` (`Model.check` or
-  `Model.explore`) to visit every reachable state.
-. Add `sometimes` and `step_sometimes` goals so passing confirms the model
-  reached the cases you care about.
-. Save the search in a `Star.suite` beside a fuzz target to inspect traces,
-  frontier depth, and state diffs in one SQLite report.
-. Scale beyond the small world with `Model.walk_target` (longer paths) and
-  `Model.apply_target` (full-width inputs such as 64-bit keys).
-. Test the rules themselves with seeded defects using `Model.check_mutants` or
-  `Model.mutants_target`.
-
-Two runnable examples accompany this chapter. `examples/queueModel.roc` builds
-a complete model in under 60 lines. `examples/indexModel/` models a compressed
-binary radix tree copied unedited from another project, and supplies the
-measurements below. Both are standard Roc applications: `roc test` runs their
-searches and `roc build --fuzz` builds their fuzz targets.
+Two runnable examples accompany this chapter: `examples/queue/main.roc`
+(with `Queue.roc` and `QueueModel.roc`) and `examples/indexModel/` (a
+compressed binary radix tree).
 
 [source,sh]
 ----
-roc test examples/queueModel.roc
+roc test examples/queue/main.roc
 roc build --fuzz examples/indexModel/main.roc --output=index
 ./index run .roc-star/corpus --time=60
 ----
@@ -70,26 +58,31 @@ model*: store a dead-simple reference structure (such as a plain `List`) right
 next to the real component inside `State`, apply every event to both, and check
 that they always agree. Before writing the real implementation, you can model
 only the abstract reference to check your design rules; once the implementation
-exists, place it beside the reference in `State`.
+exists, place it beside the reference in `State`. When the component's own
+state does not implement `is_eq` or `to_hash`, build the machine with
+`Model.reference_machine`, which wraps each state in `Model.RefState` and
+compares and hashes only `ref` and `lifted` (never touching `sut.is_eq`).
 
-Here is the model from `examples/queueModel.roc`, which checks a two-list
-functional queue against a single `List(U8)`:
+Here is the model from `examples/queue/QueueModel.roc`, which checks a two-list
+functional queue (`examples/queue/Queue.roc`) against a single `List(U8)`:
 
 [source,roc]
 ----
-State : { queue : Queue, items : List(U8) }
+State : { queue : Queue.T, items : List(U8) }
 
-machine : Model.Machine(State, [Push(U8), Pop])
+Event : [Push(U8), Pop]
+
+machine : Model.Machine(State, Event)
 machine = {
-    init: { queue: { front: [], back: [] }, items: [] },
+    init: { queue: Queue.empty, items: [] },
     enabled: |state| if (state.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
     step: |state, event| match event {
-        Push(item) => { queue: push(state.queue, item), items: state.items.append(item) }
-        Pop => { queue: pop(state.queue).1, items: state.items.drop_first(1) }
+        Push(item) => { queue: Queue.push(state.queue, item), items: state.items.append(item) }
+        Pop => { queue: Queue.pop(state.queue).1, items: state.items.drop_first(1) }
     },
     rules: [
-        Model.step_always("a pop returns the oldest item", |{ before, event, after: _ }| event != Pop or pop(before.queue).0 == before.items.first().map_err(|_| Empty)),
-        Model.always("the queue holds its items in order", |state| state.queue.front.concat(turned(state.queue.back)) == state.items),
+        Model.step_always("a pop returns the oldest item", |{ before, event, after: _ }| event != Pop or Queue.pop(before.queue).0 == before.items.first().map_err(|_| Empty)),
+        Model.always("the queue holds its items in order", |state| state.queue.front.concat(Queue.turned(state.queue.back)) == state.items),
         Model.sometimes("the queue holds three items", |state| state.items.len() == 3),
         Model.step_sometimes("a pop turns the back list round", |{ before, event, after: _ }| event == Pop and before.queue.front.is_empty() and !before.queue.back.is_empty()),
         Model.step_sometimes("a pop finds the queue empty", |{ before, event, after: _ }| event == Pop and before.items.is_empty()),
@@ -183,8 +176,8 @@ is unreachable in this model. With `Bounded` or `Conditional`, it may still be r
 xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Deep states, liveness, and symbolic models].
 |===
 
-Break `pop` in `examples/queueModel.roc` so it forgets to reverse `back`, and
-the same `expect` immediately reports:
+Break `pop` in `examples/queue/Queue.roc` so it forgets to reverse `back`, and
+the same `expect` in `examples/queue/main.roc` immediately reports:
 
 [source,text]
 ----
@@ -230,7 +223,9 @@ search = |subject| Model.explore(subject, {
 Explicit search requires state equality (`is_eq`), including when the state
 has no hash. The default `key_mode: CheckIdentity` retains a representative for
 each exact key and reports `KeyCollision` on an unequal revisit. Equality must
-compare everything read by the machine and its rules.
+compare everything read by the machine and its rules. If a concrete SUT state
+lacks `is_eq`, wrap it with `Model.reference_machine` so `Model.RefState`
+compares and hashes only `ref` and `lifted`.
 
 `verify: EveryStep` checks state invariants after each transition, even on
 revisits. `NewStates` checks once per new key. Neither setting explores beyond
@@ -255,6 +250,15 @@ The model search reaches that case in two steps (`[Insert(0, 10), Remove(1)]`).
 `SeededIndex.roc` injects a one-line bug into that exact branch; the module's
 unit tests still pass, while `Model.explore` catches it immediately with that
 two-event trace.
+
+To inspect action counts, reached and unreached goals, and whether a trace
+produced a vacuous pass (declared goals present with none reached), call
+`Model.trace_coverage(machine, events, label)`. For two-sided checks that pair
+each action with an observed output without expanding the state type, use
+`Model.observed_machine`. To validate recorded traces starting from a snapshot
+state instead of `machine.init`, see `Model.check_trace_from` and
+`Model.trace_target_from_snapshot` in
+xref:traces.adoc#check-recorded-runs[Check recorded runs against a model].
 
 == Save searches in a suite report
 
@@ -297,13 +301,14 @@ event kinds that stayed disabled throughout the search. Setting
 `paired_target_name` links the exhaustive search and its companion fuzz target
 together in the suite view.
 
-Build the executable, run the model targets into SQLite, and open the report:
+A `Model.trace_target` can be a member of the same suite. The suite checks its
+declared recordings and reports the result as a fuzz member with the note
+`trace_target`. It runs no campaign and no profile for that member, because a
+recording is the member's only input.
 
-[source,sh]
-----
-./queue-suite suite --only=model --db=model.sqlite
-./queue-suite serve model.sqlite
-----
+Run `./queue-suite suite --only=model --db=model.sqlite` and inspect the
+evidence with `serve` or `v_model_diagnostics`; see
+xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
 
 Only `Unreached` with extent `Exhausted` establishes impossibility in this model.
 Prefer unique names for rules. If rules share a name, explicit runs append
@@ -366,7 +371,9 @@ bit-32 bug.
 
 `examples` are purposeful seeds checked on every run and loaded into the
 starting corpus. Use `Model.walk_example` to turn a trace (such as a goal
-witness from `Model.explore`) into a seed for `walk_target`, and paste any
+witness from `Model.explore`) into a seed for `walk_target`, or
+`Model.seed_examples(machine, report, goal_names)` to build lazy `Fuzz.Example`
+seeds directly from named goal witnesses in an exploration `Report`. Paste any
 `Fuzz.saved` declaration printed by `TARGET retain` directly into the
 `examples` list of any `Model` target.
 
