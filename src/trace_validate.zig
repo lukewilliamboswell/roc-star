@@ -841,12 +841,12 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 }
 
 const usage =
-    \\usage: TARGET validate DATABASE.sqlite [DATABASE.sqlite...] --query-file=FILE.sql [OPTION...]
-    \\  --query-file=FILE   the file holding the one SELECT that returns a recording's rows, in order
-    \\  --query=SQL         the same statement on the command line, in place of --query-file
-    \\  --integrity-file=FILE  for a database without trace_integrity: the file holding one SELECT
-    \\                      that returns one row with the columns lost and ended, and optionally records
-    \\  --integrity=SQL     the same statement on the command line, in place of --integrity-file
+    \\usage: TARGET validate SOURCE [SOURCE...] [OPTION...]
+    \\  --format=auto|sqlite|itf  source format (default: auto; *.itf.json selects itf)
+    \\  --query-file=FILE   SQLite only: the file holding the one SELECT returning rows in order
+    \\  --query=SQL         SQLite only: the same statement on the command line
+    \\  --integrity-file=FILE  SQLite only: SELECT returning lost, ended, and optionally records
+    \\  --integrity=SQL     SQLite only: the same statement on the command line
     \\  --timeout=SECONDS   deadline for the target on each recording (default: 10)
     \\  --query-timeout=SECONDS  deadline for reading each database (default: 60)
     \\  --report-dir=DIR    absent or empty directory for the saved recordings, run.log and report.json
@@ -857,8 +857,12 @@ const usage =
     \\  --agent             print one compact Markdown report on stdout
 ;
 
+pub const SourceFormat = enum { auto, sqlite, itf };
+
 const Options = struct {
     sources: []const [:0]const u8 = &.{},
+    format: SourceFormat = .auto,
+    resolved_format: SourceFormat = .sqlite,
     query_file: ?[]const u8 = null,
     query: ?[]const u8 = null,
     integrity_file: ?[]const u8 = null,
@@ -885,7 +889,17 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) Options {
     var options = Options{};
     for (2..argc) |index| {
         const arg = std.mem.span(argv[index]);
-        if (valueAfter(arg, "--query-file=")) |value| {
+        if (valueAfter(arg, "--format=")) |value| {
+            if (std.mem.eql(u8, value, "auto")) {
+                options.format = .auto;
+            } else if (std.mem.eql(u8, value, "sqlite")) {
+                options.format = .sqlite;
+            } else if (std.mem.eql(u8, value, "itf")) {
+                options.format = .itf;
+            } else {
+                fail("invalid --format={s}; expected auto, sqlite, or itf", .{value});
+            }
+        } else if (valueAfter(arg, "--query-file=")) |value| {
             if (options.query_file != null or value.len == 0) fail("give one --query-file=FILE", .{});
             options.query_file = value;
         } else if (valueAfter(arg, "--query=")) |value| {
@@ -917,11 +931,31 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) Options {
             sources.append(allocator, arg) catch fail("out of memory", .{});
         }
     }
-    if (sources.items.len == 0) fail("no database given\n{s}", .{usage});
+    if (sources.items.len == 0) fail("no source file given\n{s}", .{usage});
     options.sources = sources.items;
-    if (options.query_file == null and options.query == null) fail("no query given\n{s}", .{usage});
-    if (options.query_file != null and options.query != null) fail("give the query once: with --query-file=FILE or with --query=SQL", .{});
-    if (options.integrity_file != null and options.integrity != null) fail("give the integrity query once: with --integrity-file=FILE or with --integrity=SQL", .{});
+    var has_itf = false;
+    var has_sqlite = false;
+    for (sources.items) |path| {
+        if (std.mem.endsWith(u8, path, ".itf.json")) {
+            has_itf = true;
+        } else {
+            has_sqlite = true;
+        }
+    }
+    if (options.format == .auto) {
+        if (has_itf and has_sqlite) fail("cannot mix .itf.json trace files and SQLite databases in one invocation", .{});
+        options.resolved_format = if (has_itf) .itf else .sqlite;
+    } else {
+        options.resolved_format = options.format;
+    }
+    const has_sql_flags = options.query_file != null or options.query != null or options.integrity_file != null or options.integrity != null;
+    if (options.resolved_format == .itf) {
+        if (has_sql_flags) fail("SQL flags (--query, --query-file, --integrity, --integrity-file) cannot be used in ITF mode", .{});
+    } else {
+        if (options.query_file == null and options.query == null) fail("no query given\n{s}", .{usage});
+        if (options.query_file != null and options.query != null) fail("give the query once: with --query-file=FILE or with --query=SQL", .{});
+        if (options.integrity_file != null and options.integrity != null) fail("give the integrity query once: with --integrity-file=FILE or with --integrity=SQL", .{});
+    }
     return options;
 }
 
@@ -1257,6 +1291,8 @@ const Source = struct {
     split_by_trace_column: bool = false,
     integrity: ?Integrity = null,
     meta: []const MetaEntry = &.{},
+    source_sha256: ?[]const u8 = null,
+    itf_loop: ?u64 = null,
     /// Its recordings among those of the run.
     first: usize = 0,
     count: usize = 0,
@@ -1311,6 +1347,428 @@ fn explain(allocator: Allocator, err: ExtractError, problem: *const Problem, dat
         error.InvalidQuery => std.fmt.allocPrint(allocator, "the query was refused while it ran: {s}; it may only read the database, and a PRAGMA cannot be read as a table", .{database.message()}),
         else => std.fmt.allocPrint(allocator, "the query failed: {s} ({s})", .{ database.message(), @errorName(err) }),
     }) catch "out of memory";
+}
+
+// ---------------------------------------------------------------------------
+// Quint ADR-015 `.itf.json` validation and canonical JSONL conversion
+
+pub const ItfError = Allocator.Error || error{
+    InvalidUtf8,
+    RecordingTooLarge,
+    ItfInvalidVars,
+    ItfEmptyStates,
+    ItfInvalidLoop,
+    ItfReservedMetaKey,
+    ItfUndeclaredVar,
+    ItfFloatRejected,
+    ItfBareIntegerRejected,
+    ItfInvalidBigInt,
+    ItfInvalidTag,
+    ItfUnknownTag,
+    ItfInvalidValue,
+    CannotWriteRecording,
+};
+
+fn isAsciiDigit(byte: u8) bool {
+    return byte >= '0' and byte <= '9';
+}
+
+fn isUnsignedDecimal(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |b| if (!isAsciiDigit(b)) return false;
+    return true;
+}
+
+fn isSignedDecimal(text: []const u8) bool {
+    if (text.len == 0) return false;
+    const digits = if (text[0] == '-') text[1..] else text;
+    return isUnsignedDecimal(digits);
+}
+
+fn isFloatNumberToken(raw: []const u8) bool {
+    return std.mem.indexOfAny(u8, raw, ".eE") != null;
+}
+
+fn isReservedItfMetaKey(key: []const u8) bool {
+    const reserved = [_][]const u8{
+        "driver",
+        "payload_encoding",
+        "payloads",
+        "itf_format",
+        "itf_loop",
+        "itf_vars",
+        "source_sha256",
+    };
+    for (reserved) |name| {
+        if (std.mem.eql(u8, key, name)) return true;
+    }
+    return false;
+}
+
+fn appendCanonicalJsonString(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8) Allocator.Error!void {
+    const digits = "0123456789abcdef";
+    try out.append(allocator, '"');
+    for (text) |byte| {
+        switch (byte) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            8 => try out.appendSlice(allocator, "\\b"),
+            12 => try out.appendSlice(allocator, "\\f"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0...7, 11, 14...31 => try out.appendSlice(allocator, &.{ '\\', 'u', '0', '0', digits[byte >> 4], digits[byte & 0xf] }),
+            else => try out.append(allocator, byte),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+const KeyValuePair = struct { key: []const u8, value: []const u8 };
+
+fn lessPairKey(_: void, a: KeyValuePair, b: KeyValuePair) bool {
+    return std.mem.order(u8, a.key, b.key) == .lt;
+}
+
+fn appendCanonicalObject(out: *std.ArrayList(u8), allocator: Allocator, pairs: []KeyValuePair) Allocator.Error!void {
+    std.mem.sort(KeyValuePair, pairs, {}, lessPairKey);
+    try out.append(allocator, '{');
+    for (pairs, 0..) |pair, idx| {
+        if (idx != 0) try out.append(allocator, ',');
+        try appendCanonicalJsonString(out, allocator, pair.key);
+        try out.append(allocator, ':');
+        try out.appendSlice(allocator, pair.value);
+    }
+    try out.append(allocator, '}');
+}
+
+fn appendCanonicalGenericJson(out: *std.ArrayList(u8), allocator: Allocator, value: std.json.Value) Allocator.Error!void {
+    switch (value) {
+        .null => try out.appendSlice(allocator, "null"),
+        .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+        .number_string => |s| try out.appendSlice(allocator, s),
+        .integer => |n| try out.print(allocator, "{d}", .{n}),
+        .float => |f| try out.print(allocator, "{d}", .{f}),
+        .string => |s| try appendCanonicalJsonString(out, allocator, s),
+        .array => |arr| {
+            try out.append(allocator, '[');
+            for (arr.items, 0..) |item, idx| {
+                if (idx != 0) try out.append(allocator, ',');
+                try appendCanonicalGenericJson(out, allocator, item);
+            }
+            try out.append(allocator, ']');
+        },
+        .object => |obj| {
+            var pairs: std.ArrayList(KeyValuePair) = .empty;
+            defer pairs.deinit(allocator);
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                var val_buf: std.ArrayList(u8) = .empty;
+                try appendCanonicalGenericJson(&val_buf, allocator, entry.value_ptr.*);
+                try pairs.append(allocator, .{ .key = entry.key_ptr.*, .value = val_buf.items });
+            }
+            try appendCanonicalObject(out, allocator, pairs.items);
+        },
+    }
+}
+
+fn appendCanonicalItfValue(out: *std.ArrayList(u8), allocator: Allocator, value: std.json.Value) ItfError!void {
+    switch (value) {
+        .null => try out.appendSlice(allocator, "null"),
+        .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+        .string => |s| try appendCanonicalJsonString(out, allocator, s),
+        .number_string => |s| {
+            if (isFloatNumberToken(s)) return error.ItfFloatRejected;
+            return error.ItfBareIntegerRejected;
+        },
+        .float => return error.ItfFloatRejected,
+        .integer => return error.ItfBareIntegerRejected,
+        .array => |arr| {
+            try out.append(allocator, '[');
+            for (arr.items, 0..) |item, idx| {
+                if (idx != 0) try out.append(allocator, ',');
+                try appendCanonicalItfValue(out, allocator, item);
+            }
+            try out.append(allocator, ']');
+        },
+        .object => |obj| {
+            var has_hash_key = false;
+            var it_check = obj.iterator();
+            while (it_check.next()) |entry| {
+                if (std.mem.startsWith(u8, entry.key_ptr.*, "#")) {
+                    has_hash_key = true;
+                    break;
+                }
+            }
+            if (has_hash_key) {
+                if (obj.count() != 1) return error.ItfInvalidTag;
+                var it_one = obj.iterator();
+                const entry = it_one.next().?;
+                const key = entry.key_ptr.*;
+                const inner = entry.value_ptr.*;
+                if (std.mem.eql(u8, key, "#bigint")) {
+                    const s = switch (inner) {
+                        .string => |str| str,
+                        else => return error.ItfInvalidBigInt,
+                    };
+                    if (!isSignedDecimal(s)) return error.ItfInvalidBigInt;
+                    try out.appendSlice(allocator, "{\"#bigint\":");
+                    try appendCanonicalJsonString(out, allocator, s);
+                    try out.append(allocator, '}');
+                    return;
+                } else if (std.mem.eql(u8, key, "#set") or std.mem.eql(u8, key, "#tup")) {
+                    const arr = switch (inner) {
+                        .array => |a| a,
+                        else => return error.ItfInvalidTag,
+                    };
+                    try out.appendSlice(allocator, "{\"");
+                    try out.appendSlice(allocator, key);
+                    try out.appendSlice(allocator, "\":[");
+                    for (arr.items, 0..) |item, idx| {
+                        if (idx != 0) try out.append(allocator, ',');
+                        try appendCanonicalItfValue(out, allocator, item);
+                    }
+                    try out.appendSlice(allocator, "]}");
+                    return;
+                } else if (std.mem.eql(u8, key, "#map")) {
+                    const arr = switch (inner) {
+                        .array => |a| a,
+                        else => return error.ItfInvalidTag,
+                    };
+                    try out.appendSlice(allocator, "{\"#map\":[");
+                    for (arr.items, 0..) |item, idx| {
+                        if (idx != 0) try out.append(allocator, ',');
+                        const pair = switch (item) {
+                            .array => |p| p,
+                            else => return error.ItfInvalidTag,
+                        };
+                        if (pair.items.len != 2) return error.ItfInvalidTag;
+                        try out.append(allocator, '[');
+                        try appendCanonicalItfValue(out, allocator, pair.items[0]);
+                        try out.append(allocator, ',');
+                        try appendCanonicalItfValue(out, allocator, pair.items[1]);
+                        try out.append(allocator, ']');
+                    }
+                    try out.appendSlice(allocator, "]}");
+                    return;
+                } else {
+                    return error.ItfUnknownTag;
+                }
+            }
+            var pairs: std.ArrayList(KeyValuePair) = .empty;
+            defer pairs.deinit(allocator);
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                var val_buf: std.ArrayList(u8) = .empty;
+                try appendCanonicalItfValue(&val_buf, allocator, entry.value_ptr.*);
+                try pairs.append(allocator, .{ .key = entry.key_ptr.*, .value = val_buf.items });
+            }
+            try appendCanonicalObject(out, allocator, pairs.items);
+        },
+    }
+}
+
+pub const ItfConverted = struct {
+    jsonl: []u8,
+    rows: u64,
+    source_sha256: []const u8,
+    itf_loop: ?u64,
+    meta: []const MetaEntry,
+};
+
+pub fn convertItfToRecording(allocator: Allocator, raw: []const u8, limits: Limits) ItfError!ItfConverted {
+    if (raw.len > limits.max_recording_bytes) return error.RecordingTooLarge;
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidUtf8;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{
+        .parse_numbers = false,
+        .duplicate_field_behavior = .@"error",
+    }) catch return error.ItfInvalidValue;
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.ItfInvalidValue,
+    };
+
+    // Validate `vars`.
+    const vars_val = root.get("vars") orelse return error.ItfInvalidVars;
+    const vars_arr = switch (vars_val) {
+        .array => |a| a,
+        else => return error.ItfInvalidVars,
+    };
+    if (vars_arr.items.len == 0 or vars_arr.items.len > limits.max_columns) return error.ItfInvalidVars;
+    var vars: std.ArrayList([]const u8) = .empty;
+    for (vars_arr.items) |item| {
+        const name = switch (item) {
+            .string => |s| s,
+            else => return error.ItfInvalidVars,
+        };
+        if (name.len == 0 or name[0] == '#') return error.ItfInvalidVars;
+        for (vars.items) |prev| {
+            if (std.mem.eql(u8, prev, name)) return error.ItfInvalidVars;
+        }
+        try vars.append(allocator, name);
+    }
+
+    // Validate `states`.
+    const states_val = root.get("states") orelse return error.ItfEmptyStates;
+    const states_arr = switch (states_val) {
+        .array => |a| a,
+        else => return error.ItfInvalidValue,
+    };
+    if (states_arr.items.len == 0) return error.ItfEmptyStates;
+
+    // Validate optional `loop`.
+    var itf_loop: ?u64 = null;
+    if (root.get("loop")) |loop_val| {
+        const loop_str = switch (loop_val) {
+            .number_string => |s| s,
+            else => return error.ItfInvalidLoop,
+        };
+        if (isFloatNumberToken(loop_str) or !isUnsignedDecimal(loop_str)) return error.ItfInvalidLoop;
+        const idx = std.fmt.parseUnsigned(u64, loop_str, 10) catch return error.ItfInvalidLoop;
+        if (idx >= states_arr.items.len) return error.ItfInvalidLoop;
+        itf_loop = idx;
+    }
+
+    // Validate optional top-level `#meta`.
+    var extra_meta: std.ArrayList(MetaEntry) = .empty;
+    if (root.get("#meta")) |meta_val| {
+        const meta_obj = switch (meta_val) {
+            .object => |obj| obj,
+            else => return error.ItfInvalidValue,
+        };
+        var it = meta_obj.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (isReservedItfMetaKey(key)) return error.ItfReservedMetaKey;
+            const rendered = switch (entry.value_ptr.*) {
+                .string => |s| try allocator.dupe(u8, s),
+                else => blk: {
+                    var buf: std.ArrayList(u8) = .empty;
+                    try appendCanonicalGenericJson(&buf, allocator, entry.value_ptr.*);
+                    break :blk buf.items;
+                },
+            };
+            const prefixed = try std.fmt.allocPrint(allocator, "itf_meta_{s}", .{key});
+            try extra_meta.append(allocator, .{ .key = prefixed, .value = rendered });
+        }
+    }
+
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(raw, &digest, .{});
+    const source_sha256 = try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+    const loop_str = if (itf_loop) |idx| try std.fmt.allocPrint(allocator, "{d}", .{idx}) else "";
+    const vars_joined = try std.mem.join(allocator, ",", vars.items);
+
+    var meta_entries: std.ArrayList(MetaEntry) = .empty;
+    try meta_entries.appendSlice(allocator, &.{
+        .{ .key = "driver", .value = "quint" },
+        .{ .key = "itf_format", .value = "adr-015" },
+        .{ .key = "itf_loop", .value = loop_str },
+        .{ .key = "itf_vars", .value = vars_joined },
+        .{ .key = "payload_encoding", .value = "json" },
+        .{ .key = "payloads", .value = "full" },
+        .{ .key = "source_sha256", .value = source_sha256 },
+    });
+    try meta_entries.appendSlice(allocator, extra_meta.items);
+
+    var meta_pairs: std.ArrayList(KeyValuePair) = .empty;
+    for (meta_entries.items) |entry| {
+        var val_buf: std.ArrayList(u8) = .empty;
+        try appendCanonicalJsonString(&val_buf, allocator, entry.value);
+        try meta_pairs.append(allocator, .{ .key = entry.key, .value = val_buf.items });
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(allocator, "{{\"recording\":{{\"version\":1,\"records\":{d},\"lost\":0,\"ended\":1,\"rows\":{d},\"meta\":", .{ states_arr.items.len, states_arr.items.len });
+    try appendCanonicalObject(&out, allocator, meta_pairs.items);
+    try out.appendSlice(allocator, "}}\n");
+
+    for (states_arr.items, 0..) |state_val, idx| {
+        const st_obj = switch (state_val) {
+            .object => |obj| obj,
+            else => return error.ItfInvalidValue,
+        };
+        var state_pairs: std.ArrayList(KeyValuePair) = .empty;
+        var state_meta: ?[]const u8 = null;
+        var it = st_obj.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (std.mem.eql(u8, key, "#meta")) {
+                if (entry.value_ptr.* != .null) {
+                    var meta_buf: std.ArrayList(u8) = .empty;
+                    try appendCanonicalGenericJson(&meta_buf, allocator, entry.value_ptr.*);
+                    state_meta = meta_buf.items;
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, key, "#")) return error.ItfUndeclaredVar;
+            const declared = for (vars.items) |v| {
+                if (std.mem.eql(u8, v, key)) break true;
+            } else false;
+            if (!declared) return error.ItfUndeclaredVar;
+            var val_buf: std.ArrayList(u8) = .empty;
+            try appendCanonicalItfValue(&val_buf, allocator, entry.value_ptr.*);
+            try state_pairs.append(allocator, .{ .key = key, .value = val_buf.items });
+        }
+        for (vars.items) |v| {
+            if (!st_obj.contains(v)) return error.ItfUndeclaredVar;
+        }
+        var state_canon: std.ArrayList(u8) = .empty;
+        try appendCanonicalObject(&state_canon, allocator, state_pairs.items);
+        const in_loop: u8 = if (itf_loop != null and idx >= itf_loop.?) 1 else 0;
+        try out.print(allocator, "{{\"seq\":{d},\"state\":", .{idx + 1});
+        try appendCanonicalJsonString(&out, allocator, state_canon.items);
+        try out.appendSlice(allocator, ",\"state_meta\":");
+        if (state_meta) |m| {
+            try appendCanonicalJsonString(&out, allocator, m);
+        } else {
+            try out.appendSlice(allocator, "null");
+        }
+        try out.print(allocator, ",\"in_loop\":{d}}}\n", .{in_loop});
+        if (out.items.len > limits.max_recording_bytes) return error.RecordingTooLarge;
+    }
+    return .{
+        .jsonl = try out.toOwnedSlice(allocator),
+        .rows = states_arr.items.len,
+        .source_sha256 = source_sha256,
+        .itf_loop = itf_loop,
+        .meta = try meta_entries.toOwnedSlice(allocator),
+    };
+}
+
+fn readItfSource(allocator: Allocator, source: *Source, limits: Limits, origin: Origin, output: *Output, sink: *FileSink) Unread![]Recording {
+    const path = source.path;
+    const stat = std.Io.Dir.cwd().statFile(io(), path, .{}) catch |err| return refuse(allocator, source, true, "cannot open the trace file {s}: {s}", .{ path, @errorName(err) });
+    if (stat.kind != .file) return refuse(allocator, source, true, "cannot open the trace file {s}: it is not a file", .{path});
+    if (stat.size > limits.max_recording_bytes) return refuse(allocator, source, false, "exceeds {d} bytes", .{limits.max_recording_bytes});
+    const raw = std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(limits.max_recording_bytes + 1)) catch |err|
+        return refuse(allocator, source, true, "cannot read the trace file {s}: {s}", .{ path, @errorName(err) });
+    const converted = convertItfToRecording(allocator, raw, limits) catch |err|
+        return refuse(allocator, source, false, "invalid Quint ITF trace ({s})", .{@errorName(err)});
+    source.integrity = .{ .records = converted.rows, .lost = 0, .ended = 1 };
+    source.meta = converted.meta;
+    source.source_sha256 = converted.source_sha256;
+    source.itf_loop = converted.itf_loop;
+    source.split_by_trace_column = false;
+
+    output.ensure(sink);
+    const kept = sink.paths.items.len;
+    const rec = writeRecording(
+        .{ .name = if (origin.qualify) origin.label else source.label, .rows = converted.rows },
+        origin.recordings,
+        "",
+        "",
+        converted.jsonl,
+        sink,
+    ) catch {
+        sink.forget(kept);
+        fail("cannot write a recording under {s}", .{output.recordings_dir});
+    };
+    const out = allocator.alloc(Recording, 1) catch fail("out of memory", .{});
+    out[0] = rec;
+    return out;
 }
 
 /// Read one database to its end: its integrity, its `trace_meta`, then the
@@ -1422,15 +1880,19 @@ const Report = struct {
     format: []const u8 = report_format,
     target: []const u8,
     command: []const u8 = "validate",
+    source_kind: []const u8 = "sqlite",
+    driver: ?[]const u8 = null,
+    source_sha256: ?[]const u8 = null,
+    itf_loop: ?u64 = null,
     outcome: []const u8,
     exit_code: u8,
-    /// The first database given. `databases` has every one.
+    /// The first source given. `databases` has every one.
     database: []const u8,
     databases: []const ReportDatabase,
     databases_unread: usize,
     query_file: ?[]const u8,
-    query_sha256: []const u8,
-    /// Null when each database's own `trace_integrity` was read.
+    query_sha256: ?[]const u8,
+    /// Null when each database's own `trace_integrity` was read, or in ITF mode.
     integrity_query_sha256: ?[]const u8,
     split_by_trace_column: bool,
     accepted: usize,
@@ -1438,6 +1900,7 @@ const Report = struct {
     incomplete: usize,
     unreadable: usize,
     errors: usize,
+    vacuous_recordings: usize = 0,
     goals: GoalSummary,
     recordings: []const ReportRecording,
     configuration: struct { timeout_ms: u64, query_timeout_ms: u64, leak_detection: bool },
@@ -1460,11 +1923,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const allocator = arena.allocator();
     const options = parseOptions(allocator, argc, argv);
-    const sql = readSql(allocator, "query", options.query, options.query_file);
-    const integrity_sql: ?[:0]const u8 = if (options.integrity != null or options.integrity_file != null) readSql(allocator, "integrity query", options.integrity, options.integrity_file) else null;
+    const is_itf = options.resolved_format == .itf;
+    const sql: ?[:0]const u8 = if (is_itf) null else readSql(allocator, "query", options.query, options.query_file);
+    const integrity_sql: ?[:0]const u8 = if (!is_itf and (options.integrity != null or options.integrity_file != null)) readSql(allocator, "integrity query", options.integrity, options.integrity_file) else null;
     const executable = std.process.executablePathAlloc(io(), allocator) catch |err| fail("cannot find this executable: {s}", .{@errorName(err)});
 
-    report_db.limitHeap(sqlite_heap_bytes);
+    if (!is_itf) report_db.limitHeap(sqlite_heap_bytes);
     const limits = Limits{};
     const labels = sourceLabels(allocator, options.sources) catch fail("out of memory", .{});
     const sources = allocator.alloc(Source, options.sources.len) catch fail("out of memory", .{});
@@ -1477,7 +1941,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
     for (sources, labels, 0..) |*source, label, index| {
         source.* = .{ .path = options.sources[index], .label = label };
         const origin = Origin{ .label = label, .qualify = sources.len > 1, .recordings = recordings.items.len, .bytes = bytes };
-        const read = readSource(allocator, source, sql, integrity_sql, options, limits, origin, &output, &sink) catch {
+        const read = (if (is_itf)
+            readItfSource(allocator, source, limits, origin, &output, &sink)
+        else
+            readSource(allocator, source, sql.?, integrity_sql, options, limits, origin, &output, &sink)) catch {
             unread += 1;
             // An agent's report names it among the findings.
             if (!agent.enabled) writeProblem(source.problem.?);
@@ -1510,13 +1977,17 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
     var incomplete: usize = 0;
     var unreadable: usize = 0;
     var errors: usize = 0;
+    var vacuous_recordings: usize = 0;
     for (recordings.items, checked, 0..) |recording, *slot, index| {
         const path = sink.paths.items[index];
         const worker_run = quality.runSavedInput(allocator, executable, path, result_path, log_path, options.timeout_ms, options.detect_leaks) catch |err|
             fail("cannot run the target on {s}: {s}", .{ path, @errorName(err) });
         slot.* = .{ .recording = recording, .path = path, .source = owners.items[index], .integrity = sources[owners.items[index]].integrity.?, .run = worker_run };
         const verdict = slot.verdict();
-        if (slot.accepted()) accepted += 1;
+        if (slot.accepted()) {
+            accepted += 1;
+            if (inventory.len != 0 and slot.goalsReached().len == 0) vacuous_recordings += 1;
+        }
         if (std.mem.eql(u8, verdict, "error")) errors += 1;
         if (std.mem.eql(u8, verdict, "incomplete")) incomplete += 1;
         if (std.mem.eql(u8, verdict, "unreadable")) unreadable += 1;
@@ -1569,25 +2040,30 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
         if (source.problem == null and !source.split_by_trace_column) split_by_trace_column = false;
     }
     var query_digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(sql, &query_digest, .{});
+    if (sql) |text| Sha256.hash(text, &query_digest, .{});
     var integrity_digest: [Sha256.digest_length]u8 = undefined;
     if (integrity_sql) |text| Sha256.hash(text, &integrity_digest, .{});
     const report = Report{
         .target = target_name,
+        .source_kind = if (is_itf) "itf" else "sqlite",
+        .driver = if (is_itf) "quint" else null,
+        .source_sha256 = if (is_itf) sources[0].source_sha256 else null,
+        .itf_loop = if (is_itf) sources[0].itf_loop else null,
         .outcome = outcome,
         .exit_code = exit_code,
         .database = sources[0].path,
         .databases = report_databases,
         .databases_unread = unread,
         .query_file = options.query_file,
-        .query_sha256 = hex(allocator, query_digest),
+        .query_sha256 = if (sql != null) hex(allocator, query_digest) else null,
         .integrity_query_sha256 = if (integrity_sql != null) hex(allocator, integrity_digest) else null,
-        .split_by_trace_column = split_by_trace_column,
+        .split_by_trace_column = if (is_itf) false else split_by_trace_column,
         .accepted = accepted,
         .rejected = rejected,
         .incomplete = incomplete,
         .unreadable = unreadable,
         .errors = errors,
+        .vacuous_recordings = vacuous_recordings,
         .goals = goals,
         .recordings = report_recordings,
         .configuration = .{ .timeout_ms = options.timeout_ms, .query_timeout_ms = options.query_timeout_ms, .leak_detection = options.detect_leaks },
@@ -1620,6 +2096,7 @@ fn writeProblem(problem: []const u8) void {
 /// The last lines of the console: the databases that were not read, one line
 /// that counts every verdict, and where the report is.
 fn appendRunSummary(out: *std.ArrayList(u8), allocator: Allocator, report: Report, sources: []const Source, report_path: []const u8) void {
+    const is_itf = std.mem.eql(u8, report.source_kind, "itf");
     if (report.databases_unread != 0) {
         out.print(allocator, "Not read ({d}):\n", .{report.databases_unread}) catch {};
         for (sources) |source| if (source.problem) |problem| out.print(allocator, "  {s}\n", .{problem}) catch {};
@@ -1629,11 +2106,11 @@ fn appendRunSummary(out: *std.ArrayList(u8), allocator: Allocator, report: Repor
     if (sources.len == 1) {
         out.appendSlice(allocator, sources[0].path) catch {};
     } else if (report.databases_unread != 0) {
-        out.print(allocator, "{d} of {d} databases", .{ sources.len - report.databases_unread, sources.len }) catch {};
-    } else out.print(allocator, "{d} databases", .{sources.len}) catch {};
+        out.print(allocator, "{d} of {d} {s}", .{ sources.len - report.databases_unread, sources.len, if (is_itf) "trace files" else "databases" }) catch {};
+    } else out.print(allocator, "{d} {s}", .{ sources.len, if (is_itf) "trace files" else "databases" }) catch {};
     out.print(allocator, ": {d} accepted, {d} rejected, {d} incomplete, {d} unreadable", .{ report.accepted, report.rejected, report.incomplete, report.unreadable }) catch {};
     if (report.errors != 0) out.print(allocator, ", {d} not checked", .{report.errors}) catch {};
-    if (report.databases_unread != 0) out.print(allocator, "; {d} {s} not read", .{ report.databases_unread, plural(report.databases_unread, "database", "databases") }) catch {};
+    if (report.databases_unread != 0) out.print(allocator, "; {d} {s} not read", .{ report.databases_unread, if (is_itf) plural(report.databases_unread, "trace file", "trace files") else plural(report.databases_unread, "database", "databases") }) catch {};
     if (report.goals.declared != 0) out.print(allocator, "; reached {d} of {d} goals{s}", .{ report.goals.reached, report.goals.declared, if (report.goals.accepted == 0) " (only an accepted recording reaches one)" else "" }) catch {};
     out.print(allocator, "\nReport: {s}\n", .{report_path}) catch {};
 }
@@ -1662,11 +2139,11 @@ fn replayCommand(allocator: Allocator, target_name: []const u8, path: []const u8
 /// target's failure message and the command that repeats it. All indented.
 fn printVerdict(allocator: Allocator, checked: Checked, target_name: []const u8, inventory: []const []const u8, log_path: []const u8, options: Options) void {
     var out: std.ArrayList(u8) = .empty;
-    appendVerdict(&out, allocator, checked, inventory, options.detailed, reasons(allocator, checked, options.timeout_ms, log_path), replayCommand(allocator, target_name, checked.path, false));
+    appendVerdict(&out, allocator, checked, inventory, options.detailed, options.resolved_format == .itf, reasons(allocator, checked, options.timeout_ms, log_path), replayCommand(allocator, target_name, checked.path, false));
     writeFd(1, out.items);
 }
 
-fn appendVerdict(out: *std.ArrayList(u8), allocator: Allocator, checked: Checked, inventory: []const []const u8, detailed: bool, why: []const []const u8, replay: []const u8) void {
+fn appendVerdict(out: *std.ArrayList(u8), allocator: Allocator, checked: Checked, inventory: []const []const u8, detailed: bool, is_itf: bool, why: []const []const u8, replay: []const u8) void {
     out.print(allocator, "{s}\t{s}\t{d} rows\t{d} bytes\t{s}\t", .{ checked.verdict(), displayName(allocator, checked.recording.name), checked.recording.rows, checked.recording.bytes, checked.path }) catch {};
     if (checked.accepted()) {
         if (inventory.len != 0) {
@@ -1678,10 +2155,13 @@ fn appendVerdict(out: *std.ArrayList(u8), allocator: Allocator, checked: Checked
     out.print(allocator, "{s}\n", .{checked.note()}) catch {};
     for (why) |message| out.print(allocator, "  {s}\n", .{message}) catch {};
     // A target that ignores the header passes the saved file too.
-    if (!checked.unguarded()) out.print(allocator, "  repeat without the database: {s}\n", .{replay}) catch {};
+    if (!checked.unguarded()) out.print(allocator, "  {s}: {s}\n", .{ if (is_itf) "reproduce standalone" else "repeat without the database", replay }) catch {};
 }
 
 fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, sources: []const Source, target_name: []const u8, argc: usize, argv: [*][*:0]u8, log_path: []const u8, report_path: []const u8, options: Options) void {
+    const is_itf = std.mem.eql(u8, report.source_kind, "itf");
+    const src_one: []const u8 = if (is_itf) "trace file" else "database";
+    const src_many: []const u8 = if (is_itf) "trace files" else "databases";
     var doc = agent.Doc.init(allocator);
     doc.p("# roc-star validate: {s}\n", .{target_name});
     doc.p("verdict: {s} (exit {d}): ", .{ report.outcome, report.exit_code });
@@ -1695,24 +2175,24 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         } else checked[0];
         doc.p("{d} of {d} {s} not accepted ({d} rejected, {d} incomplete, {d} unreadable), first {s} ({s})", .{ refused, total, plural(total, "recording", "recordings"), report.rejected, report.incomplete, report.unreadable, agent.shellWord(allocator, displayName(allocator, first.recording.name)), first.note() });
     }
-    if (report.databases_unread != 0) doc.p("; {d} of {d} databases not read", .{ report.databases_unread, sources.len });
+    if (report.databases_unread != 0) doc.p("; {d} of {d} {s} not read", .{ report.databases_unread, sources.len, src_many });
     if (report.goals.declared != 0) doc.p("; {d} of {d} goals reached", .{ report.goals.reached, report.goals.declared });
     doc.raw("\n");
 
     doc.section("Findings");
     const shown_limit = 10;
     var shown: usize = 0;
-    // A database that was not read comes first: nothing is known about it.
+    // A source that was not read comes first: nothing is known about it.
     var unread_shown: usize = 0;
     for (sources) |source| {
         const problem = source.problem orelse continue;
         unread_shown += 1;
         if (unread_shown > shown_limit) continue;
         shown += 1;
-        doc.p("{d}. database `{s}` was not read, so none of its recordings was checked\n", .{ shown, source.path });
+        doc.p("{d}. {s} `{s}` was not read, so none of its recordings was checked\n", .{ shown, src_one, source.path });
         doc.p("- message: {s}\n", .{problem});
     }
-    if (unread_shown > shown_limit) doc.p("- and {d} more databases not read, listed in `{s}`\n", .{ unread_shown - shown_limit, report_path });
+    if (unread_shown > shown_limit) doc.p("- and {d} more {s} not read, listed in `{s}`\n", .{ unread_shown - shown_limit, src_many, report_path });
     var refused_shown: usize = 0;
     for (checked) |one| {
         if (one.accepted()) continue;
@@ -1722,18 +2202,24 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         doc.p("{d}. recording {s} {s} ({s})\n", .{ shown, agent.shellWord(allocator, displayName(allocator, one.recording.name)), one.verdict(), one.note() });
         for (reasons(allocator, one, options.timeout_ms, log_path)) |message| doc.p("- message: {s}\n", .{message});
         doc.p("- saved recording: `{s}` ({d} rows, {d} bytes)\n", .{ one.path, one.recording.rows, one.recording.bytes });
-        if (!one.unguarded()) doc.command("reproduce without the database", replayCommand(allocator, target_name, one.path, true));
+        if (!one.unguarded()) doc.command(if (is_itf) "reproduce standalone" else "reproduce without the database", replayCommand(allocator, target_name, one.path, true));
     }
     if (refused_shown > shown_limit) doc.p("- and {d} more recordings not accepted, listed in `{s}`\n", .{ refused_shown - shown_limit, report_path });
     if (shown == 0) doc.raw("- none\n");
 
     doc.section("Limits");
-    doc.raw("- A verdict covers the rows the query returned. The header of each saved recording is what its database says of itself (`records`, `lost`, `ended`), and a recording that lost records or did not end is `incomplete`; a database whose own account is wrong is not caught.\n");
+    if (is_itf) {
+        doc.raw("- A verdict covers the states read from the Quint ADR-015 trace file (driver quint).\n");
+        if (report.itf_loop) |loop_idx| doc.p("- itf_loop: {d}\n", .{loop_idx});
+    } else {
+        doc.raw("- A verdict covers the rows the query returned. The header of each saved recording is what its database says of itself (`records`, `lost`, `ended`), and a recording that lost records or did not end is `incomplete`; a database whose own account is wrong is not caught.\n");
+    }
     // Goals left unreached are what the recordings did not exercise of the
     // machine, which is a limit of these verdicts and not a finding.
     const goals = report.goals;
     if (goals.declared != 0) {
         doc.p("- goals: {d} of {d} reached by the {d} accepted of {d} {s}; a recording that was not accepted reaches none.\n", .{ goals.reached, goals.declared, goals.accepted, goals.recordings, plural(goals.recordings, "recording", "recordings") });
+        doc.p("- vacuous_recordings: {d}\n", .{report.vacuous_recordings});
         if (goals.unreached.len != 0) {
             var names: std.ArrayList(u8) = .empty;
             appendNames(&names, allocator, goals.unreached, 20);
@@ -2432,7 +2918,7 @@ test "a recording that is not whole is never accepted, whatever the target makes
         try testing.expect(std.mem.startsWith(u8, why[1], "the target passed these rows without checking the recording's header"));
 
         var out: std.ArrayList(u8) = .empty;
-        appendVerdict(&out, allocator, passed, inventory, false, why, "jobs replay r/0001-run.recording");
+        appendVerdict(&out, allocator, passed, inventory, false, false, why, "jobs replay r/0001-run.recording");
         try testing.expect(std.mem.startsWith(u8, out.items, "incomplete\trun\t9 rows\t575 bytes\tr/0001-run.recording\tthe target did not check the header\n  recording incomplete: "));
         try testing.expect(std.mem.indexOf(u8, out.items, "accepted") == null);
         try testing.expect(std.mem.indexOf(u8, out.items, "reached") == null);
@@ -2446,7 +2932,7 @@ test "a recording that is not whole is never accepted, whatever the target makes
     try testing.expectEqual(@as(usize, 2), refused_why.len);
     try testing.expectEqualStrings("the recording's header says it is not whole: the run did not end", refused_why[1]);
     var out: std.ArrayList(u8) = .empty;
-    appendVerdict(&out, allocator, refused, inventory, false, refused_why, "jobs replay r/0001-run.recording");
+    appendVerdict(&out, allocator, refused, inventory, false, false, refused_why, "jobs replay r/0001-run.recording");
     try testing.expectEqualStrings(
         "rejected\trun\t9 rows\t575 bytes\tr/0001-run.recording\ttarget verdict\n" ++
             "  recording rejected: Unfinished after 7 events; state: 2\n" ++
@@ -2454,6 +2940,10 @@ test "a recording that is not whole is never accepted, whatever the target makes
             "  repeat without the database: jobs replay r/0001-run.recording\n",
         out.items,
     );
+    out.clearRetainingCapacity();
+    appendVerdict(&out, allocator, refused, inventory, false, true, refused_why, "jobs replay r/0001-run.recording");
+    try testing.expect(std.mem.indexOf(u8, out.items, "repeat without the database") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "reproduce standalone: jobs replay r/0001-run.recording") != null);
     // A worker that failed on its own account is still an error.
     const broken = Checked{ .recording = recording, .path = "", .integrity = lost, .run = .{ .outcome = "failed", .finding_kind = "infrastructure_error", .messages = &.{"roc-star: FileNotFound"} } };
     try testing.expectEqualStrings("error", broken.verdict());
@@ -2501,10 +2991,10 @@ test "an accepted recording names the goals it reached, and the rest when asked"
     const recording = Recording{ .name = "capture", .rows = 9, .bytes = 575 };
     const accepted = Checked{ .recording = recording, .path = "r/0001-capture.recording", .integrity = whole_recording, .run = .{ .outcome = "passed", .goals_declared = 4, .goals_reached = reached } };
     out.clearRetainingCapacity();
-    appendVerdict(&out, allocator, accepted, inventory, false, &.{}, "");
+    appendVerdict(&out, allocator, accepted, inventory, false, false, &.{}, "");
     try testing.expectEqualStrings("accepted\tcapture\t9 rows\t575 bytes\tr/0001-capture.recording\treached 2 of 4 goals\n  reached: a job fails; the run ends\n", out.items);
     out.clearRetainingCapacity();
-    appendVerdict(&out, allocator, accepted, &.{}, true, &.{}, "");
+    appendVerdict(&out, allocator, accepted, &.{}, true, false, &.{}, "");
     try testing.expectEqualStrings("accepted\tcapture\t9 rows\t575 bytes\tr/0001-capture.recording\tno goals declared\n", out.items);
 }
 
@@ -2661,4 +3151,56 @@ test "the last lines count every verdict and name each database that was not rea
     out.clearRetainingCapacity();
     appendRunSummary(&out, allocator, testReport(recordings[0..1], .{ 1, 0, 0, 0, 0 }, 0, .{}), &one, "r.json");
     try testing.expectEqualStrings("validate: 1 recording from capture.sqlite: 1 accepted, 0 rejected, 0 incomplete, 0 unreadable\nReport: r.json\n", out.items);
+}
+
+test "convertItfToRecording enforces ADR-015 strictly and emits canonical sorted JSONL" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const valid =
+        \\{
+        \\  "#meta": { "source": "quint-run", "spec": "counter.qnt" },
+        \\  "vars": ["balance", "seen", "limits", "cursor"],
+        \\  "loop": 1,
+        \\  "states": [
+        \\    { "#meta": { "index": 0 }, "balance": { "#bigint": "9007199254740993" }, "seen": { "#set": [{ "#bigint": "1" }] }, "limits": { "#map": [["max", { "#bigint": "9007199254740995" }]] }, "cursor": { "#tup": [{ "#bigint": "0" }, "ok"] } },
+        \\    { "#meta": { "index": 1 }, "balance": { "#bigint": "9007199254740994" }, "seen": { "#set": [{ "#bigint": "1" }, { "#bigint": "2" }] }, "limits": { "#map": [["max", { "#bigint": "9007199254740995" }]] }, "cursor": { "#tup": [{ "#bigint": "1" }, "ok"] } }
+        \\  ]
+        \\}
+    ;
+    const converted = try convertItfToRecording(allocator, valid, .{});
+    try testing.expectEqual(@as(u64, 2), converted.rows);
+    try testing.expectEqual(@as(?u64, 1), converted.itf_loop);
+    try testing.expectEqual(@as(usize, 64), converted.source_sha256.len);
+    try testing.expect(std.mem.indexOf(u8, converted.jsonl, "\"driver\":\"quint\"") != null);
+    try testing.expect(std.mem.indexOf(u8, converted.jsonl, "\"itf_format\":\"adr-015\"") != null);
+    try testing.expect(std.mem.indexOf(u8, converted.jsonl, "\"itf_loop\":\"1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, converted.jsonl, "\"itf_meta_source\":\"quint-run\"") != null);
+    try testing.expect(std.mem.indexOf(u8, converted.jsonl, "9007199254740993") != null);
+    try testing.expect(std.mem.indexOf(u8, converted.jsonl, "\"in_loop\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, converted.jsonl, "\"in_loop\":1") != null);
+
+    try testing.expectError(error.ItfBareIntegerRejected, convertItfToRecording(allocator, "{\"vars\":[\"x\"],\"states\":[{\"x\":1}]}", .{}));
+    try testing.expectError(error.ItfFloatRejected, convertItfToRecording(allocator, "{\"vars\":[\"x\"],\"states\":[{\"x\":1.5}]}", .{}));
+    try testing.expectError(error.ItfUnknownTag, convertItfToRecording(allocator, "{\"vars\":[\"x\"],\"states\":[{\"x\":{\"#bogus\":\"1\"}}]}", .{}));
+    try testing.expectError(error.ItfInvalidLoop, convertItfToRecording(allocator, "{\"vars\":[\"x\"],\"loop\":5,\"states\":[{\"x\":{\"#bigint\":\"1\"}}]}", .{}));
+    try testing.expectError(error.ItfReservedMetaKey, convertItfToRecording(allocator, "{\"#meta\":{\"driver\":\"x\"},\"vars\":[\"x\"],\"states\":[{\"x\":{\"#bigint\":\"1\"}}]}", .{}));
+    try testing.expectError(error.ItfEmptyStates, convertItfToRecording(allocator, "{\"vars\":[\"x\"],\"states\":[]}", .{}));
+    try testing.expectError(error.ItfUndeclaredVar, convertItfToRecording(allocator, "{\"vars\":[\"x\"],\"states\":[{\"x\":{\"#bigint\":\"1\"},\"y\":{\"#bigint\":\"2\"}}]}", .{}));
+    try testing.expectError(error.ItfInvalidBigInt, convertItfToRecording(allocator, "{\"vars\":[\"x\"],\"states\":[{\"x\":{\"#bigint\":\"+1\"}}]}", .{}));
+    try testing.expectError(error.ItfInvalidVars, convertItfToRecording(allocator, "{\"vars\":[\"#meta\"],\"states\":[{\"#meta\":{\"index\":0}}]}", .{}));
+
+    // Escaped top-level `#meta` string must survive `parsed.deinit()`.
+    const escaped = try convertItfToRecording(allocator, "{\"#meta\":{\"note\":\"a\\\\nb\"},\"vars\":[\"x\"],\"states\":[{\"x\":{\"#bigint\":\"1\"}}]}", .{});
+    const note_value = for (escaped.meta) |entry| {
+        if (std.mem.eql(u8, entry.key, "itf_meta_note")) break entry.value;
+    } else null;
+    try testing.expect(note_value != null);
+    try testing.expectEqualStrings("a\\nb", note_value.?);
+    const escaped_nl = try convertItfToRecording(allocator, "{\"#meta\":{\"note\":\"a\\nb\"},\"vars\":[\"x\"],\"states\":[{\"x\":{\"#bigint\":\"1\"}}]}", .{});
+    const nl_value = for (escaped_nl.meta) |entry| {
+        if (std.mem.eql(u8, entry.key, "itf_meta_note")) break entry.value;
+    } else null;
+    try testing.expect(nl_value != null);
+    try testing.expectEqualStrings("a\nb", nl_value.?);
 }

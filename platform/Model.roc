@@ -930,9 +930,14 @@ Model := [].{
 	## expect Model.check_trace(counter, checks, [Up, Up]) == Unfinished({ state: 2 })
 	## ```
 	check_trace : Machine(state, event), { allows : state, event -> Try({}, Str), finished : state -> Bool }, List(event) -> TraceVerdict(state, event)
-	check_trace = |machine, { allows, finished }, events| {
+	check_trace = |machine, checks, events| check_trace_from(machine, machine.init, checks, events)
+
+	## Like [`check_trace`](#Model.check_trace), starting from an explicit
+	## snapshot state instead of `machine.init`.
+	check_trace_from : Machine(state, event), state, { allows : state, event -> Try({}, Str), finished : state -> Bool }, List(event) -> TraceVerdict(state, event)
+	check_trace_from = |machine, start_state, { allows, finished }, events| {
 		rules = sorted(machine.rules)
-		var $state = machine.init
+		var $state = start_state
 		match first_broken(rules.always, $state) {
 			Broken(rule) => {
 				return ViolatedAtStart({ rule, state: $state })
@@ -1181,6 +1186,7 @@ Model := [].{
 		allows : state, event -> Try({}, Str),
 		finished : state -> Bool,
 		examples : List(Fuzz.Example(List(U8))) ?? [],
+		snapshot_sync : SnapshotSync(state, row) ?? FromInit,
 	}
 
 	## Type-only name for a recording row's codec marker. Roc resolves this
@@ -1332,6 +1338,202 @@ Model := [].{
 			}
 		}
 		Ok($events)
+	}
+
+	## Build lazy `Fuzz.Example(List(U8))` seeds from goal witness traces in
+	## an exploration `Report`. Crashes during example preparation if a named
+	## goal was not reached or its trace contains a disabled event.
+	seed_examples : Machine(state, event), Report(event), List(Str) -> List(Fuzz.Example(List(U8)))
+		where [event.is_eq : event, event -> Bool]
+	seed_examples = |machine, report, goal_names| goal_names.map(
+		|name| Fuzz.example({
+			name,
+			revision: "1",
+			make: || match witness(report, name) {
+				Err(NotReached) => crash "Model.seed_examples: goal \"${name}\" was not reached"
+				Ok(trace) => match walk_bytes(machine, trace) {
+					Ok(bytes) => bytes
+					Err(Disabled(stopped)) => crash "Model.seed_examples: goal \"${name}\": event ${stopped.at.to_str()} of its trace is not enabled"
+				}
+			},
+		}),
+	)
+
+	## Row schema emitted by [`from_itf`](#Model.from_itf) and
+	## `TARGET validate --format=itf`.
+	ItfRow : { seq : U64, state : Str, state_meta : Try(Str, [Null]), in_loop : Bool }
+
+	## Convert a Quint ADR-015 `.itf.json` document into canonical sorted-key
+	## `Recording` JSONL bytes matching `src/trace_validate.zig`.
+	from_itf : Str -> Try(List(U8), Str)
+	from_itf = |text| Recording.from_itf(text)
+
+	## Parse an ADR-015 `#bigint` string (`^-?[0-9]+$`) into `I128` without
+	## floating-point conversion.
+	itf_bigint_i128 : Str -> Try(I128, [InvalidBigInt, OutOfRange])
+	itf_bigint_i128 = |text| Recording.parse_itf_bigint(text)
+
+	## Parse an ADR-015 `#bigint` string (`^[0-9]+$`) into `U64` without
+	## floating-point conversion.
+	itf_bigint_u64 : Str -> Try(U64, [InvalidBigInt, OutOfRange])
+	itf_bigint_u64 = |text| Recording.parse_itf_bigint_u64(text)
+
+	## Event pairing an action with the observed output produced by the SUT.
+	ObservedEvent(action, output) : { action : action, observed : output }
+
+	## Settings for [`observed_machine`](#Model.observed_machine).
+	ObservedStepConfig(state, action, output) : {
+		init : state,
+		enabled : state -> List(ObservedEvent(action, output)),
+		step : state, action -> state,
+		expected : state, action -> output,
+		equivalent : output, output -> Bool,
+		rules : List(Rule(state, action, Bool)),
+	}
+
+	## Build a two-sided checking machine without expanding the state type:
+	## every step checks `equivalent(expected(before, action), observed)`
+	## alongside the lifted `rules`.
+	observed_machine : ObservedStepConfig(state, action, output) -> Machine(state, ObservedEvent(action, output))
+	observed_machine = |cfg| {
+		step_fn = cfg.step
+		expected_fn = cfg.expected
+		equiv_fn = cfg.equivalent
+		obs_rule = Model.step_always(
+			"observed output matches model",
+			|{ before, event, after: _ }| equiv_fn(expected_fn(before, event.action), event.observed),
+		)
+		{
+			init: cfg.init,
+			enabled: cfg.enabled,
+			step: |state, ev| step_fn(state, ev.action),
+			rules: [obs_rule].concat(cfg.rules.map(lift_observed_rule)),
+		}
+	}
+
+	## Replay `events` against `machine` and summarize action label counts,
+	## reached/unreached goals, and whether the pass was vacuous (declared
+	## goals non-empty and none reached).
+	trace_coverage : Machine(state, event), List(event), (event -> Str) -> { actions : Dict(Str, U64), reached : List(Str), unreached : List(Str), vacuous_pass : Bool }
+	trace_coverage = |machine, events, label| {
+		rules = sorted(machine.rules)
+		var $state = machine.init
+		var $reached = reached(rules.goals, $state, [])
+		var $actions = Dict.empty()
+		for event in events {
+			name = label(event)
+			prev = $actions.get(name) ?? 0
+			$actions = $actions.insert(name, prev + 1)
+			step = { before: $state, event, after: (machine.step)($state, event) }
+			$reached = reached(rules.step_goals, step, reached(rules.goals, step.after, $reached))
+			$state = step.after
+		}
+		goals_in_order = waiting(rules.goals, rules.step_goals)
+		met = $reached
+		hit = goals_in_order.keep_if(|name| met.contains(name))
+		missed = goals_in_order.drop_if(|name| met.contains(name))
+		{
+			actions: $actions,
+			reached: hit,
+			unreached: missed,
+			vacuous_pass: !goals_in_order.is_empty() and hit.is_empty(),
+		}
+	}
+
+	## Whether a `TraceTarget` starts from `machine.init` or from row 1 of
+	## the recording via `sync_from_snapshot`.
+	SnapshotSync(state, row) := [FromInit, FromSnapshot(row -> Try(state, Str))]
+
+	## Settings for [`trace_target_from_snapshot`](#Model.trace_target_from_snapshot).
+	TraceSnapshotSpec(state, event, row) : {
+		name : Str,
+		machine : Machine(state, event),
+		needs : List((Str, List(Str))),
+		sync_from_snapshot : row -> Try(state, Str),
+		decode : { meta : Dict(Str, Str), rows : List(row) } -> Try(List(event), Str),
+		allows : state, event -> Try({}, Str),
+		finished : state -> Bool,
+		examples : List(Fuzz.Example(List(U8))),
+	}
+
+	## Build a trace target for rolling logs whose row 1 carries a state
+	## snapshot. Invariants hold relative to row 1; reachability from
+	## `machine.init` is not checked.
+	trace_target_from_snapshot : TraceSnapshotSpec(state, event, row) -> Target
+		where [row.Columns]
+	trace_target_from_snapshot = |spec| {
+		sync_fn = spec.sync_from_snapshot
+		trace_target({
+			name: spec.name,
+			machine: spec.machine,
+			needs: spec.needs,
+			decode: spec.decode,
+			allows: spec.allows,
+			finished: spec.finished,
+			examples: spec.examples,
+			snapshot_sync: FromSnapshot(sync_fn),
+		})
+	}
+
+	## Nominal wrapper pairing an SUT state with its lifted and reference
+	## views. Equality and hashing inspect only `ref` and `lifted`, so callers
+	## never rely on `sut.is_eq` or `sut.to_hash`.
+	RefState(sut, ref) := { sut : sut, lifted : ref, ref : ref }.{
+		is_eq : RefState(sut, ref), RefState(sut, ref) -> Bool
+			where [ref.is_eq : ref, ref -> Bool]
+		is_eq = |RefState.(a), RefState.(b)| a.ref == b.ref and a.lifted == b.lifted
+
+		to_hash : RefState(sut, ref), Hasher -> Hasher
+			where [ref.to_hash : ref, Hasher -> Hasher]
+		to_hash = |RefState.(s), hasher| s.lifted.to_hash(s.ref.to_hash(hasher))
+	}
+
+	## Settings for [`reference_machine`](#Model.reference_machine).
+	ReferenceMachineSpec(sut, ref, event, obs) : {
+		init_sut : sut,
+		init_reference : ref,
+		enabled : ref -> List(event),
+		step_sut : sut, event -> sut,
+		step_reference : ref, event -> ref,
+		lift : sut -> ref,
+		states_equivalent : ref, ref -> Bool,
+		observe_sut : sut, event -> obs,
+		observe_reference : ref, event -> obs,
+		obs_equivalent : obs, obs -> Bool,
+		rules : List(Rule(ref, event, Bool)),
+	}
+
+	## Build a differential model machine that never touches `sut.is_eq`.
+	## Prepends invariants asserting lifted SUT state equivalence and
+	## pre-step observed output equivalence.
+	reference_machine : ReferenceMachineSpec(sut, ref, event, obs) -> Machine(RefState(sut, ref), event)
+	reference_machine = |cfg| {
+		enabled_fn = cfg.enabled
+		step_sut = cfg.step_sut
+		step_ref = cfg.step_reference
+		lift_fn = cfg.lift
+		states_eq = cfg.states_equivalent
+		obs_sut = cfg.observe_sut
+		obs_ref = cfg.observe_reference
+		obs_eq = cfg.obs_equivalent
+		state_rule = Model.always(
+			"lifted SUT state matches reference",
+			|RefState.(s)| states_eq(s.lifted, s.ref),
+		)
+		obs_rule = Model.step_always(
+			"observed SUT output matches reference",
+			|{ before: RefState.(b), event, after: _ }| obs_eq(obs_sut(b.sut, event), obs_ref(b.ref, event)),
+		)
+		{
+			init: RefState.{ sut: cfg.init_sut, lifted: lift_fn(cfg.init_sut), ref: cfg.init_reference },
+			enabled: |RefState.(s)| enabled_fn(s.ref),
+			step: |RefState.(s), event| {
+				next_sut = step_sut(s.sut, event)
+				next_ref = step_ref(s.ref, event)
+				RefState.{ sut: next_sut, lifted: lift_fn(next_sut), ref: next_ref }
+			},
+			rules: [state_rule, obs_rule].concat(cfg.rules.map(lift_ref_rule)),
+		}
 	}
 
 	## One step from a generated state as a fuzz target:
@@ -5139,10 +5341,42 @@ header_advice = "`TARGET validate` writes that when it saves a recording, from t
 ## number of records the header counts, which a report quotes beside it.
 ## This is all of [`check_recording`](#Model.check_recording), and a
 ## `trace_target` reports what it returns, so the two cannot disagree.
-recorded : Model.TraceTarget(state, event, row), List(U8) -> { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]) }
+lift_observed_rule : Model.Rule(state, action, Bool) -> Model.Rule(state, Model.ObservedEvent(action, output), Bool)
+lift_observed_rule = |rule| match rule {
+	Always(name, fn) => Always(name, fn)
+	Sometimes(name, fn) => Sometimes(name, fn)
+	AtRest(name, fn) => AtRest(name, fn)
+	AlwaysReachable(name, fn) => AlwaysReachable(name, fn)
+	Eventually(name, fn) => Eventually(name, fn)
+	LeadsTo(name, p, q) => LeadsTo(name, p, q)
+	WeaklyFair(name, fn) => WeaklyFair(name, |ev| fn(ev.action))
+	StronglyFair(name, fn) => StronglyFair(name, |ev| fn(ev.action))
+	StepAlways(name, fn) => StepAlways(name, |{ before, event, after }| fn({ before, event: event.action, after }))
+	StepSometimes(name, fn) => StepSometimes(name, |{ before, event, after }| fn({ before, event: event.action, after }))
+}
+
+lift_ref_rule : Model.Rule(ref, event, Bool) -> Model.Rule(Model.RefState(sut, ref), event, Bool)
+lift_ref_rule = |rule| match rule {
+	Always(name, fn) => Always(name, |RefState.(s)| fn(s.ref))
+	Sometimes(name, fn) => Sometimes(name, |RefState.(s)| fn(s.ref))
+	AtRest(name, fn) => AtRest(name, |RefState.(s)| fn(s.ref))
+	AlwaysReachable(name, fn) => AlwaysReachable(name, |RefState.(s)| fn(s.ref))
+	Eventually(name, fn) => Eventually(name, |RefState.(s)| fn(s.ref))
+	LeadsTo(name, p, q) => LeadsTo(name, |RefState.(s)| p(s.ref), |RefState.(s)| q(s.ref))
+	WeaklyFair(name, fn) => WeaklyFair(name, fn)
+	StronglyFair(name, fn) => StronglyFair(name, fn)
+	StepAlways(name, fn) => StepAlways(name, |{ before: RefState.(b), event, after: RefState.(a) }| fn({ before: b.ref, event, after: a.ref }))
+	StepSometimes(name, fn) => StepSometimes(name, |{ before: RefState.(b), event, after: RefState.(a) }| fn({ before: b.ref, event, after: a.ref }))
+}
+
+recorded : Model.TraceTarget(state, event, row), List(U8) -> { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }
 	where [row.Model.Columns]
 recorded = |config, bytes| {
-	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null) }
+	is_snapshot = match config.snapshot_sync {
+		FromInit => Bool.False
+		FromSnapshot(_) => Bool.True
+	}
+	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null), snapshot_mode: is_snapshot }
 	if bytes.is_empty() {
 		return unreadable("the recording does not state its integrity: the file is empty. ${header_advice}")
 	}
@@ -5155,7 +5389,7 @@ recorded = |config, bytes| {
 		Ok(stated) => {
 			match header_refusal(stated, config.needs) {
 				Err(verdict) => {
-					return { verdict, events: [], records: stated.records }
+					return { verdict, events: [], records: stated.records, snapshot_mode: is_snapshot }
 				}
 				Ok({}) => {}
 			}
@@ -5170,12 +5404,35 @@ recorded = |config, bytes| {
 						return unreadable("the recording holds no rows, so the query selected nothing for the machine to check")
 					}
 					decode = config.decode
-					match decode({ meta: stated.meta, rows }) {
-						Err(reason) => unreadable(reason)
-						Ok([]) => unreadable("`decode` made no events of ${rows_of(held)}, and a run with no events breaks no rule")
-						Ok(events) => {
-							verdict = Model.check_trace(config.machine, { allows: config.allows, finished: config.finished }, events)
-							{ verdict, events, records: stated.records }
+					match config.snapshot_sync {
+						FromInit => match decode({ meta: stated.meta, rows }) {
+							Err(reason) => unreadable(reason)
+							Ok([]) => unreadable("`decode` made no events of ${rows_of(held)}, and a run with no events breaks no rule")
+							Ok(events) => {
+								verdict = Model.check_trace(config.machine, { allows: config.allows, finished: config.finished }, events)
+								{ verdict, events, records: stated.records, snapshot_mode: Bool.False }
+							}
+						}
+						FromSnapshot(sync_fn) => {
+							if held < 2 {
+								return unreadable("snapshot trace requires at least 2 rows (row 1 snapshot plus at least 1 event row)")
+							}
+							row0 = match rows.get(0) {
+								Ok(r) => r
+								Err(_) => return unreadable("snapshot trace is missing row 1")
+							}
+							start_state = match sync_fn(row0) {
+								Ok(s) => s
+								Err(msg) => return unreadable("snapshot sync failed: ${msg}")
+							}
+							match decode({ meta: stated.meta, rows: rows.drop_first(1) }) {
+								Err(reason) => unreadable(reason)
+								Ok([]) => unreadable("`decode` made no events from the rows after the snapshot, and a run with no events breaks no rule")
+								Ok(events) => {
+									verdict = Model.check_trace_from(config.machine, start_state, { allows: config.allows, finished: config.finished }, events)
+									{ verdict, events, records: stated.records, snapshot_mode: Bool.True }
+								}
+							}
 						}
 					}
 				}
@@ -5265,8 +5522,8 @@ trace_rejection = |verdict, { events: count, records }| {
 ## its index, the `at` of a rejection. The line for an accepted recording
 ## counts the goals it reached and names the others, so a run that reached
 ## none says so.
-recording_listing : { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]) }, List(U8) -> Str
-recording_listing = |{ verdict, events, records }, bytes| {
+recording_listing : { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }, List(U8) -> Str
+recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
 	told = match verdict {
 		Accepted({ state: _, reached: met, unreached }) => {
 			all = met.len() + unreached.len()
@@ -5295,7 +5552,8 @@ recording_listing = |{ verdict, events, records }, bytes| {
 		}
 	}
 	shown = if (events.is_empty()) [] else [trace_listing(events)]
-	Str.join_with([told].concat(saved).concat(shown), "\n")
+	prefix = if (snapshot_mode) ["sync_mode: snapshot (verdict holds relative to row 1; reachability from init not checked)"] else []
+	Str.join_with(prefix.concat([told]).concat(saved).concat(shown), "\n")
 }
 
 ## How many events a recording decodes to, then each event beside its index.

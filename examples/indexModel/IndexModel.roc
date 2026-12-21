@@ -199,3 +199,45 @@ expect {
 		"the shape is that of a fresh build from the same entries",
 	]
 }
+
+# ---------------------------------------------------------------------------
+# 6. Regression: `Model.reference_machine` catches a lying `is_eq` mutant
+# ---------------------------------------------------------------------------
+
+LyingIndex := { entries : List(IndexModel.Entry) }.{
+	empty : () -> LyingIndex
+	empty = || LyingIndex.{ entries: [] }
+
+	insert : LyingIndex, IndexModel.Entry -> LyingIndex
+	insert = |LyingIndex.(idx), entry| if entry.key == 42 {
+		LyingIndex.(idx)
+	} else {
+		LyingIndex.{ entries: idx.entries.drop_if(|e| e.key == entry.key).append(entry) }
+	}
+
+	entries_of : LyingIndex -> List(IndexModel.Entry)
+	entries_of = |LyingIndex.(idx)| idx.entries
+
+	## Broken equality that claims every pair of indexes is equal.
+	is_eq : LyingIndex, LyingIndex -> Bool
+	is_eq = |_, _| Bool.True
+}
+
+ref_machine = Model.reference_machine({
+	init_sut: LyingIndex.empty(),
+	init_reference: [],
+	enabled: |_| [Insert(1, 10), Insert(42, 99)],
+	step_sut: |idx, Insert(k, v)| idx.insert({ key: k, value: v }),
+	step_reference: |ref, Insert(k, v)| ref.drop_if(|e| e.key == k).append({ key: k, value: v }),
+	lift: |idx| idx.entries_of(),
+	states_equivalent: |a, b| a == b,
+	observe_sut: |idx, Insert(k, _)| idx.entries_of().find_first(|e| e.key == k),
+	observe_reference: |ref, Insert(k, _)| ref.find_first(|e| e.key == k),
+	obs_equivalent: |a, b| a == b,
+	rules: [],
+})
+
+expect match Model.check(ref_machine, { depth: 3 }).verdict {
+	Violated({ rule: "lifted SUT state matches reference", .. }) => Bool.True
+	_ => Bool.False
+}

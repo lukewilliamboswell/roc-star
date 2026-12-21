@@ -1117,15 +1117,34 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
         if (suite_worker) selectionError(if (kind == .model_mutants or kind == .fuzz_mutants) "mutant targets require --mutant=SLOT" else "expected a Model or Solve target");
         return;
     }
-    if (!suite_worker or !suite_wire.active()) selectionError("use TARGET suite --target=NAME to run a Model or Solve target");
+    if (suite_worker) {
+        if (!suite_wire.active()) selectionError("use TARGET suite --target=NAME to run a Model or Solve target");
+    } else if (argc >= 2) {
+        const cmd = std.mem.span(argv[1]);
+        if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+            printHelp();
+            std.c._exit(0);
+        }
+        if (!std.mem.startsWith(u8, cmd, "-") and !std.mem.eql(u8, cmd, "check") and !std.mem.eql(u8, cmd, "run")) {
+            selectionError("standalone Model or Solve targets support only `check` or `run`");
+        }
+    }
     var health_path: ?[]const u8 = null;
-    if (argc > 2) {
-        for (2..@as(usize, @intCast(argc))) |i| {
+    var certify = if (getenv("ROC_STAR_SOLVE_CERTIFY")) |val| std.mem.eql(u8, std.mem.span(val), "1") else false;
+    const arg_start: usize = if (argc >= 2 and !std.mem.startsWith(u8, std.mem.span(argv[1]), "-")) 2 else 1;
+    if (argc > arg_start) {
+        for (arg_start..@as(usize, @intCast(argc))) |i| {
             const arg = std.mem.span(argv[i]);
-            if (std.mem.startsWith(u8, arg, "--health=")) {
+            if (std.mem.eql(u8, arg, "--certify")) {
+                certify = true;
+            } else if (std.mem.startsWith(u8, arg, "--health=")) {
                 if (arg.len > 9) health_path = arg[9..];
+            } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                return;
             } else if (!std.mem.startsWith(u8, arg, "-")) {
                 health_path = arg;
+            } else if (!suite_worker) {
+                selectionError("unknown option for standalone Model or Solve target; expected `check` or `run` with optional `--certify` or `--health=PATH`");
             }
         }
     }
@@ -1139,10 +1158,24 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
         quality.attachHealth(path) catch selectionError("cannot attach verification health");
     }
     standalone_worker = true;
-    const certify = if (getenv("ROC_STAR_SOLVE_CERTIFY")) |val| std.mem.eql(u8, std.mem.span(val), "1") else false;
     const status = abi.roc_star_run(heldTarget(), selected_target, if (certify) makeInput(&.{1}) else makeInput(&.{}));
-    suite_wire.emit(.verdict, status);
-    std.c._exit(if (status == 0 or status == 4) 0 else if (status == 3) 2 else 1);
+    const exit_code: u8 = if (status == 0 or status == 4) 0 else if (status == 3) 2 else 1;
+    if (suite_worker) {
+        suite_wire.emit(.verdict, status);
+    } else {
+        const name = abi.roc_star_name(heldTarget(), selected_target);
+        defer name.decref(&roc_host);
+        const verdict_label: []const u8 = if (status == 0 or status == 4) "passed" else if (status == 3) "gave up / error" else "failed";
+        var buffer: [512]u8 = undefined;
+        const line = std.fmt.bufPrint(&buffer, "roc-star {s}: {s}: {s} (status {d})\n", .{
+            if (argc >= 2 and std.mem.eql(u8, std.mem.span(argv[1]), "run")) "run" else "check",
+            name.asSlice(),
+            verdict_label,
+            status,
+        }) catch "roc-star check: completed\n";
+        writeFd(1, line);
+    }
+    std.c._exit(exit_code);
 }
 
 fn benchTargetCount() u64 {
@@ -1743,6 +1776,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
         if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
     }
     quality.setPerformanceArguments(perf.forwardedArguments());
+    quality.setRequireBudgetExceeded(perf.hadKeepCost());
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.

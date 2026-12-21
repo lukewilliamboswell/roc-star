@@ -1,0 +1,7 @@
+{
+  "#meta": { "driver": "spoofed" },
+  "vars": ["balance"],
+  "states": [
+    { "balance": { "#bigint": "1" } }
+  ]
+}

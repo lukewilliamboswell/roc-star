@@ -904,6 +904,7 @@ fn monotonicMilliseconds() u64 {
 
 var target_argument: ?[]const u8 = null;
 var performance_arguments: []const []const u8 = &.{};
+var require_budget_exceeded = false;
 /// The executable as the user named it, for the commands an agent report
 /// prints, and whether a suite needs `--target=NAME` to select this member.
 var display_executable: []const u8 = "TARGET";
@@ -939,6 +940,12 @@ fn checkedNothing(report: Report) bool {
 /// every supervised child like the target selector.
 pub fn setPerformanceArguments(arguments: []const []const u8) void {
     performance_arguments = arguments;
+}
+
+/// When `minimize --keep-cost` derived a budget, require the minimized output
+/// to fail specifically with `[roc-star budget exceeded]` before writing it.
+pub fn setRequireBudgetExceeded(required: bool) void {
+    require_budget_exceeded = required;
 }
 
 /// Borrow a stable selector to forward to each supervised invocation.
@@ -1564,6 +1571,7 @@ const Options = struct {
     allow_unreached_goals: bool = false,
     allow_increase: bool = false,
     suite_shrink: bool = false,
+    require_budget_exceeded: bool = false,
     corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
@@ -3635,6 +3643,32 @@ fn printLog(path: []const u8, allocator: Allocator) !void {
     if (ferror(file) != 0) return error.CannotReadLog;
 }
 
+/// Verify in one fresh supervised worker that `candidate_path` fails with
+/// `[roc-star budget exceeded]`. Returns null when verified, or a diagnostic
+/// describing what happened instead.
+fn verifyBudgetExceeded(allocator: Allocator, executable: []const u8, candidate_path: []const u8, staging: []const u8, timeout_ms: u64) !?[]const u8 {
+    const verify_out = try std.fs.path.join(allocator, &.{ staging, "budget-verify.json" });
+    const verify_log = try std.fs.path.join(allocator, &.{ staging, "budget-verify.log" });
+    const verify_deadline = try std.math.add(u64, timeout_ms, 5000);
+    const verify_result = try runChild(allocator, &.{ executable, "__quality-worker", candidate_path, verify_out, "run" }, verify_log, verify_deadline);
+    const span: LogSpan = .{ .length = try logSize(verify_log) };
+    const facts = logFacts(allocator, verify_log, span);
+    if (verify_result.timed_out) {
+        return "minimization candidate timed out instead of failing with [roc-star budget exceeded]";
+    }
+    if (verify_result.passed()) {
+        return "minimization candidate exited 0 instead of failing with [roc-star budget exceeded]";
+    }
+    const kind = (try classifyFinding(allocator, verify_log, span, verify_result)) orelse "";
+    const saw_budget = for (facts.messages) |message| {
+        if (std.mem.indexOf(u8, message, "[roc-star budget exceeded]") != null) break true;
+    } else false;
+    if (saw_budget and commandIs(kind, "performance_budget")) return null;
+    if (facts.messages.len > 0) return facts.messages[0];
+    if (kind.len > 0) return try std.fmt.allocPrint(allocator, "minimization candidate failed with {s} instead of [roc-star budget exceeded]", .{kind});
+    return "minimization candidate did not fail with [roc-star budget exceeded]";
+}
+
 fn findingCommand(allocator: Allocator, executable: []const u8, options: Options) !u8 {
     if (options.arguments.len != 2) return error.ExpectedInputAndOutput;
     if (options.baseline != null or !commandIs(options.profile, "default") or options.detailed or options.no_detect_leaks) return error.UnsupportedFindingOption;
@@ -3700,6 +3734,16 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
         // witness (possibly not yet re-verified by a fresh process). Keep it.
         if (result.timed_out) if (readFile(allocator, staged_output, max_input_len)) |partial| {
             if (partial.len < original.len) {
+                if (options.require_budget_exceeded) {
+                    if (try verifyBudgetExceeded(allocator, executable, staged_output, staging, options.timeout_ms)) |reason| {
+                        finding.exit = 1;
+                        finding.error_message = reason;
+                        if (agent.enabled) {
+                            printFindingRun(allocator, finding);
+                        } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize --keep-cost rejected partial witness ({d} of {d} bytes): {s}\n", .{ partial.len, original.len, reason }));
+                        return 1;
+                    }
+                }
                 try atomicWrite(allocator, output, partial);
                 if (agent.enabled) {
                     finding.reduced_len = partial.len;
@@ -3716,10 +3760,23 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
         error.FileNotFound => original,
         else => return err,
     };
+    const is_smaller = reduced.len < original.len;
+    const candidate = if (is_smaller) reduced else original;
+    const candidate_path = if (is_smaller) staged_output else staged_input;
+    if (options.require_budget_exceeded) {
+        if (try verifyBudgetExceeded(allocator, executable, candidate_path, staging, options.timeout_ms)) |reason| {
+            finding.exit = 1;
+            finding.error_message = reason;
+            if (agent.enabled) {
+                printFindingRun(allocator, finding);
+            } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize --keep-cost rejected witness ({d} of {d} bytes): {s}\n", .{ candidate.len, original.len, reason }));
+            return 1;
+        }
+    }
     // libFuzzer may succeed without writing a smaller witness. The command's
     // output contract still holds, with the exact original storage witness.
-    try atomicWrite(allocator, output, if (reduced.len < original.len) reduced else original);
-    finding.reduced_len = @min(reduced.len, original.len);
+    try atomicWrite(allocator, output, candidate);
+    finding.reduced_len = candidate.len;
     if (agent.enabled) printFindingRun(allocator, finding);
     return 0;
 }
@@ -3735,6 +3792,7 @@ const FindingRun = struct {
     reduced_len: ?usize = null,
     timed_out: bool = false,
     exit: u8 = 0,
+    error_message: ?[]const u8 = null,
 };
 
 fn countFiles(path: []const u8) usize {
@@ -3780,6 +3838,10 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
         doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", run.output }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
     } else if (run.exit != 0) {
         doc.raw("### 1. no result\n");
+        if (run.error_message) |message| {
+            doc.raw("- message: ");
+            doc.block("", message, 1, 1500);
+        }
         agentMessages(&doc, facts);
     } else doc.raw("none\n");
 
@@ -3845,7 +3907,8 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
         }
         std.c._exit(0);
     }
-    const options = parseOptions(allocator, argc, argv) catch |err| failError(err);
+    var options = parseOptions(allocator, argc, argv) catch |err| failError(err);
+    options.require_budget_exceeded = require_budget_exceeded;
     if (commandIs(command, "minimize") or commandIs(command, "reduce-corpus")) std.c._exit(findingCommand(allocator, executable, options) catch |err| failError(err));
     if (commandIs(options.command, "run") or commandIs(options.command, "check") or commandIs(options.command, "accept") or commandIs(options.command, "explore")) std.c._exit(checkAndExplore(allocator, executable, target_name, options, adapter) catch |err| failError(err));
     if (commandIs(options.command, "replay") or commandIs(options.command, "measure") or commandIs(options.command, "show")) std.c._exit(runInputCommand(allocator, executable, target_name, options, adapter) catch |err| failError(err));

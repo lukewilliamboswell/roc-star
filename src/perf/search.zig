@@ -237,6 +237,7 @@ var per_byte_all = false;
 var feedback = true;
 var worst_dir: []const u8 = ".roc-star/worst";
 var keep_cost: ?struct { spec: Spec, percent: u64 } = null;
+var had_keep_cost: bool = false;
 /// `--max-growth=METRIC:EXPONENT`: a complexity claim, judged at the end of
 /// a worst-case search from the fit over the worst input of each size class.
 var growth_claims: [metric_count]?f64 = @splat(null);
@@ -362,6 +363,10 @@ pub fn forwardedArguments() []const []const u8 {
     return forwarded[0..forwarded_count];
 }
 
+pub fn hadKeepCost() bool {
+    return had_keep_cost;
+}
+
 /// Remove performance options from argv and remember them for every child
 /// process. A process started without them inherits the parent's through
 /// `ROC_STAR_PERF`. Call before any other argument handling.
@@ -476,6 +481,69 @@ pub fn replayFlags(buffer: []u8) []const u8 {
 /// least PERCENT of the original cost" into a budget the minimizer's
 /// re-executions fail on, so libFuzzer's crash minimizer shrinks the input
 /// while keeping it expensive. Runs in the supervisor before dispatch.
+pub fn isBudgetFlagFor(arg: []const u8, metric: Metric, per_byte: bool) bool {
+    if (!std.mem.startsWith(u8, arg, "--max-")) return false;
+    const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return false;
+    var name = arg["--max-".len..eq];
+    var arg_per_byte = false;
+    if (std.mem.endsWith(u8, name, "-per-byte")) {
+        arg_per_byte = true;
+        name = name[0 .. name.len - "-per-byte".len];
+    }
+    const arg_metric = metricFromFlag(name) orelse return false;
+    return arg_metric == metric and arg_per_byte == per_byte;
+}
+
+/// Filter inherited/CLI options before appending the derived `--keep-cost`
+/// budget, copying kept entries into `out_buf` so rewriting `env_buffer`
+/// never aliases slices in `existing`.
+pub fn mergeKeepCostFlags(
+    existing: []const []const u8,
+    metric: Metric,
+    per_byte: bool,
+    derived_flag: []const u8,
+    out_buf: []u8,
+    out_args: [][]const u8,
+) error{ TooManyOptions, OptionBufferTooSmall }!struct { text: [:0]u8, count: usize } {
+    var scratch: [4096]u8 = undefined;
+    var scratch_len: usize = 0;
+    var offsets: [64]usize = undefined;
+    var lengths: [64]usize = undefined;
+    var count: usize = 0;
+
+    for (existing) |arg| {
+        if (std.mem.startsWith(u8, arg, "--keep-cost=")) continue;
+        if (isBudgetFlagFor(arg, metric, per_byte)) continue;
+        if (count >= offsets.len or count >= out_args.len) return error.TooManyOptions;
+        if (scratch_len + arg.len + 1 >= scratch.len) return error.OptionBufferTooSmall;
+        offsets[count] = scratch_len;
+        lengths[count] = arg.len;
+        @memcpy(scratch[scratch_len..][0..arg.len], arg);
+        scratch_len += arg.len;
+        scratch[scratch_len] = '\n';
+        scratch_len += 1;
+        count += 1;
+    }
+
+    if (count >= out_args.len) return error.TooManyOptions;
+    if (scratch_len + derived_flag.len + 1 >= out_buf.len) return error.OptionBufferTooSmall;
+    @memcpy(out_buf[0..scratch_len], scratch[0..scratch_len]);
+    const derived_offset = scratch_len;
+    @memcpy(out_buf[derived_offset..][0..derived_flag.len], derived_flag);
+    var total_len = derived_offset + derived_flag.len;
+    out_buf[total_len] = '\n';
+    total_len += 1;
+    out_buf[total_len] = 0;
+
+    for (0..count) |i| {
+        out_args[i] = out_buf[offsets[i]..][0..lengths[i]];
+    }
+    out_args[count] = out_buf[derived_offset..][0..derived_flag.len];
+    count += 1;
+
+    return .{ .text = out_buf[0..total_len :0], .count = count };
+}
+
 pub fn prepareKeepCost(argc: c_int, argv: [*][*:0]u8) void {
     const kc = keep_cost orelse return;
     if (argc < 3 or !std.mem.eql(u8, std.mem.span(argv[1]), "minimize")) fatal("--keep-cost applies only to minimize", .{});
@@ -493,12 +561,48 @@ pub fn prepareKeepCost(argc: c_int, argv: [*][*:0]u8) void {
     var flag_buffer: [128]u8 = undefined;
     const flag = budget.flag(&flag_buffer, .{ .metric = kc.spec.metric, .per_byte = kc.spec.per_byte, .limit = limit, .source = .command_line });
     progress("roc-star minimize: {s} costs {d:.1} {s}{s} ({d} bytes); keeping inputs that cost at least {d:.1} ({d}%), as the budget {s}\n", .{ path, original, metricFlag(kc.spec.metric), if (kc.spec.per_byte) " per byte" else "", bytes.len, keep, kc.percent, flag });
-    // Replace the inherited options: the children see only the derived budget.
-    const text = std.fmt.bufPrintSentinel(&env_buffer, "{s}\n", .{flag}, 0) catch fatal("option too long", .{});
-    _ = setenv(env_name, text.ptr, 1);
-    forwarded[0] = text[0 .. text.len - 1];
-    forwarded_count = 1;
+    // Preserve non-conflicting options (e.g. --per-byte-floor, other --max-*
+    // limits, --max-growth) while dropping --keep-cost and any prior limit on
+    // the exact (metric, per_byte) pair being replaced.
+    const merged = mergeKeepCostFlags(
+        forwarded[0..forwarded_count],
+        kc.spec.metric,
+        kc.spec.per_byte,
+        flag,
+        &env_buffer,
+        &forwarded,
+    ) catch |err| switch (err) {
+        error.TooManyOptions => fatal("too many performance options to forward", .{}),
+        error.OptionBufferTooSmall => fatal("performance options exceed {d} bytes", .{env_buffer.len}),
+    };
+    _ = setenv(env_name, merged.text.ptr, 1);
+    forwarded_count = merged.count;
+    had_keep_cost = true;
     keep_cost = null;
+}
+
+test "mergeKeepCostFlags preserves non-conflicting flags and drops aliasing" {
+    var buf: [4096]u8 = undefined;
+    var args: [64][]const u8 = undefined;
+    const initial = "--keep-cost=instructions-per-byte:90\n--per-byte-floor=64\n--max-allocs=200\n--max-instructions-per-byte=50\n--max-instructions=5000\n--max-growth=instructions:1\n";
+    @memcpy(buf[0..initial.len], initial);
+    buf[initial.len] = 0;
+    var existing: [6][]const u8 = undefined;
+    var it = std.mem.splitScalar(u8, buf[0..initial.len], '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        existing[n] = line;
+        n += 1;
+    }
+    const merged = try mergeKeepCostFlags(existing[0..n], .instructions, true, "--max-instructions-per-byte=123", &buf, &args);
+    try std.testing.expectEqual(@as(usize, 5), merged.count);
+    try std.testing.expectEqualStrings("--per-byte-floor=64", args[0]);
+    try std.testing.expectEqualStrings("--max-allocs=200", args[1]);
+    try std.testing.expectEqualStrings("--max-instructions=5000", args[2]);
+    try std.testing.expectEqualStrings("--max-growth=instructions:1", args[3]);
+    try std.testing.expectEqualStrings("--max-instructions-per-byte=123", args[4]);
+    try std.testing.expectEqualStrings("--per-byte-floor=64\n--max-allocs=200\n--max-instructions=5000\n--max-growth=instructions:1\n--max-instructions-per-byte=123\n", merged.text);
 }
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {

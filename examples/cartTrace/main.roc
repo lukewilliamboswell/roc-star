@@ -141,4 +141,37 @@ expect Model.check_recording(config, lost_record) == Incomplete({ lost: 1, ended
 ## A recording made with hashed payloads holds no action to read.
 expect Model.check_recording(config, hashed) == Unreadable("the recording's payloads is \"hashed\", and this machine needs \"full\"")
 
+## Two-sided check via `Model.observed_machine` and `Model.trace_coverage`.
+expect {
+	observed_cart = Model.observed_machine({
+		init: Cart.init,
+		enabled: |_| [],
+		step: Cart.update,
+		expected: |order, action| Cart.update(order, action).status,
+		equivalent: |a, b| a == b,
+		rules: [Model.sometimes("reaches paid", |order| order.status == Paid)],
+	})
+	good = [
+		{ action: Add({ item: "tea", cents: 300 }), observed: Open },
+		{ action: Checkout, observed: Due(300) },
+		{ action: Pay(300), observed: Paid },
+	]
+	bad = [{ action: Checkout, observed: Paid }]
+	cov = Model.trace_coverage(
+		observed_cart,
+		good,
+		|ev| match ev.action {
+			Add(_) => "add"
+			Remove(_) => "remove"
+			Checkout => "checkout"
+			Pay(_) => "pay"
+			Ship => "ship"
+		},
+	)
+	Model.check_trace(observed_cart, { allows: |_, _| Ok({}), finished: |_| Bool.True }, good).is_accepted()
+		and !Model.check_trace(observed_cart, { allows: |_, _| Ok({}), finished: |_| Bool.True }, bad).is_accepted()
+		and cov.reached == ["reaches paid"]
+		and !cov.vacuous_pass
+}
+
 target = Model.trace_target(config)
