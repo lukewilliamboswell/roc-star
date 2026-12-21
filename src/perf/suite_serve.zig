@@ -46,7 +46,7 @@ const overview = [_]Query{
     .{ .key = "assurance", .statement = "SELECT * FROM v_assurance_summary ORDER BY seq_order", .requires_table = "v_assurance_summary" },
     .{ .key = "repairs", .statement = "SELECT target_id,failure_mode FROM v_repair_queue WHERE status IN ('finding','error','inconclusive')", .requires_table = "v_repair_queue" },
     .{ .key = "notes", .statement = "SELECT * FROM notes ORDER BY note_id" },
-    .{ .key = "evidence_links", .statement = "SELECT * FROM evidence_links ORDER BY link_id" },
+    .{ .key = "evidence_links", .statement = "SELECT min(link_id) AS link_id,from_target_id,to_target_id,link_kind,min(witness_id) AS witness_id,CASE WHEN count(*)>1 AND max(note) IS NULL THEN count(*)||' witnesses' ELSE max(note) END AS note FROM evidence_links GROUP BY from_target_id,to_target_id,link_kind ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
     glyph("bench_points", "SELECT b.target_id,b.case_id,b.case_index,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric WHERE b.probe_seq=0 AND b.in_fit=1", "case_index,case_id"),
     glyph("fuzz_points", "SELECT target_id,tick_idx,elapsed_ms,accepted,goals_reached FROM fuzz_progress_ticks", "tick_idx"),
@@ -64,10 +64,10 @@ const scoped_assurance: Query = .{
 const related_links: Query = .{
     .key = "related_links",
     .statement =
-    \\SELECT el.link_id,
+    \\SELECT min(el.link_id) AS link_id,
     \\       el.link_kind,
     \\       CASE WHEN el.from_target_id=?1 THEN 'outgoing' ELSE 'incoming' END AS direction,
-    \\       el.note,
+    \\       CASE WHEN count(*)>1 AND max(el.note) IS NULL THEN count(*)||' witnesses' ELSE max(el.note) END AS note,
     \\       peer.target_id AS peer_target_id,
     \\       peer.name AS peer_name,
     \\       peer.kind AS peer_kind,
@@ -84,14 +84,15 @@ const related_links: Query = .{
     \\JOIN targets peer ON peer.target_id=CASE WHEN el.from_target_id=?1 THEN el.to_target_id ELSE el.from_target_id END
     \\LEFT JOIN mutant_summaries ms ON ms.target_id=peer.target_id
     \\WHERE el.from_target_id=?1 OR el.to_target_id=?1
-    \\ORDER BY el.link_id
+    \\GROUP BY el.from_target_id, el.to_target_id, el.link_kind
+    \\ORDER BY link_id
     ,
     .requires_table = "mutant_summaries",
     .fallback_statement =
-    \\SELECT el.link_id,
+    \\SELECT min(el.link_id) AS link_id,
     \\       el.link_kind,
     \\       CASE WHEN el.from_target_id=?1 THEN 'outgoing' ELSE 'incoming' END AS direction,
-    \\       el.note,
+    \\       CASE WHEN count(*)>1 AND max(el.note) IS NULL THEN count(*)||' witnesses' ELSE max(el.note) END AS note,
     \\       peer.target_id AS peer_target_id,
     \\       peer.name AS peer_name,
     \\       peer.kind AS peer_kind,
@@ -101,7 +102,8 @@ const related_links: Query = .{
     \\FROM evidence_links el
     \\JOIN targets peer ON peer.target_id=CASE WHEN el.from_target_id=?1 THEN el.to_target_id ELSE el.from_target_id END
     \\WHERE el.from_target_id=?1 OR el.to_target_id=?1
-    \\ORDER BY el.link_id
+    \\GROUP BY el.from_target_id, el.to_target_id, el.link_kind
+    \\ORDER BY link_id
     ,
 };
 
@@ -762,6 +764,25 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     const fuzz_read = try std.json.parseFromSlice(std.json.Value, reply, fuzz_resp.body, .{});
     try std.testing.expectEqual(@as(usize, 1), fuzz_read.value.object.get("assurance").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 2), fuzz_read.value.object.get("related_links").?.array.items.len);
+
+    // Multiple witness-level fuzz_to_profile links between the same pair must
+    // collapse to one grouped row with a witness count in both overview and detail views.
+    _ = try writer.storeWitness(&.{ 'r', 1, 255 }, "second input");
+    _ = try writer.storeWitness(&.{ 'r', 2, 255 }, "third input");
+    try writer.exec(
+        \\INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,witness_id) VALUES
+        \\  (3,5,'fuzz_to_profile',1),(3,5,'fuzz_to_profile',2),(3,5,'fuzz_to_profile',3);
+    );
+    const grouped_suite_resp = State.handle(&state, reply, "suite", get);
+    try std.testing.expectEqual(@as(u16, 200), grouped_suite_resp.status);
+    const grouped_suite = try std.json.parseFromSlice(std.json.Value, reply, grouped_suite_resp.body, .{});
+    const grouped_links = grouped_suite.value.object.get("evidence_links").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), grouped_links.len);
+    try std.testing.expectEqualStrings("3 witnesses", grouped_links[3].object.get("note").?.string);
+    const grouped_fuzz_resp = State.handle(&state, reply, "fuzz/3", get);
+    try std.testing.expectEqual(@as(u16, 200), grouped_fuzz_resp.status);
+    const grouped_fuzz = try std.json.parseFromSlice(std.json.Value, reply, grouped_fuzz_resp.body, .{});
+    try std.testing.expectEqual(@as(usize, 3), grouped_fuzz.value.object.get("related_links").?.array.items.len);
     const file_rows = model_read.value.object.get("report_file").?.array.items;
     try std.testing.expectEqualStrings("report.sqlite", file_rows[0].object.get("name").?.string);
     const model_bins = model_read.value.object.get("companion_histogram").?.array.items;
