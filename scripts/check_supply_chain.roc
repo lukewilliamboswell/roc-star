@@ -105,6 +105,11 @@ validate_platform_packages! = |root| {
 			return Err(SolverRootPackageNotInPlatformHeader(url))
 		}
 	}
+	# platform/checker.roc exposes the pure verification modules and must have
+	# zero external dependencies.
+	for url in Tooling.header_urls(Path.read_utf8!(Path.join(root, "platform/checker.roc"))?) {
+		return Err(CheckerPackageMustHaveNoDependencies(url))
+	}
 	Ok({})
 }
 
