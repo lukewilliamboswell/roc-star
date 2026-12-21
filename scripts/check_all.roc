@@ -40,6 +40,7 @@ check_platform! = |roc| {
 	Script.info!("CHECK", "Formatting, type-checking and testing the platform with the pinned Roc release")?
 	roc.run!(["fmt", "--check", "platform", "examples", "tests", "trophy-case"])?
 	roc.run!(["check", "platform/main.roc"])?
+	roc.run!(["check", "platform/checker.roc"])?
 	# One run on the root covers the expects of every module it imports.
 	roc.run!(["test", "platform/main.roc"])?
 	# Tests that use only what the platform exposes live outside it, so that
@@ -48,6 +49,7 @@ check_platform! = |roc| {
 	# Machines that check the suite's own recording, and an app's.
 	roc.run!(["test", "tests/trace/main.roc"])?
 	roc.run!(["test", "tests/solve/main.roc"])?
+	roc.run!(["test", "tests/solve/LratTests.roc"])?
 	roc.run!(["test", "tests/solve/proofs/main.roc"])?
 	# The solver against brute force, through the internal modules that
 	# platform/solver.roc exposes to this root alone.
