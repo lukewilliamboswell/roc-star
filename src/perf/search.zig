@@ -23,6 +23,7 @@ const abi = @import("../roc_platform_abi.zig");
 const counters = @import("counters.zig");
 const budget = @import("budget.zig");
 const agent = @import("agent.zig");
+const commands = @import("../commands.zig");
 
 // ---------------------------------------------------------------------------
 // Metrics
@@ -472,12 +473,6 @@ pub fn enforce(input: []const u8, costs: Costs) void {
     var buffer: [512]u8 = undefined;
     writeFd(2, budget.describe(&buffer, violation));
     host.?.fail();
-}
-
-/// Every command-line budget as flags, for the follow-up commands printed
-/// with a failure.
-pub fn replayFlags(buffer: []u8) []const u8 {
-    return budget.commandLineFlags(buffer);
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,7 +1283,8 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
     const name = if (host) |h| h.target_name(&name_buffer) else "target";
     // The selected property goes into every command printed, so a command
     // also works on a suite.
-    const exe = if (host != null) (std.fmt.allocPrint(arena, "{s} {s}", .{ agent.shellWord(arena, std.mem.span(argv[0])), agent.targetWord(arena, name) }) catch "TARGET") else agent.shellWord(arena, std.mem.span(argv[0]));
+    const target: []const []const u8 = if (host != null) &.{commands.targetOption(arena, name)} else &.{};
+    const program = std.mem.concat(arena, []const u8, &.{ &.{std.mem.span(argv[0])}, target }) catch &.{};
     var over: std.ArrayList(struct { row: CostRow, text: []const u8 }) = .empty;
     var rejected: usize = 0;
     for (rows) |r| {
@@ -1308,10 +1304,13 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
     doc.section("Findings");
     if (over.items.len == 0) doc.raw("none\n");
     var budget_flags: [1024]u8 = undefined;
-    const flags = budget.commandLineFlags(&budget_flags);
+    var flags: std.ArrayList([]const u8) = .empty;
+    var each = std.mem.tokenizeScalar(u8, budget.commandLineFlags(&budget_flags), ' ');
+    while (each.next()) |one| flags.append(arena, one) catch {};
+    flags.append(arena, agent.flag) catch {};
     for (over.items[0..@min(10, over.items.len)], 1..) |o, i| {
         doc.p("### {d}. over budget: {s} ({d} bytes)\n- {s}\n", .{ i, o.row.name, o.row.len, o.text });
-        doc.p("- reproduce: `{s} replay {s}{s} --agent`\n", .{ exe, agent.shellWord(arena, o.row.name), flags });
+        doc.command("reproduce", commands.line(arena, std.mem.concat(arena, []const u8, &.{ program, &.{ "replay", o.row.name }, flags.items }) catch &.{}));
     }
     doc.section("Inputs");
     doc.raw("| input | bytes | instructions | allocs | requested | peak live | stack | time | verdict |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
@@ -1344,11 +1343,17 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
     doc.p("- instructions and time are the minimum of {d} runs; the other metrics are exact; stack is measured only in a --fuzz build\n", .{runs});
     if (!budget.active()) doc.raw("- no budget is set: pass --max-METRIC=N or declare one with Target.with_budget to judge inputs\n");
     doc.section("Next commands");
-    var again: std.ArrayList(u8) = .empty;
-    again.print(arena, "{s} cost", .{exe}) catch {};
-    for (2..@intCast(argc)) |i| again.print(arena, " {s}", .{agent.shellWord(arena, std.mem.span(argv[i]))}) catch {};
-    again.print(arena, "{s} --agent", .{flags}) catch {};
-    doc.p("- re-run: `{s}`\n", .{again.items});
+    var again: std.ArrayList([]const u8) = .empty;
+    again.appendSlice(arena, program) catch {};
+    for (1..@intCast(argc)) |i| {
+        const arg = std.mem.span(argv[i]);
+        const repeated = for (flags.items) |one| {
+            if (std.mem.eql(u8, one, arg)) break true;
+        } else false;
+        if (!repeated) again.append(arena, arg) catch {};
+    }
+    again.appendSlice(arena, flags.items) catch {};
+    doc.command("re-run", commands.line(arena, again.items));
     doc.raw("- no JSON report for cost: the table above is the result\n");
     doc.emit();
     std.c._exit(if (over.items.len != 0) 1 else 0);

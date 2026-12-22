@@ -3,6 +3,8 @@
 const std = @import("std");
 const db = @import("../report_db.zig");
 const serve = @import("serve.zig");
+const recorded_commands = @import("../recorded_commands.zig");
+const commands = @import("../commands.zig");
 
 const Query = struct {
     key: []const u8,
@@ -273,6 +275,13 @@ fn valueJson(j: *std.json.Stringify, value: db.Value) !void {
     }
 }
 
+/// The recording and the program serving it, for the commands of a target.
+const Source = struct {
+    database_path: []const u8,
+    program: ?[]const u8 = null,
+    shells: []const commands.Shell = commands.host_shells,
+};
+
 const Params = struct { target_id: i64 = 0, case_id: i64 = 0, diff_case: i64 = 0, series: ?[]const u8 = null, report_name: ?[]const u8 = null };
 
 fn queryRows(database: db.Database, out: *std.Io.Writer.Allocating, j: *std.json.Stringify, query: Query, params: Params, count: u8) !usize {
@@ -323,7 +332,7 @@ fn queryRows(database: db.Database, out: *std.Io.Writer.Allocating, j: *std.json
     return rows;
 }
 
-fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query, params: Params, count: u8, include_target: bool) ![]const u8 {
+fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query, params: Params, count: u8, detail: ?Source) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
     try j.beginObject();
@@ -331,11 +340,14 @@ fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query
         try j.objectField("report_file");
         try j.write([_]struct { name: []const u8 }{.{ .name = name }});
     }
-    if (include_target) {
+    if (detail) |from| {
         _ = try queryRows(database, &out, &j, run_metadata, .{}, 0);
         _ = try queryRows(database, &out, &j, navigation, .{}, 0);
         _ = try queryRows(database, &out, &j, target, params, 1);
         _ = try queryRows(database, &out, &j, notes, params, 1);
+        try j.objectField("commands");
+        const program = try recorded_commands.executable(arena, profile_command.io(), database, params.target_id, from.program);
+        try j.write(if (program) |executable| try recorded_commands.rows(arena, database, params.target_id, .{ .database_path = from.database_path, .executable = executable, .shells = from.shells }) else &.{});
     }
     for (queries) |query| {
         const rows = try queryRows(database, &out, &j, query, params, count);
@@ -434,8 +446,9 @@ fn parseId(raw: []const u8) ?i64 {
     return if (id > 0) id else null;
 }
 
-fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: serve.Request, report_name: []const u8) !serve.Response {
-    if (eql(u8, api, "suite")) return .{ .body = try slice(arena, database, &overview, .{ .report_name = report_name }, 0, false) };
+fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: serve.Request, from: Source) !serve.Response {
+    const report_name = std.fs.path.basename(from.database_path);
+    if (eql(u8, api, "suite")) return .{ .body = try slice(arena, database, &overview, .{ .report_name = report_name }, 0, null) };
     var path = std.mem.splitScalar(u8, api, '/');
     const discipline = path.next() orelse return error.NotFound;
     const id = parseId(path.next() orelse return error.NotFound) orelse return error.BadId;
@@ -445,30 +458,30 @@ fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: s
     if (eql(u8, discipline, "witness")) {
         if (eql(u8, suffix, "raw")) return rawWitness(arena, database, id);
         if (suffix.len != 0) return error.NotFound;
-        return .{ .body = try slice(arena, database, &witness, params, 1, false) };
+        return .{ .body = try slice(arena, database, &witness, params, 1, null) };
     }
-    if (eql(u8, discipline, "source") and suffix.len == 0) return .{ .body = try slice(arena, database, &source, params, 1, false) };
+    if (eql(u8, discipline, "source") and suffix.len == 0) return .{ .body = try slice(arena, database, &source, params, 1, null) };
     if (!try targetMatches(database, id, discipline)) return error.NotFound;
     if (eql(u8, discipline, "bench") and suffix.len > 0) {
         params.case_id = parseId(serve.queryParam(arena, req.query, "case") orelse "") orelse return error.BadId;
         if (!try caseBelongs(database, id, params.case_id)) return error.NotFound;
-        if (eql(u8, suffix, "runs")) return .{ .body = try slice(arena, database, &runs, params, 2, false) };
+        if (eql(u8, suffix, "runs")) return .{ .body = try slice(arena, database, &runs, params, 2, null) };
         if (!eql(u8, suffix, "flame")) return error.NotFound;
         params.series = serve.queryParam(arena, req.query, "series") orelse "cpu";
         if (serve.queryParam(arena, req.query, "diff_case")) |diff| {
             params.diff_case = parseId(diff) orelse return error.BadId;
             if (!try caseBelongs(database, id, params.diff_case)) return error.NotFound;
         }
-        return .{ .body = try slice(arena, database, &flame, params, 4, false) };
+        return .{ .body = try slice(arena, database, &flame, params, 4, null) };
     }
     if (suffix.len > 0) return error.NotFound;
     params.report_name = report_name;
     if (eql(u8, discipline, "profile") and try tableExists(database, "probes")) {
         if (serve.queryParam(arena, req.query, "probe")) |value| params.case_id = parseId(value) orelse return error.BadId;
-        return .{ .body = try slice(arena, database, &profile_probe, params, 2, true) };
+        return .{ .body = try slice(arena, database, &profile_probe, params, 2, from) };
     }
     const queries: []const Query = if (eql(u8, discipline, "bench")) &bench else if (eql(u8, discipline, "fuzz")) &fuzz else if (eql(u8, discipline, "model")) &model else if (eql(u8, discipline, "solve")) &solve else if (eql(u8, discipline, "profile")) &profile else return error.NotFound;
-    return .{ .body = try slice(arena, database, queries, params, 1, true) };
+    return .{ .body = try slice(arena, database, queries, params, 1, from) };
 }
 
 fn tableExists(database: db.Database, table: []const u8) !bool {
@@ -514,7 +527,9 @@ fn trySnapshot(path: [:0]const u8) db.Error!db.Database {
 
 const State = struct {
     path: [:0]const u8,
+    /// The program for new measurements, when the report is live.
     executable: ?[]const u8 = null,
+    source: Source,
     job: serve.Job = .{},
     probe_id: i64 = 0,
     probe_target: i64 = 0,
@@ -597,7 +612,7 @@ const State = struct {
 
     fn probeError(arena: std.mem.Allocator, err: anyerror) serve.Response {
         return switch (err) {
-            error.ArchiveOnly => serve.errorJson(arena, 409, "Open the report with TARGET suite --serve to run new measurements."),
+            error.ArchiveOnly => serve.errorJson(arena, 409, "Run the suite with --serve to take new measurements."),
             error.Busy => serve.errorJson(arena, 409, "Wait for the current suite or probe to finish."),
             error.BadProbe, error.BadId => serve.errorJson(arena, 400, "Supply a target ID and valid probe inputs."),
             error.NotFound => serve.errorJson(arena, 404, "No matching target, witness or probe."),
@@ -626,7 +641,7 @@ const State = struct {
             });
             return .{ .body = body };
         }
-        return read(arena, database, api, req, std.fs.path.basename(self.path)) catch |err| switch (err) {
+        return read(arena, database, api, req, self.source) catch |err| switch (err) {
             error.NotFound => serve.errorJson(arena, 404, "No matching suite data."),
             error.BadId => serve.errorJson(arena, 400, "Supply a positive numeric ID."),
             error.ResultTooLarge => serve.errorJson(arena, 413, "This slice is too large. Use a narrower SQL query."),
@@ -693,7 +708,16 @@ pub fn run(path: []const u8, executable: ?[]const u8, options: serve.Options) no
         std.c._exit(2);
     };
     database.close();
-    var state: State = .{ .path = z_path, .executable = executable };
+    // The commands sent must run from any directory.
+    const root = std.process.currentPathAlloc(profile_command.io(), gpa) catch std.c._exit(2);
+    var state: State = .{
+        .path = z_path,
+        .executable = executable,
+        .source = .{
+            .database_path = std.fs.path.resolve(gpa, &.{ root, path }) catch std.c._exit(2),
+            .program = std.process.executablePathAlloc(profile_command.io(), gpa) catch null,
+        },
+    };
     serve.run(.{
         .ctx = &state,
         .handle = State.handle,
@@ -749,7 +773,7 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     defer arena.free(witness_path);
     const raw_path = try std.fmt.allocPrint(arena, "{s}/raw", .{witness_path});
     defer arena.free(raw_path);
-    var state: State = .{ .path = path };
+    var state: State = .{ .path = path, .source = .{ .database_path = "/tmp/report.sqlite" } };
     var reply_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer reply_arena.deinit();
     const reply = reply_arena.allocator();
@@ -759,6 +783,9 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         try std.testing.expectEqual(@as(u16, 200), response.status);
         const parsed = try std.json.parseFromSlice(std.json.Value, reply, response.body, .{});
         try std.testing.expect(parsed.value.object.count() > 0);
+        // No program is known to run this recording, so none is offered.
+        const detail = !eql(u8, api, "suite") and !std.mem.startsWith(u8, api, "witness");
+        if (parsed.value.object.get("commands")) |sent| try std.testing.expectEqual(@as(usize, 0), sent.array.items.len) else try std.testing.expect(!detail);
     }
     try writer.exec("UPDATE targets SET status='finding' WHERE target_id=3");
     try writer.exec("INSERT INTO fuzz_findings(target_id,finding_kind,message,original_bytes) VALUES(3,'roc_crash','example failed',3)");
@@ -908,7 +935,7 @@ test "one server measures again after a measurement" {
     defer suite.deinit();
     const arena = suite.arena.allocator();
     // The fixture stands in for a probe: it runs for a moment and exits 0.
-    var state: State = .{ .path = suite.path, .executable = std.mem.span(fixture) };
+    var state: State = .{ .path = suite.path, .executable = std.mem.span(fixture), .source = .{ .database_path = suite.path } };
     const post: serve.Request = .{ .method = "POST", .path = "", .target = "", .query = "", .keep_alive = true, .body = "{\"target_id\":1}" };
     for (0..3) |_| {
         try std.testing.expectEqual(@as(u16, 202), State.handle(&state, arena, "bench/runs", post).status);
@@ -935,7 +962,7 @@ test "one server measures again after a measurement" {
 test "a request waits for a measurement that holds the database" {
     var suite: TestSuite = try .init();
     defer suite.deinit();
-    var state: State = .{ .path = suite.path };
+    var state: State = .{ .path = suite.path, .source = .{ .database_path = suite.path } };
     const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "target=1", .keep_alive = true };
     const writer = try db.Database.openProbeWriter(suite.path);
     try writer.finish();
@@ -968,7 +995,7 @@ test "the overview summarises every original profile input, and never a repeat" 
     const path = try std.fmt.allocPrintSentinel(arena, ".zig-cache/tmp/{s}/overview.sqlite", .{dir.sub_path}, 0);
     const writer = try db.Database.create(path);
     defer writer.close();
-    var state: State = .{ .path = path };
+    var state: State = .{ .path = path, .source = .{ .database_path = path } };
     const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
 
     // Every section is present and empty before anything is recorded.
@@ -1028,7 +1055,7 @@ test "sources carry the reason a file was refused, and recordings without one st
         \\INSERT INTO source_files(source_id,module,path,sha256,content,mtime_mismatch,mismatch_reason) VALUES (1,'main','other/main.roc','x','',1,'declares nothing the build has');
         \\INSERT INTO profile_coverage_lines(target_id,source_id,line,hits) VALUES (1,1,7,1);
     );
-    var state: State = .{ .path = path };
+    var state: State = .{ .path = path, .source = .{ .database_path = path } };
     const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
     const now = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
     try std.testing.expectEqualStrings("declares nothing the build has", rowsOf(now, "sources")[0].object.get("mismatch_reason").?.string);

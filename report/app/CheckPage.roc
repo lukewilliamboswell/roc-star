@@ -12,6 +12,7 @@ import SuiteLenses
 ## what was not checked. Search settings and solver figures come after that,
 ## under Details.
 CheckPage := [].{
+
 	## Which recorded thing a command acts on, as in the `commands` section.
 	Subject : { kind : Str, id : Str }
 
@@ -21,14 +22,18 @@ CheckPage := [].{
 		data : Signal(ctx, Decode.Slice),
 		row : Signal(ctx, Decode.Row),
 		token : Signal(ctx, Str),
+
 		## The heading that says what the evidence is, and the evidence.
 		evidence_title : Signal(ctx, Str),
 		evidence : List(Elem(ctx)),
+
 		## Whose commands to offer. The commands of the whole target always follow.
 		subjects : Signal(ctx, List(CheckPage.Subject)),
+
 		## Anything to do next besides running a command.
 		next : List(Elem(ctx)),
 		details : List(CheckPage.Detail(ctx)),
+
 		## The selected detail tab. Its id is part of the page's address.
 		tab : Engine.Cell(st, Str),
 	}
@@ -37,11 +42,18 @@ CheckPage := [].{
 	body : CheckPage.Body(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	body = |props| {
-		gaps = props.data.map2(props.row, |d, r| {
-			own = Outcome.unchecked(d, r)
-			# What the machine could not measure matters to a measurement only.
-			if Outcome.measures(Decode.text(r, "kind")) { own.concat(Outcome.run_gaps(d)) } else { own }
-		})
+		gaps = props.data.map2(
+			props.row,
+			|d, r| {
+				own = Outcome.unchecked(d, r)
+				# What the machine could not measure matters to a measurement only.
+				if Outcome.measures(Decode.text(r, "kind")) {
+					own.concat(Outcome.run_gaps(d))
+				} else {
+					own
+				}
+			},
+		)
 		commands = props.data.map2(props.subjects, CheckPage.commands_for)
 		notes = props.data.map(|d| Decode.rows(d, "notes").keep_if(|n| !Decode.text(n, "target_id").is_empty() and !Outcome.is_gap(n) and !["trace_target", "empty_mutant_inventory"].contains(Decode.text(n, "code"))))
 		links = props.data.map(Decode.related_links)
@@ -49,28 +61,47 @@ CheckPage := [].{
 			id: "notes",
 			label: "Notes",
 			hidden: notes.map(|ns| ns.is_empty()),
-			body: || Engine.element("ul", [Engine.class("check-list")], [
-				Engine.each(notes.map(|xs| Engine.Rows.distinct(xs, |n| Decode.text(n, "note_id"))), |n| Engine.element("li", [], [Engine.text_s(n.field(|v| Outcome.stop(Decode.text(v, "message"))))])),
-			]),
+			body: || Engine.element(
+				"ul",
+				[Engine.class("check-list")],
+				[
+					Engine.each(notes.map(|xs| Engine.Rows.distinct(xs, |n| Decode.text(n, "note_id"))), |n| Engine.element("li", [], [Engine.text_s(n.field(|v| Outcome.stop(Decode.text(v, "message"))))])),
+				],
+			),
 		})
-		Html.div("check-page", [
-			Engine.element("section", [Engine.class("check-section"), Engine.test_id("check-evidence")], [
-				Engine.element("h2", [], [Engine.text_s(props.evidence_title)]),
-				Html.div("check-evidence", props.evidence),
-			]),
-			Engine.element("section", [Engine.class("check-section"), Engine.test_id("check-next")], [
-				Html.h2("What to do next", ""),
-				# The list of the whole run, which mutants use, has no commands.
-				Engine.when(props.data.map(|d| Decode.missing(d, ["commands"]).is_empty()), || CheckPage.command_list(commands), || Engine.text("")),
-				Html.div("check-next-more", props.next),
-				CheckPage.related(links, props.token),
-			]),
-			Engine.element("section", [Engine.class("check-section"), Engine.test_id("check-unchecked")], [
-				Html.h2("What was not checked", ""),
-				CheckPage.gap_list(gaps),
-			]),
-			CheckPage.detail_section(details, props.tab),
-		])
+		Html.div(
+			"check-page",
+			[
+				Engine.element(
+					"section",
+					[Engine.class("check-section"), Engine.test_id("check-evidence")],
+					[
+						Engine.element("h2", [], [Engine.text_s(props.evidence_title)]),
+						Html.div("check-evidence", props.evidence),
+					],
+				),
+				Engine.element(
+					"section",
+					[Engine.class("check-section"), Engine.test_id("check-next")],
+					[
+						Html.h2("What to do next", ""),
+						# The list of the whole run, which mutants use, has no commands.
+						Engine.when(props.data.map(|d| Decode.missing(d, ["commands"]).is_empty()), || CheckPage.command_list(commands), || Engine.text("")),
+						Html.div("check-next-more", props.next),
+						CheckPage.related(links, props.token),
+					],
+				),
+				Engine.element(
+					"section",
+					[Engine.class("check-section"), Engine.test_id("check-unchecked")],
+					[
+						Html.h2("What was not checked", ""),
+						CheckPage.gap_list(gaps),
+					],
+				),
+				CheckPage.detail_section(details, props.tab),
+			],
+		)
 	}
 
 	## The name, the result as one badge and one sentence. Every kind of check
@@ -78,56 +109,105 @@ CheckPage := [].{
 	header : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
 	header = |data, row| {
 		reading = data.map2(row, Outcome.target)
-		Engine.element("header", [Engine.class_s(reading.map(|r| "check-header ${Outcome.tone_class(r.tone)}"))], [
-			Html.p_s(data.map2(row, CheckPage.kind_line), [Engine.class("suite-kind")]),
-			Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
-			Html.div("check-result", [
-				CheckPage.badge(reading),
-				Engine.element("p", [Engine.class("check-sentence"), Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
-			]),
-		])
+		Engine.element(
+			"header",
+			[Engine.class_s(reading.map(|r| "check-header ${Outcome.tone_class(r.tone)}"))],
+			[
+				Html.p_s(data.map2(row, CheckPage.kind_line), [Engine.class("suite-kind")]),
+				Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
+				Html.div(
+					"check-result",
+					[
+						CheckPage.badge(reading),
+						Engine.element("p", [Engine.class("check-sentence"), Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
+					],
+				),
+			],
+		)
 	}
 
 	badge : Signal(ctx, Outcome.Reading) -> Elem(ctx)
-	badge = |reading| Html.span_s(reading.map(|r| r.badge), [
-		Engine.class_s(reading.map(|r| "suite-badge ${Outcome.tone_class(r.tone)}")),
-		Engine.test_id("check-badge"),
-	])
+	badge = |reading| Html.span_s(
+		reading.map(|r| r.badge),
+		[
+			Engine.class_s(reading.map(|r| "suite-badge ${Outcome.tone_class(r.tone)}")),
+			Engine.test_id("check-badge"),
+		],
+	)
 
 	kind_line : Decode.Slice, Decode.Row -> Str
 	kind_line = |data, r| {
 		module_ = Decode.text(r, "module_hint")
-		time = match Decode.number(r, "duration_ms") { Ok(ms) => "took ${CheckPage.duration(ms)}", Err(_) => "" }
-		Str.join_with([
-			Outcome.kind_name(Outcome.kind_of(data, r)),
-			if module_.is_empty() { "" } else { "module ${module_}" },
-			time,
-		].drop_if(Str.is_empty), " · ")
+		time = match Decode.number(r, "duration_ms") {
+			Ok(ms) => "took ${CheckPage.duration(ms)}"
+			Err(_) => ""
+		}
+		Str.join_with(
+			[
+				Outcome.kind_name(Outcome.kind_of(data, r)),
+				if module_.is_empty() {
+					""
+				} else {
+					"module ${module_}"
+				},
+				time,
+			].drop_if(Str.is_empty),
+			" · ",
+		)
 	}
 
 	duration : F64 -> Str
-	duration = |ms| if ms < 1 { "under 1 ms" } else if ms < 1000 { "${Fmt.fixed(ms, 0)} ms" } else if ms < 60000 { "${Fmt.fixed(ms / 1000, 1)} s" } else { "${Fmt.fixed(ms / 60000, 1)} min" }
+	duration = |ms| if ms < 1 {
+		"under 1 ms"
+	} else if ms < 1000 {
+		"${Fmt.fixed(ms, 0)} ms"
+	} else if ms < 60000 {
+		"${Fmt.fixed(ms / 1000, 1)} s"
+	} else {
+		"${Fmt.fixed(ms / 60000, 1)} min"
+	}
 
 	gap_list : Signal(ctx, List(Str)) -> Elem(ctx)
 	gap_list = |gaps| Engine.when(
 		gaps.map(|xs| xs.is_empty()),
 		|| Html.p("The recording lists nothing that was left out.", ""),
-		|| Engine.element("ul", [Engine.class("check-list")], [
-			Engine.each(gaps.map(|xs| Engine.Rows.by_position(xs)), |gap| Engine.element("li", [], [CheckPage.rich(gap.item())])),
-		]),
+		|| Engine.element(
+			"ul",
+			[Engine.class("check-list")],
+			[
+				Engine.each(gaps.map(|xs| Engine.Rows.by_position(xs)), |gap| Engine.element("li", [], [CheckPage.rich(gap.item())])),
+			],
+		),
 	)
 
 	## Sentences mark a name from the user's code with backticks.
 	parts : Str -> List({ text : Str, code : Bool })
 	parts = |text| {
 		pieces = text.split_on("`")
-		if pieces.len() % 2 == 0 { return [{ text, code: False }] }
+		if pieces.len() % 2 == 0 {
+			return [{ text, code: False }]
+		}
 		pieces.map_with_index(|piece, i| { text: piece, code: i % 2 == 1 }).drop_if(|piece| piece.text.is_empty())
 	}
 
 	rich : Signal(ctx, Str) -> Elem(ctx)
-	rich = |text| Engine.each(text.map(|t| Engine.Rows.by_position(CheckPage.parts(t))), |entry|
-		Html.span_s(entry.item().map(|p| p.text), [Engine.class_s(entry.item().map(|p| if p.code { "suite-code" } else { "" }))])
+	rich = |text| Engine.each(
+		text.map(|t| Engine.Rows.by_position(CheckPage.parts(t))),
+		|entry|
+			Html.span_s(
+				entry.item().map(|p| p.text),
+				[
+					Engine.class_s(
+						entry.item().map(
+							|p| if p.code {
+								"suite-code"
+							} else {
+								""
+							},
+						),
+					),
+				],
+			),
 	)
 
 	expect CheckPage.parts("Rule `a b` is broken.") == [{ text: "Rule ", code: False }, { text: "a b", code: True }, { text: " is broken.", code: False }]
@@ -136,53 +216,134 @@ CheckPage := [].{
 	detail_section : List(CheckPage.Detail(ctx)), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	detail_section = |details, tab| {
-		visible = details.fold(Engine.const([]), |acc, d| acc.map2(d.hidden, |ids, hidden| if hidden { ids } else { ids.append(d.id) }))
-		current = visible.map2(tab.signal(), |ids, id| if ids.contains(id) { id } else { ids.first() ?? "" })
-		Engine.when(visible.map(|ids| !ids.is_empty()), || Engine.element("section", [Engine.class("check-section check-details"), Engine.test_id("check-details")], [
-			Html.h2("Details", ""),
-			SuiteLenses.strip({
-				label: "Details",
-				group: "details",
-				tabs: details.map(|d| { id: d.id, label: d.label, hidden: d.hidden }),
-				current,
-				click: |id| Engine.handle(|_| [tab.set(id)]),
-				key: Engine.handle_by({ current, visible }.Engine.Signal.map(|v| v), |v, press| [tab.set(SuiteLenses.beside(v.visible, v.current, press.heard == SuiteLenses.right))]),
-			}),
-			Engine.element("div", [Engine.class("check-detail"), Engine.attr("role", "tabpanel")], [
-				Engine.switch(current, details.map(|d| d.id).append(""), |id| match details.find_first(|d| d.id == id) {
-					Ok(d) => (d.body)()
-					Err(_) => Engine.text("")
-				}),
-			]),
-		]), || Engine.text(""))
+		visible = details.fold(
+			Engine.const([]),
+			|acc, d| acc.map2(
+				d.hidden,
+				|ids, hidden| if hidden {
+					ids
+				} else {
+					ids.append(d.id)
+				},
+			),
+		)
+		current = visible.map2(
+			tab.signal(),
+			|ids, id| if ids.contains(id) {
+				id
+			} else {
+				ids.first() ?? ""
+			},
+		)
+		Engine.when(
+			visible.map(|ids| !ids.is_empty()),
+			|| Engine.element(
+				"section",
+				[Engine.class("check-section check-details"), Engine.test_id("check-details")],
+				[
+					Html.h2("Details", ""),
+					SuiteLenses.strip({
+						label: "Details",
+						group: "details",
+						tabs: details.map(|d| { id: d.id, label: d.label, hidden: d.hidden }),
+						current,
+						click: |id| Engine.handle(|_| [tab.set(id)]),
+						key: Engine.handle_by({ current, visible }.Engine.Signal.map(|v| v), |v, press| [tab.set(SuiteLenses.beside(v.visible, v.current, press.heard == SuiteLenses.right))]),
+					}),
+					Engine.element(
+						"div",
+						[Engine.class("check-detail"), Engine.attr("role", "tabpanel")],
+						[
+							Engine.switch(
+								current,
+								details.map(|d| d.id).append(""),
+								|id| match details.find_first(|d| d.id == id) {
+									Ok(d) => (d.body)()
+									Err(_) => Engine.text("")
+								},
+							),
+						],
+					),
+				],
+			),
+			|| Engine.text(""),
+		)
 	}
 
 	related : Signal(ctx, List(Decode.RelatedLink)), Signal(ctx, Str) -> Elem(ctx)
-	related = |links, token| Engine.when(links.map(|xs| !xs.is_empty()), || Html.div("check-related", [
-		Html.h3("Checks of the same thing", ""),
-		Engine.element("ul", [Engine.class("check-list")], [
-			Engine.each(
-				links.map(|xs| Engine.Rows.distinct(xs, |l| if l.link_id.is_empty() { "${l.link_kind}:${l.peer_target_id.to_str()}" } else { l.link_id })),
-				|entry| {
-					link = entry.item()
-					Engine.element("li", [], [
-						Engine.element("a", [Engine.attr_s("href", link.map2(token.lift_row(), |l, key| Route.link(Route.target(l.peer_kind, l.peer_target_id), key)))], [Engine.text_s(link.map(|l| l.peer_name))]),
-						Engine.text_s(link.map(|l| " · ${CheckPage.link_words(l)}")),
-					])
-				},
-			),
-		]),
-	]), || Engine.text(""))
+	related = |links, token| Engine.when(
+		links.map(|xs| !xs.is_empty()),
+		|| Html.div(
+			"check-related",
+			[
+				Html.h3("Checks of the same thing", ""),
+				Engine.element(
+					"ul",
+					[Engine.class("check-list")],
+					[
+						Engine.each(
+							links.map(
+								|xs| Engine.Rows.distinct(
+									xs,
+									|l| if l.link_id.is_empty() {
+										"${l.link_kind}:${l.peer_target_id.to_str()}"
+									} else {
+										l.link_id
+									},
+								),
+							),
+							|entry| {
+								link = entry.item()
+								Engine.element(
+									"li",
+									[],
+									[
+										Engine.element("a", [Engine.attr_s("href", link.map2(token.lift_row(), |l, key| Route.link(Route.target(l.peer_kind, l.peer_target_id), key)))], [Engine.text_s(link.map(|l| l.peer_name))]),
+										Engine.text_s(link.map(|l| " · ${CheckPage.link_words(l)}")),
+									],
+								)
+							},
+						),
+					],
+				),
+			],
+		),
+		|| Engine.text(""),
+	)
 
 	link_words : Decode.RelatedLink -> Str
 	link_words = |l| {
 		what = match l.link_kind {
-			"solve_to_fuzz" => if l.direction == "outgoing" { "fuzz check that also tries the solver's examples" } else { "proof whose examples this check tries" }
-			"model_to_fuzz" => if l.direction == "outgoing" { "fuzz check that follows the same model" } else { "model this check follows" }
-			"mutants_to_spec" => if l.direction == "incoming" { "tests this check with deliberate faults" } else { "check these mutants test" }
-			"symbolic_to_model" => if l.direction == "incoming" { "proof about the same model" } else { "model this proof is about" }
-			"fuzz_to_profile" => if l.direction == "outgoing" { "profile of this check's inputs" } else { "fuzz check the inputs come from" }
-			"fuzz_to_bench" => if l.direction == "outgoing" { "benchmark of this check's inputs" } else { "fuzz check the inputs come from" }
+			"solve_to_fuzz" => if l.direction == "outgoing" {
+				"fuzz check that also tries the solver's examples"
+			} else {
+				"proof whose examples this check tries"
+			}
+			"model_to_fuzz" => if l.direction == "outgoing" {
+				"fuzz check that follows the same model"
+			} else {
+				"model this check follows"
+			}
+			"mutants_to_spec" => if l.direction == "incoming" {
+				"tests this check with deliberate faults"
+			} else {
+				"check these mutants test"
+			}
+			"symbolic_to_model" => if l.direction == "incoming" {
+				"proof about the same model"
+			} else {
+				"model this proof is about"
+			}
+			"fuzz_to_profile" => if l.direction == "outgoing" {
+				"profile of this check's inputs"
+			} else {
+				"fuzz check the inputs come from"
+			}
+			"fuzz_to_bench" => if l.direction == "outgoing" {
+				"benchmark of this check's inputs"
+			} else {
+				"fuzz check the inputs come from"
+			}
 			_ => Outcome.kind_name(l.peer_kind)
 		}
 		state = match l.peer_status {
@@ -191,7 +352,10 @@ CheckPage := [].{
 			"inconclusive" => ", no answer"
 			_ => ""
 		}
-		score = match l.peer_mutation_score_pct { Ok(pct) => ", ${Fmt.fixed(pct, 0)}% caught", Err(_) => "" }
+		score = match l.peer_mutation_score_pct {
+			Ok(pct) => ", ${Fmt.fixed(pct, 0)}% caught"
+			Err(_) => ""
+		}
 		"${what}${state}${score}"
 	}
 
@@ -209,87 +373,237 @@ CheckPage := [].{
 	shells = |rows| ["powershell", "sh"].keep_if(|shell| rows.any(|r| Decode.text(r, "shell") == shell))
 
 	shell_name : Str -> Str
-	shell_name = |shell| match shell { "powershell" => "PowerShell", "sh" => "Bash", _ => shell }
+	shell_name = |shell| match shell {
+		"powershell" => "PowerShell"
+		"sh" => "Bash"
+		_ => shell
+	}
 
 	## The commands the server sent, ready to run as they are. Nothing on this
 	## side builds or edits command text.
 	command_list : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
-	command_list = |rows| Engine.state({ shell: "", box: Engine.outbox({}), copied: "", blocked: False }, |state| {
-		all = rows.lift()
-		held = state.signal()
-		offered = all.map(CheckPage.shells)
-		shell = offered.map2(held, |names, s| if names.contains(s.shell) { s.shell } else { names.first() ?? "" })
-		shown = all.map2(shell, |rs, name| rs.keep_if(|r| Decode.text(r, "shell") == name))
-		Html.div("check-commands", [
-			Engine.on_post(held.map(|s| s.box), |(_, text)| [Clipboard.text(text)], state.on_result(|s, (id, _), result| if result.is_ok() { { ..s, copied: id, blocked: False } } else { { ..s, copied: "", blocked: True } })),
-			Engine.when(offered.map(|names| names.len() > 1), || Html.div("bench-segment", ["powershell", "sh"].map(|name|
-				Html.button(CheckPage.shell_name(name), [
-					Engine.class_s(shell.map(|s| if s == name { "active" } else { "" })),
-					Engine.attr_s("aria-pressed", shell.map(|s| if s == name { "true" } else { "false" })),
-				], state.update(|s| { ..s, shell: name, copied: "" })),
-			)), || Engine.text("")),
-			Engine.each(shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "command_id"))), |entry| {
-				r = entry.item()
-				Html.div("check-command", [
-					Html.div("check-command-head", [
-						Engine.element("h3", [], [Engine.text_s(r.map(|c| Decode.text(c, "label")))]),
-						Html.button_s(r.map2(held.lift_row(), |c, s| if s.copied == Decode.text(c, "command_id") { "Copied" } else { "Copy" }), [
-							Engine.class("small"),
-							Engine.test_id("check-copy-command"),
-							Engine.attr_s("aria-label", r.map2(held.lift_row(), |c, s| if s.copied == Decode.text(c, "command_id") { "Copied: ${Decode.text(c, "label")}" } else { "Copy command: ${Decode.text(c, "label")}" })),
-						], state.lift_row().update_by(r, |s, c| { ..s, box: s.box.post((Decode.text(c, "command_id"), Decode.text(c, "text"))), copied: "" })),
-					]),
-					Html.pre_s(r.map(|c| Decode.text(c, "text")), [Engine.class("suite-source check-command-text")]),
-				])
-			}),
-			Engine.when(all.map(|rs| rs.is_empty()), || Html.p("This recording has no command for this check.", "muted"), || Engine.text("")),
-			Html.p_s(held.map(|s| if s.blocked { "The browser blocked the copy. Select the text to copy it." } else if s.copied.is_empty() { "" } else { "Copied." }), [Engine.class("muted check-copy-status"), Engine.attr("role", "status")]),
-		])
-	})
+	command_list = |rows| Engine.state(
+		{ shell: "", box: Engine.outbox({}), copied: "", blocked: False },
+		|state| {
+			all = rows.lift()
+			held = state.signal()
+			offered = all.map(CheckPage.shells)
+			shell = offered.map2(
+				held,
+				|names, s| if names.contains(s.shell) {
+					s.shell
+				} else {
+					names.first() ?? ""
+				},
+			)
+			shown = all.map2(shell, |rs, name| rs.keep_if(|r| Decode.text(r, "shell") == name))
+			Html.div(
+				"check-commands",
+				[
+					Engine.on_post(
+						held.map(|s| s.box),
+						|(_, text)| [Clipboard.text(text)],
+						state.on_result(
+							|s, (id, _), result| if result.is_ok() {
+								{ ..s, copied: id, blocked: False }
+							} else {
+								{ ..s, copied: "", blocked: True }
+							},
+						),
+					),
+					Engine.when(
+						offered.map(|names| names.len() > 1),
+						|| Html.div(
+							"bench-segment",
+							["powershell", "sh"].map(
+								|name|
+									Html.button(
+										CheckPage.shell_name(name),
+										[
+											Engine.class_s(
+												shell.map(
+													|s| if s == name {
+														"active"
+													} else {
+														""
+													},
+												),
+											),
+											Engine.attr_s(
+												"aria-pressed",
+												shell.map(
+													|s| if s == name {
+														"true"
+													} else {
+														"false"
+													},
+												),
+											),
+										],
+										state.update(|s| { ..s, shell: name, copied: "" }),
+									),
+							),
+						),
+						|| Engine.text(""),
+					),
+					Engine.each(
+						shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "command_id"))),
+						|entry| {
+							r = entry.item()
+							Html.div(
+								"check-command",
+								[
+									Html.div(
+										"check-command-head",
+										[
+											Engine.element("h3", [], [Engine.text_s(r.map(|c| Decode.text(c, "label")))]),
+											Html.button_s(
+												r.map2(
+													held.lift_row(),
+													|c, s| if s.copied == Decode.text(c, "command_id") {
+														"Copied"
+													} else {
+														"Copy"
+													},
+												),
+												[
+													Engine.class("small"),
+													Engine.test_id("check-copy-command"),
+													Engine.attr_s(
+														"aria-label",
+														r.map2(
+															held.lift_row(),
+															|c, s| if s.copied == Decode.text(c, "command_id") {
+																"Copied: ${Decode.text(c, "label")}"
+															} else {
+																"Copy command: ${Decode.text(c, "label")}"
+															},
+														),
+													),
+												],
+												state.lift_row().update_by(r, |s, c| { ..s, box: s.box.post((Decode.text(c, "command_id"), Decode.text(c, "text"))), copied: "" }),
+											),
+										],
+									),
+									Html.pre_s(r.map(|c| Decode.text(c, "text")), [Engine.class("suite-source check-command-text")]),
+								],
+							)
+						},
+					),
+					Engine.when(all.map(|rs| rs.is_empty()), || Html.p("This recording has no command for this check.", "muted"), || Engine.text("")),
+					Html.p_s(
+						held.map(
+							|s| if s.blocked {
+								"The browser blocked the copy. Select the text to copy it."
+							} else if s.copied.is_empty() {
+								""
+							} else {
+								"Copied."
+							},
+						),
+						[Engine.class("muted check-copy-status"), Engine.attr("role", "status")],
+					),
+				],
+			)
+		},
+	)
 
 	## Text to paste into a Roc file. `text` must compile once the reader has
 	## filled in the one name that `note` tells them about.
 	snippet : { title : Str, note : Str, text : Signal(ctx, Str) } -> Elem(ctx)
-	snippet = |props| Engine.when(props.text.map(|t| !t.is_empty()), || Engine.state({ box: Engine.outbox({}), notice: "" }, |state| {
-		text = props.text.lift()
-		Html.div("check-command", [
-			Engine.on_post(state.signal().map(|s| s.box), |t| [Clipboard.text(t)], state.on_result(|s, _, result| { ..s, notice: if result.is_ok() { "Copied." } else { "The browser blocked the copy. Select the text to copy it." } })),
-			Html.div("check-command-head", [
-				Html.h3(props.title, ""),
-				Html.button("Copy", [Engine.class("small"), Engine.test_id("check-copy-roc"), Html.aria_label("Copy Roc code: ${props.title}")], state.update_by(text, |s, t| { box: s.box.post(t), notice: "" })),
-			]),
-			Html.p(props.note, "check-note"),
-			Html.pre_s(text, [Engine.class("suite-source check-command-text"), Engine.test_id("check-roc")]),
-			Html.p_s(state.signal().map(|s| s.notice), [Engine.class("muted check-copy-status"), Engine.attr("role", "status")]),
-		])
-	}), || Engine.text(""))
+	snippet = |props| Engine.when(
+		props.text.map(|t| !t.is_empty()),
+		|| Engine.state(
+			{ box: Engine.outbox({}), notice: "" },
+			|state| {
+				text = props.text.lift()
+				Html.div(
+					"check-command",
+					[
+						Engine.on_post(
+							state.signal().map(|s| s.box),
+							|t| [Clipboard.text(t)],
+							state.on_result(
+								|s, _, result| {
+									..s,
+									notice: if result.is_ok() {
+										"Copied."
+									} else {
+										"The browser blocked the copy. Select the text to copy it."
+									},
+								},
+							),
+						),
+						Html.div(
+							"check-command-head",
+							[
+								Html.h3(props.title, ""),
+								Html.button("Copy", [Engine.class("small"), Engine.test_id("check-copy-roc"), Html.aria_label("Copy Roc code: ${props.title}")], state.update_by(text, |s, t| { box: s.box.post(t), notice: "" })),
+							],
+						),
+						Html.p(props.note, "check-note"),
+						Html.pre_s(text, [Engine.class("suite-source check-command-text"), Engine.test_id("check-roc")]),
+						Html.p_s(state.signal().map(|s| s.notice), [Engine.class("muted check-copy-status"), Engine.attr("role", "status")]),
+					],
+				)
+			},
+		),
+		|| Engine.text(""),
+	)
 
 	## A short row of figures with plain labels.
 	facts : Signal(ctx, List((Str, Str))) -> Elem(ctx)
-	facts = |items| Engine.when(items.map(|xs| !xs.is_empty()), || Engine.element("dl", [Engine.class("check-facts")], [
-		Engine.each(items.map(|xs| Engine.Rows.distinct(xs, |(label, _)| label)), |entry| Html.div("", [
-			Engine.element("dt", [], [Engine.text_s(entry.field(|(label, _)| label))]),
-			Engine.element("dd", [], [Engine.text_s(entry.field(|(_, value)| value))]),
-		])),
-	]), || Engine.text(""))
+	facts = |items| Engine.when(
+		items.map(|xs| !xs.is_empty()),
+		|| Engine.element(
+			"dl",
+			[Engine.class("check-facts")],
+			[
+				Engine.each(
+					items.map(|xs| Engine.Rows.distinct(xs, |(label, _)| label)),
+					|entry| Html.div(
+						"",
+						[
+							Engine.element("dt", [], [Engine.text_s(entry.field(|(label, _)| label))]),
+							Engine.element("dd", [], [Engine.text_s(entry.field(|(_, value)| value))]),
+						],
+					),
+				),
+			],
+		),
+		|| Engine.text(""),
+	)
 
 	## Roc text for a recorded name, or Err when the text stands for something
 	## that cannot be written as Roc, such as a function or an opaque value.
 	roc_value : Str -> Try(Str, [NotRoc])
 	roc_value = |raw| {
 		text = raw.trim()
-		scan = text.to_utf8().fold({ quoted: False, escaped: False, bad: False }, |s, b| if s.escaped {
-			{ ..s, escaped: False }
-		} else if s.quoted {
-			if b == '\\' { { ..s, escaped: True } } else if b == '"' { { ..s, quoted: False } } else { s }
-		} else if b == '"' {
-			{ ..s, quoted: True }
-		} else if ['<', '>', '#', '\n', '\r', '`'].contains(b) {
-			{ ..s, bad: True }
+		scan = text.to_utf8().fold(
+			{ quoted: False, escaped: False, bad: False },
+			|s, b| if s.escaped {
+				{ ..s, escaped: False }
+			} else if s.quoted {
+				if b == '\\' {
+					{ ..s, escaped: True }
+				} else if b == '"' {
+					{ ..s, quoted: False }
+				} else {
+					s
+				}
+			} else if b == '"' {
+				{ ..s, quoted: True }
+			} else if ['<', '>', '#', '\n', '\r', '`'].contains(b) {
+				{ ..s, bad: True }
+			} else {
+				s
+			},
+		)
+		if text.is_empty() or scan.bad or scan.quoted or text.contains("…") or text.contains("...") {
+			Err(NotRoc)
 		} else {
-			s
-		})
-		if text.is_empty() or scan.bad or scan.quoted or text.contains("…") or text.contains("...") { Err(NotRoc) } else { Ok(text) }
+			Ok(text)
+		}
 	}
 
 	## An event as Roc. Only a tag, with or without arguments, is sure to be one:
@@ -299,9 +613,16 @@ CheckPage := [].{
 		text = CheckPage.roc_value(raw)?
 		name = (text.split_first("(").map_ok(|p| p.before)) ?? text
 		bytes = name.to_utf8()
-		upper = match bytes.first() { Ok(b) => b >= 'A' and b <= 'Z', Err(_) => False }
+		upper = match bytes.first() {
+			Ok(b) => b >= 'A' and b <= 'Z'
+			Err(_) => False
+		}
 		plain = bytes.all(|b| (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '_')
-		if upper and plain and (name == text or text.ends_with(")")) { Ok(text) } else { Err(NotRoc) }
+		if upper and plain and (name == text or text.ends_with(")")) {
+			Ok(text)
+		} else {
+			Err(NotRoc)
+		}
 	}
 
 	expect ["Enter", "Add(2)", "Arrive(\"bo\")"].all(|text| CheckPage.roc_tag(text) == Ok(text))

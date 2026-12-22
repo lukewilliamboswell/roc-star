@@ -46,10 +46,13 @@ const alloc_profile = @import("alloc_profile.zig");
 const counters = @import("counters.zig");
 const model = @import("model.zig");
 const suite_wire = @import("../suite_wire.zig");
+const verdicts = @import("../verdict.zig");
+const reasons_of = @import("../suite_reasons.zig");
 const profile_command = @import("profile_command.zig");
 const stats = @import("bench_stats.zig");
 const symbols = @import("symbols.zig");
 const agent = @import("agent.zig");
+const commands = @import("../commands.zig");
 const unwind = @import("unwind.zig");
 const bench_serve = @import("bench_serve.zig");
 const cases_mod = @import("bench_cases.zig");
@@ -3534,12 +3537,9 @@ const AgentContext = struct {
 };
 
 fn benchCommand(arena: std.mem.Allocator, ctx: *const AgentContext, workload: ?[]const u8) []const u8 {
-    var text: std.ArrayList(u8) = .empty;
-    text.print(arena, "{s} bench", .{agent.shellWord(arena, ctx.executable)}) catch {};
-    if (workload) |name| text.print(arena, " {s}", .{agent.shellWord(arena, name)}) catch {};
-    for (ctx.flags) |f| text.print(arena, " {s}", .{agent.shellWord(arena, f)}) catch {};
-    text.appendSlice(arena, " --agent") catch {};
-    return text.items;
+    const named: []const []const u8 = if (workload) |name| &.{name} else &.{};
+    const argv = std.mem.concat(arena, []const u8, &.{ &.{ ctx.executable, "bench" }, named, ctx.flags, &.{agent.flag} }) catch return "";
+    return commands.line(arena, argv);
 }
 
 const FailedCase = struct {
@@ -3870,10 +3870,10 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
     if (bench_sources) |map| for (map.values()) |s| {
         if (std.mem.startsWith(u8, s.text, "app ") or std.mem.startsWith(u8, s.text, "app[")) app_source = s.path;
     };
-    if (app_source) |path| {
-        const build = std.fmt.allocPrint(arena, "roc build --debug {s} --output={s}", .{ agent.shellWord(arena, path), agent.shellWord(arena, agent.freshPath(arena, ctx.executable)) }) catch "";
-        doc.command("rebuild after a change, to a fresh path (macOS can kill a binary replaced in place)", build);
-    } else doc.p("- rebuild after a change, to a fresh path (macOS can kill a binary replaced in place): `roc build --debug APP.roc --output={s}`\n", .{agent.shellWord(arena, agent.freshPath(arena, ctx.executable))});
+    const label = "rebuild after a change, to a fresh path (macOS can kill a binary replaced in place)";
+    if (app_source) |path| doc.command(label, commands.rebuild(arena, false, path, ctx.executable)) else {
+        doc.p("- {s}: build your app with `--debug` and the output {s}\n", .{ label, commands.nextBuild(arena, ctx.executable) });
+    }
     doc.command("re-run every workload", benchCommand(arena, ctx, null));
     doc.p("- full report: `{s}` (format {s}; per-case runs, profiles, stacks, sources); folded stacks: `{s}/`\n", .{ ctx.json_path, schema, ctx.folded_dir });
     return doc;
@@ -4796,6 +4796,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             .debug_info = table.debug_info,
         });
         suite_wire.emitRaw(.bench_report, json);
+        for (workloads.items) |*w| {
+            const reason = failureReason(arena, w) catch continue orelse continue;
+            writeFd(2, std.fmt.allocPrint(arena, "{s}{s}\n", .{ verdicts.worker_mark, reason }) catch "");
+        }
         table.deinit();
         std.c._exit(exitCode(workloads.items, failed, &o));
     }
@@ -4855,6 +4859,13 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     table.deinit();
     if (o.serve) serveReport(arena, argc, argv, workloads.items, json, &o);
     std.c._exit(exitCode(workloads.items, failed, &o));
+}
+
+/// What failed in one workload, as a sentence.
+fn failureReason(arena: std.mem.Allocator, w: *const Workload) !?[]const u8 {
+    for (w.cases) |c| if (c.failed) |why| return try reasons_of.benchCase(arena, c.label, why);
+    if (!w.ceiling.over) return null;
+    return try reasons_of.growth(arena, headlineName(), try shapeWords(arena, w.ceiling.growth.?), w.ceiling.axis, w.plan.max_growth.?.words(arena));
 }
 
 /// `--serve`: hand this run's report to the report server, with what it

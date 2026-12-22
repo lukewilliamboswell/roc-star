@@ -11,6 +11,9 @@ const counters = @import("perf/counters.zig");
 const environment = @import("suite_environment.zig");
 const quality = @import("quality_runner.zig");
 const agent = @import("perf/agent.zig");
+const commands = @import("commands.zig");
+const recorded_commands = @import("recorded_commands.zig");
+const verdicts = @import("verdict.zig");
 const reasons = @import("suite_reasons.zig");
 const trace = @import("suite_trace.zig");
 
@@ -261,7 +264,7 @@ fn failCmd(cmd: []const u8, exe: []const u8, err: anyerror) noreturn {
         doc.p("### 1. [artifact_or_environment_drift] {s}: {s}\n", .{ cmd, name });
         doc.p("- diagnosis: command failed before producing a complete report (`{s}`)\n", .{name});
         doc.section("Next commands");
-        doc.command("inspect CLI usage", std.fmt.allocPrint(a, "{s} {s} --help", .{ agent.shellWord(a, exe), cmd }) catch cmd);
+        doc.command("inspect CLI usage", commands.line(a, &.{ exe, cmd, "--help" }));
         doc.emit();
         std.c._exit(2);
     }
@@ -329,12 +332,13 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         \\UPDATE run_meta SET started_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now'), status='running',
         \\command=?1, executable=?2, os=?3, arch=?4, abi=?5, instrumented=?6, page_size=?7,
         \\headline_metric=?8, counter_backend=?9, counter_scope=?10, counter_verified=?11,
-        \\counter_overhead_insns=?12, clock_source=?13, clock_tick_ns=?14, realloc_always_copies=1
+        \\counter_overhead_insns=?12, clock_source=?13, clock_tick_ns=?14, realloc_always_copies=1,
+        \\lowering_policy=?15
         \\WHERE id=1
     , .{
         command.items,                              exe,                                                        @tagName(builtin.os.tag),                                                                                                                    @tagName(builtin.cpu.arch),                                                               @tagName(builtin.abi),
         @as(i64, @intFromBool(host.instrumented)),  if (pageSize()) |page| @as(?i64, @intCast(page)) else null, if (counters.available) "instructions" else "ns",                                                                                            if (linux_counter) "perf_event_open" else if (mac_counter) "proc_pid_rusage" else "none", if (linux_counter) "thread_user_only" else if (mac_counter) "process_user_kernel" else "none",
-        @as(i64, @intFromBool(counters.available)), @as(i64, @intCast(counters.overhead.instructions)),         if (native.windows) "QueryPerformanceCounter" else if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),
+        @as(i64, @intFromBool(counters.available)), @as(i64, @intCast(counters.overhead.instructions)),         if (native.windows) "QueryPerformanceCounter" else if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),                                                                    if (std.c.getenv("ROC_STAR_POLICY")) |policy| std.mem.span(policy) else "lss-speed",
     });
     try environment.save(a, io, database);
     if (!counters.available) {
@@ -404,6 +408,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         const footer = try renderInteractiveFooter(a, ro);
         if (footer.len > 0) writeAllFd(1, footer);
         profile.print("Suite report: {s}\n", .{path});
+        if (exit != 0 and exit != 130) writeAllFd(2, try renderNext(a, ro, path, exe));
     }
     if (server) |*child| {
         while (!wasInterrupted()) {
@@ -466,6 +471,18 @@ fn recordedText(a: Allocator, database: db.Database, sql: [:0]const u8) !?[]cons
     if (try stmt.step() != .row) return null;
     const value = stmt.column(0);
     return if (value == .text) try a.dupe(u8, value.text) else null;
+}
+
+/// Why a recorded target failed, in the words of its recording; null when it
+/// passed. A recording of an earlier release gets the words of this one.
+fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
+    if (try recorded_commands.hasColumn(database, "targets", "failure_reason")) {
+        const known = try database.prepare("SELECT failure_reason FROM targets WHERE target_id=?1");
+        defer known.finalize();
+        try known.bindInt(1, target_id);
+        if (try known.step() == .row and known.column(0) == .text) return try a.dupe(u8, known.column(0).text);
+    }
+    return reasons.target(a, database, target_id);
 }
 
 /// Run one member and commit its grade. The `member` record opens when the
@@ -1809,15 +1826,19 @@ fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?[]co
     var lines = std.mem.splitScalar(u8, buffer[0..@intCast(n)], '\n');
     var fallback: ?[]const u8 = null;
     var finding: ?[]const u8 = null;
+    var refusal: ?[]const u8 = null;
+    var told: ?[]const u8 = null;
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line.len > 1024 or !std.unicode.utf8ValidateSlice(line)) continue;
         fallback = line;
-        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "[roc-star leak]", "roc-star profile:", "roc-star bench:" }) |prefix| {
+        if (std.mem.startsWith(u8, line, verdicts.worker_mark)) told = line[verdicts.worker_mark.len..];
+        if (std.mem.startsWith(u8, line, "roc-star: ")) refusal = line;
+        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "[roc-star leak]", "[roc-star budget exceeded]", "[roc-star trace violation]", "[roc-star crash probe]", "roc-star profile:", "roc-star bench:" }) |prefix| {
             if (std.mem.startsWith(u8, line, prefix)) finding = line;
         }
     }
-    return a.dupe(u8, finding orelse fallback orelse return null) catch null;
+    return a.dupe(u8, told orelse finding orelse refusal orelse fallback orelse return null) catch null;
 }
 
 fn probeHostCount() u64 {
@@ -3213,7 +3234,10 @@ fn renderModelFindings(doc: *agent.Doc, a: Allocator, t: TargetReportData) void 
     }
 
     if (t.model_trace_steps.len > 0) {
-        const first_trace_id = t.model_trace_steps[0].trace_id;
+        // A run that reached a goal is not a counterexample.
+        const first_trace_id = for (t.model_trace_steps) |st| {
+            if (!std.mem.eql(u8, st.trace_purpose, "goal_witness")) break st.trace_id;
+        } else t.model_trace_steps[0].trace_id;
         var steps: std.ArrayList(ModelTraceStepRow) = .empty;
         for (t.model_trace_steps) |st| {
             if (st.trace_id == first_trace_id) steps.append(a, st) catch {};
@@ -3238,8 +3262,8 @@ fn renderModelFindings(doc: *agent.Doc, a: Allocator, t: TargetReportData) void 
                 };
             }
             doc.p("  - stem: [{s}] | cycle: [{s}] (loops back to step {d})\n", .{
-                tryJoinSlice(a, stem_evs.items, 16),
-                tryJoinSlice(a, cycle_evs.items, 16),
+                tryJoinSlice(a, stem_evs.items, stem_evs.items.len),
+                tryJoinSlice(a, cycle_evs.items, cycle_evs.items.len),
                 cs,
             });
         } else {
@@ -3253,8 +3277,12 @@ fn renderModelFindings(doc: *agent.Doc, a: Allocator, t: TargetReportData) void 
                 }
                 if (st.step_idx > 0) if (st.event_name) |ev| evs.append(a, ev) catch {};
             }
-            if (evs.items.len > 0) {
-                doc.p("- Model.replay snippet: `Model.replay(machine, [{s}])`\n", .{tryJoinSlice(a, evs.items, 16)});
+            // Replay judges these two verdicts. It would call any other
+            // failure of a search completed, so that test would prove nothing.
+            const verdict = if (t.model_run) |mr| mr.verdict else "";
+            const replayed = std.mem.eql(u8, verdict, "Violated") or std.mem.eql(u8, verdict, "Deadlock");
+            if (evs.items.len > 0 and replayed) {
+                doc.p("- regression test; replace your_machine with the machine this target searches:\n    expect Model.replay(your_machine, [{s}]).verdict == Completed\n", .{tryJoinSlice(a, evs.items, evs.items.len)});
             }
         }
     }
@@ -3637,6 +3665,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
             if (t.module_hint) |mh| doc.p(" | module `{s}`", .{mh});
             if (t.duration_ms) |dm| doc.p(" | {d} ms", .{dm});
             doc.raw("\n");
+            if (try failureReason(a, database, t.target_id)) |reason| doc.p("- why: {s}\n", .{reason});
             if (t.summary_line) |sl| doc.p("- summary: {s}\n", .{sl});
 
             if (std.mem.eql(u8, t.kind, "model_explore")) {
@@ -3716,15 +3745,9 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
                 }
             }
 
-            const qexe = agent.shellWord(a, exe);
-            const qtarg = agent.targetWord(a, t.name);
-            if (std.mem.eql(u8, t.kind, "fuzz")) {
-                doc.p("- verify_fix: `{s} {s} check --agent`\n", .{ qexe, qtarg });
-            } else if (std.mem.eql(u8, t.kind, "bench_workload") or std.mem.eql(u8, t.kind, "bench_scenario")) {
-                doc.p("- verify_fix: `{s} bench {s} --agent`\n", .{ qexe, agent.shellWord(a, t.name) });
-            } else {
-                doc.p("- verify_fix: `{s} suite {s} --agent`\n", .{ qexe, qtarg });
-            }
+            const verify = try verifyCommands(a, database, db_path, t.target_id, t.name, t.kind);
+            for (verify) |command| doc.command("verify_fix", command);
+            if (verify.len == 0) doc.raw("- verify_fix: the program that made this recording is not at its path any more, or is of an earlier release; build it and run its suite command again\n");
         }
     }
 
@@ -3791,22 +3814,71 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     }
 
     doc.section("Next commands");
-    const qexe = agent.shellWord(a, exe);
-    const qdb = agent.shellWord(a, db_path);
-    doc.command("re-run suite (agent)", try std.fmt.allocPrint(a, "{s} suite --agent", .{qexe}));
-    doc.command("inspect saved report JSON", try std.fmt.allocPrint(a, "{s} report {s} --format=json", .{ qexe, qdb }));
-    doc.command("open browser report", try std.fmt.allocPrint(a, "{s} serve {s}", .{ qexe, qdb }));
+    const path = absolutePath(a, db_path);
+    doc.command("re-run suite (agent)", commands.line(a, &.{ exe, "suite", "--agent" }));
+    doc.command("inspect saved report JSON", commands.line(a, &.{ exe, "report", path, "--format=json" }));
+    doc.command("open browser report", commands.line(a, &.{ exe, "serve", path }));
 
     return try a.dupe(u8, doc.buf.items);
+}
+
+fn absolutePath(a: Allocator, path: []const u8) []const u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(profile.io(), path, a) catch path;
+}
+
+/// The commands that fail while this target's problem is there and pass once
+/// it is fixed: a replay of each input that failed, and otherwise the target
+/// again. Empty when no program at hand can run them.
+fn verifyCommands(a: Allocator, database: db.Database, db_path: []const u8, target_id: i64, name: []const u8, kind: []const u8) ![]const []const u8 {
+    const this_program = std.process.executablePathAlloc(profile.io(), a) catch null;
+    const program = try recorded_commands.executable(a, profile.io(), database, target_id, this_program) orelse return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    const flags: []const []const u8 = if (agent.enabled) &.{agent.flag} else &.{};
+    const offered = try recorded_commands.rows(a, database, target_id, .{ .database_path = absolutePath(a, db_path), .executable = program, .shells = &.{commands.currentShell()} });
+    var replays: usize = 0;
+    for (offered) |row| {
+        if (row.action != .replay or row.subject_kind != .finding) continue;
+        replays += 1;
+        const finding = try std.fmt.allocPrint(a, "--finding={d}", .{row.subject_id});
+        try out.append(a, commands.line(a, try std.mem.concat(a, []const u8, &.{ &.{ program, "replay", absolutePath(a, db_path), finding }, flags })));
+    }
+    const query = try database.prepare("SELECT count(*) FROM fuzz_findings WHERE target_id=?1");
+    defer query.finalize();
+    try query.bindInt(1, target_id);
+    _ = try query.step();
+    // One input cannot show that every failure is fixed: a goal that was not
+    // reached, or a finding without an input, needs the whole target.
+    if (replays == 0 or query.column(0).integer != replays) {
+        try out.append(a, commands.line(a, try std.mem.concat(a, []const u8, &.{ &.{program}, try recorded_commands.rerunArguments(a, database, target_id, name, kind), flags })));
+    }
+    return out.items;
+}
+
+/// What to do after a suite run that found something, for the console.
+fn renderNext(a: Allocator, database: db.Database, db_path: []const u8, exe: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const query = try database.prepare("SELECT target_id,name,kind FROM targets WHERE status IN ('finding','error','inconclusive') ORDER BY seq_order");
+    defer query.finalize();
+    var shown: usize = 0;
+    while (try query.step() == .row) {
+        shown += 1;
+        if (shown > 10) continue;
+        const name = try a.dupe(u8, query.column(1).text);
+        const verify = try verifyCommands(a, database, db_path, query.column(0).integer, name, try a.dupe(u8, query.column(2).text));
+        if (verify.len > 0) try out.print(a, "  {s}: {s}\n", .{ name, verify[0] });
+    }
+    if (shown > 10) try out.print(a, "  and {d} more targets, in the report\n", .{shown - 10});
+    try out.print(a, "  open the report: {s}\n", .{commands.line(a, &.{ exe, "serve", absolutePath(a, db_path) })});
+    return std.fmt.allocPrint(a, "Next:\n{s}", .{out.items});
 }
 
 pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 {
     const caps = try detectSchema(database);
     var out: std.ArrayList(u8) = .empty;
     const sql: [:0]const u8 = if (caps.has_assurance_view)
-        "SELECT name,kind,status,trust_level,evidence_summary FROM v_assurance_summary ORDER BY seq_order"
+        "SELECT name,kind,status,trust_level,evidence_summary,target_id FROM v_assurance_summary ORDER BY seq_order"
     else
-        "SELECT name,kind,status,trust_level,coalesce(summary_line,status) FROM targets ORDER BY seq_order";
+        "SELECT name,kind,status,trust_level,coalesce(summary_line,status),target_id FROM targets ORDER BY seq_order";
     const stmt = try database.prepare(sql);
     defer stmt.finalize();
     while (try stmt.step() == .row) {
@@ -3822,6 +3894,7 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
         } else {
             try out.print(a, "  [{s}] {s} {s}: {s}\n", .{ status, kind, name, evidence });
         }
+        if (try failureReason(a, database, stmt.column(5).integer)) |reason| if (!std.mem.eql(u8, reason, evidence)) try out.print(a, "    {s}\n", .{reason});
     }
     return out.items;
 }
@@ -3830,6 +3903,62 @@ fn testSuiteDbPath(dir: std.testing.TmpDir, name: []const u8) ![:0]u8 {
     const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     return std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ root, name }, 0);
+}
+
+test "a failed target says why, and one that did not run never blames its rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testSuiteDbPath(dir, "why.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status,summary_line) VALUES
+        \\ (1,1,'search','model_explore','finding','finding'),(2,2,'claims','solve','finding','finding'),(3,3,'parser','fuzz','finding','[roc crashed] row changed'),
+        \\ (4,4,'broken','model_explore','error','roc-star: BadPathName'),(5,5,'fine','fuzz','verified','passed'),(6,6,'gone','bench_workload','error',NULL);
+        \\INSERT INTO model_runs(target_id,mode,verdict) VALUES (1,'bfs_search','Violated');
+        \\INSERT INTO fuzz_findings(target_id,finding_kind,message,original_bytes) VALUES (3,'roc_crash','roc_crash',3);
+        \\INSERT INTO model_rules(target_id,name,rule_kind,verdict,blamed) VALUES
+        \\ (1,'reaches two','sometimes','unreached',0),(1,'one lock','always','violated',1),(4,'one lock','always','violated',1);
+        \\INSERT INTO solve_claims(target_id,name,query_kind,verdict,conflict_budget) VALUES (2,'fits','prove','Proved',1),(2,'halves','prove','Refuted',1);
+    );
+    const expected = [_]?[]const u8{ "Rule `one lock` is broken", "Claim `halves` is false", "row changed", "Did not run to the end: bad path name", null, "Did not run to the end, and its worker did not say why" };
+    for (expected, 1..) |want, id| {
+        const got = try failureReason(a, database, @intCast(id));
+        if (want) |text| try std.testing.expectEqualStrings(text, got.?) else try std.testing.expect(got == null);
+    }
+    // The console and the agent report repeat the recorded sentence as it is.
+    try database.exec("UPDATE targets SET failure_reason='Recorded reason ' || target_id WHERE target_id IN (2,3,4)");
+    const footer = try renderInteractiveFooter(a, database);
+    for ([_][]const u8{ "2", "3", "4" }) |id| {
+        try std.testing.expect(std.mem.indexOf(u8, footer, try std.fmt.allocPrint(a, "\n    Recorded reason {s}\n", .{id})) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, footer, "\n    Rule `one lock` is broken\n") != null);
+}
+
+test "a worker's reason beats its progress lines" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testSuiteDbPath(dir, "worker.log");
+    defer std.testing.allocator.free(path);
+    const cases = [_][2][]const u8{
+        .{ "[roc crashed] boom\n[roc-star failed] example five: boom\nroc-star: smaller failing input\n", "example five: boom" },
+        .{ "[roc crashed] boom\nroc-star: smaller failing input\n", "[roc crashed] boom" },
+        .{ "roc-star: BadPathName\nbye\n", "roc-star: BadPathName" },
+        .{ "bench: measuring\n", "bench: measuring" },
+    };
+    for (cases) |case| {
+        try dir.dir.writeFile(std.testing.io, .{ .sub_path = "worker.log", .data = case[0] });
+        const file = std.c.fopen(path, "rb") orelse return error.CannotOpen;
+        defer _ = std.c.fclose(file);
+        try std.testing.expectEqualStrings(case[1], workerDiagnostic(a, std.testing.io, path, fileno(file)).?);
+    }
 }
 
 test "synthesizeModelCrash parses MSNP breadcrumb and populates crash trace" {
@@ -4214,7 +4343,7 @@ test "renderSuiteReport handles both roc-star-db/1 and roc-star-db/2 databases u
         const v1_md = try renderSuiteReport(a, v1_ro, v1_path, "TARGET", .{ .command = "report", .format = .md });
         try std.testing.expect(std.mem.indexOf(u8, v1_md, "schema: roc-star-db/1") != null);
         try std.testing.expect(std.mem.indexOf(u8, v1_md, "old_model (model_explore): Violated") != null);
-        try std.testing.expect(std.mem.indexOf(u8, v1_md, "Model.replay(machine, [Bump])") != null);
+        try std.testing.expect(std.mem.indexOf(u8, v1_md, "expect Model.replay(your_machine, [Bump]).verdict == Completed") != null);
         try std.testing.expect(std.mem.indexOf(u8, v1_md, "dead events (never enabled): `NeverRun`") != null);
         try std.testing.expect(std.mem.indexOf(u8, v1_md, "`old_solve` (solve): proved") != null);
     }

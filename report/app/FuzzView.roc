@@ -20,37 +20,86 @@ FuzzView := [].{
 			data,
 			row: data.map(|d| Decode.first(d, "target")),
 			token,
-			evidence_title: data.map(|d| if !Decode.rows(d, "findings").is_empty() { "The failing input" } else if FuzzView.is_trace_target(d) { "What was replayed" } else { "What was tried" }),
+			evidence_title: data.map(
+				|d| if !Decode.rows(d, "findings").is_empty() {
+					"The failing input"
+				} else if FuzzView.is_trace_target(d) {
+					"What was replayed"
+				} else {
+					"What was tried"
+				},
+			),
 			evidence: [
 				Engine.when(findings.map(|fs| !fs.is_empty()), || FuzzView.failure(data, findings, finding, token, active), || Engine.text("")),
-				Engine.when(data.map(|d| !FuzzView.broken_rules(d).is_empty()), || Html.div("", [
-					Html.h3("Broken trace rules", ""),
-					Engine.element("ul", [Engine.class("check-list"), Engine.test_id("fuzz-broken-rules")], [
-						Engine.each(data.map(|d| Engine.Rows.by_position(FuzzView.broken_rules(d))), |rule| Engine.element("li", [], [CheckPage.rich(rule.item())])),
-					]),
-				]), || Engine.text("")),
+				Engine.when(
+					data.map(|d| !FuzzView.broken_rules(d).is_empty()),
+					|| Html.div(
+						"",
+						[
+							Html.h3("Broken trace rules", ""),
+							Engine.element(
+								"ul",
+								[Engine.class("check-list"), Engine.test_id("fuzz-broken-rules")],
+								[
+									Engine.each(data.map(|d| Engine.Rows.by_position(FuzzView.broken_rules(d))), |rule| Engine.element("li", [], [CheckPage.rich(rule.item())])),
+								],
+							),
+						],
+					),
+					|| Engine.text(""),
+				),
 				CheckPage.facts(data.map(FuzzView.tried)),
 				Engine.when(data.map(|d| !Decode.rows(d, "goals").is_empty()), || FuzzView.goal_table(data), || Engine.text("")),
 			],
-			subjects: data.map2(finding, |d, f| if f.is_empty() {
-				Decode.rows(d, "examples").keep_if(|e| !["passed", ""].contains(Decode.text(e, "outcome"))).map(|e| { kind: "example", id: Decode.text(e, "example_id") })
-			} else {
-				[{ kind: "finding", id: Decode.text(f, "finding_id") }]
-			}),
+			subjects: data.map2(
+				finding,
+				|d, f| if f.is_empty() {
+					Decode.rows(d, "examples").keep_if(|e| !["passed", ""].contains(Decode.text(e, "outcome"))).map(|e| { kind: "example", id: Decode.text(e, "example_id") })
+				} else {
+					[{ kind: "finding", id: Decode.text(f, "finding_id") }]
+				},
+			),
 			next: [],
 			details: [
 				{ id: "progress", label: "Progress", hidden: data.map(|d| Decode.rows(d, "progress").is_empty()), body: || FuzzView.progress(data, token, witness) },
 				{ id: "cost", label: "Most costly inputs", hidden: data.map(|d| Decode.rows(d, "frontier").is_empty()), body: || FuzzView.costly(data, token, witness) },
 				{ id: "goals", label: "Inputs that reached goals", hidden: data.map(|d| !Decode.rows(d, "goals").any(|g| !Decode.text(g, "witness_id").is_empty())), body: || FuzzView.goal_inputs(data, token, witness) },
-				{ id: "examples", label: "Examples", hidden: data.map(|d| Decode.rows(d, "examples").is_empty()), body: || ReportTable.typed("Declared examples", [
-					ReportTable.words("Example", |e| Decode.text(e, "name")),
-					ReportTable.result("Result", FuzzView.example_outcome),
-					ReportTable.result("Trace rules", |e| FuzzView.example_rules(e)),
-					ReportTable.number("Time", |e| match Decode.number(e, "duration_ms") { Ok(ms) => CheckPage.duration(ms), Err(_) => "" }),
-				], data.map(|d| {
-					declared = !Decode.rows(d, "trace_rules").is_empty()
-					Decode.rows(d, "examples").map(|e| e.append(("has_rules", if declared { "1" } else { "0" })))
-				}), "") },
+				{
+					id: "examples",
+					label: "Examples",
+					hidden: data.map(|d| Decode.rows(d, "examples").is_empty()),
+					body: || ReportTable.typed(
+						"Declared examples",
+						[
+							ReportTable.words("Example", |e| Decode.text(e, "name")),
+							ReportTable.result("Result", FuzzView.example_outcome),
+							ReportTable.result("Trace rules", |e| FuzzView.example_rules(e)),
+							ReportTable.number(
+								"Time",
+								|e| match Decode.number(e, "duration_ms") {
+									Ok(ms) => CheckPage.duration(ms)
+									Err(_) => ""
+								},
+							),
+						],
+						data.map(
+							|d| {
+								declared = !Decode.rows(d, "trace_rules").is_empty()
+								Decode.rows(d, "examples").map(
+									|e| e.append((
+										"has_rules",
+										if declared {
+											"1"
+										} else {
+											"0"
+										},
+									)),
+								)
+							},
+						),
+						"",
+					),
+				},
 				{ id: "memory", label: "Memory", hidden: data.map(|d| Decode.rows(d, "regions").is_empty()), body: || FuzzView.memory(data) },
 				{ id: "trace", label: "Recorded events", hidden: data.map(|d| Decode.rows(d, "trace_events").is_empty() and Decode.rows(d, "trace_rules").is_empty()), body: || FuzzView.trace(data) },
 			],
@@ -92,11 +141,22 @@ FuzzView := [].{
 	tried = |data| {
 		a = Decode.first(data, "assurance")
 		last = Decode.rows(data, "progress").last() ?? []
-		count = |key, label| match Decode.uint_opt(a, key) { Ok(n) => [(label, Fmt.grouped(n))], Err(_) => [] }
+		count = |key, label| match Decode.uint_opt(a, key) {
+			Ok(n) => [(label, Fmt.grouped(n))]
+			Err(_) => []
+		}
 		attempted = Decode.uint(a, "fuzz_attempted")
-		some = |key, label| if Decode.uint(last, key) == 0 { [] } else { [(label, Fmt.grouped(Decode.uint(last, key)))] }
+		some = |key, label| if Decode.uint(last, key) == 0 {
+			[]
+		} else {
+			[(label, Fmt.grouped(Decode.uint(last, key)))]
+		}
 		[
-			if attempted == 0 { [("Random inputs tried", "None")] } else { [("Random inputs tried", Fmt.grouped(attempted)), ("Kept", Fmt.grouped(Decode.uint(a, "fuzz_accepted")))] },
+			if attempted == 0 {
+				[("Random inputs tried", "None")]
+			} else {
+				[("Random inputs tried", Fmt.grouped(attempted)), ("Kept", Fmt.grouped(Decode.uint(a, "fuzz_accepted")))]
+			},
 			some("property_rejected", "Rejected by the check"),
 			some("decode_rejected", "Did not decode"),
 			count("fuzz_examples_total", "Declared examples"),
@@ -109,58 +169,174 @@ FuzzView := [].{
 
 	failure : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	failure = |data, findings, finding, token, active| Html.div("", [
-		Engine.when(findings.map(|fs| fs.len() > 1), || Html.div("", [
-			SliceUi.pick(findings, "finding_id", "choice", "Failure", active),
-			Engine.element("p", [Engine.test_id("fuzz-finding-reason")], [CheckPage.rich(finding.map(|f| Outcome.stop(Outcome.finding_reason(f))))]),
-		]), || Engine.text("")),
-		CheckPage.facts(finding.map(FuzzView.comparison)),
-		Engine.state(False, |original| {
-			row = finding.lift()
-			both = row.map(|r| {
-				a = Decode.text(r, "witness_id")
-				b = Decode.text(r, "minimized_witness_id")
-				!a.is_empty() and !b.is_empty() and a != b
-			})
-			shown = row.map2(original.signal(), FuzzView.finding_witness)
-			Html.div("", [
-				Engine.when(both, || Html.div("bench-segment", [
-					Html.button("Smallest input", [Engine.attr_s("aria-pressed", original.signal().map(|o| if o { "false" } else { "true" })), Engine.class_s(original.signal().map(|o| if o { "" } else { "active" }))], original.update(|_| False)),
-					Html.button("Input as found", [Engine.attr_s("aria-pressed", original.signal().map(|o| if o { "true" } else { "false" })), Engine.class_s(original.signal().map(|o| if o { "active" } else { "" }))], original.update(|_| True)),
-				]), || Engine.text("")),
-				Html.p_s(row.map(FuzzView.reduction), [Engine.class("check-note")]),
-				WitnessView.view(token.lift(), shown),
-				Engine.when(shown.map(|id| id.is_empty()), || Html.p_s(row.map(FuzzView.no_input), [Engine.test_id("fuzz-no-input")]), || Engine.text("")),
-			])
-		}),
-		Engine.when(finding.map(|f| !["", "[]"].contains(Decode.text(f, "breadcrumbs_json"))), || Html.div("", [
-			Html.h3("Steps noted before the failure", ""),
-			Engine.element("ol", [Engine.class("check-list")], [
-				Engine.each(finding.map(|f| Engine.Rows.by_position(Decode.list_text(Decode.text(f, "breadcrumbs_json")))), |step| Engine.element("li", [Engine.class("mono")], [Engine.text_s(step.item())])),
-			]),
-		]), || Engine.text("")),
-		Engine.when(data.map2(finding, |d, f| Decode.text(f, "trace_complete") == "0" and !Decode.rows(d, "trace_events").is_empty()), || Html.p_s(finding.map(|f| "The list of recorded events is not complete: ${Fmt.plural(Decode.uint(f, "dropped_trace_events"), "event was", "events were")} dropped."), [Engine.class("check-note")]), || Engine.text("")),
-	])
+	failure = |data, findings, finding, token, active| Html.div(
+		"",
+		[
+			Engine.when(
+				findings.map(|fs| fs.len() > 1),
+				|| Html.div(
+					"",
+					[
+						SliceUi.pick(findings, "finding_id", "choice", "Failure", active),
+						Engine.element("p", [Engine.test_id("fuzz-finding-reason")], [CheckPage.rich(finding.map(|f| Outcome.stop(Outcome.finding_reason(f))))]),
+					],
+				),
+				|| Engine.text(""),
+			),
+			CheckPage.facts(finding.map(FuzzView.comparison)),
+			Engine.state(
+				False,
+				|original| {
+					row = finding.lift()
+					both = row.map(
+						|r| {
+							a = Decode.text(r, "witness_id")
+							b = Decode.text(r, "minimized_witness_id")
+							!a.is_empty() and !b.is_empty() and a != b
+						},
+					)
+					shown = row.map2(original.signal(), FuzzView.finding_witness)
+					Html.div(
+						"",
+						[
+							Engine.when(
+								both,
+								|| Html.div(
+									"bench-segment",
+									[
+										Html.button(
+											"Smallest input",
+											[
+												Engine.attr_s(
+													"aria-pressed",
+													original.signal().map(
+														|o| if o {
+															"false"
+														} else {
+															"true"
+														},
+													),
+												),
+												Engine.class_s(
+													original.signal().map(
+														|o| if o {
+															""
+														} else {
+															"active"
+														},
+													),
+												),
+											],
+											original.update(|_| False),
+										),
+										Html.button(
+											"Input as found",
+											[
+												Engine.attr_s(
+													"aria-pressed",
+													original.signal().map(
+														|o| if o {
+															"true"
+														} else {
+															"false"
+														},
+													),
+												),
+												Engine.class_s(
+													original.signal().map(
+														|o| if o {
+															"active"
+														} else {
+															""
+														},
+													),
+												),
+											],
+											original.update(|_| True),
+										),
+									],
+								),
+								|| Engine.text(""),
+							),
+							Html.p_s(row.map(FuzzView.reduction), [Engine.class("check-note")]),
+							WitnessView.view(token.lift(), shown),
+							Engine.when(shown.map(|id| id.is_empty()), || Html.p_s(row.map(FuzzView.no_input), [Engine.test_id("fuzz-no-input")]), || Engine.text("")),
+						],
+					)
+				},
+			),
+			Engine.when(
+				finding.map(|f| !["", "[]"].contains(Decode.text(f, "breadcrumbs_json"))),
+				|| Html.div(
+					"",
+					[
+						Html.h3("Steps noted before the failure", ""),
+						Engine.element(
+							"ol",
+							[Engine.class("check-list")],
+							[
+								Engine.each(finding.map(|f| Engine.Rows.by_position(Decode.list_text(Decode.text(f, "breadcrumbs_json")))), |step| Engine.element("li", [Engine.class("mono")], [Engine.text_s(step.item())])),
+							],
+						),
+					],
+				),
+				|| Engine.text(""),
+			),
+			Engine.when(data.map2(finding, |d, f| Decode.text(f, "trace_complete") == "0" and !Decode.rows(d, "trace_events").is_empty()), || Html.p_s(finding.map(|f| "The list of recorded events is not complete: ${Fmt.plural(Decode.uint(f, "dropped_trace_events"), "event was", "events were")} dropped."), [Engine.class("check-note")]), || Engine.text("")),
+		],
+	)
 
 	no_input : Decode.Row -> Str
-	no_input = |f| if Decode.text(f, "input_captured") == "0" { "The input that failed was too large to save, or the process ended before it could be saved." } else { "This failure has no input of its own." }
+	no_input = |f| if Decode.text(f, "input_captured") == "0" {
+		"The input that failed was too large to save, or the process ended before it could be saved."
+	} else {
+		"This failure has no input of its own."
+	}
 
 	## What was expected and what happened, side by side. Recordings before
 	## 0.12 hold both only inside the message.
 	comparison : Decode.Row -> List((Str, Str))
 	comparison = |f| {
 		message = Decode.text(f, "message")
-		split = |text, mark| match text.split_first(mark) { Ok({ before, after }) => (before.trim(), after.trim()), Err(_) => ("", "") }
+		split = |text, mark| match text.split_first(mark) {
+			Ok({ before, after }) => (before.trim(), after.trim())
+			Err(_) => ("", "")
+		}
 		(expected, actual) = if !Decode.text(f, "contract_expected").is_empty() {
 			(Decode.text(f, "contract_expected"), Decode.text(f, "contract_actual"))
 		} else {
 			(before, after) = split(message, "; actual:")
-			if before.is_empty() { ("", "") } else { (split(before, "expected:").1, after) }
+			if before.is_empty() {
+				("", "")
+			} else {
+				(split(before, "expected:").1, after)
+			}
 		}
 		metric = Decode.text(f, "budget_metric")
-		value = |key| match Decode.number(f, key) { Ok(n) => Fmt.metric_value(n, metric), Err(_) => "Not recorded" }
-		contract = if expected.is_empty() { [] } else { [("Expected crash", expected), ("What happened", if actual.is_empty() { "It did not crash" } else { actual })] }
-		budget = if metric.is_empty() { [] } else { [("Measured", Fmt.metric_label(metric)), ("Budget", value("budget_limit")), ("Used", value("budget_value"))] }
+		value = |key| match Decode.number(f, key) {
+			Ok(n) => Fmt.metric_value(n, metric)
+			Err(_) => "Not recorded"
+		}
+		contract = if expected.is_empty() {
+			[]
+		} else {
+			[
+				("Expected crash", expected),
+				(
+					"What happened",
+					if actual.is_empty() {
+						"It did not crash"
+					} else {
+						actual
+					},
+				),
+			]
+		}
+		budget = if metric.is_empty() {
+			[]
+		} else {
+			[("Measured", Fmt.metric_label(metric)), ("Budget", value("budget_limit")), ("Used", value("budget_value"))]
+		}
 		contract.concat(budget)
 	}
 
@@ -169,7 +345,11 @@ FuzzView := [].{
 
 	reduction : Decode.Row -> Str
 	reduction = |f| match (Decode.number(f, "original_bytes"), Decode.number(f, "minimized_bytes")) {
-		(Ok(original), Ok(small)) => if small < original { "roc-star made the input smaller: from ${Fmt.unit(original, "bytes")} to ${Fmt.unit(small, "bytes")}." } else { "roc-star could not make the input smaller than ${Fmt.unit(original, "bytes")}." }
+		(Ok(original), Ok(small)) => if small < original {
+			"roc-star made the input smaller: from ${Fmt.unit(original, "bytes")} to ${Fmt.unit(small, "bytes")}."
+		} else {
+			"roc-star could not make the input smaller than ${Fmt.unit(original, "bytes")}."
+		}
 		_ => ""
 	}
 
@@ -182,7 +362,14 @@ FuzzView := [].{
 	goal_result = |g| {
 		contract = Decode.text(g, "name").starts_with("crash:")
 		match Decode.text(g, "reached") {
-			"1" => { text: if contract { "Crashed as expected" } else { "Reached" }, tone: Good }
+			"1" => {
+				text: if contract {
+					"Crashed as expected"
+				} else {
+					"Reached"
+				},
+				tone: Good,
+			}
 			"0" => if Decode.uint(g, "hit_inputs") > 0 {
 				{ text: "Reached only by a failing input", tone: Caution }
 			} else {
@@ -195,33 +382,56 @@ FuzzView := [].{
 	expect FuzzView.goal_result([("name", "seven"), ("reached", "0"), ("hit_inputs", "3")]).text == "Reached only by a failing input"
 
 	goal_table : Signal(ctx, Decode.Slice) -> Elem(ctx)
-	goal_table = |data| ReportTable.typed("Goals", [
-		ReportTable.words("Goal", |g| Outcome.goal_name(Decode.text(g, "name"))),
-		ReportTable.result("Result", FuzzView.goal_result),
-		ReportTable.number("Inputs that reached it", |g| Fmt.grouped(Decode.uint(g, "hit_inputs"))),
-		ReportTable.words("First reached by", |g| match Decode.text(g, "first_source") { "example" => "An example", "exploration" => "A random input", _ => "" }),
-	], data.map(|d| {
-		goals = Decode.rows(d, "goals")
-		goals.keep_if(|g| Decode.text(g, "reached") != "1").concat(goals.keep_if(|g| Decode.text(g, "reached") == "1"))
-	}), "")
+	goal_table = |data| ReportTable.typed(
+		"Goals",
+		[
+			ReportTable.words("Goal", |g| Outcome.goal_name(Decode.text(g, "name"))),
+			ReportTable.result("Result", FuzzView.goal_result),
+			ReportTable.number("Inputs that reached it", |g| Fmt.grouped(Decode.uint(g, "hit_inputs"))),
+			ReportTable.words(
+				"First reached by",
+				|g| match Decode.text(g, "first_source") {
+					"example" => "An example"
+					"exploration" => "A random input"
+					_ => ""
+				},
+			),
+		],
+		data.map(
+			|d| {
+				goals = Decode.rows(d, "goals")
+				goals.keep_if(|g| Decode.text(g, "reached") != "1").concat(goals.keep_if(|g| Decode.text(g, "reached") == "1"))
+			},
+		),
+		"",
+	)
 
 	## An input picked on a chart, with the commands that act on it.
 	saved : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Str, Signal(ctx, Str) -> Elem(ctx)
-	saved = |data, token, id, kind, metric| Engine.when(id.map(|n| !n.is_empty()), || Html.div("check-saved", [
-		WitnessView.view(token, id),
-		CheckPage.command_list({ data, id, metric }.Engine.Signal.map(|v| Decode.rows(v.data, "commands").keep_if(|c|
-			Decode.text(c, "subject_kind") == kind and Decode.text(c, "witness_id") == v.id and (v.metric.is_empty() or Decode.text(c, "metric") == v.metric)
-		))),
-	]), || Html.p("No input was saved here.", "muted"))
+	saved = |data, token, id, kind, metric| Engine.when(
+		id.map(|n| !n.is_empty()),
+		|| Html.div(
+			"check-saved",
+			[
+				WitnessView.view(token, id),
+				CheckPage.command_list({ data, id, metric }.Engine.Signal.map(|v| Decode.rows(v.data, "commands").keep_if(|c|
+					Decode.text(c, "subject_kind") == kind and Decode.text(c, "witness_id") == v.id and (v.metric.is_empty() or Decode.text(c, "metric") == v.metric)))),
+			],
+		),
+		|| Html.p("No input was saved here.", "muted"),
+	)
 
 	goal_inputs : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	goal_inputs = |data, token, witness| {
 		goals = data.map(|d| Decode.rows(d, "goals").keep_if(|g| !Decode.text(g, "witness_id").is_empty()).map(|g| g.append(("label", Outcome.goal_name(Decode.text(g, "name"))))))
-		Html.div("suite-lenses", [
-			SliceUi.pick(goals, "witness_id", "label", "Goal", witness),
-			FuzzView.saved(data, token, goals.map2(witness.signal(), FuzzView.chart_witness), "goal", Engine.const("")),
-		])
+		Html.div(
+			"suite-lenses",
+			[
+				SliceUi.pick(goals, "witness_id", "label", "Goal", witness),
+				FuzzView.saved(data, token, goals.map2(witness.signal(), FuzzView.chart_witness), "goal", Engine.const("")),
+			],
+		)
 	}
 
 	# ------------------------------------------------------------- details
@@ -231,131 +441,309 @@ FuzzView := [].{
 	progress = |data, token, witness| {
 		ticks = data.map(|d| Decode.rows(d, "progress"))
 		goals = data.map(|d| Decode.rows(d, "goals"))
-		pin = goals.map2(witness.signal(), |rs, id| if rs.any(|g| Decode.text(g, "witness_id") == id) { id } else { "" })
-		Html.div("suite-lenses", [
-			Engine.when(ticks.map(|ts| ts.any(|t| !Decode.text(t, "cov_edges").is_empty())), || Html.div("", [
-			Chart.view("fuzz-discovery", "Code reached over time", ticks.map2(goals, DrawFuzz.coverage), |id| [witness.set(id)]),
-			Html.p("The line counts the branches of the code that some input has taken. A diamond marks the first input that reached a goal.", "check-note"),
-			]), || Engine.text("")),
-			Engine.when(pin.map(|id| !id.is_empty()), || FuzzView.saved(data, token, pin, "goal", Engine.const("")), || Engine.text("")),
-			Chart.view("fuzz-throughput", "Share of inputs the check kept", ticks.map(DrawFuzz.rejections), |_| []),
-		])
+		pin = goals.map2(
+			witness.signal(),
+			|rs, id| if rs.any(|g| Decode.text(g, "witness_id") == id) {
+				id
+			} else {
+				""
+			},
+		)
+		Html.div(
+			"suite-lenses",
+			[
+				Engine.when(
+					ticks.map(|ts| ts.any(|t| !Decode.text(t, "cov_edges").is_empty())),
+					|| Html.div(
+						"",
+						[
+							Chart.view("fuzz-discovery", "Code reached over time", ticks.map2(goals, DrawFuzz.coverage), |id| [witness.set(id)]),
+							Html.p("The line counts the branches of the code that some input has taken. A diamond marks the first input that reached a goal.", "check-note"),
+						],
+					),
+					|| Engine.text(""),
+				),
+				Engine.when(pin.map(|id| !id.is_empty()), || FuzzView.saved(data, token, pin, "goal", Engine.const("")), || Engine.text("")),
+				Chart.view("fuzz-throughput", "Share of inputs the check kept", ticks.map(DrawFuzz.rejections), |_| []),
+			],
+		)
 	}
 
 	costly : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	costly = |data, token, witness| Engine.state("", |metric| {
-		doc = data.lift()
-		rows = doc.map(|d| Decode.rows(d, "frontier"))
-		metrics = rows.map(FuzzView.frontier_metrics)
-		chosen = metrics.map2(metric.signal(), |ms, m| if ms.contains(m) { m } else { ms.first() ?? "" })
-		points = rows.map2(chosen, |rs, m| rs.keep_if(|r| Decode.text(r, "metric") == m))
-		picked = points.map2(witness.signal(), FuzzView.frontier_witness)
-		omitted = points.map(|rs| rs.keep_if(|r| (Decode.number(r, "size_class_bytes") ?? 0) <= 0 or (Decode.number(r, "worst_value") ?? 0) <= 0).len())
-		Html.div("suite-lenses", [
-			Engine.when(metrics.map(|ms| ms.len() > 1), || Html.div("toolbar", [
-				Html.span_s(Engine.const("Cost"), [Engine.class("muted")]),
-				Html.select(Engine.const("Cost"), chosen, metrics.map(|xs| Engine.Rows.distinct(xs, |v| v)), { key: |v| v, label: Fmt.metric_label }, [], metric.set_value(|s, ev| match ev { Chose(v) => v, NotOffered => s })),
-			]), || Engine.text("")),
-			Chart.view("fuzz-frontier", "Cost by input size", { points, chosen, picked }.Engine.Signal.map(|v| FuzzView.frontier_plot(v.points, v.chosen, v.picked)), |id| [witness.set(id)]),
-			Engine.when(omitted.map(|n| n > 0), || Html.p_s(omitted.map(|n| "${Fmt.plural(n, "size has", "sizes have")} no point, because the size or the cost is zero."), [Engine.class("check-note")]), || Engine.text("")),
-			Html.p("Select a point to see its input.", "check-note"),
-			FuzzView.saved(doc, token.lift(), picked, "frontier", chosen),
-		])
-	})
+	costly = |data, token, witness| Engine.state(
+		"",
+		|metric| {
+			doc = data.lift()
+			rows = doc.map(|d| Decode.rows(d, "frontier"))
+			metrics = rows.map(FuzzView.frontier_metrics)
+			chosen = metrics.map2(
+				metric.signal(),
+				|ms, m| if ms.contains(m) {
+					m
+				} else {
+					ms.first() ?? ""
+				},
+			)
+			points = rows.map2(chosen, |rs, m| rs.keep_if(|r| Decode.text(r, "metric") == m))
+			picked = points.map2(witness.signal(), FuzzView.frontier_witness)
+			omitted = points.map(|rs| rs.keep_if(|r| (Decode.number(r, "size_class_bytes") ?? 0) <= 0 or (Decode.number(r, "worst_value") ?? 0) <= 0).len())
+			Html.div(
+				"suite-lenses",
+				[
+					Engine.when(
+						metrics.map(|ms| ms.len() > 1),
+						|| Html.div(
+							"toolbar",
+							[
+								Html.span_s(Engine.const("Cost"), [Engine.class("muted")]),
+								Html.select(
+									Engine.const("Cost"),
+									chosen,
+									metrics.map(|xs| Engine.Rows.distinct(xs, |v| v)),
+									{ key: |v| v, label: Fmt.metric_label },
+									[],
+									metric.set_value(
+										|s, ev| match ev {
+											Chose(v) => v
+											NotOffered => s
+										},
+									),
+								),
+							],
+						),
+						|| Engine.text(""),
+					),
+					Chart.view("fuzz-frontier", "Cost by input size", { points, chosen, picked }.Engine.Signal.map(|v| FuzzView.frontier_plot(v.points, v.chosen, v.picked)), |id| [witness.set(id)]),
+					Engine.when(omitted.map(|n| n > 0), || Html.p_s(omitted.map(|n| "${Fmt.plural(n, "size has", "sizes have")} no point, because the size or the cost is zero."), [Engine.class("check-note")]), || Engine.text("")),
+					Html.p("Select a point to see its input.", "check-note"),
+					FuzzView.saved(doc, token.lift(), picked, "frontier", chosen),
+				],
+			)
+		},
+	)
 
 	memory : Signal(ctx, Decode.Slice) -> Elem(ctx)
-	memory = |data| Engine.state({ scope: "", all: False }, |panel| {
-		rows = data.lift().map(|d| Decode.rows(d, "regions"))
-		scopes = rows.map(|rs| rs.fold([], |seen, r| {
-			name = Decode.text(r, "scope_kind")
-			if seen.contains(name) { seen } else { seen.append(name) }
-		}))
-		scope = scopes.map2(panel.signal(), |ss, p| if ss.contains(p.scope) { p.scope } else { ss.first() ?? "" })
-		inside = rows.map2(scope, |rs, name| rs.keep_if(|r| Decode.text(r, "scope_kind") == name))
-		most = inside.map(DrawFuzz.region_scale)
-		shown = inside.map2(panel.signal(), |rs, p| if p.all { rs } else { rs.take_first(30) })
-		Html.div("suite-lenses", [
-			Engine.when(scopes.map(|ss| ss.len() > 1), || Html.div("toolbar", [
-				Html.span_s(Engine.const("Memory of"), [Engine.class("muted")]),
-				Html.select(Engine.const("Memory of"), scope, scopes.map(|ss| Engine.Rows.distinct(ss, |s| s)), { key: |s| s, label: Outcome.scope }, [Engine.test_id("fuzz-memory-scope")], panel.set_value(|p, ev| match ev { Chose(s) => { ..p, scope: s }, NotOffered => p })),
-			]), || Engine.text("")),
-			Html.h3("Most memory in use at one time, by region", ""),
-			Html.p("All bars share one scale. A region inside another is indented. The line across a bar is its saved baseline.", "check-note"),
-			Html.div("", [
-				Engine.each(
-					rows.map2(shown, |all, rs| (all, rs)).map2(most, |(all, rs), top| Engine.Rows.distinct(rs.map(|r| (r, DrawFuzz.region_depth(all, r), top)), |(r, _, _)| Decode.text(r, "region_id"))),
-					|entry| Html.unsafe_html("div", [Engine.class("suite-bullet-row")], entry.field(|(r, depth, top)| DrawFuzz.region_bullet(r, depth, top))),
+	memory = |data| Engine.state(
+		{ scope: "", all: False },
+		|panel| {
+			rows = data.lift().map(|d| Decode.rows(d, "regions"))
+			scopes = rows.map(
+				|rs| rs.fold(
+					[],
+					|seen, r| {
+						name = Decode.text(r, "scope_kind")
+						if seen.contains(name) {
+							seen
+						} else {
+							seen.append(name)
+						}
+					},
 				),
-			]),
-			Engine.when(inside.map2(shown, |rs, ys| rs.len() > ys.len()), || Html.button_s(inside.map(|rs| "Show all ${Fmt.grouped(rs.len())} regions"), [Engine.class("small"), Engine.test_id("fuzz-all-regions")], panel.update(|p| { ..p, all: True })), || Engine.text("")),
-			ReportTable.typed("Memory asked for", [
-				ReportTable.words("Region", |r| Outcome.region(Decode.text(r, "name"))),
-				ReportTable.number("Total", |r| FuzzView.bytes(r, "requested_bytes")),
-				ReportTable.number("Baseline", |r| FuzzView.bytes(r, "baseline_requested_bytes")),
-				ReportTable.result("Compared", |r| Outcome.baseline(Decode.text(r, "baseline_status"))),
-				ReportTable.number("Inputs", |r| match Decode.uint_opt(r, "observed_inputs") { Ok(n) => Fmt.grouped(n), Err(_) => "" }),
-			], inside, "No region was recorded."),
-		])
-	})
+			)
+			scope = scopes.map2(
+				panel.signal(),
+				|ss, p| if ss.contains(p.scope) {
+					p.scope
+				} else {
+					ss.first() ?? ""
+				},
+			)
+			inside = rows.map2(scope, |rs, name| rs.keep_if(|r| Decode.text(r, "scope_kind") == name))
+			most = inside.map(DrawFuzz.region_scale)
+			shown = inside.map2(
+				panel.signal(),
+				|rs, p| if p.all {
+					rs
+				} else {
+					rs.take_first(30)
+				},
+			)
+			Html.div(
+				"suite-lenses",
+				[
+					Engine.when(
+						scopes.map(|ss| ss.len() > 1),
+						|| Html.div(
+							"toolbar",
+							[
+								Html.span_s(Engine.const("Memory of"), [Engine.class("muted")]),
+								Html.select(
+									Engine.const("Memory of"),
+									scope,
+									scopes.map(|ss| Engine.Rows.distinct(ss, |s| s)),
+									{ key: |s| s, label: Outcome.scope },
+									[Engine.test_id("fuzz-memory-scope")],
+									panel.set_value(
+										|p, ev| match ev {
+											Chose(s) => { ..p, scope: s }
+											NotOffered => p
+										},
+									),
+								),
+							],
+						),
+						|| Engine.text(""),
+					),
+					Html.h3("Most memory in use at one time, by region", ""),
+					Html.p("All bars share one scale. A region inside another is indented. The line across a bar is its saved baseline.", "check-note"),
+					Html.div(
+						"",
+						[
+							Engine.each(
+								rows.map2(shown, |all, rs| (all, rs)).map2(most, |(all, rs), top| Engine.Rows.distinct(rs.map(|r| (r, DrawFuzz.region_depth(all, r), top)), |(r, _, _)| Decode.text(r, "region_id"))),
+								|entry| Html.unsafe_html("div", [Engine.class("suite-bullet-row")], entry.field(|(r, depth, top)| DrawFuzz.region_bullet(r, depth, top))),
+							),
+						],
+					),
+					Engine.when(inside.map2(shown, |rs, ys| rs.len() > ys.len()), || Html.button_s(inside.map(|rs| "Show all ${Fmt.grouped(rs.len())} regions"), [Engine.class("small"), Engine.test_id("fuzz-all-regions")], panel.update(|p| { ..p, all: True })), || Engine.text("")),
+					ReportTable.typed(
+						"Memory asked for",
+						[
+							ReportTable.words("Region", |r| Outcome.region(Decode.text(r, "name"))),
+							ReportTable.number("Total", |r| FuzzView.bytes(r, "requested_bytes")),
+							ReportTable.number("Baseline", |r| FuzzView.bytes(r, "baseline_requested_bytes")),
+							ReportTable.result("Compared", |r| Outcome.baseline(Decode.text(r, "baseline_status"))),
+							ReportTable.number(
+								"Inputs",
+								|r| match Decode.uint_opt(r, "observed_inputs") {
+									Ok(n) => Fmt.grouped(n)
+									Err(_) => ""
+								},
+							),
+						],
+						inside,
+						"No region was recorded.",
+					),
+				],
+			)
+		},
+	)
 
 	bytes : Decode.Row, Str -> Str
-	bytes = |r, key| match Decode.number(r, key) { Ok(n) => Fmt.unit(n, "bytes"), Err(_) => "" }
+	bytes = |r, key| match Decode.number(r, key) {
+		Ok(n) => Fmt.unit(n, "bytes")
+		Err(_) => ""
+	}
 
 	trace : Signal(ctx, Decode.Slice) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	trace = |data| {
 		events = data.map(|d| Decode.rows(d, "trace_events"))
-		Html.div("suite-lenses", [
-			ReportTable.typed("Trace rules", [
-				ReportTable.words("Rule", |r| Decode.text(r, "sentence")),
-				ReportTable.result("Result", |r| match Decode.text(r, "passed") { "1" => { text: "Kept", tone: Good }, "0" => { text: "Broken", tone: Bad }, _ => { text: "Not recorded", tone: Neutral } }),
-			], data.map(|d| {
-				rules = Decode.rows(d, "trace_rules").map(|r| r.append(("sentence", Outcome.trace_rule(r, Outcome.example_name(d, r)).replace_each("`", ""))))
-				rules.keep_if(|r| Decode.text(r, "passed") != "1").concat(rules.keep_if(|r| Decode.text(r, "passed") == "1"))
-			}), "No trace rule was declared."),
-			Engine.when(events.map(|es| !es.is_empty()), || Html.div("suite-lenses", [
-				Chart.view("fuzz-trace-swimlane", "Events by region, in order", events.map(DrawFuzz.trace_swimlane), |_| []),
-				Engine.when(events.map(|es| es.len() > DrawFuzz.lane_limit), || Html.p_s(events.map(|es| "The diagram shows the first ${DrawFuzz.lane_limit.to_str()} of ${Fmt.grouped(es.len())} events. The table has all of them."), [Engine.class("check-note"), Engine.test_id("fuzz-lane-cut")]), || Engine.text("")),
-			]), || Engine.text("")),
-			ReportTable.typed("Events", [
-				ReportTable.number("Step", |r| Decode.text(r, "seq")),
-				ReportTable.words("What", |r| match Decode.text(r, "event_kind") { "begin" => "Begins", "end" => "Ends", "mark" => "Mark", _ => "" }),
-				ReportTable.code("Name", |r| Outcome.region(Decode.text(r, "name"))),
-				ReportTable.words("In region", |r| Outcome.region(Decode.text(r, "region_name"))),
-			], events, "No event was recorded."),
-		])
+		Html.div(
+			"suite-lenses",
+			[
+				ReportTable.typed(
+					"Trace rules",
+					[
+						ReportTable.words("Rule", |r| Decode.text(r, "sentence")),
+						ReportTable.result(
+							"Result",
+							|r| match Decode.text(r, "passed") {
+								"1" => { text: "Kept", tone: Good }
+								"0" => { text: "Broken", tone: Bad }
+								_ => { text: "Not recorded", tone: Neutral }
+							},
+						),
+					],
+					data.map(
+						|d| {
+							rules = Decode.rows(d, "trace_rules").map(|r| r.append(("sentence", Outcome.trace_rule(r, Outcome.example_name(d, r)).replace_each("`", ""))))
+							rules.keep_if(|r| Decode.text(r, "passed") != "1").concat(rules.keep_if(|r| Decode.text(r, "passed") == "1"))
+						},
+					),
+					"No trace rule was declared.",
+				),
+				Engine.when(
+					events.map(|es| !es.is_empty()),
+					|| Html.div(
+						"suite-lenses",
+						[
+							Chart.view("fuzz-trace-swimlane", "Events by region, in order", events.map(DrawFuzz.trace_swimlane), |_| []),
+							Engine.when(events.map(|es| es.len() > DrawFuzz.lane_limit), || Html.p_s(events.map(|es| "The diagram shows the first ${DrawFuzz.lane_limit.to_str()} of ${Fmt.grouped(es.len())} events. The table has all of them."), [Engine.class("check-note"), Engine.test_id("fuzz-lane-cut")]), || Engine.text("")),
+						],
+					),
+					|| Engine.text(""),
+				),
+				ReportTable.typed(
+					"Events",
+					[
+						ReportTable.number("Step", |r| Decode.text(r, "seq")),
+						ReportTable.words(
+							"What",
+							|r| match Decode.text(r, "event_kind") {
+								"begin" => "Begins"
+								"end" => "Ends"
+								"mark" => "Mark"
+								_ => ""
+							},
+						),
+						ReportTable.code("Name", |r| Outcome.region(Decode.text(r, "name"))),
+						ReportTable.words("In region", |r| Outcome.region(Decode.text(r, "region_name"))),
+					],
+					events,
+					"No event was recorded.",
+				),
+			],
+		)
 	}
 
 	frontier_metrics : List(Decode.Row) -> List(Str)
-	frontier_metrics = |rows| rows.fold([], |seen, r| {
-		m = Decode.text(r, "metric")
-		if m.is_empty() or seen.contains(m) { seen } else { seen.append(m) }
-	})
+	frontier_metrics = |rows| rows.fold(
+		[],
+		|seen, r| {
+			m = Decode.text(r, "metric")
+			if m.is_empty() or seen.contains(m) {
+				seen
+			} else {
+				seen.append(m)
+			}
+		},
+	)
 
 	frontier_plot : List(Decode.Row), Str, Str -> Chart.Layout
 	frontier_plot = |rows, metric, selected_witness| {
-		m = if metric.is_empty() { Decode.text(rows.first() ?? [], "metric") } else { metric }
-		points = rows.keep_if(|r| Decode.text(r, "metric") == m).fold([], |out, r| {
-			size = Decode.number(r, "size_class_bytes") ?? 0
-			size_lbl = Fmt.unit(size, "bytes")
-			add_pt = |key, id_key, series, tag| match Decode.number(r, key) {
-				Ok(v) => [{
-					x: size,
-					y: v,
-					id: if id_key.is_empty() { "" } else { Decode.text(r, id_key) },
-					label: "${size_lbl} · ${tag}: ${Fmt.metric_value(v, m)}",
-					series,
-				}]
-				Err(_) => []
-			}
-			out.concat(add_pt("typical_median", "", 0, "Typical input"))
-				.concat(add_pt("worst_value", "witness_id", 4, "Most costly input"))
-				.concat(add_pt("budget_limit", "", 3, "Budget"))
-		})
+		m = if metric.is_empty() {
+			Decode.text(rows.first() ?? [], "metric")
+		} else {
+			metric
+		}
+		points = rows.keep_if(|r| Decode.text(r, "metric") == m).fold(
+			[],
+			|out, r| {
+				size = Decode.number(r, "size_class_bytes") ?? 0
+				size_lbl = Fmt.unit(size, "bytes")
+				add_pt = |key, id_key, series, tag| match Decode.number(r, key) {
+					Ok(v) => [
+						{
+							x: size,
+							y: v,
+							id: if id_key.is_empty() {
+								""
+							} else {
+								Decode.text(r, id_key)
+							},
+							label: "${size_lbl} · ${tag}: ${Fmt.metric_value(v, m)}",
+							series,
+						},
+					]
+					Err(_) => []
+				}
+				out.concat(add_pt("typical_median", "", 0, "Typical input"))
+					.concat(add_pt("worst_value", "witness_id", 4, "Most costly input"))
+					.concat(add_pt("budget_limit", "", 3, "Budget"))
+			},
+		)
 		used = |series| points.any(|p| p.series == series)
 		keys = [Chart.key("Typical input", 0), Chart.key("Most costly input", 4), Chart.key("Budget", 3)]
-		{ ..Chart.layout_ext("fuzz-frontier", "Input size (bytes)", Fmt.metric_label(m), Log10, Lines, points, selected_witness, Err(NoCeiling)), keys: if used(3) { keys } else { keys.take_first(2) } }
+		{
+			..Chart.layout_ext("fuzz-frontier", "Input size (bytes)", Fmt.metric_label(m), Log10, Lines, points, selected_witness, Err(NoCeiling)),
+			keys: if used(3) {
+				keys
+			} else {
+				keys.take_first(2)
+			},
+		}
 	}
 
 	frontier_witness : List(Decode.Row), Str -> Str
@@ -371,14 +759,22 @@ FuzzView := [].{
 	chart_witness : List(Decode.Row), Str -> Str
 	chart_witness = |rows, choice| {
 		ids = rows.map(|r| Decode.text(r, "witness_id")).drop_if(Str.is_empty)
-		if ids.contains(choice) { choice } else { ids.first() ?? "" }
+		if ids.contains(choice) {
+			choice
+		} else {
+			ids.first() ?? ""
+		}
 	}
 
 	finding_witness : Decode.Row, Bool -> Str
 	finding_witness = |r, show_original| {
 		original = Decode.text(r, "witness_id")
 		minimized = Decode.text(r, "minimized_witness_id")
-		if minimized.is_empty() or (show_original and !original.is_empty()) { original } else { minimized }
+		if minimized.is_empty() or (show_original and !original.is_empty()) {
+			original
+		} else {
+			minimized
+		}
 	}
 
 	## Chart selections cannot leak a replay input from another metric or goal.
