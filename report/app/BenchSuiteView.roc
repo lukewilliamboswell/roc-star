@@ -11,8 +11,10 @@ import GrowthLimit
 import CheckPage
 import Outcome
 import ReportTable
+import Route
 import SliceUi
 import SourcePane
+import SqlView
 import Stats
 
 BenchSuiteView := [].{
@@ -50,9 +52,9 @@ BenchSuiteView := [].{
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	selected_case = |cases, active| cases.map2(active.signal(), |rs, id| rs.find_first(|r| Decode.text(r, "case_id") == id) ?? BenchSuiteView.default_case(rs))
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st), Elem(ctx) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, SqlView.State), CheckPage.Kept(st), Elem(ctx) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, base, token, active, compare, focus, kept, probe| {
+	view = |data, base, token, active, compare, focus, sql, kept, probe| {
 		cases = data.map(|d| Decode.rows(d, "cases"))
 		selected = BenchSuiteView.selected_case(cases, active)
 		case_metrics = SliceUi.selected_rows(data, selected, "metrics", "case_id")
@@ -117,26 +119,7 @@ BenchSuiteView := [].{
 					),
 				)
 				series = own.map(|s| s.series)
-				series_control = Html.div(
-					"bench-segment",
-					BenchSuiteView.series_choices.map(
-						|(id, label)| Html.button(
-							label,
-							[
-								Engine.class_s(
-									series.map(
-										|now| if now == id {
-											"active"
-										} else {
-											""
-										},
-									),
-								),
-							],
-							controls.update_by(own, |_, s| { ..s, series: id }),
-						),
-					),
-				)
+				series_control = choice_group("Cost by", BenchSuiteView.series_choices.map(|(id, label)| DrawFlame.toggle(label, "", series.map(|now| now == id), Engine.const(False), controls.update_by(own, |_, s| { ..s, series: id }))))
 				allowed = params.map2(
 					own,
 					|rows, s| if s.slice.0.is_empty() {
@@ -159,21 +142,7 @@ BenchSuiteView := [].{
 									["Summary & memory", "Scaling", "Where time goes", "Memory", "Measurement health"].map(
 										|name| Engine.when(
 											lenses.map(|known| known.contains(name)),
-											|| Html.button(
-												name,
-												[
-													Engine.class_s(
-														lens.map(
-															|now| if now == name {
-																"tab active"
-															} else {
-																"tab"
-															},
-														),
-													),
-												],
-												controls.update_by(own, |_, s| { ..s, lens: name }),
-											),
+											|| DrawFlame.toggle(name, "tab", lens.map(|now| now == name), Engine.const(False), controls.update_by(own, |_, s| { ..s, lens: name })),
 											|| Engine.text(""),
 										),
 									),
@@ -235,7 +204,7 @@ BenchSuiteView := [].{
 									[
 										Html.h3("Run-by-run measurement health", ""),
 										BenchSuiteView.trust(d, case_, metric_rows),
-										BenchSuiteView.runs(path, key, case_, metric_rows),
+										BenchSuiteView.runs(path, key, case_, metric_rows, sql),
 									],
 								)
 								"Summary & memory" => BenchSuiteView.scenario_summary(metric_rows)
@@ -259,26 +228,7 @@ BenchSuiteView := [].{
 															"toolbar",
 															[
 																plot_controls,
-																Html.div(
-																	"bench-segment",
-																	[(NormalizedPerX, "Per unit"), (Log10, "Log–log"), (Linear, "Linear")].map(
-																		|(scale, label)| Html.button(
-																			label,
-																			[
-																				Engine.class_s(
-																					own.map(
-																						|s| if s.scale == scale {
-																							"active"
-																						} else {
-																							""
-																						},
-																					),
-																				),
-																			],
-																			controls.update_by(own, |_, s| { ..s, scale }),
-																		),
-																	),
-																),
+																choice_group("Scale", [(NormalizedPerX, "Per unit"), (Log10, "Log–log"), (Linear, "Linear")].map(|(scale, label)| DrawFlame.toggle(label, "", own.map(|s| s.scale == scale), Engine.const(False), controls.update_by(own, |_, s| { ..s, scale })))),
 															],
 														),
 													],
@@ -1266,16 +1216,53 @@ BenchSuiteView := [].{
 		}
 	}
 
-	runs : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	runs : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, SqlView.State) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	runs = |base, token, case_, metrics| {
+	runs = |base, token, case_, metrics, sql| {
 		request = base.map2(case_, |url, row| BenchSuiteView.case_url(url, row, "runs"))
 		Engine.when(
 			request.map(|u| !u.is_empty()),
-			|| Engine.remount_on(request, || Api.slice(token, request, |data| BenchRuns.view(data, metrics.lift()))),
+			|| Engine.remount_on(request, || Api.slice(token, request, |data| BenchRuns.view(data, metrics.lift(), BenchSuiteView.all_runs(token.lift(), case_.lift(), metrics.lift(), sql)))),
 			|| Html.p("No case selected.", "muted"),
 		)
 	}
+
+	## The way to every run of the case. The query is put in the editor as the
+	## SQL view's own queries are, so the reader's draft waits there.
+	all_runs : Signal(ctx, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, SqlView.State) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	all_runs = |token, case_, metrics, sql| Html.div(
+		"toolbar",
+		[
+			Engine.element(
+				"a",
+				[
+					Engine.attr_s("href", token.map(|key| Route.link(Sql, key))),
+					Engine.test_id("bench-runs-sql"),
+					Engine.on_click(
+						Engine.handle_by(
+							case_.map(|r| SqlView.runs_of(Decode.text(r, "case_id"))),
+							|preset, _| [sql.update(|s| SqlView.run(SqlView.load(s, preset), preset.label))],
+						),
+					),
+				],
+				[Engine.text("See all runs in SQL")],
+			),
+			Html.p_s(
+				metrics.map(
+					|rs| {
+						total = Decode.uint(rs.find_first(|r| Decode.text(r, "metric") == "ns") ?? [], "n")
+						if total > SqlView.row_limit {
+							"SQL shows the slowest ${Fmt.grouped(SqlView.row_limit)} of ${Fmt.grouped(total)} runs."
+						} else {
+							""
+						}
+					},
+				),
+				[Engine.class("muted"), Engine.test_id("bench-runs-cap")],
+			),
+		],
+	)
 
 	Fetched : { cpu : Api.Load, bytes : Api.Load }
 
@@ -1434,6 +1421,10 @@ BenchSuiteView := [].{
 	}
 
 }
+
+## Buttons of which one is chosen. Each tells its own state.
+choice_group : Str, List(Elem(ctx)) -> Elem(ctx)
+choice_group = |label, buttons| Html.div_attrs([Engine.class("bench-segment"), Engine.attr("role", "group"), Engine.attr("aria-label", label)], buttons)
 
 friendly : Str -> Str
 friendly = Fmt.metric_label

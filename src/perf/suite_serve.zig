@@ -253,6 +253,19 @@ const runs = [_]Query{
         \\FROM buckets CROSS JOIN limits ORDER BY bin
         ,
     },
+    // The middle 95% of all runs, and how many take less and more time. A
+    // sample with the slowest runs added cannot tell.
+    .{
+        .key = "middle",
+        .statement =
+        \\WITH placed AS (
+        \\ SELECT s.ns,row_number() OVER (ORDER BY s.ns) AS place,count(*) OVER () AS total FROM bench_run_samples s
+        \\ JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND s.case_id=?2
+        \\), middle AS (SELECT min(ns) AS lo,max(ns) AS hi FROM placed WHERE place>total/40 AND place<=total-total/40)
+        \\SELECT lo,hi,(SELECT count(*) FROM placed WHERE ns<lo) AS below,(SELECT count(*) FROM placed WHERE ns>hi) AS above
+        \\FROM middle WHERE lo IS NOT NULL
+        ,
+    },
 };
 
 const flame_cte =
@@ -957,6 +970,9 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     try writer.exec("UPDATE bench_run_samples SET ns=20000 WHERE case_id=1 AND run_idx=2002");
     const outlier = try std.json.parseFromSlice(std.json.Value, reply, State.handle(&state, reply, "bench/4/runs", runs_req).body, .{});
     try std.testing.expectEqual(@as(i64, 2002), outlier.value.object.get("slowest").?.array.items[0].object.get("run_idx").?.integer);
+    // The middle comes from all runs, and says that this one is outside it.
+    const middle = rowsOf(outlier.value, "middle")[0].object;
+    for ([_][]const u8{ "lo", "hi", "below", "above" }, [_]i64{ 10, 21, 0, 1 }) |key, expected| try std.testing.expectEqual(expected, middle.get(key).?.integer);
     try writer.exec("UPDATE bench_run_samples SET ns=20 WHERE case_id=1 AND run_idx=2002");
     var count: i64 = 0;
     for (run_read.value.object.get("histogram").?.array.items) |bin| count += bin.object.get("count").?.integer;
