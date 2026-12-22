@@ -1,8 +1,8 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Chart
+import ChartFrame
 import Decode
-import Draw
 import Flame
 import Fmt
 import Profile
@@ -33,6 +33,58 @@ DrawFlame := [].{
 			Str.join_with(parts.drop_first(1), "@")
 		} else {
 			id
+		}
+	}
+
+	## The frame a selection stands for: a frame id, a box of the flame graph,
+	## or a function's own key.
+	frame_of : List(Decode.Row), Str -> Decode.Row
+	frame_of = |frames, focused| {
+		key = DrawFlame.focus_key(focused)
+		if key.is_empty() {
+			[]
+		} else {
+			own = frames.keep_if(|r| Decode.text(r, "frame_id") == key or DrawFlame.frame_key(r) == key or Decode.text(r, "name") == key)
+			own.find_first(|r| Decode.uint(r, "line") > 0) ?? (own.first() ?? [])
+		}
+	}
+
+	## A picker's rows: each function once, keyed by the id of its first
+	## frame with a line, after a row for no selection.
+	choices : List(Decode.Row) -> List(Decode.Row)
+	choices = |frames| {
+		placed = frames.keep_if(|r| Decode.uint(r, "line") > 0).concat(frames.keep_if(|r| Decode.uint(r, "line") == 0))
+		found = placed.fold(
+			{ seen: Set.empty(), out: [] },
+			|held, r| {
+				key = DrawFlame.frame_key(r)
+				if held.seen.contains(key) {
+					held
+				} else {
+					module_ = Decode.text(r, "module")
+					line = Decode.uint(r, "line")
+					place = if line > 0 {
+						"${module_}:${line.to_str()}"
+					} else {
+						module_
+					}
+					label = Str.join_with([Fmt.pretty_fn(Decode.text(r, "name")), place].drop_if(Str.is_empty), " · ")
+					{ seen: held.seen.insert(key), out: held.out.append([("frame_id", Decode.text(r, "frame_id")), ("choice", label), ("key", key)]) }
+				}
+			},
+		)
+		[[("frame_id", ""), ("choice", "No function selected"), ("key", "")]].concat(found.out)
+	}
+
+	## The picker row for a selection made anywhere on the page.
+	choice_id : List(Decode.Row), List(Decode.Row), Str -> Str
+	choice_id = |frames, rows, focused| {
+		picked = DrawFlame.frame_of(frames, focused)
+		if picked.is_empty() {
+			""
+		} else {
+			key = DrawFlame.frame_key(picked)
+			rows.find_first(|r| Decode.text(r, "key") == key).map_ok(|r| Decode.text(r, "frame_id")) ?? ""
 		}
 	}
 
@@ -79,44 +131,6 @@ DrawFlame := [].{
 		Flame.tree(rows.doc, { key: series, unit: "", interval_ns: 0, weights, total }, opts)
 	}
 
-	graph : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	graph = |data, series, focus| {
-		geometry = data.map2(series, |d, key| DrawFlame.tree(DrawFlame.indexed(d), key, |row| Decode.uint(row, "weight"), { fold: False, inverted: False })).map2(
-			focus.signal(),
-			|t, chosen| {
-				rects = Flame.layout(t, 0, 1 / 900)
-				max_depth = rects.fold(0.U64, |m, r| m.max(r.depth))
-				hits = rects.map(
-					|r| {
-						f = Flame.fn_of(t, r.node)
-						{ id: f.name, label: "${f.name} · ${f.mod_name}", x: ((r.x + r.w / 2) * 10000).round_to_u64_try() ?? 0, y: (2 * r.depth + 1) * 5000 // (max_depth + 1), half_x: (r.w * 5000).round_to_u64_try() ?? 0, half_y: 5000 // (max_depth + 1) }
-					},
-				)
-				frame_focus = rects.fold(
-					"",
-					|seen, r| {
-						f = Flame.fn_of(t, r.node)
-						if seen.is_empty() and chosen == f.name {
-							Flame.fn_key(f)
-						} else {
-							seen
-						}
-					},
-				)
-				{
-					svg: if rects.is_empty() or t.grand_total == 0 {
-						"<p class=\"muted\">No stack weights for this view.</p>"
-					} else {
-						Draw.flame_focused(t, rects, 900, frame_focus)
-					},
-					hits,
-				}
-			},
-		)
-		Chart.view("suite-flame", "Flame graph", geometry, |name| [focus.set(name)])
-	}
-
 	Diff : { left : Flame.Tree, right : Flame.Tree, dropped : U64, first : Str, last : Str }
 	Settings : { search : Str, fold : Bool, inverted : Bool, trim : Bool }
 
@@ -131,31 +145,48 @@ DrawFlame := [].{
 
 	trimmed_indexed : DrawFlame.Indexed, Bool -> { rows : DrawFlame.Indexed, dropped : U64, first : Str, last : Str }
 	trimmed_indexed = |rows, diff| {
-		used = rows.samples.fold([], |acc, r| {
-			used_row = if diff { Decode.uint(r, "weight") > 0 or Decode.uint(r, "diff_weight") > 0 } else { Decode.uint(r, "weight") > 0 }
-			if !used_row {
-				acc
-			} else {
-				match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
-					Ok(idx) => match rows.doc.stacks.get(idx) {
-						Ok(s) => acc.append(s)
+		used = rows.samples.fold(
+			[],
+			|acc, r| {
+				used_row = if diff {
+					Decode.uint(r, "weight") > 0 or Decode.uint(r, "diff_weight") > 0
+				} else {
+					Decode.uint(r, "weight") > 0
+				}
+				if !used_row {
+					acc
+				} else {
+					match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
+						Ok(idx) => match rows.doc.stacks.get(idx) {
+							Ok(s) => acc.append(s)
+							Err(_) => acc
+						}
 						Err(_) => acc
 					}
-					Err(_) => acc
 				}
-			}
-		})
+			},
+		)
 		common = match used.first() {
 			Ok(s0) => used.fold(s0, DrawFlame.common_prefix)
 			Err(_) => []
 		}
-		k = if common.len() > 1 { common.len() - 1 } else { 0 }
+		k = if common.len() > 1 {
+			common.len() - 1
+		} else {
+			0
+		}
 		name = |fi| Fmt.pretty_fn((rows.doc.frames.get(fi) ?? { name: "?", mod_name: "", line: 0, kind: Unknown, inlined: False }).name)
 		if k == 0 {
 			{ rows, dropped: 0, first: "", last: "" }
 		} else {
 			prefix = common.take_first(k)
-			trimmed_stacks = rows.doc.stacks.map(|s| if s.take_first(k) == prefix { s.drop_first(k) } else { s })
+			trimmed_stacks = rows.doc.stacks.map(
+				|s| if s.take_first(k) == prefix {
+					s.drop_first(k)
+				} else {
+					s
+				},
+			)
 			{ rows: { ..rows, doc: { ..rows.doc, stacks: trimmed_stacks } }, dropped: k, first: name(common.first() ?? 0), last: name(common.get(k - 1) ?? 0) }
 		}
 	}
@@ -243,9 +274,9 @@ DrawFlame := [].{
 					),
 				)
 				label = if diff {
-					"Scaling diff flame graph"
+					"Stack shares compared"
 				} else {
-					"Flame graph"
+					"Stack shares"
 				}
 				Html.div(
 					"suite-lenses",
@@ -253,7 +284,7 @@ DrawFlame := [].{
 						Html.div(
 							"toolbar",
 							[
-								Html.text_input(Engine.const("Search stacks"), Search, query, [], cfg.set_value(|s, value| { ..s, search: value })),
+								Html.text_input(Engine.const("Search stacks"), Search, query, [Engine.class("chart-search"), Engine.attr("placeholder", "Search functions")], cfg.set_value(|s, value| { ..s, search: value })),
 								Html.button(
 									"App code only",
 									[
@@ -348,22 +379,14 @@ DrawFlame := [].{
 							geometry,
 							|id| [selection.set(id)],
 						),
-						if diff {
-							Html.div("suite-plot-legend", [
-								Html.p("Gained share (+)", "plot-key worst"),
-								Html.p("Lost share (−)", "plot-key typical"),
-								Html.p("Unchanged share", "plot-key"),
-								Html.p("Box width shows the selected case's share. Click any frame to zoom.", "muted"),
-							])
-						} else {
-							Html.div("suite-plot-legend", [
-								Html.p("Roc code", "plot-key typical"),
-								Html.p("Platform", "plot-key kind-platform"),
-								Html.p("Builtins", "plot-key kind-builtin"),
-								Html.p("Runtime / host", "plot-key budget"),
-								Html.p("Click any frame to zoom in.", "muted"),
-							])
-						},
+						Html.p(
+							if diff {
+								"Width is the selected case's share; colour is the change from the compared case. Select a box to zoom in."
+							} else {
+								"Select a box to zoom in."
+							},
+							"muted",
+						),
 					],
 				)
 			},
@@ -392,22 +415,35 @@ DrawFlame := [].{
 		$weight.to_f64() / tree_.grand_total.to_f64()
 	}
 
+	## The colour of a frame by who owns the code.
+	kind_key : Profile.Kind -> { label : Str, color : Str }
+	kind_key = |kind| match kind {
+		Roc => { label: "Your Roc code", color: "var(--c0)" }
+		Platform => { label: "Platform", color: "var(--c2)" }
+		Builtin => { label: "Builtins", color: "var(--c1)" }
+		Runtime | Host => { label: "Runtime and host", color: "var(--warnc)" }
+		Instrumentation => { label: "Instrumentation", color: "var(--bad)" }
+		Unknown => { label: "Unknown", color: "var(--muted)" }
+	}
+
+	## Boxes are tints of the panel, so one ink reads on all of them in both
+	## themes. At most half colour keeps the text at 4.5:1 or better.
+	tint : Str, F64 -> Str
+	tint = |color, percent| "color-mix(in srgb, ${color} ${Fmt.fixed(percent.min(50), 0)}%, var(--panel))"
+
 	layout : DrawFlame.Diff, U64, Str, Str, Bool -> Chart.Layout
 	layout = |{ left, right, .. }, zoom, query, selected, diff| {
 		if right.grand_total == 0 or (diff and left.grand_total == 0) {
-			return {
-				svg: if diff {
-					"<p class='muted'>A comparison needs recorded stack weights for both cases.</p>"
+			return ChartFrame.none(
+				if diff {
+					"A comparison needs recorded stack weights for both cases."
 				} else {
-					"<p class='muted'>No stack weights for this view.</p>"
+					"No stack weights for this view."
 				},
-				hits: [],
-			}
+			)
 		}
 		rects = Flame.layout(right, zoom, 1 / 900)
 		count = rects.fold(1.U64, |h, r| h.max(r.depth + 1))
-		row_h = 21.U64
-		height = row_h * count
 		# Trees use the same stack order, including zero weights, so node
 		# indices denote the same path on both sides. Layout uses case B.
 		details = rects.map(
@@ -424,84 +460,104 @@ DrawFlame := [].{
 					""
 				}
 				change = "${sign}${Fmt.fixed(delta.abs(), 2)} pp"
-				color = if diff {
-					if delta > 0.005 {
-						"var(--bad)"
-					} else if delta < -0.005 {
-						"var(--c0)"
-					} else {
-						"var(--muted)"
-					}
-				} else {
-					Chart.color(
-						match f.kind {
-							Roc => 0
-							Builtin => 2
-							Platform => 1
-							Runtime => 3
-							Host => 3
-							Instrumentation => 4
-							Unknown => 6
+				shown = query.is_empty() or matches(f, query)
+				fill = if !shown {
+					DrawFlame.tint("var(--muted)", 10)
+				} else if diff {
+					DrawFlame.tint(
+						if delta > 0.005 {
+							"var(--bad)"
+						} else if delta < -0.005 {
+							"var(--c0)"
+						} else {
+							"var(--muted)"
+						},
+						if sign.is_empty() {
+							15
+						} else {
+							18 + delta.abs() * 1.6
 						},
 					)
-				}
-				opacity = if !query.is_empty() and !matches(f, query) {
-					0.18
-				} else if diff and !sign.is_empty() {
-					0.42 + (delta.abs() / 22).min(0.54)
 				} else {
-					0.82
+					DrawFlame.tint(DrawFlame.kind_key(f.kind).color, 40)
 				}
-				text_fill = if opacity >= 0.42 { "#ffffff" } else { "var(--ink)" }
-				stroke = if !selected.is_empty() and (selected == Flame.fn_key(f) or selected == f.name) {
-					" stroke='var(--ink)' stroke-width='1.8'"
+				name = Fmt.pretty_fn(f.name)
+				place = { x0: r.x, x1: r.x + r.w, y0: 0 - r.depth.to_f64(), y1: 0 - r.depth.to_f64() - 1 }
+				share = if diff {
+					"${Fmt.share(a)} → ${Fmt.share(b)} (${change})"
 				} else {
-					""
-				}
-				x = 900 * r.x
-				w = 900 * r.w
-				y = r.depth * row_h
-				shown_name = Fmt.pretty_fn(f.name)
-				name = Fmt.xml(
-					Fmt.clip(
-						if diff and !sign.is_empty() {
-							"${sign} ${shown_name}"
-						} else {
-							shown_name
-						},
-						(w / 7.2).floor_to_u64_try() ?? 0,
-					),
-				)
-				label = if w >= 28 {
-					"<text x='${Draw.px(x + 4)}' y='${(y + 14).to_str()}' fill='${text_fill}'>${name}</text>"
-				} else {
-					""
+					Fmt.share(b)
 				}
 				{
-					svg: "<rect x='${Draw.px(x)}' y='${y.to_str()}' width='${Draw.px(w.max(1) - 1)}' height='19.5' rx='2' fill='${color}' opacity='${Fmt.fixed(opacity, 2)}'${stroke}/>${label}",
+					cell: Cell(
+						place,
+						{
+							text: if diff and !sign.is_empty() {
+								"${sign} ${name}"
+							} else {
+								name
+							},
+							fill,
+							ink: if shown {
+								"var(--ink)"
+							} else {
+								"var(--muted)"
+							},
+							strong: !selected.is_empty() and selected == Flame.fn_key(f),
+						},
+					),
 					hit: {
 						id: node_key(r.node, f),
-						label: "${shown_name} · ${f.mod_name} · ${
-							if diff {
-								"${Fmt.share(a)} → ${Fmt.share(b)} (${change})"
-							} else {
-								Fmt.share(b)
-							}
-						}",
-						x: ((r.x + r.w / 2) * 10000).round_to_u64_try() ?? 0,
-						y: (2 * r.depth + 1) * 5000 // count,
-						half_x: (r.w * 5000).round_to_u64_try() ?? 0,
-						half_y: 5000 // count,
+						label: "${name} · ${Str.join_with([f.mod_name, share].drop_if(Str.is_empty), " · ")}",
+						x: r.x + r.w / 2,
+						y: 0 - r.depth.to_f64() - 0.5,
+						reach: Within(place),
 					},
 				}
 			},
 		)
-		{ svg: "<svg class='flame-svg' role='img' aria-label='Stack weights' width='900' height='${height.to_str()}' viewBox='0 0 900 ${height.to_str()}'>${Str.join_with(details.map(|d| d.svg), "")}</svg>", hits: details.map(|d| d.hit) }
+		kinds = rects.fold(
+			[],
+			|seen, r| {
+				key = DrawFlame.kind_key(Flame.fn_of(right, r.node).kind)
+				if seen.any(|k| k.label == key.label) {
+					seen
+				} else {
+					seen.append(key)
+				}
+			},
+		)
+		{
+			..ChartFrame.blank,
+			about: "${Fmt.plural(rects.len(), "function call", "function calls")} in ${Fmt.plural(count, "level", "levels")}, callers above callees. Width is the share of the recorded weight.",
+			height: 22 * count,
+			x: ChartFrame.hidden([0, 1]),
+			y: ChartFrame.hidden([0, 0 - count.to_f64()]),
+			marks: details.map(|d| d.cell),
+			hits: details.map(|d| d.hit),
+			keys: if diff {
+				[
+					{ label: "Larger share than before (+)", symbol: Fill, color: DrawFlame.tint("var(--bad)", 45) },
+					{ label: "Smaller share (−)", symbol: Fill, color: DrawFlame.tint("var(--c0)", 45) },
+					{ label: "Unchanged", symbol: Fill, color: DrawFlame.tint("var(--muted)", 15) },
+				]
+			} else {
+				kinds.map(|k| { label: k.label, symbol: Fill, color: DrawFlame.tint(k.color, 40) })
+			},
+		}
 	}
 }
 
 ascii_lower : Str -> Str
-ascii_lower = |s| Str.from_utf8_lossy(s.to_utf8().map(|b| if b >= 65 and b <= 90 { b + 32 } else { b }))
+ascii_lower = |s| Str.from_utf8_lossy(
+	s.to_utf8().map(
+		|b| if b >= 65 and b <= 90 {
+			b + 32
+		} else {
+			b
+		},
+	),
+)
 
 matches : Flame.Fn, Str -> Bool
 matches = |f, query| {
@@ -539,5 +595,18 @@ expect {
 	diff = DrawFlame.shares(fixture, { fold: False, inverted: False })
 	l = DrawFlame.layout(diff, 0, "", "", True)
 	scan = l.hits.find_first(|h| h.label.starts_with("scan ·"))
-	scan.map_ok(|h| h.half_x) == Ok(4500) and scan.map_ok(|h| h.label.contains("+80")) == Ok(True) and DrawFlame.matched(diff.right, "scan") == 0.9
+	scan.map_ok(|h| h.reach) == Ok(Within({ x0: 0, x1: 0.9, y0: -1, y1: -2 })) and scan.map_ok(|h| h.label.contains("+80")) == Ok(True) and DrawFlame.matched(diff.right, "scan") == 0.9
+}
+
+## Two functions with one name stay apart, and a box of the flame graph picks
+## the same row as the frame it stands for.
+expect {
+	frames = [
+		[("frame_id", "1"), ("name", "step"), ("module", "A"), ("line", "0"), ("kind", "roc")],
+		[("frame_id", "2"), ("name", "step"), ("module", "B"), ("line", "4"), ("kind", "roc")],
+		[("frame_id", "3"), ("name", "step"), ("module", "A"), ("line", "9"), ("kind", "roc")],
+	]
+	rows = DrawFlame.choices(frames)
+	box = node_key(12, { name: "step", mod_name: "A", kind: Roc })
+	rows.map(|r| Decode.text(r, "choice")) == ["No function selected", "step · B:4", "step · A:9"] and DrawFlame.choice_id(frames, rows, box) == "3" and DrawFlame.choice_id(frames, rows, "2") == "2" and DrawFlame.choice_id(frames, rows, "").is_empty()
 }

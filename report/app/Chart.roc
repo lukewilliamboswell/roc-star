@@ -1,15 +1,15 @@
 import pf.Engine exposing [Elem, Signal]
-import pf.Html
-import Draw
+import ChartFrame
+import Decode
 import Fmt
 import Stats
-import Decode
 
+## Point charts over report rows. This module turns values into a
+## `ChartFrame.Frame`; the frame draws it.
 Chart := [].{
 	Scale : [Linear, Log10, NormalizedPerX]
 	Point : { x : F64, y : F64, label : Str, id : Str, series : U64 }
-	Hit : { id : Str, label : Str, x : U64, y : U64, half_x : U64, half_y : U64 }
-	Layout : { svg : Str, hits : List(Chart.Hit) }
+	Layout : ChartFrame.Frame
 	Style : [Dots, Lines, Bars]
 
 	point : Decode.Row, Str, Str, Str, Str, U64 -> List(Chart.Point)
@@ -18,24 +18,13 @@ Chart := [].{
 		_ => []
 	}
 
+	## The points a scale can show: a logarithm needs positive values, and a
+	## cost per unit needs a size.
 	scale : Chart.Point, Chart.Scale -> List(Chart.Point)
 	scale = |p, style| match style {
 		Linear => [p]
-		Log10 => if p.x > 0 and p.y > 0 [{ ..p, x: Stats.ln(p.x) / Stats.ln(10), y: Stats.ln(p.y) / Stats.ln(10) }] else []
-		NormalizedPerX => if p.x > 0 [{ ..p, y: p.y / p.x }] else []
-	}
-
-	ticks : F64, F64 -> List(F64)
-	ticks = |lo, hi| {
-		if hi <= lo {
-			return [lo]
-		}
-		rough = (hi - lo) / 5
-		magnitude = F64.pow(10, ((Stats.ln(rough) / Stats.ln(10)).floor_to_i64_try() ?? 0).to_f64())
-		ratio = rough / magnitude
-		step = magnitude * (if ratio <= 1 { 1 } else if ratio <= 2 { 2 } else if ratio <= 5 { 5 } else { 10 })
-		start = ((lo / step).ceiling_to_i64_try() ?? 0).to_f64() * step
-		[0, 1, 2, 3, 4, 5].map(|i| start + i * step).keep_if(|v| v <= hi)
+		Log10 => if (p.x > 0 and p.y > 0) [p] else []
+		NormalizedPerX => if (p.x > 0) [{ ..p, y: p.y / p.x }] else []
 	}
 
 	bin : F64, F64, F64, U64 -> U64
@@ -52,170 +41,189 @@ Chart := [].{
 	color : U64 -> Str
 	color = |series| ["var(--c0)", "var(--c2)", "var(--c1)", "var(--warnc)", "var(--bad)", "var(--ok)", "var(--muted)"].get(series % 7) ?? "var(--c0)"
 
-	marker : F64, F64, U64 -> Str
-	marker = |x, y, series| {
-		fill = Chart.color(series)
-		sx = Draw.px(x)
-		sy = Draw.px(y)
-		match series % 5 {
-			1 => "<rect x=\"${Draw.px(x - 4)}\" y=\"${Draw.px(y - 4)}\" width=\"8\" height=\"8\" rx=\"1.5\" fill=\"${fill}\"/>"
-			2 => "<path d=\"M ${sx} ${Draw.px(y - 5.5)} l 5.5 5.5 -5.5 5.5 -5.5 -5.5 Z\" fill=\"${fill}\"/>"
-			3 => "<path d=\"M ${sx} ${Draw.px(y - 5.5)} l 5.5 9.5 h -11 Z\" fill=\"${fill}\"/>"
-			4 => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"5.5\" fill=\"none\" stroke=\"${fill}\" stroke-width=\"1.8\"/>"
-			_ => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"3.2\" fill=\"${fill}\"/>"
+	## Series differ by shape as well as colour.
+	symbol : U64 -> ChartFrame.Symbol
+	symbol = |series| [Dot, Square, Diamond, Triangle, Ring].get(series % 5) ?? Dot
+
+	key : Str, U64 -> ChartFrame.Key
+	key = |label, series| { label, symbol: Chart.symbol(series), color: Chart.color(series) }
+
+	## Axis labels name their unit in brackets: `Input size (bytes)`.
+	unit_of : Str -> { title : Str, unit : Str }
+	unit_of = |label| {
+		plain = label.replace_each(" (log scale)", "").replace_each(" (log)", "")
+		match plain.split_first(" (") {
+			Ok({ before, after }) => if after.ends_with(")") {
+				{ title: before, unit: after.drop_suffix(")") }
+			} else {
+				{ title: plain, unit: "" }
+			}
+			Err(_) => { title: plain, unit: Chart.implied_unit(plain) }
 		}
 	}
 
-	tick_text : F64, Chart.Scale -> Str
-	tick_text = |v, scale_| {
-		raw = if scale_ == Log10 { F64.pow(10, v) } else { v }
-		mag = raw.abs()
-		if mag >= 1000 {
-			Fmt.compact(raw)
-		} else if mag >= 10 or mag == 0 {
-			Fmt.fixed(raw, 0)
-		} else if mag >= 1 {
-			Fmt.fixed(raw, 1)
+	## A metric's own label says what it counts.
+	implied_unit : Str -> Str
+	implied_unit = |title| {
+		name = title.with_ascii_lowercased()
+		if name.contains(" per ") {
+			""
+		} else if name.contains("time") {
+			"ns"
+		} else if name.contains("byte") or name.contains("memory") or name.contains("copied on grow") {
+			"bytes"
 		} else {
-			Fmt.fixed(raw, 2)
+			""
 		}
 	}
+
+	is_whole : List(F64) -> Bool
+	is_whole = |values| values.all(|v| v == (v.round_to_i64_try() ?? 0).to_f64() and v.abs() < 1000000000000)
 
 	layout : Str, Str, Str, Chart.Scale, Chart.Style, List(Chart.Point) -> Chart.Layout
 	layout = |uid, x_label, y_label, scale_, style, points| Chart.layout_ext(uid, x_label, y_label, scale_, style, points, "", Err(NoCeiling))
 
+	## `selected_id` is ringed. A ceiling is drawn as a labelled line and
+	## always kept in view.
 	layout_ext : Str, Str, Str, Chart.Scale, Chart.Style, List(Chart.Point), Str, Try({ y : F64, label : Str }, [NoCeiling]) -> Chart.Layout
-	layout_ext = |uid, x_label, y_label, scale_, style, points, selected_id, ceiling| {
+	layout_ext = |_, x_label, y_label, scale_, style, points, selected_id, ceiling| {
 		ps = points.fold([], |out, p| out.concat(Chart.scale(p, scale_)))
 		if ps.is_empty() {
-			return { svg: "<p class=\"muted\">No measurements for this view.</p>", hits: [] }
+			return ChartFrame.none("No measurements for this view.")
 		}
 		xs = ps.map(|p| p.x)
-		ceil_y = match ceiling {
-			Ok(c) => if scale_ == Log10 { if c.y > 0 { [Stats.ln(c.y) / Stats.ln(10)] } else { [] } } else { [c.y] }
+		ys = ps.map(|p| p.y)
+		limit = match ceiling {
+			Ok(c) => if scale_ != Log10 or c.y > 0 {
+				[c]
+			} else {
+				[]
+			}
 			Err(NoCeiling) => []
 		}
-		ys = ps.map(|p| p.y).concat(ceil_y)
-		x0 = Stats.min(xs)
-		x1 = Stats.max(xs)
-		y0 = if style == Bars { 0 } else { Stats.min(ys) }
-		y1 = Stats.max(ys)
-		dx = if x1 > x0 { (x1 - x0) * 0.06 } else { 1 }
-		dy = if y1 > y0 { (y1 - y0) * 0.1 } else { 1 }
-		lx = x0 - dx
-		hx = x1 + dx
-		ly = if style == Bars { 0 } else { y0 - dy }
-		hy = y1 + dy
-		x_of = |x| 74 + 496 * (x - lx) / (hx - lx)
-		y_of = |y| 182 - 164 * (y - ly) / (hy - ly)
-		xt = Chart.ticks(lx, hx).map(|v| {
-			x = Draw.px(x_of(v))
-			"<path class=\"grid\" d=\"M ${x} 18 V 182\"/><text x=\"${x}\" y=\"198\" text-anchor=\"middle\">${Chart.tick_text(v, scale_)}</text>"
-		})
-		yt = Chart.ticks(ly, hy).map(|v| {
-			y = Draw.px(y_of(v))
-			"<path class=\"grid\" d=\"M 74 ${y} H 570\"/><text x=\"67\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${Chart.tick_text(v, scale_)}</text>"
-		})
-		width = (120 / xs.len().to_f64()).min(18).max(3)
-		marks = ps.map(|p| {
-			x = x_of(p.x)
-			y = y_of(p.y)
-			ring = if !selected_id.is_empty() and p.id == selected_id {
-				"<circle cx=\"${Draw.px(x)}\" cy=\"${Draw.px(y)}\" r=\"8.5\" fill=\"none\" stroke=\"var(--ink)\" stroke-width=\"1.6\" stroke-dasharray=\"3 2\"/>"
-			} else {
-				""
-			}
-			base = if style == Bars {
-				"<rect x=\"${Draw.px(x - width / 2)}\" y=\"${Draw.px(y)}\" width=\"${Draw.px(width)}\" height=\"${Draw.px(182 - y)}\" rx=\"2\" fill=\"${Chart.color(p.series)}\"/>"
-			} else {
-				Chart.marker(x, y, p.series)
-			}
-			"${ring}${base}"
-		})
-		lines = if style == Lines {
-			[0, 1, 2, 3, 4, 5].map(|series| {
-				coords = Str.join_with(ps.keep_if(|p| p.series == series).map(|p| "${Draw.px(x_of(p.x))},${Draw.px(y_of(p.y))}"), " ")
-				if coords.is_empty() {
-					""
-				} else {
-					dash = if series == 0 or series == 4 { "" } else { " stroke-dasharray=\"6 3\"" }
-					"<polyline points=\"${coords}\" fill=\"none\" stroke=\"${Chart.color(series)}\" stroke-width=\"1.7\"${dash}/>"
-				}
-			})
+		x_name = Chart.unit_of(x_label)
+		y_name = Chart.unit_of(y_label.replace_each(" / byte", "").replace_each(" / unit", ""))
+		per = if y_label.ends_with(" / byte") {
+			" per byte"
+		} else if y_label.ends_with(" / unit") {
+			" per unit"
+		} else {
+			""
+		}
+		x_log = scale_ == Log10 or (scale_ == NormalizedPerX and Stats.max(xs) >= Stats.min(xs) * 20)
+		base = if style == Bars {
+			[0]
 		} else {
 			[]
 		}
-		ceil_svg = match ceiling {
-			Ok(c) => match ceil_y.first() {
-				Ok(cy_val) => {
-					cy = y_of(cy_val)
-					"<line x1=\"74\" y1=\"${Draw.px(cy)}\" x2=\"570\" y2=\"${Draw.px(cy)}\" stroke=\"var(--bad)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\"/><text x=\"568\" y=\"${Draw.px((cy - 5).max(14))}\" text-anchor=\"end\" fill=\"var(--bad)\">${Fmt.xml(c.label)}</text>"
-				}
-				Err(_) => ""
-			}
-			Err(NoCeiling) => ""
+		bare_x = ChartFrame.axis(x_name.title, x_name.unit, xs)
+		bare_y = ChartFrame.axis("${y_name.title}${per}", y_name.unit, ys.concat(limit.map(|c| c.y)).concat(base))
+		lines = if style == Lines {
+			(0.U64).until(6).fold(
+				[],
+				|out, series| {
+					own = ps.keep_if(|p| p.series == series).map(|p| (p.x, p.y))
+					if own.len() < 2 {
+						out
+					} else {
+						out.append(
+							Poly(
+								own,
+								if series == 0 or series == 4 {
+									ChartFrame.line(Chart.color(series), 2)
+								} else {
+									ChartFrame.dashed(Chart.color(series), 2)
+								},
+							),
+						)
+					}
+				},
+			)
+		} else {
+			[]
 		}
-		clip = "plot-${Fmt.xml(uid)}"
-		x_mode = if scale_ == Log10 and !x_label.contains("log") { " (log scale)" } else { "" }
-		y_mode = if scale_ == Log10 and !y_label.contains("log") { " (log scale)" } else { "" }
-		svg = "<svg class=\"suite-svg scatter-svg\" role=\"img\" aria-label=\"${Fmt.xml(y_label)}\" viewBox=\"0 0 600 230\"><defs><clipPath id=\"${clip}\"><rect x=\"74\" y=\"18\" width=\"496\" height=\"164\"/></clipPath></defs>${Str.join_with(xt, "")}${Str.join_with(yt, "")}<line x1=\"74\" y1=\"182\" x2=\"570\" y2=\"182\" stroke=\"var(--line)\"/><g clip-path=\"url(#${clip})\">${Str.join_with(lines, "")}${ceil_svg}${Str.join_with(marks, "")}</g><text x=\"322\" y=\"218\" text-anchor=\"middle\" fill=\"var(--muted)\">${Fmt.xml(x_label)}${x_mode}</text><text x=\"16\" y=\"100\" text-anchor=\"middle\" fill=\"var(--muted)\" transform=\"rotate(-90 16 100)\">${Fmt.xml(y_label)}${y_mode}</text></svg>"
-		hits = ps.map(|p| {
-			x = (x_of(p.x) * 10000 / 600).round_to_u64_try() ?? 0
-			y = (y_of(p.y) * 10000 / 230).round_to_u64_try() ?? 0
-			half_y = if style == Bars { (182 * 10000 // 230 - y) // 2 } else { 420 }
-			{ x, y: if style == Bars { y + half_y } else { y }, half_x: 320, half_y, id: p.id, label: p.label }
-		})
-		{ svg, hits }
+		step = Chart.closest(xs)
+		marks = ps.map(
+			|p| if style == Bars {
+				Column({ x: p.x, from: 0, to: p.y, step, color: Chart.color(p.series) })
+			} else {
+				Sign(p.x, p.y, Chart.symbol(p.series), Chart.color(p.series))
+			},
+		)
+		omitted = points.len() - ps.len()
+		note = if omitted == 0 {
+			""
+		} else {
+			" ${Fmt.plural(omitted, "value", "values")} of zero cannot be shown on this scale."
+		}
+		{
+			..ChartFrame.blank,
+			about: "${Chart.about(ps.len(), x_name, xs, "${y_name.title}${per}", y_name.unit, ys)}${note}",
+			x: { ..bare_x, log: x_log, whole: Chart.is_whole(xs) },
+			y: { ..bare_y, log: scale_ == Log10, whole: Chart.is_whole(ys) and scale_ != NormalizedPerX },
+			marks: lines.concat(limit.map(|c| RuleY(c.y, c.label, "var(--bad)"))).concat(marks),
+			hits: ps.map(
+				|p| {
+					id: p.id,
+					label: p.label,
+					x: p.x,
+					y: p.y,
+					reach: if style == Bars {
+						Above
+					} else {
+						Near
+					},
+				},
+			),
+			selected: selected_id,
+		}
 	}
 
-	at : Chart.Layout, Engine.Pointer -> Try(Chart.Hit, [Outside])
-	at = |l, pointer| match pointer.at {
-		In({ x, y, .. }) => l.hits.fold(Err(Outside), |best, h| {
-			distance = |hit| {
-				dx = hit.x.to_i64_wrap() - x.to_i64()
-				dy = hit.y.to_i64_wrap() - y.to_i64()
-				dx * dx + dy * dy
-			}
-			in_box = (h.x.to_i64_wrap() - x.to_i64()).abs() <= h.half_x.to_i64_wrap() and (h.y.to_i64_wrap() - y.to_i64()).abs() <= h.half_y.to_i64_wrap()
-			if in_box and match best { Ok(last) => distance(h) < distance(last), Err(_) => True } { Ok(h) } else { best }
-		})
-		Outside => Err(Outside)
+	## The smallest gap between two positions, so bars never overlap.
+	closest : List(F64) -> F64
+	closest = |xs| {
+		sorted = Set.from_list(xs).to_list().sort_with(
+			|a, b| if a < b {
+				Before
+			} else if a > b {
+				After
+			} else {
+				Same
+			},
+		)
+		gaps = sorted.map_with_index(|x, i| (sorted.get(i + 1) ?? (x + 1)) - x)
+		if gaps.len() < 2 {
+			1
+		} else {
+			Stats.min(gaps.take_first(gaps.len() - 1))
+		}
+	}
+
+	about : U64, { title : Str, unit : Str }, List(F64), Str, Str, List(F64) -> Str
+	about = |count, x, xs, y_title, y_unit, ys| {
+		range = |title, unit, values| "${title} from ${Fmt.unit(Stats.min(values), unit)} to ${Fmt.unit(Stats.max(values), unit)}"
+		"${Fmt.plural(count, "point", "points")}. ${range(x.title, x.unit, xs)}; ${range(y_title, y_unit, ys)}."
 	}
 
 	view : Str, Str, Signal(ctx, Chart.Layout), (Str -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |uid, label, geometry, pick| Engine.derive(geometry, |laid_out|
-		Engine.state(Err(Outside), |hover| Html.div("suite-chart", [
-			Html.h3(label, ""),
-			Html.div_attrs(
-				[
-					Engine.class("suite-chart-stage"),
-					Html.zone(uid),
-					Html.on_pointer_move_paced(hover.set_value_by(laid_out.lift(), |_, l, pointer| Chart.at(l, pointer))),
-					Html.on_pointer_down(Engine.handle_by(laid_out.lift(), |l, pointer| match Chart.at(l, pointer) { Ok(h) => if h.id.is_empty() { [] } else { pick(h.id) }, Err(_) => [] })),
-					Engine.on("pointerleave", hover.update(|_| Err(Outside))),
-				],
-				[
-					Html.unsafe_html("div", [], laid_out.lift().map(|l| l.svg)),
-					Html.div_attrs(
-						[
-							Engine.class("suite-hover-pin"),
-							Engine.attr("aria-hidden", "true"),
-							Engine.attr_s("style", hover.signal().map(|h| match h {
-								Ok(hit) => "display:block;left:${Fmt.fixed(hit.x.to_f64() / 100, 2)}%;top:${Fmt.fixed(hit.y.to_f64() / 100, 2)}%"
-								Err(Outside) => "display:none"
-							})),
-						],
-						[],
-					),
-				],
-			),
-			Html.p_s(hover.signal().map(|h| match h { Ok(hit) => hit.label, Err(Outside) => "" }), [Engine.class("suite-tooltip muted"), Engine.attr("aria-hidden", "true")]),
-		])),
-	)
+	view = ChartFrame.view
 
 	expect Chart.bin(0, 10, 1.99, 5) == 0
 	expect Chart.bin(0, 10, 2, 5) == 1
 	expect Chart.bin(0, 10, 10, 5) == 4
-	expect Chart.ticks(0.01, 0.07).len() > 1
+	expect Chart.unit_of("Input size (bytes)") == { title: "Input size", unit: "bytes" }
+	expect Chart.unit_of("Conflicts (log scale)") == { title: "Conflicts", unit: "" }
+	expect Chart.unit_of("Wall time") == { title: "Wall time", unit: "ns" }
+	expect Chart.closest([1, 4, 2, 9]) == 1
 }
+
+## A count axis with a narrow range keeps whole ticks.
+expect {
+	frame = Chart.layout("t", "Run", "Edges", Linear, Dots, [{ x: 1, y: 17, label: "", id: "a", series: 0 }, { x: 2, y: 18, label: "", id: "b", series: 0 }])
+	laid = ChartFrame.lay_axis(frame.y, 5)
+	frame.y.whole and laid.ticks.map(|t| t.label) == ["17", "18"]
+}
+
+## Zero has no place on a log axis, and the summary says it was left out.
+expect Chart.layout("t", "Clauses", "Conflicts", Log10, Dots, [{ x: 1, y: 0, label: "", id: "a", series: 0 }, { x: 2, y: 8, label: "", id: "b", series: 0 }]).about.contains("1 value of zero")
