@@ -24,14 +24,18 @@ SuiteApp := [].{
 	Entry : { path : Str, token : Str, revision : U64, content : Api.Load, problem : Str }
 
 	## How the reader came to what is shown, which decides where the focus and
-	## the scroll position go. `Stay` leaves the focus where it is.
-	Move : [ToContent, Stay, Back]
+	## the scroll position go. `Stay` leaves the focus where it is. `Back` names
+	## the element to focus, or nothing for the start of the view.
+	Move : [ToContent, Stay, Back(Str)]
 
 	Cells(st) : {
 		location : Engine.Cell(st, Route.Location),
 		cache : Engine.Cell(st, List(SuiteApp.Entry)),
 		refresh : Engine.Cell(st, U64),
 		panel : Engine.Cell(st, SuiteView.Panel),
+
+		## The SQL draft and the last result, for as long as the report is open.
+		sql : Engine.Cell(st, SqlView.State),
 		active : Engine.Cell(st, Str),
 		secondary : Engine.Cell(st, Str),
 		focus : Engine.Cell(st, Str),
@@ -236,6 +240,42 @@ SuiteApp := [].{
 		_ => False
 	}
 
+	## Where the focus goes when the reader comes back from the check `from` to
+	## a list: the link of that check, or the count of the matches when a
+	## filter or a change of the run took it out.
+	return_to : Decode.Slice, SuiteView.Panel, Route.Location, Route.Location -> Str
+	return_to = |run, panel, from, to| {
+		id = Decode.text(SuiteApp.current_target(run, from), "target_id")
+		rows = Decode.rows(run, "targets")
+		if id.is_empty() {
+			""
+		} else match to.page {
+			Suite => if SuiteView.shown_rows(run, rows, panel).any(|r| Decode.text(r, "target_id") == id) {
+				SuiteView.row_ref(id)
+			} else if SuiteView.is_filtered(panel) {
+				SuiteView.count_ref
+			} else {
+				""
+			}
+			Modules => if SuiteView.module_names(rows).is_empty() {
+				""
+			} else {
+				SuiteView.row_ref(id)
+			}
+			_ => ""
+		}
+	}
+
+	expect {
+		rows = [("7", "count"), ("8", "other")].map(|(id, name)| [("target_id", id), ("kind", "solve"), ("name", name)])
+		run = [("targets", rows)]
+		(check, list) = (Route.parse("#/solve/7?token=k"), Route.parse("#/suite?token=k"))
+		back = |query| SuiteApp.return_to(run, { ..SuiteView.initial, query }, check, list)
+		back("") == SuiteView.row_ref("7") and back("count") == SuiteView.row_ref("7") and back("other") == SuiteView.count_ref
+			and SuiteApp.return_to(run, SuiteView.initial, list, list).is_empty()
+			and SuiteApp.return_to(run, SuiteView.initial, check, Route.parse("#/solve/8?token=k")).is_empty()
+	}
+
 	view : SuiteApp.Cells(st), Str -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	view = |cells, shortcut| {
@@ -280,14 +320,14 @@ SuiteApp := [].{
 					Engine.const({}),
 					|_| [Engine.popstate({})],
 					Engine.react_by(
-						{ now: location, link: cells.followed.signal() }.Engine.Signal.map(|v| v),
+						{ now: location, link: cells.followed.signal(), run, panel: cells.panel.signal() }.Engine.Signal.map(|v| v),
 						|seen, _, response| match response.map_ok(Route.parse) {
 							Ok(to) => if to == seen.now {
 								[]
 							} else if Route.parse(seen.link.to) == to {
-								SuiteApp.go(cells, to, seen.link.how).append(cells.followed.set({ to: "", how: Back }))
+								SuiteApp.go(cells, to, seen.link.how).append(cells.followed.set({ to: "", how: Back("") }))
 							} else {
-								SuiteApp.go(cells, to, Back)
+								SuiteApp.go(cells, to, Back(SuiteApp.return_to(seen.run, seen.panel, seen.now, to)))
 							}
 							Err(_) => []
 						},
@@ -351,7 +391,17 @@ SuiteApp := [].{
 							ToContent => [Engine.command(FocusInPlace("suite-main")), top]
 							Stay => [top]
 							# The browser puts the scroll position back.
-							Back => [Engine.command(FocusInPlace("suite-main"))]
+							Back(name) => [
+								Engine.command(
+									FocusInPlace(
+										if name.is_empty() {
+											"suite-main"
+										} else {
+											name
+										},
+									),
+								),
+							]
 						}
 					},
 					Engine.ignore({}),
@@ -451,7 +501,7 @@ SuiteApp := [].{
 									"waiting" => Html.div_attrs([Engine.class("suite-waiting"), Engine.test_id("suite-waiting")], [Engine.element("p", [Engine.class("muted"), Engine.attr("role", "status")], [Engine.text("Loading…")])])
 									"unknown" => SuiteApp.problem(Engine.const("There is no such view"), Engine.const("The address does not name a view of this report."), token, Engine.const(False), cells)
 									"error" => SuiteApp.refused(p, token)
-									"overview" => SuiteView.overview(document, location, cells.panel.state(), cells.ahead, shortcut, |loc| SuiteApp.clear(cells, loc))
+									"overview" => SuiteView.overview(document, location, cells.panel.state(), cells.sql.state(), cells.ahead, shortcut, |loc| SuiteApp.clear(cells, loc))
 									"bench" => BenchSuiteView.view(
 										document,
 										path,
@@ -513,7 +563,7 @@ SuiteApp := [].{
 			[
 				SuiteApp.problem(heading, why, token, why.map(Api.can_retry), p.cells),
 				# A query may still work when the overview is too large to send.
-				Engine.when(why.map2(p.page, |text, page| page == Sql and Api.can_retry(text)), || SqlView.view(token, p.shortcut), || Engine.text("")),
+				Engine.when(why.map2(p.page, |text, page| page == Sql and Api.can_retry(text)), || SqlView.view(token, p.shortcut, Engine.const([]), p.cells.sql.state()), || Engine.text("")),
 			],
 		)
 	}
@@ -542,7 +592,7 @@ SuiteApp := [].{
 			Suite | Modules | Sql => if rows.is_empty() {
 				""
 			} else {
-				SuiteView.headline(doc, rows)
+				SuiteView.short_headline(doc, rows)
 			}
 			_ => if name.is_empty() {
 				""
@@ -775,10 +825,10 @@ SuiteApp := [].{
 			"suite-pager",
 			[
 				SuiteApp.step_link({ id: "previous", symbol: "←", label: "Previous", row: previous, beyond: beyond(previous, |n| n.previous), token, cells }),
+				Engine.element("span", [Engine.class("suite-pager-order")], [Engine.text("Run order")]),
 				Html.span_s(
 					near.map(|n| n.position),
 					[
-						Engine.attr("title", "Position in the full run"),
 						Engine.attr_s("style", entries.map(|rows| "min-width:${(rows.len().to_str().count_utf8_bytes() * 2 + 4).to_str()}ch")),
 					],
 				),
@@ -831,7 +881,7 @@ SuiteApp := [].{
 										),
 									),
 								],
-								[Engine.text("← All checks")],
+								[Engine.text_s(run.map2(cells.panel.signal(), |doc, panel| "← ${SuiteView.way_back(doc, Decode.rows(doc, "targets"), panel)}"))],
 							),
 							SuiteApp.pager(entries, current, token, cells),
 							SuiteApp.menu(
@@ -888,6 +938,7 @@ SuiteApp := [].{
 								),
 								[Engine.class("mono")],
 							),
+							Html.span_s(meta.map(|r| SuiteView.stamp(Decode.text(r, "started_at_utc"))), [Engine.class("suite-crumb-time")]),
 						],
 					),
 				),
@@ -899,12 +950,12 @@ SuiteApp := [].{
 							|| SuiteApp.menu(
 								"machine",
 								"suite-environment",
-								Engine.const("Machine"),
+								Engine.const("Run details"),
 								cells,
 								|| [
-									Html.h2("Where this was recorded", ""),
+									Html.h2("Run details", ""),
+									CheckPage.facts(run.map(SuiteApp.run_rows)),
 									Html.p_s(meta.map(SuiteView.measurement), [Engine.test_id("suite-measurement")]),
-									CheckPage.facts(meta.map(SuiteApp.env_rows)),
 									Engine.when(meta.map(|r| Decode.text(r, "instrumented") == "1"), || Html.p("Fuzzing instrumentation was on. Times and CPU figures are higher than normal.", "banner warn"), || Engine.text("")),
 									Engine.each(run.map(|doc| Engine.Rows.distinct(Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty()), |note| Decode.text(note, "note_id"))), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [])),
 								],
@@ -954,6 +1005,18 @@ SuiteApp := [].{
 		"windows" => "Windows"
 		_ => raw
 	}
+
+	## Which recording this is, then how and where it was made.
+	run_rows : Decode.Slice -> List((Str, Str))
+	run_rows = |run| {
+		meta = Decode.first(run, "run_meta")
+		[("Recording", Decode.text(Decode.first(run, "report_file"), "name"))]
+			.concat(SuiteView.run_facts(run))
+			.concat(SuiteApp.env_rows(meta))
+			.keep_if(|(_, value)| !value.is_empty())
+	}
+
+	expect SuiteApp.run_rows([("report_file", [[("name", "night.sqlite")]]), ("run_meta", [[("started_at_utc", "2026-07-01T09:10:11Z"), ("git_rev", "abcdef0123")]])]).take_first(2) == [("Recording", "night.sqlite"), ("Recorded", "2026-07-01 09:10 UTC")]
 
 	env_rows : Decode.Row -> List((Str, Str))
 	env_rows = |r| [

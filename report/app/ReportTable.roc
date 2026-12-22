@@ -16,7 +16,7 @@ ReportTable := [].{
 	quiet : Str, Str -> ReportTable.Column
 	quiet = |key, label| { key, label, gap: Quiet }
 
-	Cell : { text : Str, placeholder : Bool }
+	Cell : { text : Str, placeholder : Bool, href : Str }
 
 	## `Words` wraps, `Code` is monospaced, `Number` lines up on the right and
 	## `Result` is a recorded outcome with its tone.
@@ -93,6 +93,7 @@ ReportTable := [].{
 											cell.words.text
 										},
 										class: "${ReportTable.look_class(cell.look)}${tone}",
+										href: "",
 									}
 								},
 							),
@@ -169,7 +170,7 @@ ReportTable := [].{
 		width = rows.fold(0.U64, |n, r| n.max(r.len()))
 		List.repeat(False, width).map_with_index(
 			|_, i| {
-				filled = rows.map(|r| r.get(i) ?? { text: "", placeholder: True }).drop_if(|c| c.placeholder or ["", "—"].contains(c.text))
+				filled = rows.map(|r| r.get(i) ?? { text: "", placeholder: True, href: "" }).drop_if(|c| c.placeholder or ["", "—"].contains(c.text))
 				!filled.is_empty() and filled.all(|c| ReportTable.is_quantity(c.text))
 			},
 		)
@@ -205,6 +206,7 @@ ReportTable := [].{
 					|r| r.map_with_index(
 						|c, i| {
 							text: c.text,
+							href: c.href,
 							class: if c.placeholder {
 								"muted mono"
 							} else if t.numeric.get(i) ?? False {
@@ -223,15 +225,15 @@ ReportTable := [].{
 
 	## Keep the controls outside wide tables. Page indices may become stale
 	## when a live report changes, so clamp before computing row offsets.
-	grid : Signal(ctx, List({ label : Str, class : Str })), Signal(ctx, List(List(a))), Str, (a -> { text : Str, class : Str }) -> Elem(ctx)
+	grid : Signal(ctx, List({ label : Str, class : Str })), Signal(ctx, List(List(a))), Str, (a -> { text : Str, class : Str, href : Str }) -> Elem(ctx)
 		where [a.is_eq : a, a -> Bool]
 	grid = |headings, items, empty, render| Engine.state(
 		0.U64,
 		|page| {
 			all = items.lift()
-			window = all.map2(
-				page.signal(),
-				|rs, i| {
+			window = { rows: all, at: page.signal(), names: headings.lift().map(|hs| hs.map(|h| h.label)) }.Engine.Signal.map(
+				|v| {
+					(rs, i) = (v.rows, v.at)
 					last = if rs.is_empty() {
 						0
 					} else {
@@ -239,7 +241,8 @@ ReportTable := [].{
 					}
 					valid = i.min(last)
 					start = valid * 30
-					display = rs.sublist({ start, len: 30 })
+					# Each cell knows its column, for a table that is shown as lists.
+					display = rs.sublist({ start, len: 30 }).map(|cells| cells.map_with_index(|content, n| { content, name: v.names.get(n) ?? "" }))
 					{ display, index: valid, last, start, count: rs.len() }
 				},
 			)
@@ -296,13 +299,20 @@ ReportTable := [].{
 													[],
 													[
 														Engine.each(
-															entry.field(|e| Engine.Rows.distinct(e.cells.map_with_index(|content, i| { content: render(content), id: i.to_str() }), |cell| cell.id)),
+															entry.field(|e| Engine.Rows.distinct(e.cells.map_with_index(|c, i| { content: render(c.content), name: c.name, id: i.to_str() }), |cell| cell.id)),
 															|cell| Engine.element(
 																"td",
 																[
 																	Engine.class_s(cell.field(|c| c.content.class)),
+																	Engine.attr_s("data-column", cell.field(|c| c.name)),
 																],
-																[Engine.text_s(cell.field(|c| c.content.text))],
+																[
+																	Engine.when(
+																		cell.field(|c| c.content.href.is_empty()),
+																		|| Engine.text_s(cell.field(|c| c.content.text)),
+																		|| Engine.element("a", [Engine.attr_s("href", cell.field(|c| c.content.href))], [Engine.text_s(cell.field(|c| c.content.text))]),
+																	),
+																],
 															),
 														),
 													],
@@ -353,6 +363,7 @@ ReportTable := [].{
 			value
 		},
 		placeholder: False,
+		href: "",
 	}
 
 	expect ["1,234", "-3", "4.50 ms", "<1%", "12%", "0"].all(ReportTable.is_quantity)
@@ -360,7 +371,7 @@ ReportTable := [].{
 
 	## A blank does not stop a column from lining up, and one word does.
 	expect {
-		cell = |text| { text, placeholder: False }
+		cell = |text| { text, placeholder: False, href: "" }
 		ReportTable.quantity_columns([[cell("12 ms"), cell("4")], [cell("—"), cell("none")]]) == [True, False]
 	}
 }

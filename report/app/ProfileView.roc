@@ -538,9 +538,9 @@ ProfileView := [].{
 			count = Fmt.plural(Decode.uint(r, "inputs"), "input", "inputs")
 			match (Decode.number(r, "ns_min"), Decode.number(r, "ns_max")) {
 				(Ok(lo), Ok(hi)) => if lo == hi {
-					"${count}, ${Fmt.unit(lo, "ns")}"
+					"${count} · median ${Fmt.unit(lo, "ns")}"
 				} else {
-					"${count}, ${Fmt.unit(lo, "ns")} to ${Fmt.unit(hi, "ns")}"
+					"${count} · input medians ${Fmt.unit(lo, "ns")} to ${Fmt.unit(hi, "ns")}"
 				}
 				_ => count
 			}
@@ -551,7 +551,7 @@ ProfileView := [].{
 ## The overview counts what was recorded, not the points it was sent.
 expect {
 	suite = [("profile_points", [[("target_id", "4")]]), ("profile_summary", [[("target_id", "4"), ("inputs", "4096"), ("ns_min", "120"), ("ns_max", "9800")]])]
-	ProfileView.overview_line(suite, "4") == "${Fmt.plural(4096, "input", "inputs")}, ${Fmt.unit(120, "ns")} to ${Fmt.unit(9800, "ns")}" and ProfileView.overview_line(suite, "5").is_empty()
+	ProfileView.overview_line(suite, "4") == "${Fmt.plural(4096, "input", "inputs")} · input medians ${Fmt.unit(120, "ns")} to ${Fmt.unit(9800, "ns")}" and ProfileView.overview_line(suite, "5").is_empty()
 }
 
 expect ProfileView.input_name([("name", "roc-star-suite-5ec92a/corpus-00b1\\3111fa64bbd842693f0627f536f0d9bcfe443c27")]) == "corpus 3111fa64"

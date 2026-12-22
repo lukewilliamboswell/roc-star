@@ -218,6 +218,8 @@
          from :root: four sizes, two weights, no boxes around sections. Text
          inside charts is 11px. */
       .suite-report {
+        /* The edge of a field or a button: 3:1 or more against its surroundings. Lines between rows are quieter. */
+        --control: color-mix(in srgb, var(--muted) 70%, var(--panel));
         color-scheme: light; min-height: 100vh; background: var(--panel);
         font: var(--regular) var(--text)/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums;
       }
@@ -233,7 +235,7 @@
       .suite-report :is(small, .suite-kind) { font-size: var(--small); }
       .suite-report :is(button, select, input) {
         min-height: 30px; max-width: 100%; padding: 4px 10px; font: inherit; color: var(--ink); background: var(--panel);
-        border: 1px solid color-mix(in srgb, var(--muted) 45%, var(--panel)); border-radius: 6px;
+        border: 1px solid var(--control); border-radius: 6px;
       }
       .suite-report :is(select, input) { min-width: 0; text-overflow: ellipsis; }
       .suite-report button:hover { border-color: var(--accent); }
@@ -265,6 +267,8 @@
       .suite-navigation a:hover { color: var(--accent); }
       .suite-pager { flex: none; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
       .suite-pager span { text-align: center; }
+      .suite-pager-order { margin-right: 4px; }
+      .suite-crumb-time { white-space: nowrap; }
       .suite-pager a[aria-disabled] { opacity: .4; }
       .suite-pager a { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 6px; text-decoration: none; }
       .suite-pager a[href]:hover { background: var(--sel); }
@@ -332,10 +336,12 @@
       .suite-group h2 { margin-bottom: 4px; }
       .suite-target { display: grid; grid-template-columns: minmax(180px, 260px) 176px minmax(0, 1fr) 62px; gap: 14px; padding: 10px 0; border-top: 1px solid var(--line); text-decoration: none; }
       .suite-target:hover { background: var(--bg); }
-      .suite-target:hover .suite-target-name { text-decoration: underline; }
+      .suite-target:hover .suite-target-name { text-decoration-color: currentColor; }
+      .suite-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+      .suite-report .suite-shared { margin: 14px 0 8px; color: var(--muted); }
       .suite-target-identity { display: grid; min-width: 0; }
       .suite-target-identity .suite-kind { overflow-wrap: anywhere; }
-      .suite-target-name { font-weight: var(--strong); overflow-wrap: anywhere; }
+      .suite-target-name { font-weight: var(--strong); overflow-wrap: anywhere; text-decoration: underline 1px color-mix(in srgb, var(--muted) 60%, transparent); text-underline-offset: 3px; }
       .suite-summary { min-width: 0; overflow-wrap: break-word; }
       .suite-duration { color: var(--muted); text-align: right; white-space: nowrap; }
       .suite-gaps ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 14px; max-width: 88ch; }
@@ -344,8 +350,13 @@
       .suite-command { margin: 12px 0; }
       .suite-command code { display: block; }
       .suite-experimental { color: var(--muted); }
-      .suite-report .suite-timeline svg { width: 100%; max-width: none; height: 10px; }
-      .suite-timeline a:hover rect, .suite-timeline a:focus-visible rect { opacity: .7; }
+      .suite-times { max-width: 640px; margin-top: 16px; }
+      .suite-times ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+      .suite-times li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; overflow-wrap: anywhere; }
+      .suite-time-track { grid-column: 1 / -1; height: 6px; }
+      .suite-time-track i { display: block; height: 100%; min-width: 1px; background: var(--muted); }
+      .suite-kind-pick { display: none; }
+      .suite-matrix-kind, .suite-matrix-absent { display: none; }
       .suite-matrix-check { display: block; padding: 2px 0 2px 14px; text-indent: -14px; text-decoration: none; }
       .suite-matrix-check > * { text-indent: 0; }
       .suite-matrix-check .suite-kind { margin-left: 6px; }
@@ -401,7 +412,7 @@
       .suite-report :is(.bench-segment, .suite-filters) { display: inline-flex; flex-wrap: wrap; gap: 2px; width: fit-content; }
       .suite-report :is(.bench-segment, .suite-filters) button { min-height: 28px; padding: 2px 8px; background: none; border-color: transparent; color: var(--muted); }
       .suite-report :is(.bench-segment, .suite-filters) button:hover { color: var(--ink); }
-      .suite-report :is(.bench-segment, .suite-filters) button:is(.active, [aria-pressed=true]) { color: var(--ink); background: var(--sel); border-color: color-mix(in srgb, var(--muted) 45%, var(--panel)); }
+      .suite-report :is(.bench-segment, .suite-filters) button:is(.active, [aria-pressed=true]) { color: var(--ink); background: var(--sel); border-color: var(--control); }
 
       /* Benchmarks and profiles. */
       .suite-benchmark { gap: 20px; }
@@ -518,11 +529,19 @@
       .suite-svg { width: 100%; height: auto; display: block; }
 
       /* Query with SQL. */
-      .suite-sql-results .suite-table-wrap { max-height: 55vh; }
+      .suite-sql-view > .suite-sql-results { margin-top: 20px; }
+      .suite-sql-results .suite-table-wrap { max-height: 55vh; margin-top: 8px; }
+      .suite-sql-pick { display: none; }
+      .suite-as-lists .suite-table thead { display: none; }
+      .suite-as-lists :is(.suite-table, .suite-table tbody, .suite-table tr) { display: block; }
+      .suite-as-lists .suite-table-wrap { max-height: none; }
+      .suite-as-lists .suite-table tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
+      .suite-as-lists .suite-table td { display: grid; grid-template-columns: minmax(90px, 160px) minmax(0, 1fr); gap: 12px; padding: 2px 0; border: 0; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .suite-as-lists .suite-table td::before { content: attr(data-column); color: var(--muted); overflow-wrap: anywhere; }
       .suite-sql-results .suite-table thead th { position: sticky; top: 0; background: var(--panel); box-shadow: 0 1px 0 var(--line); }
       .suite-sql-results .suite-table td { white-space: pre-wrap; }
       .suite-report .suite-sql-run { color: var(--panel); background: var(--accent); border-color: var(--accent); font-weight: var(--strong); }
-      .suite-sql { display: block; width: 100%; min-height: 110px; margin: 12px 0; resize: vertical; padding: 10px 12px; font: var(--regular) var(--text)/1.5 var(--mono); background: var(--bg); color: var(--ink); border: 1px solid color-mix(in srgb, var(--muted) 45%, var(--panel)); border-radius: 6px; }
+      .suite-sql { display: block; width: 100%; min-height: 110px; max-height: 60vh; field-sizing: content; margin: 12px 0; resize: vertical; padding: 10px 12px; font: var(--regular) var(--text)/1.5 var(--mono); background: var(--bg); color: var(--ink); border: 1px solid var(--control); border-radius: 6px; }
 
       @media (max-width: 960px) {
         .bench-split-main { grid-template-columns: minmax(0, 1fr); }
@@ -540,8 +559,30 @@
         .suite-report .model-step { grid-template-columns: 2.5ch minmax(0, 1fr); }
         .model-step-change, .model-step-mark { grid-column: 2; }
         .suite-search { flex: 1 1 100%; }
+        /* A module is a group: its kinds with checks, then the kinds without. */
+        .suite-matrix thead { display: none; }
+        .suite-matrix, .suite-matrix :is(tbody, tr, th, td) { display: block; }
+        .suite-matrix tr { padding: 12px 0; border-top: 1px solid var(--line); }
+        .suite-matrix :is(th, td) { padding: 0 0 6px; border: 0; }
+        .suite-matrix .suite-matrix-kind { display: block; color: var(--muted); font-size: var(--small); }
+        .suite-matrix .suite-matrix-empty { display: none; }
+        .suite-matrix .suite-matrix-absent { color: var(--muted); font-size: var(--small); }
       }
       @media (max-width: 560px) {
+        /* Kind and result beside each other, the search below, and the count only while something is left out. */
+        .suite-check-tools { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+        .suite-report .suite-check-tools .suite-filters { display: none; }
+        .suite-kind-pick { display: block; }
+        .suite-check-tools select { width: 100%; }
+        .suite-check-tools .suite-search { grid-column: 1 / -1; width: 100%; }
+        .suite-check-tools:has(.suite-idle) > :is(.suite-match-count, .suite-idle) { display: none; }
+        .suite-check-tools > button { justify-self: end; }
+        .suite-brand { white-space: nowrap; }
+        .suite-sql-saved, .suite-sql-keys { display: none; }
+        .suite-sql-pick { display: block; }
+        .suite-sql-pick select { width: 100%; }
+        .suite-sql-view { margin-top: 16px; }
+        .suite-crumb-time, .suite-pager-order { display: none; }
         .suite-document { padding: 18px 12px 48px; }
         .suite-navigation { position: relative; padding: 8px 12px; }
         /* Two rows on a check: the way back and the arrows, then the name and the controls. */

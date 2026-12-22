@@ -10,9 +10,15 @@ import Fmt
 ## "Not recorded".
 Outcome := [].{
 	Tone : [Good, Caution, Bad, Neutral]
-	Reading : { badge : Str, tone : Outcome.Tone, sentence : Str }
+	Reading : { is : Outcome.Group, badge : Str, tone : Outcome.Tone, sentence : Str }
 	Words : { text : Str, tone : Outcome.Tone }
-	Group : [Attention, Unfinished, NotRun, Limited, Passed, Unrecorded]
+
+	## How a check ended. The badge, the filter, the counts and the headline
+	## all follow from it, so a word on a row is a word in the filter.
+	## `Partial` passed with part of its evidence missing. `NoRecording` is a
+	## trace target without a recording, and `Nil` any other check that had
+	## nothing to check. `NoResult` is for a run that nobody can place.
+	Group : [Failed, Inconclusive, Stopped, Partial, Running, Pending, NoResult, NotRun, NoRecording, Nil, Limited, Passed, Unrecorded]
 
 	## Whether the run can still add results. A recording marked as running may
 	## belong to a run that was killed. When the server cannot tell, `Open`
@@ -36,6 +42,12 @@ Outcome := [].{
 	of : { kind : Str, status : Str, trust : Str, extent : Str, reason : Str } -> Outcome.Reading
 	of = |r| {
 		say = |badge, tone, general| {
+			is: match tone {
+				Good => Passed
+				Caution => Limited
+				Bad => Failed
+				Neutral => Unrecorded
+			},
 			badge,
 			tone,
 			sentence: Outcome.stop(
@@ -47,28 +59,33 @@ Outcome := [].{
 			),
 		}
 		match r.status {
-			"pending" => { badge: "No result", tone: Neutral, sentence: "This check has not started. ${Outcome.open_run}" }
-			"running" => { badge: "No result", tone: Neutral, sentence: "This check has not finished. ${Outcome.open_run}" }
-			"waiting" => { badge: "No result yet", tone: Neutral, sentence: "This check has not started yet." }
-			"going" => { badge: "No result yet", tone: Neutral, sentence: "This check is running now." }
-			"not_run" => { badge: "Not run", tone: Caution, sentence: "The run ended before this check did, so it has no result." }
+			"pending" => { is: NoResult, badge: "No result", tone: Neutral, sentence: "This check has not started. ${Outcome.open_run}" }
+			"running" => { is: NoResult, badge: "No result", tone: Neutral, sentence: "This check has not finished. ${Outcome.open_run}" }
+			"waiting" => { is: Pending, badge: "Pending", tone: Neutral, sentence: "This check has not started yet." }
+			"going" => { is: Running, badge: "Running", tone: Neutral, sentence: "This check is running now." }
+			"not_run" => { is: NotRun, badge: "Not run", tone: Caution, sentence: "The run ended before this check did, so it has no result." }
 			"finding" => say("Failed", Bad, "This check failed. The recording does not say why")
 			"error" => {
-				badge: "Did not finish",
+				is: Stopped,
+				badge: "Stopped early",
 				tone: Bad,
 				sentence: if r.reason.is_empty() {
 					"This check did not finish, and the recording does not say why."
-				} else if ["did not run", "not run", "did not finish", "not started"].any(|text| r.reason.contains(text)) {
+				} else if ["did not run", "not run", "did not finish", "not started", "stopped when"].any(|text| r.reason.contains(text)) {
 					Outcome.stop(r.reason)
 				} else {
 					Outcome.stop("This check did not finish: ${r.reason}")
 				},
 			}
-			"nothing_to_check" => say("NIL targets to check", Caution, "This target had nothing to check, so nothing is known about it")
-			"inconclusive" => say("No answer", Caution, "This check ended without an answer")
+			"nothing_to_check" => if r.kind == "trace_replay" {
+				{ ..say("No recording to replay", Caution, "The examples of this target hold no recording, so nothing was replayed"), is: NoRecording }
+			} else {
+				{ ..say("NIL targets to check", Caution, "This target had nothing to check, so nothing is known about it"), is: Nil }
+			}
+			"inconclusive" => { ..say("Inconclusive", Caution, "This check ended without an answer"), is: Inconclusive }
 			"passed_bounded" => say("Checked in part", Caution, "No failure was found in the part that was checked. The rest was not checked")
 			"verified" | "improved" => match r.trust {
-				"degraded" => say("Evidence incomplete", Caution, "No failure was recorded, but part of the evidence is missing")
+				"degraded" => { ..say("Evidence incomplete", Caution, "No failure was recorded, but part of the evidence is missing"), is: Partial }
 				"caveat" => if r.extent == "ExamplesOnly" {
 					say("Examples only", Caution, "The declared examples passed. No other input was tried")
 				} else if r.extent == "NoneKept" {
@@ -116,7 +133,7 @@ Outcome := [].{
 	}
 
 	unrecorded : Outcome.Reading
-	unrecorded = { badge: "Not recorded", tone: Neutral, sentence: "The recording does not say how this check ended." }
+	unrecorded = { is: Unrecorded, badge: "Not recorded", tone: Neutral, sentence: "The recording does not say how this check ended." }
 
 	measures : Str -> Bool
 	measures = |kind| ["bench_workload", "bench_scenario", "profile"].contains(kind)
@@ -128,26 +145,6 @@ Outcome := [].{
 		Caution => "limited"
 		Bad => "bad"
 		Neutral => "plain"
-	}
-
-	## Where the overview lists a check. An unanswered check needs a person as
-	## much as a failed one, whatever its colour.
-	group : { status : Str, reading : Outcome.Reading } -> Outcome.Group
-	group = |r| match r.status {
-		"pending" | "running" | "waiting" | "going" => Unfinished
-		# A check that had nothing to check did not check anything.
-		"not_run" | "nothing_to_check" => NotRun
-		"finding" | "error" | "inconclusive" => Attention
-		_ => if r.reading.badge == "Evidence incomplete" {
-			Attention
-		} else {
-			match r.reading.tone {
-				Good => Passed
-				Caution => Limited
-				Bad => Attention
-				Neutral => Unrecorded
-			}
-		}
 	}
 
 	## End a sentence without adding a second full stop.
@@ -336,7 +333,12 @@ Outcome := [].{
 	## rows show, then explain the recorded code.
 	reason_of : Decode.Slice, Decode.Row -> Str
 	reason_of = |data, row| {
-		recorded = Decode.text(row, "failure_reason")
+		recorded = Outcome.told(Decode.text(row, "failure_reason"))
+		why_stopped = Outcome.stopped_at(data, row)
+		if !why_stopped.is_empty() {
+			missed = (recorded.split_first(", and the search did not cover").map_ok(|p| p.before)) ?? recorded
+			return "${why_stopped}. ${missed}"
+		}
 		if !recorded.is_empty() {
 			return recorded
 		}
@@ -371,6 +373,76 @@ Outcome := [].{
 			""
 		}
 	}
+
+	## Why a search without an answer ended, and what it had found by then. Two
+	## such checks differ in this first. Only what is recorded is said: the
+	## number that a search was limited to may not be.
+	stopped_at : Decode.Slice, Decode.Row -> Str
+	stopped_at = |data, row| {
+		found = Decode.assurance_for(data, Decode.text(row, "target_id"))
+		cap = Outcome.limit(Decode.text(found, "bounded_reason"))
+		if Decode.text(row, "status") != "inconclusive" or Decode.text(row, "kind") != "model_explore" or Outcome.extent_of(data, row) != "Bounded" or cap.is_empty() {
+			return ""
+		}
+		states = Decode.uint(found, "total_states")
+		"The search stopped at ${cap}${
+			if states == 0 {
+				""
+			} else {
+				" after finding ${Fmt.plural(states, "state", "states")}"
+			}
+		}"
+	}
+
+	## The reason that roc-star recorded, in the words of the report where the
+	## record is a formula.
+	told : Str -> Str
+	told = |recorded| if recorded.starts_with("Not profiled: an input crashed with") {
+		recorded.replace_first("Not profiled: an input", "Profiling stopped when an input")
+	} else {
+		Outcome.over_budget(recorded) ?? recorded
+	}
+
+	## "`allocs` is 15, over its budget of 1".
+	over_budget : Str -> Try(Str, [NotOne])
+	over_budget = |text| {
+		(name, rest) = match text.split_on("`") {
+			["", metric, after] => (metric, after)
+			_ => return Err(NotOne)
+		}
+		measured = rest.split_first(", over its budget of ") ? |_| NotOne
+		value = measured.before.drop_prefix(" is ")
+		per_byte = name.ends_with(" per byte")
+		(verb, one, many) = match name.drop_suffix(" per byte") {
+			"allocs" => ("used", "allocation", "allocations")
+			"instructions" => ("ran", "instruction", "instructions")
+			"alloc-bytes" => ("requested", "byte", "bytes")
+			"peak-live-bytes" => ("held at most", "byte", "bytes")
+			"realloc-moved-bytes" => ("copied", "byte", "bytes")
+			"stack-bytes" => ("used", "byte of stack", "bytes of stack")
+			"ns" => ("took", "ns", "ns")
+			_ => return Err(NotOne)
+		}
+		Ok(
+			"The input ${verb} ${value} ${
+				if value == "1" {
+					one
+				} else {
+					many
+				}
+			}${
+				if per_byte {
+					" for each byte of its size"
+				} else {
+					""
+				}
+			}. The budget was ${measured.after}",
+		)
+	}
+
+	expect Outcome.told("`allocs` is 15, over its budget of 1") == "The input used 15 allocations. The budget was 1"
+	expect Outcome.told("`alloc-bytes per byte` is 98.5, over its budget of 64") == "The input requested 98.5 bytes for each byte of its size. The budget was 64"
+	expect ["`allocs` is over its budget of 1", "`allocs` is cheap", "A rule was broken", "`new-cost` is 3, over its budget of 1"].all(|text| Outcome.told(text) == text)
 
 	## Runner output that is a path or a repeated status says nothing.
 	plain_line : Str -> Str
@@ -1042,7 +1114,16 @@ Outcome := [].{
 	own_limits = |data, row| {
 		match Outcome.status_of(data, row) {
 			"not_run" => return [Outcome.sentence_limit(Incomplete, "The whole check. The run ended before it did.")]
-			"nothing_to_check" => return [Outcome.sentence_limit(Incomplete, "The whole check. There was nothing recorded for it to check.")]
+			"nothing_to_check" => return [
+				Outcome.sentence_limit(
+					Incomplete,
+					if Outcome.kind_of(data, row) == "trace_replay" {
+						"The whole check. Its goals can be judged only with a recording."
+					} else {
+						"The whole check. There was nothing recorded for it to check."
+					},
+				),
+			]
 			"waiting" | "going" => return [Outcome.sentence_limit(Incomplete, "Whatever has no result yet. The run is still going.")]
 			"pending" | "running" => return [Outcome.sentence_limit(Incomplete, "Whatever has no result yet. ${Outcome.open_run}")]
 			_ => {}
@@ -1131,7 +1212,7 @@ Outcome := [].{
 				when_(count("vacuity_ignored_claims") > 0, "Whether any input meets the conditions of ${Fmt.plural(count("vacuity_ignored_claims"), "claim", "claims")}."),
 				when_(count("vacuity_incomplete_claims") > 0, "All of the conditions of ${Fmt.plural(count("vacuity_incomplete_claims"), "claim", "claims")}. The solver reached its work limit."),
 				when_(count("disabled_claims") > 0, "${Fmt.plural(count("disabled_claims"), "claim", "claims")} with a condition that is always false."),
-				when_(count("enumeration_limit") > 0, "Solutions past the limit of ${Fmt.plural(count("enumeration_limit"), "list", "lists")}."),
+				Outcome.cut_lists(data, count("enumeration_limit") > 0),
 				when_(count("necessity_skipped_claims") > 0, "Whether every condition of ${Fmt.plural(count("necessity_skipped_claims"), "claim", "claims")} is needed."),
 				when_(Decode.rows(data, "claims").any(|c| ["GaveUp"].contains(Decode.text(c, "verdict"))), "${Fmt.plural(Decode.rows(data, "claims").keep_if(|c| Decode.text(c, "verdict") == "GaveUp").len(), "claim", "claims")} the solver gave up on at its work limit."),
 				when_(count("certifiable_claims") > count("certified_claims"), "${Fmt.plural(count("certifiable_claims").max(count("certified_claims")) - count("certified_claims"), "proof", "proofs")} by the independent proof checker."),
@@ -1184,10 +1265,71 @@ Outcome := [].{
 			.map(Outcome.note_limit)
 		listed = own.concat(notes.keep_if(|l| !l.text.is_empty()))
 		if status == "error" and listed.is_empty() {
-			weigh(True, Incomplete, "Whatever this check had left to do when it stopped.", "")
+			weigh(
+				True,
+				Incomplete,
+				if Decode.text(row, "kind") == "profile" and Decode.text(row, "failure_reason").starts_with("Not profiled: an input crashed") and Decode.rows(data, "inputs").is_empty() {
+					"The input crashed before the profiler recorded any costs."
+				} else {
+					"Whatever this check had left to do when it stopped."
+				},
+				"",
+			)
 		} else {
 			listed.concat(Outcome.unnamed_limit(data, row, listed))
 		}
+	}
+
+	## Lists of solutions that stopped at their limit. The assurance row holds
+	## only whether there is one; the limit is in the claim, when it is recorded.
+	cut_lists : Decode.Slice, Bool -> List(Outcome.Limit)
+	cut_lists = |data, any_cut| {
+		says = "The solver stopped listing solutions at its limit, so there may be more."
+		claims = Decode.rows(data, "claims").keep_if(Outcome.list_cut)
+		if claims.is_empty() {
+			return if any_cut {
+				[Outcome.sentence_limit(Incomplete, says)]
+			} else {
+				[]
+			}
+		}
+		claims.map(
+			|claim| {
+				id = Decode.text(claim, "claim_id")
+				found = Decode.rows(data, "variables").keep_if(|v| Decode.text(v, "claim_id") == id).map(|v| Decode.uint(v, "solution_index")).fold([], |seen, i| if (seen.contains(i)) seen else seen.append(i)).len()
+				cap = Decode.uint(Decode.object_text(Decode.text(claim, "diagnostic_json")), "limit")
+				at = if cap == 0 {
+					"its limit"
+				} else {
+					"its limit of ${Fmt.plural(cap, "assignment", "assignments")}"
+				}
+				whose = if Decode.rows(data, "claims").len() > 1 {
+					" for `${Decode.text(claim, "name")}`"
+				} else {
+					""
+				}
+				text = if found == 0 {
+					"No solution was recorded${whose}. The solver stopped at ${at}, so there may be some."
+				} else {
+					"${Fmt.plural(found, "solution", "solutions")} recorded${whose}. The solver stopped at ${at}, so there may be more."
+				}
+				{ weight: Incomplete, text, says, shared: text, figure: "" }
+			},
+		)
+	}
+
+	## `enumeration_limit` is a flag. It is not a number of lists or solutions.
+	expect {
+		row = [("target_id", "3"), ("kind", "solve"), ("status", "verified"), ("trust_level", "full")]
+		flag = |on| ("assurance", [[("target_id", "3"), ("claim_count", "1"), ("enumeration_limit", on)]])
+		claim = |json| ("claims", [[("claim_id", "9"), ("name", "low"), ("verdict", "Listed"), ("diagnostic_json", json)]])
+		found = |n| ("variables", ["0", "1", "2"].take_first(n).map(|i| [("claim_id", "9"), ("solution_index", i)]))
+		said = |data| Outcome.unchecked(data, row).first() ?? ""
+		said([flag("1"), claim("{\"exhausted\":false}"), found(3.U64)]) == "3 solutions recorded. The solver stopped at its limit, so there may be more."
+			and said([flag("1"), claim("{\"exhausted\":false,\"limit\":1}"), found(1)]) == "1 solution recorded. The solver stopped at its limit of 1 assignment, so there may be more."
+			and said([flag("1"), claim("{\"exhausted\":false}"), found(0)]) == "No solution was recorded. The solver stopped at its limit, so there may be some."
+			and said([flag("0"), claim("{\"exhausted\":true}"), found(3)]) == "Inputs outside the declared ranges."
+			and said([flag("1")]) == "The solver stopped listing solutions at its limit, so there may be more."
 	}
 
 	## A recording can mark a check as limited and hold no reason. The page must
@@ -1249,7 +1391,7 @@ expect {
 expect {
 	read = |status, cause| Outcome.target([("run_meta", [[("status", "findings")]])], [("target_id", "1"), ("kind", "solve"), ("status", status), ("trust_level", "full"), ("stopped_by", cause)])
 	["verified", "improved", "passed_bounded", "error"].all(
-		|status| read(status, "interrupted").badge == "Not run" and ["deadline", "signal", "host", "brand_new"].all(|cause| read(status, cause).badge == "Did not finish"),
+		|status| read(status, "interrupted").badge == "Not run" and ["deadline", "signal", "host", "brand_new"].all(|cause| read(status, cause).badge == "Stopped early"),
 	)
 		and read("error", "deadline").sentence == "This check did not finish: it reached its time limit."
 		and read("finding", "signal").badge == "Failed"
@@ -1261,8 +1403,36 @@ expect {
 	data = [("run_meta", [[("status", "verified")]]), ("targets", [row])]
 	reading = Outcome.target(data, row)
 	reading.badge == "NIL targets to check"
-		and Outcome.group({ status: Outcome.status_of(data, row), reading }) == NotRun
+		and reading.is == Nil
 		and Outcome.limits(data, row).len() == 1
+}
+
+## A trace target without a recording says so. No other target does.
+expect {
+	row = [("target_id", "1"), ("kind", "fuzz"), ("status", "nothing_to_check"), ("trust_level", "full")]
+	data = [("run_meta", [[("status", "verified")]]), ("targets", [row]), ("notes", [[("target_id", "1"), ("code", "trace_target"), ("severity", "info")]])]
+	reading = Outcome.target(data, row)
+	reading.badge == "No recording to replay" and reading.is == NoRecording
+}
+
+## Two searches that stopped differ in what stopped them.
+expect {
+	row = |id| [("target_id", id), ("kind", "model_explore"), ("status", "inconclusive"), ("trust_level", "full"), ("failure_reason", "Goal `nine` was not reached, and the search did not cover every state")]
+	found = |id, cap, states| [("target_id", id), ("model_extent", "Bounded"), ("bounded_reason", cap), ("total_states", states)]
+	data = [("assurance", [found("6", "max_steps", "7"), found("7", "max_states", "4"), found("8", "", "4")])]
+	["6", "7", "8"].map(|id| Outcome.target(data, row(id)).sentence) == [
+		"The search stopped at its step limit after finding 7 states. Goal `nine` was not reached.",
+		"The search stopped at its limit on states after finding 4 states. Goal `nine` was not reached.",
+		"Goal `nine` was not reached, and the search did not cover every state.",
+	]
+}
+
+## A profile that an input ended says so, once.
+expect {
+	row = [("target_id", "19"), ("kind", "profile"), ("status", "error"), ("trust_level", "degraded"), ("failure_reason", "Not profiled: an input crashed with \"LET needs a name\"")]
+	Outcome.target([], row).sentence == "Profiling stopped when an input crashed with \"LET needs a name\"."
+		and Outcome.unchecked([], row) == ["The input crashed before the profiler recorded any costs."]
+		and Outcome.unchecked([("inputs", [[("input_id", "1")]])], row) == ["Whatever this check had left to do when it stopped."]
 }
 
 ## Every status a host records, for a check whose evidence is not complete.
@@ -1294,7 +1464,7 @@ expect [("model_explore", "Bounded"), ("model_explore", "Conditional"), ("model_
 expect Outcome.of({ kind: "brand_new", status: "verified", trust: "full", extent: "", reason: "" }) == Outcome.unrecorded
 expect Outcome.of({ kind: "solve", status: "verified", trust: "full", extent: "Proved", reason: "" }).badge == "Proved"
 expect Outcome.of({ kind: "solve", status: "verified", trust: "full", extent: "Answered", reason: "" }).badge == "Answered"
-expect Outcome.of({ kind: "fuzz", status: "finding", trust: "full", extent: "", reason: "row changed after split and join" }) == { badge: "Failed", tone: Bad, sentence: "row changed after split and join." }
+expect Outcome.of({ kind: "fuzz", status: "finding", trust: "full", extent: "", reason: "row changed after split and join" }) == { is: Failed, badge: "Failed", tone: Bad, sentence: "row changed after split and join." }
 expect Outcome.of({ kind: "fuzz", status: "error", trust: "degraded", extent: "", reason: "roc-star: BadPathName" }).sentence == "This check did not finish: roc-star: BadPathName."
 
 ## Rows as roc-star 0.11.0 recorded them: evidence/apps/solve.sqlite targets 3 and 4.
