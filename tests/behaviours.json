@@ -5701,6 +5701,20 @@
       ]
     },
     {
+      "id": "CMD-08",
+      "promise": "Every command that a report, the console or the dashboard offers runs as it is written. A `verify_fix` command fails until the bug is fixed, and then passes.",
+      "because": "The commands come out of about seventy runs in two shells, and a new place in the source that offers one must fail until it has a run. scripts/test_commands.roc does both.",
+      "tests": [
+        {
+          "file": "scripts/test_commands.roc"
+        },
+        {
+          "file": "src/recorded_commands.zig",
+          "name": "a command on a recording becomes the same command on the saved input"
+        }
+      ]
+    },
+    {
       "id": "MUT-02",
       "promise": "A mutant that was killed by a rule, was not tried, or was not judged says which.",
       "because": "A program shows only some of these outcomes, so the tests give the classifier made-up ends of a worker.",
