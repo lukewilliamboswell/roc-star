@@ -86,6 +86,44 @@ const Suite = struct {
         return result.stderr;
     }
 
+    /// End a campaign from outside while its worker runs an input that does
+    /// not return. The worker, which has a process group of its own, must go
+    /// too, also when the campaign is killed and can do nothing itself.
+    fn leavesNoWorker(self: Suite, signal: std.c.SIG) !void {
+        const label = try std.fmt.allocPrint(self.allocator, "ended-{s}", .{@tagName(signal)});
+        const pid_path = try self.path(try std.fmt.allocPrint(self.allocator, "{s}.pid", .{label}));
+        var environ = try self.environ.clone(self.allocator);
+        try environ.put("ROCSTAR_FIXTURE_CASE", "explore-hang");
+        try environ.put("ROCSTAR_FIXTURE_PID", pid_path);
+        var campaign = try std.process.spawn(self.io, .{
+            .argv = &.{ self.fixture, "run", "--time=60", "--timeout=30", try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}) },
+            .cwd = .{ .path = self.root },
+            .environ_map = &environ,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const worker = for (0..1000) |_| {
+            pause();
+            const text = std.Io.Dir.cwd().readFileAlloc(self.io, pid_path, self.allocator, .limited(32)) catch continue;
+            if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.c.pid_t, text[0 .. text.len - 1], 10);
+        } else return error.WorkerDidNotStart;
+        try std.testing.expectEqual(0, std.c.kill(campaign.id.?, signal));
+        const ended = try campaign.wait(self.io);
+        try std.testing.expect(ended == .signal and ended.signal == signal);
+        for (0..500) |_| {
+            if (std.c.kill(worker, @fromBackingInt(@intCast(0))) != 0) return;
+            pause();
+        }
+        std.debug.print("{s} left the worker {d} running\n", .{ @tagName(signal), worker });
+        _ = std.c.kill(worker, .KILL);
+        return error.WorkerLeftRunning;
+    }
+
+    fn pause() void {
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+    }
+
     fn expectBaselineUnchanged(self: Suite, prior: []const u8) !void {
         try std.testing.expectEqualStrings(prior, try self.read("fixture_target_baseline.json"));
     }
@@ -426,7 +464,7 @@ pub fn main(init: std.process.Init) !void {
     // Many inputs break a growth limit together, so no replay is offered.
     const grown = try suite.console("growth-exceeded", &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, "growth-exceeded", 1);
     try expectContains(grown, "- reproduce: many inputs broke this limit together");
-    try std.testing.expect(std.mem.indexOf(u8, grown, "original-input.bin --") == null);
+    try std.testing.expect(std.mem.indexOf(u8, grown, "TARGET replay ") == null and std.mem.indexOf(u8, grown, "fixture.exe' replay ") == null);
     // A campaign that ran out of memory names the input that was running, which
     // is the cause only if it uses as much on its own.
     const memory = try suite.console("explore-memory", &.{ "run", "--runs=5", "--memory-limit=64", "--agent" }, "explore-memory", 1);
@@ -693,6 +731,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.c.symlink(source_path.ptr, alias_path.ptr) != 0) return error.CannotCreateAliasFixture;
         try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
     }
+    if (!is_windows) for ([_]std.c.SIG{ .INT, .TERM, .HUP, .KILL }) |signal| try suite.leavesNoWorker(signal);
     std.debug.print("quality runner integration: all checks passed\n", .{});
 }
 
