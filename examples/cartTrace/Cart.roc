@@ -1,5 +1,6 @@
-## The app's own code: an order and what each action does to it. It imports
-## no platform, so the app's host and a model's suite can both use it.
+## A shop's order and what each action of a customer or the warehouse does to
+## it. This is the app's own code: it knows nothing of roc-star, and the app
+## that made the recording runs this same function.
 Cart := [].{
 
 	Line : { item : Str, cents : U64 }
@@ -11,14 +12,14 @@ Cart := [].{
 
 	Action : [Add(Line), Remove(Str), Checkout, Pay(U64), Ship]
 
-	init : Order
-	init = { lines: [], status: Open }
+	new : Order
+	new = { lines: [], status: Open }
 
 	total : Order -> U64
-	total = |order| order.lines.fold(0, |sum, line| sum + line.cents)
+	total = |order| order.lines.map(|line| line.cents).sum()
 
 	## The order after an action. An action that makes no sense in the
-	## order's status leaves it as it was.
+	## order's status leaves the order as it was.
 	update : Order, Action -> Order
 	update = |order, action| match (order.status, action) {
 		(Open, Add(line)) => { ..order, lines: order.lines.append(line) }
@@ -30,6 +31,6 @@ Cart := [].{
 	}
 }
 
-expect Cart.update(Cart.init, Add({ item: "tea", cents: 300 })).lines.len() == 1
 expect Cart.update({ lines: [{ item: "tea", cents: 300 }], status: Open }, Checkout).status == Due(300)
-expect Cart.update({ lines: [{ item: "tea", cents: 300 }], status: Due(300) }, Ship).status == Due(300)
+expect Cart.update({ lines: [{ item: "tea", cents: 300 }], status: Due(300) }, Pay(300)).status == Paid
+expect Cart.update({ lines: [{ item: "tea", cents: 300 }], status: Paid }, Ship).status == Shipped

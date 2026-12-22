@@ -1,94 +1,64 @@
 app [target] { star: platform "../platform/main.roc" }
 
-import star.Fuzz
+# Prove that a binary search never picks a middle outside its range, for every
+# range there is.
+#
+# `(lo + hi) // 2` is the famous mistake. It is right for every list anybody
+# tests with and overflows once the numbers are large, so no reasonable set of
+# examples finds it. There are 2^64 pairs of `U32`s, too many to try. A solver
+# needs no list of inputs: it answers for all of them, or gives you one that
+# fails.
+#
+# Run these from this directory:
+#
+#     roc test midpoint.roc                the proof, in a moment
+#     roc build --fuzz midpoint.roc
+#     ./midpoint suite --time=10 --db=midpoint.sqlite
+#                                          the proof, and the compiled code
+#
+# To see it catch the bug, write `middle = |lo, hi| (lo + hi) // 2`. `roc test`
+# then answers with a range whose sum does not fit in a `U32`:
+#
+#     Ok(Crashes({ hi: 4294967295, lo: 1 }))
+#
+# To prove something about your own arithmetic, replace `middle`, declare its
+# inputs in `vars`, and say what must hold. The solver handles whole numbers
+# of a fixed width: `+`, `-`, `*`, `//`, `%`, shifts and comparisons.
+
 import star.Solve
-import star.Star
 
-## The midpoint of a binary search, two ways. Neither has a type annotation:
-## `+`, `-` and `//` are method calls, so the same definition runs on `U32`s
-## and builds a term on `Solve.Uint`s. The function that is fuzzed below is
-## the function that is proved.
-naive = |lo, hi| (lo + hi) // 2
+## The middle of a range. It has no type annotation on purpose. `+`, `-` and
+## `//` are method calls in Roc, so this one definition runs on ordinary `U32`s
+## and on the solver's symbolic numbers: what is proved is the code you ship,
+## not a copy of it.
+middle = |lo, hi| lo + (hi - lo) // 2
 
-careful = |lo, hi| lo + (hi - lo) // 2
+## The inputs: any two `U32`s.
+range : Solve.Vars({ lo : Solve.Uint, hi : Solve.Uint })
+range = { lo: Solve.u32, hi: Solve.u32 }.Solve
 
-Bounds : { lo : Solve.Uint, hi : Solve.Uint }
+## What the caller promises: the range is not backwards.
+in_order = |{ lo, hi }| lo.lte(hi)
 
-Answer : Try([Proved, Refuted(Bounds), Crashes(Bounds)], Solve.Problem)
+## What the caller gets: a middle that is inside the range.
+inside = |{ lo, hi }, mid| Solve.all([lo.lte(mid), mid.lte(hi)])
 
-## For every pair of `U32`s with `lo <= hi`, does `middle` stay between them
-## without crashing?
-stays_between : (Solve.Uint, Solve.Uint -> Solve.Uint) -> Answer
-stays_between = |middle| Solve.prove(
-	{ lo: Solve.u32, hi: Solve.u32 }.Solve,
-	|v| {
-		mid = middle(v.lo, v.hi)
-		v.lo.lte(v.hi).implies(Solve.all([v.lo.lte(mid), mid.lte(v.hi)]))
-	},
-)
-
-## The obvious version crashes, and the answer says where: the sum of 1 and
-## the largest `U32` does not fit.
-expect stays_between(naive) == Ok(Crashes({ lo: 1, hi: 4_294_967_295 }))
-
-## The careful version is proved for all 2^64 pairs: nothing overflows and the
-## result is in range.
-expect stays_between(careful) == Ok(Proved)
-
-## The paired `Solve.prove_and_check_derived` target derives its generator,
-## assignment, witness seed, and domain guard directly from `vars`.
-midpoint_pair = Solve.prove_and_check_derived({
-	name: "midpoint",
-	vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
-	given: |v| v.lo.lte(v.hi),
-	symbolic: |v| careful(v.lo, v.hi),
-	claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
-	concrete: |v| careful(v.lo.value().to_u32_wrap(), v.hi.value().to_u32_wrap()).to_u64(),
-})
-
-## Freeze the same symbolic computation over the declared variables, then
-## evaluate it on every accepted pair and compare with compiled U32 code.
-midpoint_roundtrip = Solve.cross_check_target({
-	name: "midpoint-examples",
-	vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
-	given: |v| v.lo.lte(v.hi),
-	symbolic: |v| careful(v.lo, v.hi),
-	assignment: |{ lo, hi }| [lo.to_u64(), hi.to_u64()],
-	concrete: |{ lo, hi }| careful(lo, hi).to_u64(),
-	examples: [
-		Fuzz.example({ name: "equal", revision: "1", make: || { lo: 7, hi: 7 } }),
-		Fuzz.example({ name: "top-of-range", revision: "1", make: || { lo: 1, hi: U32.highest } }),
-	],
-	generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
-	show: Str.inspect,
-})
-
-target = Star.spec_suite({
-	name: "midpoint-suite",
-	proofs: [midpoint_pair],
-	properties: [midpoint_roundtrip],
-	budgets: [MaxAllocs(16)],
-})
-
-expect {
-	m0 = target.get(0)
-	m1 = target.get(1)
-	m2 = target.get(2)
-	match (m0, m1, m2) {
-		(Ok(proof), Ok(check), Ok(roundtrip)) =>
-			target.count() == 3
-				and proof.name() == "midpoint-proof"
-				and proof.kind() == Solve
-				and proof.paired_target() == "midpoint-suite"
-				and proof.budgets().is_empty()
-				and check.name() == "midpoint-check"
-				and check.kind() == Property
-				and check.paired_target() == "midpoint-proof"
-				and check.budgets() == [MaxAllocs(16)]
-				and roundtrip.name() == "midpoint-examples"
-				and roundtrip.kind() == Property
-				and roundtrip.paired_target() == "midpoint-suite"
-				and roundtrip.budgets() == [MaxAllocs(16)]
-		_ => Bool.False
-	}
+## The proof. Overflow counts as a failure too: Roc crashes on it, and
+## `Crashes` is the answer that names the input. Anything but `Proved` crashes
+## here as well, so that `roc test` prints the answer.
+expect match Solve.prove(range, |v| in_order(v).implies(inside(v, middle(v.lo, v.hi)))) {
+	Ok(Proved) => Bool.True
+	other => crash Str.inspect(other)
 }
+
+## The same proof as a target, paired with a check of the compiled code. The
+## proof is about `middle` on symbolic numbers; the check runs `middle` on real
+## `U32`s that the solver and the fuzzer choose, and compares the two.
+target = Solve.prove_and_check_derived({
+	name: "midpoint",
+	vars: range,
+	given: in_order,
+	symbolic: |v| middle(v.lo, v.hi),
+	claim: inside,
+	concrete: |v| middle(v.lo.value().to_u32_wrap(), v.hi.value().to_u32_wrap()).to_u64(),
+})
