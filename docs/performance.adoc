@@ -567,20 +567,32 @@ and suite reports show Roc source lines whenever they find matching `.roc`
 files under the working directory, the executable's directory, or
 `--source-dir=DIR`.
 
-A file is shown only if it declares the functions the build has for that module.
-If several different files fit equally well, none is shown and the report gives
-the reason; pass `--source-dir=DIR` with the directory that holds the right one.
-A file edited since the build is marked as changed, because its line numbers may
-no longer match.
+A file is shown only if it is the source of the build. What roc-star can check
+depends on the Roc compiler that built the program:
+
+* If the build states the checksum of each source, only the file with that
+  checksum is shown. One that was edited since is marked as changed.
+* If it states only the path, the file at that path is shown, and the report
+  says that its version is not verified.
+* Roc 0.1.0 states only the module name. A file is then shown if it declares
+  the functions the build has for that module. If several different files fit
+  equally well, none is shown and the report gives the reason; pass
+  `--source-dir=DIR` with the directory that holds the right one. A file edited
+  since the build is marked as changed, because its line numbers may no longer
+  match.
 
 Costs on a source line are those of the stacks whose nearest function in your
 own code is on that line. Time spent in the platform or in `Builtin` therefore
 counts on the line of yours that called it.
 
-A build records the name of each source file without its directory, and your
-`main.roc` shares its name with the platform's. An anonymous function that could
-be in either is marked `(of the app or of the platform)`, and its cost counts on
-the line of yours that called it.
+Your `main.roc` shares its name with the platform's. Where the build states
+paths, the platform's is called `platform main`, and a file of a downloaded
+package is named with it, as in `package 4ztaWv7D Json`. A file `in unnamed folder`
+belongs to a package given by an absolute path, which the build does not state.
+
+A build of Roc 0.1.0 does not tell the two files apart. An anonymous function
+that could be in either is marked `(of the app or of the platform)`, and its cost
+counts on the line of yours that called it.
 
 [#performance-budgets]
 == Guard per-input performance budgets
@@ -898,9 +910,9 @@ compared with the bench-summary.json the previous run left here; time is not jud
 * Source excerpts come from matching `.roc` files located under the working
   directory, the executable's directory, `--source-dir`, and Roc's package
   cache (`$ROC_CACHE_DIR/packages`, `$XDG_CACHE_HOME/roc/packages`,
-  `%LOCALAPPDATA%\roc\packages` on Windows, or `~/.cache/roc/packages`). A file whose
-  lines do not match the executable's debug info or that was modified after the
-  build is skipped, and the report states which file and why.
+  `%LOCALAPPDATA%\roc\packages` on Windows, or `~/.cache/roc/packages`). A file
+  that is not the source of the build is skipped, and the report states which
+  file and why.
 * A function's line number points to its definition. For a function that exists
   only inlined, the line comes from the source when available; otherwise the
   report gives the first line of its code, marked `near`.
