@@ -587,8 +587,10 @@ counts on the line of yours that called it.
 
 Your `main.roc` shares its name with the platform's. Where the build states
 paths, the platform's is called `platform main`, and a file of a downloaded
-package is named with it, as in `package 4ztaWv7D Json`. A file `in unnamed folder`
-belongs to a package given by an absolute path, which the build does not state.
+package is named with it, as in `package 4ztaWv7D Json`. The build
+does not say where some packages are, such as one given by an absolute path. A
+file of theirs is called `Json in unnamed folder` with a number, and its source
+is shown only if a checksum identifies it.
 
 A build of Roc 0.1.0 does not tell the two files apart. An anonymous function
 that could be in either is marked `(of the app or of the platform)`, and its cost

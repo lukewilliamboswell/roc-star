@@ -950,7 +950,7 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
             const text = readSource(arena, file.path) orelse continue;
             const placed = if (evidence.fileOf(module)) |f| (if (relative and folders.len > 0) for (folders) |folder| {
                 if (std.mem.eql(u8, file.real, try std.fs.path.resolve(arena, &.{ folder.real, f.path }))) break true;
-            } else false else endsPath(file.real, f.onDisk())) else false;
+            } else false else (if (f.onDisk()) |end| endsPath(file.real, end) else false)) else false;
             try candidates.append(arena, .{ .path = file.path, .text = text, .placed = placed, .newer = built != 0 and modified(file.path) > built, .given = file.given });
         }
         const choice = if (evidence.fileOf(module)) |file| try chooseByFile(arena, module, file, candidates.items, evidence) else try chooseSource(arena, module, candidates.items, evidence);
@@ -1119,7 +1119,8 @@ fn endsPath(path: []const u8, end: []const u8) bool {
 /// The source of a module whose file the build describes. With a checksum it
 /// is the file that has it, and no other. Without one it is a file at the
 /// path the build gives which also declares what the build has; that does not
-/// show whether it is the version that was compiled.
+/// show whether it is the version that was compiled. Where the build does not say
+/// where the file is, only a checksum finds it.
 fn chooseByFile(arena: std.mem.Allocator, module: []const u8, file: source_files.File, candidates: []const Candidate, evidence: Evidence) !Choice {
     var at_path: std.ArrayList(Candidate) = .empty;
     for (candidates) |c| if (c.placed) try at_path.append(arena, c);
