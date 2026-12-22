@@ -402,6 +402,30 @@ SymbolicShape := [].{
 		$out
 	}
 
+	## Run every leaf of `actual`, which must have no free variables, and
+	## extract the numbers as [`extract_values`](#SymbolicShape.extract_values)
+	## does.
+	settle : List(Token), List(Engine.Decl), List(Token) -> Try(List(U64), [Malformed])
+	settle = |schema, decls, actual| {
+		var $settled = List.with_capacity(actual.len())
+		for Token.(token) in actual {
+			$settled = $settled.append(
+				match token {
+					Word(term) => Token.(Word(run_leaf(term)?))
+					Bit(term) => Token.(Bit(run_leaf(term)?))
+					other => Token.(other)
+				},
+			)
+		}
+		extract_values(schema, decls, $settled)
+	}
+
+	run_leaf : Term -> Try(Term, [Malformed])
+	run_leaf = |term| match Term.eval(Term.elaborate(term).map_err(|_| Malformed)?, []).map_err(|_| Malformed)? {
+		Word(number, width) => Ok(Const(number, width))
+		Bit(truth) => Ok(Truth(truth))
+	}
+
 	## Extract concrete `U64` values from `actual` by walking `schema` and `actual` in lockstep.
 	extract_values : List(Token), List(Engine.Decl), List(Token) -> Try(List(U64), [Malformed])
 	extract_values = |schema, decls, actual| {
