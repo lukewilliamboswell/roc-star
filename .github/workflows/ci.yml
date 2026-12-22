@@ -265,6 +265,11 @@ jobs:
       - name: Run every target against the bundle
         run: blueprint run test-bundle -- .test-cache/ci-bundle/*.tar.zst
 
+      # release.yml types the documented commands. This tries the bug that
+      # each example's opening comment names, and requires what it shows.
+      - name: Try the bug that each example names
+        run: blueprint run test-examples -- --operation bugs --bundle .test-cache/ci-bundle/*.tar.zst
+
   # Rebuilding must give the files the host embeds, so a change under report/app
   # cannot merge without them.
   report:
@@ -453,6 +458,10 @@ jobs:
           roc test tests/solve/main.roc
           roc test tests/solve/proofs/main.roc
           roc test tests/solve/validate/main.roc
+
+      - name: Try the bug that each example names
+        shell: pwsh
+        run: roc scripts/test_examples.roc --operation bugs
 
       - name: Build and run representative Windows targets
         shell: pwsh
