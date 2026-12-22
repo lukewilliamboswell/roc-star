@@ -4065,10 +4065,10 @@ note! = |severity, code, message, details| Telemetry.row!(
 note_no_step! : () => {}
 note_no_step! = || note!("caveat", "no_step_taken", "No action can happen in `init`, so no step was taken and nothing was tested. Check `init` and the guards.", [])
 
-## Say which actions a proof does not show to be possible. Induction looks at
-## every state the rules allow, so it does not know which of them a run visits.
-note_reach_unchecked! : List(U64), List(SymbolicModel.ActionVacuity(event)), (event -> Str) => {}
-note_reach_unchecked! = |indexes, samples, show_event| {
+## Say which actions no run was found to take. Induction looks at every state
+## the rules allow, so the proof does not know which of them a run visits.
+note_not_reached! : List(U64), [Steps(U64), AllSteps], List(SymbolicModel.ActionVacuity(event)), (event -> Str) => {}
+note_not_reached! = |indexes, looked_within, samples, show_event| {
 	if indexes.is_empty() {
 		return {}
 	}
@@ -4078,11 +4078,16 @@ note_reach_unchecked! = |indexes, samples, show_event| {
 			_ => index.to_str()
 		},
 	)
+	who = Str.join_with(named, ", ")
+	(message, steps) = match looked_within {
+		AllSteps => ("No run from `init` ever takes action ${who}: every state that a run can reach was visited. The rules allow a state in which it could happen, so it is not counted as a fault. Check its guard.", "null")
+		Steps(count) => ("No run from `init` was found to take action ${who}, in a search of every run of at most ${count.to_str()} ${if (count == 1) "step" else "steps"}. A longer run may take it. Declare a `step_sometimes` goal and pass `check_goals: CheckWithin(depth)` to look further.", count.to_str())
+	}
 	note!(
 		"info",
-		"action_reach_unchecked",
-		"Not checked: whether a run from `init` ever takes action ${Str.join_with(named, ", ")}. It is not known to be possible in `init` itself. Declare a `step_sometimes` goal and pass `check_goals: CheckWithin(depth)` to look for such a run.",
-		[("actions", Telemetry.array(indexes.map(|index| index.to_str())))],
+		"action_not_reached",
+		message,
+		[("actions", Telemetry.array(indexes.map(|index| index.to_str()))), ("steps", steps)],
 	)
 }
 
@@ -6904,7 +6909,7 @@ run_prove_inductive_target! = |config, certify_override| {
 			}
 			match res.verdict {
 				Vacuous(_) => note_no_step!()
-				Proved({ reach_unchecked, .. }) => note_reach_unchecked!(reach_unchecked, res.action_vacuity, config.show_event)
+				Proved({ not_reached, looked_within, .. }) => note_not_reached!(not_reached, looked_within, res.action_vacuity, config.show_event)
 				_ => {}
 			}
 			report_symbolic_run!({
@@ -7042,7 +7047,7 @@ run_prove_k_inductive_target! = |config, certify_override| {
 			}
 			match res.verdict {
 				Vacuous(_) => note_no_step!()
-				Proved({ reach_unchecked, .. }) => note_reach_unchecked!(reach_unchecked, res.action_vacuity, config.show_event)
+				Proved({ not_reached, looked_within, .. }) => note_not_reached!(not_reached, looked_within, res.action_vacuity, config.show_event)
 				_ => {}
 			}
 			report_symbolic_run!({
