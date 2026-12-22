@@ -3568,6 +3568,8 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             "bench_case_failed"
         else if (over)
             "max_growth_exceeded"
+        else if (caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
+            "max_growth_cannot_be_checked"
         else if (t.machine_busy)
             "machine_busy"
         else if (t.sentinel_drift != null and @abs(t.sentinel_drift.?) > 0.05)
@@ -3582,6 +3584,8 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             "spec_or_invariant_defect"
         else if (std.mem.eql(u8, t.status, "finding"))
             "code_defect"
+        else if (caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
+            "spec_or_invariant_defect"
         else
             "resource_or_horizon_ceiling";
         return;
