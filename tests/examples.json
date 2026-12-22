@@ -32,7 +32,7 @@
         "exit_code": 1,
         "prints": [
           "csv-round-trip: failed",
-          "the row changed on the way through this line: \""
+          "the row changed on the way through this line:"
         ]
       }
     },
