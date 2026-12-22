@@ -479,6 +479,18 @@ at this output directory, used by `--agent` to report changes after a fix.
 Re-running one workload preserves the stored entries for the others; removed or
 renamed workloads are noted once and dropped.
 
+In the suite report, a benchmark page shows whether each growth is within the
+declared limit, exceeds it, or was *not judged*. Not judged means that the
+measurements could not decide; it is not a pass. In the growth chart, cases
+measured again from the page have their own symbol and are left out of the fitted
+line. Every chart also works from the keyboard: the arrow keys read each value
+and Enter selects it.
+
+The source table shows the cost of each line. *CPU self* counts samples that
+stopped on the line, and *CPU inclusive* adds the calls the line made. *Allocated
+self* counts the bytes that the line requested. If a file changed since the target
+was built, the page warns that the costs may be beside the wrong lines.
+
 In a flame graph, each box represents a function stacked above its caller and
 below its callees. Box width is the share of samples (the horizontal axis is
 *not* chronological time). After a finding names a function, locate it in the

@@ -14,7 +14,7 @@
     (expect-text (test-id "cost-sentence") "instructions grows as n^2.0: quadratic (R² 1.00).")
     (expect-visible (test-id "probe-offline"))
     (expect-absent (test-id "clear-focus"))
-    (click (text "slow"))
+    (click (test-id "function-slow"))
     (expect-visible (test-id "clear-focus"))
     (expect-visible (test-id "source"))
     (click (test-id "bench-back"))

@@ -82,13 +82,6 @@
       .scaling { display: grid; grid-template-columns: minmax(0, 660px) minmax(0, 1fr); gap: 16px; margin-bottom: 8px; }
       @media (max-width: 900px) { .scaling { grid-template-columns: 1fr; } }
       .fit-sentence { font-weight: 600; margin: 0 0 2px; }
-      .scatter-svg { max-width: 100%; height: auto; font: 11px system-ui, sans-serif; }
-      .scatter-svg text { fill: var(--muted); }
-      .scatter-svg .axis { fill: var(--ink); }
-      .scatter-svg .dots circle { fill: var(--accent); fill-opacity: .45; }
-      .scatter-svg .fit { stroke: var(--ink); stroke-width: 1.5; stroke-dasharray: 5 4; }
-      .scatter-svg .grid { stroke: var(--line); }
-      .scatter-svg .frame { fill: none; stroke: var(--line); }
       .slowest { display: flex; flex-direction: column; gap: 4px; }
       .slowest h3 { margin-top: 0; }
       .slow-row { text-align: left; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
@@ -134,21 +127,6 @@
       .small-note { font-size: 12px; }
       .cost { display: grid; grid-template-columns: minmax(0, 680px) minmax(14rem, 1fr); gap: 20px; }
       @media (max-width: 960px) { .cost { grid-template-columns: minmax(0, 1fr); } }
-      .cost-host svg { display: block; width: 100%; height: auto; }
-      .cost-svg { font: 11px system-ui, sans-serif; }
-      .cost-svg text { fill: var(--muted); } .cost-svg .axis { fill: var(--ink); }
-      .cost-svg .grid { stroke: var(--line); } .cost-svg .frame { fill: none; stroke: var(--line); }
-      .cost-svg .ref { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 1 4; stroke-linecap: round; }
-      .cost-svg .ref-label { font-style: italic; }
-      .cost-svg .fit { stroke: var(--ink); stroke-width: 1.5; stroke-dasharray: 6 4; opacity: .8; fill: none; }
-      .cost-svg .fixed { stroke: var(--warnc); stroke-width: 1; stroke-dasharray: 2 3; }
-      .cost-svg .case circle { fill: var(--accent); stroke: var(--panel); stroke-width: 1.5; }
-      .cost-svg .whisker { stroke: var(--accent); stroke-width: 2.5; stroke-linecap: round; opacity: .55; }
-      .cost-svg .fnline polyline { fill: none; stroke-width: 1.5; }
-      .fn0 { --fn: var(--c0); } .fn1 { --fn: var(--c1); } .fn2 { --fn: var(--c2); }
-      .cost-svg .fnline polyline { stroke: var(--fn); } .cost-svg .fnline circle { fill: var(--fn); }
-      .chart-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin-top: 4px; }
-      .chart-legend .key-case { color: var(--accent); } .chart-legend .key-fn { color: var(--fn); font-weight: 600; }
       .growth-list { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
       .growth-list h4 { margin-top: 0; }
       .growth-row { text-align: left; white-space: pre; font: 12px var(--mono); tab-size: 20; overflow: hidden; text-overflow: ellipsis; }
@@ -184,7 +162,7 @@
       table.stats td.hist { padding-top: 2px; padding-bottom: 2px; }
       .hist-svg { display: block; } .hist-svg .bin { fill: var(--accent); opacity: .75; } .hist-svg .bin.out { fill: var(--bad); opacity: 1; }
       .hist-svg .median { stroke: var(--ink); stroke-width: 1.5; }
-      .flame-svg rect.dim { fill-opacity: .22; } .flame-svg text.dim { opacity: .4; }
+      .flame-svg rect.dim { fill-opacity: .3; } .flame-svg text.dim { fill: var(--ink); } 
       .flame-svg rect.focus { stroke: var(--ink); stroke-width: 1.5; }
       .source { margin-top: 10px; }
       .src { tab-size: 4; font: 12px/1.55 var(--mono); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; background: var(--bg); padding: 4px 0; }
@@ -563,7 +541,7 @@
       .check-section .suite-panel + .suite-panel { border-top: 1px solid var(--line); border-radius: 0; padding-top: 16px; }
       .check-section .suite-panel > .suite-lenses, .check-section .suite-panel > section { margin-top: 10px; }
       .check-section .bench-split-main > .suite-panel { border-top: 0; padding-top: 0; }
-      .bench-growth .chart-frame > h3, .suite-input-cost .chart-frame > h3 { display: none; }
+      .bench-growth .chart-frame > h3, .cost-chart .chart-frame > h3, .scaling .chart-frame > h3, .suite-input-cost .chart-frame > h3 { display: none; }
       .check-list { margin: 0; padding-left: 20px; }
       .check-command-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
       .check-command-text { margin: 6px 0 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
