@@ -1,4 +1,5 @@
 import cli.Path
+import "../../tests/behaviours.json" as written : Str
 
 ## The promises of tests/behaviours.json, each with the command that shows it.
 Behaviours := [].{
@@ -46,6 +47,7 @@ Behaviours := [].{
 		verdict : Str,
 		program : Str,
 		budget_ms : U64,
+		slow_because : Try(Str, [Missing]),
 		setup : Try(List(Step), [Missing]),
 		run : List(Str),
 		event : Try({ after : Str, do : Str }, [Missing]),
@@ -65,8 +67,13 @@ Behaviours := [].{
 
 	load! : Path => Try(Table, _)
 	load! = |root| {
+		Behaviours.parse(Path.read_utf8!(Path.join(root, "tests/behaviours.json"))?)
+	}
+
+	parse : Str -> Try(Table, _)
+	parse = |text| {
 		table : Table
-		table = Json.parse(Path.read_utf8!(Path.join(root, "tests/behaviours.json"))?).map_err(|err| InvalidBehaviours(err))?
+		table = Json.parse(text).map_err(|err| InvalidBehaviours(err))?
 		if (table.schema == 1) Ok(table) else Err(InvalidBehaviours(UnknownSchema))
 	}
 
@@ -87,6 +94,17 @@ Behaviours := [].{
 		_ => other == "passes" or other == "fails"
 	}
 
+	## A row that no option can make shorter says why, and is still bounded.
+	budget_problem : Row -> Try(Str, [Fits])
+	budget_problem = |row| match row.slow_because {
+		_ if row.budget_ms == 0 => Ok("a row needs a budget")
+		_ if row.budget_ms > 15_000 => Ok("a row takes at most 15 seconds, whatever the reason")
+		Err(Missing) if row.budget_ms > 10_000 => Ok("a row over 10 seconds needs `slow_because`")
+		Ok(why) if row.budget_ms > 10_000 and why.trim().is_empty() => Ok("`slow_because` gives no reason")
+		Ok(_) if row.budget_ms <= 10_000 => Ok("`slow_because` is only for a row over 10 seconds")
+		_ => Err(Fits)
+	}
+
 	## What is wrong with the table itself. A verdict needs its opposite beside
 	## it, or a program that always gives that verdict would hold: another case
 	## of the same id, or the row that `twin` names.
@@ -102,8 +120,11 @@ Behaviours := [].{
 			if !verdicts.contains(row.verdict) {
 				$found = $found.append("${this}: unknown verdict ${row.verdict}")
 			}
-			if row.budget_ms == 0 or row.budget_ms > 10_000 {
-				$found = $found.append("${this}: a row takes at most 10 seconds")
+			match Behaviours.budget_problem(row) {
+				Ok(problem) => {
+					$found = $found.append("${this}: ${problem}")
+				}
+				Err(Fits) => {}
 			}
 			if !table.programs.any(|program| program.name == row.program) {
 				$found = $found.append("${this}: no program is called ${row.program}")
@@ -131,6 +152,7 @@ a_row = |id, case, verdict| {
 	verdict,
 	program: "battery",
 	budget_ms: 1000,
+	slow_because: Err(Missing),
 	setup: Err(Missing),
 	run: [],
 	event: Err(Missing),
@@ -169,6 +191,30 @@ expect problems_of([{ ..a_row("A-02", "bad", "fails"), twin: Ok("A-01 good") }, 
 
 expect problems_of([a_row("A-01", "", "does"), a_row("A-01", "", "does")]) == ["A-01 : two rows have this name", "A-01 : two rows have this name"]
 
-expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_ms: 11_000 }]) == ["A-01 slow: a row takes at most 10 seconds", "A-01 slow: no program is called none", "the rows and programs may take 14000 ms, and the table 5000 ms"]
+expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_ms: 11_000 }]) == ["A-01 slow: a row over 10 seconds needs `slow_because`", "A-01 slow: no program is called none", "the rows and programs may take 14000 ms, and the table 5000 ms"]
 
 expect problems_of([a_row("A-01", "odd", "maybe")]) == ["A-01 odd: unknown verdict maybe"]
+
+budget_problem_of : U64, Try(Str, [Missing]) -> Try(Str, [Fits])
+budget_problem_of = |budget_ms, slow_because| Behaviours.budget_problem({ ..passes, budget_ms, slow_because })
+
+expect budget_problem_of(10_000, Err(Missing)) == Err(Fits)
+
+expect budget_problem_of(10_001, Err(Missing)) == Ok("a row over 10 seconds needs `slow_because`")
+
+expect budget_problem_of(15_000, Ok("no option ends it sooner")) == Err(Fits)
+
+expect budget_problem_of(15_001, Ok("no option ends it sooner")) == Ok("a row takes at most 15 seconds, whatever the reason")
+
+expect budget_problem_of(11_000, Ok(" ")) == Ok("`slow_because` gives no reason")
+
+expect budget_problem_of(1000, Ok("no option ends it sooner")) == Ok("`slow_because` is only for a row over 10 seconds")
+
+# A slow row counts in the total like any other.
+expect problems_of([{ ..a_row("A-01", "slow", "does"), budget_ms: 11_000, slow_because: Ok("no option ends it sooner") }]) == ["the rows and programs may take 14000 ms, and the table 5000 ms"]
+
+# The table of this commit keeps the rules, before anything is built.
+expect match Behaviours.parse(written) {
+	Ok(table) => Behaviours.problems(table) == []
+	Err(_) => Bool.False
+}
