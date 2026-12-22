@@ -272,21 +272,28 @@ the terminal, start it with `nohup`.
 
 Open the browser report with `TARGET serve results.sqlite`:
 
-* The overview counts the results, then lists the checks that need attention
-  first, each with the reason. *Limits across all checks* names what the run
-  left out and links the checks that share a limit. *Run details* has the time, the command, the
-  version of roc-star and the slowest checks.
-* In *Checks*, search for a check or module, and filter by kind and result. Each
-  result in the filter has the word and the count that the list uses. The
-  headline still describes the entire run. *Reset filters* shows every check
-  again. *By module* shows which kinds of check each module has.
-* While a suite runs, the checks stay in the order of the run and new results
-  fill in. After it ends, choose *Group by result* to list failures first.
-* Open a check to read it from the top: the result in one sentence, the
-  evidence, what to do next, what was not checked, then details. When a limit
-  could change or distort the result, such as an instrumented build, it is named
-  beside the result. The arrows in the top bar step through the run in the
-  order the checks ran. With the focus on an arrow, press Enter to go on.
+* The headline counts the targets that need attention, and each result beside it
+  is a filter: click it to list those targets, and click it again to list all.
+* Each target has a number, which is its `target_id` in this recording. The list,
+  the filters and the arrows never change it. To find a target in another
+  recording, use its name and kind.
+* Filter by kind and result, or search for a name, module, result or number, such
+  as `#07`. *Order* can put the targets that need attention first. *Reset filters*
+  shows every target again.
+* The strip has one mark for each target and stays in sight. Marks that the
+  filters leave out are dim. With the focus on a mark, the left and right arrow
+  keys, Home and End go to other marks, and Enter opens the target.
+* A wide window shows the selected target beside the list. *Expand* gives it the
+  whole width, and *Show list* or Escape brings the list back. On a phone a target
+  has its own page, and *← Targets* returns to the list. The arrows step through
+  the list as it is filtered and ordered.
+* Read a target from the top: the result in one sentence, the evidence, what to do
+  next, what was not checked, then details. When a limit could change or distort
+  the result, such as an instrumented build, it is named beside the result.
+* Below the list, *Limits across all targets* names what the run left out and links
+  the targets that share a limit, and *About this run* has the slowest ones. *Run
+  details* has the time, the machine and the versions. *By module* shows which
+  kinds of target each module has.
 * For a benchmark, choose a case from the list or the chart. The chart
   opens on the cost that went over its declared limit, if one did.
 * For a state machine, *Transitions* draws the states and the events
@@ -295,7 +302,7 @@ Open the browser report with `TARGET serve results.sqlite`:
 * *What to do next* has the most useful command for this recording; *Other
   commands* has the rest. Choose *PowerShell* or
   *Bash* when both are offered; the browser remembers the choice. It also links
-  the checks of the same thing. For a broken rule or a refuted claim it can also
+  the targets of the same thing. For a broken rule or a refuted claim it can also
   offer a test template. Replace `your_machine` or `your_claim` with the name in
   your code, and the test fails until the fault is fixed.
 * The address keeps the open tab, so you can bookmark or reload it. It also
@@ -320,18 +327,18 @@ The words describe how much was shown:
 |A solver proof covers every input in the declared ranges, or every state.
 
 |Passed
-|The check did everything it set out to do and found no failure. A fuzz check
+|The target did everything it set out to do and found no failure. A fuzz target
 still tries only some of the possible inputs.
 
 |Failed
-|The check found a failure. The page starts with the evidence.
+|The target found a failure. The page starts with the evidence.
 
 |Inconclusive
-|The check ended without an answer, for example at a search limit with a goal not
+|The target ended without an answer, for example at a search limit with a goal not
 reached. It is not a pass.
 
 |Stopped early
-|The check did not finish. It is not a pass.
+|The target did not finish. It is not a pass.
 
 |Evidence incomplete
 |No failure was recorded, but part of the evidence is missing.
@@ -344,13 +351,13 @@ reached. It is not a pass.
 |A trace target has no recording among its examples, so nothing was replayed.
 
 |NIL targets to check
-|The check had nothing to check. It is not a pass.
+|The target had nothing to check. It is not a pass.
 
 |Not run
-|The run was over before this check had a result. It is not a pass.
+|The run was over before this target had a result. It is not a pass.
 
 |Running, Pending
-|The suite still runs, and this check is running or waiting.
+|The suite still runs, and this target is running or waiting.
 
 |No result
 |The recording is still marked as running, and nothing shows whether the suite
