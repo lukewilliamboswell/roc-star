@@ -27,8 +27,10 @@ flowchart LR
     Machine --> Verdict["Accepted, or first mismatch (code or model)"]
 ....
 
-The snippets in this chapter come from `examples/jobTrace` (a platform check)
-and `examples/cartTrace` (an app check).
+`examples/cartTrace/` is a runnable check of an app, with a recording to
+validate; <<app-and-platform-rules>> walks through it. The other snippets in
+this chapter check a platform that runs jobs. The repository keeps that code in
+`tests/trace/jobTrace/`.
 
 == Describe what a run may contain
 
@@ -478,6 +480,7 @@ Three things remain yours:
 * Read the goals. `validate` and `show` name the goals an accepted recording
   reached; a run that reached none of the goals you care about checked little.
 
+[#app-and-platform-rules]
 == App rules and platform rules
 
 A recording marks each record with a scope. A platform author selects `host`
@@ -490,7 +493,8 @@ stronger option than a hand-written machine. If the app keeps its decisions in
 a pure function in a module that does not import the platform, use that
 function as the machine's `step` and decode the app's recorded actions as its
 events. The check then runs the real code over the recorded run, and the rules
-are plain statements about the app's own state.
+are plain statements about the app's own state. `enabled` may be empty when the
+machine only checks recordings; list a small world there to search it as well.
 
 [source,roc]
 ----
@@ -498,11 +502,11 @@ import Cart
 
 machine : Model.Machine(Cart.Order, Cart.Action)
 machine = {
-	init: Cart.init,
-	enabled: small_world,
+	init: Cart.new,
+	enabled: |_| [],
 	step: Cart.update,
 	rules: [
-		Model.step_always("an order is shipped only after it is paid", |{ before, event: _, after }| after.status != Shipped or before.status == Paid or before.status == Shipped),
+		Model.step_always("an order ships only after it is paid", |{ before, event: _, after }| after.status != Shipped or before.status == Paid or before.status == Shipped),
 	],
 }
 ----
@@ -527,7 +531,7 @@ decode = |{ meta: _, rows }| Model.map_rows(
 	|row| {
 		action : Try(Cart.Action, [InvalidJson(Str)])
 		action = Json.parse(row.payload)
-		action.map_err(|_| "record ${row.seq.to_str()} is not an action this build knows: ${row.payload}")
+		action.map_err(|_| "not an action this app knows: ${row.payload}")
 	},
 )
 ----
@@ -623,13 +627,13 @@ One machine then checks the order of events and what they cost.
 
 == Validate Quint `.itf.json` traces and snapshot logs
 
-`TARGET validate` also accepts Quint ADR-015 `.itf.json` trace files (see
-`examples/quintTrace/main.roc` and `examples/quintTrace/Counter.roc`):
+`TARGET validate` also accepts Quint ADR-015 `.itf.json` trace files. In the
+repository, `tests/trace/quintTrace/` holds a target and a trace for it:
 
 [source,sh]
 ----
-roc build --fuzz examples/quintTrace/main.roc --output=quint-trace
-./quint-trace validate examples/quintTrace/traces/valid.itf.json --format=itf
+roc build --fuzz tests/trace/quintTrace/main.roc --output=quint-trace
+./quint-trace validate tests/trace/quintTrace/traces/valid.itf.json --format=itf
 ----
 
 Pass `--format=auto|sqlite|itf` (default `auto`, which selects `itf` for paths
