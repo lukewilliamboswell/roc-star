@@ -454,6 +454,13 @@ fn leastSquares(xs: []const f64, ys: []const f64) ?Ls {
 /// tolerance through the best fit's reduced chi-square instead.
 pub const noise_floor = 0.002;
 
+/// Relative noise a caller adds to a time: how far medians of the same case
+/// differ between processes, which the spread of the runs in one process does
+/// not show. In 15 launches of 59 unchanged cases on a shared machine the
+/// medians varied by 2% at the least and 7% typically (one standard deviation),
+/// while the runs of one launch put the error of its median at 0.25%.
+pub const time_noise = 0.02;
+
 /// How much worse than the best fit (in chi-square) a shape may fit and
 /// still be accepted: about two standard errors.
 const tolerance = 4.0;

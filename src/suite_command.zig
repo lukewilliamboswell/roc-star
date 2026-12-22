@@ -1770,6 +1770,8 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
             if (options.sentinel) try args.append(a, "--drift-sentinel");
+            // So that a sweep repeated to confirm a growth ends in time.
+            if (options.timeout) |timeout| if (timeout > elapsed(started)) try args.append(a, try std.fmt.allocPrint(a, "--time-left={d}", .{@as(f64, @floatFromInt(timeout - elapsed(started))) / 1000}));
             if (options.probe) |probe| if (probe.sizes) |sizes| {
                 try args.append(a, try std.fmt.allocPrint(a, "--sizes={s}", .{sizes}));
             };

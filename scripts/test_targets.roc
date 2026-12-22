@@ -84,7 +84,8 @@ main! = |raw_args| {
 				return measure_twice_step!(binary, work)
 			}
 			if cli_options.operation == Bench {
-				return bench_seed_crash_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchSeedCrash.roc"), work)
+				bench_seed_crash_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchSeedCrash.roc"), work)?
+				return bench_growth_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchGrowth.roc"), work)
 			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
 			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
@@ -104,6 +105,7 @@ main! = |raw_args| {
 					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
 					bench_seed_crash_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchSeedCrash.roc")?, work)?
+					bench_growth_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchGrowth.roc")?, work)?
 				}
 			}
 			Ok({})
@@ -643,6 +645,94 @@ bench_seed_crash_step! = |verbose, roc, fixture, work| {
 		return Err(StepFailed("bench.json does not name the crashed seed: ${Str.inspect(report)}"))
 	}
 	Script.pass!("A benchmark with one crashed seed failed everywhere it is reported.")
+}
+
+## A declared growth limit: linear code never fails its own, and quadratic code
+## never passes it. A shared runner can be too noisy to judge a time, and then
+## the report must say so.
+bench_growth_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "bench-growth")
+	Path.create_all!(directory)?
+	build! = |name, arguments| {
+		binary = Path.join(directory, name)
+		run_quiet!(verbose, roc, ["build"].concat(arguments).concat([Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")]), 0)?
+		Ok(Script.command(Path.to_os_str(binary)))
+	}
+	report! = |{}| Path.read_utf8!(Path.join(directory, ".roc-star/bench/bench.json"))
+	short = ["--time=0.2", "--min-time=0.1", "--cpu-time=0.2"]
+	plain = build!("plain", [])?
+
+	linear = plain.output!(["bench", "linear", "--no-cpu"].concat(short), directory)?
+	if linear.status != Exited(0) {
+		return Err(StepFailed("linear code failed its linear limit\n${tail(linear)}"))
+	}
+
+	# On time, three launches must agree before quadratic code fails.
+	var $attempts = 3
+	var $failed = False
+	while $attempts > 0 and !$failed {
+		$attempts = $attempts - 1
+		output = plain.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
+		quadratic : GrowthReport
+		quadratic = Json.parse(report!({})?)?
+		on_time = quadratic.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns"))
+		launches = if (on_time) 3 else 0
+		if quadratic.workloads.any(|w| w.max_growth.judged and !w.max_growth.over) {
+			return Err(StepFailed("quadratic code kept a linear limit\n${tail(output)}"))
+		}
+		$failed = quadratic.workloads.any(|w| w.max_growth.over)
+		if $failed and (output.status != Exited(1) or !quadratic.workloads.all(|w| w.max_growth.launches == launches and w.max_growth.launches_over == launches)) {
+			return Err(StepFailed("quadratic code over its limit did not fail in every launch\n${tail(output)}"))
+		}
+		if !$failed and (output.status != Exited(0) or !Str.from_utf8_lossy(output.stdout_bytes).contains("is not judged")) {
+			return Err(StepFailed("a growth limit was not judged and the report did not say so\n${tail(output)}"))
+		}
+		if !$failed {
+			Script.info!("NOTE", "This machine was too noisy to judge quadratic code")?
+		}
+
+		# Neither three sizes nor a --fuzz build settles a time.
+		if on_time and $attempts == 2 {
+			three = plain.output!(["bench", "quadratic on three sizes", "--no-cpu"].concat(short), directory)?
+			three_sizes : GrowthReport
+			three_sizes = Json.parse(report!({})?)?
+			if three.status != Exited(0) or !three_sizes.workloads.all(|w| !w.max_growth.judged) {
+				return Err(StepFailed("three sizes settled a limit on time\n${tail(three)}"))
+			}
+			fuzz = build!("fuzz", ["--fuzz"])?
+			distorted = fuzz.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
+			if distorted.status != Exited(0) or !Str.from_utf8_lossy(distorted.stdout_bytes).contains("a --fuzz build distorts time") {
+				return Err(StepFailed("a --fuzz build judged a limit on time\n${tail(distorted)}"))
+			}
+		}
+	}
+
+	# Stacks deeper than a sample keeps are whole at both ends.
+	deep = plain.output!(["bench", "deep"].concat(short), directory)?
+	deep_report : { workloads : List({ cases : List({ unwind : { max_depth : U64, rooted : U64, samples : U64 } }) }) }
+	deep_report = Json.parse(report!({})?)?
+	stacks = deep_report.workloads.fold([], |cases, w| cases.concat(w.cases)).map(|c| c.unwind)
+	if deep.status != Exited(0) or !stacks.any(|unwind| unwind.max_depth > 3000) or !stacks.all(|unwind| unwind.rooted * 100 >= unwind.samples * 95) {
+		return Err(StepFailed("deep stacks did not reach the entry point: ${Str.inspect(stacks)}\n${tail(deep)}"))
+	}
+
+	# The second run is of the same program: no change of time is claimed.
+	_ = plain.output!(["bench", "linear", "--agent", "--no-cpu", "--output=again"].concat(short), directory)?
+	again = plain.output!(["bench", "linear", "--agent", "--no-cpu", "--output=again"].concat(short), directory)?
+	text = Str.from_utf8_lossy(again.stdout_bytes)
+	if again.status != Exited(0) or !text.contains("(not judged)") or text.contains("x more)") or text.contains("x less)") {
+		return Err(StepFailed("bench --agent claimed a change between two runs of one program\n${tail(again)}"))
+	}
+	Script.pass!("Growth limits, deep stacks and the change since the previous run claimed only what was measured.")
+}
+
+GrowthReport : {
+	workloads : List(
+		{
+			axes : List({ metric : Str }),
+			max_growth : { judged : Bool, over : Bool, launches : U64, launches_over : U64 },
+		},
+	),
 }
 
 ## Verify --policy, ROC_STAR_POLICY, suite worker inheritance, raw passthrough, and invalid policy errors.
