@@ -966,6 +966,10 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 		if three.status != Exited(0) or !three_text.contains("is not judged") or !three_sizes.workloads.all(|w| !w.max_growth.judged) {
 			return Err(StepFailed("three sizes settled a limit on time\n${tail(three)}"))
 		}
+		# It still says which growth is ruled out, and never the growth it has.
+		if !three_text.contains("0 kept, 0 exceeded, 1 NOT JUDGED") or three_text.contains("growth of n^1.") or three_text.contains("growth of n^2.0") {
+			return Err(StepFailed("quadratic growth was ruled out of quadratic code\n${tail(three)}"))
+		}
 		fuzz = build!("fuzz", ["--fuzz"])?
 		distorted = fuzz.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
 		if distorted.status != Exited(0) or !Str.from_utf8_lossy(distorted.stdout_bytes).contains("a --fuzz build distorts time") {
