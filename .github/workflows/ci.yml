@@ -488,6 +488,7 @@ jobs:
           roc scripts/test_targets.roc --operation=seed --target=coverageGuided --target=engineBoundary --target=qualityGoals --target=qualityLifetimes --target=qualitySuite
           roc scripts/test_targets.roc --operation=serve
           roc scripts/test_targets.roc --operation=verdicts
+          roc scripts/test_targets.roc --operation=bench
           # Every command that a recording offers, in Git Bash and PowerShell.
           roc scripts/test_commands.roc
           # Models that test nothing must say so.

@@ -295,7 +295,7 @@ fn fuzz(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 }
 
 fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
-    const failed = try d.prepare("SELECT label,failed_reason FROM bench_cases WHERE target_id=?1 AND probe_seq=0 AND failed_reason IS NOT NULL ORDER BY case_index LIMIT 1");
+    const failed = try d.prepare("SELECT label,failed_reason FROM bench_cases WHERE target_id=?1 AND probe_seq=0 AND failed_reason IS NOT NULL ORDER BY failed_reason LIKE '%timed out after%',case_index LIMIT 1");
     defer failed.finalize();
     try failed.bindInt(1, id);
     if (try failed.step() == .row) return try benchCase(a, try copy(a, failed, 0), try copy(a, failed, 1));
@@ -306,8 +306,33 @@ fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     return try growth(a, try copy(a, over, 0), try copy(a, over, 1), try copy(a, over, 3), try copy(a, over, 2));
 }
 
+/// `failed` is what the case's process left: where it was, its message, and
+/// how it ended. After a crash's own message, the end adds nothing.
 pub fn benchCase(a: Allocator, label: []const u8, failed: []const u8) ![]const u8 {
-    return try print(a, "Case `{s}` failed: {s}", .{ label, plain(a, failed) });
+    for ([_][]const u8{ "timed out after ", "interrupted ", "not run: " }) |stopped| {
+        if (std.mem.startsWith(u8, failed, stopped)) return try print(a, "Case `{s}` was not judged: {s}", .{ label, failed });
+    }
+    if (std.mem.indexOf(u8, failed, " instances were not judged: ") != null) return try print(a, "Case `{s}` was not judged: {s}", .{ label, failed });
+    const in_setup = std.mem.startsWith(u8, failed, "in setup: ");
+    var message = failed;
+    for ([_][]const u8{ "in setup: ", "in run: " }) |where| {
+        if (std.mem.startsWith(u8, message, where)) message = message[where.len..];
+    }
+    if (std.mem.startsWith(u8, message, "[roc crashed] ") or std.mem.startsWith(u8, message, "[roc expect failed] ")) {
+        if (std.mem.endsWith(u8, message, ")")) if (std.mem.lastIndexOf(u8, message, " (")) |end| {
+            message = message[0..end];
+        };
+    }
+    return try print(a, "Case `{s}` failed{s}: {s}", .{ label, if (in_setup) " in setup" else "", plain(a, message) });
+}
+
+test "a crashed benchmark case is told in the crash's own words" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("Case `size 9` failed: too large", try benchCase(a, "size 9", "in run: [roc crashed] too large (exited with status 1)"));
+    try std.testing.expectEqualStrings("Case `size 9` failed in setup: no (more) room", try benchCase(a, "size 9", "in setup: [roc crashed] no (more) room (exit code 1)"));
+    try std.testing.expectEqualStrings("Case `size 9` was not judged: timed out after 5 s (--timeout)", try benchCase(a, "size 9", "timed out after 5 s (--timeout)"));
 }
 
 /// `class` is the fitted growth of `metric` along `axis`.

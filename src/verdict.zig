@@ -99,7 +99,7 @@ pub const Evidence = struct {
     values_claim: i64 = -1,
     failed_claim: i64 = -1,
     /// What a passing model leaves open: where it can stop for good although no
-    /// rule says whether it may, or the actions no run is known to take.
+    /// rule says whether it may, or the actions no run was found to take.
     not_judged: ?[]const u8 = null,
 
     pub fn observe(self: *Evidence, tag: wire.Tag, payload: []const u8) void {
@@ -166,7 +166,7 @@ pub const Evidence = struct {
                 if (self.said == .text) self.said = .{ .text = try reasons.compiled(a, self.said.text, string(row, "code"), string(row, "message")) };
             } else {
                 if (is(string(row, "severity"), "error")) self.because(2, .{ .text = string(row, "message") });
-                if (is(string(row, "code"), "resting_state") or is(string(row, "code"), "action_reach_unchecked")) self.not_judged = string(row, "message");
+                if (is(string(row, "code"), "resting_state") or is(string(row, "code"), "action_not_reached")) self.not_judged = string(row, "message");
             },
             else => unreachable,
         }

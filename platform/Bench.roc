@@ -124,7 +124,8 @@ Bench := [].{
 	## ...]` with `setup: |c| graph(c.nodes, c.density)`. A parameter that
 	## is a `Str`, `Bool` or tag labels the case without being a size. Growth
 	## is fitted against each number that varies across the cases, so give
-	## one at least three values spanning a factor of four, ideally doubling.
+	## one at least five values, each double the last. Three spanning a
+	## factor of four can be fitted, but not judged on time.
 	## A field named `seed` is not a parameter: cases that differ only in
 	## their seed are instances of one case, measured separately and
 	## reported together with their spread (see [`seeded`](#Bench.seeded)).
@@ -138,7 +139,9 @@ Bench := [].{
 	##   time) may grow: `Constant`, `Logarithmic`, `Linear`, `NLogN`,
 	##   `Quadratic`, `Cubic`, `Power(k)` for n^k, or `Exponential`. It is a
 	##   ceiling: a cost that grows more slowly passes, and one that grows
-	##   faster beyond doubt is a finding, and `bench` exits with status 1.
+	##   clearly faster is a finding, and `bench` exits with status 1. When
+	##   the measurements do not settle it, `bench` reports the limit as not
+	##   judged.
 	workload : Bench.Workload(case, input, output) -> Target
 		where [case.Fuzz.Encodable, case.Fuzz.Parseable(errs)]
 	workload = |config| {
