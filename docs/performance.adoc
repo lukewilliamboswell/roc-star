@@ -352,9 +352,10 @@ The output notes whenever sizes came from the command line:
 
 `bench` exits with status `1` when a case fails or a cost exceeds its declared
 `max_growth` (the default `--fail-on=max-growth`). Pass
-`--fail-on=super-linear` in CI to fail on any super-linear growth finding even
-on workloads without a declared ceiling, or `--fail-on=none` to report without
-failing on growth.
+`--fail-on=super-linear` in CI to hold workloads without a declared ceiling to
+`Linear`, for their cost and for the bytes they request. The rules are those of a
+declared ceiling: `bench` names the workloads it could not judge, and they do not
+fail. Pass `--fail-on=none` to report without failing on growth.
 
 Each case runs in its own child process. If a case crashes (a `crash`, an
 integer overflow, or a stack overflow) or runs out of memory, `bench` reports

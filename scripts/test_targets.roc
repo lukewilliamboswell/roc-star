@@ -666,10 +666,10 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 		return Err(StepFailed("linear code failed its linear limit\n${tail(linear)}"))
 	}
 
-	failing = plain.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
+	failing = plain.output!(["bench", "quadratic", "--no-cpu", "--fail-on=max-growth,super-linear"].concat(short), directory)?
 	quadratic : GrowthReport
 	quadratic = Json.parse(report!({})?)?
-	if failing.status != Exited(1) or !quadratic.workloads.all(|w| w.max_growth.judged and w.max_growth.over and !w.max_growth.note.is_empty()) {
+	if failing.status != Exited(1) or !Str.from_utf8_lossy(failing.stdout_bytes).contains("--fail-on=super-linear: quadratic: ") or !quadratic.workloads.all(|w| w.max_growth.judged and w.max_growth.over and !w.max_growth.note.is_empty()) {
 		return Err(StepFailed("quadratic code did not fail its linear limit\n${tail(failing)}"))
 	}
 	# The error of a time is what its rounds differ by.
@@ -708,7 +708,8 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 	}
 
 	# Stacks deeper than a sample keeps are whole at both ends.
-	deep = plain.output!(["bench", "deep"].concat(short), directory)?
+	# They grow as their input does, and fail no limit on growth.
+	deep = plain.output!(["bench", "deep", "--fail-on=super-linear"].concat(short), directory)?
 	deep_report : { workloads : List({ cases : List({ unwind : { max_depth : U64, rooted : U64, samples : U64 } }) }) }
 	deep_report = Json.parse(report!({})?)?
 	stacks = deep_report.workloads.fold([], |cases, w| cases.concat(w.cases)).map(|c| c.unwind)
