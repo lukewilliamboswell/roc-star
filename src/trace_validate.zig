@@ -13,7 +13,8 @@
 //! Extraction is all or nothing for each database: a row that cannot be
 //! written (an infinite REAL) or a result over a limit leaves that database
 //! unread, so no verdict is ever given on part of a result. Every database
-//! is read before any recording is checked.
+//! is read before any recording is checked. A query that does not fix the
+//! order of its rows leaves it unread too; see query_order.zig.
 //! One that could not be read is named, the recordings of the others are
 //! still checked, and the command ends with exit code 2: codes 0 and 1 say
 //! that everything asked for was checked.
@@ -28,6 +29,7 @@ const report_db = @import("report_db.zig");
 const quality = @import("quality_runner.zig");
 const verdicts = @import("verdict.zig");
 const agent = @import("perf/agent.zig");
+const query_order = @import("query_order.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -1790,6 +1792,9 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
         else => refuse(allocator, source, true, "cannot open the database {s}: {s}", .{ path, @errorName(err) }),
     };
     defer database.close();
+    // One read transaction, so that everything read is one state of a
+    // database that its program may still be writing.
+    database.exec("BEGIN") catch |err| return refuse(allocator, source, true, "cannot read {s}: {s} ({s})", .{ path, database.message(), @errorName(err) });
     // One deadline for everything read from this database.
     const deadline = monotonicMs() + options.query_timeout_ms;
     const damage = database.quickCheck(allocator, @intCast(options.query_timeout_ms)) catch |err| return switch (err) {
@@ -1811,8 +1816,11 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
         error.QueryTimeout => refuse(allocator, source, false, "the query did not finish within {d} s; --query-timeout=SECONDS raises the deadline", .{options.query_timeout_ms / 1000}),
         else => refuse(allocator, source, false, "the query failed: {s} ({s})", .{ database.message(), @errorName(err) }),
     };
-    defer stmt.finalize();
-    for (0..stmt.columns()) |index| {
+    // Finalized before the order is checked: a connection has one deadline.
+    var finalized = false;
+    defer if (!finalized) stmt.finalize();
+    const columns = stmt.columns();
+    for (0..columns) |index| {
         if (std.mem.eql(u8, stmt.columnName(index), split_column)) source.split_by_trace_column = true;
     }
 
@@ -1820,13 +1828,38 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
     const kept = sink.paths.items.len;
     var origin = from;
     origin.header = .{ .integrity = integrity, .meta = meta };
-    return extract(allocator, stmt, origin, limits, sink, &problem) catch |err| {
+    const recordings = extract(allocator, stmt, origin, limits, sink, &problem) catch |err| {
         // Nothing half-written is left to be mistaken for a recording.
         sink.forget(kept);
         // A disk that cannot be written fails every database after this one.
         if (err == error.CannotWriteRecording) fail("cannot write a recording under {s}", .{output.recordings_dir});
         return refuse(allocator, source, false, "{s}", .{explain(allocator, err, &problem, database, options, limits)});
     };
+    stmt.finalize();
+    finalized = true;
+
+    // A recording of one row has one order.
+    const ordered_rows = for (recordings) |recording| {
+        if (recording.rows > 1) break true;
+    } else false;
+    if (!ordered_rows) return recordings;
+    const order = query_order.check(allocator, database, sql, columns, allowance(monotonicMs() + options.query_timeout_ms, limits)) catch |err| {
+        sink.forget(kept);
+        if (err == error.QueryTimeout) return refuse(allocator, source, false, "reading the query again, to check that it fixes the order of its rows, did not finish within {d} s; --query-timeout=SECONDS raises the deadline", .{options.query_timeout_ms / 1000});
+        return refuse(allocator, source, false, "cannot check that the query fixes the order of its rows: {s} ({s})", .{ database.message(), @errorName(err) });
+    };
+    const advice: []const u8 = if (source.split_by_trace_column) "ORDER BY " ++ split_column ++ ", seq" else "ORDER BY seq";
+    switch (order) {
+        .fixed => return recordings,
+        .unordered => {
+            sink.forget(kept);
+            return refuse(allocator, source, false, "the query has no ORDER BY of its own, so SQLite may return its rows in any order, and a verdict depends on their order. End the query with an ORDER BY on the column that numbers the records, such as {s}. An ORDER BY inside a subquery, a WITH or an OVER does not count", .{advice});
+        },
+        .tied => |row| {
+            sink.forget(kept);
+            return refuse(allocator, source, false, "the query does not fix the order of its rows: two more reads of it differ from row {d} on. Rows that are equal in every ORDER BY column may come in any order, and a verdict depends on their order. Add a column that tells every row apart to the end of the ORDER BY, such as {s}, and select no value that changes from one read to the next", .{ row, advice });
+        },
+    }
 }
 
 /// What one statement on a database may use of the deadline and the limits.
@@ -2525,6 +2558,36 @@ test "without a trace column every row is one recording named after the database
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(expected, &digest, .{});
     try testing.expectEqualSlices(u8, &digest, &recordings[0].sha256);
+}
+
+test "rows that tie, or that only a subquery orders, have no fixed order" {
+    var db = try TestDatabase.init(job_schema);
+    defer db.deinit();
+    const Case = struct { sql: [:0]const u8, order: query_order.Order };
+    for ([_]Case{
+        .{ .sql = "SELECT name FROM trace ORDER BY seq", .order = .fixed },
+        .{ .sql = "SELECT name FROM trace ORDER BY seq DESC LIMIT 3 -- the last ones", .order = .fixed },
+        .{ .sql = "SELECT run, name FROM trace ORDER BY run, seq;", .order = .fixed },
+        // Rows 1 and 4 tie, and nothing tells them apart.
+        .{ .sql = "SELECT name FROM trace ORDER BY name", .order = .fixed },
+        .{ .sql = "SELECT run, seq FROM trace ORDER BY run", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq, name FROM trace ORDER BY name", .order = .{ .tied = 2 } },
+        // Which rows the LIMIT keeps is not fixed either.
+        .{ .sql = "SELECT seq FROM trace ORDER BY run LIMIT 2", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq FROM trace ORDER BY 1 + 0", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq FROM trace WHERE run = 'a' UNION ALL SELECT seq FROM trace WHERE run = 'b' ORDER BY seq", .order = .fixed },
+        .{ .sql = "SELECT row_number() OVER () AS n, seq FROM trace ORDER BY 1", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq FROM trace", .order = .unordered },
+        .{ .sql = "SELECT seq FROM (SELECT seq FROM trace ORDER BY seq)", .order = .unordered },
+    }) |case| {
+        const columns: usize = blk: {
+            const stmt = try db.database.prepareExtraction(case.sql, .{ .deadline_ms = 10_000, .max_value_bytes = 1024 });
+            defer stmt.finalize();
+            break :blk stmt.columns();
+        };
+        errdefer std.debug.print("{s}\n", .{case.sql});
+        try testing.expectEqual(case.order, try query_order.check(db.arena.allocator(), db.database, case.sql, columns, .{ .deadline_ms = 10_000, .max_value_bytes = 1024 }));
+    }
 }
 
 test "consecutive rows with one trace value form a recording and the column is left out" {
