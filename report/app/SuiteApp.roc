@@ -794,20 +794,24 @@ SuiteApp := [].{
 			run_answer,
 			|m, a| if m == "unknown" {
 				m
-			} else if m == "page" or (m == "full" and SuiteApp.loaded(a)) {
-				"none"
 			} else match a {
-				Waiting => if m == "split" or m == "full" {
-					"none"
-				} else {
-					"waiting"
-				}
+				Waiting => "waiting"
+				_ if m == "page" => "none"
+				Loaded(_) if m == "full" => "none"
 				Failed(_) => "error"
 				Loaded(_) => if m == "list" or m == "split" {
 					"none"
 				} else {
 					m
 				}
+			},
+		)
+		# The headline, the filters and the strip stand above a target. Shown
+		# before them, it would be pushed down when they come.
+		framed = run_answer.map(
+			|a| match a {
+				Waiting => False
+				_ => True
 			},
 		)
 		listing = mode.map2(run_answer, |m, a| (m == "list" or m == "split") and SuiteApp.loaded(a))
@@ -867,7 +871,7 @@ SuiteApp := [].{
 							"suite-layout",
 							[
 								Engine.when(listing, || SuiteView.ledger(run, inventory, shown, current, token, cells.panel.state(), cells.ahead, picking, |seen, click| SuiteApp.pick(cells, seen, click)), || Engine.text("")),
-								Engine.when(is_in(["page", "split", "full"]).map2(current, |yes, id| yes and id != 0), || SuiteApp.pane(p), || Engine.text("")),
+								Engine.when({ in_mode: is_in(["page", "split", "full"]), current, framed }.Engine.Signal.map(|v| v.in_mode and v.current != 0 and v.framed), || SuiteApp.pane(p), || Engine.text("")),
 							],
 						),
 						Engine.when(listing, || SuiteView.about(run, inventory, token), || Engine.text("")),

@@ -3,6 +3,8 @@
   (steps
     (stub-http "profile probe" :url "/api/profile/6?probe=7" :status 200 :body "{\"target\":[{\"target_id\":6,\"name\":\"Samples\",\"kind\":\"profile\",\"status\":\"verified\"}],\"inputs\":[]}")
     (run-effect 1)
+    (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
+    (run-effect 2)
     (stub-http "saved probes" :url "/api/probes?target=6" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[{\"probe_id\":7,\"target_id\":6,\"status\":\"verified\",\"summary\":\"Recorded selected inputs.\"}]}")
     (run-effect 3)
     (expect-visible (text "Show original profile"))
