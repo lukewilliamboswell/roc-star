@@ -82,7 +82,7 @@ main! = |raw_args| {
 					Err(NoValue) => suite_root
 				}
 				fixture = Path.join(fixture_root, "tests/targets/fixtures/suiteVerification.roc")
-				findings_fixture = Path.join(fixture_root, "tests/targets/fixtures/findings/main.roc")
+				findings_fixture = Path.join(fixture_root, "tests/targets/fixtures/findings")
 				if Path.is_file!(fixture)? {
 					suite_report_step!(settings.verbose, roc, fixture, findings_fixture, work)?
 				}
@@ -477,8 +477,8 @@ suite_report_step! = |verbose, roc, fixture, findings_fixture, work| {
 	# Every member of this suite ends with a finding, an error or a limit.
 	findings = Path.join(directory, "findings")
 	findings_db = Path.join(directory, "findings.sqlite")
-	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(findings_fixture), OsStr.from_str("--output=${Path.display(findings)}")], 0)?
-	findings_output = Script.command(Path.to_os_str(findings)).output!(["suite", "--timeout=30", OsStr.from_str("--db=${Path.display(findings_db)}")], directory)?
+	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(Path.join(findings_fixture, "main.roc")), OsStr.from_str("--output=${Path.display(findings)}")], 0)?
+	findings_output = Script.command(Path.to_os_str(findings)).output!(["suite", "--timeout=30", OsStr.from_str("--source-dir=${Path.display(findings_fixture)}"), OsStr.from_str("--db=${Path.display(findings_db)}")], directory)?
 	if findings_output.status != Exited(2) {
 		return Err(StepFailed("suite of findings did not end with an error\n${tail(findings_output)}"))
 	}

@@ -52,6 +52,8 @@ pub fn main(init: std.process.Init) !void {
         try checkDatabase(findings, "error", false);
         try checkModelFindings(findings);
         try checkProfileFindings(findings);
+        try checkReasons(findings);
+        try checkCaveats(findings);
     }
     for (args[1..]) |path| {
         for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
@@ -105,8 +107,68 @@ fn checkModelFindings(db: Database) !void {
     try expectText(db, "SELECT group_concat(coalesce(enabled_state,'before'),' ') FROM (SELECT enabled_state FROM model_trace_steps JOIN targets USING(target_id) WHERE name='rule broken after ten steps' AND trace_purpose='counterexample' ORDER BY step_idx)", "after after after after after after after after after after before");
 }
 
+/// Every target that failed, or went undecided, says why in one sentence. A
+/// target that passed has nothing to explain.
+fn checkReasons(db: Database) !void {
+    for ([_][3][:0]const u8{
+        .{ "claim refuted", "solve", "Claim `claim refuted` is false for x = %" },
+        .{ "search stopped by its depth", "model_explore", "Goal `reaches nineteen` was not reached, and the search did not cover every state" },
+        .{ "rule broken after ten steps", "model_explore", "Rule `count stays below ten` is broken after 10 steps" },
+        .{ "goal out of reach", "model_explore", "Goal `reaches nine` is out of reach: no state the machine can get to satisfies it" },
+        .{ "step crashes", "model_explore", "Crashed during step at depth 3 on Up: stepped off the end" },
+        .{ "mutant survives", "model_mutants", "No check noticed the mutant `stops at four`" },
+        .{ "mutation baseline fails", "model_mutants", "No mutant was tried, because the checks do not pass without one (Violated)" },
+        .{ "property crashes", "fuzz", "expected an odd length, got 2" },
+        .{ "crash with another message", "fuzz", "Crash contract `rejects` expected a message with \"index out of range\" and got \"list was empty\"" },
+        .{ "expected crash missing", "fuzz", "Crash contract `rejects` expected a crash and nothing crashed" },
+        .{ "allocation budget exceeded", "fuzz", "`alloc-bytes` is %, over its budget of 100" },
+        .{ "marks out of order", "fuzz", "Trace rule: `open` must come before `close`" },
+        .{ "property crashes", "profile", "Not profiled: an input crashed with \"expected an odd length, got 2\"" },
+        .{ "growth over its limit", "bench_workload", "`%` grows as % with size, over the declared Linear limit" },
+        .{ "largest size crashes", "bench_workload", "Case `size 1000` failed: too large" },
+    }) |case| {
+        const stmt = try prepare(db, "SELECT failure_reason,failure_reason LIKE ?3 FROM targets WHERE name=?1 AND kind=?2");
+        defer stmt.finalize();
+        for (case, 1..) |value, index| try stmt.bindText(index, value);
+        if (try stmt.step() != .row) return error.MissingReportEvidence;
+        if (stmt.column(1) != .integer or stmt.column(1).integer != 1) {
+            std.log.err("{s} {s}: expected {s}, got {any}", .{ case[1], case[0], case[2], stmt.column(0) });
+            return error.UnexpectedReportEvidence;
+        }
+    }
+    try expectInt(db, "SELECT count(*) FROM targets WHERE (failure_reason IS NULL)<>(status IN ('verified','improved','passed_bounded'))", 0);
+    try expectInt(db, "SELECT count(*) FROM targets WHERE failure_reason LIKE '[%' OR failure_reason LIKE '%\n%'", 0);
+    // The finding itself holds the reason and its parts.
+    try expectInt(db, "SELECT count(*) FROM fuzz_findings f JOIN targets t USING(target_id) WHERE f.message<>t.failure_reason", 0);
+    try expectText(db, "SELECT contract_expected || ' / ' || contract_actual FROM fuzz_findings JOIN targets USING(target_id) WHERE name='crash with another message'", "index out of range / list was empty");
+    try expectText(db, "SELECT budget_metric || ' ' || CAST(budget_limit AS INTEGER) FROM fuzz_findings WHERE budget_value>budget_limit", "alloc-bytes 100");
+}
+
+/// A part of the evidence that is missing is said, never counted as success.
+fn checkCaveats(db: Database) !void {
+    try expectText(db, "SELECT max_growth_judged || ' ' || max_growth_over || ' ' || max_growth_declared FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND max_growth_declared IS NOT NULL", "0 0 Linear");
+    try expectInt(db, "SELECT count(*) FROM notes JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND code='max_growth_not_judged' AND severity='caveat' AND trust_level='caveat'", 1);
+    // One fit carries the verdict, whatever else was fitted.
+    try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='growth over its limit' AND max_growth_over=1", 1);
+    try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE max_growth_declared IS NULL AND (max_growth_over=1 OR max_growth_judged=1)", 0);
+    // Too few stacks reach the entry point: the profile is not fully trusted.
+    try expectInt(db, "SELECT count(*) FROM targets t WHERE trust_level='full' AND EXISTS (SELECT 1 FROM notes n WHERE n.target_id=t.target_id AND n.code='stacks_incomplete')", 0);
+    try expectText(db, "SELECT evidence_summary FROM v_assurance_summary WHERE name='enumeration cut off'", "enumeration limit reached · 0% budget");
+    try expectText(db, "SELECT evidence_summary FROM v_assurance_summary WHERE name='mutation baseline fails'", "baseline does not pass, no mutant tried");
+    try expectInt(db, "SELECT count(*) FROM v_spec_mutation_score WHERE target_name='mutation baseline fails' AND baseline_ok=0 AND mutation_score_pct IS NULL", 1);
+}
+
 /// The app has a module `Engine`, as the platform does.
 fn checkProfileFindings(db: Database) !void {
+    // Each stack counts once, for the app's line nearest its leaf.
+    try expectInt(db,
+        \\SELECT count(*) FROM targets t WHERE kind='profile'
+        \\ AND (SELECT coalesce(sum(cpu_samples),0) FROM profile_coverage_lines l WHERE l.target_id=t.target_id)
+        \\   >(SELECT coalesce(sum(weight),0) FROM profile_weights w WHERE w.target_id=t.target_id AND series='cpu')
+    , 0);
+    try expectInt(db, "SELECT count(*)>0 FROM profile_coverage_lines JOIN targets USING(target_id) JOIN source_files USING(source_id) WHERE name='allocation budget exceeded' AND module='main' AND alloc_bytes>0", 1);
+    try expectInt(db, "SELECT count(*)>1 FROM profile_coverage_lines JOIN source_files USING(source_id) WHERE module='Engine' AND cpu_samples>0", 1);
+    try expectInt(db, "SELECT count(*) FROM source_files WHERE module IN ('main','Engine') AND (mtime_mismatch=1 OR mismatch_reason IS NOT NULL OR content NOT LIKE '%positions%')", 0);
     try expectText(db, "SELECT group_concat(DISTINCT kind) FROM frames WHERE module='Engine'", "roc");
     try expectInt(db, "SELECT count(*)>0 FROM frames WHERE module='Engine' AND name='Engine.positions'", 1);
     try expectInt(db, "SELECT count(*)>0 FROM frames WHERE module='main' AND kind='roc'", 1);
