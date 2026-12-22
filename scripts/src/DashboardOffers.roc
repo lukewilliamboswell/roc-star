@@ -23,9 +23,10 @@ DashboardOffers := [].{
 
 	## How often to run a command before its exit code counts. Timing a workload
 	## on a busy machine can end without a verdict, and timing it again settles
-	## it. Everything else gives the same answer every time.
+	## it. A finding that was not recorded is never noise, and everything else
+	## gives the same answer every time.
 	attempts : Command -> U64
-	attempts = |command| if (command.action == "rerun" and Script.starts_with(command.page, "bench_")) 3 else 1
+	attempts = |command| if (command.action == "rerun" and command.outcome == "finding" and Script.starts_with(command.page, "bench_")) 3 else 1
 
 	## A script that runs the text as someone would who pasted it, and ends
 	## with its exit code.
@@ -100,7 +101,7 @@ expect DashboardOffers.expected_exit(offer("sh", "rerun", "error")) == Ok(2)
 expect DashboardOffers.expected_exit(offer("sh", "replay", "unknown")) == Err(UnknownOutcome("unknown"))
 
 ## attempts repeats only the timing of a workload.
-expect DashboardOffers.attempts(offer("sh", "rerun", "finding")) == 1 and DashboardOffers.attempts({ ..offer("sh", "rerun", "finding"), page: "bench_workload \"b\"" }) == 3
+expect DashboardOffers.attempts(offer("sh", "rerun", "finding")) == 1 and DashboardOffers.attempts({ ..offer("sh", "rerun", "finding"), page: "bench_workload \"b\"" }) == 3 and DashboardOffers.attempts({ ..offer("sh", "rerun", "verified"), page: "bench_workload \"b\"" }) == 1
 
 ## script leaves the command as it was offered.
 expect DashboardOffers.script(offer("sh", "show", "passed")).source == "x --target='a b'\n"
