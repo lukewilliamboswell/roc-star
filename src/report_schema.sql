@@ -1044,6 +1044,10 @@ SELECT CASE t.status
                SELECT 1 FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage = 'setup'
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind IN ('bench_workload', 'bench_scenario') AND t.status = 'finding' THEN 'code_defect'
+           -- The benchmark declares a limit that its own sizes cannot check.
+           WHEN t.kind = 'bench_workload' AND EXISTS (
+               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'max_growth_cannot_be_checked'
+           ) THEN 'spec_or_invariant_defect'
            WHEN t.status NOT IN ('error', 'finding') AND EXISTS (
                SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'stacks_incomplete'
            ) THEN 'artifact_or_environment_drift'
@@ -1083,7 +1087,7 @@ SELECT CASE t.status
                SELECT 1 FROM bench_growth_fits g WHERE g.target_id = t.target_id AND g.max_growth_over = 1
            ) THEN 'max_growth_exceeded'
            WHEN t.status NOT IN ('error', 'finding') THEN coalesce(
-               (SELECT n.code FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('max_growth_not_judged', 'stacks_incomplete') ORDER BY n.code LIMIT 1),
+               (SELECT n.code FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('max_growth_cannot_be_checked', 'max_growth_not_judged', 'stacks_incomplete') ORDER BY n.code LIMIT 1),
                t.status
            )
            ELSE t.status

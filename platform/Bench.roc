@@ -14,7 +14,7 @@ import Target
 ## 	parse_round_trip,
 ## 	Bench.workload({
 ## 		name: "scan escapes",
-## 		cases: [256, 1024, 4096, 16384],
+## 		cases: [1024, 2048, 4096, 8192, 16384],
 ## 		setup: |n| escapes(n),
 ## 		run: |doc| scan(doc),
 ## 		max_growth: Linear,
@@ -119,13 +119,14 @@ Bench := [].{
 	## one case; `run` is the code being measured.
 	##
 	## A case is a number or a record, its parameters. A number is the size
-	## of the case: `cases: [1024, 2048, 4096, 8192]` with `setup: |n| ...`.
+	## of the case: `cases: [512, 1024, 2048, 4096, 8192]` with `setup: |n| ...`.
 	## A record names each parameter: `cases: [{ nodes: 100, density: 2 },
 	## ...]` with `setup: |c| graph(c.nodes, c.density)`. A parameter that
 	## is a `Str`, `Bool` or tag labels the case without being a size. Growth
 	## is fitted against each number that varies across the cases, so give
-	## one at least five values, each double the last. Three spanning a
-	## factor of four can be fitted, but not judged on time.
+	## one at least five values, each double the last. A growth takes at
+	## least four, the largest at least four times the smallest, and a
+	## limit on time takes five.
 	## A field named `seed` is not a parameter: cases that differ only in
 	## their seed are instances of one case, measured separately and
 	## reported together with their spread (see [`seeded`](#Bench.seeded)).
@@ -141,7 +142,8 @@ Bench := [].{
 	##   ceiling: a cost that grows more slowly passes, and one that grows
 	##   clearly faster is a finding, and `bench` exits with status 1. When
 	##   the measurements do not settle it, `bench` reports the limit as not
-	##   judged.
+	##   judged. With too few sizes to measure a growth, the limit can never
+	##   be checked: `bench` says which sizes to try and exits with status 1.
 	workload : Bench.Workload(case, input, output) -> Target
 		where [case.Fuzz.Encodable, case.Fuzz.Parseable(errs)]
 	workload = |config| {

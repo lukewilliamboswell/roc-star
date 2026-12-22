@@ -125,8 +125,9 @@ const rules = blk: {
         // Workloads.
         rule("bench_cases", "measured cases without the CPU time that their growth is fitted to", "SELECT group_concat(label, ', ') FROM bench_cases WHERE failed_reason IS NULL AND runs>0 AND (cpu_ns IS NULL OR cpu_ns_error IS NULL OR cpu_rounds IS NULL)", null),
         rule("bench_workload \"tidy two sizes\"", "a row says its limit was not judged", "SELECT count(*)>0 FROM bench_growth_fits JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND max_growth_declared='Linear' AND max_growth_judged=0", "1"),
-        rule("bench_workload \"tidy two sizes\"", "a caveat says its limit was not judged", "SELECT count(*)>0 FROM notes n JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND n.code='max_growth_not_judged' AND n.severity='caveat'", "1"),
+        rule("bench_workload \"tidy two sizes\"", "a caveat says its limit cannot be checked", "SELECT count(*)>0 FROM notes n JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND n.code='max_growth_cannot_be_checked' AND n.severity='caveat'", "1"),
         rule("bench_workload \"tidy two sizes\"", "it has full trust", "SELECT trust_level='full' FROM targets WHERE name='tidy two sizes'", "0"),
+        rule("bench_workload \"tidy two sizes\"", "its status", "SELECT status FROM targets WHERE name='tidy two sizes'", "inconclusive"),
 
         // Profiles, their stacks and their sources.
         rule("profile", "full trust with under 80% of stacks rooted", "SELECT group_concat(DISTINCT t.name) FROM targets t JOIN notes n USING(target_id) WHERE t.trust_level='full' AND n.message LIKE 'cpu: %rooted at%' AND CAST(substr(n.message,6) AS REAL)<80", null),
