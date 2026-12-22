@@ -6,6 +6,8 @@ const db = @import("../report_db.zig");
 const serve = @import("serve.zig");
 const recorded_commands = @import("../recorded_commands.zig");
 const commands = @import("../commands.zig");
+const stats = @import("bench_stats.zig");
+const growth_limit = @import("growth_limit.zig");
 
 const Query = struct {
     key: []const u8,
@@ -36,6 +38,11 @@ const run_metadata: Query = .{ .key = "run_meta", .statement = "SELECT * FROM ru
 /// How roc-star was built. A debug build distorts every measurement.
 const host: Query = .{ .key = "host", .statement = "SELECT value AS build FROM trace_meta WHERE key='host_build'", .requires_table = "trace_meta" };
 
+/// What `bench` needs before it judges a growth. The dashboard names these
+/// numbers in its advice, and has none of its own. A page of one target binds
+/// its id, and the list does not, so the statement takes both.
+const growth_rules: Query = .{ .key = "growth_rules", .statement = std.fmt.comptimePrint("SELECT {d} AS min_sizes,{d} AS min_span,{d} AS time_sizes WHERE ?1 IS ?1", .{ stats.min_sizes, stats.min_span, growth_limit.time_sizes }) };
+
 const overview = [_]Query{
     run_metadata,
     host,
@@ -46,6 +53,14 @@ const overview = [_]Query{
     .{ .key = "evidence_links", .statement = "SELECT min(link_id) AS link_id,from_target_id,to_target_id,link_kind,min(witness_id) AS witness_id,CASE WHEN count(*)>1 AND max(note) IS NULL THEN count(*)||' shared inputs' ELSE max(note) END AS note FROM evidence_links GROUP BY from_target_id,to_target_id,link_kind ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
     .{ .key = "bench_growth", .statement = "SELECT target_id,metric,class,exponent,points,max_growth_declared,max_growth_over FROM bench_growth_fits WHERE points>=2 AND exponent IS NOT NULL ORDER BY target_id,exponent DESC", .requires_table = "bench_growth_fits" },
+    // Why a declared limit has no verdict, for the row of its target.
+    .{
+        .key = "bench_limits",
+        .statement = "SELECT target_id,metric,class,class_low,class_high,points,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason,growth_ruled_out FROM bench_growth_fits WHERE max_growth_declared IS NOT NULL ORDER BY fit_id",
+        .requires_column = .{ .table = "bench_growth_fits", .name = "growth_ruled_out" },
+        .fallback_statement = "SELECT target_id FROM targets WHERE 0",
+    },
+    growth_rules,
     .{ .key = "profile_summary", .statement = "SELECT target_id,count(*) AS inputs,min(ns_median) AS ns_min,max(ns_median) AS ns_max FROM profile_inputs WHERE probe_seq=0 GROUP BY target_id ORDER BY target_id" },
 };
 
@@ -121,6 +136,7 @@ const bench = [_]Query{
     forCases("params", "bench_case_params", "case_id,param_name"),
     forCases("metrics", "bench_case_metrics", "case_id,metric"),
     scoped("growth", "bench_growth_fits", "fit_id"),
+    growth_rules,
     .{ .key = "functions", .statement = "SELECT g.*,f.name,f.module,f.line,f.kind FROM bench_function_growth g JOIN frames f USING(frame_id) WHERE g.target_id=?1 ORDER BY g.series,g.share_largest DESC,g.frame_id" },
     .{ .key = "alloc_sites", .statement = "SELECT a.*,f.name,f.module,f.line,f.kind,CASE WHEN json_array_length(st.frame_ids_json)>=2 THEN (SELECT cf.name||CASE WHEN cf.line>0 THEN ':'||cf.line ELSE '' END FROM frames cf WHERE cf.frame_id=json_extract(st.frame_ids_json,'$[#-2]')) ELSE '' END AS caller_name FROM bench_alloc_sites a LEFT JOIN frames f USING(frame_id) LEFT JOIN stacks st ON st.stack_id=a.stack_id WHERE a.target_id=?1 ORDER BY a.site_id" },
     .{ .key = "function_cases", .statement = "SELECT w.* FROM bench_function_case_weights w JOIN bench_cases USING(case_id) WHERE target_id=?1 ORDER BY case_index,series,frame_id", .requires_table = "bench_function_case_weights" },
@@ -235,6 +251,19 @@ const runs = [_]Query{
         \\)
         \\SELECT bin,lo+bin*(hi-lo)/12.0 AS lo,lo+(bin+1)*(hi-lo)/12.0 AS hi,n AS count
         \\FROM buckets CROSS JOIN limits ORDER BY bin
+        ,
+    },
+    // The middle 95% of all runs, and how many take less and more time. A
+    // sample with the slowest runs added cannot tell.
+    .{
+        .key = "middle",
+        .statement =
+        \\WITH placed AS (
+        \\ SELECT s.ns,row_number() OVER (ORDER BY s.ns) AS place,count(*) OVER () AS total FROM bench_run_samples s
+        \\ JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND s.case_id=?2
+        \\), middle AS (SELECT min(ns) AS lo,max(ns) AS hi FROM placed WHERE place>total/40 AND place<=total-total/40)
+        \\SELECT lo,hi,(SELECT count(*) FROM placed WHERE ns<lo) AS below,(SELECT count(*) FROM placed WHERE ns>hi) AS above
+        \\FROM middle WHERE lo IS NOT NULL
         ,
     },
 };
@@ -941,6 +970,9 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     try writer.exec("UPDATE bench_run_samples SET ns=20000 WHERE case_id=1 AND run_idx=2002");
     const outlier = try std.json.parseFromSlice(std.json.Value, reply, State.handle(&state, reply, "bench/4/runs", runs_req).body, .{});
     try std.testing.expectEqual(@as(i64, 2002), outlier.value.object.get("slowest").?.array.items[0].object.get("run_idx").?.integer);
+    // The middle comes from all runs, and says that this one is outside it.
+    const middle = rowsOf(outlier.value, "middle")[0].object;
+    for ([_][]const u8{ "lo", "hi", "below", "above" }, [_]i64{ 10, 21, 0, 1 }) |key, expected| try std.testing.expectEqual(expected, middle.get(key).?.integer);
     try writer.exec("UPDATE bench_run_samples SET ns=20 WHERE case_id=1 AND run_idx=2002");
     var count: i64 = 0;
     for (run_read.value.object.get("histogram").?.array.items) |bin| count += bin.object.get("count").?.integer;
@@ -1150,4 +1182,41 @@ test "every check gets the limits of the whole run, from older recordings too" {
         // A recording from before suites were traced.
         if (round == 0) try writer.exec("DROP TABLE trace_meta");
     }
+}
+
+test "the dashboard gets the numbers of the growth rules, and why a limit is open" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/limits.sqlite", .{root}, 0);
+    const writer = try db.Database.create(path);
+    defer writer.close();
+    try writer.exec(
+        \\UPDATE run_meta SET status='completed',finished_at_utc='2026-01-01T00:00:00.000Z';
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES(1,1,'open','bench_workload','verified');
+        \\INSERT INTO bench_growth_fits(target_id,axis_name,slice_at_json,metric,points,class,class_low,class_high,max_growth_declared,max_growth_judged,unsettled_reason,growth_ruled_out)
+        \\VALUES(1,'size','null','ns',6,'between linear and n log n','linear','n log n','Linear',0,'why',1.3),(1,'size','null','allocs',6,'constant',NULL,NULL,NULL,0,NULL,NULL);
+    );
+    var state: State = .{ .path = path, .source = .{ .database_path = path } };
+    const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
+    for ([_][]const u8{ "suite", "bench/1" }) |api| {
+        const page = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, api, get).body, .{});
+        const rules = rowsOf(page, "growth_rules")[0].object;
+        try std.testing.expectEqual(@as(i64, stats.min_sizes), rules.get("min_sizes").?.integer);
+        try std.testing.expectEqual(@as(i64, stats.min_span), rules.get("min_span").?.integer);
+        try std.testing.expectEqual(@as(i64, growth_limit.time_sizes), rules.get("time_sizes").?.integer);
+        // Only the fit that is held to the limit is in the list.
+        if (eql(u8, api, "suite")) {
+            const limits = rowsOf(page, "bench_limits");
+            try std.testing.expectEqual(@as(usize, 1), limits.len);
+            try std.testing.expectEqual(1.3, limits[0].object.get("growth_ruled_out").?.float);
+        }
+    }
+    // A recording from before the ruled out growth was stored.
+    try writer.exec("DROP VIEW v_assurance_summary; DROP VIEW v_repair_queue; ALTER TABLE bench_growth_fits DROP COLUMN growth_ruled_out");
+    const old = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "suite", get).body, .{});
+    try std.testing.expectEqual(@as(usize, 0), rowsOf(old, "bench_limits").len);
 }

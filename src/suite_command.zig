@@ -430,7 +430,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     });
     try environment.save(a, io, database);
     if (!counters.available) {
-        try database.run("INSERT INTO notes(severity,code,message) VALUES ('caveat','no_pmu','Hardware counters were unavailable. Timing uses the monotonic wall clock.')", .{});
+        try database.run("INSERT INTO notes(severity,code,message) VALUES ('caveat','no_pmu','Hardware counters were unavailable. The growth of a benchmark is that of the CPU time of the measured thread. Other times are wall times, which include waits.')", .{});
     } else if (mac_counter) {
         try database.run("INSERT INTO notes(severity,code,message) VALUES ('caveat','macos_pmu_kernel_scope','The retired-instruction count covers the whole process, including kernel page faults.')", .{});
     }

@@ -7,11 +7,14 @@ import Chart
 import Decode
 import DrawFlame
 import Fmt
+import GrowthLimit
 import CheckPage
 import Outcome
 import ReportTable
+import Route
 import SliceUi
 import SourcePane
+import SqlView
 import Stats
 
 BenchSuiteView := [].{
@@ -49,9 +52,9 @@ BenchSuiteView := [].{
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	selected_case = |cases, active| cases.map2(active.signal(), |rs, id| rs.find_first(|r| Decode.text(r, "case_id") == id) ?? BenchSuiteView.default_case(rs))
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st), Elem(ctx) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, SqlView.State), CheckPage.Kept(st), Elem(ctx) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, base, token, active, compare, focus, kept, probe| {
+	view = |data, base, token, active, compare, focus, sql, kept, probe| {
 		cases = data.map(|d| Decode.rows(d, "cases"))
 		selected = BenchSuiteView.selected_case(cases, active)
 		case_metrics = SliceUi.selected_rows(data, selected, "metrics", "case_id")
@@ -116,26 +119,7 @@ BenchSuiteView := [].{
 					),
 				)
 				series = own.map(|s| s.series)
-				series_control = Html.div(
-					"bench-segment",
-					BenchSuiteView.series_choices.map(
-						|(id, label)| Html.button(
-							label,
-							[
-								Engine.class_s(
-									series.map(
-										|now| if now == id {
-											"active"
-										} else {
-											""
-										},
-									),
-								),
-							],
-							controls.update_by(own, |_, s| { ..s, series: id }),
-						),
-					),
-				)
+				series_control = choice_group("Cost by", BenchSuiteView.series_choices.map(|(id, label)| DrawFlame.toggle(label, "", series.map(|now| now == id), Engine.const(False), controls.update_by(own, |_, s| { ..s, series: id }))))
 				allowed = params.map2(
 					own,
 					|rows, s| if s.slice.0.is_empty() {
@@ -158,21 +142,7 @@ BenchSuiteView := [].{
 									["Summary & memory", "Scaling", "Where time goes", "Memory", "Measurement health"].map(
 										|name| Engine.when(
 											lenses.map(|known| known.contains(name)),
-											|| Html.button(
-												name,
-												[
-													Engine.class_s(
-														lens.map(
-															|now| if now == name {
-																"tab active"
-															} else {
-																"tab"
-															},
-														),
-													),
-												],
-												controls.update_by(own, |_, s| { ..s, lens: name }),
-											),
+											|| DrawFlame.toggle(name, "tab", lens.map(|now| now == name), Engine.const(False), controls.update_by(own, |_, s| { ..s, lens: name })),
 											|| Engine.text(""),
 										),
 									),
@@ -234,7 +204,7 @@ BenchSuiteView := [].{
 									[
 										Html.h3("Run-by-run measurement health", ""),
 										BenchSuiteView.trust(d, case_, metric_rows),
-										BenchSuiteView.runs(path, key, case_, metric_rows),
+										BenchSuiteView.runs(path, key, case_, metric_rows, sql),
 									],
 								)
 								"Summary & memory" => BenchSuiteView.scenario_summary(metric_rows)
@@ -258,26 +228,7 @@ BenchSuiteView := [].{
 															"toolbar",
 															[
 																plot_controls,
-																Html.div(
-																	"bench-segment",
-																	[(NormalizedPerX, "Per unit"), (Log10, "Log–log"), (Linear, "Linear")].map(
-																		|(scale, label)| Html.button(
-																			label,
-																			[
-																				Engine.class_s(
-																					own.map(
-																						|s| if s.scale == scale {
-																							"active"
-																						} else {
-																							""
-																						},
-																					),
-																				),
-																			],
-																			controls.update_by(own, |_, s| { ..s, scale }),
-																		),
-																	),
-																),
+																choice_group("Scale", [(NormalizedPerX, "Per unit"), (Log10, "Log–log"), (Linear, "Linear")].map(|(scale, label)| DrawFlame.toggle(label, "", own.map(|s| s.scale == scale), Engine.const(False), controls.update_by(own, |_, s| { ..s, scale })))),
 															],
 														),
 													],
@@ -359,7 +310,7 @@ BenchSuiteView := [].{
 			),
 			evidence: [analysis],
 			subjects: Engine.const([]),
-			advice: data.map(BenchSuiteView.advice),
+			advice: data.map(GrowthLimit.advice),
 			next: [probe],
 			details: [
 				{ id: "case", label: "Every figure for the selected case", hidden: case_metrics.map(|rs| rs.is_empty()), body: || BenchSuiteView.measurements(case_metrics) },
@@ -754,13 +705,13 @@ BenchSuiteView := [].{
 		own = match BenchPlots.verdict(data, fit) {
 			_ if class.is_empty() => ""
 			Exceeds(name) if told(name) => ""
-			# The top says why the limit was not judged, not what was measured.
-			NotJudged(name) if told(name) => if class == "unsettled" {
+			# The next line says what this leaves open, and the details say why.
+			NotJudged(_) => if class == "unsettled" {
 				""
 			} else {
 				"${growth}."
 			}
-			NoLimit | NotJudged(_) => "${growth}${because}"
+			NoLimit => "${growth}${because}"
 			_ => "${growth}."
 		}
 		Str.join_with([own, BenchSuiteView.steeper(data, metric)].drop_if(Str.is_empty), " ")
@@ -774,70 +725,26 @@ BenchSuiteView := [].{
 	## What the plotted cost says about the declared limit, apart from the
 	## shape of its growth: a shape that was measured is not a verdict.
 	limit_line : Decode.Slice, Str -> Str
-	limit_line = |data, metric| match BenchPlots.verdict(data, BenchPlots.growth_for(data, metric)) {
-		NoLimit => ""
-		Within(name) => "It is within the declared ${name} limit."
-		Exceeds(name) => "It is over the declared ${name} limit."
-		NotJudged(name) => Str.join_with(["The ${name} limit was not evaluated.", BenchSuiteView.advice(data)].drop_if(Str.is_empty), " ")
-	}
-
-	## What makes the next run able to judge the declared limit.
-	advice : Decode.Slice -> Str
-	advice = |data| {
-		unjudged = Decode.rows(data, "growth").any(
-			|fit| match BenchPlots.verdict(data, fit) {
-				NotJudged(_) => True
-				_ => False
-			},
-		)
-		if !unjudged {
-			return ""
-		}
-		sizes = Set.from_list(
-			Decode.rows(data, "cases").keep_if(|r| !BenchPlots.is_repeat(r) and Decode.text(r, "failed_reason").is_empty()).keep_oks(
-				|r| match Decode.number(r, "x_value") {
-					Ok(x) if x > 1 => Ok(x)
-					_ => Err(Missing)
-				},
-			),
-		).to_list()
-		(low, high) = (Stats.min(sizes), Stats.max(sizes))
-		# Four sizes can be judged. Without hardware counters a time needs five.
-		more = if Decode.rows(data, "notes").any(|n| Decode.text(n, "code") == "max_growth_cannot_be_checked") {
-			"use the sizes that the result names"
-		} else if sizes.is_empty() or (sizes.len() >= 4 and high >= 4 * low) {
-			""
-		} else {
-			"measure at least five sizes, the largest four times the smallest or more"
-		}
-		build = if Decode.text(Decode.first(data, "run_meta"), "instrumented") == "1" {
-			"build without `--fuzz`"
-		} else {
-			""
-		}
-		steps = [more, build].drop_if(Str.is_empty)
-		if steps.is_empty() {
-			""
-		} else {
-			"To judge the growth, ${Str.join_with(steps, ", and ")}."
+	limit_line = |data, metric| {
+		fit = BenchPlots.growth_for(data, metric)
+		name = friendly(metric)
+		match BenchPlots.verdict(data, fit) {
+			NoLimit => match Decode.rows(data, "growth").find_first(|r| BenchPlots.verdict(data, r) != NoLimit) {
+				Ok(held) => "The declared ${Decode.text(held, "max_growth_declared")} limit is on ${BenchPlots.in_sentence(Decode.text(held, "metric"))}, not on this cost."
+				Err(_) => ""
+			}
+			Within(limit) => "${name} is within the declared ${limit} limit."
+			Exceeds(limit) => "${name} is over the declared ${limit} limit."
+			NotJudged(_) => GrowthLimit.beside_plot(data, fit)
 		}
 	}
 
 	expect {
-		page = |instrumented, sizes, over| [
-			("run_meta", [[("headline_metric", "ns"), ("instrumented", instrumented)]]),
-			("cases", sizes.map(|x| [("case_id", x), ("x_value", x)])),
-			("growth", [[("metric", "ns"), ("class", "quadratic"), ("max_growth_declared", "Linear")].concat(over)]),
-		]
-		said = |instrumented, sizes, over| BenchSuiteView.limit_line(page(instrumented, sizes, over), "ns")
-		said("1", ["1024", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, measure at least five sizes, the largest four times the smallest or more, and build without `--fuzz`."
-			and said("1", ["512", "1024", "2048", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, build without `--fuzz`."
-			and said("0", ["1024"], []).contains("at least five sizes")
-			and BenchSuiteView.advice(page("0", ["1024", "4096"], []).append(("notes", [[("code", "max_growth_cannot_be_checked")]]))) == "To judge the growth, use the sizes that the result names."
-			and said("0", ["512", "1024", "2048", "4096"], []) == "The Linear limit was not evaluated."
-			# A valid failure keeps its verdict and has no such advice.
-			and said("0", ["1024", "2048", "4096"], [("max_growth_judged", "1"), ("max_growth_over", "1")]) == "It is over the declared Linear limit."
-			and BenchSuiteView.advice(page("1", ["1", "2"], [("max_growth_judged", "1"), ("max_growth_over", "1")])).is_empty()
+		page = |over| [("run_meta", [[("headline_metric", "cpu_ns")]]), ("growth", [[("metric", "cpu_ns"), ("class", "quadratic"), ("max_growth_declared", "Linear"), ("max_growth_judged", "1"), ("max_growth_over", over)], [("metric", "allocs"), ("class", "constant")]])]
+		BenchSuiteView.limit_line(page("1"), "cpu_ns") == "CPU time is over the declared Linear limit."
+			and BenchSuiteView.limit_line(page("0"), "cpu_ns") == "CPU time is within the declared Linear limit."
+			and BenchSuiteView.limit_line(page("1"), "allocs") == "The declared Linear limit is on CPU time, not on this cost."
+			and BenchSuiteView.limit_line([], "allocs").is_empty()
 	}
 
 	## Where the figures of the selected cost come from, and what can change
@@ -850,8 +757,8 @@ BenchSuiteView := [].{
 			""
 		}
 		match metric {
-			"cpu_ns" => "Processor time of the measured thread. Caches and the clock speed can change it.${inflated}"
-			"ns" => "Elapsed time by the monotonic clock. Other programs can make it longer.${inflated}"
+			"cpu_ns" => "Processor time of the measured thread, without waits. Caches and the clock speed can change it.${inflated}"
+			"ns" => "Elapsed time by the monotonic clock, waits included. Other programs can make it longer.${inflated}"
 			"instructions" | "cycles" | "ipc" | "effective_ghz" => "Read from the hardware counters.${inflated}"
 			"allocs" | "alloc_bytes" | "requested_bytes" | "realloc_moved_bytes" | "moved_bytes" | "peak_live_bytes" | "short_lived_allocs" => "Counted by the allocator, not timed."
 			_ => ""
@@ -1309,16 +1216,53 @@ BenchSuiteView := [].{
 		}
 	}
 
-	runs : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	runs : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, SqlView.State) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	runs = |base, token, case_, metrics| {
+	runs = |base, token, case_, metrics, sql| {
 		request = base.map2(case_, |url, row| BenchSuiteView.case_url(url, row, "runs"))
 		Engine.when(
 			request.map(|u| !u.is_empty()),
-			|| Engine.remount_on(request, || Api.slice(token, request, |data| BenchRuns.view(data, metrics.lift()))),
+			|| Engine.remount_on(request, || Api.slice(token, request, |data| BenchRuns.view(data, metrics.lift(), BenchSuiteView.all_runs(token.lift(), case_.lift(), metrics.lift(), sql)))),
 			|| Html.p("No case selected.", "muted"),
 		)
 	}
+
+	## The way to every run of the case. The query is put in the editor as the
+	## SQL view's own queries are, so the reader's draft waits there.
+	all_runs : Signal(ctx, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, SqlView.State) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	all_runs = |token, case_, metrics, sql| Html.div(
+		"toolbar",
+		[
+			Engine.element(
+				"a",
+				[
+					Engine.attr_s("href", token.map(|key| Route.link(Sql, key))),
+					Engine.test_id("bench-runs-sql"),
+					Engine.on_click(
+						Engine.handle_by(
+							case_.map(|r| SqlView.runs_of(Decode.text(r, "case_id"))),
+							|preset, _| [sql.update(|s| SqlView.run(SqlView.load(s, preset), preset.label))],
+						),
+					),
+				],
+				[Engine.text("See all runs in SQL")],
+			),
+			Html.p_s(
+				metrics.map(
+					|rs| {
+						total = Decode.uint(rs.find_first(|r| Decode.text(r, "metric") == "ns") ?? [], "n")
+						if total > SqlView.row_limit {
+							"SQL shows the slowest ${Fmt.grouped(SqlView.row_limit)} of ${Fmt.grouped(total)} runs."
+						} else {
+							""
+						}
+					},
+				),
+				[Engine.class("muted"), Engine.test_id("bench-runs-cap")],
+			),
+		],
+	)
 
 	Fetched : { cpu : Api.Load, bytes : Api.Load }
 
@@ -1478,6 +1422,10 @@ BenchSuiteView := [].{
 
 }
 
+## Buttons of which one is chosen. Each tells its own state.
+choice_group : Str, List(Elem(ctx)) -> Elem(ctx)
+choice_group = |label, buttons| Html.div_attrs([Engine.class("bench-segment"), Engine.attr("role", "group"), Engine.attr("aria-label", label)], buttons)
+
 friendly : Str -> Str
 friendly = Fmt.metric_label
 
@@ -1513,7 +1461,7 @@ expect {
 	line = BenchSuiteView.growth_line(failed, "ns")
 	line == "Requested bytes growth is steeper: n^2.05 (quadratic)."
 		and BenchSuiteView.growth_line(page, "ns").starts_with("Wall time growth: n^1.91 (quadratic).")
-		and BenchSuiteView.limit_line(page, "ns") == "It is over the declared Linear limit."
+		and BenchSuiteView.limit_line(page, "ns") == "Wall time is over the declared Linear limit."
 		and BenchSuiteView.growth_line(failed, "alloc_bytes") == "Requested bytes growth: n^2.05 (quadratic)."
 		and BenchSuiteView.over_limit(page) == "ns"
 }
@@ -1527,7 +1475,8 @@ expect {
 			(key, rows)
 		},
 	)
-	BenchSuiteView.limit_line(page, "ns").starts_with("The Linear limit was not evaluated.") and BenchSuiteView.limit_line(page, "alloc_bytes").is_empty()
+	BenchSuiteView.limit_line(page, "ns") == "The measurements do not settle the Linear limit." and BenchSuiteView.limit_line(page, "alloc_bytes").starts_with("The declared Linear limit is on wall time")
+		and BenchSuiteView.limit_line(fuzzed, "ns") == "The Linear limit was not evaluated."
 		and BenchSuiteView.growth_line(fuzzed, "ns").starts_with("In this instrumented run, wall time looks n^1.91 (quadratic).")
 		and BenchSuiteView.growth_line(fuzzed, "alloc_bytes").starts_with("Requested bytes growth: ")
 }
@@ -1548,7 +1497,7 @@ expect {
 	told = page.drop_if(|(key, _)| key == "target").append(("target", [target])).append(("notes", [[("note_id", "1"), ("target_id", "1"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The declared Linear limit was not judged against size: ${why}.")]]))
 	top = Outcome.target(told, target)
 	top.tone != Good and top.sentence.contains(bound) and !BenchSuiteView.growth_line(told, "ns").contains("ruled out")
-		and BenchSuiteView.growth_line(page, "ns").contains(bound)
+		and BenchSuiteView.limit_line(page, "ns").contains("rule out growth of n^1.3 or faster")
 }
 
 expect BenchSuiteView.format_measure(Ok(5762757), "cpu_ns") == BenchSuiteView.format_measure(Ok(5762757), "ns")
