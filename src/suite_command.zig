@@ -1941,6 +1941,9 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
             if (options.sentinel) try args.append(a, "--drift-sentinel");
+            // Recording stacks can take longer than the runs. It must not use
+            // up the time that the measurements need.
+            if (options.timeout) |timeout| try args.append(a, try std.fmt.allocPrint(a, "--profile-time={d}", .{@as(f64, @floatFromInt(timeout)) / 2000}));
             if (options.probe) |probe| if (probe.sizes) |sizes| {
                 try args.append(a, try std.fmt.allocPrint(a, "--sizes={s}", .{sizes}));
             };
