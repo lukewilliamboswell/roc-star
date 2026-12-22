@@ -343,6 +343,10 @@ Outcome := [].{
 			return recorded
 		}
 		status = Decode.text(row, "status")
+		sizes = Decode.rows(data, "notes").find_first(|n| Decode.text(n, "code") == "max_growth_cannot_be_checked" and Decode.text(n, "target_id") == Decode.text(row, "target_id")) ?? []
+		if status == "inconclusive" and !sizes.is_empty() {
+			return Decode.text(sizes, "message")
+		}
 		from_rows = if ["finding", "error", "inconclusive"].contains(status) {
 			Outcome.reason_from_rows(data)
 		} else {
@@ -974,7 +978,7 @@ Outcome := [].{
 	note_limit : Decode.Row -> Outcome.Limit
 	note_limit = |note| {
 		text = Outcome.stop(Decode.text(note, "message").replace_first("skipped: ", "").replace_first("failed: ", ""))
-		can_be_wrong = ["probabilistic_state_dedup", "symmetry_assumed", "custom_key_new_states_verify", "por_active", "solve_conditional_bridge", "solve_certify_budget_exceeded", "solve_disabled_by_truth_false", "solve_vacuity_unsupported", "solve_vacuity_check_capped", "saved_example_drift", "max_growth_not_judged"]
+		can_be_wrong = ["probabilistic_state_dedup", "symmetry_assumed", "custom_key_new_states_verify", "por_active", "solve_conditional_bridge", "solve_certify_budget_exceeded", "solve_disabled_by_truth_false", "solve_vacuity_unsupported", "solve_vacuity_check_capped", "saved_example_drift", "max_growth_not_judged", "max_growth_cannot_be_checked"]
 		weight = if Decode.text(note, "severity") == "error" or can_be_wrong.contains(Decode.text(note, "code")) {
 			MayBeWrong
 		} else {
@@ -1580,6 +1584,16 @@ expect {
 		and debug.sentence.contains("debug build")
 		and Outcome.target([("host", [[("build", "0.12.0+windows-x86_64-gnu+zig0.17.1+ReleaseFast")]])], row).badge == "Measured"
 		and Outcome.target([run, unjudged], row).sentence == "The Linear limit was not judged."
+}
+
+## Sizes that can never judge a limit are a fault of the benchmark. The page
+## gives the words of the recording, and does not call the code slow.
+expect {
+	said = "max_growth Linear cannot be checked. It has 2 sizes (1024, 4096). Try [256, 512, 1024, 2048, 4096]."
+	row = [("target_id", "2"), ("kind", "bench_workload"), ("status", "inconclusive"), ("trust_level", "caveat")]
+	notes = ("notes", [[("target_id", "2"), ("severity", "caveat"), ("code", "max_growth_cannot_be_checked"), ("message", said)]])
+	reading = Outcome.target([notes], row)
+	reading.badge == "Inconclusive" and reading.sentence == said
 }
 
 expect Outcome.machine_limits([("validity_json", "{\"machine_busy\":true,\"sentinel_drift\":-0.12}")]).len() == 2

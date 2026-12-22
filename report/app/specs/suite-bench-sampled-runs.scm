@@ -5,7 +5,7 @@
     (run-effect 1)
     (expect-visible (text "Case medians"))
     (expect-visible (text "Linear reference · not evaluated"))
-    (expect-text (test-id "bench-limit") "The Linear limit was not evaluated. To judge the growth, add a third size, for example 2,048, and build without --fuzz.")
+    (expect-text (test-id "bench-limit") "The Linear limit was not evaluated. To judge the growth, measure at least five sizes, the largest four times the smallest or more, and build without --fuzz.")
     (expect-text (test-id "bench-provenance") "Elapsed time by the monotonic clock. Other programs can make it longer. Fuzzing instrumentation makes it higher than normal.")
     (click (text "Measurement health"))
     (stub-http "runs" :url "/api/bench/4/runs?case=2" :status 200 :body "{\"runs\":[{\"run_idx\":0,\"ns\":100},{\"run_idx\":3,\"ns\":100},{\"run_idx\":6,\"ns\":100}],\"slowest\":[{\"run_idx\":4,\"ns\":900}],\"histogram\":[{\"bin\":0,\"lo\":100,\"hi\":900,\"count\":9}]}")
