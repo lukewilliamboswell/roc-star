@@ -5,6 +5,7 @@ const native = @import("native.zig");
 const abi = @import("roc_platform_abi.zig");
 const observation = @import("observation.zig");
 const memory_limit = @import("memory_limit.zig");
+const supervision = @import("supervision.zig");
 const quality = @import("quality_runner.zig");
 const commands = @import("commands.zig");
 const verdicts = @import("verdict.zig");
@@ -2012,6 +2013,7 @@ fn selectMutant(argc: *c_int, argv: *[*][*:0]u8) void {
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
     if (native.windows) native.star_utf8_argv(argc, argv);
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
+    supervision.endWithSupervisor();
     recogniseEngineWorker(argc, argv);
     agent.configure(argc, argv);
     configurePolicy(argc, argv);

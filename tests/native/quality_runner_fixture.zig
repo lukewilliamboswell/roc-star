@@ -200,6 +200,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (is_windows) {
         star_fast_crash();
     }
+    quality.supervision.endWithSupervisor();
     const allocator = init.arena.allocator();
     var kept: std.ArrayList([:0]const u8) = .empty;
     var performance: std.ArrayList([]const u8) = .empty;
@@ -279,6 +280,8 @@ pub fn main(init: std.process.Init) !void {
             quality.healthFinish(true);
         };
         if (modeIs("explore-hang")) {
+            const pid_path = env("ROCSTAR_FIXTURE_PID");
+            if (pid_path.len != 0) try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = pid_path, .data = try std.fmt.allocPrint(allocator, "{d}\n", .{getpid()}) });
             quality.healthAttempt(input);
             sleepSeconds(20);
         }

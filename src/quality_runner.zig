@@ -12,6 +12,7 @@ const observation = @import("observation.zig");
 pub const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const memory_limit = @import("memory_limit.zig");
+pub const supervision = @import("supervision.zig");
 const verdicts = @import("verdict.zig");
 const suite_reasons = @import("suite_reasons.zig");
 const Allocator = std.mem.Allocator;
@@ -1593,6 +1594,7 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
     }
     const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
     const enclosed_by_suite = suite_wire.active();
+    try supervision.beginSupervising();
     var child = try std.process.spawn(io(), .{
         .argv = child_argv,
         .stdin = .ignore,
