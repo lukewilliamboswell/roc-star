@@ -120,6 +120,23 @@ const Suite = struct {
         return error.WorkerLeftRunning;
     }
 
+    /// The memory shared with a worker is a file of some megabytes. By now
+    /// checks, campaigns and replays have passed, failed, timed out and been
+    /// ended from outside, and none of them may have left one.
+    fn leavesNoScratch(self: Suite) !void {
+        var root = try std.Io.Dir.cwd().openDir(self.io, self.root, .{ .iterate = true });
+        defer root.close(self.io);
+        var walker = try root.walk(self.allocator);
+        defer walker.deinit();
+        var left: usize = 0;
+        while (try walker.next(self.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".shared")) continue;
+            std.debug.print("scratch file left: {s}\n", .{entry.path});
+            left += 1;
+        }
+        try std.testing.expectEqual(0, left);
+    }
+
     fn pause() void {
         _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
     }
@@ -740,6 +757,7 @@ pub fn main(init: std.process.Init) !void {
         try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
     }
     if (!is_windows) for ([_]std.c.SIG{ .INT, .TERM, .HUP, .KILL }) |signal| try suite.leavesNoWorker(signal);
+    try suite.leavesNoScratch();
     std.debug.print("quality runner integration: all checks passed\n", .{});
 }
 

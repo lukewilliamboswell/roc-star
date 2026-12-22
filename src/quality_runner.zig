@@ -725,11 +725,15 @@ const ExplorationHealth = extern struct { health: Health, regions: fuzz_regions.
 pub const HealthMapping = struct {
     health: *Health,
     regions: ?*fuzz_regions.Reservoir,
+    /// The file, where this process made it.
+    scratch: ?[]const u8 = null,
 
+    /// Whatever is worth keeping has been copied out of the memory, so its
+    /// file, of some megabytes for each input, goes too.
     pub fn unmap(self: HealthMapping) void {
         const size: usize = if (self.regions != null) @sizeOf(ExplorationHealth) else @sizeOf(Health);
-        if (native.windows) return native.star_unmap(self.health);
-        _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
+        if (native.windows) native.star_unmap(self.health) else _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
+        if (self.scratch) |path| std.Io.Dir.cwd().deleteFile(io(), path) catch {};
     }
 };
 
@@ -742,6 +746,9 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = native.fopen(path_z.ptr, if (mode == .attach) "r+b" else "w+b") orelse return error.CannotOpenSharedHealth;
+    // A file that did not get its room must not go on filling the disk. It is
+    // closed first, for Windows removes no open file.
+    errdefer if (mode != .attach) std.Io.Dir.cwd().deleteFile(io(), path) catch {};
     defer _ = std.c.fclose(file);
     const fd = fileno(file);
     const size: usize = if (mode == .attach) blk: {
@@ -775,7 +782,7 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
         const extended: *ExplorationHealth = @fieldParentPtr("health", health);
         break :blk &extended.regions;
     } else null;
-    const mapping: HealthMapping = .{ .health = health, .regions = regions };
+    const mapping: HealthMapping = .{ .health = health, .regions = regions, .scratch = if (mode == .attach) null else path };
     errdefer mapping.unmap();
     if (mode == .attach) {
         if (health.version != 1) return error.UnsupportedSharedHealth;
@@ -786,9 +793,12 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
     return mapping;
 }
 
-/// Attach only in a worker. The supervisor owns the mapped file and its lifetime.
+/// Attach only in a worker, and once: from then on both processes hold the
+/// memory, so the file is removed at once and is not left behind if they are
+/// killed. Windows keeps a mapped file, and there the supervisor removes it.
 pub fn attachHealth(path: []const u8) !void {
     const mapping = try mapHealth(std.heap.c_allocator, path, .attach);
+    if (!native.windows) std.Io.Dir.cwd().deleteFile(io(), path) catch {};
     worker_health = mapping.health;
     worker_regions = mapping.regions;
 }
