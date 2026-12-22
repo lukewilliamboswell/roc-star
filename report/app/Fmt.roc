@@ -249,22 +249,18 @@ Fmt := [].{
 		if (n <= 2) s else Str.join_with(parts.drop_first(n - 2), "/")
 	}
 
-	## At most `n` bytes of `s`, cut at a character boundary, with an
-	## ellipsis when cut.
+	## At most `n` characters of `s`, with an ellipsis when cut.
 	clip : Str, U64 -> Str
 	clip = |s, n| {
 		bytes = s.to_utf8()
-		if bytes.len() <= n {
+		# A character starts at every byte that does not continue one.
+		starts = bytes.map_with_index(|b, i| { b, i }).keep_if(|e| e.b < 0x80 or e.b >= 0xC0).map(|e| e.i)
+		if starts.len() <= n {
 			s
 		} else if n < 2 {
 			""
 		} else {
-			var $end = n - 1
-			# Back off continuation bytes so the cut is on a boundary.
-			while $end > 0 and ((bytes.get($end) ?? 0) >= 0x80 and (bytes.get($end) ?? 0) < 0xC0) {
-				$end = $end - 1
-			}
-			"${Str.from_utf8_lossy(bytes.take_first($end))}…"
+			"${Str.from_utf8_lossy(bytes.take_first(starts.get(n - 1) ?? 0))}…"
 		}
 	}
 }
@@ -295,6 +291,8 @@ expect Fmt.metric_value(35533574, "ns") == "35.53 ms"
 expect Fmt.share(0.9978) == "99.8%"
 expect Fmt.clip("abcdef", 4) == "abc…"
 expect Fmt.clip("abc", 4) == "abc"
+expect Fmt.clip("100 µs", 6) == "100 µs"
+expect Fmt.clip("µµµµ", 3) == "µµ…"
 expect Fmt.short_name("../host/corpus_q/3a9d") == "corpus_q/3a9d"
 expect Fmt.short_name("example/empty") == "example/empty"
 expect Fmt.xml("a<b&\"c\"") == "a&lt;b&amp;&quot;c&quot;"

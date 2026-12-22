@@ -278,7 +278,9 @@ Open the browser report with `TARGET serve results.sqlite`:
 * For a proof, check the certificate and look for `Vacuous`,
   `Vacuity incomplete` or `Necessity skipped`. For a state machine, check the
   search extent and any reduction assumptions, and follow a paired fuzz link to
-  see the inputs it exercised. A fuzz target with findings opens on *Failures*,
+  see the inputs it exercised. *Transitions* draws the states and the events
+  between them for up to 60 states and 180 transitions; the table lists every
+  transition at any size. A fuzz target with findings opens on *Failures*,
   where you can inspect the saved input, copy its replay command, and compare
   original and minimized bytes when both were saved.
 * Use *Query data (SQL)* to inspect the saved rows. Select *Repair queue* or
