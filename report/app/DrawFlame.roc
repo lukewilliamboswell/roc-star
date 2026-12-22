@@ -296,7 +296,7 @@ DrawFlame := [].{
 				frames.find_first(|r| Decode.text(r, "frame_id") == key).map_ok(DrawFlame.frame_key) ?? key
 			},
 		)
-		geometry = { trees, query, zoom, focused }.Engine.Signal.map(|d| DrawFlame.layout(d.trees, d.zoom, d.query, d.focused, diff))
+		geometry = { trees, query, zoom, focused, opts }.Engine.Signal.map(|d| DrawFlame.layout(d.trees, d.zoom, d.query, d.focused, { diff, inverted: d.opts.inverted }))
 		breadcrumb = trees.map2(
 			zoom,
 			|d, node| Flame.path(d.right, node).map(
@@ -485,6 +485,10 @@ DrawFlame := [].{
 		Fmt.plural(n, "allocation call", "allocation calls")
 	}
 
+	## Which way the graph is to be read, for the eye and for a screen reader.
+	direction : Bool -> Str
+	direction = |inverted| if (inverted) "Callees are above callers." else "Callers are above callees."
+
 	## The whole name of the selected call, who called it, and what its share
 	## is a share of. Boxes on a phone are too narrow for a name.
 	readout : Flame.Tree, U64, Str, Bool -> Str
@@ -493,7 +497,7 @@ DrawFlame := [].{
 		if tree_.grand_total == 0 {
 			""
 		} else if node == 0 or node >= tree_.node_fn.len() {
-			"Whole width: ${all}. ${if (inverted) "Callees are above callers." else "Callers are above callees."}"
+			"Whole width: ${all}. ${DrawFlame.direction(inverted)}"
 		} else {
 			f = Flame.fn_of(tree_, node)
 			up = tree_.parent.get(node) ?? 0
@@ -656,8 +660,8 @@ DrawFlame := [].{
 		}
 	}
 
-	layout : DrawFlame.Diff, U64, Str, Str, Bool -> Chart.Layout
-	layout = |{ left, right, .. }, zoom, query, selected, diff| {
+	layout : DrawFlame.Diff, U64, Str, Str, { diff : Bool, inverted : Bool } -> Chart.Layout
+	layout = |{ left, right, .. }, zoom, query, selected, { diff, inverted }| {
 		if right.grand_total == 0 or (diff and left.grand_total == 0) {
 			return ChartFrame.none(
 				if diff {
@@ -668,7 +672,22 @@ DrawFlame := [].{
 			)
 		}
 		rects = Flame.layout(right, zoom, DrawFlame.least_width)
-		count = rects.fold(1.U64, |h, r| h.max(r.depth + 1))
+		# A group below the least width itself stays blank: it is no gap to see.
+		groups = Flame.joined(right, rects, zoom, DrawFlame.least_width).keep_if(|g| g.w >= DrawFlame.least_width).map(
+			|g| {
+				share = Fmt.share(g.weight.to_f64() / right.grand_total.to_f64())
+				# The box has the short words, with the share first: it is often cut.
+				words = "${Fmt.plural(g.calls, "call", "calls")} too narrow to draw"
+				place = { x0: g.x, x1: g.x + g.w, y0: 0 - g.depth.to_f64(), y1: 0 - g.depth.to_f64() - 1 }
+				{
+					depth: g.depth,
+					cell: Cell(place, { text: "${Fmt.fixed(100 * g.weight.to_f64() / right.grand_total.to_f64(), 0)}% in ${Fmt.plural(g.calls, "narrow call", "narrow calls")}", fill: DrawFlame.tint("var(--muted)", 10), ink: "var(--muted)", strong: False }),
+					# Without an id it is read and not chosen: it is no one function.
+					hit: { id: "", label: "${words} · ${share}", x: g.x + g.w / 2, y: 0 - g.depth.to_f64() - 0.5, reach: Within(place) },
+				}
+			},
+		)
+		count = groups.fold(rects.fold(1.U64, |h, r| h.max(r.depth + 1)), |h, g| h.max(g.depth + 1))
 		# Trees use the same stack order, including zero weights, so node
 		# indices denote the same path on both sides. Layout uses case B.
 		details = rects.map(
@@ -754,12 +773,12 @@ DrawFlame := [].{
 		)
 		{
 			..ChartFrame.blank,
-			about: "${Fmt.plural(rects.len(), "function call", "function calls")} in ${Fmt.plural(count, "level", "levels")}, callers above callees. Width is the share of the recorded weight.",
+			about: "${Fmt.plural(rects.len(), "function call", "function calls")} in ${Fmt.plural(count, "level", "levels")}. ${DrawFlame.direction(inverted)} Width is the share of the recorded weight.",
 			height: 22 * count,
 			x: ChartFrame.hidden([0, 1]),
 			y: ChartFrame.hidden([0, 0 - count.to_f64()]),
-			marks: details.map(|d| d.cell),
-			hits: details.map(|d| d.hit),
+			marks: details.map(|d| d.cell).concat(groups.map(|g| g.cell)),
+			hits: details.map(|d| d.hit).concat(groups.map(|g| g.hit)),
 			keys: if diff {
 				[
 					{ label: "Larger share than before (+)", symbol: Fill, color: DrawFlame.tint("var(--bad)", 45) },
@@ -838,7 +857,7 @@ expect {
 		),
 	]
 	diff = DrawFlame.shares(fixture, { fold: False, inverted: False })
-	l = DrawFlame.layout(diff, 0, "", "", True)
+	l = DrawFlame.layout(diff, 0, "", "", { diff: True, inverted: False })
 	scan = l.hits.find_first(|h| h.label.starts_with("scan ·"))
 	scan.map_ok(|h| h.reach) == Ok(Within({ x0: 0, x1: 0.9, y0: -1, y1: -2 })) and scan.map_ok(|h| h.label.contains("+80")) == Ok(True) and DrawFlame.matched(diff.right, "scan") == 0.9
 }
@@ -916,4 +935,35 @@ expect {
 		and said(mixed.trimmed, False, False).is_empty()
 		and host.total == 2
 		and said(host.trimmed, True, False) == "There is no outer harness to trim in these stacks."
+}
+
+## Upside down one stack in three ends in a function of its own. Those share one
+## block as wide as their weight, and with the drawn boxes they fill the width.
+expect {
+	ids : List(U64)
+	ids = (1.U64).to(200).collect()
+	data = [
+		("frames", ids.map(|i| [("frame_id", i.to_str()), ("name", "f${i.to_str()}"), ("module", "M"), ("kind", "roc")])),
+		("stacks", ids.map(|i| [("stack_id", i.to_str()), ("frame_ids_json", if (i == 1) "[1]" else "[1,2,${i.to_str()}]")])),
+		("weights", ids.drop_first(1).map(|i| [("series", "cpu"), ("stack_id", i.to_str()), ("weight", if (i == 2) "402" else "1")])),
+	]
+	drawn = |inverted| {
+		t = DrawFlame.tree(DrawFlame.indexed(data), "cpu", |s| s.weight, { fold: False, inverted })
+		DrawFlame.layout({ left: t, right: t, dropped: 0, even: True, first: "", last: "" }, 0, "", "", { diff: False, inverted })
+	}
+	upside = drawn(True)
+	blocks = upside.hits.keep_if(|h| h.id.is_empty())
+	wide = |hits, depth| hits.fold(
+		0.F64,
+		|n, h| match h.reach {
+			Within(p) if p.y0 == 0 - depth => n + (p.x1 - p.x0)
+			_ => n
+		},
+	)
+	blocks.map(|h| h.label) == ["594 calls too narrow to draw · ${Fmt.share(198 / 600)}"]
+		and (wide(upside.hits, 1) - 1).abs() < 0.0001
+		and upside.marks.len() == upside.hits.len() and upside.hits.len() < 8
+		and ChartFrame.draw(upside, "", 600).svg.contains(">33% in 594 narrow calls<")
+		and upside.about.contains("Callees are above callers.") and !upside.about.contains("Callers are")
+		and drawn(False).about.contains("Callers are above callees.")
 }

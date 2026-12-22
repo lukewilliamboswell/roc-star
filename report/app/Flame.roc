@@ -273,6 +273,41 @@ Flame := [].{
 		$count
 	}
 
+	## What `layout` left out, joined: for each box, the children too narrow for
+	## one of their own. They are the last ones, so together they fill the width
+	## beside the drawn ones. `calls` counts them with all that is under them.
+	Joined : { x : F64, w : F64, depth : U64, weight : U64, calls : U64 }
+
+	joined : Flame.Tree, List(Flame.Rect), U64, F64 -> List(Flame.Joined)
+	joined = |t, rects, zoom, min_w| {
+		n = t.node_fn.len()
+		var $calls = List.repeat(1.U64, n)
+		var $i = n
+		# A child is always later in the list than its parent.
+		while $i > 1 {
+			$i = $i - 1
+			own = $calls.get($i) ?? 0
+			$calls = $calls.update(t.parent.get($i) ?? 0, |c| c + own) ?? crash "parent"
+		}
+		calls = $calls
+		whole = (t.total.get(zoom) ?? 0).to_f64()
+		top = t.depth.get(zoom) ?? 0
+		width = |node| (t.total.get(node) ?? 0).to_f64() / whole
+		rects.keep_if(|r| whole > 0 and r.depth >= top).map(
+			|r| {
+				start = { x: r.x, w: 0.F64, depth: r.depth + 1, weight: 0.U64, calls: 0.U64 }
+				(t.children.get(r.node) ?? []).fold(
+					start,
+					|out, c| if width(c) >= min_w {
+						{ ..out, x: out.x + width(c) }
+					} else {
+						{ ..out, w: out.w + width(c), weight: out.weight + (t.total.get(c) ?? 0), calls: out.calls + (calls.get(c) ?? 0) }
+					},
+				)
+			},
+		).keep_if(|j| j.weight > 0)
+	}
+
 	## The box under a point: `x` a fraction of the width, `depth` a row.
 	hit : List(Flame.Rect), F64, U64 -> Try(Flame.Rect, [Nothing])
 	hit = |rects, x, depth| match rects.find_first(|r| r.depth == depth and x >= r.x and x < r.x + r.w) {
