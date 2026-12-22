@@ -8,19 +8,6 @@ SuiteLenses := [].{
 	left = Engine.Chord.plain("ArrowLeft")
 	right = Engine.Chord.plain("ArrowRight")
 
-	bar : List(Str), Signal(ctx, Str), Engine.State(ctx, Str), List(Elem(ctx)) -> Elem(ctx)
-	bar = |names, shown, lens, controls| Html.div("bench-lens-bar", [
-		SuiteLenses.strip({
-			label: "Views",
-			group: names.first() ?? "views",
-			tabs: names.map(|name| { id: name, label: name, hidden: Engine.const(False) }),
-			current: shown,
-			click: |name| lens.update(|_| name),
-			key: lens.set_value_by(shown, |_, current, press| SuiteLenses.beside(names, current, press.heard == SuiteLenses.right)),
-		}),
-		Html.div("suite-lens-context", controls),
-	])
-
 	strip : {
 		label : Str,
 		group : Str,
