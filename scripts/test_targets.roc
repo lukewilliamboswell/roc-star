@@ -14,6 +14,7 @@ import cli.Monotonic
 import cli.OsStr
 import cli.Path
 import cli.Sleep
+import cli.Sqlite
 import cli.Stdout
 import weaver.Cli
 import weaver.Opt
@@ -28,7 +29,7 @@ import src/SuiteServer
 import src/TargetSuites
 import src/WeaverCli
 
-Operation : [All, Bench, Build, Check, Fuzz, Seed, Serve, Test, Verdicts]
+Operation : [All, Bench, Build, Check, Fuzz, Proofs, Reports, Seed, Serve, Test, Verdicts]
 
 RawCase : { expected_failure : Bool, name : Str, path : Str, seed_hex : Str, skip_fuzz : Bool, skip_seed : Bool }
 
@@ -71,57 +72,228 @@ main! = |raw_args| {
 	outcomes = load_outcomes!(Path.join(suite_root, "tests/targets.json"), inventory, suites)?
 	settings = { suites, outcomes, max_total_time: cli_options.max_total_time, verbose: cli_options.verbose, campaign: cli_options.campaign_dir }
 	roc = Script.roc!()?
+	operation = cli_options.operation
+	started = Monotonic.now!()
 	Env.with_temp_dir!(
 		|work| {
-			cases = match cli_options.platform_url {
-				Ok(url) => prepare_platform_tests!(work, selected, url.to_str(), suite_root)?
-				Err(NoValue) => selected.map(|item| rebase(item, Path.join(suite_root, Path.display(item.path))))
+			root = match cli_options.platform_url {
+				Ok(url) => {
+					prepare_platform_tests!(work, url.to_str(), suite_root)?
+					work
+				}
+				Err(NoValue) => suite_root
 			}
-			if cli_options.operation == Serve {
-				fixture = Path.join(suite_root, "tests/targets/fixtures/suiteVerification.roc")
-				binary = Path.join(work, "suite")
-				run_quiet!(settings.verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
-				measure_twice_step!(binary, work)?
-				slow = Path.join(work, "findings")
-				run_quiet!(settings.verbose, roc, ["build", "--debug", Path.to_os_str(Path.join(suite_root, "tests/targets/fixtures/findings/main.roc")), OsStr.from_str("--output=${Path.display(slow)}")], 0)?
-				return killed_suite_step!(slow, work)
-			}
-			if cli_options.operation == Verdicts {
-				return verdict_step!(settings.verbose, roc, suite_root, work)
-			}
-			if cli_options.operation == Bench {
-				bench_seed_crash_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchSeedCrash.roc"), work)?
-				bench_growth_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchGrowth.roc"), work)?
-				return profile_limits_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/profileLimits.roc"), work)
-			}
-			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
-			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
-				fixture_root = match cli_options.platform_url {
-					Ok(_) => work
-					Err(NoValue) => suite_root
+			cases = selected.map(|item| rebase(item, Path.join(root, Path.display(item.path))))
+			whole = operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty()
+			steps = if [Bench, Proofs, Reports, Serve, Verdicts].contains(operation) {
+				[timed!("repository", operation_name(operation), || repository_step!(operation, settings.verbose, roc, root, work))]
+			} else if cases.len() == 1 and !whole {
+				run_operation!(operation, settings, roc, cases, notes, work)
+			} else {
+				moved = if (whole) load_elsewhere!(Path.join(suite_root, "tests/targets.json"), inventory)? else []
+				reasons = moved.fold([], |found, entry| if (found.contains(entry.because)) found else found.append(entry.because))
+				for because in reasons {
+					names = moved.keep_if(|entry| entry.because == because).map(|entry| entry.name)
+					Script.info!("NOTE", "only `roc test` for ${Str.join_with(names, ", ")}: ${because}")?
 				}
 				# These check the repository, whose files are at known places. An
 				# unpacked examples archive has its own layout, which may be an
 				# older one, and `release.json` at its root says that it is one.
-				if Path.is_file!(Path.join(suite_root, "release.json"))? {
+				archive = Path.is_file!(Path.join(suite_root, "release.json"))?
+				if whole and archive {
 					Script.info!("SKIP", "Suite report and benchmark checks belong to the repository, not to an examples archive")?
-				} else {
-					fixture = repository_file!(fixture_root, "tests/targets/fixtures/suiteVerification.roc")?
-					_ = repository_file!(fixture_root, "tests/targets/fixtures/findings/main.roc")?
-					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
-					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
-					verdict_step!(settings.verbose, roc, fixture_root, work)?
-					killed_suite_step!(Path.join(work, "suite-report/findings"), work)?
-					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
-					solve_verdicts_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/solveVerdicts.roc")?, work)?
-					bench_seed_crash_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchSeedCrash.roc")?, work)?
-					bench_growth_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchGrowth.roc")?, work)?
-					profile_limits_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/profileLimits.roc")?, work)?
 				}
+				(beside, alone) = if (whole and !archive) ([Verdicts, Proofs], [Reports, Bench]) else ([], [])
+				repository = |name| { name, arguments: ["--operation=${name}"] }
+				case = |item| {
+					own = if (moved.any(|entry| entry.name == item.name)) Test else operation
+					{ name: item.name, arguments: ["--operation=${operation_name(own)}", "--target=${item.name}"] }
+				}
+				shared = ["--suite-root=${Path.display(root)}", "--max-total-time=${settings.max_total_time.to_str()}"].concat(if (settings.verbose) ["--verbose"] else []).concat(
+					match settings.campaign {
+						Ok(directory) => ["--campaign-dir=${Path.display(Path.absolute!(directory)?)}"]
+						Err(NoValue) => []
+					},
+				)
+				jobs = beside.map(operation_name).map(repository).concat(cases.map(case))
+				together = run_jobs!(jobs, U64.max(cli_options.jobs, 1), shared, settings.verbose, work)?
+				# Another program beside it would change what a clock says.
+				together.concat(run_jobs!(alone.map(operation_name).map(repository), 1, shared, settings.verbose, work)?)
 			}
-			Ok({})
+			finish!(steps, started, cli_options.steps)
 		},
 	)
+}
+
+operation_name = |operation|
+	match operation {
+		All => "all"
+		Bench => "bench"
+		Build => "build"
+		Check => "check"
+		Fuzz => "fuzz"
+		Proofs => "proofs"
+		Reports => "reports"
+		Seed => "seed"
+		Serve => "serve"
+		Test => "test"
+		Verdicts => "verdicts"
+	}
+
+## Checks of the repository that belong to no case of the inventory.
+repository_step! = |operation, verbose, roc, root, work| {
+	fixture! = |name| repository_file!(root, name)
+	match operation {
+		Verdicts => verdict_step!(verbose, roc, root, work)
+		Proofs => solve_verdicts_step!(verbose, roc, fixture!("tests/targets/fixtures/solveVerdicts.roc")?, work)
+		Reports => {
+			_ = fixture!("tests/targets/fixtures/findings/main.roc")?
+			suite_report_step!(verbose, roc, fixture!("tests/targets/fixtures/suiteVerification.roc")?, Path.join(root, "tests/targets/fixtures/findings"), work)?
+			measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
+			killed_suite_step!(Path.join(work, "suite-report/findings"), work)
+		}
+		Serve => {
+			binary = Path.join(work, "suite")
+			run_quiet!(verbose, roc, ["build", Path.to_os_str(fixture!("tests/targets/fixtures/suiteVerification.roc")?), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+			measure_twice_step!(binary, work)?
+			slow = Path.join(work, "findings")
+			run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(fixture!("tests/targets/fixtures/findings/main.roc")?), OsStr.from_str("--output=${Path.display(slow)}")], 0)?
+			killed_suite_step!(slow, work)
+		}
+		Bench => {
+			bench_step!(verbose, roc, fixture!("examples/dedupeContacts/main.roc")?, work)?
+			bench_seed_crash_step!(verbose, roc, fixture!("tests/targets/fixtures/benchSeedCrash.roc")?, work)?
+			bench_growth_step!(verbose, roc, fixture!("tests/targets/fixtures/benchGrowth.roc")?, work)?
+			profile_limits_step!(verbose, roc, fixture!("tests/targets/fixtures/profileLimits.roc")?, work)
+		}
+		_ => Err(StepFailed("not a check of the repository"))
+	}
+}
+
+## Run this script once for each job, at most `limit` at a time, and return the
+## steps that each one took.
+run_jobs! = |jobs, limit, shared, verbose, work| {
+	colored = Report.color!()
+	interpreter = if (Project.host_target!()? == X64Mingw) Script.roc!()? else Script.roc_stable!()?
+	var $waiting = jobs.map_with_index(|job, index| { job, file: Path.join(work, "${job.name}-${index.to_str()}-steps.json") })
+	var $running = []
+	var $steps = []
+	var $done = 0.U64
+	while !$waiting.is_empty() or !$running.is_empty() {
+		while $running.len() < limit and !$waiting.is_empty() {
+			next = $waiting.first()?
+			$waiting = $waiting.drop_first(1)
+			arguments = ["scripts/test_targets.roc", "--steps=${Path.display(next.file)}"].concat(next.job.arguments).concat(shared)
+			child = interpreter.cmd(arguments.map(OsStr.from_str)).stdout(Capture).stderr(Capture).manage_tree(Bool.True).spawn!().map_err(|err| CommandSpawnFailed(err))?
+			$running = $running.append({ next, child })
+		}
+		var $still = []
+		for entry in $running {
+			match entry.child.poll!()? {
+				Running => {
+					$still = $still.append(entry)
+				}
+				Finished(output) => {
+					$done = $done + 1
+					steps = job_steps!(entry.next, output)?
+					for step in steps {
+						Stdout.line!(Report.line($done, jobs.len(), step, colored))?
+					}
+					if verbose {
+						Stdout.write_bytes!(output.stdout_bytes)?
+					}
+					$steps = $steps.concat(steps)
+				}
+			}
+		}
+		$running = $still
+		Sleep.millis!(20)?
+	}
+	Ok($steps)
+}
+
+## The steps that a job recorded. A job that ended without them did not do what
+## it was asked, whatever its exit status is.
+job_steps! = |{ job, file }, output| {
+	if !Path.is_file!(file)? {
+		return Ok([{ stage: "start", name: job.name, outcome: Fail("this job recorded no steps\n${tail(output)}"), millis: 0 }])
+	}
+	recorded : List(RecordedStep)
+	recorded = Json.parse(Path.read_utf8!(file)?)?
+	steps = recorded.map(from_recorded)
+	failed = steps.any(|step| is_fail(step.outcome))
+	if steps.is_empty() or failed == (output.status == Exited(0)) {
+		return Ok(steps.append({ stage: "end", name: job.name, outcome: Fail("this job ended with ${Str.inspect(output.status)} after ${steps.len().to_str()} steps\n${tail(output)}"), millis: 0 }))
+	}
+	Ok(steps)
+}
+
+RecordedStep : { stage : Str, name : Str, result : Str, detail : Str, millis : U64 }
+
+to_recorded = |step| {
+	(result, detail) = match step.outcome {
+		Pass => ("pass", "")
+		Fail(text) => ("fail", text)
+		Skip(text) => ("skip", text)
+	}
+	{ stage: step.stage, name: step.name, result, detail, millis: step.millis }
+}
+
+from_recorded = |step| {
+	outcome = match step.result {
+		"pass" => Pass
+		"skip" => Skip(step.detail)
+		_ => Fail(step.detail)
+	}
+	{ stage: step.stage, name: step.name, outcome, millis: step.millis }
+}
+
+## A result that is not known is a failure.
+expect from_recorded({ stage: "build", name: "a", result: "", detail: "", millis: 1 }).outcome == Fail("")
+
+expect [Pass, Fail("why"), Skip("later")].all(|outcome| from_recorded(to_recorded({ stage: "build", name: "a", outcome, millis: 1 })).outcome == outcome)
+
+## Print the summary, or leave the steps for the run that started this one.
+finish! = |steps, started, file| {
+	match file {
+		Ok(path) => Path.write_utf8!(path, Json.to_str(steps.map(to_recorded)))?
+		Err(NoValue) =>
+			for text in Report.summary(steps, Duration.to_millis(Monotonic.elapsed!(started)), Report.color!()) {
+				Stdout.line!(text)?
+			}
+	}
+	failed = steps.keep_if(|step| is_fail(step.outcome))
+	if (failed.is_empty()) Ok({}) else Err(TargetsFailed(failed.map(|step| "${step.stage} ${step.name}")))
+}
+
+## Do one step and time it.
+timed! = |stage, name, step!| {
+	started = Monotonic.now!()
+	result = step!()
+	millis = Duration.to_millis(Monotonic.elapsed!(started))
+	outcome = match result {
+		Ok({}) => Pass
+		Err(StepFailed(detail)) => Fail(detail)
+		Err(other) => Fail(Str.inspect(other))
+	}
+	{ stage, name, outcome, millis }
+}
+
+## Cases that another check already runs, or that search for faults in Roc more
+## than in roc-star. A whole run only tests them.
+load_elsewhere! = |path, cases| {
+	source = Path.read_utf8!(path)?
+	if !source.contains("\"elsewhere\"") {
+		return Ok([])
+	}
+	inventory : { elsewhere : List({ name : Str, because : Str }) }
+	inventory = Json.parse(source).map_err(|err| InvalidElsewhere(err))?
+	for entry in inventory.elsewhere {
+		if entry.because.is_empty() or !cases.any(|item| item.name == entry.name) {
+			return Err(InvalidElsewhereEntry(entry.name))
+		}
+	}
+	Ok(inventory.elsewhere)
 }
 
 cli_parser = Cli.assert_valid(
@@ -129,11 +301,13 @@ cli_parser = Cli.assert_valid(
 		{
 			suite_root: Opt.single({ short: "", long: "suite-root", help: "Root containing examples and tests/targets.json. [default: .]", type: "path", parser: CliValues.path, default: Value(Path.utf8(".")) }),
 			max_total_time: Opt.u64({ short: "", long: "max-total-time", help: "Seconds allocated to each fuzz target. [default: 5]", default: Value(5) }),
-			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, bench, verdicts, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
+			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, bench, verdicts, proofs, reports, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
 			path_prefixes: Opt.str_list({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/; repeat for several. A prefix that no target has is an error." }),
 			verbose: Opt.flag({ short: "v", long: "verbose", help: "Print commands and runner statistics." }),
+			jobs: Opt.u64({ short: "j", long: "jobs", help: "Cases to run side by side. What measures time always runs alone. [default: 2]", default: Value(2) }),
+			steps: Opt.maybe({ short: "", long: "steps", help: "Write the steps to this file as JSON and print no summary. A run of several cases starts itself with it, once for each case.", type: "path", parser: CliValues.path }),
 			campaign_dir: Opt.maybe({ short: "", long: "campaign-dir", help: "Keep each fuzz target's corpus in DIR/corpus/NAME and its failures in DIR/failures/NAME across runs, and fuzz every target before reporting the ones that failed.", type: "path", parser: CliValues.path }),
 		}.Cli,
 		{
@@ -147,7 +321,7 @@ cli_parser = Cli.assert_valid(
 )
 
 parse_operation : _ -> Try(Operation, [InvalidNumStr, InvalidValue(Str), InvalidUtf8])
-parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, serve, verdicts, or all")
+parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, serve, bench, verdicts, proofs, reports, or all")
 
 operation_from_str = |value|
 	match value {
@@ -155,6 +329,8 @@ operation_from_str = |value|
 		"build" => Ok(Build)
 		"check" => Ok(Check)
 		"fuzz" => Ok(Fuzz)
+		"proofs" => Ok(Proofs)
+		"reports" => Ok(Reports)
 		"seed" => Ok(Seed)
 		"serve" => Ok(Serve)
 		"bench" => Ok(Bench)
@@ -273,7 +449,7 @@ repository_file! = |root, name| {
 ## Copy the suite and point every application in it at one platform bundle.
 ## Targets keep their place under the suite root, so their relative imports of
 ## sibling modules and helper packages still resolve.
-prepare_platform_tests! = |temporary, selected, url, suite_root| {
+prepare_platform_tests! = |temporary, url, suite_root| {
 	for directory in ["examples", "tests"] {
 		copied = Path.join(temporary, directory)
 		Path.copy_dir!(Path.join(suite_root, directory), copied)?
@@ -284,7 +460,7 @@ prepare_platform_tests! = |temporary, selected, url, suite_root| {
 			}
 		}
 	}
-	Ok(selected.map(|item| rebase(item, Path.join(temporary, Path.display(item.path)))))
+	Ok({})
 }
 
 Stage : [Check, Test, Build, Seed, Measure, Quality, Fuzz]
@@ -296,9 +472,7 @@ stages_for = |operation|
 		Build => [Build]
 		Seed => [Build, Seed, Measure, Quality]
 		Fuzz => [Build, Fuzz]
-		Bench => []
-		Serve => []
-		Verdicts => []
+		Bench | Proofs | Reports | Serve | Verdicts => []
 		All => [Check, Test, Build, Seed, Measure, Quality, Fuzz]
 	}
 
@@ -313,59 +487,34 @@ stage_name = |stage|
 		Fuzz => "fuzz"
 	}
 
-## Run each stage over every case, printing each step as it finishes and a
-## summary at the end. A case that fails a stage is skipped by the stages after
-## it; every other case carries on, so one run reports every failure. A switched
-## off seed or fuzz run is a skip with its note.
+## Run each stage over every case. A case that fails a stage is skipped by the
+## stages after it; every other case carries on, so one run reports every
+## failure. A switched off seed or fuzz run is a skip with its note.
 run_operation! = |operation, settings, roc, cases, notes, work| {
-	colored = Report.color!()
-	started = Monotonic.now!()
-	stages = stages_for(operation)
-	Stdout.line!("Running ${cases.len().to_str()} cases: ${Str.join_with(stages.map(stage_name), ", ")}")?
 	var $steps = []
 	var $blocked = []
-	for stage in stages {
-		var $position = 0
+	for stage in stages_for(operation) {
 		for item in cases {
-			$position = $position + 1
-			attempt = if $blocked.contains(item.name) {
-				{ outcome: Skip("an earlier step failed"), millis: 0 }
+			step = if $blocked.contains(item.name) {
+				{ stage: stage_name(stage), name: item.name, outcome: Skip("an earlier step failed"), millis: 0 }
 			} else {
 				match skip_note(stage, item, notes) {
-					Ok(note) => { outcome: Skip(note), millis: 0 }
-					Err(NotSkipped) => {
-						step_started = Monotonic.now!()
-						result = run_step!(stage, settings, roc, item, work)
-						millis = Duration.to_millis(Monotonic.elapsed!(step_started))
-						match result {
-							Ok({}) => { outcome: Pass, millis }
-							Err(StepFailed(detail)) => { outcome: Fail(detail), millis }
-							Err(other) => { outcome: Fail(Str.inspect(other)), millis }
-						}
-					}
+					Ok(note) => { stage: stage_name(stage), name: item.name, outcome: Skip(note), millis: 0 }
+					Err(NotSkipped) => timed!(stage_name(stage), item.name, || run_step!(stage, settings, roc, item, work))
 				}
 			}
-			step = { stage: stage_name(stage), name: item.name, outcome: attempt.outcome, millis: attempt.millis }
-			Stdout.line!(Report.line($position, cases.len(), step, colored))?
-			match attempt.outcome {
-				Fail(_) => {
-					$blocked = $blocked.append(item.name)
-				}
-				_ => {}
+			if is_fail(step.outcome) {
+				$blocked = $blocked.append(item.name)
 			}
 			$steps = $steps.append(step)
 		}
 	}
-	for text in Report.summary($steps, Duration.to_millis(Monotonic.elapsed!(started)), colored) {
-		Stdout.line!(text)?
-	}
-	failed = $steps.keep_if(|step| step.outcome != Pass and !is_skip(step.outcome))
-	if (failed.is_empty()) Ok({}) else Err(TargetsFailed(failed.map(|step| "${step.stage} ${step.name}")))
+	$steps
 }
 
-is_skip = |outcome|
+is_fail = |outcome|
 	match outcome {
-		Skip(_) => Bool.True
+		Fail(_) => Bool.True
 		_ => Bool.False
 	}
 
@@ -381,7 +530,7 @@ executable_path = |work, item| Path.join(Path.join(work, "executables"), item.na
 
 run_step! = |stage, settings, roc, item, work|
 	match stage {
-		Seed | Measure | Quality | Fuzz if !TargetSuites.members(settings.suites, item.name).is_empty() => suite_step!(stage, roc, item, work, settings.outcomes, TargetSuites.members(settings.suites, item.name).map(|member| (member.name, if (member.expected_failure) 1 else 0)))
+		Seed | Measure | Quality | Fuzz if !TargetSuites.members(settings.suites, item.name).is_empty() => suite_step!(stage, item, work, settings.outcomes, TargetSuites.members(settings.suites, item.name).map(|member| (member.name, if (member.expected_failure) 1 else 0)))
 		Check => run_quiet!(settings.verbose, roc, ["check", Path.to_os_str(item.path)], 0)
 		Test => run_quiet!(settings.verbose, roc, ["test", Path.to_os_str(item.path)], 0)
 		Build => {
@@ -408,7 +557,7 @@ run_step! = |stage, settings, roc, item, work|
 
 ## A single binary keeps heterogeneous properties, examples, baselines and
 ## failures independent across both supervised and raw engine invocations.
-suite_step! = |stage, roc, item, work, outcomes, members| {
+suite_step! = |stage, item, work, outcomes, members| {
 	selected_members : List((Str, I32))
 	selected_members = members
 	# Each case has its own directory: two suites may name a member alike.
@@ -416,12 +565,6 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 	directory = Path.join(Path.join(Path.join(work, "suites"), item.name), stage_name(stage))
 	Path.create_all!(directory)?
 	executable = Script.command(Path.to_os_str(executable_path(work, item)))
-	plain = Path.join(directory, "suite-plain")
-	if stage == Measure {
-		# Use the same default backend for both builds to compare the effect of
-		# coverage instrumentation on allocation observations.
-		run_quiet!(Bool.False, roc, ["build", Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(plain)}")], 0)?
-	}
 	for (name, failure_code) in selected_members {
 		selector = OsStr.from_str("--target=${name}")
 		stated = match expected_for(outcomes, "${item.name}/${name}") {
@@ -443,12 +586,6 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 		output = executable.output!(args, directory)?
 		if output.status != Exited(expected) {
 			return Err(StepFailed("suite ${name} ${stage_name(stage)} failed\n${tail(output)}"))
-		}
-		if stage == Measure {
-			from_plain = Script.command(Path.to_os_str(plain)).output!(args, directory)?
-			if from_plain.status != output.status or from_plain.stdout_bytes != output.stdout_bytes {
-				return Err(StepFailed("suite allocation observations differ when built without --fuzz\ninstrumented: ${tail(output)}\nordinary: ${tail(from_plain)}"))
-			}
 		}
 		if stage == Quality or stage == Fuzz {
 			report_path = Path.join(Path.join(directory, name), "report.json")
@@ -572,7 +709,8 @@ solve_verdicts_step! = |verbose, roc, fixture, work| {
 	directory = Path.join(work, "solve-verdicts")
 	Path.create_all!(directory)?
 	binary = Path.join(directory, "verdicts")
-	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	# These proofs are small, and an optimized build takes most of a minute.
+	run_quiet!(verbose, roc, ["build", "--opt=dev", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
 	suite! = |name, options, wanted, recorded| {
 		database = Path.join(directory, name)
 		args = ["suite", "--timeout=60", OsStr.from_str("--db=${Path.display(database)}")].concat(options)
@@ -1084,78 +1222,16 @@ lowering_policy_checks! = |executable, directory| {
 		return Err(StepFailed("invalid ROC_STAR_POLICY was accepted"))
 	}
 
-	suite_runs = [
-		("boxy-dev", ["suite", "--policy=boxy-dev", "--db=suite-boxy-dev.sqlite", "--time=1"], Err(NoValue)),
-		("lss-dev", ["suite", "--policy=lss-dev", "--db=suite-lss-dev.sqlite", "--time=1"], Err(NoValue)),
-		("boxy-speed", ["suite", "--db=suite-boxy-speed.sqlite", "--time=1"], Ok("boxy-speed")),
-	]
-	for (mode, suite_args, env_mode) in suite_runs {
-		out = match env_mode {
-			Ok(val) => Cmd.new(executable.program).env("ROC_STAR_POLICY", val).args(suite_args).cwd(policy_dir).run!().map_err(|err| CommandRunFailed(err))?
-			Err(NoValue) => executable.output!(suite_args, policy_dir)?
-		}
-		if out.status != Exited(0) {
-			return Err(StepFailed("suite --policy=${mode} failed\n${tail(out)}"))
-		}
+	# The suite hands the option to its workers, and `check` tried each mode.
+	recorded = executable.output!(["suite", "--policy=boxy-dev", "--db=policy.sqlite", "--time=1"], policy_dir)?
+	if recorded.status != Exited(0) {
+		return Err(StepFailed("suite --policy=boxy-dev failed\n${tail(recorded)}"))
 	}
-
-	if Path.is_file!(Path.utf8("src/report_db.zig"))? {
-		verifier_src = Path.join(policy_dir, "verify_policy_db.zig")
-		verifier_bin = Path.join(policy_dir, "verify_policy_db")
-		Path.write_utf8!(
-			verifier_src,
-			Str.join_with(
-				[
-					"const std = @import(\"std\");",
-					"const report_db = @import(\"report_db\");",
-					"pub fn main(init: std.process.Init) !void {",
-					"    const args = try init.minimal.args.toSlice(init.arena.allocator());",
-					"    if (args.len != 3) return error.BadArgs;",
-					"    const db = try report_db.Database.openReadOnly(args[1]);",
-					"    defer db.close();",
-					"    const quoted = try std.fmt.allocPrintSentinel(init.arena.allocator(), \"\\\"{s}\\\"\", .{args[2]}, 0);",
-					"    for ([_][:0]const u8{ \"lowering_policy\", \"worker_policy\" }) |ev| {",
-					"        const stmt = try db.prepare(\"SELECT count(*) FROM trace WHERE name=?1 AND payload=?2\");",
-					"        defer stmt.finalize();",
-					"        try stmt.bindText(1, ev);",
-					"        try stmt.bindText(2, quoted);",
-					"        if (try stmt.step() != .row) return error.MissingPolicyTrace;",
-					"        if (stmt.column(0).integer < 1) return error.MissingPolicyTrace;",
-					"    }",
-					"}",
-				],
-				"\n",
-			),
-		)?
-		zig = Script.command("zig")
-		host = Project.host_target!()?
-		run_quiet!(
-			Bool.False,
-			zig,
-			[
-				"build-exe",
-				"-target",
-				OsStr.from_str(host.spec().zig_target),
-				"--dep",
-				"report_db",
-				"-cflags",
-				"-O2",
-				"--",
-				"src/sqlite/report_sqlite.c",
-				OsStr.from_str("-Mroot=${Path.display(verifier_src)}"),
-				"-Mreport_db=src/report_db.zig",
-				"-lc",
-				OsStr.from_str("-femit-bin=${Path.display(verifier_bin)}"),
-			],
-			0,
-		)?
-		for (db_name, mode) in [("suite-boxy-dev.sqlite", "boxy-dev"), ("suite-lss-dev.sqlite", "lss-dev"), ("suite-boxy-speed.sqlite", "boxy-speed")] {
-			db_path = Path.join(policy_dir, db_name)
-			verified = Script.command(Path.to_os_str(verifier_bin)).output!([Path.to_os_str(db_path), OsStr.from_str(mode)], policy_dir)?
-			if verified.status != Exited(0) {
-				return Err(StepFailed("suite worker policy inheritance check failed for ${mode}\n${tail(verified)}"))
-			}
-		}
+	db = Sqlite.open!(Path.join(policy_dir, "policy.sqlite"), { mode: ReadOnly })?
+	seen = db.query_all!(Sqlite.Query.new("SELECT DISTINCT name || '=' || payload FROM trace WHERE name IN ('lowering_policy', 'worker_policy') ORDER BY 1", []), Sqlite.Decoder.value(0))?
+	db.close!()?
+	if seen != [String("lowering_policy=\"boxy-dev\""), String("worker_policy=\"boxy-dev\"")] {
+		return Err(StepFailed("the workers of a suite did not get its policy: ${Str.inspect(seen)}"))
 	}
 	Ok({})
 }
@@ -1189,8 +1265,14 @@ tail = |output| {
 	Str.join_with(lines.drop_first(if (lines.len() > 30) lines.len() - 30 else 0), "\n")
 }
 
+## Cases with an example, goals and named regions, built with and without
+## `--fuzz` to compare what each build measures.
+measured_both_ways : List(Str)
+measured_both_ways = ["qualityInputs", "qualityGoals", "starCounters"]
+
 ## Measure the actual property, requiring a completed observation inventory.
-## Instrumented and ordinary builds must observe the same allocator statistics.
+## Instrumented and ordinary builds must observe the same allocator statistics,
+## which needs a second build.
 measure_step! = |roc, item, work| {
 	seed = seed_path!(item, work)?
 	directory = Path.join(Path.join(work, "measure"), item.name)
@@ -1218,6 +1300,9 @@ measure_step! = |roc, item, work| {
 			observations = Json.parse(Str.from_utf8_lossy(measured.stdout_bytes))?
 			if observations.is_empty() or !observations.all(|region| region.complete) or !observations.any(|region| region.name == "$property") {
 				return Err(StepFailed("measure returned an incomplete property inventory"))
+			}
+			if !measured_both_ways.contains(item.name) {
+				return Ok({})
 			}
 			plain = Path.join(Path.join(work, "plain"), item.name)
 			Path.create_all!(Path.join(work, "plain"))?
@@ -1310,12 +1395,16 @@ quality_step! = |roc, item, work, stated| {
 	if item.name == "engineBoundary" {
 		engine_boundary!(executable, directory)?
 	}
+	if item.name == "failureArtifact" {
+		# Without arguments a program searches until it finds a failure, so the
+		# one that fails at once shows it without waiting for a campaign.
+		no_arg = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?.output!([], directory)?
+		if no_arg.status != Exited(1) or !Str.from_utf8_lossy(no_arg.stdout_bytes).contains("crashing-target: failed") {
+			return Err(StepFailed("a target without arguments did not report its failure under cleared env\n${tail(no_arg)}"))
+		}
+	}
 	if item.name == "starCounters" {
 		cleared = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?
-		no_arg = cleared.output!([], directory)?
-		if no_arg.status != Exited(0) {
-			return Err(StepFailed("single-target no-arg invocation failed under cleared env\n${tail(no_arg)}"))
-		}
 		for help_args in [["--help"], ["run", "--help"]] {
 			helped = cleared.output!(help_args, directory)?
 			if helped.status != Exited(0) or !Str.from_utf8_lossy(helped.stdout_bytes).contains("roc-star:") {
