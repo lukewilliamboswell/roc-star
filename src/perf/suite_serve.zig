@@ -116,7 +116,6 @@ fn sources(comptime where: []const u8) Query {
 }
 
 const bench = [_]Query{
-    related_links,
     scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
     forCases("params", "bench_case_params", "case_id,param_name"),
     forCases("metrics", "bench_case_metrics", "case_id,metric"),
@@ -129,7 +128,6 @@ const bench = [_]Query{
 };
 const fuzz = [_]Query{
     scoped_assurance,
-    related_links,
     scoped("progress", "fuzz_progress_ticks", "tick_idx"),
     scoped("examples", "fuzz_examples", "example_id"),
     scoped("regions", "fuzz_regions", "region_id"),
@@ -141,7 +139,6 @@ const fuzz = [_]Query{
 };
 const model = [_]Query{
     scoped_assurance,
-    related_links,
     scoped("run", "model_runs", "target_id"),
     scoped("claims", "solve_claims", "claim_id"),
     scoped("frontier", "model_depth_frontier", "depth"),
@@ -156,14 +153,12 @@ const model = [_]Query{
 };
 const solve = [_]Query{
     scoped_assurance,
-    related_links,
     scoped("claims", "solve_claims", "claim_id"),
     forClaims("variables", "solve_variables", "claim_id,solution_index,var_order"),
     forClaims("blast_ops", "solve_blast_ops", "claim_id,clauses_added DESC,op_name,width_bits"),
     forClaims("eval_nodes", "solve_eval_nodes", "claim_id,solution_index,node_id"),
 };
 const profile = [_]Query{
-    related_links,
     scoped("inputs", "profile_inputs", "input_id"),
     scoped("weights", "profile_weights", "series,stack_id"),
     scoped("lines", "profile_coverage_lines", "source_id,line"),
@@ -337,6 +332,7 @@ fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query
         _ = try queryRows(database, &out, &j, navigation, .{}, 0);
         _ = try queryRows(database, &out, &j, target, params, 1);
         _ = try queryRows(database, &out, &j, notes, params, 1);
+        _ = try queryRows(database, &out, &j, related_links, params, 1);
         try j.objectField("commands");
         const program = try recorded_commands.executable(arena, profile_command.io(), database, params.target_id, from.program);
         try j.write(if (program) |executable| try recorded_commands.rows(arena, database, params.target_id, .{ .database_path = from.database_path, .executable = executable, .shells = from.shells }) else &.{});
