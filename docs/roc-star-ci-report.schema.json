@@ -23,6 +23,19 @@
     "goals"
   ],
   "properties": {
+    "nothing_to_check": {
+      "description": "The selected targets that had nothing to check, and why. When no target was checked, `outcome` is `nothing_to_check`.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["target", "reason"],
+        "properties": {
+          "target": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
     "limits": {
       "description": "What this target cannot try, however long it runs. Empty when nothing is known to be left out.",
       "type": "array",
@@ -61,6 +74,7 @@
         "passed",
         "finding",
         "baseline_changed",
+        "nothing_to_check",
         "inconclusive",
         "infrastructure_error"
       ]

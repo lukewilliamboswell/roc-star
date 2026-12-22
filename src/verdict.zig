@@ -9,7 +9,32 @@ const wire = @import("suite_wire.zig");
 const reasons = @import("suite_reasons.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Verdict = enum { passed, failed, inconclusive, @"error", skipped };
+pub const Verdict = enum { passed, failed, inconclusive, @"error" };
+
+/// A selected target that has no recorded input, and what would give it one.
+pub const Nothing = struct { target: []const u8, reason: []const u8 };
+
+/// What a command exits with when no selected target had anything to check.
+/// Nothing failed, and nothing passed either.
+pub const nothing_exit: u8 = 0;
+
+/// What stdout says in place of a verdict when no selected target has
+/// anything to check.
+pub fn formatNothing(arena: Allocator, targets: []const Nothing) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "NIL targets to check\n");
+    for (targets) |one| try out.print(arena, "  {s}: {s}\n", .{ one.target, one.reason });
+    return out.items;
+}
+
+/// The line under the verdict of the targets that were checked.
+pub fn formatUnchecked(arena: Allocator, targets: []const Nothing) ![]const u8 {
+    if (targets.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    for (targets, 0..) |one, i| try out.print(arena, "{s}{s}", .{ if (i == 0) "NIL to check: " else ", ", one.target });
+    try out.append(arena, '\n');
+    return out.items;
+}
 
 const max_reason = 1000;
 const max_input = 2000;

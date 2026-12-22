@@ -262,8 +262,8 @@ fuzz property: use `suite` there.
 === Verdict lines
 
 `check`, `run`, `replay` and `validate` print one line on standard output,
-`NAME: VERDICT`. The verdict is `passed`, `failed`, `inconclusive`, `error` or
-`skipped`; `validate` prints one line for each recording. Any verdict but
+`NAME: VERDICT`. The verdict is `passed`, `failed`, `inconclusive` or
+`error`; `validate` prints one line for each recording. Any verdict but
 `passed` is followed by the reason and, when the input is known, by the input as
 the target's `show` prints it:
 
@@ -273,6 +273,22 @@ stack-push-pop: failed
   pop did not undo push
   input: { initial: [], pushed: 7 }
 ----
+
+A target without a recorded input has nothing to check, so it gets no verdict.
+Such a target declares no example and has no baseline, or is a `Bench` workload,
+which has no property. When this holds for every selected target, `check` says so,
+and what would give each something to check:
+
+[source,text]
+----
+NIL targets to check
+  stack: it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`
+----
+
+The exit status is `0`, because nothing failed, but it is not a pass. In
+`report.json` the `outcome` is `nothing_to_check`, so a script can tell the two
+apart. When a suite has one property and some workloads, the property decides the
+verdict, and one more line names the others: `NIL to check: sort, parse`.
 
 These lines hold no paths, times or numbers of attempts, so a script or a test can compare
 them exactly. Everything else goes to standard error, including the saved input
