@@ -9,7 +9,7 @@
 # The script shebangs use roc-stable, and each task names it because Windows
 # does not read a shebang. Platform builds and tests use roc. Both names
 # resolve to the same locked release.
-app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.15.0/5giAmGTfXJEHeG1gewGLv1fCGsF8cWowLJLkk7qij9di.tar.zst" }
+app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.16.0/AaHvGQD7YiPWwCoFP2yodtMvyXCX7paXPngb6gCFCtG3.tar.zst" }
 
 import pf.Config
 import pf.Recipes
@@ -138,7 +138,7 @@ persistent_path : Str -> Config.TaskSetting
 persistent_path = |program|
 	Run(["sh", "-c", "found=$(command -v ${program}) && test -L \"$found\" && realpath \"$found\" || { echo \"${program} has no path that outlives this task: blueprint copied it here instead of linking it\" >&2; exit 1; }"])
 
-## Blueprint 0.15.0 puts a copy of zig.exe alone on a Windows task's PATH,
+## Blueprint 0.16.0 puts a copy of zig.exe alone on a Windows task's PATH,
 ## where it cannot find the standard library beside it in the archive: there
 ## `zig version` and `zig fmt` work and compiling does not.
 zig_archive : System -> Config.Download
