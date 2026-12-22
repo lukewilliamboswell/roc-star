@@ -17,7 +17,7 @@ ReleaseExamples := [].{
 	Release : { id : U64, tag_name : Str, draft : Bool, prerelease : Bool, assets : List(GitHubAsset) }
 	Selection : { schema : U64, repository : Str, release_id : U64, version : Str, source_sha : Str, compiler : Str, bundle : Asset, examples : List(Asset) }
 	Manifest : { schema : U64, version : Str, source_sha : Str, platform_url : Str, compiler : Str }
-	Case : { name : Str, path : Str, seed_hex : Str, expected_failure : Bool, skip_seed : Bool, skip_fuzz : Bool }
+	Case : { name : Str, path : Str, seed_hex : Str, expected_failure : Bool, skip_seed : Bool, skip_fuzz : Bool, target : Try(Str, [Missing]) }
 	Inventory : { schema : U64, cases : List(Case) }
 	ArchivedInventory : { schema : U64, cases : List(Case), skips : List(SkipNotes.Note), suites : List(TargetSuites.Suite) }
 	SharedCase : { name : Str, args : List(Str), stdin : Str, stdout : Str, stderr : Str, stderr_match : Str, exit_code : I32, skip : Try({ reason : Str, issue : Str }, [Missing]) }
@@ -138,12 +138,16 @@ ReleaseExamples := [].{
 						corpus = "${Str.repeat("../", parent_depth)}.roc-star/corpus/${corpus_name}"
 						selector = if (member.name.is_empty()) [] else ["--target=${member.name}"]
 						suffix = if (member.name.is_empty()) "" else "-${member.name}"
-						code = if (member.expected_failure) 1 else 0
+						if member.expected_failure {
+							# A failing case prints its reason, which the inventory does not hold.
+							return Err(ArchivedExampleMustPass(corpus_name))
+						}
+						target = if (!member.name.is_empty()) member.name else item.target.map_err(|_| MissingTargetName(item.name))?
 						replay_skip = shared_skip(item.skip_seed, item.name, "seed", notes)?
 						fuzz_skip = shared_skip(item.skip_fuzz, item.name, "fuzz", notes)?
 						$checks = $checks.concat([
-							{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: replay_skip },
-							shared_campaign_case(selector, suffix, corpus, code, fuzz_skip),
+							{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: replay_skip },
+							shared_campaign_case(selector, suffix, corpus, target, fuzz_skip),
 						])
 					}
 					$apps = $apps.append({ path: item.path, build_args: ["--fuzz"], cases: $checks })
@@ -405,13 +409,13 @@ fixture_release = |version, draft, prerelease| { id: 1, tag_name: version, draft
 ## select_release chooses the newest stable release over drafts, prereleases, and non-version tags.
 expect ReleaseExamples.select_release([fixture_release("1.2.0", Bool.False, Bool.False), fixture_release("1.10.0", Bool.False, Bool.False), fixture_release("9.0.0", Bool.True, Bool.False), fixture_release("2.0.0-rc1", Bool.False, Bool.True), fixture_release("linker-inputs-sha256-abc", Bool.False, Bool.False)]).map_ok(|release| release.tag_name) == Ok("1.10.0")
 
-shared_campaign_case : List(Str), Str, Str, I32, Try({ reason : Str, issue : Str }, [Missing]) -> ReleaseExamples.SharedCase
-shared_campaign_case = |selector, suffix, corpus, code, fuzz_skip|
+shared_campaign_case : List(Str), Str, Str, Str, Try({ reason : Str, issue : Str }, [Missing]) -> ReleaseExamples.SharedCase
+shared_campaign_case = |selector, suffix, corpus, target, fuzz_skip|
 	match fuzz_skip {
 		Ok(note) if Script.ends_with(note.issue, "/docs/traces.adoc") =>
-			{ name: "check${suffix}", args: selector.concat(["check"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: Err(Missing) }
+			{ name: "check${suffix}", args: selector.concat(["check"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }
 		_ =>
-			{ name: "smoke${suffix}", args: selector.concat(["run", corpus, "--time=1", "--seed=1"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: fuzz_skip }
+			{ name: "smoke${suffix}", args: selector.concat(["run", corpus, "--time=1", "--seed=1"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: fuzz_skip }
 	}
 
 shared_skip = |disabled, name, operation, notes| {
@@ -449,7 +453,7 @@ expect shared_skip(Bool.True, "example", "seed", []) == Err(MissingSharedSkipNot
 expect shared_skip(Bool.True, "example", "seed", [{ name: "example", operation: "seed", reason: "broken", issue: "https://github.com/o/r/issues/1" }]) == Ok(Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" }))
 
 ## Trace targets run `check` in the archived suite instead of declaring a skipped fuzz smoke case.
-expect shared_campaign_case([], "", "corpus", 0, Ok({ reason: "trace", issue: "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc" })) == { name: "check", args: ["check"], stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }
+expect shared_campaign_case([], "", "corpus", "jobs", Ok({ reason: "trace", issue: "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc" })) == { name: "check", args: ["check"], stdin: "", stdout: "jobs: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }
 
 ## Issue-backed fuzz skips remain skipped smoke cases so the shared runner never reports a silent pass.
-expect shared_campaign_case([], "", "corpus", 0, Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })).skip == Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })
+expect shared_campaign_case([], "", "corpus", "jobs", Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })).skip == Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })

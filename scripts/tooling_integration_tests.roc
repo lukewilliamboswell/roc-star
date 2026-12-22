@@ -34,7 +34,7 @@ main! = |_args| {
 			AutomationIO.write!(Path.join(source, "examples/nested/witnesses/regression.bin"), [0, 1, 255, 0, 82, 70, 90])?
 			AutomationIO.write!(Path.join(source, "tests/targets/internal.roc"), "internal test target must remain outside example packaging\n".to_utf8())?
 			inventory : ReleaseExamples.Inventory
-			inventory = { schema: 1, cases: [{ name: "nested", path: "examples/nested/main.roc", seed_hex: "00", expected_failure: Bool.False, skip_seed: Bool.False, skip_fuzz: Bool.False }] }
+			inventory = { schema: 1, cases: [{ name: "nested", path: "examples/nested/main.roc", seed_hex: "00", expected_failure: Bool.False, skip_seed: Bool.False, skip_fuzz: Bool.False, target: Ok("nested") }] }
 			AutomationIO.json!(Path.join(source, "tests/targets.json"), inventory)?
 			AutomationIO.write!(Path.join(source, "scripts/native-deps.json"), Path.read_bytes!(Path.join(root, "scripts/native-deps.json"))?)?
 			for name in ["src/macos_fuzzer_ext_functions.cpp", "src/macos_compat/sys/syscall.h"] {
@@ -68,7 +68,7 @@ main! = |_args| {
 			Script.require!(entries.all(|entry| Script.starts_with(entry.name, "roc-star-examples-1.2.3/")), "Archive must have one canonical root")?
 			Script.require!(!entries.any(|entry| entry.name.contains("tests/targets/")), "Internal test targets must remain outside example packaging and URL rewrites")?
 			# Suite metadata survives packaging and selects every member from one build.
-			members = [{ name: "passing", expected_failure: Bool.False }, { name: "finding", expected_failure: Bool.True }]
+			members = [{ name: "passing", expected_failure: Bool.False }, { name: "second", expected_failure: Bool.False }]
 			suites = [{ name: "nested", members }]
 			AutomationIO.json!(Path.join(source, "tests/targets.json"), { schema: inventory.schema, cases: inventory.cases, suites })?
 			multi = Path.join(temp, "multi.zip")
@@ -81,12 +81,19 @@ main! = |_args| {
 			checks = multi_spec.apps.first()?.cases
 			Script.require!(multi_spec.apps.len() == 1 and checks.len() == 4, "One suite build must exercise every member")?
 			Script.require!(checks.take_first(2).all(|check| check.args.first() == Ok("--target=passing") and check.exit_code == 0), "Passing member selection must survive packaging")?
-			Script.require!(checks.drop_first(2).all(|check| check.args.first() == Ok("--target=finding") and check.exit_code == 1), "Finding member selection must retain its exit code")?
+			Script.require!(checks.drop_first(2).all(|check| check.args.first() == Ok("--target=second") and check.stdout == "second: passed\n"), "Each member must expect its own verdict")?
 			Script.require!(checks.first()?.args == ["--target=passing", "replay", "../.roc-star/corpus/nested/passing/seed"], "Each suite member must have its own corpus")?
-			Script.require!(checks.get(2)?.args == ["--target=finding", "replay", "../.roc-star/corpus/nested/finding/seed"], "Distinct member encodings must not share a corpus")?
-			for name in ["passing", "finding"] {
+			Script.require!(checks.get(2)?.args == ["--target=second", "replay", "../.roc-star/corpus/nested/second/seed"], "Distinct member encodings must not share a corpus")?
+			for name in ["passing", "second"] {
 				Script.require!(Path.read_bytes!(Path.join(multi_root, "examples/.roc-star/corpus/nested/${name}/seed"))? == [0], "Each archived member must retain its seed")?
 			}
+			# The archive cannot say what a failing example prints, or what an unnamed one is called.
+			AutomationIO.json!(Path.join(source, "tests/targets.json"), { schema: inventory.schema, cases: inventory.cases, suites: [{ name: "nested", members: [{ name: "finding", expected_failure: Bool.True }] }] })?
+			Script.require!(ReleaseExamples.package!(source, Path.join(temp, "failing.zip"), manifest) |> Try.is_err, "Archived examples must pass")?
+			unnamed : ReleaseExamples.Inventory
+			unnamed = { ..inventory, cases: inventory.cases.map(|item| { ..item, target: Err(Missing) }) }
+			AutomationIO.json!(Path.join(source, "tests/targets.json"), unnamed)?
+			Script.require!(ReleaseExamples.package!(source, Path.join(temp, "unnamed.zip"), manifest) |> Try.is_err, "Archived examples must name their target")?
 			AutomationIO.json!(Path.join(source, "tests/targets.json"), inventory)?
 			flat = Path.join(temp, "legacy.zip")
 			Archive.pack!(Archive.Format.Zip, suite, ["release.json", "tests/targets.json", "examples/nested/main.roc", "examples/nested/Other.roc", "examples/shared/main.roc"], flat)?
