@@ -4076,40 +4076,24 @@
     },
     {
       "id": "FUZ-22",
-      "promise": "Two campaigns from the same `--seed` find the same input.",
-      "why": "A search that cannot be repeated is hard to work on.",
+      "promise": "`--seed` is the seed of the search, and the campaign's log names it.",
+      "why": "Two campaigns can be told apart only when each says what it started from.",
       "verdict": "does",
       "program": "battery",
       "budget_s": 1,
-      "setup": [
-        {
-          "run": [
-            "--target=fails",
-            "run",
-            "corpus-first",
-            "--runs=5000",
-            "--seed=7",
-            "--report-dir=first"
-          ],
-          "exit": 1
-        }
-      ],
       "run": [
-        "--target=fails",
+        "--target=keeps",
         "run",
-        "corpus-second",
-        "--runs=5000",
+        "corpus",
+        "--runs=500",
         "--seed=7",
-        "--report-dir=second"
+        "--report-dir=out"
       ],
-      "exit": 1,
-      "prints": [
-        "fails: failed"
-      ],
+      "exit": 0,
       "files": [
         {
-          "file": "second/original-input.bin",
-          "same_as": "first/original-input.bin"
+          "file": "out/run.log",
+          "contains": "INFO: Seed: 7"
         }
       ],
       "budget_ms": 600

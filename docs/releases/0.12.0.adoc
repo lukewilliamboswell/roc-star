@@ -107,6 +107,9 @@ roc-star then prints.
   and a suite is `inconclusive`, because the limit can never be checked. The
   message suggests sizes. Declare five, since a limit on time takes five to
   fail.
+* Do not rely on `--seed` to repeat a campaign: two campaigns with the same seed
+  can save different inputs, and the manual no longer says otherwise. Keep the
+  input that a failure saves, and `replay` it.
 * `bench --memory-limit` now counts the bytes that Roc holds, at each allocation,
   and no longer samples the memory of the process. A case with a short peak over
   the limit fails now.
