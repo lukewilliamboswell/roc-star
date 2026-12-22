@@ -625,7 +625,7 @@ stages always run. The `skips` list is the record
 of what is switched off now.
 
 [#behaviour-tests]
-==== Test what a command promises
+=== Test what a command promises
 
 `test-behaviours` checks what a user sees: the verdict, the exit status, the
 output, the files and the recording of a command. `tests/behaviours.json` holds
