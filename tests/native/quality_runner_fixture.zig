@@ -185,7 +185,13 @@ pub fn main(init: std.process.Init) !void {
         star_fast_crash();
     }
     const allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(allocator);
+    var kept: std.ArrayList([:0]const u8) = .empty;
+    var performance: std.ArrayList([]const u8) = .empty;
+    for (try init.minimal.args.toSlice(allocator)) |argument| {
+        if (std.mem.startsWith(u8, argument, "--max-growth=")) try performance.append(allocator, argument) else try kept.append(allocator, argument);
+    }
+    const args = kept.items;
+    quality.setPerformanceArguments(performance.items);
     if (args.len >= 4 and std.mem.eql(u8, args[1], "__quality-worker")) worker_output_directory = std.fs.path.dirname(args[3]);
     const argv = try allocator.alloc([*:0]u8, args.len);
     for (args, argv) |argument, *slot| slot.* = (try allocator.dupeSentinel(u8, argument, 0)).ptr;
@@ -228,6 +234,8 @@ pub fn main(init: std.process.Init) !void {
         quality.healthObservationReady();
         quality.healthFinish(!modeIs("all-rejected"));
         quality.breadcrumb("{\"mark\":\"original-run\"}");
+        if (modeIs("growth-judged")) quality.healthGrowth("");
+        if (modeIs("growth-poor-fit")) quality.healthGrowth("allocs");
         if (goalMode()) {
             for (args) |argument| if (std.mem.startsWith(u8, argument, "--goal-dir=")) quality.setGoalDirectory(argument[11..]);
             quality.healthGoalInventory(3);

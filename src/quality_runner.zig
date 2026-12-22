@@ -156,6 +156,11 @@ pub const Health = extern struct {
     /// seen to read when its first input started (see coverage.zig).
     coverage_built: u64 = 0,
     coverage_read: u64 = 0,
+    /// Set when a worst-case search came to judge its `--max-growth` limits,
+    /// with the metrics it could not judge, separated by ", ".
+    growth_reported: u64 = 0,
+    growth_unjudged_length: u64 = 0,
+    growth_unjudged: [160]u8 = @splat(0),
 };
 
 pub const ModelSnapshot = struct {
@@ -251,6 +256,16 @@ pub fn healthCoverage(built: usize, read: usize) void {
     const health = worker_health orelse return;
     health.coverage_built = built;
     health.coverage_read = read;
+}
+
+/// Called once, at the end of a worst-case search, with the metrics whose
+/// growth limit it could not judge.
+pub fn healthGrowth(unjudged: []const u8) void {
+    const health = worker_health orelse return;
+    const length = @min(unjudged.len, health.growth_unjudged.len);
+    @memcpy(health.growth_unjudged[0..length], unjudged[0..length]);
+    health.growth_unjudged_length = length;
+    @atomicStore(u64, &health.growth_reported, 1, .release);
 }
 
 pub fn healthGoalInventory(count: usize) void {
@@ -1018,15 +1033,86 @@ fn checkedNothing(report: Report) bool {
     return recorded_input and report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
 }
 
-/// Why a campaign that found nothing is no evidence, when libFuzzer could not
-/// see which code its inputs reached. Null when it could, and when a campaign
-/// found something, which stands however it was found.
-fn missingFeedback(status: []const u8, health: *const Health) ?[]const u8 {
-    if (commandIs(status, "finding") or @atomicLoad(u64, &health.attempted, .acquire) == 0 or health.coverage_read != 0) return null;
+/// Why a campaign's inputs were no search, when libFuzzer could not see which
+/// code they reached. Null when it could.
+fn missingFeedback(health: *const Health) ?[]const u8 {
+    if (@atomicLoad(u64, &health.attempted, .acquire) == 0 or health.coverage_read != 0) return null;
     return if (health.coverage_built == 0)
         "exploration ran without coverage feedback, so it only tried random inputs; build the target with `roc build --fuzz`"
     else
         "exploration ran without coverage feedback, so it only tried random inputs: libFuzzer did not read the coverage counters of this `--fuzz` build; this is a defect in roc-star, please report it";
+}
+
+test "only a campaign that was judged in full has passed" {
+    const clean: ChildResult = .{ .exit_code = 0 };
+    const passed = judge(.{ .termination = clean, .accepted = 3 });
+    try std.testing.expect(passed.status == .passed and passed.kind == null and passed.reason == null);
+    const cases = [_]struct { ending: Ending, status: @FieldType(Judgement, "status"), says: []const u8 = "" }{
+        .{ .ending = .{ .termination = clean }, .status = .inconclusive },
+        .{ .ending = .{ .termination = clean, .accepted = 3, .blind = "blind" }, .status = .inconclusive, .says = "blind" },
+        .{ .ending = .{ .termination = clean, .accepted = 3, .growth = "growth" }, .status = .inconclusive, .says = "growth" },
+        .{ .ending = .{ .termination = .{ .exit_code = 77 }, .kind = "roc_crash", .accepted = 3, .blind = "blind", .growth = "growth" }, .status = .finding },
+    };
+    for (cases) |case| {
+        const judged = judge(case.ending);
+        try std.testing.expectEqual(case.status, judged.status);
+        try std.testing.expectEqualStrings(case.says, judged.reason orelse "");
+        try std.testing.expectEqual(@as(u8, 1), outcomeExit(@tagName(judged.status)));
+        try std.testing.expect(judged.status == .finding or judged.kind == null);
+    }
+}
+
+const growth_option = "--max-growth=";
+
+/// The metrics this invocation set a growth limit on, separated by ", ".
+fn growthLimits(allocator: Allocator) !?[]const u8 {
+    var names: std.ArrayList(u8) = .empty;
+    for (performance_arguments) |argument| {
+        const value = valueAfter(argument, growth_option) orelse continue;
+        try names.print(allocator, "{s}{s}", .{ if (names.items.len == 0) "" else ", ", value[0 .. std.mem.indexOfScalar(u8, value, ':') orelse value.len] });
+    }
+    return if (names.items.len == 0) null else names.items;
+}
+
+/// Why a growth limit this invocation set is not known to hold: only the end
+/// of a worst-case search decides one, and not from every set of costs.
+/// `health` is null for a command that ran no search.
+fn unjudgedGrowth(allocator: Allocator, health: ?*const Health) !?[]const u8 {
+    const asked = try growthLimits(allocator) orelse return null;
+    const searched = health orelse return try std.fmt.allocPrint(allocator, "the growth limit on {s} was not judged: only a search for costly inputs can judge one, which needs `run` or `explore` and a `--fuzz` build", .{asked});
+    if (@atomicLoad(u64, &searched.growth_reported, .acquire) == 0) return try std.fmt.allocPrint(allocator, "the growth limit on {s} was not judged: the search did not reach its end", .{asked});
+    const length: usize = @intCast(@min(searched.growth_unjudged_length, searched.growth_unjudged.len));
+    if (length == 0) return null;
+    return try std.fmt.allocPrint(allocator, "the growth limit on {s} was not judged: the search found too few sizes of input, or costs that do not follow the size; search for longer, or allow larger inputs with `--max-input-size`", .{searched.growth_unjudged[0..length]});
+}
+
+/// How a campaign ended, as the supervisor saw it.
+const Ending = struct {
+    termination: ChildResult = .{ .exit_code = 0 },
+    /// What the log says of a run that did not end cleanly.
+    kind: ?[]const u8 = null,
+    accepted: u64 = 0,
+    /// See `missingFeedback` and `unjudgedGrowth`.
+    blind: ?[]const u8 = null,
+    growth: ?[]const u8 = null,
+};
+
+/// What a campaign proves. `reason` is null where the reader is told from the
+/// finding's own messages or from the counts.
+const Judgement = struct {
+    status: enum { passed, inconclusive, finding },
+    kind: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+};
+
+/// The verdict on a campaign. Whatever was not run, not judged or cut short
+/// is never `passed`, and a finding stands however it was found.
+fn judge(ending: Ending) Judgement {
+    if (!ending.termination.passed()) return .{ .status = .finding, .kind = ending.kind };
+    if (ending.blind) |why| return .{ .status = .inconclusive, .reason = why };
+    if (ending.accepted == 0) return .{ .status = .inconclusive };
+    if (ending.growth) |why| return .{ .status = .inconclusive, .reason = why };
+    return .{ .status = .passed };
 }
 
 /// Budgets and worst-case search options (src/perf/search.zig), forwarded to
@@ -1480,6 +1566,8 @@ const ExplorationDiagnostics = struct {
     raw_breadcrumbs: ?[]const u8 = null,
     /// Set when the campaign ran blind (see `missingFeedback`).
     missing_feedback: ?[]const u8 = null,
+    /// Why the campaign is inconclusive (see `judge`).
+    reason: ?[]const u8 = null,
 };
 
 const ReportDiagnostics = struct {
@@ -2208,10 +2296,17 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         .finding_kind = try classifyFinding(allocator, log_path, log_span, termination),
         .log = log_span,
     };
-    report.status = if (!termination.passed()) "finding" else if (report.accepted == 0) "inconclusive" else "passed";
     report.coverage_counters = health.coverage_read;
-    const blind = missingFeedback(report.status, health);
-    if (blind != null) report.status = "inconclusive";
+    const blind = missingFeedback(health);
+    const judged = judge(.{
+        .termination = termination,
+        .kind = report.finding_kind,
+        .accepted = report.accepted,
+        .blind = blind,
+        .growth = try unjudgedGrowth(allocator, health),
+    });
+    report.status = @tagName(judged.status);
+    report.finding_kind = judged.kind;
     // The worker counted inputs it kept, so the tally stands however it ended.
     // An inventory of another size means it never reached its first input.
     if (health.goal_count == tally.goals.len) for (tally.goals, 0..) |goal, index| {
@@ -2282,7 +2377,8 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         }
     }
     if (diag_out) |out| {
-        out.missing_feedback = blind;
+        out.missing_feedback = if (judged.status == .inconclusive) blind else null;
+        out.reason = judged.reason;
         const decode_rej = @min(report.rejected, @atomicLoad(u64, &health.decode_rejected, .acquire));
         out.decode_rejected = decode_rej;
         out.property_rejected = report.rejected - decode_rej;
@@ -3021,9 +3117,10 @@ fn agentWorstCases(doc: *agent.Doc, allocator: Allocator, target: []const u8, pa
         if (entry.object.get("worst_case_exponent")) |fit| if (fit == .object) {
             doc.p("- the worst input of each size grows as size^{d:.2} (r2 {d:.2}, {d:.0} size classes)\n", .{ jsonFloat(fit.object.get("exponent")) orelse 0, jsonFloat(fit.object.get("r2")) orelse 0, jsonFloat(fit.object.get("points")) orelse 0 });
         };
-        if (entry.object.get("growth_claim_holds")) |holds| if (holds == .bool) {
-            doc.p("- growth claim size^{d:.2}: {s}\n", .{ jsonFloat(entry.object.get("growth_claim")) orelse 0, if (holds.bool) "holds" else "FAILS" });
-        };
+        if (jsonFloat(entry.object.get("growth_claim"))) |claim| {
+            const holds = entry.object.get("growth_claim_holds") orelse .null;
+            doc.p("- growth claim size^{d:.2}: {s}\n", .{ claim, if (holds != .bool) "not judged" else if (holds.bool) "holds" else "FAILS" });
+        }
         if (input.len != 0) {
             doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", input, agent.flag })});
             const keep = std.fmt.allocPrint(allocator, "--keep-cost={s}{s}:90", .{ metric, if (per_byte) "-per-byte" else "" }) catch "--keep-cost=instructions:90";
@@ -3622,8 +3719,11 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         report.exploration = try exploration(allocator, executable, report_dir, log_path, options, examples, tally, adapter, &report_diag.exploration);
         report.goals = try tally.report(allocator, goals_required);
         if (!commandIs(report.exploration.status, "passed")) report.outcome = if (commandIs(report.exploration.status, "inconclusive")) "inconclusive" else "finding";
-        if (report_diag.exploration.missing_feedback) |reason| report.error_message = reason;
-    }
+        report.error_message = report_diag.exploration.reason;
+    } else if (commandIs(report.outcome, "passed")) if (try unjudgedGrowth(allocator, null)) |why| {
+        report.outcome = "inconclusive";
+        report.error_message = why;
+    };
     if (checkedNothing(report)) {
         report.outcome = "inconclusive";
         report.error_message = no_recording_message;

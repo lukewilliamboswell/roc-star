@@ -700,7 +700,9 @@ automatically enables maximizing `METRIC`. At the end of exploration, if at
 least 6 size classes yield a clean power-law fit (`r² >= 0.9`) whose exponent
 exceeds `EXPONENT` by more than `0.2` (slack for fixed per-call overhead),
 exploration fails with a `performance_budget` finding and exits non-zero,
-pointing to the witness and `summary.json`.
+pointing to the witness and `summary.json`. With fewer size classes or a poor
+fit the limit is not judged, and the campaign is `inconclusive` with exit
+status `1`: search for longer, or raise `--max-input-size`.
 
 Two companion commands help you measure and distill what the search finds:
 

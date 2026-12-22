@@ -1971,6 +1971,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     refuseTraceCampaign(argc.*, argv.*);
     crash_probe.validateCommand(argc.*, argv.*, suite_wire.active());
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
+    perf.report_growth = &quality.healthGrowth;
     perf.configure(argc, argv);
     syncZigGlobalEnviron();
     // `TARGET run --help` and the like: the commands share one help.

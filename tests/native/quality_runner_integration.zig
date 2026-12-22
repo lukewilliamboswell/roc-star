@@ -409,6 +409,20 @@ pub fn main(init: std.process.Init) !void {
     }
     // What a blind campaign finds is still a finding.
     try expectString(try suite.run("unread-crash", &.{ "explore", "--runs=5" }, "unread-crash", 1), "outcome", "finding");
+    // A growth limit that the search could not judge is not a limit that holds.
+    _ = try suite.run("growth-judged", &.{ "run", "--runs=5", "--max-growth=allocs:1" }, "growth-judged", 0);
+    for ([_][2][]const u8{ .{ "growth-poor-fit", "too few sizes of input" }, .{ "growth-cut-short", "did not reach its end" } }) |case| {
+        for ([_][]const u8{ "run", "explore" }) |command| {
+            const label = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ case[0], command });
+            const unjudged = try suite.run(label, &.{ command, "--runs=5", "--max-growth=allocs:1" }, case[0], 1);
+            try expectString(unjudged, "outcome", "inconclusive");
+            try expectString(try field(unjudged, "exploration"), "status", "inconclusive");
+            try expectContains((try field(unjudged, "error_message")).string, "the growth limit on allocs was not judged");
+            try expectContains((try field(unjudged, "error_message")).string, case[1]);
+        }
+        const told = try suite.console(try std.fmt.allocPrint(allocator, "{s}-agent", .{case[0]}), &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, case[0], 1);
+        try expectContains(told, "verdict: inconclusive (exit 1): the growth limit on allocs was not judged");
+    }
     const crashed = try suite.run("explore-crash", &.{ "explore", "--runs=5" }, "explore-crash", 1);
     try expectString(crashed, "outcome", "finding");
     try std.testing.expect((try field(try field(crashed, "exploration"), "original_trace_input_matches")).bool);
