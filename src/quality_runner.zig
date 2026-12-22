@@ -12,6 +12,7 @@ const observation = @import("observation.zig");
 pub const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const memory_limit = @import("memory_limit.zig");
+const exit_cause = @import("exit_cause.zig");
 pub const supervision = @import("supervision.zig");
 pub const time_limit = @import("time_limit.zig");
 const verdicts = @import("verdict.zig");
@@ -981,6 +982,13 @@ const ChildResult = struct {
     fn passed(self: ChildResult) bool {
         return !self.timed_out and self.signal == null and self.exit_code == 0;
     }
+
+    fn status(self: ChildResult) ?exit_cause.Status {
+        if (self.exit_code) |code| return .{ .exit = code };
+        const raw = self.signal orelse return null;
+        if (raw == 0) return null;
+        return if (native.windows) .{ .exit = raw } else .{ .signal = raw };
+    }
 };
 
 const LogSpan = struct {
@@ -1123,9 +1131,14 @@ const ChildEnd = struct {
         // The process judges its input itself (time_limit.zig), long before the
         // supervisor gives up waiting for it.
         if (termination.timed_out) return .{ .cause = .stopped, .signs = signs, .timed_out = true };
-        if (signs.interrupted or stoppedFromOutside(termination)) return .{ .cause = .stopped, .signs = signs };
+        if (signs.interrupted) return .{ .cause = .stopped, .signs = signs };
         if (termination.exit_code == 2) return .{ .cause = .host, .kind = "infrastructure_error", .signs = signs };
-        return .{ .cause = .failed, .kind = if (termination.signal != null) "native_crash" else "unknown", .signs = signs };
+        return switch (exit_cause.cause(termination.status(), false)) {
+            .clean => unreachable,
+            .target => .{ .cause = .failed, .kind = if (termination.exit_code == exit_cause.engine_failure) "unknown" else "native_crash", .signs = signs },
+            .outside => .{ .cause = .stopped, .signs = signs },
+            .unknown => .{ .cause = .stopped, .kind = "unknown", .signs = signs },
+        };
     }
 
     fn read(allocator: Allocator, path: []const u8, span: LogSpan, termination: ChildResult) !ChildEnd {
@@ -1138,7 +1151,7 @@ const ChildEnd = struct {
         if (self.signs.memory) |used| return memory_limit.why(allocator, used) catch stopped_reason;
         if (self.signs.engine_memory) return "libFuzzer stopped the run at its own memory limit, which counts the whole process, so no input is known to be at fault";
         if (self.timed_out) return "the run did not end in time, and how much processor time it used is not known, so it is not known to be slow";
-        return stopped_reason;
+        return if (self.kind != null) unknown_reason else stopped_reason;
     }
 
     /// The word for a failed run in `ExampleReport.outcome`.
@@ -1156,29 +1169,7 @@ const ChildEnd = struct {
     }
 };
 
-/// Whether another program, or the system, ended the child. No crash of the
-/// program under test looks the same.
-///
-/// On POSIX nothing in a program raises these signals by going wrong. SIGKILL
-/// is also what Linux sends when the machine runs out of memory.
-///
-/// On Windows a process that is terminated ends with the exit code that its
-/// killer chose: 1 from `taskkill` and Task Manager, -1 from .NET, which
-/// PowerShell uses, and STATUS_CONTROL_C_EXIT from a closed console. A crash
-/// ends with an exception code, or with a line in the log, which `ChildEnd.of`
-/// has looked for. A program that leaves with status 1 and no line is taken
-/// for a stopped one. That is not a pass either.
-fn stoppedFromOutside(termination: ChildResult) bool {
-    if (native.windows) {
-        if (termination.exit_code) |code| return code == 1;
-        const status = termination.signal orelse return false;
-        return status == 0xFFFF_FFFF or status == 0xC000_013A;
-    }
-    const signal = termination.signal orelse return false;
-    for ([_]std.c.SIG{ .KILL, .TERM, .INT, .HUP, .QUIT, .XCPU }) |outside| if (signal == @backingInt(outside)) return true;
-    return false;
-}
-
+const unknown_reason = "the process that ran it ended without a verdict and did not say why, so it proves nothing";
 const stopped_reason = "something outside stopped the run before it ended, so it proves nothing; if nobody did, the system may have run out of memory";
 
 fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termination: ChildResult) !?[]const u8 {
@@ -1245,6 +1236,10 @@ test "a child that something else stopped is no finding" {
     try std.testing.expectEqualStrings("roc_crash", ChildEnd.of(.{ .timed_out = true }, .{ .kind = "roc_crash" }).finding().?);
     try std.testing.expectEqual(.stopped, ChildEnd.of(.{ .exit_code = 72 }, .{ .interrupted = true }).cause);
     try std.testing.expectEqual(.host, ChildEnd.of(.{ .exit_code = 2 }, .{}).cause);
+    // Nor is one that ended with a status that nothing explains, unless it is
+    // libFuzzer's own status for a failure.
+    try std.testing.expectEqual(null, ChildEnd.of(.{ .exit_code = 71 }, .{}).finding());
+    try std.testing.expectEqualStrings("unknown", ChildEnd.of(.{ .exit_code = 77 }, .{}).finding().?);
     try std.testing.expectEqual(null, ChildEnd.of(.{ .exit_code = 2 }, .{}).finding());
 }
 
@@ -1355,6 +1350,8 @@ test "only a campaign that was judged in full has passed" {
         .{ .{ .end = .{ .cause = .stopped }, .attempted = 5, .accepted = 5 }, .inconclusive, "outside", "" },
         .{ .{ .end = .{ .cause = .host }, .attempted = 5, .accepted = 5 }, .infrastructure_error, "", "" },
         .{ .{ .end = .{ .cause = .failed, .kind = "unknown" } }, .infrastructure_error, "", "" },
+        .{ .{ .end = .{ .cause = .stopped, .kind = "unknown" } }, .infrastructure_error, "", "" },
+        .{ .{ .end = .{ .cause = .stopped, .kind = "unknown" }, .attempted = 5, .accepted = 5 }, .inconclusive, "outside", "" },
         // A finding stands, whatever else is missing.
         .{ .{ .end = failed, .attempted = 5, .accepted = 3, .blind = "blind", .growth = "growth" }, .finding, "", "roc_crash" },
         .{ .{ .end = failed }, .finding, "", "roc_crash" },
@@ -1436,10 +1433,13 @@ fn judge(ending: Ending) Judgement {
     }
     switch (ending.end.cause) {
         .passed => {},
-        .stopped => return .{ .outcome = .inconclusive, .reason = ending.why orelse stopped_reason },
-        .host => return .{ .outcome = .infrastructure_error },
         // libFuzzer leaves with a status of its own when it cannot start.
-        .failed => return if (ending.attempted == 0 and std.mem.eql(u8, ending.end.kind orelse "", "unknown"))
+        .stopped => return if (ending.attempted == 0 and ending.end.kind != null)
+            .{ .outcome = .infrastructure_error }
+        else
+            .{ .outcome = .inconclusive, .reason = ending.why orelse stopped_reason },
+        .host => return .{ .outcome = .infrastructure_error },
+        .failed => return if (ending.attempted == 0 and commandIs(ending.end.kind orelse "", "unknown"))
             .{ .outcome = .infrastructure_error }
         else
             .{ .outcome = .finding, .kind = ending.end.kind },

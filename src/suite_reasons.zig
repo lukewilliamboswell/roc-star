@@ -297,7 +297,7 @@ fn fuzz(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 }
 
 fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
-    const failed = try d.prepare("SELECT label,failed_reason FROM bench_cases WHERE target_id=?1 AND probe_seq=0 AND failed_reason IS NOT NULL ORDER BY failed_reason LIKE '%timed out after%',case_index LIMIT 1");
+    const failed = try d.prepare("SELECT label,failed_reason FROM bench_cases WHERE target_id=?1 AND probe_seq=0 AND failed_reason IS NOT NULL ORDER BY failed_reason LIKE '%timed out after%' OR failed_reason LIKE '%stopped from outside: %' OR failed_reason LIKE '%ended without an answer: %',case_index LIMIT 1");
     defer failed.finalize();
     try failed.bindInt(1, id);
     if (try failed.step() == .row) return try benchCase(a, try copy(a, failed, 0), try copy(a, failed, 1));
@@ -311,7 +311,7 @@ fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 /// `failed` is what the case's process left: where it was, its message, and
 /// how it ended. After a crash's own message, the end adds nothing.
 pub fn benchCase(a: Allocator, label: []const u8, failed: []const u8) ![]const u8 {
-    for ([_][]const u8{ "timed out after ", "interrupted ", "not run: " }) |stopped| {
+    for ([_][]const u8{ "timed out after ", "interrupted ", "not run: ", "stopped from outside: ", "ended without an answer: " }) |stopped| {
         if (std.mem.startsWith(u8, failed, stopped)) return try print(a, "Case `{s}` was not judged: {s}", .{ label, failed });
     }
     if (std.mem.indexOf(u8, failed, " instances were not judged: ") != null) return try print(a, "Case `{s}` was not judged: {s}", .{ label, failed });
