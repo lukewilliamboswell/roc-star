@@ -8,6 +8,8 @@ const is_windows = builtin.os.tag == .windows;
 extern "c" fn _getpid() c_int;
 extern "c" fn _write(c_int, [*]const u8, c_uint) c_int;
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+extern "kernel32" fn GetConsoleProcessList([*]u32, u32) callconv(.winapi) u32;
+extern "kernel32" fn GenerateConsoleCtrlEvent(u32, u32) callconv(.winapi) c_int;
 extern fn star_fast_crash() void;
 
 fn getpid() c_int {
@@ -45,6 +47,16 @@ fn stopFromOutside() noreturn {
     if (is_windows) std.c._exit(1);
     _ = std.c.raise(.KILL);
     unreachable;
+}
+
+/// Ask the supervisor to stop, as Ctrl-C does. On Windows that reaches every
+/// process of the console, and the test gives the supervisor one of its own.
+fn interruptSupervisor() void {
+    if (is_windows) {
+        var others: [4]u32 = undefined;
+        if (GetConsoleProcessList(&others, others.len) != 2 or GenerateConsoleCtrlEvent(1, 0) == 0) return writeErr("no console of its own to interrupt\n");
+    } else _ = std.c.kill(std.c.getppid(), .INT);
+    sleepSeconds(60);
 }
 
 var call_count: usize = 0;
@@ -277,6 +289,7 @@ pub fn main(init: std.process.Init) !void {
             std.c._exit(77);
         }
         if (modeIs("explore-stopped")) stopFromOutside();
+        if (modeIs("explore-interrupted")) interruptSupervisor();
         if (modeIs("explore-host-error")) {
             writeErr("roc-star: the search could not go on\n");
             std.c._exit(2);
