@@ -42,10 +42,13 @@ fn glyph(comptime key: []const u8, comptime select: []const u8, comptime order: 
 }
 
 const run_metadata: Query = .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1" };
+/// How roc-star was built. A debug build distorts every measurement.
+const host: Query = .{ .key = "host", .statement = "SELECT value AS build FROM trace_meta WHERE key='host_build'", .requires_table = "trace_meta" };
 const navigation: Query = .{ .key = "navigation", .statement = "SELECT target_id,name,kind FROM targets ORDER BY seq_order" };
 
 const overview = [_]Query{
     run_metadata,
+    host,
     .{ .key = "targets", .statement = "SELECT * FROM targets ORDER BY seq_order" },
     .{ .key = "assurance", .statement = "SELECT * FROM v_assurance_summary ORDER BY seq_order", .requires_table = "v_assurance_summary" },
     .{ .key = "repairs", .statement = "SELECT target_id,failure_mode FROM v_repair_queue WHERE status IN ('finding','error','inconclusive')", .requires_table = "v_repair_queue" },
@@ -250,7 +253,8 @@ const witness = [_]Query{.{
 }};
 const source = [_]Query{.{ .key = "source", .statement = "SELECT * FROM source_files WHERE source_id=?1" }};
 const target = scoped("target", "targets", "target_id");
-const notes = scoped("notes", "notes", "note_id");
+/// The notes of one target and of the whole run, which limit it as well.
+const notes: Query = .{ .key = "notes", .statement = "SELECT * FROM notes WHERE target_id=?1 OR target_id IS NULL ORDER BY note_id" };
 const target_lookup = "SELECT kind FROM targets WHERE target_id=?1";
 
 const max_query_bytes = 8 * 1024 * 1024;
@@ -342,6 +346,7 @@ fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query
     }
     if (detail) |from| {
         _ = try queryRows(database, &out, &j, run_metadata, .{}, 0);
+        _ = try queryRows(database, &out, &j, host, .{}, 0);
         _ = try queryRows(database, &out, &j, navigation, .{}, 0);
         _ = try queryRows(database, &out, &j, target, params, 1);
         _ = try queryRows(database, &out, &j, notes, params, 1);
@@ -1062,4 +1067,38 @@ test "sources carry the reason a file was refused, and recordings without one st
     try writer.exec("ALTER TABLE source_files DROP COLUMN mismatch_reason");
     const before = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
     try std.testing.expect(rowsOf(before, "sources")[0].object.get("mismatch_reason").? == .null);
+}
+
+test "every check gets the limits of the whole run, from older recordings too" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var reply_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer reply_arena.deinit();
+    const arena = reply_arena.allocator();
+    const path = try std.fmt.allocPrintSentinel(arena, ".zig-cache/tmp/{s}/limits.sqlite", .{dir.sub_path}, 0);
+    const writer = try db.Database.create(path);
+    defer writer.close();
+    try writer.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'s','solve','verified'),(2,2,'m','model_explore','verified'),
+        \\ (3,3,'f','fuzz','verified'),(4,4,'b','bench_workload','verified'),(5,5,'p','profile','verified');
+        \\INSERT INTO notes(target_id,severity,code,message) VALUES (NULL,'caveat','no_pmu','no counters'),(4,'caveat','own','of the benchmark');
+        \\UPDATE run_meta SET instrumented=1;
+        \\INSERT OR REPLACE INTO trace_meta(key,value) VALUES ('host_build','0.12.0+windows-x86_64-gnu+zig0.17.1+Debug');
+    );
+    var state: State = .{ .path = path, .source = .{ .database_path = path } };
+    const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
+    const pages = [_][]const u8{ "solve/1", "model/2", "fuzz/3", "bench/4", "profile/5" };
+    for (0..2) |round| {
+        for (pages) |api| {
+            const page = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, api, get).body, .{});
+            const sent = rowsOf(page, "notes");
+            try std.testing.expectEqualStrings("no_pmu", sent[0].object.get("code").?.string);
+            try std.testing.expectEqual(@as(usize, if (eql(u8, api, "bench/4")) 2 else 1), sent.len);
+            try std.testing.expectEqual(@as(i64, 1), rowsOf(page, "run_meta")[0].object.get("instrumented").?.integer);
+            const built = rowsOf(page, "host");
+            if (round == 0) try std.testing.expect(std.mem.endsWith(u8, built[0].object.get("build").?.string, "+Debug")) else try std.testing.expectEqual(@as(usize, 0), built.len);
+        }
+        // A recording from before suites were traced.
+        if (round == 0) try writer.exec("DROP TABLE trace_meta");
+    }
 }

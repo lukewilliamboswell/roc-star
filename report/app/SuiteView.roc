@@ -349,6 +349,7 @@ SuiteView := [].{
 	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str) -> Elem(ctx)
 	check_row = |data, item, token| {
 		reading = data.map2(item, Outcome.target)
+		limit = data.map2(item, Outcome.limit_beside_failure)
 		Engine.element(
 			"a",
 			[Engine.attr_s("href", item.map2(token, SuiteView.target_href)), Engine.class_s(reading.map(|r| "suite-target ${Outcome.tone_class(r.tone)}")), Engine.test_id("suite-target")],
@@ -372,7 +373,14 @@ SuiteView := [].{
 					],
 				),
 				CheckPage.badge(reading),
-				Engine.element("span", [Engine.class("suite-summary"), Engine.test_id("suite-reason")], [CheckPage.rich(reading.map(|r| r.sentence))]),
+				Engine.element(
+					"span",
+					[Engine.class("suite-summary"), Engine.test_id("suite-reason")],
+					[
+						CheckPage.rich(reading.map(|r| r.sentence)),
+						Engine.when(limit.map(|text| !text.is_empty()), || Engine.element("span", [Engine.class("check-limit")], [CheckPage.rich(limit)]), || Engine.text("")),
+					],
+				),
 				Html.unsafe_html(
 					"span",
 					[
@@ -398,6 +406,14 @@ SuiteView := [].{
 		)
 	}
 
+	## The limits of the whole run. They matter only if something was measured.
+	run_gaps : Decode.Slice, List(Decode.Row) -> List(Str)
+	run_gaps = |data, rows| if rows.any(|r| Outcome.measures(Decode.text(r, "kind"))) {
+		Outcome.run_limits(data).map(|l| l.text)
+	} else {
+		[]
+	}
+
 	Gap : { row : Decode.Row, items : List(Str) }
 
 	gaps : Decode.Slice, List(Decode.Row) -> List(SuiteView.Gap)
@@ -407,13 +423,14 @@ SuiteView := [].{
 	not_checked : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
 	not_checked = |data, inventory, token| {
 		all = data.map2(inventory, SuiteView.gaps)
+		run_wide = data.map2(inventory, SuiteView.run_gaps)
 		Engine.element(
 			"section",
 			[Engine.class("suite-panel suite-gaps"), Engine.test_id("suite-unchecked")],
 			[
 				Html.h2("What was not checked", ""),
 				Engine.when(
-					all.map2(data, |gs, d| gs.is_empty() and Outcome.run_gaps(d).is_empty()),
+					all.map2(run_wide, |gs, run| gs.is_empty() and run.is_empty()),
 					|| Html.p_s(
 						data.map(
 							|d| if Decode.text(Decode.first(d, "run_meta"), "status") == "running" {
@@ -429,12 +446,12 @@ SuiteView := [].{
 						[],
 						[
 							Engine.when(
-								data.map(|d| !Outcome.run_gaps(d).is_empty()),
+								run_wide.map(|run| !run.is_empty()),
 								|| Html.div(
 									"suite-gap",
 									[
-										Engine.element("dt", [], [Engine.text("The whole run")]),
-										Engine.each(data.map(|d| Engine.Rows.by_position(Outcome.run_gaps(d))), |gap| Engine.element("dd", [], [Engine.text_s(gap.item())])),
+										Engine.element("dt", [], [Engine.text("Every benchmark and profile")]),
+										Engine.each(run_wide.map(|run| Engine.Rows.by_position(run)), |gap| Engine.element("dd", [], [Engine.text_s(gap.item())])),
 									],
 								),
 								|| Engine.text(""),

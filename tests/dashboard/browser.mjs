@@ -244,6 +244,23 @@ async function check_facts(server, target, { first, all, badges, states }) {
   }
 }
 
+const measured_kinds = ["bench_workload", "bench_scenario", "profile"];
+
+/** A page names every limit its recording holds, and never denies one. */
+async function check_limits(server, target) {
+  const at = `${target.kind} "${target.name}"`;
+  const measured = measured_kinds.includes(target.kind);
+  const said = plain(await evaluate(`document.querySelector("[data-testid=check-unchecked]")?.innerText ?? ""`));
+  const [run] = await server.sql("SELECT instrumented FROM run_meta");
+  // The page says these in words of its own.
+  const reworded = ["solve_redundant_given", "empty_mutant_inventory", "probabilistic_state_dedup", "symbolic_goals_unchecked", "model_crash_recovered", "walk_crash_recovered"];
+  const notes = await server.sql(`SELECT code, message FROM notes WHERE severity<>'info' AND (target_id=${target.target_id}${measured ? " OR target_id IS NULL" : ""})`);
+  for (const { code, message } of notes) if (!reworded.includes(code) && !said.includes(plain(message))) fail(at, "limit", `the recording says "${message}" and the page does not`);
+  if (measured && run.instrumented && !said.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
+  if ((notes.length || target.trust_level !== "full" || (measured && run.instrumented)) && said.includes("lists nothing")) fail(at, "limit", "the page says that nothing was left out, and the recording holds a limit");
+  if (target.trust_level === "caveat" && /does not (?:name|say why)/.test(said)) fail(at, "limit", "the page says that no reason is recorded, and there is one");
+}
+
 /** What the overview says about each check. */
 async function check_overview(server, when) {
   const rows = await evaluate(`Object.fromEntries([...document.querySelectorAll("[data-testid=suite-target]")].map((row) => [row.getAttribute("href").match(/\\/(\\d+)/)[1], row.innerText.replace(/\\s+/g, " ").trim()]))`);
@@ -262,6 +279,7 @@ async function check_overview(server, when) {
       const other = await server.sql(`SELECT verdict FROM solve_claims WHERE target_id=${target.target_id} AND verdict<>'Proved'`);
       if (other.length && /✓ ?Proved|\bProved\b/.test(row)) fail(at, "verdict", `the row for "${target.name}" says Proved, and its verdict is ${other[0].verdict}`);
     }
+    if (target.trust_level === "caveat" && row.includes("does not name")) fail(at, "limit", `the row for ${target.kind} "${target.name}" has a limit and does not name it`);
     if (target.trust_level !== "full" && /\bfull trust\b/i.test(row)) fail(at, "verdict", `the row for "${target.name}" claims full trust, and ${target.trust_level} is recorded`);
   }
 }
@@ -280,6 +298,7 @@ async function visit_target(server, target) {
   await settle();
   if (reviewed.includes(target.kind === "profile" ? `profile of ${target.name}` : target.name)) await screenshots(target.kind === "profile" ? `profile ${target.name}` : target.name);
   const first = await body_text();
+  await check_limits(server, target);
   let all = "", badges = "";
   const labels = await evaluate(`${shown(tabs)}.map((e) => e.textContent.trim())`);
   const clipboard = [];
