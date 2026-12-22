@@ -271,6 +271,11 @@ pub const Options = struct {
     fail_on: FailOn = .{},
     /// `--list`: list the workloads and their cases, measure nothing.
     list: bool = false,
+
+    /// Whether the command line chooses the cases, by other sizes or a filter.
+    fn replacesSizes(o: *const Options) bool {
+        return o.sizes != null or o.named_sizes.items.len > 0 or o.scale != null or o.max_size != null or o.where.items.len > 0;
+    }
 };
 
 const Named = struct { name: []const u8, sizes: []const u64 };
@@ -2879,7 +2884,7 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
     // The case column fits the longest label.
     var width: usize = 12;
     for (w.cases) |*c| width = @max(width, caseColumnText(out.arena, w, c).len);
-    out.p("  {s} {s:>7}  {s:>20}  {s:>20}  {s:>8}  {s:>10}  {s:>10}\n", .{ padTo(out.arena, "case", width), "runs", "instructions ±MAD", "time ±MAD", "allocs", "bytes", "peak live" });
+    if (w.cases.len > 0) out.p("  {s} {s:>7}  {s:>20}  {s:>20}  {s:>8}  {s:>10}  {s:>10}\n", .{ padTo(out.arena, "case", width), "runs", "instructions ±MAD", "time ±MAD", "allocs", "bytes", "peak live" });
     for (w.cases) |c| {
         const s = c.summary;
         const ins = if (!counters.available) "n/a" else if (c.runs < 2) (std.fmt.bufPrint(&b5, "{s} (1 run)", .{human(&b1, s[1].median)}) catch "?") else std.fmt.bufPrint(&b5, "{s} ±{d:.1}%", .{ human(&b1, s[1].median), pct(s[1]) }) catch "?";
@@ -3981,6 +3986,8 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
     doc.section("Change since the previous run");
     doc.p("compared with the {s} the previous run left here; time is not judged: one launch of each build does not show a change of time\n", .{source});
     for (workloads) |*w| {
+        // A limit without cases: nothing was measured.
+        if (w.cases.len == 0) continue;
         const old = previousWorkload(previous, w.name) orelse {
             doc.p("- {s}: new workload\n", .{w.name});
             continue;
@@ -4285,6 +4292,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
                 doc.p("- {s}: {s}\n", .{ metricWords(g.metric), growthLine(arena, g) });
             }
         }
+        if (w.cases.len == 0) continue;
         // At most three cases: the smallest, one in the middle, the largest.
         var picks: [3]usize = .{ 0, w.cases.len / 2, w.cases.len - 1 };
         var n_picks: usize = 3;
@@ -4990,6 +4998,7 @@ fn suggestedSizes(largest: u64) [growth_limit.time_sizes]u64 {
 /// over its limit, so it has no fault.
 fn sizesFault(arena: std.mem.Allocator, w: *const Workload) !?SizesFault {
     if (w.kind != .workload) return null;
+    if (w.cases.len == 0) return try sizesMissing(arena, w.cases);
     // The instances of a case are one case.
     var cases: std.ArrayList(Case) = .empty;
     for (w.cases) |c| {
@@ -5443,12 +5452,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             cases[0] = .{ .label = "scenario", .group = "scenario", .size = null, .bytes = &.{} };
             if (o.sizes != null) wnotes.append(arena, "--sizes does not apply: a scenario has one fixed case") catch {};
         }
-        if (cases.len == 0) {
+        if (cases.len == 0 and !limitWithoutCases(kind, plan, &o)) {
             skipped.append(arena, std.fmt.allocPrint(arena, "{s}: not measured: it has no cases{s}", .{ name, if (o.max_size != null or o.where.items.len > 0) " that --max-size and --where keep" else "" }) catch "") catch {};
             skipped_names.append(arena, name) catch {};
             continue;
         }
-        workloads.append(arena, .{ .index = index, .name = name, .kind = kind, .cases = cases, .notes = wnotes, .plan = plan, .sweep = sweep, .axis = sweep orelse "size", .sizes_replaced = o.sizes != null or o.named_sizes.items.len > 0 or o.scale != null or o.max_size != null or o.where.items.len > 0 }) catch fail("out of memory", .{});
+        workloads.append(arena, .{ .index = index, .name = name, .kind = kind, .cases = cases, .notes = wnotes, .plan = plan, .sweep = sweep, .axis = sweep orelse "size", .sizes_replaced = o.replacesSizes() }) catch fail("out of memory", .{});
     }
     if (!any_bench) fail("this executable declares no Bench workloads (see Bench.workload and Bench.scenario)", .{});
     for (o.names.items) |n| {
@@ -5474,7 +5483,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         } else false;
         if (!found) fail("--where={s}=...: no workload here has a case parameter of that name", .{wh.param});
     }
-    for (workloads.items) |*w| if (w.plan.measure == .case) {
+    for (workloads.items) |*w| if (w.plan.measure == .case or w.cases.len == 0) {
         w.sizes_fault = sizesFault(arena, w) catch fail("out of memory", .{});
     };
     if (o.list) listWorkloads(arena, workloads.items, skipped.items);
@@ -5681,6 +5690,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     std.c._exit(exitCode(workloads.items, failed, &o));
 }
 
+/// Whether a workload has a limit and declares no case to check it on. That is
+/// reported as every limit that can never be checked, and not only left out.
+fn limitWithoutCases(kind: Kind, plan: Plan, o: *const Options) bool {
+    return kind == .workload and plan.max_growth != null and plan.cases.len == 0 and !o.replacesSizes();
+}
+
 /// What failed in one workload, as a sentence.
 fn failureReason(arena: std.mem.Allocator, w: *const Workload) !?[]const u8 {
     for (w.cases) |c| if (c.failed) |why| if (!c.unfinished) return try reasons_of.benchCase(arena, c.label, why);
@@ -5819,6 +5834,8 @@ test "formatAgent promotes failed cases, shows sentinel_drift across workloads, 
     const workloads = [_]Workload{
         .{ .index = 0, .name = "w0", .kind = .workload, .cases = &cases0, .ranked = w0_ranked, .largest = 0, .sentinel_drift = 0.02 },
         .{ .index = 1, .name = "w1", .kind = .scenario, .cases = &cases1, .sentinel_drift = 0.12 },
+        // A limit without a case still has its part of the report.
+        .{ .index = 2, .name = "w2", .kind = .workload, .cases = &.{} },
     };
 
     const doc = formatAgent(arena, table, &workloads, &.{
@@ -6175,10 +6192,25 @@ test "the verdict on a growth limit is in words in every state" {
         try judgeCeiling(arena, &w);
         try std.testing.expectEqualStrings(expected, w.ceiling.note);
     }
-    var none: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case } };
-    none.sizes_fault = try sizesFault(arena, &none);
-    try judgeCeiling(arena, &none);
-    try std.testing.expectEqualStrings("max_growth Linear cannot be checked. It has no cases.", none.ceiling.note);
+    for ([_]@FieldType(Plan, "measure"){ .case, .input }) |measured| {
+        var none: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = measured } };
+        none.sizes_fault = try sizesFault(arena, &none);
+        try judgeCeiling(arena, &none);
+        try std.testing.expectEqualStrings("max_growth Linear cannot be checked. It has no cases.", none.ceiling.note);
+        try std.testing.expectEqual(1, exitCode(&.{none}, 0, &.{}));
+    }
+}
+
+test "a limit without a declared case is at fault, unless the command line chose the cases" {
+    const limited: Plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case };
+    const free: Plan = .{ .cases = &.{}, .max_growth = null, .measure = .case };
+    const declared: Plan = .{ .cases = &.{""}, .max_growth = .{ .shape = .linear }, .measure = .case };
+    try std.testing.expect(limitWithoutCases(.workload, limited, &.{}));
+    try std.testing.expect(!limitWithoutCases(.workload, free, &.{}));
+    try std.testing.expect(!limitWithoutCases(.workload, declared, &.{}));
+    try std.testing.expect(!limitWithoutCases(.scenario, limited, &.{}));
+    try std.testing.expect(!limitWithoutCases(.workload, limited, &.{ .max_size = 10 }));
+    try std.testing.expect(!limitWithoutCases(.workload, limited, &.{ .scale = 2 }));
 }
 
 test "a limit that cannot be judged says which of the reasons it is" {

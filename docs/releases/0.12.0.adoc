@@ -91,7 +91,7 @@ roc-star then prints.
   measure larger sizes or for longer. The report then says which growth is ruled
   out all the same, for example `n^1.3` or more.
 * A workload with `max_growth` needs at least four different sizes above 1, the
-  largest at least four times the smallest. With fewer, `bench` exits with `1`
+  largest at least four times the smallest. With fewer, or with no cases, `bench` exits with `1`
   and a suite is `inconclusive`, because the limit can never be checked. The
   message suggests sizes. Declare five, since a limit on time takes five to
   fail.
