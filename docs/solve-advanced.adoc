@@ -154,7 +154,15 @@ which returns `Ok(Proved({ proof_steps }))` when the proof checks out.
 Binary LRAT certification removes the SAT solver (`rocsat`) from the trusted
 computing base. What remains trusted is the front end that turns your Roc code
 into CNF: `SolveDsl`, term elaboration, and bit-blasting (plus the small pure-Roc
-`LratCheck` verifier itself). roc-star validates those front-end layers with
+`LratCheck` verifier itself).
+
+After each `Proved`, `Solve` also evaluates the claim at the ends of its ranges
+and on up to 256 fixed values. A value that breaks the claim means the front
+end built the wrong formula, and the answer is `Err(Disagreement)`. The note
+`solve_values_tried` gives the number of values. A very large claim is
+evaluated on fewer. This is a test of roc-star, not part of the proof.
+
+roc-star validates those front-end layers with
 exhaustive brute-force tests at small bit widths and a Z3 differential
 validation suite (sharing the same `EmitSmt2` dual-rail `QF_BV` translator
 exposed by `Solve.to_smt2`).
@@ -217,6 +225,14 @@ gap = |lo, hi| {
     lo
 }
 ----
+
+When the proof fails and the pair has a seed, the report also runs the compiled
+function on the counterexample and says one of these:
+
+* The function crashes or returns the same value there, so it fails too.
+* The symbolic copy disagrees with the function. Correct the copy: the failed
+  proof says nothing against the function.
+* The function could not be run on that input, and why.
 
 Here is the paired target of `examples/midpoint.roc`, using
 `Solve.prove_and_check_derived`:

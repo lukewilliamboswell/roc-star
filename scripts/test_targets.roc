@@ -582,15 +582,32 @@ solve_verdicts_step! = |verbose, roc, fixture, work| {
 		"[verified] solve skips an addition that overflows:",
 		"[verified] solve every factor of 12:",
 	]
-	notes = ["\"Vacuous\"", "\"Incomplete\"", "solve_claim_folds_to_true", "solve_skipped_crash", "solve_vacuity_unsupported"]
-	suite!("plain.sqlite", ["--only=solve"], proofs, notes)?
-	suite!("certified.sqlite", ["--only=solve", "--certify"], proofs, notes)?
+	# What a failed proof says about the compiled function.
+	replayed = [
+		"[finding] solve function-wrong-proof:",
+		"The compiled function returns the same value on this input, 102, so it breaks the claim too",
+		"[finding] solve function-crashes-proof:",
+		"The compiled function crashes on this input too: Integer addition overflowed",
+		"[finding] solve copy-wrong-proof:",
+		"The symbolic copy in `copy-wrong-proof` disagrees with the compiled function",
+		"[finding] solve copy-crashes-proof:",
+		"The symbolic copy in `copy-crashes-proof` disagrees with the compiled function",
+		"[verified] solve both-right-proof:",
+	]
+	notes = ["\"solve_values_tried\"", "\"solve_copy_differs\"", "\"solve_compiled_fails\"", "\"Vacuous\"", "\"Incomplete\"", "solve_claim_folds_to_true", "solve_skipped_crash", "solve_vacuity_unsupported"]
+	suite!("plain.sqlite", ["--only=solve"], proofs.concat(replayed), notes)?
+	suite!("certified.sqlite", ["--only=solve", "--certify"], proofs.concat(replayed), notes)?
 	# A proof covers what the term evaluates. The compiled function also
 	# crashes on what the term skips, so these must be found every time.
 	suite!(
 		"compiled.sqlite",
 		["--only=fuzz"],
 		[
+			"[verified/caveat] fuzz function-wrong-check:",
+			"[finding] fuzz function-crashes-check:",
+			"[finding] fuzz copy-wrong-check:",
+			"[finding] fuzz copy-crashes-check:",
+			"[verified/caveat] fuzz both-right-check:",
 			"[finding] fuzz gap-check:",
 			"Integer subtraction overflowed",
 			"[verified/caveat] fuzz gap-fixed-check:",

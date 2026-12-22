@@ -140,6 +140,7 @@ pub fn target(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     }
     const said = if (is(summary, status)) "" else plain(a, summary);
     if (errored) {
+        if (said.len == 0 and is(kind, "solve")) if (try solve(a, d, id)) |why| return why;
         if (said.len == 0) return "Did not run to the end, and its worker did not say why";
         if (is(kind, "profile") and std.mem.startsWith(u8, summary, "[roc crashed] ")) return try print(a, "Not profiled: an input crashed with \"{s}\"", .{said});
         return try print(a, "Did not run to the end: {s}", .{said});
@@ -154,7 +155,7 @@ fn solve(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
         \\ (SELECT group_concat(v.name || ' = ' || CASE WHEN v.sort='flag' THEN iif(v.value_u64='0','false','true') ELSE v.value_u64 || iif(v.signed_i64<0,' (' || v.signed_i64 || ' if signed)','') END,', ' ORDER BY v.var_order)
         \\  FROM solve_variables v WHERE v.claim_id=c.claim_id AND v.solution_index=0 AND v.value_u64 IS NOT NULL)
         \\FROM solve_claims c WHERE target_id=?1
-        \\ORDER BY CASE verdict WHEN 'Refuted' THEN 0 WHEN 'Vacuous' THEN 1 WHEN 'GaveUp' THEN 3 WHEN 'Incomplete' THEN 3 ELSE 2 END,claim_id
+        \\ORDER BY CASE verdict WHEN 'Disagreement' THEN -1 WHEN 'InvalidProof' THEN -1 WHEN 'Refuted' THEN 0 WHEN 'Crashes' THEN 0 WHEN 'Vacuous' THEN 1 WHEN 'GaveUp' THEN 3 WHEN 'Incomplete' THEN 3 ELSE 2 END,claim_id
     );
     defer row.finalize();
     try row.bindInt(1, id);
@@ -164,17 +165,42 @@ fn solve(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
         const failed = try copy(a, row, 2);
         const said = try copy(a, row, 3);
         const values = try copy(a, row, 5);
-        if (try claim(a, verdict, name, values, failed, try copy(a, row, 4))) |why| return why;
+        if (try claim(a, verdict, name, values, failed, try copy(a, row, 4))) |why| {
+            if (!is(verdict, "Refuted") and !is(verdict, "Crashes")) return why;
+            return try withCompiled(a, d, id, why);
+        }
         if (said.len > 0) return said;
     }
     return null;
+}
+
+/// A failed proof, with what the compiled function did on the same input.
+fn withCompiled(a: Allocator, d: db.Database, id: i64, why: []const u8) ![]const u8 {
+    const note = try d.prepare("SELECT code,message FROM worker_notes WHERE target_id=?1 AND code IN ('solve_compiled_fails','solve_copy_differs','solve_compiled_untried') ORDER BY note_id DESC LIMIT 1");
+    defer note.finalize();
+    try note.bindInt(1, id);
+    if (try note.step() != .row) return why;
+    return try compiled(a, why, try copy(a, note, 0), try copy(a, note, 1));
+}
+
+/// `why` a proof failed, followed or replaced by what the compiled function did.
+pub fn compiled(a: Allocator, why: []const u8, code: []const u8, message: []const u8) ![]const u8 {
+    if (is(code, "solve_copy_differs")) return message;
+    return try print(a, "{s}. {s}", .{ why, message });
+}
+
+pub fn aboutCompiled(code: []const u8) bool {
+    return is(code, "solve_copy_differs") or is(code, "solve_compiled_fails") or is(code, "solve_compiled_untried");
 }
 
 /// Why a claim with this verdict did not pass, or null when its verdict does
 /// not say. `values` refute it, and are empty when they are shown elsewhere.
 pub fn claim(a: Allocator, verdict: []const u8, name: []const u8, values: []const u8, failed: []const u8, conflicts: []const u8) !?[]const u8 {
     if (is(verdict, "Refuted")) return if (values.len > 0) try print(a, "Claim `{s}` is false for {s}", .{ name, values }) else try print(a, "Claim `{s}` is false", .{name});
+    if (is(verdict, "Crashes")) return if (values.len > 0) try print(a, "Claim `{s}` crashes for {s}", .{ name, values }) else try print(a, "Claim `{s}` crashes", .{name});
     if (is(verdict, "Vacuous")) return try print(a, "Claim `{s}` says nothing, because its assumptions cannot all be true", .{name});
+    if (is(verdict, "Disagreement")) return try print(a, "The answer for claim `{s}` did not hold when the claim was evaluated on real values. This is a fault in roc-star, not in your program", .{name});
+    if (is(verdict, "InvalidProof")) return try print(a, "The proof of claim `{s}` failed an independent check. This is a fault in roc-star, not in your program", .{name});
     if (failed.len > 0) return try print(a, "Claim `{s}` was not checked: {s}", .{ name, plain(a, failed) });
     if (is(verdict, "Incomplete")) return try print(a, "Claim `{s}` was not broken, but its assumptions could not all be checked", .{name});
     if (is(verdict, "GaveUp")) return try print(a, "Claim `{s}` was not decided within its budget of {s} conflicts", .{ name, conflicts });
