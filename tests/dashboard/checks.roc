@@ -27,6 +27,10 @@ refuted = Solve.prove_target({
 	variable_names: ["x"],
 })
 
+## The same claim about a plain byte, for the test the dashboard offers.
+below_200 : U8 -> Bool
+below_200 = |x| x < 200
+
 truncated = Solve.group(
 	"some bytes below 100",
 	[
@@ -245,7 +249,7 @@ linear = Bench.workload({
 
 quadratic = Bench.workload({
 	name: "rescan marks",
-	cases: [256, 512, 1024, 2048, 4096, 8192],
+	cases: [128, 256, 512, 1024, 2048, 4096],
 	setup: marks,
 	run: Engine.rescans,
 	max_growth: Linear,

@@ -21,6 +21,12 @@ DashboardOffers := [].{
 		other => Err(UnknownOutcome("action ${other}"))
 	}
 
+	## How often to run a command before its exit code counts. Timing a workload
+	## on a busy machine can end without a verdict, and timing it again settles
+	## it. Everything else gives the same answer every time.
+	attempts : Command -> U64
+	attempts = |command| if (command.action == "rerun" and Script.starts_with(command.page, "bench_")) 3 else 1
+
 	## A script that runs the text as someone would who pasted it, and ends
 	## with its exit code.
 	script : Command -> { name : Str, source : Str }
@@ -39,10 +45,11 @@ DashboardOffers := [].{
 	arguments : Str, Str -> List(Str)
 	arguments = |shell, path| if (shell == "sh") [path] else ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path]
 
-	## The machines in tests/dashboard/checks.roc that a reader would write in
-	## place of the name a snippet asks for.
-	machines : List((Str, Str))
-	machines = [
+	## The names in tests/dashboard/checks.roc that a reader would write in
+	## place of the one a snippet asks for.
+	names : List((Str, Str))
+	names = [
+		("every byte is below 200", "below_200"),
 		("one worker holds the lock", "safe_lock"),
 		("two workers race", "racing_lock"),
 		("count to six", "counter"),
@@ -52,14 +59,20 @@ DashboardOffers := [].{
 	]
 
 	## The fixture with the snippet pasted at its end.
-	filled : Str, Snippet -> Try(Str, [NoMachineFor(Str), UnknownPlaceholder(Str)])
+	filled : Str, Snippet -> Try(Str, [NoNameFor(Str), UnknownPlaceholder(Str)])
 	filled = |source, snippet| {
-		text = if snippet.text.contains("your_machine") {
-			(_, machine) = DashboardOffers.machines.find_first(|(target, _)| target == snippet.target).map_err(|_| NoMachineFor(snippet.target))?
-			snippet.text.replace_each("your_machine", machine)
-		} else {
-			snippet.text
-		}
+		text = ["your_machine", "your_claim"].fold(
+			Ok(snippet.text),
+			|held, placeholder| {
+				so_far = held?
+				if so_far.contains(placeholder) {
+					(_, name) = DashboardOffers.names.find_first(|(target, _)| target == snippet.target).map_err(|_| NoNameFor(snippet.target))?
+					Ok(so_far.replace_each(placeholder, name))
+				} else {
+					Ok(so_far)
+				}
+			},
+		)?
 		if text.contains("your_") {
 			Err(UnknownPlaceholder(text))
 		} else {
@@ -86,6 +99,9 @@ expect DashboardOffers.expected_exit(offer("sh", "rerun", "error")) == Ok(2)
 ## expected_exit refuses to guess.
 expect DashboardOffers.expected_exit(offer("sh", "replay", "unknown")) == Err(UnknownOutcome("unknown"))
 
+## attempts repeats only the timing of a workload.
+expect DashboardOffers.attempts(offer("sh", "rerun", "finding")) == 1 and DashboardOffers.attempts({ ..offer("sh", "rerun", "finding"), page: "bench_workload \"b\"" }) == 3
+
 ## script leaves the command as it was offered.
 expect DashboardOffers.script(offer("sh", "show", "passed")).source == "x --target='a b'\n"
 
@@ -96,4 +112,4 @@ expect Script.ends_with(DashboardOffers.script(offer("powershell", "show", "pass
 expect DashboardOffers.filled("app", { page: "p", target: "count to six", text: "expect your_machine" }) == Ok("app\nexpect counter\n")
 
 ## filled refuses a name nobody has explained.
-expect DashboardOffers.filled("app", { page: "p", target: "count to six", text: "expect your_claim" }) == Err(UnknownPlaceholder("expect your_claim"))
+expect DashboardOffers.filled("app", { page: "p", target: "count to six", text: "expect your_rule" }) == Err(UnknownPlaceholder("expect your_rule"))

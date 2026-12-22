@@ -67,17 +67,12 @@ main! = |raw_args| {
 	recording = Path.join(work, "recording.sqlite")
 	var $failed = []
 
-	Script.info!("RUN", "every check of the fixture")?
-	recorded = Script.command(Path.to_os_str(executable)).cmd(["suite", OsStr.from_str("--db=${Path.display(recording)}"), "--time=5", "--timeout=60"]).cwd(directory).timeout(minutes(15)).run!()?
-	# One profile stops at the crash it is given, so the suite ends with 2.
-	if recorded.status != Exited(2) {
-		Stdout.write_bytes!(recorded.stdout_bytes.concat(recorded.stderr_bytes))?
-		Stdout.line!("FAIL suite: expected exit code 2, got ${Str.inspect(recorded.status)}")?
+	verifier = build_verifier!(root, work)?
+	facts = record!(directory, executable, recording, verifier, 3)?
+	if !facts.suite {
 		$failed = $failed.append("suite")
 	}
-	Script.require_file!(recording)?
-
-	if !verify_recording!(root, work, recording)? {
+	if !facts.recording {
 		$failed = $failed.append("recording")
 	}
 	if !validate!(directory, executable, recording)? {
@@ -109,7 +104,7 @@ main! = |raw_args| {
 	}
 	match $failed {
 		[] => Script.pass!("The recording, the dashboard and what it offers are right.")
-		stages => Script.fail!("these stages failed: ${Str.join_with(stages, ", ")}. Their output and screenshots are in ${Path.display(work)}.")
+		names => Script.fail!("these stages failed: ${Str.join_with(names, ", ")}. Their output and screenshots are in ${Path.display(work)}.")
 	}
 }
 
@@ -131,15 +126,38 @@ build! = |directory, wait!| {
 	}
 }
 
-## Compile and run the checks on the recording's rows.
-verify_recording! = |root, work, recording| {
-	Script.info!("RUN", "the facts in the recording")?
+## Compile the checks on the recording's rows.
+build_verifier! = |root, work| {
 	verifier = Path.join(work, program_name!("dashboard-artifact")?)
 	target = Project.host_target!()?.spec().zig_target
 	Script.command("zig").cmd(
 		["build-exe", "-target", target, "--dep", "report_db", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c", "-Mroot=tests/native/dashboard_artifact.zig", "-Mreport_db=src/report_db.zig", "-lc", "-femit-bin=${Path.display(verifier)}"].map(OsStr.from_str),
 	).cwd(root).call!()?
-	Ok(Script.exit_code!(Script.command(Path.to_os_str(verifier)).cmd([Path.to_os_str(recording)]))? == 0)
+	Ok(verifier)
+}
+
+## Record the suite and check the rows. The verifier ends with 3 when the
+## machine was too busy to time the workloads, and then the suite runs again.
+record! = |directory, executable, recording, verifier, turns| {
+	Script.info!("RUN", "every check of the fixture")?
+	if Path.is_file!(recording)? {
+		Path.delete!(recording)?
+	}
+	output = Script.command(Path.to_os_str(executable)).cmd(["suite", OsStr.from_str("--db=${Path.display(recording)}"), "--time=5", "--timeout=60"]).cwd(directory).timeout(minutes(15)).run!()?
+	# One profile stops at the crash it is given, so the suite ends with 2.
+	suite = output.status == Exited(2)
+	if !suite {
+		Stdout.write_bytes!(output.stdout_bytes.concat(output.stderr_bytes))?
+		Stdout.line!("FAIL suite: expected exit code 2, got ${Str.inspect(output.status)}")?
+	}
+	Script.require_file!(recording)?
+	Script.info!("RUN", "the facts in the recording")?
+	code = Script.exit_code!(Script.command(Path.to_os_str(verifier)).cmd([Path.to_os_str(recording)]))?
+	if code == 3 and turns > 1 {
+		record!(directory, executable, recording, verifier, turns - 1)
+	} else {
+		Ok({ suite, recording: code == 0 })
+	}
 }
 
 ## The recorded steps of a worker that entered twice must be refused, naming
@@ -182,16 +200,24 @@ run_commands! = |work, commands| {
 			Path.create_all!(empty)?
 			file = Path.join(place, script.name)
 			Path.write_utf8!(file, script.source)?
-			output = Script.command(OsStr.from_str(shell)).cmd(DashboardOffers.arguments(shell, Path.display(file)).map(OsStr.from_str)).cwd(empty).timeout(minutes(5)).run!()?
-			match DashboardOffers.expected_exit(command) {
-				Ok(code) if output.status == Exited(code) => {}
+			invocation = Script.command(OsStr.from_str(shell)).cmd(DashboardOffers.arguments(shell, Path.display(file)).map(OsStr.from_str)).cwd(empty).timeout(minutes(5))
+			wanted_exit = DashboardOffers.expected_exit(command)
+			var $ended = run_once!(invocation)
+			var $left = DashboardOffers.attempts(command) - 1
+			while $left > 0 and wanted_exit.map_ok(|code| $ended.code == Ok(code)) != Ok(Bool.True) {
+				$ended = run_once!(invocation)
+				$left = $left - 1
+			}
+			ended = $ended
+			match wanted_exit {
+				Ok(code) if ended.code == Ok(code) => {}
 				wanted => {
 					$wrong = $wrong + 1
 					expected = match wanted {
 						Ok(code) => "exit code ${code.to_str()}"
 						Err(UnknownOutcome(what)) => "a known outcome, not ${what}"
 					}
-					Stdout.line!("FAIL ${command.page}: ${command.action} in ${shell}: expected ${expected}, got ${Str.inspect(output.status)}\n  ${command.text}\n  ${last_line(output)}")?
+					Stdout.line!("FAIL ${command.page}: ${command.action} in ${shell}: expected ${expected}, got ${ended.about}\n  ${command.text}\n  ${ended.said}")?
 				}
 			}
 		}
@@ -201,6 +227,20 @@ run_commands! = |work, commands| {
 		Stdout.line!("FAIL commands: the dashboard offers none")?
 	}
 	Ok($wrong == 0 and $count > 0)
+}
+
+## How a command ended. One that does not end in time is a failed command, and
+## the rest still run.
+run_once! = |invocation| match invocation.run!() {
+	Ok(output) => {
+		code: match output.status {
+			Exited(number) => Ok(number)
+			Signaled(_) => Err(NoExitCode)
+		},
+		about: Str.inspect(output.status),
+		said: last_line(output),
+	}
+	Err(problem) => { code: Err(NoExitCode), about: Str.inspect(problem), said: "(it did not end by itself)" }
 }
 
 ## The compiler's first complaint, without its explanation.

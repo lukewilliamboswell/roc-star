@@ -355,10 +355,10 @@ async function check_missing_sections(server, targets) {
     const target = targets.find((t) => t.kind === kind);
     [path, section] = [`/api/${route_of[kind]}/${target.target_id}`, key];
     where = `${kind} "${target.name}" without its ${key} section`;
-    await evaluate(`location.hash = "#/suite?token=${server.token}"`);
-    await settle();
-    await evaluate(`location.hash = "#/${route_of[kind]}/${target.target_id}?token=${server.token}"`);
-    await sleep(100);
+    // Load the page anew: the dashboard may keep an answer it already has.
+    await send("Page.navigate", { url: "about:blank" });
+    await send("Page.navigate", { url: `${new URL(server.url).origin}/#/${route_of[kind]}/${target.target_id}?token=${server.token}` });
+    await until("!!document.querySelector('nav')");
     await settle();
     if (!await evaluate(`[...document.querySelectorAll("[role=alert],.status.error,.error")].some((e) => e.checkVisibility() && e.innerText.includes(${JSON.stringify(key)}))`)) fail(where, "missing section", "the page shows no error");
   }
