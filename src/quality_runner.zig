@@ -3264,7 +3264,13 @@ const LogFacts = struct {
     witness: ?[]const u8 = null,
     /// The last lines, when nothing else explains the end.
     tail: []const []const u8 = &.{},
+    /// The platform check that failed, as the platform names it, without the
+    /// values it failed on.
+    check: ?[]const u8 = null,
 };
+
+/// What the host writes before a crash that a check of the platform made.
+pub const failed_check_mark = "[roc-star failed check] ";
 
 /// The failure lines of each example that failed, by name, and of exploration
 /// under "", for the suite's recording.
@@ -3304,6 +3310,7 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     const text = bytes[0..@intCast(got)];
     var messages: std.ArrayList([]const u8) = .empty;
     var witness: ?[]const u8 = null;
+    var check: ?[]const u8 = null;
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw_line| {
@@ -3313,6 +3320,7 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
         if (std.mem.startsWith(u8, line, "artifact_prefix=")) if (std.mem.indexOf(u8, line, "Test unit written to ")) |at| {
             witness = line[at + "Test unit written to ".len ..];
         };
+        if (valueAfter(line, failed_check_mark)) |name| check = name;
         const message = failureLine(line) orelse continue;
         const seen = for (messages.items) |m| {
             if (std.mem.eql(u8, m, message)) break true;
@@ -3320,7 +3328,7 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
         if (!seen and messages.items.len < 6) messages.append(allocator, message) catch {};
     }
     const tail_from = lines.items.len -| 5;
-    return .{ .messages = messages.items, .witness = witness, .tail = lines.items[tail_from..] };
+    return .{ .messages = messages.items, .witness = witness, .tail = lines.items[tail_from..], .check = check };
 }
 
 /// The target's `show` of an input, rendered by a fresh worker with its own
@@ -4083,17 +4091,25 @@ fn emitSuiteShrink(allocator: Allocator, executable: []const u8, report_dir: []c
             const verification_log = try std.fs.path.join(allocator, &.{ report_dir, "minimized-replay.log" });
             const verdict = try runChild(allocator, &.{ executable, "__quality-worker", output, verification_output, "run" }, verification_log, 1000);
             const span: LogSpan = .{ .length = try logSize(verification_log) };
-            const same_kind = commandIs((try classifyFinding(allocator, verification_log, span, verdict)) orelse "", kind);
-            if (same_kind) {
+            const smaller = try ChildEnd.read(allocator, verification_log, span, verdict);
+            const original = try failureOf(allocator, kind, logFacts(allocator, try std.fs.path.join(allocator, &.{ report_dir, "run.log" }), exploration_report.log orelse .{}), null);
+            if (smaller.finding()) |again| if (original.eql(try failureOf(allocator, again, logFacts(allocator, verification_log, span), null))) {
                 var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
                 minimized_hash = preview.emit(allocator, output) catch null;
                 const log = try std.fs.path.join(allocator, &.{ shrink_report, "run.log" });
                 if (readFile(allocator, log, max_json_len)) |contents| {
                     steps = acceptedShrinkSteps(contents, exploration_report.original_input_length.?, bytes.?.len);
                 } else |_| {}
-            }
+            };
         }
     }
+    // The minimizer keeps a smaller input that fails for another reason aside.
+    const other = try std.fmt.allocPrint(allocator, "{s}.other", .{output});
+    if (std.Io.Dir.cwd().access(io(), other, .{})) |_| {
+        var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
+        const sha = preview.emit(allocator, other) catch null;
+        suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "other_failure", .trust_level = "full", .message = "While shrinking this failure, a smaller input failed for what looks like another reason. It is kept as an input of its own.", .details = .{ .input_sha256 = sha } });
+    } else |_| {}
     suite_wire.emit(.fuzz_shrink, .{ .original_sha256 = original_hash, .minimized_sha256 = minimized_hash, .steps = steps, .duration_ms = duration });
 }
 
@@ -4437,6 +4453,13 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     };
     finding.timed_out = engine.timed_out;
     if (!agent.enabled) try printLog(log_path, allocator);
+    if (engine.other) |other| {
+        // A second bug is worth as much as the first one.
+        const path = try std.fmt.allocPrint(allocator, "{s}.other", .{output});
+        try atomicWrite(allocator, path, try readFile(allocator, other.path, max_input_len));
+        finding.other = .{ .path = path, .len = other.len, .failure = other.failure };
+    }
+    finding.failure = engine.failure;
     const kept = smallest orelse {
         finding.exit = 1;
         finding.error_message = "the input did not fail when it was run again, so there is nothing to minimize";
@@ -4469,8 +4492,141 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
             if (replaced) ", which replaced an earlier file" else "",
             agentCommand(allocator, current_target, concat(allocator, &.{ "replay", output }, budgetArguments(allocator))),
         }));
+        if (finding.other) |other| writeFd(2, try std.fmt.allocPrint(allocator, "An even smaller input seems to fail for another reason, so it was not used. It is kept in {s} ({d} bytes).\n  this failure: {s}\n  the other: {s}\n  replay the other: {s}\n", .{
+            other.path,
+            other.len,
+            engine.failure.?.message,
+            other.failure.message,
+            agentCommand(allocator, current_target, concat(allocator, &.{ "replay", other.path }, budgetArguments(allocator))),
+        }));
     }
     return 0;
+}
+
+const OtherFailure = struct { path: []const u8, len: usize, failure: InputFailure };
+
+/// One failure of one input: `message` is for the reader, and two failures
+/// with the same `identity` are taken for the same bug.
+const InputFailure = struct {
+    identity: []const u8,
+    message: []const u8,
+
+    fn eql(self: InputFailure, other: InputFailure) bool {
+        return std.mem.eql(u8, self.identity, other.identity);
+    }
+};
+
+/// A failure is known by its kind, and then by what broke and not by the
+/// values it broke on: the metric over its budget, the trace rule, or the
+/// check of the platform. A crash or `expect` of the program's own says that
+/// only in its message, so there this is a guess (see `withoutValues`), and
+/// whoever acts on it tells the reader both messages.
+fn failureOf(allocator: Allocator, kind: []const u8, facts: LogFacts, trace_rule: ?[]const u8) !InputFailure {
+    const found = try suite_reasons.finding(allocator, kind, facts.messages);
+    const what = if (commandIs(kind, "performance_budget"))
+        found.budget_metric orelse ""
+    else if (commandIs(kind, "trace_violation"))
+        try withoutValues(allocator, trace_rule orelse "")
+    else if (commandIs(kind, "roc_crash") and facts.check != null)
+        facts.check.?
+    else if (commandIs(kind, "roc_crash") or commandIs(kind, "assertion"))
+        try withoutValues(allocator, found.message)
+    else
+        "";
+    return .{
+        .identity = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ kind, what }),
+        .message = if (commandIs(kind, "trace_violation")) trace_rule orelse found.message else found.message,
+    };
+}
+
+/// `text` with each number, quoted string and bracketed value replaced by a
+/// mark, since those are where a message holds values.
+fn withoutValues(allocator: Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var at: usize = 0;
+    while (at < text.len) {
+        const byte = text[at];
+        const signed = byte == '-' and at + 1 < text.len and std.ascii.isDigit(text[at + 1]);
+        if (std.ascii.isDigit(byte) or signed) {
+            at += 1;
+            while (at < text.len) : (at += 1) {
+                const next = text[at];
+                if (std.ascii.isDigit(next) or next == '_') continue;
+                const more = at + 1 < text.len and std.ascii.isDigit(text[at + 1]);
+                if (more and next == '.') continue;
+                break;
+            }
+            try out.append(allocator, '#');
+        } else if (closing(text, at)) |end| {
+            try out.appendSlice(allocator, &.{ byte, text[end] });
+            at = end + 1;
+        } else {
+            try out.append(allocator, byte);
+            at += 1;
+        }
+    }
+    return out.items;
+}
+
+/// Where the quoted string or bracketed value that starts at `at` ends.
+fn closing(text: []const u8, at: usize) ?usize {
+    const pair = std.mem.indexOfScalar(u8, "([{\"", text[at]) orelse return null;
+    if (text[at] == '"') {
+        var i = at + 1;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == '\\') i += 1 else if (text[i] == '"') return i;
+        }
+        return null;
+    }
+    const end = ")]}"[pair];
+    var depth: usize = 0;
+    var i = at;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '"') {
+            i = closing(text, i) orelse i;
+        } else if (text[i] == text[at]) {
+            depth += 1;
+        } else if (text[i] == end) {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+test "the same failure on other values keeps its identity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const crash = "[roc crashed] ";
+    const same = [_][2][]const u8{
+        .{ "index 12 of 7", "index -3 of 1_000.25" },
+        .{ "no key \"a \\\" b\" here", "no key \"\" here" },
+        .{ "bad value { x: [1, 2], y: \"}\" } found", "bad value { x: [] } found" },
+        .{ "Pop([1, (2)]) is wrong", "Pop([]) is wrong" },
+        .{ "a lone \" and [ stay", "a lone \" and [ stay" },
+    };
+    for (same) |pair| {
+        const one = try failureOf(arena, "roc_crash", .{ .messages = &.{try std.mem.concat(arena, u8, &.{ crash, pair[0] })} }, null);
+        const other = try failureOf(arena, "roc_crash", .{ .messages = &.{try std.mem.concat(arena, u8, &.{ crash, pair[1] })} }, null);
+        try std.testing.expectEqualStrings(one.identity, other.identity);
+    }
+    const distinct = [_]InputFailure{
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "BUG ONE"} }, null),
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "BUG TWO"} }, null),
+        try failureOf(arena, "assertion", .{ .messages = &.{"[roc expect failed] BUG ONE"} }, null),
+        try failureOf(arena, "leak", .{ .messages = &.{"[roc-star leak] 3 allocation(s)"} }, null),
+        try failureOf(arena, "performance_budget", .{ .messages = &.{"[roc-star budget exceeded] allocs: measured 9 (x), budget 3 (y)"} }, null),
+        try failureOf(arena, "performance_budget", .{ .messages = &.{"[roc-star budget exceeded] ns: measured 9 (x), budget 3 (y)"} }, null),
+        try failureOf(arena, "trace_violation", .{}, "Trace rule: `a` must not happen"),
+        try failureOf(arena, "trace_violation", .{}, "Trace rule: `b` must not happen"),
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "Violated"}, .check = "walk: rule one" }, null),
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "Violated"}, .check = "walk: rule two" }, null),
+    };
+    for (distinct, 0..) |one, i| for (distinct[i + 1 ..]) |other| try std.testing.expect(!one.eql(other));
+    // The platform's name for a check wins over what the message holds.
+    const after_three = try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "Violated after Up, Up"}, .check = "walk: rule one" }, null);
+    try std.testing.expect(after_three.eql(distinct[8]));
 }
 
 /// Minimization and corpus reduction over libFuzzer's single steps.
@@ -4492,6 +4648,10 @@ const Engine = struct {
     started_ms: u64,
     budget_ms: u64,
     timed_out: bool = false,
+    /// How the input to minimize fails, and the smallest input found that
+    /// fails in another way.
+    failure: ?InputFailure = null,
+    other: ?OtherFailure = null,
 
     fn remaining(self: *const Engine) u64 {
         return self.budget_ms -| (monotonicMilliseconds() - self.started_ms);
@@ -4511,29 +4671,54 @@ const Engine = struct {
         if (std.c.fwrite(text.ptr, 1, text.len, log) != text.len) return error.CannotWriteFile;
     }
 
-    /// Run one input in a process of its own. An engine that ends before it
-    /// names the input says nothing about it.
-    fn fails(self: *Engine, path: []const u8) !bool {
+    /// Run one input in a process of its own, and say how it failed. An engine
+    /// that ends before it names the input says nothing about it.
+    fn fails(self: *Engine, path: []const u8) !?InputFailure {
         const offset = try logSize(self.log_path);
         const result = try self.step(&.{path});
-        if (result.passed()) return false;
+        if (result.passed()) return null;
+        const span: LogSpan = .{ .offset = offset, .length = (try logSize(self.log_path)) - offset };
         const log = try readFile(self.allocator, self.log_path, max_merge_len);
         if (std.mem.indexOf(u8, log[@intCast(@min(offset, log.len))..], "Running: ") == null) return error.EngineDidNotRunTheInput;
-        return true;
+        const end = try ChildEnd.read(self.allocator, self.log_path, span, result);
+        if (end.cause == .stopped) fail("the minimizer was stopped: something outside ended the process that ran an input");
+        const kind = end.kind orelse "unknown";
+        const rule = if (commandIs(kind, "trace_violation")) try self.brokenRule(path) else null;
+        return try failureOf(self.allocator, kind, logFacts(self.allocator, self.log_path, span), rule);
     }
 
-    /// The smallest failing input found, `path` itself if there is no smaller
-    /// one, or null if `path` does not fail. Whatever is returned failed in a
-    /// process of its own.
+    /// The trace rule that this input breaks, which only a supervised worker
+    /// writes down.
+    fn brokenRule(self: *Engine, path: []const u8) !?[]const u8 {
+        const allocator = self.allocator;
+        const result_path = try std.fmt.allocPrint(allocator, "{s}.trace.json", .{self.log_path});
+        defer std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
+        const argv = [_][]const u8{ self.executable, "__quality-worker", path, result_path, "run", "detailed" };
+        if (!(try runChild(allocator, &argv, self.log_path, self.remaining() + self.grace_ms)).passed()) return null;
+        const bytes = readFile(allocator, result_path, max_json_len) catch return null;
+        const wire = std.json.parseFromSliceLeaky(WorkerWire, allocator, bytes, .{ .allocate = .alloc_always }) catch return null;
+        return suite_reasons.brokenTraceRule(allocator, wire.diagnostics);
+    }
+
+    /// The smallest input found that fails as `path` does, `path` itself if
+    /// there is no smaller one, or null if `path` does not fail. Whatever is
+    /// returned failed in a process of its own.
+    ///
+    /// A search step takes any failure, so it can find a smaller input with
+    /// another bug. That one is kept aside in `other`, and the search goes on
+    /// from the same input, with other mutations, until it has slipped
+    /// `max_slips` times with nothing in between.
     fn minimize(self: *Engine, path: []const u8, len: usize, staging: []const u8) !?[]const u8 {
         try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ path, len });
-        if (!try self.fails(path)) {
+        const original = try self.fails(path) orelse {
             try self.note("ERROR: the input {s} did not crash\n", .{path});
             return null;
-        }
+        };
+        self.failure = original;
         var best = path;
         var best_len = len;
         var round: usize = 0;
+        var slips: usize = 0;
         while (true) : (round += 1) {
             const left = self.remaining();
             if (left == 0) {
@@ -4559,15 +4744,26 @@ const Engine = struct {
             if (smaller.len >= best_len) return best;
             // The search ran many inputs in one process, so its find may
             // depend on the ones before it.
-            if (!try self.fails(found)) {
+            const failure = try self.fails(found) orelse {
                 try self.note("CRASH_MIN: {d} bytes failed in the search and not when run again; kept the input of {d} bytes\n", .{ smaller.len, best_len });
                 return best;
+            };
+            if (!failure.eql(original)) {
+                if (self.other == null or smaller.len < self.other.?.len) self.other = .{ .path = found, .len = smaller.len, .failure = failure };
+                slips += 1;
+                try self.note("CRASH_MIN: {d} bytes fail for another reason ({s}); kept the input of {d} bytes\n", .{ smaller.len, failure.message, best_len });
+                if (slips < max_slips) continue;
+                try self.note("CRASH_MIN: only other failures were found {d} times in a row\n", .{slips});
+                return best;
             }
+            slips = 0;
             best = found;
             best_len = smaller.len;
             try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ best, best_len });
         }
     }
+
+    const max_slips = 20;
 
     /// Copy the inputs that add coverage, smallest first, into `output`.
     /// Returns why there is no result, or null.
@@ -4700,6 +4896,9 @@ const FindingRun = struct {
     timed_out: bool = false,
     exit: u8 = 0,
     error_message: ?[]const u8 = null,
+    /// How the input fails, and a smaller input that fails in another way.
+    failure: ?InputFailure = null,
+    other: ?OtherFailure = null,
 };
 
 fn countFiles(path: []const u8) usize {
@@ -4736,14 +4935,17 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
     doc.section("Findings");
     if (minimizing and run.reduced_len != null) {
         doc.raw("### 1. the minimized input still fails\n");
-        // The last failure the minimizer saw is the smallest input's.
-        if (facts.messages.len > 0) {
-            doc.raw("- message: ");
-            doc.block("", facts.messages[facts.messages.len - 1], 1, 1500);
-        } else doc.raw("- message: not in the minimizer's log; the replay below prints it\n");
+        doc.raw("- message: ");
+        doc.block("", if (run.failure) |failure| failure.message else "not in the minimizer's log; the replay below prints it", 1, 1500);
         agentInput(&doc, allocator, "witness", run.output);
         if (run.replaced) doc.raw("- it replaced an earlier file of that name\n");
         doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", run.output }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
+        if (run.other) |other| {
+            doc.raw("### 2. a smaller input fails for another reason\n- message: ");
+            doc.block("", other.failure.message, 1, 1500);
+            agentInput(&doc, allocator, "witness", other.path);
+            doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", other.path }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
+        }
     } else if (run.exit != 0) {
         doc.raw("### 1. no result\n");
         if (run.error_message) |message| {
@@ -4755,7 +4957,7 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
 
     doc.section("Limits");
     if (minimizing and run.reduced_len != null) {
-        doc.raw("- the minimizer keeps any failure, not necessarily the original one: compare the message with the original's\n");
+        doc.raw("- whether two inputs fail for the same reason is a guess where the program's own message says it: numbers, quoted text and bracketed values are not compared\n");
     } else doc.raw("none\n");
 
     doc.section("Next commands");

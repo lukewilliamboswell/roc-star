@@ -28,7 +28,7 @@ import src/SuiteServer
 import src/TargetSuites
 import src/WeaverCli
 
-Operation : [All, Build, Check, Fuzz, Seed, Serve, Test]
+Operation : [All, Build, Check, Fuzz, Seed, Serve, Test, Verdicts]
 
 RawCase : { expected_failure : Bool, name : Str, path : Str, seed_hex : Str, skip_fuzz : Bool, skip_seed : Bool }
 
@@ -83,6 +83,9 @@ main! = |raw_args| {
 				run_quiet!(settings.verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
 				return measure_twice_step!(binary, work)
 			}
+			if cli_options.operation == Verdicts {
+				return verdict_step!(settings.verbose, roc, suite_root, work)
+			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
 			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
 				fixture_root = match cli_options.platform_url {
@@ -99,6 +102,7 @@ main! = |raw_args| {
 					_ = repository_file!(fixture_root, "tests/targets/fixtures/findings/main.roc")?
 					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
 					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
+					verdict_step!(settings.verbose, roc, fixture_root, work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
 				}
 			}
@@ -112,7 +116,7 @@ cli_parser = Cli.assert_valid(
 		{
 			suite_root: Opt.single({ short: "", long: "suite-root", help: "Root containing examples and tests/targets.json. [default: .]", type: "path", parser: CliValues.path, default: Value(Path.utf8(".")) }),
 			max_total_time: Opt.u64({ short: "", long: "max-total-time", help: "Seconds allocated to each fuzz target. [default: 5]", default: Value(5) }),
-			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
+			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, verdicts, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
 			path_prefixes: Opt.str_list({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/; repeat for several. A prefix that no target has is an error." }),
@@ -130,7 +134,7 @@ cli_parser = Cli.assert_valid(
 )
 
 parse_operation : _ -> Try(Operation, [InvalidNumStr, InvalidValue(Str), InvalidUtf8])
-parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, serve, or all")
+parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, serve, verdicts, or all")
 
 operation_from_str = |value|
 	match value {
@@ -141,6 +145,7 @@ operation_from_str = |value|
 		"seed" => Ok(Seed)
 		"serve" => Ok(Serve)
 		"test" => Ok(Test)
+		"verdicts" => Ok(Verdicts)
 		other => Err(UnknownOperation(other))
 	}
 
@@ -278,6 +283,7 @@ stages_for = |operation|
 		Seed => [Build, Seed, Measure, Quality]
 		Fuzz => [Build, Fuzz]
 		Serve => []
+		Verdicts => []
 		All => [Check, Test, Build, Seed, Measure, Quality, Fuzz]
 	}
 
@@ -611,6 +617,67 @@ bench_step! = |verbose, roc, fixture, work| {
 	}
 	Script.pass!("A standalone workload ran without arguments and measured a short sweep.")
 }
+
+## Commands whose verdict or refusal must be exactly right: a run that was not
+## judged is never a pass, and a failure keeps its own name. Each entry says
+## how the command must exit and what it must and must not print.
+verdict_step! = |verbose, roc, root, work| {
+	directory = Path.join(work, "verdicts")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "suite")
+	run_quiet!(verbose, roc, ["build", "--fuzz", Path.to_os_str(repository_file!(root, "tests/targets/fixtures/verdicts.roc")?), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	workload = Path.join(directory, "workload")
+	run_quiet!(verbose, roc, ["build", Path.to_os_str(repository_file!(root, "examples/dedupeContacts/main.roc")?), OsStr.from_str("--output=${Path.display(workload)}")], 0)?
+	Path.write_bytes!(Path.join(directory, "many"), List.repeat('A', 40))?
+	Path.write_bytes!(Path.join(directory, "steps"), List.repeat(0, 40))?
+	Path.write_bytes!(Path.join(directory, "large"), ['M'])?
+	Path.write_bytes!(Path.join(directory, "endless"), ['L'])?
+	suite = Script.sealed_command!(Path.to_os_str(binary), [])?
+	bench = Script.sealed_command!(Path.to_os_str(workload), [])?
+	var $wrong = []
+	for expected in verdict_table {
+		command = if (expected.program == Suite) suite else bench
+		output = command.output!(expected.args.map(OsStr.from_str), directory)?
+		printed = Str.from_utf8_lossy(output.stdout_bytes.concat(output.stderr_bytes))
+		if output.status != Exited(expected.exit) or !expected.says.all(|text| printed.contains(text)) or expected.never.any(|text| printed.contains(text)) {
+			$wrong = $wrong.append("`${Str.join_with(expected.args, " ")}` must exit with ${expected.exit.to_str()} and say ${Str.inspect(expected.says)}, and never ${Str.inspect(expected.never)}\n${tail(output)}")
+		}
+	}
+	# Shrinking keeps the failure it was given, whatever values its message
+	# shows, and the smallest input is known for each target.
+	for (name, length) in [("two-bugs", 8), ("shows-input", 3), ("shows-number", 3), ("borrowed-words", 1), ("walk", 3), ("differential", 4)] {
+		smallest = Path.read_bytes!(Path.join(directory, "${name}.min"))?
+		if smallest.len() != length {
+			$wrong = $wrong.append("the smallest input of ${name} has ${smallest.len().to_str()} bytes, expected ${length.to_str()}")
+		}
+	}
+	for name in ["walk", "differential"] {
+		log = Path.read_utf8!(Path.join(directory, "${name}-report/run.log"))?
+		if !log.contains("[roc-star failed check]") {
+			$wrong = $wrong.append("the platform did not name the check of ${name} that failed")
+		}
+	}
+	if !$wrong.is_empty() {
+		return Err(StepFailed(Str.join_with($wrong, "\n\n")))
+	}
+	Script.pass!("Each command gave the verdict that its run earned.")
+}
+
+Verdict : { program : [Suite, Workload], args : List(Str), exit : I32, says : List(Str), never : List(Str) }
+
+verdict_table : List(Verdict)
+verdict_table = [
+	{ program: Suite, args: ["chekc"], exit: 2, says: ["chekc"], never: [": passed"] },
+	{ program: Workload, args: ["chekc"], exit: 2, says: ["chekc"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--max-growth=alloc-bytes:1.5"], exit: 1, says: ["large: inconclusive"], never: [": passed"] },
+	{ program: Suite, args: ["--target=two-bugs", "minimize", "many", "two-bugs.min", "--time=10"], exit: 0, says: ["this failure: BUG ONE", "the other: BUG TWO"], never: [] },
+	{ program: Suite, args: ["--target=shows-input", "minimize", "many", "shows-input.min", "--time=2"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=shows-number", "minimize", "many", "shows-number.min", "--time=2"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=borrowed-words", "minimize", "many", "borrowed-words.min", "--time=2"], exit: 0, says: ["(1 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--time=2", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--time=2", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=borrowed-words", "replay", "many", "--agent"], exit: 1, says: ["roc_crash"], never: ["performance_budget", "oom", "timeout"] },
+]
 
 ## Verify --policy, ROC_STAR_POLICY, suite worker inheritance, raw passthrough, and invalid policy errors.
 lowering_policy_checks! = |executable, directory| {

@@ -1066,7 +1066,11 @@ Model := [].{
 			fuzz_coverage!(Walk, run.trace.len())
 			match run.verdict {
 				Completed => kept!(run.reached)
-				_ => crash "${Str.inspect(run.verdict)} after ${Str.inspect(run.trace)}"
+				verdict => {
+					# A verdict names its rule, and holds no value of the input.
+					Telemetry.failed_check!(Str.inspect(verdict))
+					crash "${Str.inspect(verdict)} after ${Str.inspect(run.trace)}"
+				}
 			}
 		},
 		show: |bytes| Str.inspect(walk(machine, bytes)),
@@ -1125,7 +1129,11 @@ Model := [].{
 			fuzz_coverage!(Apply, run.trace.len())
 			match run.verdict {
 				Completed => kept!(run.reached)
-				_ => crash "${Str.inspect(run.verdict)} after ${Str.inspect(run.trace)}"
+				verdict => {
+					# A verdict names its rule, and holds no value of the input.
+					Telemetry.failed_check!(Str.inspect(verdict))
+					crash "${Str.inspect(verdict)} after ${Str.inspect(run.trace)}"
+				}
 			}
 		},
 		show: |bytes| Str.inspect(decode(bytes)),
@@ -1599,6 +1607,7 @@ Model := [].{
 							{ key: "after", value: after_text },
 						],
 					)
+					Telemetry.failed_check!("Broken: ${found.rule}")
 					crash "${Str.inspect(report.verdict)} from ${Str.inspect(state)}"
 				}
 				Stuck(found) => {
@@ -1613,6 +1622,7 @@ Model := [].{
 							{ key: "after", value: "" },
 						],
 					)
+					Telemetry.failed_check!("Stuck: ${found.rule}")
 					crash "${Str.inspect(report.verdict)} from ${Str.inspect(state)}"
 				}
 			}
@@ -2408,10 +2418,14 @@ Model := [].{
 					Star.mark!("symbolic and concrete agreed")
 					Fuzz.keep
 				}
-				Disagreed({ trace, discrepancy }) =>
+				Disagreed({ trace, discrepancy }) => {
+					Telemetry.failed_check!(discrepancy_name(discrepancy))
 					crash "Model.cross_check_walk_target: ${Str.inspect(discrepancy)} after ${Str.inspect(trace)}"
-				Disabled({ at, trace }) =>
+				}
+				Disabled({ at, trace }) => {
+					Telemetry.failed_check!("disabled event")
 					crash "Model.cross_check_walk_target: disabled event at ${at.to_str()} after ${Str.inspect(trace)}"
+				}
 			},
 			show: |bytes| Str.inspect(run_cross_check_walk_bytes(concrete, symbolic, bridge, bytes)),
 			paired_target_name: config.paired_target_name,
@@ -2437,10 +2451,14 @@ Model := [].{
 					Star.mark!("symbolic and concrete agreed")
 					Fuzz.keep
 				}
-				Disagreed({ trace, discrepancy }) =>
+				Disagreed({ trace, discrepancy }) => {
+					Telemetry.failed_check!(discrepancy_name(discrepancy))
 					crash "Model.cross_check_apply_target: ${Str.inspect(discrepancy)} after ${Str.inspect(trace)}"
-				Disabled({ at, trace }) =>
+				}
+				Disabled({ at, trace }) => {
+					Telemetry.failed_check!("disabled event")
 					crash "Model.cross_check_apply_target: disabled event at ${at.to_str()} after ${Str.inspect(trace)}"
+				}
 			},
 			show: |bytes| Str.inspect(decode(bytes)),
 			paired_target_name: config.paired_target_name,
@@ -4208,6 +4226,24 @@ fuzz_coverage! = |mode, steps| {
 	}
 	length = U64.min(steps, 16_777_215).to_u32_wrap()
 	Telemetry.emit!(length.shl_wrap(8).bitwise_or(kind), [])
+}
+
+## Which check a discrepancy comes from, without the state and event it was
+## found on.
+discrepancy_name : Model.Discrepancy(state, event) -> Str
+discrepancy_name = |discrepancy| match discrepancy {
+	InitMismatch(_) => "initial state"
+	StateOutsideDomain(_) => "state outside its domain"
+	EventOutsideDomain(_) => "event outside its domain"
+	HelperMismatch({ helper, .. }) => "helper ${Str.inspect(helper)}"
+	InvalidActionIndex(_) => "action index"
+	GuardMismatch(_) => "guard"
+	StepMismatch(_) => "step"
+	AtRestMismatch(_) => "at_rest"
+	RuleMismatch({ kind, rule, .. }) => "rule ${kind} ${rule}"
+	RuleInventoryMismatch({ kind, rule, .. }) => "rule inventory ${kind} ${rule}"
+	SymbolicInvariantViolated({ rule, .. }) => "symbolic invariant ${rule}"
+	SymbolicCrashed({ context, .. }) => "symbolic crash in ${context}"
 }
 
 ## Keep an input that broke no rule, and tell the runner which goals it met.

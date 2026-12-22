@@ -479,6 +479,7 @@ jobs:
           # witnesses in a fixed number of attempts, and reduces a corpus.
           roc scripts/test_targets.roc --operation=seed --target=coverageGuided --target=qualityGoals --target=qualityLifetimes --target=qualitySuite
           roc scripts/test_targets.roc --operation=serve
+          roc scripts/test_targets.roc --operation=verdicts
           # Every command that a recording offers, in Git Bash and PowerShell.
           roc scripts/test_commands.roc
           roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc

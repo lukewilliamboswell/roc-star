@@ -358,7 +358,7 @@ workload- and sampler-specific flags such as `--sizes`, `--max-size`,
 |`--port=N` |TCP port for `serve` or `--serve`.
 |`--no-open` |Print the `http://127.0.0.1:...` URL without launching a browser.
 |`--sentinel` |`suite` only: re-measure the smallest benchmark case at the end of a sweep to check for timing drift.
-|`--shrink-findings` |`suite` on a `--fuzz` build: attempt to minimize captured campaign findings and keep smaller witnesses that reproduce the same finding kind.
+|`--shrink-findings` |`suite` on a `--fuzz` build: attempt to minimize captured campaign findings and keep smaller witnesses that fail for the same reason.
 |`--source-dir=DIR` |Add a root directory for `.roc` source lookup in Bench and Profile views (repeatable).
 |===
 
@@ -371,10 +371,22 @@ for the report format, and
 xref:observations.adoc#allocation-ratchets[Hold allocations under a baseline]
 for `--baseline`, `--profile`, and `--allow-increase`.
 
+`minimize` looks for the smallest input that fails for the same reason as the
+one you give it. Two failures have the same reason when they are of the same
+kind and break the same thing: the same metric over its budget, the same trace
+rule, or the same check of a helper such as `Model.walk_target` or
+`Fuzz.differential_target`. For a `crash` or an `expect` in your own code,
+roc-star compares the messages and ignores numbers, quoted text, and values in
+brackets, so a message may show the input. That comparison is a guess: two bugs
+that crash with the same words look like one, and one bug that crashes with
+different words looks like two. When a smaller input fails for what looks like
+another reason, `minimize` prints both messages and keeps that input beside the
+result as `OUTPUT.other`.
+
 `minimize` and `reduce-corpus` accept `--time`, `--runs`, `--timeout`, and
 `--report-dir`. They default to a 60-second budget and require a positive
 `--time`; unbounded exploration remains available with `run --time=0` or
 `explore --time=0`. A successful `minimize` writes the best witness found,
-including the unchanged original if no smaller input reproduces; a failed
+including the unchanged original if no smaller input reproduces it; a failed
 minimization preserves any existing output file. `reduce-corpus` requires an
 absent or empty output directory that does not overlap the input directory.
