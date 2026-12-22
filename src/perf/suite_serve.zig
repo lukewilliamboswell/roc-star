@@ -53,10 +53,11 @@ const overview = [_]Query{
     .{ .key = "evidence_links", .statement = "SELECT min(link_id) AS link_id,from_target_id,to_target_id,link_kind,min(witness_id) AS witness_id,CASE WHEN count(*)>1 AND max(note) IS NULL THEN count(*)||' shared inputs' ELSE max(note) END AS note FROM evidence_links GROUP BY from_target_id,to_target_id,link_kind ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
     .{ .key = "bench_growth", .statement = "SELECT target_id,metric,class,exponent,points,max_growth_declared,max_growth_over FROM bench_growth_fits WHERE points>=2 AND exponent IS NOT NULL ORDER BY target_id,exponent DESC", .requires_table = "bench_growth_fits" },
-    // Why a declared limit has no verdict, for the row of its target.
+    // Why a declared limit has no verdict, for the row of its target. The fit
+    // calls a time `ns` whichever clock it used: CPU time where the cases have it.
     .{
         .key = "bench_limits",
-        .statement = "SELECT target_id,metric,class,class_low,class_high,points,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason,growth_ruled_out FROM bench_growth_fits WHERE max_growth_declared IS NOT NULL ORDER BY fit_id",
+        .statement = "SELECT target_id,CASE WHEN metric='ns' AND EXISTS(SELECT 1 FROM bench_cases c WHERE c.target_id=bench_growth_fits.target_id AND c.cpu_ns>0) THEN 'cpu_ns' ELSE metric END AS metric,class,class_low,class_high,points,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason,growth_ruled_out FROM bench_growth_fits WHERE max_growth_declared IS NOT NULL ORDER BY fit_id",
         .requires_column = .{ .table = "bench_growth_fits", .name = "growth_ruled_out" },
         .fallback_statement = "SELECT target_id FROM targets WHERE 0",
     },
@@ -1199,6 +1200,7 @@ test "the dashboard gets the numbers of the growth rules, and why a limit is ope
         \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES(1,1,'open','bench_workload','verified');
         \\INSERT INTO bench_growth_fits(target_id,axis_name,slice_at_json,metric,points,class,class_low,class_high,max_growth_declared,max_growth_judged,unsettled_reason,growth_ruled_out)
         \\VALUES(1,'size','null','ns',6,'between linear and n log n','linear','n log n','Linear',0,'why',1.3),(1,'size','null','allocs',6,'constant',NULL,NULL,NULL,0,NULL,NULL);
+        \\INSERT INTO bench_cases(target_id,case_index,label,runs,warmup_runs,wall_ns,cpu_ns,cpu_runs,cpu_wall_ns,start_offset_ms) VALUES(1,0,'64',1,1,1,10,1,1,0);
     );
     var state: State = .{ .path = path, .source = .{ .database_path = path } };
     const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
@@ -1208,8 +1210,9 @@ test "the dashboard gets the numbers of the growth rules, and why a limit is ope
         try std.testing.expectEqual(@as(i64, stats.min_sizes), rules.get("min_sizes").?.integer);
         try std.testing.expectEqual(@as(i64, stats.min_span), rules.get("min_span").?.integer);
         try std.testing.expectEqual(@as(i64, growth_limit.time_sizes), rules.get("time_sizes").?.integer);
-        // Only the fit that is held to the limit is in the list.
+        // Only the fit that is held to the limit is in the list, by its clock.
         if (eql(u8, api, "suite")) {
+            try std.testing.expectEqualStrings("cpu_ns", rowsOf(page, "bench_limits")[0].object.get("metric").?.string);
             const limits = rowsOf(page, "bench_limits");
             try std.testing.expectEqual(@as(usize, 1), limits.len);
             try std.testing.expectEqual(1.3, limits[0].object.get("growth_ruled_out").?.float);
