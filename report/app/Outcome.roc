@@ -784,6 +784,7 @@ Outcome := [].{
 		"InvalidReduction" => { text: "Search shortcut not valid", tone: Bad }
 		"Inconclusive" => { text: "No answer", tone: Caution }
 		"Error" => { text: "Did not finish", tone: Bad }
+		"NotTried" => { text: "Not tried", tone: Caution }
 		"" => { text: "Not run", tone: Caution }
 		_ => { text: "Not recorded", tone: Neutral }
 	}

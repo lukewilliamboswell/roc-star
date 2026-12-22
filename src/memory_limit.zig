@@ -1,60 +1,182 @@
 //! `--memory-limit`: how much memory this process may have used at its peak.
-//! libFuzzer holds a campaign to it, looking once a second. This holds a
-//! worker that runs one input to it, so that a failure of a campaign fails
-//! again on its own, and it looks after an input of a campaign that asked for
-//! much memory, so that the failure is put on the right input.
+//! An input fails only if the memory that it held itself, allocated and not
+//! yet freed, passes the limit. The peak of the process also holds what earlier
+//! inputs left behind and what libFuzzer and roc-star keep. If that takes the
+//! process over the limit, the run ends without a verdict on any input.
+//! libFuzzer's own limit is off, since it blames the input that happens to run.
+//!
+//! The thread that runs the inputs judges each one when it ends. A second
+//! thread looks at an input that never ends, and at the time between inputs.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const native = @import("native.zig");
 
-/// The start of the line that says the limit was passed.
+/// The start of the line that says an input passed the limit.
 pub const mark = "[roc-star memory limit] ";
+/// The start of the line that says the process passed it, and no input did.
+pub const unclear_mark = "[roc-star memory unclear] ";
+
+/// What ends the process once a line has said why. It does not return.
+pub var finish: *const fn () void = &leave;
+
+fn leave() void {
+    std.c._exit(1);
+}
 
 /// In MiB; 0 is no limit.
 var limit_mb: u64 = 0;
+var watching = false;
+/// What was allocated and not freed when the input began, and the most since.
+var held_before: u64 = 0;
+var held_most: u64 = 0;
+/// Odd while an input runs, and `claimed` once one thread has judged.
+var turn: u64 = 0;
+const claimed = std.math.maxInt(u64);
+/// The process has passed the limit.
+var passed: bool = false;
 
-/// Hold the process to `megabytes` when `exceeded` is called.
+/// Hold each input from here on to `megabytes`.
 pub fn set(megabytes: u64) void {
     limit_mb = megabytes;
 }
 
-/// Look every few milliseconds from now on, for an input that never returns
-/// while it asks for more. False if the limit is passed before any input ran,
-/// or if this system cannot say how much memory is in use.
-pub fn watch(megabytes: u64) bool {
-    set(megabytes);
-    if (megabytes == 0) return true;
-    if (exceeded() orelse return false) return false;
-    const thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, poll, .{}) catch return false;
-    thread.detach();
-    return true;
+/// False if the process has passed the limit before any input ran, or if this
+/// system cannot say how much memory it uses.
+pub fn canBeKept() bool {
+    return !(exceeded() orelse true);
 }
 
-fn poll() void {
-    while (true) {
-        if (native.windows) native.Sleep(20) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
-        enforce();
-    }
-}
-
-/// End the process if it has passed the limit.
-pub fn enforce() void {
-    if (!(exceeded() orelse false)) return;
-    say();
-    std.c._exit(1);
-}
-
-pub fn say() void {
-    var buffer: [160]u8 = undefined;
-    const line = std.fmt.bufPrint(&buffer, mark ++ "used {d} MiB, over the limit of {d} MiB\n", .{ (peakBytes() orelse 0) >> 20, limit_mb }) catch return;
-    _ = native.write(2, line.ptr, line.len);
-}
-
-/// Null when this system cannot say.
+/// Whether the process has passed the limit, whoever holds the memory. Null
+/// when this system cannot say.
 pub fn exceeded() ?bool {
     if (limit_mb == 0) return false;
     return (peakBytes() orelse return null) >> 20 > limit_mb;
+}
+
+/// The input starts now, when `held` bytes are allocated and not freed.
+pub fn begin(held: u64) void {
+    if (limit_mb == 0) return;
+    if (!watching) {
+        watching = true;
+        const thread = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, watch, .{}) catch {
+            _ = native.write(2, no_thread.ptr, no_thread.len);
+            std.c._exit(2);
+        };
+        thread.detach();
+    }
+    @atomicStore(u64, &held_before, held, .monotonic);
+    @atomicStore(u64, &held_most, held, .monotonic);
+    _ = @atomicRmw(u64, &turn, .Add, 1, .release);
+}
+const no_thread = "roc-star: cannot start the thread that holds an input to --memory-limit\n";
+
+/// `held` bytes are allocated and not freed now. Called for each allocation.
+pub inline fn grew(held: u64) void {
+    if (held > held_most) @atomicStore(u64, &held_most, held, .monotonic);
+}
+
+/// The input is done. Does not return if a limit was passed.
+pub fn end() void {
+    if (limit_mb == 0) return;
+    const now = @atomicLoad(u64, &turn, .monotonic);
+    // Asking the system takes longer than a small input does. The watcher asks
+    // for those.
+    if (now != claimed and (held_most - held_before >= 1 << 20 or @atomicLoad(bool, &passed, .monotonic))) {
+        const used: Used = .{ .process = peakBytes() orelse 0, .input = held_most - held_before };
+        const verdict = judge(limit_mb, used, true);
+        if (verdict != .within) settle(now, verdict, used);
+    }
+    if (now != claimed and @cmpxchgStrong(u64, &turn, now, now + 1, .acq_rel, .acquire) == null) return;
+    while (true) nap();
+}
+
+const Used = struct { process: u64, input: u64 };
+const Verdict = enum { within, over, unclear };
+
+/// Never `over` for an input that did not hold that much itself. One that still
+/// runs may yet do so, and is judged when it ends, unless the rest of the
+/// process passes the limit without it.
+fn judge(limit: u64, used: Used, ended: bool) Verdict {
+    if (used.process >> 20 <= limit) return .within;
+    if (used.input >> 20 > limit) return .over;
+    return if (ended or (used.process -| used.input) >> 20 > limit) .unclear else .within;
+}
+
+test "an input passes the memory limit only with what it held itself" {
+    const mb = 1 << 20;
+    for ([_]struct { u64, u64, bool, Verdict }{
+        .{ 60, 60, true, .within },
+        // Allocated and never touched: the process did not use it.
+        .{ 40, 90, true, .within },
+        .{ 90, 61, true, .over },
+        .{ 90, 61, false, .over },
+        .{ 90, 60, true, .unclear },
+        .{ 90, 0, true, .unclear },
+        // It may still pass the limit by itself.
+        .{ 90, 40, false, .within },
+        .{ 101, 40, false, .unclear },
+        .{ 90, 0, false, .unclear },
+    }) |case| try std.testing.expectEqual(case[3], judge(60, .{ .process = case[0] * mb, .input = case[1] * mb }, case[2]));
+}
+
+fn watch() void {
+    while (true) : (nap()) {
+        const now = @atomicLoad(u64, &turn, .acquire);
+        if (now == claimed) continue;
+        const process = peakBytes() orelse continue;
+        if (process >> 20 <= limit_mb) continue;
+        @atomicStore(bool, &passed, true, .monotonic);
+        // Between two inputs neither holds anything.
+        const input = if (now % 2 == 1) @atomicLoad(u64, &held_most, .monotonic) -| @atomicLoad(u64, &held_before, .monotonic) else 0;
+        const used: Used = .{ .process = process, .input = input };
+        const verdict = judge(limit_mb, used, false);
+        if (verdict != .within) settle(now, verdict, used);
+    }
+}
+
+/// End the process, unless the input ended or was judged in the meantime.
+fn settle(now: u64, verdict: Verdict, used: Used) void {
+    if (@cmpxchgStrong(u64, &turn, now, claimed, .acq_rel, .acquire) != null) return;
+    var buffer: [160]u8 = undefined;
+    const line = (if (verdict == .over)
+        std.fmt.bufPrint(&buffer, mark ++ "one input held {d} MiB, over the limit of {d} MiB\n", .{ used.input >> 20, limit_mb })
+    else
+        std.fmt.bufPrint(&buffer, unclear_mark ++ "process {d} MiB, input {d} MiB, limit {d} MiB\n", .{ used.process >> 20, used.input >> 20, limit_mb })) catch unreachable;
+    _ = native.write(2, line.ptr, line.len);
+    finish();
+}
+
+fn nap() void {
+    if (native.windows) native.Sleep(20) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+}
+
+/// The figures of a line that says no input is known to have passed the limit.
+pub const Unclear = struct { process_mb: u64, input_mb: u64, limit_mb: u64 };
+
+pub fn readUnclear(line: []const u8) ?Unclear {
+    if (!std.mem.startsWith(u8, line, unclear_mark)) return null;
+    var figures: [3]u64 = undefined;
+    var words = std.mem.tokenizeAny(u8, line[unclear_mark.len..], " ,");
+    for (&figures) |*figure| {
+        _ = words.next();
+        figure.* = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+        _ = words.next();
+    }
+    return .{ .process_mb = figures[0], .input_mb = figures[1], .limit_mb = figures[2] };
+}
+
+pub fn why(allocator: std.mem.Allocator, used: Unclear) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "the process used {d} MiB, over the limit of {d} MiB, but the input that ran held at most {d} MiB of it: memory kept from earlier inputs, or by roc-star itself, is in the rest, so no input is known to be at fault", .{ used.process_mb, used.limit_mb, used.input_mb });
+}
+
+test "the figures of an unclear memory failure are read back" {
+    const used = readUnclear(unclear_mark ++ "process 90 MiB, input 3 MiB, limit 60 MiB").?;
+    try std.testing.expectEqual(Unclear{ .process_mb = 90, .input_mb = 3, .limit_mb = 60 }, used);
+    try std.testing.expectEqual(null, readUnclear(unclear_mark ++ "process 90"));
+    const words = try why(std.testing.allocator, used);
+    defer std.testing.allocator.free(words);
+    try std.testing.expect(std.mem.indexOf(u8, words, "used 90 MiB, over the limit of 60 MiB, but the input that ran held at most 3 MiB") != null);
 }
 
 const MemoryCounters = extern struct {
@@ -111,9 +233,7 @@ test "the peak grows with what the process touches" {
     try std.testing.expect(peakBytes().? >= bytes.len);
     defer set(0);
     set((bytes.len >> 20) + (1 << 20));
-    try std.testing.expectEqual(@as(?bool, false), exceeded());
+    try std.testing.expect(canBeKept());
     set(1);
-    try std.testing.expectEqual(@as(?bool, true), exceeded());
-    set(0);
-    try std.testing.expectEqual(@as(?bool, false), exceeded());
+    try std.testing.expect(!canBeKept());
 }

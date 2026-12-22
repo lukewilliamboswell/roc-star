@@ -34,7 +34,7 @@ The most useful campaign limits are:
 |`--runs=N` |Stop after `N` attempted inputs. |Useful for repeatable CI checks.
 |`--max-input-size=N` |Limit corpus input bytes, including framing, for entropy and encoded values. |Start small and raise only when needed.
 |`--timeout=N` |Treat one input that uses more than `N` seconds of processor time as a failure. |A few seconds for a normally fast target.
-|`--memory-limit=N` |Fail an input that takes the process over this many MiB. |Set from the expected working set.
+|`--memory-limit=N` |Fail an input that holds more than this many MiB, and stop when the process does. |Set from the expected working set.
 |`--dictionary=FILE` |Add important byte tokens to mutations. |Useful for text or binary formats.
 |`--seed=N` |Select the engine's random seed. |Useful for repeating a campaign with the same runner build and configuration.
 |`--print-final-stats` |Print final execution and resource counters. |Useful in CI and smoke tests.
@@ -158,8 +158,9 @@ roc-star treats all of the following as failures or non-passing outcomes:
   `--allow-unreached-goals` is passed).
 
 A run that is cut short is `inconclusive` too, and never a finding: a campaign
-whose time ends while it still reads the saved corpus, or one that another
-program or the system stops. Linux kills a process that uses up the machine's
+whose time ends while it still reads the saved corpus, or one that you, another
+program or the system stops. `Ctrl-C` ends the command with exit status `130`,
+and its report keeps what was checked by then. Linux kills a process that uses up the machine's
 memory in this way. The report keeps the input that was running as a lead;
 `replay` it to see whether it fails on its own. A failure of
 roc-star itself, such as a full disk, has the outcome `infrastructure_error` and
@@ -173,9 +174,11 @@ limit, and at least ten seconds. The outcome is then `inconclusive`, because a
 machine that gives the input no time looks the same. The message says how much
 time passed and how much the input used.
 
-libFuzzer blames the input that runs when it sees that a campaign has passed its
-memory limit. roc-star runs that input once more, on its own: the outcome is a
-finding if the input passes the limit again, and `inconclusive` if not.
+`--memory-limit` limits the memory of the whole process, but an input fails only
+if the memory it holds at one time, allocated and not yet freed, passes the limit
+by itself. The process also keeps memory of earlier inputs, of libFuzzer and of
+roc-star. If the process passes the limit and no input did, the run stops, the
+outcome is `inconclusive`, and the message gives both figures.
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,
@@ -340,7 +343,7 @@ file in `.roc-star/minimized/` unless you name an `OUTPUT`, and `retain` writes 
 |`--format=MODE` |`validate` only: `auto` (default; `*.itf.json` selects `itf`), `sqlite`, or `itf`. Do not mix `.itf.json` and SQLite sources in one invocation.
 |`--crash-probes=MODE` |Crash-contract isolation: `auto` (default; `fork` on POSIX, `reexec` on Windows), `fork`, or `reexec` (also `ROC_STAR_CRASH_PROBE_MODE`); see xref:target-design.adoc#verify-expected-crashes[Verify expected crashes].
 |`--max-crash-probes=N` |Maximum crash probes per input (default `64`, max `256`).
-|`--crash-probe-timeout-ms=MS` |Time from a crash probe until it crashes, in milliseconds (default `2000`, max `600000`).
+|`--crash-probe-timeout-ms=MS` |Processor time that a crash probe may use before it crashes, in milliseconds (default `2000`, max `600000`).
 |`--require-crash-probes` |Exit `2` when passed to `explore` or `run` (crash probes execute only in `check`, `replay`, and `suite`).
 |`--query=SQL` |`validate` only: the same statement on the command line.
 |`--integrity=SQL` |`validate` only: for a database without `trace_integrity`, one `SELECT` that returns one row with the columns `lost` and `ended`, and optionally `records`.

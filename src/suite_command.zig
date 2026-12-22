@@ -16,6 +16,7 @@ const commands = @import("commands.zig");
 const recorded_commands = @import("recorded_commands.zig");
 const verdicts = @import("verdict.zig");
 const reasons = @import("suite_reasons.zig");
+const exit_cause = @import("exit_cause.zig");
 const trace = @import("suite_trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -590,28 +591,28 @@ fn endedByInterrupt(windows: bool, bits: u32, asked: bool) bool {
     return windows and (bits == windows_interrupt or (asked and bits != 0));
 }
 
-/// Whether a signal comes from outside: no program fault raises these.
-fn outsideSignal(signal: std.c.SIG) bool {
-    return switch (signal) {
-        .KILL, .TERM, .INT, .HUP, .QUIT => true,
-        else => false,
-    };
-}
-
 /// Why a mutant member was not judged: some of its mutants were not tried.
 fn mutantStop(rows: []const MutantRow, errored: u64) ?StopCause {
     if (errored > 0 and wasInterrupted()) return .interrupted;
-    return if (untried(rows) > 0) .deadline else null;
+    return if (cutOff(rows) > 0) .deadline else null;
 }
 
 /// `errored` counts the mutants without an outcome, tried or not.
 fn missing(a: Allocator, rows: []const MutantRow, errored: u64) ![]const u8 {
-    const skipped = untried(rows);
+    const skipped = cutOff(rows);
     if (skipped == 0) return std.fmt.allocPrint(a, "{d} errored", .{errored});
     if (skipped == errored) return std.fmt.allocPrint(a, "{d} not run", .{skipped});
     return std.fmt.allocPrint(a, "{d} errored, {d} not run", .{ errored - skipped, skipped });
 }
 
+/// Those that the end of the suite left out.
+fn cutOff(rows: []const MutantRow) u64 {
+    var count: u64 = 0;
+    for (rows) |row| count += @intFromBool(std.mem.eql(u8, row.phase orelse "", "skipped") and std.mem.eql(u8, row.outcome, "Error"));
+    return count;
+}
+
+/// Those that nothing ran, for whatever reason. A score needs all of them.
 fn untried(rows: []const MutantRow) u64 {
     var count: u64 = 0;
     for (rows) |row| count += @intFromBool(std.mem.eql(u8, row.phase orelse "", "skipped"));
@@ -698,11 +699,19 @@ const StreamStats = struct {
     timed_out: bool = false,
     truncated_frame: bool = false,
     diagnostic: ?[]const u8 = null,
+    /// `diagnostic` names a failure of the target's own.
+    named: bool = false,
     duration_ms: u64 = 0,
     record_error: ?[]const u8 = null,
     /// Whether the supervisor saw the worker end, so `status_bits` is its status.
     reaped: bool = false,
     frames: u64 = 0,
+
+    /// What ended the worker. Every kind of member and mutant asks this before
+    /// it takes the end for a failure.
+    fn cause(self: StreamStats) exit_cause.Cause {
+        return exit_cause.cause(exit_cause.Status.of(@bitCast(self.status_bits)), self.named);
+    }
 
     /// Why the supervisor stopped the worker, as a value; `stopped` is the sentence.
     fn stopReason(self: StreamStats) ?[]const u8 {
@@ -936,7 +945,8 @@ fn streamWorker(
         .stopped = stopped,
         .timed_out = timed_out,
         .truncated_frame = pending.items.len != 0,
-        .diagnostic = diagnostic,
+        .diagnostic = if (diagnostic) |said| said.text else null,
+        .named = if (diagnostic) |said| said.named else false,
         .duration_ms = elapsed(start_ns),
         .record_error = record_error,
         .reaped = reaped,
@@ -1266,7 +1276,7 @@ const MutantRow = struct {
     error_message: ?[]const u8 = null,
 };
 
-const MutationOutcome = enum { Killed, KilledByCrash, Survived, BoundedMiss, TimedOut, InvalidReduction, Inconclusive, Error };
+const MutationOutcome = enum { Killed, KilledByCrash, Survived, BoundedMiss, TimedOut, InvalidReduction, Inconclusive, NotTried, Error };
 
 // A breadcrumb shows how far a worker got. Only a Roc failure diagnostic
 // and the matching exit status establish that the worker crashed in Roc.
@@ -1279,6 +1289,8 @@ fn workerOutcome(stats: StreamStats, cap: *const MutantCapture) ?MutationOutcome
     const diagnostic = stats.diagnostic orelse "";
     if (cap.verdict == null and cap.model_verdict == null and cap.fuzz_outcome == null and code == 1 and !std.mem.startsWith(u8, diagnostic, "[roc crashed] out of memory") and
         (std.mem.startsWith(u8, diagnostic, "[roc crashed]") or std.mem.startsWith(u8, diagnostic, "[roc expect failed]"))) return .KilledByCrash;
+    if (cap.verdict == null and std.mem.startsWith(u8, diagnostic, quality.time_limit.mark)) return .TimedOut;
+    if (cap.verdict == null and std.mem.startsWith(u8, diagnostic, quality.time_limit.held_mark)) return .Inconclusive;
     const verdict = cap.verdict orelse return .Error;
     const expected: u8 = verdictExit(verdict) orelse if (verdict == 3) 2 else return .Error;
     if (code != expected) return .Error;
@@ -1317,31 +1329,23 @@ fn fuzzOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
     const result = cap.fuzz_outcome orelse return .Error;
     if (std.mem.eql(u8, result, "passed") and (cap.verdict == 0 or cap.verdict == 5)) return .Survived;
     if (std.mem.eql(u8, result, "inconclusive") and cap.verdict == 1) return .Inconclusive;
-    // No example could kill it, so the other phases decide.
-    if (std.mem.eql(u8, result, "nothing_to_check") and cap.verdict == 6) return .Survived;
+    // It has no example, so the other phases decide.
+    if (std.mem.eql(u8, result, "nothing_to_check") and cap.verdict == 6) return .NotTried;
     if (!std.mem.eql(u8, result, "finding") or cap.verdict != 2) return .Error;
     const kind = cap.fuzz_finding_kind orelse return .Error;
-    if (std.mem.eql(u8, kind, "timeout")) return .TimedOut;
     if (std.mem.eql(u8, kind, "roc_crash")) return .KilledByCrash;
     if (std.mem.eql(u8, kind, "native_crash")) {
         // The fuzz child labels any signal a native crash, including
         // external stops. Only accept a reported fault signal.
         const signal = cap.fuzz_signal orelse return .Error;
-        if (native.windows) {
-            for ([_]u32{ 0xC0000005, 0xC000001D, 0xC0000094, 0xC00000FD, 0xC0000409, 0x80000003 }) |fault| {
-                if (signal == fault) return .KilledByCrash;
-            }
-            for ([_]std.c.SIG{ .ABRT, .SEGV, .ILL, .FPE }) |fault| {
-                if (signal == @backingInt(fault)) return .KilledByCrash;
-            }
-            return .Error;
-        }
-        for ([_]std.c.SIG{ .ABRT, .SEGV, .BUS, .ILL, .FPE, .TRAP }) |fault| {
-            if (signal == @backingInt(fault)) return .KilledByCrash;
-        }
-        return .Error;
+        const raw: u32 = @intCast(signal);
+        // The report of a Windows worker has the whole exit status here.
+        const status: exit_cause.Status = if (native.windows and raw > 255) .{ .exit = raw } else .{ .signal = raw };
+        return if (exit_cause.isFault(status)) .KilledByCrash else .Error;
     }
-    for ([_][]const u8{ "assertion", "trace_violation", "performance_budget", "leak" }) |finding| {
+    // A timeout is processor time of the input's own, so a busy machine cannot
+    // cause it.
+    for ([_][]const u8{ "assertion", "trace_violation", "performance_budget", "leak", "timeout" }) |finding| {
         if (std.mem.eql(u8, kind, finding)) return .Killed;
     }
     // Rejected inputs, invalid observations and missing diagnostics
@@ -1349,8 +1353,17 @@ fn fuzzOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
     return .Error;
 }
 
+/// An input that a search found has not run without the mutant, and may be as
+/// slow there. The examples and the saved inputs have.
+fn exploredOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
+    const outcome = fuzzOutcome(stats, cap);
+    return if (outcome == .Killed and std.mem.eql(u8, cap.fuzz_finding_kind orelse "", "timeout")) .Inconclusive else outcome;
+}
+
+/// The worker holds itself to its processor time (`--time-limit`). The suite
+/// goes by the clock, and only for one that no longer does.
 fn modelDeadline(started: u64, timeout: ?u64, seconds: u64) u64 {
-    return @min(timeout orelse std.math.maxInt(u64), elapsed(started) +| seconds *| 1000);
+    return @min(timeout orelse std.math.maxInt(u64), elapsed(started) +| quality.time_limit.patience(seconds *| 1000) +| 5000);
 }
 
 fn collectMutantSeeds(a: Allocator, io: std.Io, scratch: []const u8, baseline_dir: []const u8, paired_name: []const u8) ![]const []const u8 {
@@ -1459,6 +1472,7 @@ fn runModelMutants(
             selector,
             try std.fmt.allocPrint(a, "--mutant={d}", .{slot}),
             try std.fmt.allocPrint(a, "--health={s}", .{hpath}),
+            try std.fmt.allocPrint(a, "--time-limit={d}", .{seconds_per_mutant *| 1000}),
         };
         const stats = try spawnStreamWorker(a, io, &margv, mlog, started, modelDeadline(started, options.timeout, seconds_per_mutant), true, &cap, MutantCapture.onFrame);
         const outcome = modelOutcome(stats, &cap);
@@ -1503,10 +1517,10 @@ fn runModelMutants(
                 if (first_survivor == null) first_survivor = mname;
             },
             .Inconclusive => {
-                row.error_message = if (std.mem.eql(u8, cap.model_verdict.?, "Vacuous")) cap.model_verdict else cap.model_extent;
+                row.error_message = if (cap.model_verdict) |verdict| (if (std.mem.eql(u8, verdict, "Vacuous")) verdict else cap.model_extent) else stats.diagnostic;
                 inconclusive += 1;
             },
-            .InvalidReduction, .TimedOut, .Error => {
+            .InvalidReduction, .TimedOut, .NotTried, .Error => {
                 row.error_message = stats.stopped orelse stats.diagnostic orelse cap.last_error_note orelse cap.model_verdict orelse "Invalid or missing mutant verdict";
                 errored += 1;
             },
@@ -1603,7 +1617,8 @@ fn runFuzzMutants(
         try std.fmt.allocPrint(a, "--report-dir={s}", .{base_dir}),
     };
     const base_stats = try spawnStreamWorker(a, io, &base_argv, base_log, started, options.timeout, true, &base_cap, MutantCapture.onFrame);
-    const base_ok = fuzzOutcome(base_stats, &base_cap) == .Survived;
+    const base_outcome = fuzzOutcome(base_stats, &base_cap);
+    const base_ok = base_outcome == .Survived or base_outcome == .NotTried;
     const base_status_str = base_cap.fuzz_outcome orelse base_stats.stopped orelse base_stats.diagnostic orelse if (base_ok) "passed" else "failed";
 
     if (!base_ok) {
@@ -1633,6 +1648,7 @@ fn runFuzzMutants(
     var errored: u64 = 0;
     var inconclusive: u64 = 0;
     var first_survivor: ?[]const u8 = null;
+    var not_tried: u64 = 0;
     var needs_fuzz_build_caveat = false;
 
     var slot: u64 = 1;
@@ -1663,7 +1679,8 @@ fn runFuzzMutants(
         };
         const check_stats = try spawnStreamWorker(a, io, &check_argv, check_log, started, options.timeout, true, &cap, MutantCapture.onFrame);
         const check_outcome = fuzzOutcome(check_stats, &cap);
-        if (check_outcome != .Survived and check_outcome != .KilledByCrash and check_outcome != .Killed) {
+        const tried = check_outcome != .NotTried or seeds.len > 0;
+        if (check_outcome != .Survived and check_outcome != .NotTried and check_outcome != .KilledByCrash and check_outcome != .Killed) {
             row.outcome = @tagName(check_outcome);
             row.error_message = check_stats.stopped orelse check_stats.diagnostic orelse cap.fuzz_error_message orelse cap.last_error_note orelse @tagName(check_outcome);
             if (check_outcome == .Inconclusive) inconclusive += 1 else errored += 1;
@@ -1671,7 +1688,7 @@ fn runFuzzMutants(
             try rows.append(a, row);
             continue :mutants;
         }
-        if (check_outcome != .Survived) {
+        if (check_outcome != .Survived and check_outcome != .NotTried) {
             is_killed = true;
             const crash_kill = check_outcome == .KilledByCrash;
             row.outcome = @tagName(check_outcome);
@@ -1772,7 +1789,7 @@ fn runFuzzMutants(
                 };
                 const e_stats = try spawnStreamWorker(a, io, &e_argv, e_log, started, options.timeout, true, &e_cap, MutantCapture.onFrame);
                 row.steps_checked = e_cap.fuzz_attempted;
-                const e_outcome = fuzzOutcome(e_stats, &e_cap);
+                const e_outcome = exploredOutcome(e_stats, &e_cap);
                 if (e_outcome != .Survived and e_outcome != .KilledByCrash and e_outcome != .Killed) {
                     row.outcome = @tagName(e_outcome);
                     row.error_message = e_stats.stopped orelse e_stats.diagnostic orelse e_cap.fuzz_error_message orelse e_cap.last_error_note orelse @tagName(e_outcome);
@@ -1800,9 +1817,16 @@ fn runFuzzMutants(
                     if (first_survivor == null) first_survivor = mname;
                 }
             } else {
-                row.outcome = "Survived";
-                survived += 1;
-                if (first_survivor == null) first_survivor = mname;
+                if (tried) {
+                    row.outcome = "Survived";
+                    survived += 1;
+                    if (first_survivor == null) first_survivor = mname;
+                } else {
+                    row.outcome = @tagName(MutationOutcome.NotTried);
+                    row.phase = "skipped";
+                    row.error_message = "No example, saved input or search tried it";
+                    not_tried += 1;
+                }
                 if (!host.instrumented) needs_fuzz_build_caveat = true;
             }
         }
@@ -1844,7 +1868,9 @@ fn runFuzzMutants(
         .killed_mutants = killed,
         .survived_mutants = survived,
         .crashed_mutants = crashed,
-        .errored_mutants = errored,
+        // As for those that the end of the suite left out: the recorded views
+        // take the rows of the phase `skipped` from it.
+        .errored_mutants = errored + not_tried,
         .mutation_score_pct = score,
         .seconds_per_mutant = seconds_per_mutant,
         .paired_target_name = paired_name,
@@ -1869,6 +1895,10 @@ fn runFuzzMutants(
     }
     if (survived > 0) {
         return .{ .status = .finding, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} survived, first {s})", .{ killed, mutant_count, survived, first_survivor.? }) };
+    }
+    if (not_tried == mutant_count) return .{ .status = .nothing_to_check, .summary = "no example or saved input tried its mutants; add an example, or build with `--fuzz` to search for one" };
+    if (not_tried > 0) {
+        return .{ .status = .inconclusive, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} not tried)", .{ killed, mutant_count, not_tried }) };
     }
     if (inconclusive > 0) {
         return .{ .status = .inconclusive, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} inconclusive)", .{ killed, mutant_count, inconclusive }) };
@@ -1953,8 +1983,8 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     if (stats.stopped) |message| return .{ .status = .@"error", .summary = message, .reason = if (stats.timed_out) .deadline else .interrupted };
 
     const bits: u32 = @bitCast(stats.status_bits);
-    const crashed_or_aborted = signaled(bits) or !exited(bits) or exitStatus(bits) != 0;
-    if (member.kind == .model_explore and !sink.saw_model_runs and crashed_or_aborted) {
+    const cause = stats.cause();
+    if (member.kind == .model_explore and !sink.saw_model_runs and cause == .target) {
         if (model_health_map) |m| {
             if (try synthesizeModelCrash(a, database, &sink.state, member.id, m.health)) |crash_summary| {
                 const crashed = "[roc crashed] ";
@@ -1964,8 +1994,10 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             }
         }
     }
+    const killed = "Something outside stopped the worker before it ended, so its checks are not done";
     if (signaled(bits)) {
-        return .{ .status = .@"error", .summary = stats.diagnostic orelse if (native.windows) try std.fmt.allocPrint(a, "Worker terminated with Windows exception 0x{X:0>8}", .{bits}) else try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}), .reason = .signaled, .stopped_by = if (!native.windows and outsideSignal(std.c.W.TERMSIG(bits))) .signal else null };
+        if (cause == .outside) return .{ .status = .@"error", .summary = killed, .reason = .signaled, .stopped_by = .signal };
+        return .{ .status = .@"error", .summary = stats.diagnostic orelse if (native.windows) try std.fmt.allocPrint(a, "Worker terminated with Windows exception 0x{X:0>8}", .{bits}) else try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}), .reason = .signaled };
     }
     if (stats.truncated_frame) return .{ .status = .@"error", .summary = "Worker ended during a telemetry frame", .reason = .truncated_frame };
     if (!exited(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status", .reason = .no_exit_status };
@@ -1994,14 +2026,17 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     if (code == 0 and member.kind.sendsVerdict()) {
         return .{ .status = .@"error", .summary = "Worker exited with status 0 and sent no verdict", .reason = .no_verdict };
     }
+    if (cause == .outside) return .{ .status = .@"error", .summary = killed, .reason = .exit_code, .stopped_by = .signal };
     return .{ .status = switch (code) {
         0 => .verified,
-        1 => .finding,
+        1 => if (cause == .target) .finding else .@"error",
         else => .@"error",
-    }, .summary = stats.diagnostic, .reason = .exit_code };
+    }, .summary = stats.diagnostic orelse if (code == 0) null else try std.fmt.allocPrint(a, "Worker exited with status {d} and did not say why", .{code}), .reason = .exit_code };
 }
 
-fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?[]const u8 {
+const Diagnostic = struct { text: []const u8, named: bool };
+
+fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?Diagnostic {
     const length = (std.Io.Dir.cwd().statFile(io, path, .{}) catch return null).size;
     var buffer: [16 * 1024]u8 = undefined;
     const offset = length -| buffer.len;
@@ -2019,11 +2054,16 @@ fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?[]co
         fallback = line;
         if (std.mem.startsWith(u8, line, verdicts.worker_mark)) told = line[verdicts.worker_mark.len..];
         if (std.mem.startsWith(u8, line, "roc-star: ")) refusal = line;
-        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "[roc-star leak]", "[roc-star budget exceeded]", "[roc-star trace violation]", "[roc-star crash probe]", "roc-star profile:", "roc-star bench:" }) |prefix| {
+        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "[roc-star leak]", "[roc-star budget exceeded]", "[roc-star trace violation]", "[roc-star crash probe]", quality.time_limit.mark, quality.time_limit.held_mark, "roc-star profile:", "roc-star bench:" }) |prefix| {
             if (std.mem.startsWith(u8, line, prefix)) finding = line;
         }
     }
-    return a.dupe(u8, told orelse finding orelse refusal orelse fallback orelse return null) catch null;
+    const text = a.dupe(u8, told orelse finding orelse refusal orelse fallback orelse return null) catch return null;
+    // A crash probe or a limit that is told of on the way is no end.
+    const named = if (told != null) true else if (finding) |line| for ([_][]const u8{ "[roc-star crash probe]", quality.time_limit.held_mark }) |mark| {
+        if (std.mem.startsWith(u8, line, mark)) break false;
+    } else true else false;
+    return .{ .text = text, .named = named };
 }
 
 fn probeHostCount() u64 {
@@ -4332,14 +4372,16 @@ test "a worker that Ctrl-C or another program ended is not a finding" {
     try std.testing.expect(!endedByInterrupt(true, 0xC0000005, false));
     try std.testing.expect(!endedByInterrupt(false, 1 << 8, true));
     if (!native.windows) {
-        try std.testing.expect(outsideSignal(.KILL) and outsideSignal(.TERM));
-        try std.testing.expect(!outsideSignal(.SEGV) and !outsideSignal(.ABRT));
+        try std.testing.expectEqual(.outside, (StreamStats{ .status_bits = @backingInt(std.c.SIG.KILL) }).cause());
+        try std.testing.expectEqual(.target, (StreamStats{ .status_bits = @backingInt(std.c.SIG.SEGV) }).cause());
     }
 
     // Mutants that the deadline left untried give their member that cause, and
     // one that failed by itself does not.
     try std.testing.expectEqual(StopCause.deadline, mutantStop(&.{.{ .slot = 1, .name = "one", .outcome = "Error", .phase = "skipped" }}, 1).?);
     try std.testing.expect(mutantStop(&.{.{ .slot = 1, .name = "one", .outcome = "Error" }}, 1) == null);
+    const nothing_tried = [_]MutantRow{.{ .slot = 1, .name = "one", .outcome = "NotTried", .phase = "skipped" }};
+    try std.testing.expect(mutantStop(&nothing_tried, 0) == null and untried(&nothing_tried) == 1);
 
     // Without the column, only the words of an earlier release count.
     const old: SchemaCaps = .{};
@@ -4432,7 +4474,9 @@ test "a worker's reason beats its progress lines" {
         try dir.dir.writeFile(std.testing.io, .{ .sub_path = "worker.log", .data = case[0] });
         const file = std.c.fopen(path, "rb") orelse return error.CannotOpen;
         defer _ = std.c.fclose(file);
-        try std.testing.expectEqualStrings(case[1], workerDiagnostic(a, std.testing.io, path, fileno(file)).?);
+        const said = workerDiagnostic(a, std.testing.io, path, fileno(file)).?;
+        try std.testing.expectEqualStrings(case[1], said.text);
+        try std.testing.expectEqual(!std.mem.startsWith(u8, case[1], "roc-star: ") and !std.mem.startsWith(u8, case[1], "bench: "), said.named);
     }
 }
 
@@ -4550,7 +4594,7 @@ test "model mutation worker distinguishes reductions, bounded misses, crashes an
         try testModelFrames(a, &script, 5, "Holds", "Exhausted", 0, "exit 0");
         try testModelFrames(a, &script, 6, "Holds", "Bounded", 4, "exit 0");
         try script.appendSlice(a, "--mutant=7) echo '[roc crashed] boom' >&2; exit 1 ;;\n--mutant=8) kill -KILL $$ ;;\n");
-        try testModelFrames(a, &script, 9, "Violated", "", 2, "exec sleep 5");
+        try script.appendSlice(a, "--mutant=9) if test \"$6\" = --time-limit=1000; then echo '[roc-star time limit] used 1000 ms' >&2; exit 1; fi; exec sleep 5 ;;\n");
         try script.appendSlice(a, "esac\n");
         const fd = std.c.open(exe.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o700));
         try std.testing.expect(fd >= 0);
@@ -4593,10 +4637,10 @@ test "model mutation worker distinguishes reductions, bounded misses, crashes an
     }
     try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (3,3,'fuzz','fuzz_mutants','running')");
     const fuzz = try runFuzzMutants(a, io, exe, scratch, .{ .id = 3, .host_index = 3, .name = "fuzz", .kind = .fuzz_mutants }, &database, .{}, profile.nowNs(), host);
-    try std.testing.expectEqual(Status.@"error", fuzz.status);
+    try std.testing.expectEqual(Status.verified, fuzz.status);
     var check = try database.prepare("SELECT outcome FROM mutant_results WHERE target_id=3 ORDER BY slot");
     defer check.finalize();
-    for ([_][]const u8{ "TimedOut", "Killed" }) |want| {
+    for ([_][]const u8{ "Killed", "Killed" }) |want| {
         try std.testing.expect(try check.step() == .row);
         try std.testing.expectEqualStrings(want, check.column(0).text);
     }
@@ -4628,7 +4672,8 @@ test "a supervised worker's stream is recorded in order and its member graded by
         .{ .name = "two-verdicts", .status = .@"error", .reason = .record_error },
         .{ .name = "no-verdict-exit-0", .status = .@"error", .reason = .no_verdict },
         .{ .name = "finding-verdict-then-exit-0", .status = .@"error", .reason = .verdict_exit_mismatch },
-        .{ .name = "no-verdict-exit-1", .status = .finding, .reason = .exit_code },
+        // It named no failure, so another program may have ended it.
+        .{ .name = "no-verdict-exit-1", .status = .@"error", .reason = .exit_code },
         .{ .name = "truncated", .status = .@"error", .reason = .truncated_frame },
         .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error },
         .{ .name = "too-large", .status = .@"error", .reason = .host_error },
@@ -4736,7 +4781,18 @@ test "mutant classifier requires coherent telemetry and prioritizes infrastructu
     cap.fuzz_finding_kind = "infrastructure_error";
     try std.testing.expectEqual(MutationOutcome.Error, fuzzOutcome(finding, &cap));
     cap.fuzz_finding_kind = "timeout";
-    try std.testing.expectEqual(MutationOutcome.TimedOut, fuzzOutcome(finding, &cap));
+    try std.testing.expectEqual(MutationOutcome.Killed, fuzzOutcome(finding, &cap));
+    // A search may have found an input that is slow without the mutant too.
+    try std.testing.expectEqual(MutationOutcome.Inconclusive, exploredOutcome(finding, &cap));
+    cap.fuzz_finding_kind = "assertion";
+    try std.testing.expectEqual(MutationOutcome.Killed, exploredOutcome(finding, &cap));
+    // The clock of the suite is no evidence, nor is a check without an example.
+    try std.testing.expectEqual(MutationOutcome.TimedOut, fuzzOutcome(.{ .status_bits = exit1, .timed_out = true }, &cap));
+    const silent = MutantCapture{ .a = std.testing.allocator };
+    try std.testing.expectEqual(MutationOutcome.TimedOut, modelOutcome(.{ .status_bits = exit1, .diagnostic = quality.time_limit.mark ++ "used" }, &silent));
+    try std.testing.expectEqual(MutationOutcome.Inconclusive, modelOutcome(.{ .status_bits = exit1, .diagnostic = quality.time_limit.held_mark ++ "after" }, &silent));
+    const none = MutantCapture{ .a = std.testing.allocator, .verdict = 6, .fuzz_outcome = "nothing_to_check" };
+    try std.testing.expectEqual(MutationOutcome.NotTried, fuzzOutcome(.{}, &none));
     for ([_]StreamStats{ .{ .status_bits = exit1, .stopped = "Interrupted", .diagnostic = "[roc crashed] boom" }, .{ .status_bits = exit1, .truncated_frame = true }, .{ .status_bits = exit1, .record_error = "failed" }, .{} }) |stats| {
         try std.testing.expectEqual(MutationOutcome.Error, modelOutcome(stats, &cap));
         try std.testing.expectEqual(MutationOutcome.Error, fuzzOutcome(stats, &cap));

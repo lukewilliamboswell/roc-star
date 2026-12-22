@@ -8,13 +8,13 @@
 //! thread) the migration strands every previously filled freelist behind the
 //! thread's new position, so the process keeps mapping fresh slabs while the
 //! freed memory sits unreachable in other slots. RSS then ratchets up
-//! nondeterministically until libFuzzer's -rss_limit_mb aborts the campaign.
+//! nondeterministically until the memory limit ends the campaign.
 //!
 //! This file keeps the upstream C wrapper logic (adapted from zig's
 //! lib/c/malloc.zig, MIT licensed) but backs it with a single-arena variant of
 //! SmpAllocator: one set of size-class freelists behind a blocking lock, so
 //! freed slots are always found again regardless of scheduling. Fuzz targets
-//! are single-threaded apart from libFuzzer's once-a-second RSS watchdog, so
+//! are single-threaded apart from threads that watch limits, so
 //! the shared lock is uncontended in practice.
 //!
 //! libFuzzer's timeout, interrupt and crash handlers allocate, and their signal
