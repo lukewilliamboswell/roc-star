@@ -130,7 +130,7 @@ Outcome := [].{
 	kind_name : Str -> Str
 	kind_name = |kind| match kind {
 		"solve" => "Proof"
-		"model_explore" => "State machine"
+		"model_explore" => "Model"
 		"model_mutants" => "Model mutants"
 		"fuzz" => "Fuzz"
 		"trace_replay" => "Trace"
@@ -455,9 +455,6 @@ Outcome := [].{
 		"step_sometimes" => "Must be taken at least once"
 		_ => "Not recorded"
 	}
-
-	is_goal : Str -> Bool
-	is_goal = |raw| ["sometimes", "step_sometimes"].contains(raw)
 
 	## `held` counts only after a full search. Recordings before 0.12 wrote it
 	## for a bounded search too, so the extent decides.

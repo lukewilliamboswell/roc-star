@@ -118,9 +118,6 @@ SuiteView := [].{
 		}
 	}
 
-	micro : List(F64) -> Str
-	micro = |ys| SuiteView.micro_styled(ys, "var(--c0)")
-
 	filters = [("", "All"), ("solve", "Proofs"), ("model", "Models"), ("fuzz", "Fuzzing"), ("trace_replay", "Traces"), ("bench", "Benchmarks"), ("profile", "Profiles")]
 
 	target_href : Decode.Row, Str -> Str
