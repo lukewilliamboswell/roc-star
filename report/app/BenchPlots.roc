@@ -3,6 +3,7 @@ import ChartFrame
 import Decode
 import DrawFlame
 import Fmt
+import Outcome
 import Stats
 
 BenchPlots := [].{
@@ -22,6 +23,139 @@ BenchPlots := [].{
 		} else {
 			Err(Missing)
 		}
+	}
+
+	## The host counts an allocation or a byte, so the figure is what happened
+	## and not an estimate. Times and hardware counters are estimates.
+	is_exact : Str -> Bool
+	is_exact = |metric| !["ns", "cpu_ns", "instructions", "cycles", "ipc", "effective_ghz"].contains(metric)
+
+	## How far a figure may be off, `per` being what it is divided by. An exact
+	## count has no such interval: it can only differ between runs.
+	uncertainty : Decode.Row, Str, F64 -> Str
+	uncertainty = |measure, metric, per| {
+		(low, high) = if (BenchPlots.is_exact(metric)) ("min_val", "max_val") else ("ci_low", "ci_high")
+		match (Decode.number(measure, low), Decode.number(measure, high)) {
+			(Ok(lo), Ok(hi)) => {
+				range = "${Fmt.metric_value(lo / per, metric)} to ${Fmt.metric_value(hi / per, metric)}"
+				if !BenchPlots.is_exact(metric) {
+					"95% CI ${range}"
+				} else if hi > lo {
+					"${range} across runs"
+				} else {
+					""
+				}
+			}
+			_ => ""
+		}
+	}
+
+	## A metric's name inside a sentence. "CPU time" keeps its capitals.
+	in_sentence : Str -> Str
+	in_sentence = |metric| {
+		label = Fmt.metric_label(metric)
+		if label.starts_with("CPU") {
+			label
+		} else {
+			Outcome.lower_first(label)
+		}
+	}
+
+	## Which cases a scale leaves out, and why. A case without a value, a true
+	## zero and a case of size zero are three things. `drawn` counts the failed
+	## cases too, since each has a cross.
+	Gaps : { metric : Str, scale : Chart.Scale, noun : (Str, Str), total : U64, drawn : U64, missing : U64, zero : U64, sizeless : U64, all_zero : Bool }
+
+	gaps : Decode.Slice, Str, Chart.Scale, List(Str) -> BenchPlots.Gaps
+	gaps = |data, metric, scale, allowed| {
+		cases = BenchPlots.case_rows(data, metric, allowed)
+		by_size = Set.from_list(cases.map(|c| c.x)).len() == cases.len()
+		start : BenchPlots.Gaps
+		start = { metric, scale, noun: if (by_size) ("size", "sizes") else ("case", "cases"), total: cases.len(), drawn: 0, missing: 0, zero: 0, sizeless: 0, all_zero: False }
+		counted = cases.fold(
+			start,
+			|g, c| {
+				failed = !Decode.text(c.row, "failed_reason").is_empty()
+				cost = Decode.number(c.metric, "median")
+				if !failed and cost.is_err() {
+					{ ..g, missing: g.missing + 1 }
+				} else if BenchPlots.transform(scale, c.x, 1).is_err() {
+					{ ..g, sizeless: g.sizeless + 1 }
+				} else if !failed and BenchPlots.transform(scale, c.x, cost ?? 0).is_err() {
+					{ ..g, zero: g.zero + 1 }
+				} else {
+					{ ..g, drawn: g.drawn + 1 }
+				}
+			},
+		)
+		{ ..counted, all_zero: !cases.is_empty() and cases.all(|c| Decode.text(c.row, "failed_reason").is_empty() and Decode.number(c.metric, "median") == Ok(0)) }
+	}
+
+	## What the scale leaves out, in words. Empty when it leaves out nothing.
+	left_out : BenchPlots.Gaps -> Str
+	left_out = |g| {
+		name = BenchPlots.in_sentence(g.metric)
+		some = |n| if n == g.total {
+			if n == 1 {
+				"The only ${g.noun.0}"
+			} else {
+				"All ${n.to_str()} ${g.noun.1}"
+			}
+		} else {
+			"${n.to_str()} of ${g.total.to_str()} ${g.noun.1}"
+		}
+		if g.total == 0 {
+			return "No case was measured for this view."
+		}
+		Str.join_with(
+			[
+				if g.zero == 0 {
+					""
+				} else {
+					"${some(g.zero)} recorded zero ${name}, and a log scale has no place for zero."
+				},
+				if g.sizeless == 0 {
+					""
+				} else {
+					"${some(g.sizeless)} had a size of zero, which this scale cannot show."
+				},
+				if g.missing == 0 {
+					""
+				} else {
+					"${some(g.missing)} ${if (g.missing == 1) "has" else "have"} no recorded value for ${name}."
+				},
+				if BenchPlots.linear_shows_more(g) {
+					"Use Linear to see the values."
+				} else {
+					""
+				},
+			].drop_if(Str.is_empty),
+			" ",
+		)
+	}
+
+	linear_shows_more : BenchPlots.Gaps -> Bool
+	linear_shows_more = |g| g.zero + g.sizeless > 0
+
+	## How to read the chart. Nothing can be selected in an empty one.
+	guide : BenchPlots.Gaps -> Str
+	guide = |g| {
+		how = if g.drawn == 0 {
+			""
+		} else if g.all_zero {
+			if g.total == 1 {
+				"The only ${g.noun.0} recorded zero ${BenchPlots.in_sentence(g.metric)}."
+			} else {
+				"All ${g.total.to_str()} ${g.noun.1} recorded zero ${BenchPlots.in_sentence(g.metric)}."
+			}
+		} else {
+			match g.scale {
+				NormalizedPerX => "A flat line means the cost grows in proportion to the size."
+				Log10 => "On this scale a power of the size is a straight line, and the dotted lines show common ones."
+				Linear => ""
+			}
+		}
+		Str.join_with([how, if (g.drawn == 0) "" else "Select a point to choose that case."].drop_if(Str.is_empty), " ")
 	}
 
 	## A repeated measurement of a case has the same label, so say which
@@ -202,8 +336,9 @@ BenchPlots := [].{
 		fit = BenchPlots.growth_for(data, metric)
 		at = |x, y| tupled(mode, x, y)
 		placed = cases.keep_if(|c| !at(c.x, 1).is_empty())
-		if placed.is_empty() {
-			return ChartFrame.none("No sized measurements for this view.")
+		left = BenchPlots.gaps(data, metric, mode, allowed)
+		if left.drawn == 0 {
+			return ChartFrame.none(BenchPlots.left_out(left))
 		}
 		values = placed.fold(
 			[],
@@ -312,10 +447,9 @@ BenchPlots := [].{
 		# Room for the range of the growth, but the cases keep half of the height.
 		most = values.fold(0, |top, v| if (v > top) v else top)
 		band_room = band.map(|(_, y)| if (y > most * 2) most * 2 else y)
-		omitted = cases.len() - placed.len()
 		summary = match (line.first(), line.last()) {
 			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${Fmt.compact(x0)} to ${Fmt.unit(y1, unit)} at ${Fmt.compact(x1)}."
-			_ => "${Fmt.plural(placed.len(), "case", "cases")}."
+			_ => "${Fmt.plural(left.drawn, "case", "cases")}."
 		}
 		against = match BenchPlots.verdict(data, fit) {
 			_ if limit_marks.is_empty() => ""
@@ -327,10 +461,10 @@ BenchPlots := [].{
 		{
 			..ChartFrame.blank,
 			about: "${summary}${against}${
-				if omitted > 0 {
-					" ${Fmt.plural(omitted, "case", "cases")} of size zero cannot be shown on this scale."
-				} else {
+				if left.drawn == left.total {
 					""
+				} else {
+					" ${BenchPlots.left_out(left)}"
 				}
 			}",
 			height: 260,
@@ -441,6 +575,8 @@ BenchPlots := [].{
 					# CPU time has one value a round, so its error is all that is known.
 					spreads = if quartiles {
 						spread("p5", "p95", 1.5).concat(spread("q1", "q3", 5))
+					} else if BenchPlots.is_exact(metric) {
+						[]
 					} else {
 						spread("ci_low", "ci_high", 1.5)
 					}
@@ -454,14 +590,13 @@ BenchPlots := [].{
 					} else {
 						("Case", Dot, "var(--c0)")
 					}
-					ci = match (Decode.number(c.metric, "ci_low"), Decode.number(c.metric, "ci_high")) {
-						# The interval is in the unit of the axis.
-						(Ok(lo), Ok(hi)) => if mode == NormalizedPerX and c.x > 0 {
-							"95% CI ${Fmt.metric_value(lo / c.x, metric)} to ${Fmt.metric_value(hi / c.x, metric)} per unit"
-						} else {
-							"95% CI ${Fmt.metric_value(lo, metric)} to ${Fmt.metric_value(hi, metric)}"
-						}
-						_ => ""
+					# The interval is in the unit of the axis.
+					per_unit = mode == NormalizedPerX and c.x > 0
+					within = BenchPlots.uncertainty(c.metric, metric, if (per_unit) c.x else 1)
+					ci = if per_unit and !within.is_empty() {
+						"${within} per unit"
+					} else {
+						within
 					}
 					faults = Decode.uint(c.row, "minor_page_faults")
 					label = Str.join_with(
@@ -573,10 +708,10 @@ BenchPlots := [].{
 				id = Decode.text(c.row, "case_id")
 				p = case_params.get(id) ?? []
 				k = (Decode.text(p, x_name), Decode.text(p, y_name))
-				rate = if c.x > 0 {
-					(Decode.number(c.metric, "median") ?? 0) / c.x
-				} else {
-					0
+				rate = match Decode.number(c.metric, "median") {
+					Ok(_) if c.x <= 0 => Err(NoSize)
+					Ok(whole) => Ok(whole / c.x)
+					Err(_) => Err(NotRecorded)
 				}
 				current = items.get(k) ?? []
 				if !xs.contains(k.0) or !ys.contains(k.1) {
@@ -586,7 +721,7 @@ BenchPlots := [].{
 				}
 			},
 		)
-		fills = cells.to_list().fold([], |values, (_, entries)| values.concat(entries.keep_if(|e| e.rate > 0).map(|e| log(e.rate))))
+		fills = cells.to_list().fold([], |values, (_, entries)| values.concat(entries.map(|e| e.rate ?? 0).keep_if(|rate| rate > 0).map(log)))
 		lo = Stats.min(fills)
 		hi = Stats.max(fills)
 		x_vals = xs.take_first(20)
@@ -595,32 +730,38 @@ BenchPlots := [].{
 			|yv, yi| x_vals.map_with_index(
 				|xv, xi| {
 					options = cells.get((xv, yv)) ?? []
-					entry = options.find_first(|candidate| candidate.id == selected) ?? (options.first() ?? { c: { row: [], metric: [], x: 0, seeds: [] }, rate: 0, id: "" })
+					entry = options.find_first(|candidate| candidate.id == selected) ?? (options.first() ?? { c: { row: [], metric: [], x: 0, seeds: [] }, rate: Err(NotRecorded), id: "" })
+					rate = entry.rate ?? 0
 					failed = Decode.text(entry.c.row, "failed_reason")
-					level = if entry.rate <= 0 {
+					level = if rate <= 0 {
 						4
 					} else if hi > lo {
-						8 + 37 * (log(entry.rate) - lo) / (hi - lo)
+						8 + 37 * (log(rate) - lo) / (hi - lo)
 					} else {
 						25
 					}
 					ended = if (BenchPlots.not_judged(failed)) "not judged" else "failed"
 					value = if !failed.is_empty() {
 						ended
-					} else if entry.rate > 0 {
-						Fmt.unit(entry.rate, Fmt.field_unit(metric))
 					} else {
-						"—"
+						match entry.rate {
+							Ok(known) => Fmt.unit(known, Fmt.field_unit(metric))
+							Err(_) => "—"
+						}
 					}
 					(cx, cy) = (xi.to_f64(), 0 - yi.to_f64())
 					place = { x0: cx - 0.5, x1: cx + 0.5, y0: cy + 0.5, y1: cy - 0.5 }
 					notes = [
 						if entry.id.is_empty() {
 							"not measured"
-						} else if failed.is_empty() {
-							"${Fmt.metric_label(metric)} per unit ${value}"
-						} else {
+						} else if !failed.is_empty() {
 							"${ended}: ${failed}"
+						} else {
+							match entry.rate {
+								Ok(_) => "${Fmt.metric_label(metric)} per unit ${value}"
+								Err(NoSize) => "size zero, so there is no cost per unit"
+								Err(NotRecorded) => "${Fmt.metric_label(metric)} not recorded"
+							}
 						},
 						if Decode.text(entry.c.metric, "bimodal") == "1" {
 							"two cost groups"
@@ -1002,4 +1143,47 @@ expect {
 expect {
 	of = |fields| BenchPlots.verdict([("run_meta", [[("headline_metric", "ns")]])], [("metric", "ns"), ("max_growth_declared", "Linear")].concat(fields))
 	of([("max_growth_judged", "1"), ("max_growth_over", "0")]) == Within("Linear") and of([("max_growth_judged", "1"), ("max_growth_over", "1")]) == Exceeds("Linear") and of([("max_growth_judged", "0"), ("max_growth_over", "0")]) == NotJudged("Linear") and of([]) == NotJudged("Linear")
+}
+
+## A value that is missing, a true zero and a value that the scale cannot
+## show are told apart: in the chart, in its description and in the caption.
+expect {
+	page = |costs| [
+		("cases", costs.map_with_index(|_, i| sized(i.to_str(), (64 * (i + 1)).to_str(), "0", "1"))),
+		("metrics", costs.map_with_index(|n, i| [("case_id", i.to_str()), ("metric", "allocs"), ("median", n), ("ci_low", n), ("ci_high", n), ("min_val", n), ("max_val", n)]).drop_if(|r| Decode.text(r, "median").is_empty())),
+	]
+	at = |costs, scale| {
+		frame = BenchPlots.scaling(page(costs), "allocs", scale, [], "")
+		g = BenchPlots.gaps(page(costs), "allocs", scale, [])
+		{ points: frame.hits.len(), empty: if (frame.marks.is_empty()) frame.empty else "", about: frame.about, labels: Str.join_with(frame.hits.map(|h| h.label), " / "), guide: BenchPlots.guide(g), linear: BenchPlots.linear_shows_more(g) }
+	}
+	zeros = ["0", "0", "0"]
+	on_log = at(zeros, Log10)
+	mixed = at(["0", "4", "8"], Log10)
+	partial = at(["", "4", "8"], Log10)
+	none = at(["", ""], Linear)
+	positive = [Linear, NormalizedPerX, Log10].map(|scale| at(["2", "4", "8"], scale))
+	on_log.points == 0 and on_log.linear and on_log.guide.is_empty()
+		and on_log.empty == "All 3 sizes recorded zero allocation calls, and a log scale has no place for zero. Use Linear to see the values."
+		and [Linear, NormalizedPerX].map(|scale| at(zeros, scale)).all(|r| r.points == 3 and !r.linear and r.guide.starts_with("All 3 sizes recorded zero allocation calls.") and !r.guide.contains("flat line") and !r.labels.contains("CI"))
+		and mixed.points == 2 and mixed.linear and mixed.about.ends_with("1 of 3 sizes recorded zero allocation calls, and a log scale has no place for zero. Use Linear to see the values.")
+		and partial.points == 2 and !partial.linear and partial.about.ends_with("1 of 3 sizes has no recorded value for allocation calls.")
+		and none.points == 0 and none.guide.is_empty() and none.empty == "All 2 sizes have no recorded value for allocation calls."
+		and positive.all(|r| r.points == 3 and !r.linear and !r.labels.contains("CI") and !r.about.contains(" of 3 sizes"))
+}
+
+## An interval belongs to an estimate. An exact count can only differ.
+expect {
+	row = |lo, hi| [("ci_low", lo), ("ci_high", hi), ("min_val", lo), ("max_val", hi)]
+	BenchPlots.uncertainty(row("0", "0"), "allocs", 1).is_empty()
+		and BenchPlots.uncertainty(row("3", "5"), "allocs", 1) == "3 to 5 across runs"
+		and BenchPlots.uncertainty(row("100", "120"), "cpu_ns", 1) == "95% CI 100 ns to 120 ns"
+}
+
+## A cell of the parameter grid shows zero as a value and a gap as a gap.
+expect {
+	params = [("1", "1"), ("2", "2")].fold([], |out, (id, d)| out.concat([[("case_id", id), ("param_name", "size"), ("param_value", id)], [("case_id", id), ("param_name", "density"), ("param_value", d)]]))
+	data = [("params", params), ("cases", [sized("1", "10", "0", "1"), sized("2", "20", "0", "1")]), ("metrics", [cost("1", "0")])]
+	labels = BenchPlots.grid(data, "size", "density", "ns", "").hits.map(|h| h.label)
+	labels.any(|l| l.ends_with("Wall time per unit 0 ns")) and labels.any(|l| l.ends_with("Wall time not recorded")) and labels.any(|l| l.ends_with("not measured"))
 }
