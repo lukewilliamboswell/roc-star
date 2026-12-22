@@ -364,6 +364,7 @@ fn failError(err: anyerror) noreturn {
         const renamed: []const u8 = if (std.mem.startsWith(u8, arg, "--artifact-dir")) " (run, check and accept write their evidence to --report-dir=DIR)" else "";
         fail(std.fmt.bufPrint(&buffer, "unknown option {s}{s}; TARGET --help lists the options", .{ arg, renamed }) catch "unknown option");
     };
+    if (err == error.CannotSizeSharedHealth or err == error.CannotWriteTemporaryFile) fail("cannot write the report: the disk that holds it may be full");
     if (err == error.AllowIncreaseAppliesOnlyToAccept) fail("--allow-increase applies only to accept: check and run never change the baseline");
     fail(@errorName(err));
 }
@@ -752,7 +753,18 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
         };
     } else if (mode == .with_regions) @sizeOf(ExplorationHealth) else @sizeOf(Health);
     const ptr = if (native.windows) native.star_map(fd, size) orelse return error.CannotMapSharedHealth else blk: {
-        if (mode != .attach and std.c.ftruncate(fd, @intCast(size)) != 0) return error.CannotSizeSharedHealth;
+        // A file that is only given a length has no room on the disk yet, and
+        // a write to its mapping would end the process when there is none.
+        if (mode != .attach) {
+            const zeros: [64 * 1024]u8 = @splat(0);
+            var left = size;
+            while (left != 0) {
+                const count = @min(left, zeros.len);
+                if (std.c.fwrite(&zeros, 1, count, file) != count) return error.CannotSizeSharedHealth;
+                left -= count;
+            }
+            if (native.fflush(file) != 0) return error.CannotSizeSharedHealth;
+        }
         const view = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         if (view == std.c.MAP_FAILED) return error.CannotMapSharedHealth;
         break :blk view;
