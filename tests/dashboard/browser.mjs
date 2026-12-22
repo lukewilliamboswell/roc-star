@@ -6,7 +6,8 @@
 // opens a saved report; measurements run on a copy of the recording. OUTPUT_DIR gets
 // `findings.json`, `offered.json` with the commands and snippets the dashboard
 // offers, and `screenshots/` for a person to look at. Nothing compares the
-// pictures. With ONLY=motion it checks only what moves between checks. Exits 1 when a check fails and 2 when the test itself cannot run.
+// pictures. With ONLY=motion it checks only what moves between checks,
+// and with ONLY=panes only what the page of a target says and leads to. Exits 1 when a check fails and 2 when the test itself cannot run.
 import { spawn } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -17,6 +18,7 @@ import { audit_source, cut_off_source, drawn_states_source } from "./audit.mjs";
 import { check_motion, check_overview_motion } from "./motion.mjs";
 import { reader } from "./reader.mjs";
 import { sql_page } from "./sql.mjs";
+import { check_panes } from "./panes.mjs";
 import { check_shell } from "./shell.mjs";
 
 const [executable, recording, output, chrome] = process.argv.slice(2);
@@ -519,11 +521,16 @@ try {
   const targets = await server.sql("SELECT * FROM targets ORDER BY seq_order");
   if (targets.length === 0) throw new Error("the recording has no targets");
   const tools = { server, targets, page, look, until, settle, requests, fail, route_of, at: (name) => { where = name; } };
+  if (process.env.ONLY === "panes") {
+    await check_panes({ server, targets, page, look, until, settle, fail, views, at: tools.at });
+    throw "stop";
+  }
   const { moves, preloaded } = await check_motion(tools);
   console.log(`Paged through every check: ${moves} moves, ${preloaded} without a request for the check.`);
   await check_overview_motion(tools);
   await read.check_focus(server, targets);
   await check_shell({ server, targets, page, look, until, settle, fail, route_of, views, at: tools.at });
+  await check_panes({ server, targets, page, look, until, settle, fail, views, at: tools.at });
   console.log(`Read the charts of ${await read.check_chart_keys(server, targets)} kinds of check with the keyboard, and jumped to ${await read.check_line_jumps(server, targets)} source lines.`);
   await read.check_stopped_run({ executable: resolve(executable), output: resolve(output), serve });
   const queries = sql_page({ page, until, settle, fail, at: tools.at, look, wide: views[0] });
