@@ -14,6 +14,13 @@ Outcome := [].{
 	Words : { text : Str, tone : Outcome.Tone }
 	Group : [Attention, Running, Limited, Passed, Unrecorded]
 
+	## How much a limit matters, the most first. `Scope` is what a check of its
+	## kind never covers, and does not weaken the result.
+	Weight : [MayBeWrong, Distorted, Incomplete, Scope]
+
+	## `text` is an entry of a list. `says` is the same as a sentence of its own.
+	Limit : { weight : Outcome.Weight, text : Str, says : Str }
+
 	## `extent` says how much was covered. For a model it is the recorded
 	## extent. For a proof it is "Proved", "ProvedUnchecked", "ListCut" or
 	## "Answered", and for a fuzz check "ExamplesOnly" or "", as returned by
@@ -56,9 +63,9 @@ Outcome := [].{
 				} else if r.extent == "NoneKept" {
 					say("Examples only", Caution, "The declared examples passed. Every random input was rejected, so none was checked")
 				} else if Outcome.measures(r.kind) {
-					say("Measured with limits", Caution, "The measurements were recorded, with limits that affect how far to trust them")
+					say("Measured with limits", Caution, "The measurements were recorded, with a limit that the recording does not name")
 				} else {
-					say("Checked with limits", Caution, "No failure was found, but the check has limits")
+					say("Checked with limits", Caution, "No failure was found, but the check has a limit that the recording does not name")
 				}
 				"full" => Outcome.complete(r.kind, r.extent, say)
 				_ => Outcome.unrecorded
@@ -171,13 +178,31 @@ Outcome := [].{
 
 	## The reading for one row of `targets`, on the overview or its own page.
 	target : Decode.Slice, Decode.Row -> Outcome.Reading
-	target = |data, row| Outcome.of({
-		kind: Outcome.kind_of(data, row),
-		status: Decode.text(row, "status"),
-		trust: Decode.text(row, "trust_level"),
-		extent: Outcome.extent_of(data, row),
-		reason: Outcome.reason_of(data, row),
-	})
+	target = |data, row| {
+		status = Decode.text(row, "status")
+		recorded = Decode.text(row, "trust_level")
+		passed = ["verified", "improved"].contains(status)
+		weakened = passed and recorded == "full" and Outcome.limits(data, row).any(|l| Outcome.changes_result(l.weight))
+		trust = if weakened {
+			"caveat"
+		} else {
+			recorded
+		}
+		extent = Outcome.extent_of(data, row)
+		reason = Outcome.reason_of(data, row)
+		Outcome.of({
+			kind: Outcome.kind_of(data, row),
+			status,
+			trust,
+			extent,
+			# These two extents have a sentence that already names the limit.
+			reason: if reason.is_empty() and passed and ["caveat", "degraded"].contains(trust) and !["ExamplesOnly", "NoneKept"].contains(extent) {
+				Outcome.leading_limit(data, row)
+			} else {
+				reason
+			},
+		})
+	}
 
 	extent_of : Decode.Slice, Decode.Row -> Str
 	extent_of = |data, row| {
@@ -777,26 +802,122 @@ Outcome := [].{
 	}
 
 	## Whether a note weakens the result. The others belong under Details.
+	## Work that a measurement skipped is recorded as information.
 	is_gap : Decode.Row -> Bool
-	is_gap = |note| !["", "info"].contains(Decode.text(note, "severity")) and Decode.text(note, "code") != "solve_redundant_given"
+	is_gap = |note| {
+		message = Decode.text(note, "message")
+		noted = !["", "info"].contains(Decode.text(note, "severity")) and Decode.text(note, "code") != "solve_redundant_given"
+		noted or (Decode.text(note, "code") == "worker_note" and ["skipped: ", "failed: "].any(|start| message.starts_with(start)))
+	}
 
-	## Notes about the whole run, such as missing hardware counters.
-	run_gaps : Decode.Slice -> List(Str)
-	run_gaps = |data| Decode.rows(data, "notes").keep_if(|n| Decode.text(n, "target_id").is_empty() and Outcome.is_gap(n)).map(|n| Outcome.stop(Decode.text(n, "message")))
+	changes_result : Outcome.Weight -> Bool
+	changes_result = |weight| weight == MayBeWrong or weight == Distorted
 
-	## What this recording did not check, one sentence each. The overview and
-	## the check page show the same list.
-	unchecked : Decode.Slice, Decode.Row -> List(Str)
-	unchecked = |data, row| {
-		id = Decode.text(row, "target_id")
-		a = Decode.assurance_for(data, id)
-		status = Decode.text(row, "status")
-		when_ = |yes, text| if yes {
-			[text]
+	sentence_limit : Outcome.Weight, Str -> Outcome.Limit
+	sentence_limit = |weight, text| { weight, text, says: text }
+
+	note_limit : Decode.Row -> Outcome.Limit
+	note_limit = |note| {
+		text = Outcome.stop(Decode.text(note, "message").replace_first("skipped: ", "").replace_first("failed: ", ""))
+		can_be_wrong = ["probabilistic_state_dedup", "symmetry_assumed", "custom_key_new_states_verify", "por_active", "solve_conditional_bridge", "solve_certify_budget_exceeded", "solve_disabled_by_truth_false", "solve_vacuity_unsupported", "solve_vacuity_check_capped", "saved_example_drift", "max_growth_not_judged"]
+		weight = if Decode.text(note, "severity") == "error" or can_be_wrong.contains(Decode.text(note, "code")) {
+			MayBeWrong
+		} else {
+			Incomplete
+		}
+		Outcome.sentence_limit(weight, text)
+	}
+
+	## What limits every measurement of the run. A recording from an older
+	## roc-star holds the build in `run_meta` only, and notes it as information.
+	run_limits : Decode.Slice -> List(Outcome.Limit)
+	run_limits = |data| {
+		instrumented = if Decode.text(Decode.first(data, "run_meta"), "instrumented") == "1" {
+			[Outcome.sentence_limit(Distorted, "Fuzzing instrumentation was on, so times and CPU figures are higher than normal.")]
 		} else {
 			[]
 		}
+		debug_host = if Decode.text(Decode.first(data, "host"), "build").ends_with("+Debug") {
+			[Outcome.sentence_limit(Distorted, "roc-star itself was a debug build, so times are higher than normal.")]
+		} else {
+			[]
+		}
+		# Which clock was used does not weaken what it measured.
+		notes = Decode.rows(data, "notes").keep_if(|n| Decode.text(n, "target_id").is_empty() and Outcome.is_gap(n)).map(|n| { ..Outcome.note_limit(n), weight: Scope })
+		instrumented.concat(debug_host).concat(notes)
+	}
+
+	## What the machine did while this measurement ran.
+	machine_limits : Decode.Row -> List(Outcome.Limit)
+	machine_limits = |row| {
+		validity = Decode.object_text(Decode.text(row, "validity_json"))
+		busy = if ["1", "true"].contains(Decode.text(validity, "machine_busy")) {
+			[Outcome.sentence_limit(Distorted, "Other programs used the processor during the measurement, so times are less certain.")]
+		} else {
+			[]
+		}
+		drift = (Decode.number(validity, "sentinel_drift") ?? 0).abs()
+		if drift > 0.05 {
+			busy.append(Outcome.sentence_limit(Distorted, "The smallest case differed by ${Fmt.fixed(drift * 100, 0)}% when it ran again at the end, so times at different sizes are hard to compare."))
+		} else {
+			busy
+		}
+	}
+
+	## Every limit of one check, the most important first.
+	limits : Decode.Slice, Decode.Row -> List(Outcome.Limit)
+	limits = |data, row| {
+		measured = if Outcome.measures(Decode.text(row, "kind")) {
+			Outcome.run_limits(data).concat(Outcome.machine_limits(row))
+		} else {
+			[]
+		}
+		Outcome.by_weight(measured.concat(Outcome.own_limits(data, row)))
+	}
+
+	by_weight : List(Outcome.Limit) -> List(Outcome.Limit)
+	by_weight = |all| [MayBeWrong, Distorted, Incomplete, Scope].map(|weight| all.keep_if(|l| l.weight == weight)).join()
+
+	## The limit to name beside a result that is not complete.
+	leading_limit : Decode.Slice, Decode.Row -> Str
+	leading_limit = |data, row| match Outcome.limits(data, row).find_first(|l| l.weight != Scope) {
+		Ok(found) => found.says
+		Err(_) => {
+			id = Decode.text(row, "target_id")
+			Decode.text(Decode.rows(data, "notes").find_first(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == "solve_redundant_given") ?? [], "message")
+		}
+	}
+
+	## A failure keeps its own reason. This is the limit that could change it.
+	limit_beside_failure : Decode.Slice, Decode.Row -> Str
+	limit_beside_failure = |data, row| if Decode.text(row, "status") == "finding" {
+		Outcome.limits(data, row).find_first(|l| Outcome.changes_result(l.weight)).map_ok(|l| l.says) ?? ""
+	} else {
+		""
+	}
+
+	## What this recording did not check, one sentence each, without the limits
+	## of the whole run.
+	unchecked : Decode.Slice, Decode.Row -> List(Str)
+	unchecked = |data, row| Outcome.by_weight(Outcome.own_limits(data, row)).map(|l| l.text)
+
+	own_limits : Decode.Slice, Decode.Row -> List(Outcome.Limit)
+	own_limits = |data, row| {
+		id = Decode.text(row, "target_id")
+		a = Decode.assurance_for(data, id)
+		status = Decode.text(row, "status")
+		weigh = |yes, weight, text, says| if yes {
+			[{ weight, text, says }]
+		} else {
+			[]
+		}
+		# An entry that names what is missing.
+		when_ = |yes, text| weigh(yes, Incomplete, text, "Not checked: ${Outcome.lower_first(text)}")
+		# An entry that is a sentence.
+		noted = |yes, text| weigh(yes, Incomplete, text, text)
+		beyond = |yes, text| weigh(yes, Scope, text, text)
 		count = |key| Decode.uint(a, key)
+		fingerprints = Decode.text(a, "dedup_mode") == "Fingerprint128"
 		own = match Outcome.kind_of(data, row) {
 			"model_explore" => {
 				run = Decode.first(data, "run")
@@ -834,15 +955,14 @@ Outcome := [].{
 							}
 						}.",
 					),
-					when_(
-						Outcome.extent_of(data, row) == "Conditional",
-						if Decode.text(a, "dedup_mode") == "Fingerprint128" {
-							"Whether two different states shared a 128-bit fingerprint. If they did, one was skipped."
-						} else {
-							"The assumption the search used to skip states."
-						},
-					),
-					when_(["finding", "error"].contains(status) and Decode.text(run, "extent") != "Exhausted" and !run.is_empty(), "States beyond the failure. The search stopped when it found one."),
+					if Outcome.extent_of(data, row) != "Conditional" {
+						[]
+					} else if fingerprints {
+						weigh(True, MayBeWrong, "Whether two different states shared a 128-bit fingerprint. If they did, one was skipped.", "Two different states may have shared a 128-bit fingerprint. If they did, one was skipped.")
+					} else {
+						weigh(True, MayBeWrong, "The assumption the search used to skip states.", "The search used an assumption to skip states, and it was not checked.")
+					},
+					beyond(["finding", "error"].contains(status) and Decode.text(run, "extent") != "Exhausted" and !run.is_empty(), "States beyond the failure. The search stopped when it found one."),
 					when_(
 						!missed.is_empty(),
 						"${Str.join_with(missed.take_first(6), ", ")}${
@@ -860,7 +980,7 @@ Outcome := [].{
 						}.",
 					),
 					when_(Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == "symbolic_goals_unchecked") or (goals > 0 and Decode.text(a, "evidence_summary").contains("goals unchecked")), "The model's goals. A proof checks them only when `check_goals` asks for it."),
-					when_(count("dead_events") > 0, "${Fmt.plural(count("dead_events"), "event was", "events were")} never possible, so what they do was not checked."),
+					noted(count("dead_events") > 0, "${Fmt.plural(count("dead_events"), "event was", "events were")} never possible, so what they do was not checked."),
 				].join()
 			}
 			"solve" => [
@@ -871,7 +991,7 @@ Outcome := [].{
 				when_(count("necessity_skipped_claims") > 0, "Whether every condition of ${Fmt.plural(count("necessity_skipped_claims"), "claim", "claims")} is needed."),
 				when_(Decode.rows(data, "claims").any(|c| ["GaveUp"].contains(Decode.text(c, "verdict"))), "${Fmt.plural(Decode.rows(data, "claims").keep_if(|c| Decode.text(c, "verdict") == "GaveUp").len(), "claim", "claims")} the solver gave up on at its work limit."),
 				when_(count("certifiable_claims") > count("certified_claims"), "${Fmt.plural(count("certifiable_claims").max(count("certified_claims")) - count("certified_claims"), "proof", "proofs")} by the independent proof checker."),
-				["Inputs outside the declared ranges."],
+				beyond(True, "Inputs outside the declared ranges."),
 			].join()
 			"fuzz" => {
 				tried = count("fuzz_attempted")
@@ -885,7 +1005,7 @@ Outcome := [].{
 							"Random inputs. Only the declared examples ran."
 						},
 					),
-					when_(tried > 0, "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}."),
+					beyond(tried > 0, "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}."),
 					when_(
 						!goals.is_empty(),
 						"${Str.join_with(goals.take_first(6), ", ")}: no passing input reached ${
@@ -908,14 +1028,49 @@ Outcome := [].{
 			_ => []
 		}
 		# A caveat note says what weakens the result, in roc-star's own words.
+		# Leave out one that an entry above already says.
+		said = |raw| match raw {
+			"empty_mutant_inventory" => count("total_mutants") == 0 and !a.is_empty()
+			"probabilistic_state_dedup" => fingerprints and Outcome.extent_of(data, row) == "Conditional"
+			"symbolic_goals_unchecked" | "model_crash_recovered" | "walk_crash_recovered" => True
+			_ => False
+		}
 		notes = Decode.rows(data, "notes")
-			.keep_if(|n| Decode.text(n, "target_id") == id and Outcome.is_gap(n) and !["empty_mutant_inventory", "probabilistic_state_dedup", "symbolic_goals_unchecked", "model_crash_recovered", "walk_crash_recovered"].contains(Decode.text(n, "code")))
-			.map(|n| Outcome.stop(Decode.text(n, "message")))
-		listed = own.concat(notes.keep_if(|n| !n.is_empty()))
+			.keep_if(|n| Decode.text(n, "target_id") == id and Outcome.is_gap(n) and !said(Decode.text(n, "code")))
+			.map(Outcome.note_limit)
+		listed = own.concat(notes.keep_if(|l| !l.text.is_empty()))
 		if status == "error" and listed.is_empty() {
-			["Whatever this check had left to do when it stopped."]
+			weigh(True, Incomplete, "Whatever this check had left to do when it stopped.", "")
 		} else {
-			listed
+			listed.concat(Outcome.unnamed_limit(data, row, listed))
+		}
+	}
+
+	## A recording can mark a check as limited and hold no reason. The page must
+	## then say so, and never that nothing was left out.
+	unnamed_limit : Decode.Slice, Decode.Row, List(Outcome.Limit) -> List(Outcome.Limit)
+	unnamed_limit = |data, row, listed| {
+		id = Decode.text(row, "target_id")
+		marked = ["caveat", "degraded"].contains(Decode.text(row, "trust_level")) and ["verified", "improved", "finding"].contains(Decode.text(row, "status"))
+		run = if Outcome.measures(Decode.text(row, "kind")) {
+			Outcome.run_limits(data).concat(Outcome.machine_limits(row))
+		} else {
+			[]
+		}
+		named = run.concat(listed).any(|l| l.weight != Scope) or Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == "solve_redundant_given")
+		if marked and !named {
+			[Outcome.sentence_limit(Incomplete, "The recording marks this check as limited, but does not say why.")]
+		} else {
+			[]
+		}
+	}
+
+	lower_first : Str -> Str
+	lower_first = |text| {
+		bytes = text.to_utf8()
+		match bytes.first() {
+			Ok(b) if b >= 'A' and b <= 'Z' => Str.from_utf8_lossy(bytes.drop_first(1).prepend(b + 32))
+			_ => text
 		}
 	}
 }
@@ -1036,3 +1191,64 @@ expect {
 	recorded = Outcome.target([("growth", [growth])], row.append(("failure_reason", "Wall time grows as n^2, above Constant")))
 	reading.sentence == "Wall time grows faster than its declared limit of Constant. Measured growth: quadratic." and !Outcome.target([], row).sentence.contains("measuring") and recorded.sentence == "Wall time grows as n^2, above Constant."
 }
+
+## A page must not deny a limit that the recording holds: tests/dashboard/checks.roc
+## target 24. The build is in `run_meta`, and the only note about it is information.
+expect {
+	row = [("target_id", "24"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "caveat")]
+	data = [
+		("run_meta", [[("instrumented", "1")]]),
+		(
+			"notes",
+			[
+				[("note_id", "1"), ("target_id", ""), ("severity", "caveat"), ("code", "no_pmu"), ("message", "Hardware counters were unavailable.")],
+				[("note_id", "2"), ("target_id", "24"), ("severity", "info"), ("code", "worker_note"), ("message", "build: instrumented (--fuzz): every number here is distorted")],
+				[("note_id", "3"), ("target_id", "24"), ("severity", "caveat"), ("code", "stacks_incomplete"), ("message", "Only 58% of the CPU samples have a stack.")],
+			],
+		),
+	]
+	instrumented = "Fuzzing instrumentation was on, so times and CPU figures are higher than normal."
+	failed = [("target_id", "24"), ("kind", "bench_workload"), ("status", "finding"), ("trust_level", "caveat"), ("failure_reason", "too slow")]
+	Outcome.target(data, row).sentence == instrumented
+		and Outcome.limits(data, row).map(|l| l.text) == [instrumented, "Only 58% of the CPU samples have a stack.", "Hardware counters were unavailable."]
+		and Outcome.limit_beside_failure(data, failed) == instrumented
+		and Outcome.limit_beside_failure(data, row).is_empty()
+		and Outcome.limits(data, [("target_id", "1"), ("kind", "model_explore"), ("status", "verified"), ("trust_level", "full")]).is_empty()
+}
+
+## The build distorts a profile whose stacks are whole, and a limit that was
+## never judged comes before it.
+expect {
+	row = [("target_id", "2"), ("kind", "profile"), ("status", "verified"), ("trust_level", "full")]
+	run = ("run_meta", [[("instrumented", "1")]])
+	unjudged = ("notes", [[("target_id", "2"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The Linear limit was not judged")]])
+	debug = Outcome.target([("host", [[("build", "0.12.0+windows-x86_64-gnu+zig0.17.1+Debug")]])], row)
+	Outcome.target([run], row).badge == "Measured with limits"
+		and debug.sentence.contains("debug build")
+		and Outcome.target([("host", [[("build", "0.12.0+windows-x86_64-gnu+zig0.17.1+ReleaseFast")]])], row).badge == "Measured"
+		and Outcome.target([run, unjudged], row).sentence == "The Linear limit was not judged."
+}
+
+expect Outcome.machine_limits([("validity_json", "{\"machine_busy\":true,\"sentinel_drift\":-0.12}")]).len() == 2
+expect Outcome.machine_limits([("validity_json", "{\"machine_busy\":false,\"sentinel_drift\":null}")]).is_empty()
+
+## A recording that marks a check as limited and does not say why.
+expect ["solve", "model_explore", "fuzz", "profile", "bench_workload", "model_mutants"].all(
+	|kind| ["caveat", "degraded"].all(
+		|trust| {
+			row = [("target_id", "1"), ("kind", kind), ("status", "verified"), ("trust_level", trust)]
+			!Outcome.unchecked([], row).is_empty() and Outcome.unchecked([], [("target_id", "1"), ("kind", "profile"), ("status", "verified"), ("trust_level", "full")]).is_empty()
+		},
+	),
+)
+
+## A note about a shared fingerprint is left out only when an entry says the same.
+expect {
+	row = [("target_id", "1"), ("kind", "model_explore"), ("status", "verified"), ("trust_level", "caveat")]
+	note = ("notes", [[("target_id", "1"), ("severity", "caveat"), ("code", "probabilistic_state_dedup"), ("message", "Fingerprint128 can merge distinct states.")]])
+	conditional = [("assurance", [[("target_id", "1"), ("model_extent", "Conditional"), ("dedup_mode", "Fingerprint128")]]), note]
+	Outcome.unchecked([note], row) == ["Fingerprint128 can merge distinct states."] and Outcome.unchecked(conditional, row).len() == 1
+}
+
+## Work that a benchmark skipped is a limit, though it is recorded as information.
+expect Outcome.unchecked([("notes", [[("target_id", "1"), ("severity", "info"), ("code", "worker_note"), ("message", "failed: sort / size 8 was not measured: out of memory")]])], [("target_id", "1"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "full")]) == ["sort / size 8 was not measured: out of memory."]

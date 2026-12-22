@@ -42,18 +42,7 @@ CheckPage := [].{
 	body : CheckPage.Body(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	body = |props| {
-		gaps = props.data.map2(
-			props.row,
-			|d, r| {
-				own = Outcome.unchecked(d, r)
-				# What the machine could not measure matters to a measurement only.
-				if Outcome.measures(Decode.text(r, "kind")) {
-					own.concat(Outcome.run_gaps(d))
-				} else {
-					own
-				}
-			},
-		)
+		gaps = props.data.map2(props.row, |d, r| Outcome.limits(d, r).map(|l| l.text))
 		commands = props.data.map2(props.subjects, CheckPage.commands_for)
 		notes = props.data.map(|d| Decode.rows(d, "notes").keep_if(|n| !Decode.text(n, "target_id").is_empty() and !Outcome.is_gap(n) and !["trace_target", "empty_mutant_inventory"].contains(Decode.text(n, "code"))))
 		links = props.data.map(Decode.related_links)
@@ -109,6 +98,7 @@ CheckPage := [].{
 	header : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
 	header = |data, row| {
 		reading = data.map2(row, Outcome.target)
+		limit = data.map2(row, Outcome.limit_beside_failure)
 		Engine.element(
 			"header",
 			[Engine.class_s(reading.map(|r| "check-header ${Outcome.tone_class(r.tone)}"))],
@@ -122,6 +112,7 @@ CheckPage := [].{
 						Engine.element("p", [Engine.class("check-sentence"), Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
 					],
 				),
+				Engine.when(limit.map(|text| !text.is_empty()), || Engine.element("p", [Engine.class("check-limit"), Engine.test_id("check-limit")], [CheckPage.rich(limit)]), || Engine.text("")),
 			],
 		)
 	}
