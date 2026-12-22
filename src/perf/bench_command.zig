@@ -400,7 +400,6 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             o.timeout_s = parseSeconds(arg, "--timeout=");
         } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
             o.memory_limit_mb = std.fmt.parseInt(u64, arg[15..], 10) catch fail("invalid --memory-limit: {s} (megabytes)", .{arg[15..]});
-            if (o.memory_limit_mb.? == 0) fail("--memory-limit must be positive", .{});
         } else if (std.mem.eql(u8, arg, "--serve")) {
             o.serve = true;
         } else if (std.mem.eql(u8, arg, "--no-open")) {
@@ -445,7 +444,7 @@ fn printHelp() void {
         \\                        (report only); a failed case always exits 1
         \\  --in-process          run every case in this process (for a debugger; a crash ends the bench)
         \\  --timeout=SECONDS     kill and report a case that runs longer (default 10x the passes' limits, at least 300)
-        \\  --memory-limit=MB     kill and report a case whose process holds more (default half the machine's memory)
+        \\  --memory-limit=MB     kill and report a case whose process holds more, 0 for no limit (default half the machine's memory)
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
         \\  --output=DIR          where bench.json and folded/ go (default .roc-star/bench)
         \\  --serve               then serve the interactive report on 127.0.0.1 and open it: re-run a workload,
@@ -1318,13 +1317,16 @@ fn ended(c: *Case) void {
     bench_serve.progress("failed\t{s}\t{s}", .{ c.label, why });
 }
 
+/// Say that a case has no such profile. `why` goes on from "the recording".
+fn missProfile(arena: std.mem.Allocator, c: *Case, what: Pass, why: []const u8) !void {
+    c.profile_missing = try std.fmt.allocPrint(arena, "{s}{s}the {s} profile is missing: roc-star's own recording of the stacks {s}", .{ c.profile_missing, if (c.profile_missing.len == 0) "" else "; ", if (what == .cpu) "CPU" else "allocation", why });
+}
+
 /// Add a profile to its case. A case stopped while roc-star recorded its
 /// stacks has not failed: its own runs were measured in the same limits.
 fn addProfile(arena: std.mem.Allocator, c: *Case, part: *const Case, what: Pass) !void {
     if (part.failed) |why| {
-        if (part.limited) {
-            c.profile_missing = try std.fmt.allocPrint(arena, "{s}{s}the {s} profile is missing: roc-star's own recording of the stacks {s}", .{ c.profile_missing, if (c.profile_missing.len == 0) "" else "; ", if (what == .cpu) "CPU" else "allocation", why });
-        } else c.failed = why;
+        if (part.limited) try missProfile(arena, c, what, why) else c.failed = why;
         return;
     }
     if (what == .cpu) {
@@ -1540,10 +1542,10 @@ fn caseTimeout(o: *const Options) f64 {
     return @max(300, 10 * (o.max_time_s * 3 + o.cpu_time_s * 3 + 1));
 }
 
-/// Bytes a case's process may hold: `--memory-limit` (MB), else half the
-/// machine's memory.
+/// Bytes a case's process may hold: `--memory-limit` (MB, 0 for no limit),
+/// else half the machine's memory.
 fn memoryLimit(o: *const Options) u64 {
-    if (o.memory_limit_mb) |mb| return mb * 1024 * 1024;
+    if (o.memory_limit_mb) |mb| return if (mb == 0) std.math.maxInt(u64) else mb *| (1024 * 1024);
     return physicalMemory() / 2;
 }
 
@@ -3120,6 +3122,65 @@ fn fmtDriftPct(arena: std.mem.Allocator, drift: f64) []const u8 {
     const pct_val = drift * 100;
     const sign: []const u8 = if (pct_val > 0) "+" else "";
     return std.fmt.allocPrint(arena, "{s}{d:.1}%", .{ sign, pct_val }) catch "?";
+}
+
+/// The report as JSON of at most `limit` bytes. Stacks that differ at every
+/// allocation can take far more than the rest of the report, so the largest
+/// profiles are left out, with a note, until the rest fits. The shares and
+/// growth of functions came from the whole profile and stay.
+fn jsonWithin(arena: std.mem.Allocator, table: *model.Table, workloads: []const Workload, o: *const Options, notes: []const []const u8, limit: usize) ![]u8 {
+    while (true) {
+        const json = try buildJson(arena, table, workloads, o, notes);
+        if (json.len <= limit or !try leaveOutProfiles(arena, table, workloads, json.len, limit)) return json;
+    }
+}
+
+/// Leave out the largest profiles of a report of `length` bytes, until the
+/// stacks that only they use make up the excess. False when none is left.
+fn leaveOutProfiles(arena: std.mem.Allocator, table: *model.Table, workloads: []const Workload, length: usize, limit: usize) !bool {
+    const Large = struct { case: *Case, what: Pass, stacks: []const [2]u64, bytes: usize };
+    const sizes = try arena.alloc(usize, table.stacks().len);
+    for (table.stacks(), sizes) |stack, *size| {
+        size.* = 0;
+        for (stack) |frame| size.* += std.fmt.count("{d},", .{frame});
+    }
+    const uses = try arena.alloc(u32, sizes.len);
+    @memset(uses, 0);
+    var profiles: std.ArrayList(Large) = .empty;
+    for (workloads) |w| for (w.cases) |*c| for ([_]Pass{ .cpu, .allocs }) |what| {
+        const stacks = if (what == .cpu) c.cpu else c.allocs;
+        if (stacks.len == 0) continue;
+        var bytes: usize = 0;
+        for (stacks) |weight| {
+            uses[@intCast(weight[0])] += 1;
+            bytes += sizes[@intCast(weight[0])];
+        }
+        try profiles.append(arena, .{ .case = c, .what = what, .stacks = stacks, .bytes = bytes });
+    };
+    std.mem.sort(Large, profiles.items, {}, struct {
+        fn larger(_: void, x: Large, y: Large) bool {
+            return x.bytes > y.bytes;
+        }
+    }.larger);
+    var left = length;
+    for (profiles.items) |p| {
+        if (left <= limit) break;
+        for (p.stacks) |weight| {
+            const stack: usize = @intCast(weight[0]);
+            uses[stack] -= 1;
+            if (uses[stack] > 0) continue;
+            table.leaveOut(stack);
+            left -|= sizes[stack];
+        }
+        const why = try std.fmt.allocPrint(arena, "takes {s} of a report of {s}, which may hold {s}", .{ agent.fmtBytes(arena, @floatFromInt(p.bytes)), agent.fmtBytes(arena, @floatFromInt(length)), agent.fmtBytes(arena, @floatFromInt(limit)) });
+        try missProfile(arena, p.case, p.what, why);
+        if (p.what == .cpu) p.case.cpu = &.{} else {
+            p.case.allocs = &.{};
+            p.case.alloc_bytes = &.{};
+            p.case.alloc_sites = &.{};
+        }
+    }
+    return profiles.items.len > 0;
 }
 
 fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const Workload, o: *const Options, notes: []const []const u8) ![]u8 {
@@ -5212,7 +5273,8 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         if (o.cpu and c.cpu_incomplete > 0) note(&notes, arena, "cpu: {s} / {s}: {d} stack walks stopped short of the host boundary", .{ w.name, c.label, c.cpu_incomplete });
     };
 
-    const json = buildJson(arena, table, workloads.items, &o, notes.items) catch |err| fail("cannot build bench.json: {s}", .{@errorName(err)});
+    const most = if (suite_wire.active()) suite_wire.messageLimit() else std.math.maxInt(usize);
+    const json = jsonWithin(arena, table, workloads.items, &o, notes.items, most) catch |err| fail("cannot build bench.json: {s}", .{@errorName(err)});
     if (suite_wire.active()) {
         suite_wire.emit(.run_measurement, .{
             .floor_insns = if (counters.available) floor.instructions else null,
@@ -5605,6 +5667,41 @@ test "a limit reached while recording stacks does not fail the case" {
     try std.testing.expectEqualStrings("the allocation profile is missing: roc-star's own recording of the stacks timed out after 300 s (--timeout)", c.profile_missing);
     try addProfile(arena, &c, &.{ .label = "", .size = 9, .bytes = &.{}, .failed = "in run: [roc crashed] late" }, .cpu);
     try std.testing.expectEqualStrings("in run: [roc crashed] late", c.failed.?);
+}
+
+test "the largest profiles are left out of a report that is too long" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var table: model.Table = .{ .builder = .{ .arena = arena, .symbolizer = null, .instrumented = false } };
+    // "10," is 3 bytes: the stacks take 30, 60, 3 and 9.
+    for ([_]usize{ 10, 20, 1, 3 }) |depth| {
+        const stack = try arena.alloc(u32, depth);
+        @memset(stack, 10);
+        try table.builder.stacks.append(arena, stack);
+    }
+    const blank: Case = .{ .label = "size 9", .size = 9, .bytes = &.{}, .runs = 10 };
+    var cases = [_]Case{ blank, blank };
+    cases[0].cpu = &.{ .{ 2, 5 }, .{ 3, 1 } };
+    cases[0].allocs = &.{ .{ 0, 1 }, .{ 1, 1 }, .{ 2, 1 } };
+    cases[0].alloc_bytes = cases[0].allocs;
+    cases[1].allocs = &.{.{ 0, 1 }};
+    cases[1].alloc_bytes = cases[1].allocs;
+    const workloads = [_]Workload{.{ .index = 0, .name = "w", .kind = .workload, .cases = &cases }};
+
+    try std.testing.expect(try leaveOutProfiles(arena, &table, &workloads, 200, 150));
+    try std.testing.expectEqualStrings("the allocation profile is missing: roc-star's own recording of the stacks takes 93 B of a report of 200 B, which may hold 150 B", cases[0].profile_missing);
+    try std.testing.expectEqual(0, cases[0].allocs.len + cases[0].alloc_bytes.len);
+    // A stack that a kept profile uses stays, and so do the profiles that fit.
+    for ([_]usize{ 10, 0, 1, 3 }, table.stacks()) |depth, stack| try std.testing.expectEqual(depth, stack.len);
+    try std.testing.expectEqual(2, cases[0].cpu.len);
+    try std.testing.expectEqual(1, cases[1].allocs.len);
+    try std.testing.expectEqualStrings("", cases[1].profile_missing);
+    try std.testing.expectEqual(10, cases[0].runs);
+
+    // With no profile left the report is as short as it can be.
+    try std.testing.expect(try leaveOutProfiles(arena, &table, &workloads, 200, 1));
+    try std.testing.expect(!try leaveOutProfiles(arena, &table, &workloads, 200, 1));
 }
 
 test "--fail-on=super-linear fails a time only by the rule of a declared limit" {
