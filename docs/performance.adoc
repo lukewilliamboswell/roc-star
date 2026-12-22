@@ -819,18 +819,21 @@ against its previous measurement at the same output directory (stored in
 fix. Re-running a single workload keeps the stored entries for the others, and
 when no prior summary exists the report explains why.
 
-Comparisons are computed at the largest size measured by both runs across time,
-instructions, allocations, requested bytes, and peak live bytes, each carrying
-its spread. Any difference smaller than three combined standard errors of the
-two medians (or 1%, or 70 instructions) is reported as within noise, and time
-is not compared when the machine looked busy. Workloads present in the prior
+The report shows time, instructions, allocations, requested bytes, and peak live
+bytes at the largest size that both runs measured, each with its spread. A
+difference in a count smaller than three combined standard errors of the two
+medians (or 1%, or 70 instructions) is reported as within noise. Time is shown
+and marked `not judged`: one launch of each build does not show a change, because
+two launches of the same program can differ by several percent. Runs on
+different systems, with different host measurement versions, or with and without
+`--fuzz` are not compared. Workloads present in the prior
 state that were not measured in the current run are listed explicitly.
 
 [source,text]
 ----
 ## Change since the previous run
-compared with the bench-summary.json the previous run left here (plain build then)
-- fill then drain at n=8000: time 2.59 ms -> 104.3 us (24.8x less); instructions 30.53 M -> 511.7 k (59.7x less); requested bytes 61.3 MiB -> 23.0 KiB (2728x less)
+compared with the bench-summary.json the previous run left here; time is not judged: one launch of each build does not show a change of time
+- fill then drain at n=8000: time 2.59 ms -> 104.3 us (not judged); instructions 30.53 M -> 511.7 k (59.7x less); requested bytes 61.3 MiB -> 23.0 KiB (2728x less)
   growth over these sizes: instructions n^1.24 -> n^0.98 (n^1.38 (super-linear) -> linear); requested bytes n^1.97 -> n^1.10 (quadratic -> linear)
 ----
 

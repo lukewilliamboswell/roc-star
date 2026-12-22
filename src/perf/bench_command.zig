@@ -2889,6 +2889,8 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
     try j.write(table.debug_info);
     try j.objectField("instrumented");
     try j.write(session.instrumented);
+    try j.objectField("build");
+    try j.write(Build.current());
     try j.objectField("headline");
     try j.write(headlineName());
     try j.objectField("validity");
@@ -3299,6 +3301,36 @@ fn loadPrevious(arena: std.mem.Allocator, dir: []const u8) Previous {
     } };
 }
 
+/// Raise this when a change to the host moves the measured figures of a program
+/// that did not change: figures of two versions are not compared.
+const measurement_version = "roc-star-bench-measurement/1";
+
+/// What two runs must share for their figures to be compared.
+const Build = struct {
+    instrumented: bool,
+    system: []const u8,
+    measurement: []const u8,
+
+    fn current() Build {
+        return .{
+            .instrumented = session.instrumented,
+            .system = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag),
+            .measurement = measurement_version,
+        };
+    }
+
+    /// Why the figures of an earlier workload are not comparable with this
+    /// run's. The build is recorded with each workload, since a summary keeps
+    /// the ones a later run left out.
+    fn differs(now: Build, arena: std.mem.Allocator, previous: std.json.Value, old: std.json.Value) ?[]const u8 {
+        const was = std.json.parseFromValueLeaky(Build, arena, jsonField(old, "build") orelse jsonField(previous, "build") orelse return "the previous run did not record how it was built", .{ .ignore_unknown_fields = true }) catch return "the previous run did not record how it was built";
+        if (was.instrumented != now.instrumented) return if (was.instrumented) "the previous build was instrumented (--fuzz) and this one is not" else "this build is instrumented (--fuzz) and the previous one was not";
+        if (!std.mem.eql(u8, was.system, now.system)) return std.fmt.allocPrint(arena, "the previous run was on {s} and this one is on {s}", .{ was.system, now.system }) catch "the systems differ";
+        if (!std.mem.eql(u8, was.measurement, now.measurement)) return "another version of roc-star measured the previous run";
+        return null;
+    }
+};
+
 /// This run's workloads, then the earlier summary's workloads this run did
 /// not measure and the suite still has.
 fn buildSummary(arena: std.mem.Allocator, workloads: []const Workload, previous: ?std.json.Value) ![]u8 {
@@ -3315,6 +3347,8 @@ fn buildSummary(arena: std.mem.Allocator, workloads: []const Workload, previous:
         try j.beginObject();
         try j.objectField("name");
         try j.write(w.name);
+        try j.objectField("build");
+        try j.write(Build.current());
         try j.objectField("cases");
         try j.beginArray();
         for (w.cases) |*c| {
@@ -3444,9 +3478,11 @@ fn previousExponent(w: std.json.Value, metric: []const u8) ?f64 {
     return null;
 }
 
-/// "3.24 ms -> 99.1 us (32.7x less)".
-/// "3.24 ms ±2% -> 99.1 us ±1% (32.7x less)". A change smaller than three
-/// times the larger spread of the two runs, or than 1%, is within noise.
+/// "30.53 M ±0% -> 511.7 k ±0% (59.7x less)", for a count: a difference
+/// smaller than three combined standard errors, or than 1%, is within noise.
+/// Two launches of one program take times that differ by far more than the
+/// runs inside each one show, so one launch of each never shows a change of
+/// time: both values are given and nothing is claimed.
 fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, before_mad: ?f64, before_runs: f64, after_case: *const Case) []const u8 {
     var shadow = after_case.*;
     shadow.summary[m].median = before;
@@ -3461,6 +3497,7 @@ fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, before_mad: ?f64
     }.f;
     const was = std.fmt.allocPrint(arena, "{s}{s}", .{ caseValue(arena, &shadow, m), spread(arena, before_mad, before) }) catch "";
     const now = std.fmt.allocPrint(arena, "{s}{s}", .{ caseValue(arena, after_case, m), spread(arena, after_mad, after) }) catch "";
+    if (m == 0) return std.fmt.allocPrint(arena, "{s} -> {s} (not judged)", .{ was, now }) catch "";
     if (before <= 0 or after <= 0) return std.fmt.allocPrint(arena, "{s} -> {s}", .{ was, now }) catch "";
     const ratio = if (after < before) before / after else after / before;
     const direction = if (after < before) "less" else "more";
@@ -3476,7 +3513,6 @@ fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, before_mad: ?f64
     const se_after = se(after_mad, @floatFromInt(after_case.runs));
     const noise = @max(3 * @sqrt(se_before * se_before + se_after * se_after), 0.01 * @max(before, after), if (m == 1) instructionJitter() else 0);
     if (@abs(after - before) <= noise) return std.fmt.allocPrint(arena, "{s} -> {s} (within noise)", .{ was, now }) catch "";
-    if (m == 0 and busy != null) return std.fmt.allocPrint(arena, "{s} -> {s} (not compared: the machine looked busy)", .{ was, now }) catch "";
     if (ratio >= 100) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.0}x {s})", .{ was, now, ratio, direction }) catch "";
     if (ratio >= 10) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.1}x {s})", .{ was, now, ratio, direction }) catch "";
     return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.2}x {s})", .{ was, now, ratio, direction }) catch "";
@@ -3484,12 +3520,16 @@ fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, before_mad: ?f64
 
 fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Workload, previous: std.json.Value, source: []const u8) void {
     doc.section("Change since the previous run");
-    doc.p("compared with the {s} the previous run left here ({s} build then)\n", .{ source, if (jsonField(previous, "instrumented")) |x| (if (x == .bool and x.bool) "instrumented" else "plain") else "unknown" });
+    doc.p("compared with the {s} the previous run left here; time is not judged: one launch of each build does not show a change of time\n", .{source});
     for (workloads) |*w| {
         const old = previousWorkload(previous, w.name) orelse {
             doc.p("- {s}: new workload\n", .{w.name});
             continue;
         };
+        if (Build.current().differs(arena, previous, old)) |why| {
+            doc.p("- {s}: not compared: {s}\n", .{ w.name, why });
+            continue;
+        }
         // The largest case both runs measured.
         var shared: ?*const Case = null;
         for (w.cases) |*cc| if (cc.failed == null and previousMedian(old, cc.label, "ns") != null) {
@@ -3507,7 +3547,7 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
         if (first) doc.raw(" no matching case in the previous run");
         doc.raw("\n");
         var grew = false;
-        for ([_][]const u8{ headlineName(), "alloc_bytes" }) |metric| {
+        for ([_][]const u8{ "instructions", "alloc_bytes" }) |metric| {
             const before = previousExponent(old, metric) orelse continue;
             const now = growthOf(w, metric) orelse continue;
             const was = previousClass(old, metric);
@@ -5110,4 +5150,57 @@ test "one crashed instance fails its case, the run and the recorded reason" {
     try std.testing.expectEqual(100, c.summary[0].median);
     try std.testing.expectEqual(0, c.cpu_raw.count());
     try std.testing.expectEqualStrings("Case `size 2000` failed: 1 of 3 instances failed: seed 2: in run: [roc crashed] seed two always crashes", (try failureReason(arena, &w)).?);
+}
+
+test "bench --agent claims a change only between comparable builds, and never of time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sess: profile_command.Session = undefined;
+    sess.instrumented = false;
+    const prev_session = session;
+    session = &sess;
+    defer session = prev_session;
+
+    var cases = [_]Case{.{ .label = "size 100", .group = "size 100", .size = 100, .bytes = &.{}, .runs = 1000 }};
+    cases[0].summary[0] = .{ .median = 2_350_000, .mad = 100, .n = 1000 };
+    cases[0].summary[3] = .{ .median = 400, .mad = 0, .n = 1000 };
+    cases[0].summary[4] = .{ .median = 8000, .mad = 0, .n = 1000 };
+    const workloads = [_]Workload{.{ .index = 0, .name = "w", .kind = .workload, .cases = &cases }};
+    const earlier = try buildSummary(arena, &workloads, null);
+
+    // The same program, launched again on a slower minute, with one real
+    // change: twice the allocations.
+    cases[0].summary[0].median = 1_000_000;
+    cases[0].summary[3].median = 800;
+    const compare = struct {
+        fn f(a: std.mem.Allocator, now: []const Workload, text: []const u8) ![]const u8 {
+            var doc = agent.Doc.init(a);
+            printChanges(&doc, a, now, try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}), summary_name);
+            return doc.buf.items;
+        }
+    }.f;
+    const same = try compare(arena, &workloads, earlier);
+    try std.testing.expect(std.mem.indexOf(u8, same, "2.35 ms ±0% -> 1.00 ms ±0% (not judged)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, same, "2.35x") == null);
+    try std.testing.expect(std.mem.indexOf(u8, same, "(2.00x more)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, same, "(within noise)") != null);
+
+    const replaced = struct {
+        fn f(a: std.mem.Allocator, text: []const u8, from: []const u8, to: []const u8) ![]const u8 {
+            try std.testing.expect(std.mem.indexOf(u8, text, from) != null);
+            return std.mem.replaceOwned(u8, a, text, from, to);
+        }
+    }.f;
+    for ([_][3][]const u8{
+        .{ "\"build\":{\"instrumented\":false", "\"build\":{\"instrumented\":true", "was instrumented" },
+        .{ "\"system\":\"", "\"system\":\"other-", "was on other-" },
+        .{ measurement_version, "another/0", "another version of roc-star" },
+        .{ "\"build\":", "\"unknown\":", "did not record how it was built" },
+    }) |case| {
+        const text = try compare(arena, &workloads, try replaced(arena, earlier, case[0], case[1]));
+        try std.testing.expect(std.mem.indexOf(u8, text, "w: not compared: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, case[2]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "2.00x") == null);
+    }
 }
