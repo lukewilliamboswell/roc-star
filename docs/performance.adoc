@@ -285,6 +285,20 @@ margin: linear code whose data outgrows a cache takes longer per element. Declar
 instructions can be counted. More sizes help only when the times are steady.
 Time is never judged on a `--fuzz` build.
 
+The margin comes from measurements, and tells you what a verdict on time is worth:
+
+* The same program takes a different time in each process. In 15 launches of 59
+  unchanged cases on a shared machine, the median time of a case varied by about
+  7% (one standard deviation), while the runs inside one launch suggested an
+  error of 0.25%. So `bench` measures a case in up to five processes and takes
+  its error from how they differ. A new process can also place its memory
+  differently. Any effect of that is in the 7%; it was not measured apart.
+* Linear code whose list outgrows a cache takes up to twice as long per element,
+  which looks like growth of up to `n^1.4`. That is why half a power of `n` is
+  needed. In 828 recorded sweeps, combined into rounds as `bench` does, no linear
+  or `n log n` code was over its ceiling, and each quadratic program was over it
+  in at least 98% of its sweeps.
+
 `examples/dedupeContacts/main.roc` declares `max_growth: NLogN` on a function
 that removes duplicates. Its opening comment names a one-line change that makes
 the function quadratic; `bench` then reports it over the ceiling and exits with
