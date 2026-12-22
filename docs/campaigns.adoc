@@ -152,7 +152,8 @@ roc-star treats all of the following as failures or non-passing outcomes:
 * growth-ceiling failures (`--max-growth` during exploration, or `max_growth`
   on a `Bench` workload); and
 * `inconclusive` runs: exploration with zero accepted inputs, exploration
-  without coverage feedback (a build without `--fuzz`), or a campaign that fails
+  without coverage feedback (a build without `--fuzz`), a `--max-growth` limit
+  that the search found too few sizes of input to judge, or a campaign that fails
   to reach every declared xref:observations.adoc#grade-goals[goal] (unless
   `--allow-unreached-goals` is passed).
 
@@ -326,7 +327,7 @@ property members), and `minimize`:
 |`--cost-feedback=off` |Record the worst inputs without steering mutations by cost (`on` is the default when maximizing).
 |`--max-METRIC=N`, `--max-METRIC-per-byte=N` |Fail any kept input whose cost exceeds `N`, replacing any declared `Target.with_budget` limit on the same metric for this run.
 |`--per-byte-floor=N` |Minimum byte divisor used for per-byte costs so tiny inputs are not dominated by fixed overhead (default: `32`).
-|`--max-growth=METRIC:EXPONENT` |Fail exploration if the worst input across input sizes grows faster than `size^EXPONENT`.
+|`--max-growth=METRIC:EXPONENT` |Fail exploration if the worst input across input sizes grows faster than `size^EXPONENT`. Exploration that cannot judge the limit is `inconclusive`. Only `run`, `explore`, and `suite` accept it.
 |`--keep-cost=METRIC[:PERCENT]` |`minimize` only: shrink a cost witness while retaining at least `PERCENT` (default `90`) of its original cost.
 |===
 

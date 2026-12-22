@@ -216,6 +216,12 @@ fn isFuzzOption(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--per-byte") or std.mem.eql(u8, arg, "--allow-unreached-goals");
 }
 
+/// Whether `check` enforces this option on each example.
+fn limitsOneInput(option: []const u8) bool {
+    if (std.mem.startsWith(u8, option, "--max-growth=") or std.mem.startsWith(u8, option, "--max-input-size=")) return false;
+    return std.mem.startsWith(u8, option, "--max-") or std.mem.startsWith(u8, option, "--per-byte-floor=");
+}
+
 pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
     const exe = if (argc > 0) std.mem.span(argv[0]) else "TARGET";
     const options = parse(argc, argv) catch |err| failCmd("suite", exe, err);
@@ -1747,7 +1753,11 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
                 try args.appendSlice(a, &.{ corpus, try std.fmt.allocPrint(a, "--time={s}", .{options.seconds}), try std.fmt.allocPrint(a, "--worst-dir={s}/worst", .{report_dir}) });
                 if (options.shrink_findings) try args.append(a, "--suite-shrink");
                 try args.appendSlice(a, options.fuzz_options[0..options.fuzz_option_count]);
-            }
+            } else if (!member.recorded) for (options.fuzz_options[0..options.fuzz_option_count]) |option| {
+                // Without a campaign the examples still have their limits, and
+                // a growth limit that nothing can judge is reported as such.
+                if (limitsOneInput(option) or std.mem.startsWith(u8, option, "--max-growth=")) try args.append(a, option);
+            };
             if (member.recorded) {
                 try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'info','trace_target','A trace target: a suite checks its declared recordings. Its input is a recording of a run, so it is not fuzzed or profiled.')", .{member.id});
             } else if (!instrumented) {
