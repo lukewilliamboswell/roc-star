@@ -98,7 +98,7 @@ ProfileView := [].{
 							},
 						),
 					],
-					subjects: selection.map(|r| [{ kind: "input", id: Decode.text(r, "input_id") }, { kind: "witness", id: Decode.text(r, "witness_id") }]),
+					subjects: Engine.const([]),
 					next: [ProbeView.profile(token, target.map(|r| Decode.uint(r, "target_id")), probe_inputs, probe.lift())],
 					details: [
 						{ id: "inputs", label: "Saved inputs table", hidden: items.map(|rs| rs.is_empty()), body: || ProfileView.input_table(items) },
@@ -445,7 +445,7 @@ ProfileView := [].{
 								uid: "profile-source",
 								token,
 								data: document,
-								stacks: document.map(|d| { cpu: { doc: d, name: ProfileView.cpu_series(d) }, bytes: { doc: d, name: "alloc_bytes" } }),
+								stacks: document.map(|d| { cpu: { doc: d, name: ProfileView.cpu_series(d) }, bytes: { doc: d, name: "alloc_bytes" }, lead: Cpu }),
 								focus: focus.signal(),
 								picked: source,
 							}),

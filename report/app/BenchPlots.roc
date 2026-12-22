@@ -93,6 +93,26 @@ BenchPlots := [].{
 	growth_for : Decode.Slice, Str -> Decode.Row
 	growth_for = |data, metric| Decode.rows(data, "growth").find_first(|r| Decode.text(r, "metric") == metric) ?? []
 
+	## How one fitted cost did against the declared limit. A limit is on the
+	## headline cost alone; older recordings repeat it on every cost. Unless
+	## the recording says it was judged, it was not.
+	verdict : Decode.Slice, Decode.Row -> [NoLimit, Within(Str), Exceeds(Str), NotJudged(Str)]
+	verdict = |data, fit| {
+		limit = Decode.text(fit, "max_growth_declared")
+		headline = Decode.text(Decode.first(data, "run_meta"), "headline_metric")
+		if limit.is_empty() or (!headline.is_empty() and Decode.text(fit, "metric") != headline) {
+			NoLimit
+		} else if Decode.text(fit, "max_growth_judged") != "1" {
+			NotJudged(limit)
+		} else {
+			match Decode.text(fit, "max_growth_over") {
+				"1" => Exceeds(limit)
+				"0" => Within(limit)
+				_ => NotJudged(limit)
+			}
+		}
+	}
+
 	power : Str -> Try(F64, [Missing])
 	power = |name| match name {
 		"Constant" | "constant" => Ok(0)
@@ -157,7 +177,10 @@ BenchPlots := [].{
 				Err(_) => ps
 			},
 		)
-		declared = Decode.text(fit, "max_growth_declared")
+		declared = match BenchPlots.verdict(data, fit) {
+			NoLimit => ""
+			Within(name) | Exceeds(name) | NotJudged(name) => name
+		}
 		limit = match anchor {
 			Ok((ax, ay)) => curve(|x| BenchPlots.ceiling(declared, ax, ay, x))
 			Err(_) => []
@@ -778,4 +801,10 @@ expect {
 	failed = [("cases", [sized("1", "10", "0", "1").append(("failed_reason", "timeout"))])]
 	frame = BenchPlots.scaling(failed, "ns", Linear, [], "")
 	frame.marks == [Sign(10, 1, Cross, "var(--bad)")] and frame.keys == [{ label: "Failed", symbol: Cross, color: "var(--bad)" }]
+}
+
+## A missing or unknown answer never reads as within the limit.
+expect {
+	of = |fields| BenchPlots.verdict([("run_meta", [[("headline_metric", "ns")]])], [("metric", "ns"), ("max_growth_declared", "Linear")].concat(fields))
+	of([("max_growth_judged", "1"), ("max_growth_over", "0")]) == Within("Linear") and of([("max_growth_judged", "1"), ("max_growth_over", "1")]) == Exceeds("Linear") and of([("max_growth_judged", "0"), ("max_growth_over", "0")]) == NotJudged("Linear") and of([]) == NotJudged("Linear")
 }

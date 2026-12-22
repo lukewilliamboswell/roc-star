@@ -124,10 +124,10 @@ SuiteApp := [].{
 						})
 						detail = match kind {
 							"suite" => SuiteView.overview(document, location, cells.panel.state(), shortcut, |loc| SuiteApp.clear(cells, loc))
-							"bench" => Html.div("suite-lenses", [
-								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
+							"bench" => BenchSuiteView.view(
+								document, path, token, cells.active, cells.secondary, cells.focus,
 								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
-							])
+							)
 							"fuzz" => FuzzView.view(document, token, cells.active, cells.secondary)
 							"model" => ModelView.view(document, token, cells.active, cells.secondary)
 							"solve" => SolveView.view(document, token, cells.active, cells.secondary)

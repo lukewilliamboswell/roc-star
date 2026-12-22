@@ -336,23 +336,31 @@ SourcePane := [].{
 		uid : Str,
 		token : Signal(ctx, Str),
 		data : Signal(ctx, Decode.Slice),
-		stacks : Signal(ctx, { cpu : SourcePane.Series, bytes : SourcePane.Series }),
+		## `lead` says which cost orders the files and picks the first line.
+		stacks : Signal(ctx, { cpu : SourcePane.Series, bytes : SourcePane.Series, lead : [Cpu, Memory] }),
 		focus : Signal(ctx, Str),
 		picked : Engine.State(ctx, Str),
 	} -> Elem(ctx)
 	browse = |p| Engine.derive(
-		p.data.map2(p.stacks, |d, s| SourcePane.ordered(Decode.rows(d, "sources"), s.cpu)),
+		p.data.map2(p.stacks, |d, s| SourcePane.ordered(Decode.rows(d, "sources"), if s.lead == Memory { s.bytes } else { s.cpu })),
 		|files| {
 			picked = p.picked.lift()
 			Engine.derive(
 				{ data: p.data.lift(), files, focus: p.focus.lift(), picked: picked.signal() }.Engine.Signal.map(|v| SourcePane.resolve(v.data, v.files, v.focus, v.picked)),
 				|shown| Engine.derive(
 					{ shown, stacks: p.stacks.lift().lift(), data: p.data.lift().lift() }.Engine.Signal.map(
-						|v| SourcePane.gutter({
+						|v| {
+							costs = SourcePane.gutter({
 							cpu: SourcePane.attribute(v.stacks.cpu.doc, v.stacks.cpu.name, v.shown.module_, v.shown.kind),
 							bytes: SourcePane.attribute(v.stacks.bytes.doc, v.stacks.bytes.name, v.shown.module_, v.shown.kind),
 							coverage: Decode.rows(v.data, "lines").keep_if(|r| Decode.text(r, "source_id") == v.shown.id).map(|r| { line: Decode.uint(r, "line"), hits: Decode.uint(r, "hits") }),
-						}),
+						})
+							heaviest = costs.jumps.find_first(|jump| jump.label == "Most allocated")
+							match heaviest {
+								Ok(jump) if v.stacks.lead == Memory => { ..costs, open_at: jump.line }
+								_ => costs
+							}
+						},
 					),
 					|costs| {
 						place = shown.lift()
