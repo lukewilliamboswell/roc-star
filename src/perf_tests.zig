@@ -6,6 +6,8 @@ test {
     _ = @import("perf/bench_stats.zig");
     _ = @import("perf/budget.zig");
     _ = @import("perf/counters.zig");
+    _ = @import("perf/capture.zig");
+    _ = @import("perf/frames_x64.zig");
     _ = @import("perf/model.zig");
     _ = @import("perf/origins.zig");
     _ = @import("perf/report.zig");
