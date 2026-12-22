@@ -298,7 +298,8 @@ Open the browser report with `TARGET serve results.sqlite`:
   opens on the cost that went over its declared limit, if one did.
 * For a profile with several inputs, a live report can measure some of them again.
   Drag across them in the chart, or tick them in *Saved inputs table*, then choose
-  *Profile … selected inputs*. A saved report shows the inputs without this offer.
+  *Profile … selected inputs* under *What to do next*. A saved report
+  shows the inputs without this offer.
 * For a state machine, *States and events* draws the states and the events
   between them for up to 60 states and 180 transitions. The table lists every
   transition at any size. A failure shows a small graph first, with the step
