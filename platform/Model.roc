@@ -4045,14 +4045,14 @@ report_idle! = |config, report| {
 		}
 		note!("caveat", "trigger_never_held", message, [("rules", json_names(report.untriggered))])
 	}
-	judged = config.machine.rules.any(
+	names_rest = config.machine.rules.any(
 		|rule| match rule {
 			AtRest(_, _) => Bool.True
 			_ => Bool.False
 		},
 	)
 	match report.resting {
-		After(trace) if !judged and report.steps > 0 => {
+		After(trace) if !names_rest and report.steps > 0 => {
 			events = trace.map(config.show_event)
 			path = if events.is_empty() {
 				"in `init`"

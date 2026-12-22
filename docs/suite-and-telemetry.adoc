@@ -502,12 +502,15 @@ Otherwise they belong to the state before it.
 
 In `bench_growth_fits`, only the row with a `max_growth_declared` is held to the
 limit. If its `max_growth_judged` is 0 the limit was not checked, and
-`unsettled_reason` says why.
+`unsettled_reason` says why. `growth_ruled_out` is then a power of `n`: growth
+that fast or faster is ruled out at the measured sizes. It is not a verdict, and
+is empty when nothing is ruled out.
 
 A benchmark or profile is fully trusted only when at least 80% of its recorded
 stacks reach the program's entry point. These notes lower the trust to `caveat`:
 
-* `max_growth_not_judged`: a declared growth limit could not be checked.
+* `max_growth_not_judged`: a declared growth limit could not be checked. The message says
+  which growth is ruled out all the same.
 * `stacks_incomplete`: too few stacks are whole, so time or allocations may be
   missing from the callers.
 

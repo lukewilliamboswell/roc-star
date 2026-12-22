@@ -148,6 +148,8 @@ fn checkReasons(db: Database) !void {
 fn checkCaveats(db: Database) !void {
     try expectText(db, "SELECT max_growth_judged || ' ' || max_growth_over || ' ' || max_growth_declared FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND max_growth_declared IS NOT NULL", "0 0 Linear");
     try expectInt(db, "SELECT count(*) FROM notes JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND code='max_growth_not_judged' AND severity='caveat' AND trust_level='caveat'", 1);
+    try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND growth_ruled_out IS NULL AND unsettled_reason LIKE '%; no growth is ruled out'", 1);
+    try expectInt(db, "SELECT count(*) FROM bench_growth_fits WHERE growth_ruled_out IS NOT NULL AND (max_growth_declared IS NULL OR max_growth_judged=1)", 0);
     // One fit carries the verdict, whatever else was fitted.
     try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='growth over its limit' AND max_growth_over=1", 1);
     try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE max_growth_declared IS NULL AND (max_growth_over=1 OR max_growth_judged=1)", 0);
