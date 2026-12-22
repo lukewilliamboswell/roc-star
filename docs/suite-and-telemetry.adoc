@@ -310,7 +310,11 @@ Open the browser report with `TARGET serve results.sqlite`:
   the related targets and those of the same name. The same name does not mean
   that they use the same inputs. For a broken rule or a refuted claim it can also
   offer a test template. Replace `your_machine` or `your_claim` with the name in
-  your code, and the test fails until the fault is fixed.
+  your code, and the test fails until the fault is fixed. A test for a claim
+  holds one input. Run the proof again to cover the others.
+* A claim that only compares one input with a constant, such as `x.lt(200)`, also
+  shows every value of the declared range that breaks it. For any other claim the
+  page shows the input that was found, and does not say whether it is the only one.
 * The address keeps the open tab, so you can bookmark or reload it. It also
   holds the access key of this server, so do not share it.
 * Use *Query with SQL* to inspect the saved rows. Select *Targets needing

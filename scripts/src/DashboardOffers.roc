@@ -91,6 +91,9 @@ DashboardOffers := [].{
 	names : List((Str, Str))
 	names = [
 		("every byte is below 200", "below_200"),
+		("two bytes add up to a byte", "adds_up"),
+		# Its first claim takes a byte too.
+		("claims that compare a byte", "below_200"),
 		("one worker holds the lock", "safe_lock"),
 		("two workers race", "racing_lock"),
 		("count to six", "counter"),
@@ -99,15 +102,28 @@ DashboardOffers := [].{
 		("rules miss a slow leaver", "lingering_mutant.machine"),
 	]
 
+	## The functions to run a test with, and whether it passes. A test holds
+	## one input: a function that is right for it and wrong for the next one
+	## passes.
+	runs : List({ target : Str, function : Str, passes : Bool })
+	runs = [
+		{ target: "every byte is below 200", function: "below_200", passes: Bool.False },
+		{ target: "every byte is below 200", function: "up_to_200", passes: Bool.True },
+		{ target: "two bytes add up to a byte", function: "adds_up", passes: Bool.False },
+	]
+
 	## The fixture with the snippet pasted at its end.
 	filled : Str, Snippet -> Try(Str, [NoNameFor(Str), UnknownPlaceholder(Str)])
-	filled = |source, snippet| {
+	filled = |source, snippet| DashboardOffers.filled_with(DashboardOffers.names, source, snippet)
+
+	filled_with : List((Str, Str)), Str, Snippet -> Try(Str, [NoNameFor(Str), UnknownPlaceholder(Str)])
+	filled_with = |names_for, source, snippet| {
 		text = ["your_machine", "your_claim"].fold(
 			Ok(snippet.text),
 			|held, placeholder| {
 				so_far = held?
 				if so_far.contains(placeholder) {
-					(_, name) = DashboardOffers.names.find_first(|(target, _)| target == snippet.target).map_err(|_| NoNameFor(snippet.target))?
+					(_, name) = names_for.find_first(|(target, _)| target == snippet.target).map_err(|_| NoNameFor(snippet.target))?
 					Ok(so_far.replace_each(placeholder, name))
 				} else {
 					Ok(so_far)

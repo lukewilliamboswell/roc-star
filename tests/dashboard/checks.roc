@@ -31,6 +31,52 @@ refuted = Solve.prove_target({
 below_200 : U8 -> Bool
 below_200 = |x| x < 200
 
+## What that test cannot show: this passes for 200, and the claim is still
+## false.
+up_to_200 : U8 -> Bool
+up_to_200 = |x| x <= 200
+
+expect match Solve.prove(Solve.u8, |x| x.lte(200)) {
+	Ok(Refuted(x)) => {
+		byte = x.value().to_u8_wrap()
+		byte > 200 and !up_to_200(byte)
+	}
+	_ => Bool.False
+}
+
+## Two bytes with names that a test must change: one is a reserved word, and
+## the name in its place must not be the other one.
+overflowed = Solve.prove_target({
+	name: "two bytes add up to a byte",
+	vars: { first: Solve.u8, second: Solve.u8 }.Solve,
+	claim: |v| (v.first + v.second).gte(v.first),
+	variable_names: ["input_2", "if"],
+})
+
+adds_up : U8, U8 -> Bool
+adds_up = |a, b| a + b >= a
+
+## One byte compared with a constant in each way, and three claims that say
+## more than one such comparison. `tests/dashboard/proof.mjs` tries every byte.
+byte_claim = |name, claim| Solve.prove_spec({ name, vars: Solve.u8, claim, variable_names: ["x"] })
+
+compared = Solve.group(
+	"claims that compare a byte",
+	[
+		byte_claim("x < 201", |x| x.lt(201)),
+		byte_claim("x <= 230", |x| x.lte(230)),
+		byte_claim("x > 9", |x| x.gt(9)),
+		byte_claim("x >= 10", |x| x.gte(10)),
+		byte_claim("x == 7", |x| x.eq(7)),
+		byte_claim("x < 255", |x| x.lt(255)),
+		byte_claim("x >= 0 when signed", |x| x.gte_signed(0)),
+		byte_claim("x < 100 when signed", |x| x.lt_signed(100)),
+		byte_claim("x > 5 and x < 200", |x| Solve.all([x.gt(5), x.lt(200)])),
+		byte_claim("not x > 5", |x| x.gt(5).not()),
+		Solve.prove_when_spec({ name: "x < 200 given x > 100", vars: Solve.u8, given: |x| x.gt(100), claim: |x| x.lt(200), variable_names: ["x"] }),
+	],
+)
+
 truncated = Solve.group(
 	"some bytes below 100",
 	[
@@ -267,6 +313,8 @@ target = Star.suite([
 	doubled,
 	refuted,
 	truncated,
+	overflowed,
+	compared,
 	lock_target("one worker holds the lock", safe_lock, "tidy is stable"),
 	lock_target("two workers race", racing_lock, ""),
 	bounded,

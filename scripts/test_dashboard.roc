@@ -290,6 +290,24 @@ check_snippets! = |directory, fixture, snippets| {
 			}
 		}
 	}
+	# A snippet that compiles can still not test what the page says it does.
+	for run in DashboardOffers.runs {
+		match snippets.find_first(|snippet| snippet.target == run.target) {
+			Ok(snippet) => {
+				text = DashboardOffers.filled_with([(run.target, run.function)], source, snippet)?
+				Path.write_utf8!(Path.join(directory, "snippet.roc"), text)?
+				output = roc.output!(["test", "snippet.roc"], directory)?
+				if output.status != Exited(if (run.passes) 0 else 1) {
+					$wrong = $wrong + 1
+					Stdout.line!("FAIL ${snippet.page}: with ${run.function} this test should ${if (run.passes) "pass" else "fail"}:\n${snippet.text}\n${first_problem(output)}")?
+				}
+			}
+			Err(_) => {
+				$wrong = $wrong + 1
+				Stdout.line!("FAIL ${run.target}: the dashboard offers no test for it")?
+			}
+		}
+	}
 	if snippets.is_empty() {
 		Stdout.line!("FAIL snippets: the dashboard offers none")?
 	}
