@@ -119,3 +119,55 @@ Behaviours := [].{
 		if (total > table.budget_s) $found.append("the rows and programs may take ${total.to_str()} s, and the table ${table.budget_s.to_str()} s") else $found
 	}
 }
+
+a_row : Str, Str, Str -> Behaviours.Row
+a_row = |id, case, verdict| {
+	id,
+	case: Ok(case),
+	twin: Err(Missing),
+	promise: "",
+	why: "",
+	verdict,
+	program: "battery",
+	budget_s: 1,
+	setup: Err(Missing),
+	run: [],
+	event: Err(Missing),
+	exit: 0,
+	prints: Err(Missing),
+	not_prints: Err(Missing),
+	state: Err(Missing),
+	files: Err(Missing),
+	requests: Err(Missing),
+	not_on: Err(Missing),
+	known_defect: Err(Missing),
+}
+
+problems_of : List(Behaviours.Row) -> List(Str)
+problems_of = |rows| Behaviours.problems({
+	schema: 1,
+	budget_s: 5,
+	programs: [{ name: "battery", source: "", options: [], budget_s: 3 }],
+	rows,
+	untested: [],
+})
+
+passes = a_row("A-01", "good", "passes")
+
+expect problems_of([passes, a_row("A-01", "bad", "fails")]) == []
+
+# A verdict alone, or beside the same verdict, proves nothing.
+expect problems_of([passes]) == ["A-01 good: no twin has the opposite verdict"]
+
+expect problems_of([a_row("A-01", "bad", "fails"), a_row("A-01", "open", "not judged")]) == ["A-01 bad: no twin has the opposite verdict"]
+
+# A twin of another promise counts only when it is named.
+expect problems_of([a_row("A-02", "bad", "fails"), passes, a_row("A-01", "bad", "fails")]) == ["A-02 bad: no twin has the opposite verdict", "the rows and programs may take 6 s, and the table 5 s"]
+
+expect problems_of([{ ..a_row("A-02", "bad", "fails"), twin: Ok("A-01 good") }, { ..passes, twin: Ok("A-02 bad") }]) == []
+
+expect problems_of([a_row("A-01", "", "does"), a_row("A-01", "", "does")]) == ["A-01 : two rows have this name", "A-01 : two rows have this name"]
+
+expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_s: 11 }]) == ["A-01 slow: a row takes 1 to 10 seconds", "A-01 slow: no program is called none", "the rows and programs may take 14 s, and the table 5 s"]
+
+expect problems_of([a_row("A-01", "odd", "maybe")]) == ["A-01 odd: unknown verdict maybe"]
