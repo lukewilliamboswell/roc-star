@@ -28,7 +28,7 @@ pub fn finding(a: Allocator, kind: []const u8, messages: []const []const u8) !Fi
     if (is(kind, "assertion")) if (after(messages, "[roc expect failed] ")) |text| return .{ .message = try print(a, "Expect failed: {s}", .{text}) };
     if (is(kind, "performance_budget")) if (after(messages, "[roc-star budget exceeded] ")) |text| return budget(a, text);
     if (is(kind, "leak")) return .{ .message = "Memory allocated for this input was never freed" };
-    if (is(kind, "timeout")) return .{ .message = "This input did not finish before its deadline" };
+    if (is(kind, "timeout")) return .{ .message = "This input used more processor time than the limit" };
     if (is(kind, "oom") and after(messages, "[roc-star out of memory] ") != null) return .{ .message = "The program ran out of memory" };
     if (is(kind, "oom")) return .{ .message = "This input used more memory than the limit" };
     if (is(kind, "trace_violation")) return .{ .message = "A trace rule does not hold" };

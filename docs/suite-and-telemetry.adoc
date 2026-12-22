@@ -234,7 +234,7 @@ Common `suite` options:
 `--only=solve,model` or `--only=bench`.
 `--target=NAME`:: Run only one named target from the suite.
 `--time=SECONDS`:: Set the duration of each fuzz campaign.
-`--timeout=SECONDS`:: Bound each target's execution time.
+`--timeout=SECONDS`:: Bound the time on the clock that each target may take.
 `--certify`:: Force independent Binary LRAT proof checking for every `Solve` and
 symbolic `Model` claim in the suite, including proofs above the default
 `certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
