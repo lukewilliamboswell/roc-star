@@ -910,7 +910,9 @@ fn streamWorker(
         } else blk: {
             var pfd: [1]std.c.pollfd = .{.{ .fd = if (pipe_open) stream else -1, .events = std.c.POLL.IN, .revents = 0 }};
             if (!pipe_open and child.id == null) break;
-            const ready = std.c.poll(&pfd, 1, 100);
+            // Not past the deadline, or a worker that ends after it would pass.
+            const left = if (stopped == null) if (deadline_ms) |timeout| timeout -| elapsed(started) else 100 else 100;
+            const ready = std.c.poll(&pfd, 1, @intCast(std.math.clamp(left, 1, 100)));
             if (ready < 0) {
                 if (std.posix.errno(ready) == .INTR) continue;
                 return error.CannotPollTelemetry;
