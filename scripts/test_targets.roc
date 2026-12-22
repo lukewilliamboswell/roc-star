@@ -962,7 +962,7 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 	for (arguments, says) in [(["--agent"], "verdict: INCONCLUSIVE (exit 1)"), ([], "NOT JUDGED and left out of the growth fits")] {
 		late = plain.output!(["bench", "linear", "--no-cpu", "--timeout=0.001"].concat(arguments).concat(short), directory)?
 		late_text = Str.from_utf8_lossy(late.stdout_bytes)
-		if late.status != Exited(1) or !late_text.contains(says) or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") {
+		if late.status != Exited(1) or !late_text.contains(says) or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") or late_text.contains("failed") {
 			return Err(StepFailed("a case over its deadline was called a failure\n${tail(late)}"))
 		}
 	}
