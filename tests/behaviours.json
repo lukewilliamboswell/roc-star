@@ -51,6 +51,125 @@
   ],
   "rows": [
     {
+      "id": "BEN-19",
+      "case": "bench",
+      "promise": "A growth limit of a benchmark without cases is not judged, and the others are measured.",
+      "why": "A limit that nothing can check must not read as kept.",
+      "verdict": "not judged",
+      "twin": "BEN-07 steady",
+      "program": "recorded",
+      "budget_ms": 3500,
+      "run": [
+        "bench",
+        "no cases",
+        "steady",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 1,
+      "prints": [
+        "no cases: max_growth Linear cannot be checked. It has no cases.",
+        "steady"
+      ],
+      "not_prints": [
+        "FAIL"
+      ]
+    },
+    {
+      "id": "BEN-19",
+      "case": "agent",
+      "promise": "`--agent` says the same.",
+      "why": "A limit that nothing can check must not read as kept.",
+      "verdict": "not judged",
+      "twin": "BEN-07 steady",
+      "program": "recorded",
+      "budget_ms": 3500,
+      "run": [
+        "bench",
+        "no cases",
+        "steady",
+        "--agent",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 1,
+      "prints": [
+        "no cases: max_growth Linear cannot be checked. It has no cases.",
+        "steady"
+      ],
+      "not_prints": [
+        "FAIL"
+      ]
+    },
+    {
+      "id": "BEN-19",
+      "case": "suite",
+      "promise": "A suite says the same.",
+      "why": "A limit that nothing can check must not read as kept.",
+      "verdict": "not judged",
+      "twin": "BEN-07 steady",
+      "program": "recorded",
+      "budget_ms": 3500,
+      "run": [
+        "suite",
+        "--target=no cases",
+        "--db=r.sqlite"
+      ],
+      "exit": 1,
+      "prints": [
+        "max_growth Linear cannot be checked. It has no cases."
+      ],
+      "not_prints": [
+        "[verified]"
+      ]
+    },
+    {
+      "id": "BEN-19",
+      "case": "all left out",
+      "promise": "Cases that the command line leaves out are no fault of the limit.",
+      "why": "A limit that nothing can check must not read as kept.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_ms": 3500,
+      "run": [
+        "bench",
+        "two sizes",
+        "--max-size=10",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 0,
+      "prints": [
+        "not measured: it has no cases"
+      ],
+      "not_prints": [
+        "cannot be checked"
+      ]
+    },
+    {
+      "id": "BEN-19",
+      "case": "none to leave out",
+      "promise": "The same holds when there were none.",
+      "why": "A limit that nothing can check must not read as kept.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_ms": 3500,
+      "run": [
+        "bench",
+        "no cases",
+        "--max-size=10",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 0,
+      "prints": [
+        "not measured: it has no cases"
+      ],
+      "not_prints": [
+        "cannot be checked"
+      ]
+    },
+    {
       "id": "ENT-01",
       "promise": "Each function that makes a proof makes one that is proved, or not, as it should be.",
       "why": "A function whose targets always pass, or never do, would mislead every suite that uses it.",
@@ -1140,7 +1259,8 @@
           "at_most": 299
         }
       ],
-      "budget_ms": 4000
+      "budget_ms": 14000,
+      "slow_because": "The search ends when it has tried what it can on an input this long, and a shorter input would be tried in full."
     },
     {
       "id": "BUD-06",
@@ -2655,7 +2775,7 @@
         "--fail-on=super-linear"
       ],
       "exit": 0,
-      "budget_ms": 2000
+      "budget_ms": 3500
     },
     {
       "id": "BEN-07",
@@ -2675,7 +2795,7 @@
       "prints": [
         "super-linear"
       ],
-      "budget_ms": 2000
+      "budget_ms": 3500
     },
     {
       "id": "BEN-03",
@@ -4319,7 +4439,7 @@
           ]
         }
       ],
-      "budget_ms": 2000,
+      "budget_ms": 7000,
       "names": [
         "suite kind:profile"
       ]

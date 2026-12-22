@@ -1173,28 +1173,6 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 			return Err(StepFailed("a limit that three sizes can never check did not say so\n${tail(few)}"))
 		}
 	}
-	# So does one without cases, and a suite says the same. The second run
-	# compares itself with the first.
-	bare = "no cases: max_growth Linear cannot be checked. It has no cases."
-	for arguments in [["bench", "no cases", "deep", "--no-cpu"], ["bench", "no cases", "deep", "--no-cpu", "--agent"]] {
-		none = plain.output!(arguments.concat(short), directory)?
-		none_text = Str.from_utf8_lossy(none.stdout_bytes)
-		if none.status != Exited(1) or !none_text.contains(bare) or none_text.contains("FAIL") or !none_text.contains("deep") {
-			return Err(StepFailed("a limit without cases did not say so\n${tail(none)}"))
-		}
-	}
-	listed = plain.output!(["suite", "--target=no cases", "--db=none.sqlite"], directory)?
-	if listed.status != Exited(1) or !Str.from_utf8_lossy(listed.stdout_bytes.concat(listed.stderr_bytes)).contains("max_growth Linear cannot be checked. It has no cases.") {
-		return Err(StepFailed("a suite did not say that a limit without cases cannot be checked\n${tail(listed)}"))
-	}
-	# The command line removed or replaced these, so nothing is at fault.
-	for arguments in [["three sizes", "--max-size=10"], ["no cases", "--max-size=10"]] {
-		filtered = plain.output!(["bench", "--no-cpu"].concat(arguments).concat(short), directory)?
-		filtered_text = Str.from_utf8_lossy(filtered.stdout_bytes)
-		if filtered.status != Exited(0) or !filtered_text.contains("not measured: it has no cases") or filtered_text.contains("cannot be checked") {
-			return Err(StepFailed("cases left out on the command line failed a limit\n${tail(filtered)}"))
-		}
-	}
 	# Sizes from the command line are the user's choice, and so is the limit's.
 	for (arguments, says) in [(["--sizes=400,800"], "is not judged: size: it has 2 sizes (400, 800)"), (["--fail-on=none"], "cannot be checked")] {
 		allowed = plain.output!(["bench", "three sizes", "--no-cpu"].concat(arguments).concat(short), directory)?

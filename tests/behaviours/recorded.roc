@@ -66,6 +66,8 @@ one_bad_seed = Bench.workload({
 ## Two sizes are too few to check a growth limit, and four are enough.
 four_sizes = Bench.workload({ name: "four sizes", cases: [1000, 2000, 4000, 8000], setup: |size| size, run: |size| spin(size * 100), max_growth: Linear })
 
+no_cases = Bench.workload({ name: "no cases", cases: [], setup: |size| size, run: |size| spin(size * 100), max_growth: Linear })
+
 two_sizes = Bench.workload({ name: "two sizes", cases: [1000, 2000], setup: |size| size, run: |size| spin(size * 100), max_growth: Linear })
 
 ## Two functions call each other in an order that the bits of `path` give, and
@@ -126,6 +128,7 @@ target = Star.suite([
 	),
 	one_bad_seed,
 	two_sizes,
+	no_cases,
 	four_sizes,
 	# 96 MiB that are never written and freed at once: the process never shows
 	# them.
