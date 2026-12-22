@@ -51,6 +51,7 @@ pub fn main(init: std.process.Init) !void {
         defer findings.close();
         try checkDatabase(findings, "error", false);
         try checkModelFindings(findings);
+        try checkProfileFindings(findings);
     }
     for (args[1..]) |path| {
         for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
@@ -102,6 +103,16 @@ fn checkModelFindings(db: Database) !void {
         \\ OR json_array_length(enabled_events_json)+json_array_length(disabled_events_json)<>2
     , 0);
     try expectText(db, "SELECT group_concat(coalesce(enabled_state,'before'),' ') FROM (SELECT enabled_state FROM model_trace_steps JOIN targets USING(target_id) WHERE name='rule broken after ten steps' AND trace_purpose='counterexample' ORDER BY step_idx)", "after after after after after after after after after after before");
+}
+
+/// The app has a module `Engine`, as the platform does.
+fn checkProfileFindings(db: Database) !void {
+    try expectText(db, "SELECT group_concat(DISTINCT kind) FROM frames WHERE module='Engine'", "roc");
+    try expectInt(db, "SELECT count(*)>0 FROM frames WHERE module='Engine' AND name='Engine.positions'", 1);
+    try expectInt(db, "SELECT count(*)>0 FROM frames WHERE module='main' AND kind='roc'", 1);
+    try expectInt(db, "SELECT count(*) FROM frames WHERE kind='roc' AND module NOT IN ('main','Engine')", 0);
+    try expectInt(db, "SELECT count(*) FROM frames WHERE module IN ('Bench','Star','Target','Fuzz') AND kind<>'platform'", 0);
+    try expectInt(db, "SELECT count(*) FROM frames WHERE module='main' AND (name LIKE 'roc_star_%' OR name LIKE '%_for_host%') AND kind<>'platform'", 0);
 }
 
 fn checkDatabase(db: Database, status: []const u8, instrumented: bool) !void {

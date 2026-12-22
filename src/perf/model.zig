@@ -526,7 +526,7 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
                 const entry = try fn_index.getOrPut(arena, .{ .name = f.name, .module = f.module });
                 if (!entry.found_existing) {
                     entry.value_ptr.* = function_cov.items.len;
-                    try function_cov.append(arena, .{ .name = f.name, .module = f.module, .line = f.decl_line, .kind = @tagName(symbols.kindForFrame(f.module, f.name)), .edges = 0, .edges_hit = 0 });
+                    try function_cov.append(arena, .{ .name = f.name, .module = f.module, .line = f.decl_line, .kind = @tagName(f.kind), .edges = 0, .edges_hit = 0 });
                 }
             }
             var out_frames: [symbols.max_frames_per_pc]symbols.Frame = undefined;
@@ -667,7 +667,7 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
     {
         var modules: std.ArrayList([]const u8) = .empty;
         for (b.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
-        for (line_hits.items) |l| if (l.module.len > 0 and symbols.kindForModule(l.module) != .builtin) try modules.append(arena, l.module);
+        for (line_hits.items) |l| if (l.module.len > 0 and !std.mem.eql(u8, l.module, "Builtin")) try modules.append(arena, l.module);
         const hints: []const symbols.Function = if (symbolizer) |sym| sym.functions() else &.{};
         const rows: []const symbols.LineRow = if (symbolizer) |sym| sym.lineRows() else &.{};
         const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, hints, rows);
