@@ -12,14 +12,20 @@ Outcome := [].{
 	Tone : [Good, Caution, Bad, Neutral]
 	Reading : { badge : Str, tone : Outcome.Tone, sentence : Str }
 	Words : { text : Str, tone : Outcome.Tone }
-	Group : [Attention, Running, Limited, Passed, Unrecorded]
+	Group : [Attention, Unfinished, NotRun, Limited, Passed, Unrecorded]
+
+	## Whether the run can still add results. A recording marked as running may
+	## belong to a run that was killed, so `Open` claims neither.
+	Run : [Ended, Stopped, Open]
 
 	## How much a limit matters, the most first. `Scope` is what a check of its
 	## kind never covers, and does not weaken the result.
 	Weight : [MayBeWrong, Distorted, Incomplete, Scope]
 
 	## `text` is an entry of a list. `says` is the same as a sentence of its own.
-	Limit : { weight : Outcome.Weight, text : Str, says : Str }
+	## `shared` is the part that other checks can have in common, and `figure`
+	## is what is this check's own, so that a list can say `shared` once.
+	Limit : { weight : Outcome.Weight, text : Str, says : Str, shared : Str, figure : Str }
 
 	## `extent` says how much was covered. For a model it is the recorded
 	## extent. For a proof it is "Proved", "ProvedUnchecked", "ListCut" or
@@ -40,8 +46,9 @@ Outcome := [].{
 			),
 		}
 		match r.status {
-			"pending" => { badge: "Waiting", tone: Neutral, sentence: "This check has not started." }
-			"running" => { badge: "Running", tone: Neutral, sentence: "This check is still running." }
+			"pending" => { badge: "No result", tone: Neutral, sentence: "This check has not started. ${Outcome.open_run}" }
+			"running" => { badge: "No result", tone: Neutral, sentence: "This check has not finished. ${Outcome.open_run}" }
+			"not_run" => { badge: "Not run", tone: Caution, sentence: "The run ended before this check did, so it has no result." }
 			"finding" => say("Failed", Bad, "This check failed. The recording does not say why")
 			"error" => {
 				badge: "Did not finish",
@@ -123,7 +130,8 @@ Outcome := [].{
 	## much as a failed one, whatever its colour.
 	group : { status : Str, reading : Outcome.Reading } -> Outcome.Group
 	group = |r| match r.status {
-		"pending" | "running" => Running
+		"pending" | "running" => Unfinished
+		"not_run" => NotRun
 		"finding" | "error" | "inconclusive" => Attention
 		_ => if r.reading.badge == "Evidence incomplete" {
 			Attention
@@ -176,10 +184,33 @@ Outcome := [].{
 		}
 	}
 
+	## The one place that says whether a run is over. A recording that can say
+	## for certain that its run is still going needs a change only here.
+	run_of : Decode.Slice -> Outcome.Run
+	run_of = |data| match Decode.text(Decode.first(data, "run_meta"), "status") {
+		"" | "running" => Open
+		"interrupted" => Stopped
+		_ => Ended
+	}
+
+	open_run = "The run did not finish, or is still going."
+
+	## The recorded status. A check without a result in a run that is over was
+	## not run.
+	status_of : Decode.Slice, Decode.Row -> Str
+	status_of = |data, row| {
+		recorded = Decode.text(row, "status")
+		if ["pending", "running"].contains(recorded) and Outcome.run_of(data) != Open {
+			"not_run"
+		} else {
+			recorded
+		}
+	}
+
 	## The reading for one row of `targets`, on the overview or its own page.
 	target : Decode.Slice, Decode.Row -> Outcome.Reading
 	target = |data, row| {
-		status = Decode.text(row, "status")
+		status = Outcome.status_of(data, row)
 		recorded = Decode.text(row, "trust_level")
 		passed = ["verified", "improved"].contains(status)
 		weakened = passed and recorded == "full" and Outcome.limits(data, row).any(|l| Outcome.changes_result(l.weight))
@@ -814,7 +845,10 @@ Outcome := [].{
 	changes_result = |weight| weight == MayBeWrong or weight == Distorted
 
 	sentence_limit : Outcome.Weight, Str -> Outcome.Limit
-	sentence_limit = |weight, text| { weight, text, says: text }
+	sentence_limit = |weight, text| {
+		parts = Outcome.percentage(text)
+		{ weight, text, says: text, shared: parts.shared, figure: parts.figure }
+	}
 
 	note_limit : Decode.Row -> Outcome.Limit
 	note_limit = |note| {
@@ -901,13 +935,72 @@ Outcome := [].{
 	unchecked : Decode.Slice, Decode.Row -> List(Str)
 	unchecked = |data, row| Outcome.by_weight(Outcome.own_limits(data, row)).map(|l| l.text)
 
+	## The parts of a sentence that starts with a percentage of its own, such as
+	## "Only 58% of the CPU samples have a stack", as one to share and one not.
+	percentage : Str -> { shared : Str, figure : Str }
+	percentage = |text| match text.split_first("% of the ") {
+		Ok({ before, after }) if before.starts_with("Only ") => { shared: "Only part of the ${after}", figure: "${before.drop_prefix("Only ")}%" }
+		_ => { shared: text, figure: "" }
+	}
+
+	expect Outcome.percentage("Only 58% of the CPU samples have a stack.") == { shared: "Only part of the CPU samples have a stack.", figure: "58%" }
+
+	Shared : { limit : Outcome.Limit, checks : List({ row : Decode.Row, figure : Str }) }
+
+	## The limits of many checks, each said once with the checks that have it.
+	## A limit that only one check has keeps its full text.
+	shared_limits : Decode.Slice, List(Decode.Row) -> List(Outcome.Shared)
+	shared_limits = |data, rows| {
+		each = rows.map(|row| Outcome.own_limits(data, row).map(|l| { row, limit: l })).join()
+		found = each.fold(
+			[],
+			|out, e| {
+				check = { row: e.row, figure: e.limit.figure }
+				if out.any(|g| g.limit.shared == e.limit.shared) {
+					out.map(
+						|g| if g.limit.shared == e.limit.shared {
+							{ ..g, checks: g.checks.append(check) }
+						} else {
+							g
+						},
+					)
+				} else {
+					out.append({ limit: e.limit, checks: [check] })
+				}
+			},
+		)
+		texts = found.map(
+			|g| if g.checks.len() > 1 {
+				{ ..g, limit: { ..g.limit, text: g.limit.shared } }
+			} else {
+				{ ..g, checks: g.checks.map(|c| { ..c, figure: "" }) }
+			},
+		)
+		[MayBeWrong, Distorted, Incomplete, Scope].map(|weight| texts.keep_if(|g| g.limit.weight == weight)).join()
+	}
+
+	## Grouping loses no figure and no check.
+	expect {
+		row = |id, kind| [("target_id", id), ("kind", kind), ("status", "verified"), ("trust_level", "full")]
+		tried = |id, n| [("target_id", id), ("fuzz_attempted", n), ("fuzz_accepted", "2")]
+		stacks = |id, text| [("target_id", id), ("severity", "caveat"), ("code", "stacks_incomplete"), ("message", text)]
+		data = [("run_meta", [[("status", "ok")]]), ("assurance", [tried("1", "10"), tried("2", "20")]), ("notes", [stacks("3", "Only 58% of the CPU samples have a stack.")])]
+		groups = Outcome.shared_limits(data, [row("1", "fuzz"), row("2", "fuzz"), row("3", "profile")])
+		groups.map(|g| (g.limit.text, g.checks.map(|c| c.figure))) == [("Only 58% of the CPU samples have a stack.", [""]), ("Inputs the campaign did not try.", ["tried 10 and kept 2", "tried 20 and kept 2"])]
+	}
+
 	own_limits : Decode.Slice, Decode.Row -> List(Outcome.Limit)
 	own_limits = |data, row| {
+		match Outcome.status_of(data, row) {
+			"not_run" => return [Outcome.sentence_limit(Incomplete, "The whole check. The run ended before it did.")]
+			"pending" | "running" => return [Outcome.sentence_limit(Incomplete, "Whatever has no result yet. ${Outcome.open_run}")]
+			_ => {}
+		}
 		id = Decode.text(row, "target_id")
 		a = Decode.assurance_for(data, id)
 		status = Decode.text(row, "status")
 		weigh = |yes, weight, text, says| if yes {
-			[{ weight, text, says }]
+			[{ weight, text, says, shared: text, figure: "" }]
 		} else {
 			[]
 		}
@@ -1005,7 +1098,7 @@ Outcome := [].{
 							"Random inputs. Only the declared examples ran."
 						},
 					),
-					beyond(tried > 0, "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}."),
+					beyond(tried > 0, "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}.").map(|l| { ..l, shared: "Inputs the campaign did not try.", figure: "tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}" }),
 					when_(
 						!goals.is_empty(),
 						"${Str.join_with(goals.take_first(6), ", ")}: no passing input reached ${

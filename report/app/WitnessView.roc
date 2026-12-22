@@ -163,12 +163,12 @@ WitnessView := [].{
 								[
 									Html.p_s(parsed.map(|p| p.summary), [Engine.class("muted")]),
 									ReportTable.named(
-										"Recorded states",
+										Called("Recorded states"),
 										[
 											ReportTable.column("seq", "Step"),
 											ReportTable.column("event", "Event"),
 											ReportTable.column("state", "State"),
-											ReportTable.column("note", "Remarks"),
+											ReportTable.quiet("note", "Remarks"),
 										],
 										parsed.map(|p| p.rows),
 									),

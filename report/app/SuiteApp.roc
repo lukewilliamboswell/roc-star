@@ -34,7 +34,9 @@ SuiteApp := [].{
 		tab : Engine.Cell(st, Str),
 		menu : Engine.Cell(st, Str),
 		theme : Engine.Cell(st, Str),
-		welcome_dismissed : Engine.Cell(st, Bool),
+
+		## The shell whose commands the reader wants. The browser keeps it.
+		shell : Engine.Cell(st, Str),
 	}
 
 	lookup : List(SuiteApp.Entry), Route.Location -> Try(SuiteApp.Entry, [Missing])
@@ -69,6 +71,8 @@ SuiteApp := [].{
 	## The browser keeps the theme under this name.
 	theme_key = "roc-star-theme"
 
+	shell_key = "roc-star-shell"
+
 	theme_of : Str -> Str
 	theme_of = |saved| if ["light", "dark"].contains(saved) {
 		saved
@@ -78,11 +82,7 @@ SuiteApp := [].{
 
 	running : Api.Load -> Bool
 	running = |content| match content {
-		Loaded(data) => {
-			meta = Decode.first(data, "run_meta")
-			target = Decode.first(data, "target")
-			Decode.text(meta, "status") == "running" or ["running", "pending"].contains(Decode.text(target, "status"))
-		}
+		Loaded(data) => Decode.text(Decode.first(data, "run_meta"), "status") == "running"
 		_ => False
 	}
 
@@ -195,6 +195,7 @@ SuiteApp := [].{
 				# is left to the link, so that the browser keeps a history entry.
 				Engine.remount_on(page.map(Route.path), || Engine.watch_changes(address, |url| [Engine.command(Engine.replace(url))], Engine.ignore({}))),
 				Engine.watch_changes(cells.theme.signal(), |theme| [Engine.command(Engine.storage_set(Local, { key: SuiteApp.theme_key, value: theme }))], Engine.ignore({})),
+				Engine.watch_changes(cells.shell.signal(), |shell| [Engine.command(Engine.storage_set(Local, { key: SuiteApp.shell_key, value: shell }))], Engine.ignore({})),
 				Engine.watch(title, |text| [Engine.command(Engine.title(text))], Engine.ignore({})),
 				# A new page starts at its content, not at the top bar.
 				Engine.watch_changes(page.map(Route.path), |_| [Engine.command(Focus("suite-main"))], Engine.ignore({})),
@@ -214,7 +215,6 @@ SuiteApp := [].{
 							),
 							|| Engine.text(""),
 						),
-						Engine.when(page.map(|p| p == Suite or p == Modules), || SuiteApp.welcome(cells.welcome_dismissed), || Engine.text("")),
 						Engine.remount_on(
 							path,
 							|| Engine.switch(
@@ -232,6 +232,7 @@ SuiteApp := [].{
 											cells,
 											|document| {
 												target_header = document.map2(location, SuiteApp.current_target)
+												kept = { tab: cells.tab, shell: cells.shell }
 												detail = match kind {
 													"suite" | "sql" => SuiteView.overview(document, location, cells.panel.state(), shortcut, |loc| SuiteApp.clear(cells, loc))
 													"bench" => BenchSuiteView.view(
@@ -241,14 +242,14 @@ SuiteApp := [].{
 														cells.active,
 														cells.secondary,
 														cells.focus,
-														cells.tab,
+														kept,
 														ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
 													)
-													"fuzz" => FuzzView.view(document, token, cells.active, cells.secondary, cells.tab)
-													"model" => ModelView.view(document, token, cells.active, cells.tab)
-													"solve" => SolveView.view(document, token, cells.active, cells.secondary, cells.tab)
-													"mutants" => MutantsView.view(document, target_header, token, cells.refresh.signal(), cells.active, cells.tab)
-													_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus, cells.tab)
+													"fuzz" => FuzzView.view(document, token, cells.active, cells.secondary, kept)
+													"model" => ModelView.view(document, token, cells.active, kept)
+													"solve" => SolveView.view(document, token, cells.active, cells.secondary, kept)
+													"mutants" => MutantsView.view(document, target_header, token, cells.refresh.signal(), cells.active, kept)
+													_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus, kept)
 												}
 												Html.div(
 													"suite-document",
@@ -314,8 +315,8 @@ SuiteApp := [].{
 			"model" => check(["run", "rules", "traces", "frontier", "events", "edges", "claims"])
 			"fuzz" => check(["progress", "examples", "regions", "goals", "trace_events", "trace_rules", "findings", "frontier"])
 			"solve" => check(["claims", "variables", "blast_ops", "eval_nodes"])
-			"bench" => ["run_meta", "target", "notes", "commands", "cases", "metrics", "growth", "functions", "frames", "sources"]
-			"profile" => ["run_meta", "target", "notes", "commands", "inputs", "weights", "lines", "functions", "stacks", "frames", "sources"]
+			"bench" => ["run_meta", "target", "notes", "related_links", "commands", "cases", "metrics", "growth", "functions", "frames", "sources"]
+			"profile" => ["run_meta", "target", "notes", "related_links", "commands", "inputs", "weights", "lines", "functions", "stacks", "frames", "sources"]
 			_ => ["run_meta", "target", "notes", "commands"]
 		}
 	}
@@ -463,27 +464,6 @@ SuiteApp := [].{
 			],
 		)
 	}
-
-	welcome : Engine.Cell(st, Bool) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	welcome = |dismissed| Engine.when(
-		dismissed.signal().map(|hidden| !hidden),
-		|| Engine.element(
-			"aside",
-			[Engine.class("suite-welcome"), Engine.attr("aria-label", "About the experimental suite report"), Engine.test_id("suite-welcome")],
-			[
-				Html.div(
-					"suite-welcome-copy",
-					[
-						Engine.element("strong", [], [Engine.text("This suite report is experimental")]),
-						Engine.element("a", [Engine.attr("href", "https://github.com/lukewilliamboswell/roc-star/issues"), Engine.attr("rel", "noreferrer")], [Engine.text("Share feedback on GitHub")]),
-					],
-				),
-				Html.button("Dismiss", [Engine.attr("aria-label", "Dismiss experimental report banner"), Engine.test_id("suite-welcome-dismiss")], Engine.handle(|_| [dismissed.set(True)])),
-			],
-		),
-		|| Engine.text(""),
-	)
 
 	## Follow recorded suite order, including checks from other disciplines.
 	neighbours : List(Decode.Row), Decode.Row -> { previous : Decode.Row, next : Decode.Row, position : Str }
@@ -656,7 +636,7 @@ SuiteApp := [].{
 									Html.p_s(meta.map(SuiteView.measurement), [Engine.test_id("suite-measurement")]),
 									CheckPage.facts(meta.map(SuiteApp.env_rows)),
 									Engine.when(meta.map(|r| Decode.text(r, "instrumented") == "1"), || Html.p("Fuzzing instrumentation was on. Times and CPU figures are higher than normal.", "banner warn"), || Engine.text("")),
-									Engine.each(data.map(|doc| Engine.Rows.distinct(Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty()), |note| Decode.text(note, "note_id"))), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [Engine.class("suite-note")])),
+									Engine.each(data.map(|doc| Engine.Rows.distinct(Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty()), |note| Decode.text(note, "note_id"))), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [])),
 								],
 							),
 							|| Engine.text(""),
@@ -664,7 +644,6 @@ SuiteApp := [].{
 						Engine.element(
 							"button",
 							[
-								Engine.class("suite-theme"),
 								Engine.attr_s("title", cells.theme.signal().map(|_| "Change between light, dark and the system's theme")),
 								Engine.on_click(
 									Engine.handle(

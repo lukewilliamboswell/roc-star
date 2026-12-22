@@ -18,9 +18,9 @@ ProfileView := [].{
 	col = ReportTable.column
 	tabs = ["Inputs", "Stacks & source"]
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token_, probe, input, source, focus, tab| {
+	view = |data, token_, probe, input, source, focus, kept| {
 		everything : List(Str)
 		everything = []
 		Engine.state(
@@ -29,7 +29,7 @@ ProfileView := [].{
 				document = data.lift()
 				token = token_.lift()
 				items = document.map(|d| Decode.rows(d, "inputs"))
-				visible = items.map2(chosen.signal(), ProfileView.kept)
+				visible = items.map2(chosen.signal(), ProfileView.only)
 				selection = SliceUi.selected(visible, "input_id", input)
 				probe_inputs = { selection, visible, all: chosen.signal().map(|ids| ids.is_empty()) }.Engine.Signal.map(
 					|r| (
@@ -45,7 +45,7 @@ ProfileView := [].{
 				CheckPage.body({
 					data: document,
 					token,
-					tab,
+					kept,
 					row: target,
 					evidence_title: Engine.const("Where the time and memory went"),
 					evidence: [
@@ -104,7 +104,7 @@ ProfileView := [].{
 					next: [ProbeView.profile(token, target.map(|r| Decode.uint(r, "target_id")), probe_inputs, probe.lift())],
 					details: [
 						{ id: "inputs", label: "Saved inputs table", hidden: items.map(|rs| rs.is_empty()), body: || ProfileView.input_table(items) },
-						{ id: "coverage", label: "Function coverage", hidden: functions.map(|rs| rs.is_empty()), body: || ReportTable.named("Function coverage", [ProfileView.col("name", "Function"), ProfileView.col("module", "Module"), ProfileView.col("line", "Line"), ProfileView.col("edges_hit", "Branches run"), ProfileView.col("edges_total", "Branches")], functions) },
+						{ id: "coverage", label: "Function coverage", hidden: functions.map(|rs| rs.is_empty()), body: || ReportTable.named(Called("Function coverage"), [ProfileView.col("name", "Function"), ProfileView.col("module", "Module"), ProfileView.col("line", "Line"), ProfileView.col("edges_hit", "Branches run"), ProfileView.col("edges_total", "Branches")], functions) },
 					],
 				})
 			},
@@ -132,7 +132,7 @@ ProfileView := [].{
 				"suite-panel suite-profile-selected",
 				[
 					Engine.element(
-						"h2",
+						"h3",
 						[],
 						[
 							Engine.text_s(
@@ -146,7 +146,7 @@ ProfileView := [].{
 							),
 						],
 					),
-					Html.p_s(p.selection.map(ProfileView.input_summary), [Engine.class("bench-section-note")]),
+					Html.p_s(p.selection.map(ProfileView.input_summary), [Engine.class("check-note")]),
 					WitnessView.preview(p.token, p.selection.map(|r| Decode.text(r, "witness_id"))),
 					Engine.when(p.visible.map(|rs| rs.len() > 1), || SliceUi.pick(p.visible.map(|rs| rs.map(|r| r.append(("choice", ProfileView.input_name(r))))), "input_id", "choice", "Saved input", p.input), || Engine.text("")),
 				],
@@ -178,7 +178,7 @@ ProfileView := [].{
 					Html.div(
 						"bench-section-head",
 						[
-							Engine.element("h2", [], [Engine.text_s(items.map(|rs| "Cost of ${Fmt.plural(rs.len(), "saved input", "saved inputs")}"))]),
+							Engine.element("h3", [], [Engine.text_s(items.map(|rs| "Cost of ${Fmt.plural(rs.len(), "saved input", "saved inputs")}"))]),
 							Html.div(
 								"toolbar",
 								[
@@ -234,7 +234,7 @@ ProfileView := [].{
 						],
 					),
 					ChartFrame.brushed("profile-inputs", "Input cost by size", frame, chosen, |id| [p.input.set(id)]),
-					Html.p("Select a point to see its input. Drag across several to profile only those again.", "bench-section-note"),
+					Html.p("Select a point to see its input. Drag across several to profile only those again.", "check-note"),
 					Engine.when(
 						chosen.signal().map(|ids| !ids.is_empty()),
 						|| Html.div(
@@ -251,8 +251,8 @@ ProfileView := [].{
 		},
 	)
 
-	kept : List(Decode.Row), List(Str) -> List(Decode.Row)
-	kept = |rows, ids| if ids.is_empty() {
+	only : List(Decode.Row), List(Str) -> List(Decode.Row)
+	only = |rows, ids| if ids.is_empty() {
 		rows
 	} else {
 		rows.keep_if(|r| ids.contains(Decode.text(r, "input_id")))
@@ -291,7 +291,7 @@ ProfileView := [].{
 
 	input_table : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 	input_table = |items| ReportTable.named(
-		"Saved inputs",
+		Called("Saved inputs"),
 		[
 			ProfileView.col("short", "Input"),
 			ProfileView.col("origin_fmt", "Origin"),
@@ -418,7 +418,7 @@ ProfileView := [].{
 									Html.div(
 										"bench-section-head",
 										[
-											Html.h2("Which calls the cost was in", ""),
+											Html.h3("Which calls the cost was in", ""),
 											Html.select(
 												Engine.const("Profile series"),
 												displayed,
@@ -446,7 +446,7 @@ ProfileView := [].{
 					|| Html.div(
 						"suite-panel",
 						[
-							Html.h2("What each line cost", ""),
+							Html.h3("What each line cost", ""),
 							SliceUi.pick_with(choices, "frame_id", "choice", "Function", current, focus),
 							SourcePane.browse({
 								uid: "profile-source",

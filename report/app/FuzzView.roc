@@ -11,9 +11,9 @@ import SliceUi
 import WitnessView
 
 FuzzView := [].{
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, active, witness, tab| {
+	view = |data, token, active, witness, kept| {
 		findings = data.map(|d| Decode.rows(d, "findings").map(|f| f.append(("choice", FuzzView.finding_label(f)))))
 		finding = SliceUi.selected(findings, "finding_id", active)
 		CheckPage.body({
@@ -61,15 +61,15 @@ FuzzView := [].{
 			),
 			next: [],
 			details: [
-				{ id: "progress", label: "Progress", hidden: data.map(|d| Decode.rows(d, "progress").is_empty()), body: || FuzzView.progress(data, token, witness) },
-				{ id: "cost", label: "Most costly inputs", hidden: data.map(|d| Decode.rows(d, "frontier").is_empty()), body: || FuzzView.costly(data, token, witness) },
-				{ id: "goals", label: "Inputs that reached goals", hidden: data.map(|d| !Decode.rows(d, "goals").any(|g| !Decode.text(g, "witness_id").is_empty())), body: || FuzzView.goal_inputs(data, token, witness) },
+				{ id: "progress", label: "Progress", hidden: data.map(|d| Decode.rows(d, "progress").is_empty()), body: || FuzzView.progress(data, token, witness, kept.shell) },
+				{ id: "cost", label: "Most costly inputs", hidden: data.map(|d| Decode.rows(d, "frontier").is_empty()), body: || FuzzView.costly(data, token, witness, kept.shell) },
+				{ id: "goals", label: "Inputs that reached goals", hidden: data.map(|d| !Decode.rows(d, "goals").any(|g| !Decode.text(g, "witness_id").is_empty())), body: || FuzzView.goal_inputs(data, token, witness, kept.shell) },
 				{
 					id: "examples",
 					label: "Examples",
 					hidden: data.map(|d| Decode.rows(d, "examples").is_empty()),
 					body: || ReportTable.typed(
-						"Declared examples",
+						Called("Declared examples"),
 						[
 							ReportTable.words("Example", |e| Decode.text(e, "name")),
 							ReportTable.result("Result", FuzzView.example_outcome),
@@ -103,7 +103,7 @@ FuzzView := [].{
 				{ id: "memory", label: "Memory", hidden: data.map(|d| Decode.rows(d, "regions").is_empty()), body: || FuzzView.memory(data) },
 				{ id: "trace", label: "Recorded events", hidden: data.map(|d| Decode.rows(d, "trace_events").is_empty() and Decode.rows(d, "trace_rules").is_empty()), body: || FuzzView.trace(data) },
 			],
-			tab,
+			kept,
 		})
 	}
 
@@ -153,7 +153,8 @@ FuzzView := [].{
 		}
 		[
 			if attempted == 0 {
-				[("Random inputs tried", "None")]
+				# The page says it as a limit.
+				[]
 			} else {
 				[("Random inputs tried", Fmt.grouped(attempted)), ("Kept", Fmt.grouped(Decode.uint(a, "fuzz_accepted")))]
 			},
@@ -163,7 +164,7 @@ FuzzView := [].{
 		].join()
 	}
 
-	expect FuzzView.tried([("assurance", [[("fuzz_attempted", "0"), ("fuzz_examples_total", "2")]])]) == [("Random inputs tried", "None"), ("Declared examples", "2")]
+	expect FuzzView.tried([("assurance", [[("fuzz_attempted", "0"), ("fuzz_examples_total", "2")]])]) == [("Declared examples", "2")]
 
 	# ------------------------------------------------------------- failure
 
@@ -383,12 +384,12 @@ FuzzView := [].{
 
 	goal_table : Signal(ctx, Decode.Slice) -> Elem(ctx)
 	goal_table = |data| ReportTable.typed(
-		"Goals",
+		Called("Goals"),
 		[
 			ReportTable.words("Goal", |g| Outcome.goal_name(Decode.text(g, "name"))),
 			ReportTable.result("Result", FuzzView.goal_result),
 			ReportTable.number("Inputs that reached it", |g| Fmt.grouped(Decode.uint(g, "hit_inputs"))),
-			ReportTable.words(
+			ReportTable.remarks(
 				"First reached by",
 				|g| match Decode.text(g, "first_source") {
 					"example" => "An example"
@@ -407,38 +408,39 @@ FuzzView := [].{
 	)
 
 	## An input picked on a chart, with the commands that act on it.
-	saved : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Str, Signal(ctx, Str) -> Elem(ctx)
-	saved = |data, token, id, kind, metric| Engine.when(
+	saved : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Str, Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	saved = |data, token, id, kind, metric, shell| Engine.when(
 		id.map(|n| !n.is_empty()),
 		|| Html.div(
 			"check-saved",
 			[
 				WitnessView.view(token, id),
 				CheckPage.command_list({ data, id, metric }.Engine.Signal.map(|v| Decode.rows(v.data, "commands").keep_if(|c|
-					Decode.text(c, "subject_kind") == kind and Decode.text(c, "witness_id") == v.id and (v.metric.is_empty() or Decode.text(c, "metric") == v.metric)))),
+					Decode.text(c, "subject_kind") == kind and Decode.text(c, "witness_id") == v.id and (v.metric.is_empty() or Decode.text(c, "metric") == v.metric))), shell, "Commands for this input"),
 			],
 		),
 		|| Html.p("No input was saved here.", "muted"),
 	)
 
-	goal_inputs : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	goal_inputs : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	goal_inputs = |data, token, witness| {
+	goal_inputs = |data, token, witness, shell| {
 		goals = data.map(|d| Decode.rows(d, "goals").keep_if(|g| !Decode.text(g, "witness_id").is_empty()).map(|g| g.append(("label", Outcome.goal_name(Decode.text(g, "name"))))))
 		Html.div(
 			"suite-lenses",
 			[
 				SliceUi.pick(goals, "witness_id", "label", "Goal", witness),
-				FuzzView.saved(data, token, goals.map2(witness.signal(), FuzzView.chart_witness), "goal", Engine.const("")),
+				FuzzView.saved(data, token, goals.map2(witness.signal(), FuzzView.chart_witness), "goal", Engine.const(""), shell),
 			],
 		)
 	}
 
 	# ------------------------------------------------------------- details
 
-	progress : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	progress : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	progress = |data, token, witness| {
+	progress = |data, token, witness, shell| {
 		ticks = data.map(|d| Decode.rows(d, "progress"))
 		goals = data.map(|d| Decode.rows(d, "goals"))
 		pin = goals.map2(
@@ -458,20 +460,29 @@ FuzzView := [].{
 						"",
 						[
 							Chart.view("fuzz-discovery", "Code reached over time", ticks.map2(goals, DrawFuzz.coverage), |id| [witness.set(id)]),
-							Html.p("The line counts the branches of the code that some input has taken. A diamond marks the first input that reached a goal.", "check-note"),
+							Html.p_s(
+								goals.map(
+									|gs| if gs.any(|g| !Decode.text(g, "first_elapsed_ms").is_empty()) {
+										"The line counts the branches of the code that some input has taken. A diamond marks the first input that reached a goal."
+									} else {
+										"The line counts the branches of the code that some input has taken."
+									},
+								),
+								[Engine.class("check-note")],
+							),
 						],
 					),
 					|| Engine.text(""),
 				),
-				Engine.when(pin.map(|id| !id.is_empty()), || FuzzView.saved(data, token, pin, "goal", Engine.const("")), || Engine.text("")),
+				Engine.when(pin.map(|id| !id.is_empty()), || FuzzView.saved(data, token, pin, "goal", Engine.const(""), shell), || Engine.text("")),
 				Chart.view("fuzz-throughput", "Share of inputs the check kept", ticks.map(DrawFuzz.rejections), |_| []),
 			],
 		)
 	}
 
-	costly : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	costly : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	costly = |data, token, witness| Engine.state(
+	costly = |data, token, witness, shell| Engine.state(
 		"",
 		|metric| {
 			doc = data.lift()
@@ -517,7 +528,7 @@ FuzzView := [].{
 					Chart.view("fuzz-frontier", "Cost by input size", { points, chosen, picked }.Engine.Signal.map(|v| FuzzView.frontier_plot(v.points, v.chosen, v.picked)), |id| [witness.set(id)]),
 					Engine.when(omitted.map(|n| n > 0), || Html.p_s(omitted.map(|n| "${Fmt.plural(n, "size has", "sizes have")} no point, because the size or the cost is zero."), [Engine.class("check-note")]), || Engine.text("")),
 					Html.p("Select a point to see its input.", "check-note"),
-					FuzzView.saved(doc, token.lift(), picked, "frontier", chosen),
+					FuzzView.saved(doc, token.lift(), picked, "frontier", chosen, shell),
 				],
 			)
 		},
@@ -598,11 +609,11 @@ FuzzView := [].{
 					),
 					Engine.when(inside.map2(shown, |rs, ys| rs.len() > ys.len()), || Html.button_s(inside.map(|rs| "Show all ${Fmt.grouped(rs.len())} regions"), [Engine.class("small"), Engine.test_id("fuzz-all-regions")], panel.update(|p| { ..p, all: True })), || Engine.text("")),
 					ReportTable.typed(
-						"Memory asked for",
+						Titled("Memory asked for"),
 						[
 							ReportTable.words("Region", |r| Outcome.region(Decode.text(r, "name"))),
 							ReportTable.number("Total", |r| FuzzView.bytes(r, "requested_bytes")),
-							ReportTable.number("Baseline", |r| FuzzView.bytes(r, "baseline_requested_bytes")),
+							ReportTable.quietly(ReportTable.number("Baseline", |r| FuzzView.bytes(r, "baseline_requested_bytes"))),
 							ReportTable.result("Compared", |r| Outcome.baseline(Decode.text(r, "baseline_status"))),
 							ReportTable.number(
 								"Inputs",
@@ -634,7 +645,7 @@ FuzzView := [].{
 			"suite-lenses",
 			[
 				ReportTable.typed(
-					"Trace rules",
+					Titled("Trace rules"),
 					[
 						ReportTable.words("Rule", |r| Decode.text(r, "sentence")),
 						ReportTable.result(
@@ -666,7 +677,7 @@ FuzzView := [].{
 					|| Engine.text(""),
 				),
 				ReportTable.typed(
-					"Events",
+					Titled("Events"),
 					[
 						ReportTable.number("Step", |r| Decode.text(r, "seq")),
 						ReportTable.words(

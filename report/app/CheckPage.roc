@@ -34,9 +34,12 @@ CheckPage := [].{
 		next : List(Elem(ctx)),
 		details : List(CheckPage.Detail(ctx)),
 
-		## The selected detail tab. Its id is part of the page's address.
-		tab : Engine.Cell(st, Str),
+		kept : CheckPage.Kept(st),
 	}
+
+	## What outlives a page: the selected detail tab, whose id is part of the
+	## address, and the shell the reader chose for commands.
+	Kept(st) : { tab : Engine.Cell(st, Str), shell : Engine.Cell(st, Str) }
 
 	## Use as `CheckPage.body({ .. })` below `CheckPage.header`.
 	body : CheckPage.Body(ctx, st) -> Elem(ctx)
@@ -45,7 +48,7 @@ CheckPage := [].{
 		gaps = props.data.map2(props.row, |d, r| Outcome.limits(d, r).map(|l| l.text))
 		commands = props.data.map2(props.subjects, CheckPage.commands_for)
 		notes = props.data.map(|d| Decode.rows(d, "notes").keep_if(|n| !Decode.text(n, "target_id").is_empty() and !Outcome.is_gap(n) and !["trace_target", "empty_mutant_inventory"].contains(Decode.text(n, "code"))))
-		links = props.data.map(Decode.related_links)
+		links = props.data.map2(props.row, Decode.links_of)
 		details = props.details.append({
 			id: "notes",
 			label: "Notes",
@@ -75,7 +78,7 @@ CheckPage := [].{
 					[
 						Html.h2("What to do next", ""),
 						# The list of the whole run, which mutants use, has no commands.
-						Engine.when(props.data.map(|d| Decode.missing(d, ["commands"]).is_empty()), || CheckPage.command_list(commands), || Engine.text("")),
+						Engine.when(props.data.map(|d| Decode.missing(d, ["commands"]).is_empty()), || CheckPage.command_list(commands, props.kept.shell, "Commands"), || Engine.text("")),
 						Html.div("check-next-more", props.next),
 						CheckPage.related(links, props.token),
 					],
@@ -88,7 +91,7 @@ CheckPage := [].{
 						CheckPage.gap_list(gaps),
 					],
 				),
-				CheckPage.detail_section(details, props.tab),
+				CheckPage.detail_section(details, props.kept.tab),
 			],
 		)
 	}
@@ -101,7 +104,7 @@ CheckPage := [].{
 		limit = data.map2(row, Outcome.limit_beside_failure)
 		Engine.element(
 			"header",
-			[Engine.class_s(reading.map(|r| "check-header ${Outcome.tone_class(r.tone)}"))],
+			[Engine.class("check-header")],
 			[
 				Html.p_s(data.map2(row, CheckPage.kind_line), [Engine.class("suite-kind")]),
 				Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
@@ -109,7 +112,7 @@ CheckPage := [].{
 					"check-result",
 					[
 						CheckPage.badge(reading),
-						Engine.element("p", [Engine.class("check-sentence"), Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
+						Engine.element("p", [Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
 					],
 				),
 				Engine.when(limit.map(|text| !text.is_empty()), || Engine.element("p", [Engine.class("check-limit"), Engine.test_id("check-limit")], [CheckPage.rich(limit)]), || Engine.text("")),
@@ -233,17 +236,33 @@ CheckPage := [].{
 				[Engine.class("check-section check-details"), Engine.test_id("check-details")],
 				[
 					Html.h2("Details", ""),
-					SuiteLenses.strip({
-						label: "Details",
-						group: "details",
-						tabs: details.map(|d| { id: d.id, label: d.label, hidden: d.hidden }),
-						current,
-						click: |id| Engine.handle(|_| [tab.set(id)]),
-						key: Engine.handle_by({ current, visible }.Engine.Signal.map(|v| v), |v, press| [tab.set(SuiteLenses.beside(v.visible, v.current, press.heard == SuiteLenses.right))]),
-					}),
+					Engine.when(
+						visible.map(|ids| ids.len() < 2),
+						|| Engine.element("h3", [], [Engine.text_s(visible.map(|ids| details.find_first(|d| ids.contains(d.id)).map_ok(|d| d.label) ?? ""))]),
+						|| SuiteLenses.strip({
+							label: "Details",
+							group: "details",
+							tabs: details.map(|d| { id: d.id, label: d.label, hidden: d.hidden }),
+							current,
+							click: |id| Engine.handle(|_| [tab.set(id)]),
+							key: Engine.handle_by({ current, visible }.Engine.Signal.map(|v| v), |v, press| [tab.set(SuiteLenses.beside(v.visible, v.current, press.heard == SuiteLenses.right))]),
+						}),
+					),
 					Engine.element(
 						"div",
-						[Engine.class("check-detail"), Engine.attr("role", "tabpanel")],
+						[
+							Engine.class("check-detail"),
+							Engine.attr_presence(
+								"role",
+								visible.map(
+									|ids| if ids.len() < 2 {
+										Absent
+									} else {
+										Present("tabpanel")
+									},
+								),
+							),
+						],
 						[
 							Engine.switch(
 								current,
@@ -347,7 +366,13 @@ CheckPage := [].{
 			Ok(pct) => ", ${Fmt.fixed(pct, 0)}% caught"
 			Err(_) => ""
 		}
-		"${what}${state}${score}"
+		note = l.note.replace_first("1 witness", "1 shared input").replace_first(" witnesses", " shared inputs")
+		more = if note.ends_with(" shared input") or note.ends_with(" shared inputs") {
+			", ${note}"
+		} else {
+			""
+		}
+		"${what}${more}${state}${score}"
 	}
 
 	# ------------------------------------------------------------ commands
@@ -357,7 +382,10 @@ CheckPage := [].{
 		rows = Decode.rows(data, "commands")
 		of = |subject| rows.keep_if(|r| Decode.text(r, "subject_kind") == subject.kind and Decode.text(r, "subject_id") == subject.id)
 		chosen = subjects.map(of).join()
-		chosen.concat(rows.keep_if(|r| Decode.text(r, "subject_kind") == "target"))
+		all = chosen.concat(rows.keep_if(|r| Decode.text(r, "subject_kind") == "target"))
+		# A command that only prints comes after those that run the check.
+		shows = |r| Decode.text(r, "action") == "show"
+		all.drop_if(shows).concat(all.keep_if(shows))
 	}
 
 	shells : List(Decode.Row) -> List(Str)
@@ -372,17 +400,18 @@ CheckPage := [].{
 
 	## The commands the server sent, ready to run as they are. Nothing on this
 	## side builds or edits command text.
-	command_list : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
-	command_list = |rows| Engine.state(
-		{ shell: "", box: Engine.outbox({}), copied: "", blocked: False },
+	command_list : Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str), Str -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	command_list = |rows, wanted, title| Engine.state(
+		{ box: Engine.outbox({}), copied: "", blocked: False },
 		|state| {
 			all = rows.lift()
 			held = state.signal()
 			offered = all.map(CheckPage.shells)
 			shell = offered.map2(
-				held,
-				|names, s| if names.contains(s.shell) {
-					s.shell
+				wanted.signal(),
+				|names, name| if names.contains(name) {
+					name
 				} else {
 					names.first() ?? ""
 				},
@@ -404,8 +433,8 @@ CheckPage := [].{
 					),
 					Engine.when(
 						offered.map(|names| names.len() > 1),
-						|| Html.div(
-							"bench-segment",
+						|| Html.div_attrs(
+							[Engine.class("bench-segment check-shell"), Engine.attr("role", "group"), Html.aria_label("Shell for the commands")],
 							["powershell", "sh"].map(
 								|name|
 									Html.button(
@@ -431,23 +460,26 @@ CheckPage := [].{
 												),
 											),
 										],
-										state.update(|s| { ..s, shell: name, copied: "" }),
+										Engine.handle(|_| [wanted.set(name)]),
 									),
 							),
 						),
 						|| Engine.text(""),
 					),
-					Engine.each(
-						shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "command_id"))),
-						|entry| {
-							r = entry.item()
-							Html.div(
-								"check-command",
-								[
-									Html.div(
-										"check-command-head",
+					Engine.element(
+						"ul",
+						[Html.aria_label(title)],
+						[
+							Engine.each(
+								shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "command_id"))),
+								|entry| {
+									r = entry.item()
+									Engine.element(
+										"li",
+										[Engine.class("check-command-row")],
 										[
-											Engine.element("h3", [], [Engine.text_s(r.map(|c| Decode.text(c, "label")))]),
+											Html.span_s(r.map(|c| Decode.text(c, "label")), []),
+											Html.pre_s(r.map(|c| Decode.text(c, "text")), [Engine.class("suite-source check-command-text")]),
 											Html.button_s(
 												r.map2(
 													held.lift_row(),
@@ -458,7 +490,6 @@ CheckPage := [].{
 													},
 												),
 												[
-													Engine.class("small"),
 													Engine.test_id("check-copy-command"),
 													Engine.attr_s(
 														"aria-label",
@@ -475,11 +506,10 @@ CheckPage := [].{
 												state.lift_row().update_by(r, |s, c| { ..s, box: s.box.post((Decode.text(c, "command_id"), Decode.text(c, "text"))), copied: "" }),
 											),
 										],
-									),
-									Html.pre_s(r.map(|c| Decode.text(c, "text")), [Engine.class("suite-source check-command-text")]),
-								],
-							)
-						},
+									)
+								},
+							),
+						],
 					),
 					Engine.when(all.map(|rs| rs.is_empty()), || Html.p("This recording has no command for this check.", "muted"), || Engine.text("")),
 					Html.p_s(
@@ -492,7 +522,7 @@ CheckPage := [].{
 								"Copied."
 							},
 						),
-						[Engine.class("muted check-copy-status"), Engine.attr("role", "status")],
+						[Engine.class("muted"), Engine.attr("role", "status")],
 					),
 				],
 			)
@@ -509,7 +539,7 @@ CheckPage := [].{
 			|state| {
 				text = props.text.lift()
 				Html.div(
-					"check-command",
+					"",
 					[
 						Engine.on_post(
 							state.signal().map(|s| s.box),
@@ -534,7 +564,7 @@ CheckPage := [].{
 						),
 						Html.p(props.note, "check-note"),
 						Html.pre_s(text, [Engine.class("suite-source check-command-text"), Engine.test_id("check-roc")]),
-						Html.p_s(state.signal().map(|s| s.notice), [Engine.class("muted check-copy-status"), Engine.attr("role", "status")]),
+						Html.p_s(state.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
 					],
 				)
 			},
