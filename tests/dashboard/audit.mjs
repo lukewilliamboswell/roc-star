@@ -169,11 +169,13 @@ function audit({ least_contrast, least_ring_contrast, least_target, least_chart_
 
   // An axis never repeats a label. Its labels are numbers that share a line,
   // are evenly spaced and never turn back; the values of a bar chart are not.
+  // A cut name and an address are no numbers, however evenly the blocks of a
+  // flame chart stand.
   for (const [svg, lines] of charts) {
     const ticks = [...new Set(lines)].map((line) => {
       const box = line.getBoundingClientRect();
       const text = line.textContent.trim();
-      const number = /^[-+−]?(\d[\d,]*\.?\d*|\.\d+)\s*([kKMGBT]?)\s*[^\d\s]{0,3}$/.exec(text);
+      const number = /^(?!0x)[-+−]?(\d[\d,]*\.?\d*|\.\d+)\s*([kKMGBT]?)\s*[^\d\s…]{0,3}$/.exec(text);
       const scale = { k: 1e3, K: 1e3, M: 1e6, G: 1e9, B: 1e9, T: 1e12 }[number?.[2]] ?? 1;
       return { text, value: number ? Number(number[1].replaceAll(",", "")) * scale : NaN, row: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right), x: box.x + box.width / 2, y: box.y + box.height / 2, axis: line.closest("[data-axis]")?.dataset.axis };
     });
@@ -230,7 +232,10 @@ function audit({ least_contrast, least_ring_contrast, least_target, least_chart_
 
   // A control is large enough to hit, or has space around it. A link in a line
   // of text, and one that a larger control repeats, are as large as they can be.
+  // Where the page stands does not matter: a control that scrolls can come
+  // next to every control in a bar that stays.
   const small = (box) => box.width < least_target - 0.05 || box.height < least_target - 0.05;
+  const pinned = (control) => { for (let e = control; e; e = e.parentElement) if (["sticky", "fixed"].includes(getComputedStyle(e).position)) return e; return null; };
   const boxes = controls.map((control) => ({ control, box: control.getBoundingClientRect() }));
   const in_text = (control) => getComputedStyle(control).display === "inline" && !(control instanceof SVGElement) && [...control.parentElement.childNodes].some((n) => n !== control && n.textContent.trim());
   for (const { control, box } of boxes) {
@@ -238,7 +243,8 @@ function audit({ least_contrast, least_ring_contrast, least_target, least_chart_
     const href = control.getAttribute("href");
     if (href && boxes.some((other) => other.control !== control && other.control.getAttribute("href") === href && !small(other.box))) continue;
     const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
-    const near = boxes.find((other) => {
+    const bar = pinned(control);
+    const near = boxes.find((other) => pinned(other.control) && !pinned(other.control).contains(control) && !bar) ?? boxes.find((other) => {
       if (other.control === control || other.control.contains(control) || control.contains(other.control)) return false;
       const away = Math.hypot(Math.max(other.box.left - x, 0, x - other.box.right), Math.max(other.box.top - y, 0, y - other.box.bottom));
       const apart = Math.hypot(other.box.x + other.box.width / 2 - x, other.box.y + other.box.height / 2 - y);
