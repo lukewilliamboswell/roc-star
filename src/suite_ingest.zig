@@ -873,6 +873,7 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, probe_seq: i64, report
         if (try stmt.step() != .row) continue;
         const id = stmt.column(0).integer;
         stored_id.* = id;
+        if (str(get(c, "profile_missing"))) |why| try addCaveat(d, target, "profile_missing", try std.fmt.allocPrint(a, "At {s}, {s}. The times and counts there are complete.", .{ label, why }));
         try d.run("UPDATE bench_cases SET x_value=?,axis_name=?,axis_source=?,in_fit=?,at_floor=?,seed_spread_json=? WHERE case_id=?", .{ number(get(c, "x")), axis_name, axis_source, boolean(get(c, "in_fit")), boolean(get(c, "at_floor")), try asSql(a, get(c, "instances")), id });
         try benchParams(d, id, get(c, "sizes"), true);
         try saveWeights(d, "bench_profile_weights", "case_id", id, probe_seq, assets.stacks, get(c, "profiles"));

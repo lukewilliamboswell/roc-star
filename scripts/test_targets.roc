@@ -648,8 +648,7 @@ bench_seed_crash_step! = |verbose, roc, fixture, work| {
 }
 
 ## A declared growth limit: linear code never fails its own, and quadratic code
-## never passes it. A shared runner can be too noisy to judge a time, and then
-## the report must say so.
+## always does.
 bench_growth_step! = |verbose, roc, fixture, work| {
 	directory = Path.join(work, "bench-growth")
 	Path.create_all!(directory)?
@@ -667,46 +666,30 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 		return Err(StepFailed("linear code failed its linear limit\n${tail(linear)}"))
 	}
 
-	# On time, three launches must agree before quadratic code fails.
-	var $attempts = 3
-	var $failed = False
-	while $attempts > 0 and !$failed {
-		$attempts = $attempts - 1
-		output = plain.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
-		quadratic : GrowthReport
-		quadratic = Json.parse(report!({})?)?
-		on_time = quadratic.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns"))
-		launches = if (on_time) 3 else 0
-		if quadratic.workloads.any(|w| w.max_growth.note.is_empty()) {
-			return Err(StepFailed("bench.json gives no words for the verdict on a growth limit"))
-		}
-		if quadratic.workloads.any(|w| w.max_growth.judged and !w.max_growth.over) {
-			return Err(StepFailed("quadratic code kept a linear limit\n${tail(output)}"))
-		}
-		$failed = quadratic.workloads.any(|w| w.max_growth.over)
-		if $failed and (output.status != Exited(1) or !quadratic.workloads.all(|w| w.max_growth.launches == launches and w.max_growth.launches_over == launches)) {
-			return Err(StepFailed("quadratic code over its limit did not fail in every launch\n${tail(output)}"))
-		}
-		if !$failed and (output.status != Exited(0) or !Str.from_utf8_lossy(output.stdout_bytes).contains("is not judged")) {
-			return Err(StepFailed("a growth limit was not judged and the report did not say so\n${tail(output)}"))
-		}
-		if !$failed {
-			Script.info!("NOTE", "This machine was too noisy to judge quadratic code")?
-		}
+	failing = plain.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
+	quadratic : GrowthReport
+	quadratic = Json.parse(report!({})?)?
+	if failing.status != Exited(1) or !quadratic.workloads.all(|w| w.max_growth.judged and w.max_growth.over and !w.max_growth.note.is_empty()) {
+		return Err(StepFailed("quadratic code did not fail its linear limit\n${tail(failing)}"))
+	}
+	# The error of a time is what its rounds differ by.
+	if !quadratic.workloads.all(|w| w.cases.all(|c| c.rounds.len() > 1 and c.cpu_ns_error > 0 and c.rounds.fold(0, |sum, round| sum + round.runs) == c.runs)) {
+		return Err(StepFailed("the timed runs of a case are not spread over rounds: ${Str.inspect(quadratic)}"))
+	}
 
-		# Neither three sizes nor a --fuzz build settles a time.
-		if on_time and $attempts == 2 {
-			three = plain.output!(["bench", "quadratic on three sizes", "--no-cpu"].concat(short), directory)?
-			three_sizes : GrowthReport
-			three_sizes = Json.parse(report!({})?)?
-			if three.status != Exited(0) or !three_sizes.workloads.all(|w| !w.max_growth.judged) {
-				return Err(StepFailed("three sizes settled a limit on time\n${tail(three)}"))
-			}
-			fuzz = build!("fuzz", ["--fuzz"])?
-			distorted = fuzz.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
-			if distorted.status != Exited(0) or !Str.from_utf8_lossy(distorted.stdout_bytes).contains("a --fuzz build distorts time") {
-				return Err(StepFailed("a --fuzz build judged a limit on time\n${tail(distorted)}"))
-			}
+	# Neither three sizes nor a --fuzz build settles a time.
+	if quadratic.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns")) {
+		three = plain.output!(["bench", "quadratic on three sizes", "--no-cpu"].concat(short), directory)?
+		three_sizes : GrowthReport
+		three_sizes = Json.parse(report!({})?)?
+		three_text = Str.from_utf8_lossy(three.stdout_bytes)
+		if three.status != Exited(0) or !three_text.contains("is not judged") or !three_sizes.workloads.all(|w| !w.max_growth.judged) {
+			return Err(StepFailed("three sizes settled a limit on time\n${tail(three)}"))
+		}
+		fuzz = build!("fuzz", ["--fuzz"])?
+		distorted = fuzz.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
+		if distorted.status != Exited(0) or !Str.from_utf8_lossy(distorted.stdout_bytes).contains("a --fuzz build distorts time") {
+			return Err(StepFailed("a --fuzz build judged a limit on time\n${tail(distorted)}"))
 		}
 	}
 
@@ -747,7 +730,8 @@ GrowthReport : {
 	workloads : List(
 		{
 			axes : List({ metric : Str }),
-			max_growth : { judged : Bool, over : Bool, note : Str, launches : U64, launches_over : U64 },
+			cases : List({ runs : U64, cpu_ns_error : F64, rounds : List({ runs : U64 }) }),
+			max_growth : { judged : Bool, over : Bool, note : Str },
 		},
 	),
 }

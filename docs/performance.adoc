@@ -249,7 +249,7 @@ its own and the first field is the axis reported in findings.
 `max_growth` declares the fastest complexity class a workload's cost may grow:
 `Constant`, `Logarithmic`, `Linear`, `NLogN`, `Quadratic`, `Cubic`,
 `Power(k)` for `n^k`, or `Exponential` (default `Unlimited`). Cost means retired
-instructions, or wall time where hardware counters are unavailable. It acts as
+instructions, or CPU time where hardware counters are unavailable. It acts as
 a ceiling checked along every fitted axis:
 
 * a cost that clearly grows faster than the ceiling is reported as a
@@ -267,18 +267,15 @@ a ceiling checked along every fitted axis:
 * when a cost grows clearly slower than its ceiling, the report suggests the
   tighter ceiling you can declare.
 
-Without hardware counters, as on Windows, the ceiling is judged on time. Memory
-caches and other programs can move times by more than a slightly faster growth
-does, so a time fails only on strong evidence:
+Without hardware counters, as on Windows, the ceiling is judged on the CPU time
+of `run`, which does not count waiting for other programs. Memory caches and
+changes of the processor's speed still move a time by more than a slightly
+faster growth does, so a time fails only when:
 
-* the growth is far above the ceiling. A quadratic cost fails `Linear` and
-  `NLogN`; a cost of `n^1.5` fails `Linear`, but is not judged against `NLogN`;
-* there are at least five sizes, and the cost is too steep between most
-  neighbouring ones. A step where the data outgrows a cache is not enough;
-* three launches agree. When the first is over the ceiling, `bench` measures the
-  sweep twice more, each time in a new process, and says so. If one of them is
-  not over, or the suite's `--timeout` leaves no time for them, the ceiling is
-  not judged. A cost within its ceiling is measured once.
+* it grows by more than half a power of `n` faster than the ceiling, beyond the
+  error of its measurement. A quadratic cost fails `Linear` and `NLogN`. A cost
+  of `n log n` against `Linear`, or of `n^1.5`, is not judged on time;
+* there are at least five sizes.
 
 The time of correct code is often not judged either, because `within` allows no
 margin: linear code whose data outgrows a cache takes longer per element. Declare
@@ -310,19 +307,23 @@ Coverage instrumentation in a `--fuzz` build slows comparisons and counters
 several-fold and unevenly. `bench` still runs on a `--fuzz` build, but warns
 that its numbers are distorted.
 
-For each case, `bench` warms up and then repeats `setup` and `run` until it has
-recorded at least 10 runs and 0.5 seconds of measured time, stopping at 3
-seconds of measured time. Only `run` counts toward these limits, so an
+`bench` measures a workload in five rounds. A round takes each case in turn, in a
+new process: it warms up, then repeats `setup` and `run`. Together the rounds
+record at least 10 runs and 0.5 seconds of measured time for a case, stopping at
+3 seconds of measured time; a case with long runs has fewer rounds. How much the
+rounds of a case differ is the error of its time. Only `run` counts toward these limits, so an
 expensive `setup` does not cut the measurement short; a case dominated by
 `setup` stops at three times the wall-time limit, reporting that it did and how
 long `setup` took per run. `bench` records each run individually, then takes a
 CPU sampling pass with the same time rule and an exact allocation profile of
-one run. Adjust limits with `--time`, `--min-time`, `--min-runs`, and
+one run. When recording the stacks reaches `--timeout` or `--memory-limit`, that
+profile is missing, `bench` says so, and the case does not fail. Adjust limits with `--time`, `--min-time`, `--min-runs`, and
 `--max-runs`; run `TARGET bench --help` for the complete list.
 
-Cases run in a shuffled order that repeats from run to run, so that a machine
-that slows down during the run does not look like growth. `start_offset_ms` in
-`bench.json` records when each case ran, and reports list cases by size.
+Each round has its own shuffled order, which repeats from run to run, so that a
+machine that slows down during the run does not look like growth. `rounds` in
+`bench.json` records when each round of a case ran and its CPU time, and reports
+list cases by size.
 Duplicate cases are measured once. Sizes `0` and `1` are measured but
 excluded from the growth fit, which operates on the logarithm of size; the
 output notes when sizes were excluded or when too few sizes remain to fit. A

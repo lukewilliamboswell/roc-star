@@ -120,6 +120,7 @@ const Floor = struct {
     instructions: u64 = 0,
     cycles: u64 = 0,
     ns: f64 = 0,
+    cpu_ns: f64 = 0,
     /// The runs' spread (MAD) of instructions.
     instructions_mad: f64 = 0,
     runs: u64 = 0,
@@ -134,6 +135,8 @@ const Run = struct {
     alloc_bytes: u64 = 0,
     peak_live_bytes: u64 = 0,
     realloc_moved_bytes: u64 = 0,
+    /// CPU time of the measured thread.
+    cpu_ns: u64 = 0,
 };
 
 var current: Run = .{};
@@ -141,6 +144,8 @@ var live: i64 = 0;
 var peak: i64 = 0;
 var hw0: counters.Reading = .{};
 var t0: u64 = 0;
+var thread0: u64 = 0;
+var thread_unit_ns: f64 = 1;
 
 /// Bench.start!: the run's input is ready. Reads the clocks last.
 pub fn regionStart() void {
@@ -156,6 +161,7 @@ pub fn regionStart() void {
         alloc_profile.active = true;
     }
     if (pass == .metrics) hw0 = counters.read();
+    if (pass == .metrics) thread0 = native.threadTime();
     // The clock is read outside the sampled window, so its reads are never
     // samples of the run.
     t0 = nowNs();
@@ -167,6 +173,7 @@ pub fn regionStop() void {
     if (!measuring) return;
     sampler.leave();
     const t1 = nowNs();
+    const thread1 = if (pass == .metrics) native.threadTime() else thread0;
     var hw: counters.Reading = .{};
     if (pass == .metrics) hw = counters.delta(hw0, counters.read());
     alloc_profile.active = false;
@@ -175,6 +182,7 @@ pub fn regionStop() void {
     current.ns = t1 - t0;
     current.instructions = hw.instructions -| floor.instructions;
     current.cycles = hw.cycles -| floor.cycles;
+    current.cpu_ns = @intFromFloat(@round(@max(0, @as(f64, @floatFromInt(thread1 -| thread0)) * thread_unit_ns - floor.cpu_ns)));
     current.peak_live_bytes = @intCast(@max(peak, 0));
 }
 
@@ -216,11 +224,6 @@ pub fn onDealloc(len: usize) void {
 
 pub const Options = struct {
     drift_sentinel: bool = false,
-    /// This process repeats a sweep for another (`repeatSweep`): which launch
-    /// it is, counted from 2.
-    launch: ?u64 = null,
-    /// Seconds the suite leaves this process, from its start.
-    time_left_s: ?f64 = null,
     names: std.ArrayList([]const u8) = .empty,
     /// Cap on the metrics pass of one case.
     max_time_s: f64 = 3.0,
@@ -387,10 +390,6 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             if (!std.math.isFinite(o.scale.?) or o.scale.? > 1e6) fail("--scale must be a finite factor no larger than 1000000", .{});
         } else if (suite_wire.active() and std.mem.eql(u8, arg, "--drift-sentinel")) {
             o.drift_sentinel = true;
-        } else if (suite_wire.active() and std.mem.startsWith(u8, arg, "--time-left=")) {
-            o.time_left_s = parseSeconds(arg, "--time-left=");
-        } else if (std.mem.startsWith(u8, arg, launch_flag)) {
-            o.launch = std.fmt.parseInt(u64, arg[launch_flag.len..], 10) catch fail("invalid {s}", .{arg});
         } else if (std.mem.eql(u8, arg, "--in-process")) {
             o.in_process = true;
         } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
@@ -504,6 +503,12 @@ const Case = struct {
     major_page_faults: ?u64 = null,
     wall_ns: u64 = 0,
     values: [metric_count][]u64 = @splat(&.{}),
+    /// The CPU time of every timed run, and the case's: the median of its
+    /// rounds' medians, with its relative standard error.
+    cpu_values: []u64 = &.{},
+    cpu_ns: f64 = 0,
+    cpu_error: f64 = 0,
+    rounds: []const Round = &.{},
     summary: [metric_count]stats.Summary = @splat(.{}),
     suite_summary: [metric_count]?stats.SuiteSummary = @splat(null),
     cpu_runs: u64 = 0,
@@ -515,6 +520,11 @@ const Case = struct {
     unwind: UnwindQuality = .{},
     /// The crash or error that ended this case, when it failed.
     failed: ?[]const u8 = null,
+    /// It failed because it was stopped at the bench's own limit on time or
+    /// memory.
+    limited: bool = false,
+    /// Why a profile of it is missing though its runs are measured.
+    profile_missing: []const u8 = "",
     /// The sampling interval of the CPU pass.
     interval_us: u64 = 0,
     /// Time inside the measured region over the timed runs; the rest of
@@ -537,6 +547,15 @@ const Case = struct {
     allocs: []const [2]u64 = &.{},
     alloc_bytes: []const [2]u64 = &.{},
     cpu_total: u64 = 0,
+};
+
+/// Timed runs of one case in one process.
+const Round = struct {
+    /// When it began, from the start of the bench.
+    start_ms: u64,
+    runs: u64,
+    /// The median CPU time of its runs.
+    cpu_ns: f64,
 };
 
 /// How far the CPU samples of a case can be trusted for attribution.
@@ -648,10 +667,6 @@ const CeilingVerdict = struct {
     /// The verdict in words: the growth, a tighter ceiling it allows, or why
     /// the ceiling could not be judged. Empty only without a ceiling.
     note: []const u8 = "",
-    /// Launches of the sweep that were judged, when a time was over in the
-    /// first, and how many of them were over. 0 when it was not repeated.
-    launches: usize = 0,
-    launches_over: usize = 0,
 };
 
 /// Whether a profile's per-function shares can be stated: they come from
@@ -785,6 +800,7 @@ fn checkRegions(started: u64, stopped: u64) void {
 fn calibrateFloor(gpa: std.mem.Allocator) void {
     pass = .metrics;
     floor = .{};
+    thread_unit_ns = native.threadUnitNs();
     const runs = 2001;
     var ins = gpa.alloc(u64, runs) catch fail("out of memory", .{});
     defer gpa.free(ins);
@@ -792,6 +808,8 @@ fn calibrateFloor(gpa: std.mem.Allocator) void {
     defer gpa.free(cyc);
     var ns = gpa.alloc(u64, runs) catch fail("out of memory", .{});
     defer gpa.free(ns);
+    var cpu = gpa.alloc(u64, runs) catch fail("out of memory", .{});
+    defer gpa.free(cpu);
     for (0..200 + runs) |i| {
         host.reset();
         const started = starts;
@@ -802,6 +820,7 @@ fn calibrateFloor(gpa: std.mem.Allocator) void {
         ins[i - 200] = current.instructions;
         cyc[i - 200] = current.cycles;
         ns[i - 200] = current.ns;
+        cpu[i - 200] = current.cpu_ns;
     }
     const scratch = gpa.alloc(u64, runs) catch fail("out of memory", .{});
     defer gpa.free(scratch);
@@ -810,6 +829,7 @@ fn calibrateFloor(gpa: std.mem.Allocator) void {
         .instructions = @intFromFloat(si.median),
         .cycles = @intFromFloat(stats.summarize(cyc, scratch).median),
         .ns = stats.summarize(ns, scratch).mean,
+        .cpu_ns = stats.summarize(cpu, scratch).median,
         .instructions_mad = si.mad,
         .runs = runs,
     };
@@ -832,10 +852,10 @@ fn wallCap(limit_ns: u64) u64 {
 
 fn metricsPass(gpa: std.mem.Allocator, w: *const Workload, c: *Case, o: *const Options) void {
     pass = .metrics;
-    // Warm up: at least one run, then until 50 ms or 1000 runs.
+    // Warm up: at least one run, then until 10 ms or 200 runs.
     const warm_start = nowNs();
     var warm: u64 = 0;
-    while (warm < 1 or (warm < 1000 and nowNs() - warm_start < 50 * std.time.ns_per_ms)) {
+    while (warm < 1 or (warm < 200 and nowNs() - warm_start < 10 * std.time.ns_per_ms)) {
         // The first run reports the sizes `measure` reads, outside the region.
         wants_size = warm == 0 and w.plan.measure != .case;
         runOnce(w.index, c.bytes);
@@ -849,6 +869,7 @@ fn metricsPass(gpa: std.mem.Allocator, w: *const Workload, c: *Case, o: *const O
     c.warmup_runs = warm;
     var series: [metric_count]std.ArrayList(u64) = undefined;
     for (&series) |*s| s.* = .empty;
+    var cpu: std.ArrayList(u64) = .empty;
     const start = nowNs();
     const min_ns = secondsNs(o.min_time_s);
     const max_ns = secondsNs(o.max_time_s);
@@ -861,6 +882,7 @@ fn metricsPass(gpa: std.mem.Allocator, w: *const Workload, c: *Case, o: *const O
     while (true) {
         runOnce(w.index, c.bytes);
         for (&series, 0..) |*s, m| s.append(gpa, metricOf(current, m)) catch fail("out of memory", .{});
+        cpu.append(gpa, current.cpu_ns) catch fail("out of memory", .{});
         measured += current.ns;
         const n = series[0].items.len;
         if (n >= o.max_runs) break;
@@ -881,6 +903,7 @@ fn metricsPass(gpa: std.mem.Allocator, w: *const Workload, c: *Case, o: *const O
     }
     c.measured_ns = measured;
     c.runs = series[0].items.len;
+    c.cpu_values = cpu.items;
     const scratch = gpa.alloc(u64, c.runs) catch fail("out of memory", .{});
     defer gpa.free(scratch);
     for (&series, 0..) |*s, m| {
@@ -1032,6 +1055,7 @@ fn encodeCase(gpa: std.mem.Allocator, raw: *const capture.RawStacks, c: *const C
     w.put(c.minor_page_faults orelse std.math.maxInt(u64));
     w.put(c.major_page_faults orelse std.math.maxInt(u64));
     for (c.values) |vs| w.putSlice(vs);
+    w.putSlice(c.cpu_values);
     w.put(c.measured_ns);
     w.put(@intFromBool(c.wall_capped));
     w.put(@intFromBool(c.cpu_wall_capped));
@@ -1084,6 +1108,7 @@ fn decodeCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.Ra
         vs.* = try arena.dupe(u64, try r.slice());
         longest = @max(longest, vs.len);
     }
+    c.cpu_values = try arena.dupe(u64, try r.slice());
     c.measured_ns = try r.get();
     c.wall_capped = try r.get() != 0;
     c.cpu_wall_capped = try r.get() != 0;
@@ -1131,10 +1156,164 @@ fn decodeCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.Ra
     for (c.values, 0..) |vs, m| c.summary[m] = stats.summarize(vs, scratch);
 }
 
-fn runPasses(gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options) void {
-    metricsPass(gpa, w, c, o);
-    if (o.cpu) cpuPass(gpa, raw, w, c, o);
-    if (o.allocs) allocPass(gpa, raw, w, c);
+fn runPass(gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options, what: Pass) void {
+    switch (what) {
+        .metrics => metricsPass(gpa, w, c, o),
+        .cpu => cpuPass(gpa, raw, w, c, o),
+        .allocs => allocPass(gpa, raw, w, c),
+    }
+}
+
+/// How many processes the timed runs of a case are spread over. Processes of
+/// one program differ by more than the runs in one of them, so the error of a
+/// time is what its rounds differ by. The rounds of a sweep take every case in
+/// turn, so a machine that changes speed changes all sizes alike. Five give
+/// the difference between processes over the cases of a sweep at least 20
+/// degrees of freedom; the measured time is that of one round five times as
+/// long.
+const max_rounds = 5;
+
+/// The limits of round `round` of `count`: together the rounds have those of
+/// `o`.
+fn roundOptions(o: *const Options, round: u64, count: u64) Options {
+    var part = o.*;
+    const share: f64 = 1 / @as(f64, @floatFromInt(count));
+    part.min_time_s = o.min_time_s * share;
+    part.max_time_s = o.max_time_s * share;
+    part.min_runs = std.math.divCeil(u64, o.min_runs, count) catch unreachable;
+    part.max_runs = o.max_runs / count + @intFromBool(round < o.max_runs % count);
+    return part;
+}
+
+/// Add a round to its case.
+fn addRound(arena: std.mem.Allocator, c: *Case, part: *const Case, start_ms: u64) !void {
+    if (part.failed) |why| {
+        c.failed = why;
+        c.limited = part.limited;
+        return;
+    }
+    if (c.rounds.len == 0) {
+        c.start_offset_ms = start_ms;
+        c.size_bytes = part.size_bytes;
+    }
+    for (&c.values, part.values) |*all, more| all.* = try std.mem.concat(arena, u64, &.{ all.*, more });
+    c.cpu_values = try std.mem.concat(arena, u64, &.{ c.cpu_values, part.cpu_values });
+    c.runs += part.runs;
+    c.warmup_runs += part.warmup_runs;
+    c.wall_ns += part.wall_ns;
+    c.measured_ns += part.measured_ns;
+    c.wall_capped = c.wall_capped or part.wall_capped;
+    if (part.minor_page_faults) |n| c.minor_page_faults = (c.minor_page_faults orelse 0) + n;
+    if (part.major_page_faults) |n| c.major_page_faults = (c.major_page_faults orelse 0) + n;
+    const scratch = try arena.alloc(u64, part.cpu_values.len);
+    c.rounds = try std.mem.concat(arena, Round, &.{ c.rounds, &.{.{
+        .start_ms = start_ms,
+        .runs = part.runs,
+        .cpu_ns = stats.summarize(part.cpu_values, scratch).median,
+    }} });
+}
+
+/// The figures of each case from its rounds.
+fn settleTimes(arena: std.mem.Allocator, cases: []Case) !void {
+    const estimates = try arena.alloc(stats.Estimate, cases.len);
+    const rounds = try arena.alloc([]f64, cases.len);
+    for (cases, rounds) |*c, *times| {
+        const scratch = try arena.alloc(u64, c.values[0].len);
+        for (c.values, 0..) |vs, m| c.summary[m] = stats.summarize(vs, scratch);
+        times.* = try arena.alloc(f64, if (c.failed == null) c.rounds.len else 0);
+        for (times.*, 0..) |*t, i| t.* = c.rounds[i].cpu_ns;
+    }
+    stats.fromRounds(rounds, estimates);
+    for (cases, estimates) |*c, e| {
+        c.cpu_ns = e.value;
+        c.cpu_error = e.err;
+    }
+}
+
+/// Measure the cases of a workload in rounds, then profile each.
+fn measure(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *Workload, o: *const Options, started: u64, tty: bool) !void {
+    const blanks = try arena.dupe(Case, w.cases);
+    const order = try arena.alloc(usize, w.cases.len);
+    for (order, 0..) |*index, i| index.* = i;
+    // In ascending order, a machine that slows down over a round would read
+    // as growth. The order repeats from run to run.
+    var random = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(0, w.name));
+    const rounds = @min(max_rounds, o.max_runs);
+    for (0..rounds) |round| {
+        random.random().shuffle(usize, order);
+        const part = roundOptions(o, round, rounds);
+        for (order) |i| {
+            const c = &w.cases[i];
+            if (c.failed != null) continue;
+            // A case whose runs are long is done in fewer rounds.
+            if (round > 0 and (c.measured_ns >= secondsNs(o.max_time_s) or c.wall_ns >= wallCap(secondsNs(o.max_time_s)))) continue;
+            if (!step(c, w, i, tty)) continue;
+            var one = blanks[i];
+            const start_ms = (nowNs() - started) / std.time.ns_per_ms;
+            runCase(arena, gpa, raw, w, &one, &part, .metrics);
+            try addRound(arena, c, &one, start_ms);
+            ended(c);
+        }
+    }
+    try settleTimes(arena, w.cases);
+    for (w.cases, 0..) |*c, i| {
+        for ([_]Pass{ .cpu, .allocs }) |what| {
+            if (c.failed != null or !(if (what == .cpu) o.cpu else o.allocs)) continue;
+            if (!step(c, w, i, tty)) continue;
+            var one = blanks[i];
+            runCase(arena, gpa, raw, w, &one, o, what);
+            try addProfile(arena, c, &one, what);
+            ended(c);
+        }
+        if (suite_wire.active()) emitSuiteCase(w, c, i) catch |err| fail("cannot record case: {s}", .{@errorName(err)});
+    }
+}
+
+/// Say what is measured next. False when nothing is, after an interrupt.
+fn step(c: *Case, w: *const Workload, index: usize, tty: bool) bool {
+    if (@atomicLoad(bool, &interrupted, .acquire)) {
+        c.failed = if (c.runs == 0) "not run: the bench was interrupted" else "interrupted while it was measured";
+        return false;
+    }
+    if (tty) {
+        var b: [256]u8 = undefined;
+        writeFd(1, std.fmt.bufPrint(&b, "\r  running {s} / {s} ...\x1b[K", .{ w.name, c.label }) catch "");
+    }
+    bench_serve.progress("case\t{d}\t{d}\t{s}", .{ index, w.cases.len, c.label });
+    return true;
+}
+
+fn ended(c: *Case) void {
+    const why = c.failed orelse return;
+    if (@atomicLoad(bool, &interrupted, .acquire)) c.failed = "interrupted while it ran";
+    bench_serve.progress("failed\t{s}\t{s}", .{ c.label, why });
+}
+
+/// Add a profile to its case. A case stopped while roc-star recorded its
+/// stacks has not failed: its own runs were measured in the same limits.
+fn addProfile(arena: std.mem.Allocator, c: *Case, part: *const Case, what: Pass) !void {
+    if (part.failed) |why| {
+        if (part.limited) {
+            c.profile_missing = try std.fmt.allocPrint(arena, "{s}{s}the {s} profile is missing: roc-star's own recording of the stacks {s}", .{ c.profile_missing, if (c.profile_missing.len == 0) "" else "; ", if (what == .cpu) "CPU" else "allocation", why });
+        } else c.failed = why;
+        return;
+    }
+    if (what == .cpu) {
+        c.cpu_runs = part.cpu_runs;
+        c.cpu_wall_ns = part.cpu_wall_ns;
+        c.cpu_wall_capped = part.cpu_wall_capped;
+        c.cpu_samples = part.cpu_samples;
+        c.cpu_outside = part.cpu_outside;
+        c.cpu_incomplete = part.cpu_incomplete;
+        c.interval_us = part.interval_us;
+        c.unwind = part.unwind;
+        c.cpu_raw = part.cpu_raw;
+    } else {
+        c.alloc_raw = part.alloc_raw;
+        c.alloc_profile_allocs = part.alloc_profile_allocs;
+        c.alloc_profile_bytes = part.alloc_profile_bytes;
+        c.alloc_incomplete = part.alloc_incomplete;
+    }
 }
 
 const WindowsJob = @import("../windows_job.zig");
@@ -1149,8 +1328,7 @@ const CaseRequest = struct {
     cpu_samples: u64,
     cpu_time_s: f64,
     interval_us: u32,
-    cpu: bool,
-    allocs: bool,
+    what: Pass,
 };
 
 fn windowsWorker(arena: std.mem.Allocator, gpa: std.mem.Allocator) !noreturn {
@@ -1166,11 +1344,12 @@ fn windowsWorker(arena: std.mem.Allocator, gpa: std.mem.Allocator) !noreturn {
     };
     var c: Case = .{ .label = req.label, .bytes = req.bytes, .size = null };
     current_case = c.label;
-    session = profile_command.openSession(arena, &.{});
+    if (req.what != .metrics) session = profile_command.openSession(arena, &.{});
     armed = true;
-    calibrateFloor(gpa);
+    // Only timed runs have the cost of an empty one taken off.
+    if (req.what == .metrics) calibrateFloor(gpa);
     var raw = capture.RawStacks.init(gpa);
-    runPasses(gpa, &raw, &w, &c, &.{
+    runPass(gpa, &raw, &w, &c, &.{
         .min_runs = req.min_runs,
         .max_runs = req.max_runs,
         .min_time_s = req.min_time_s,
@@ -1178,14 +1357,12 @@ fn windowsWorker(arena: std.mem.Allocator, gpa: std.mem.Allocator) !noreturn {
         .cpu_samples = req.cpu_samples,
         .cpu_time_s = req.cpu_time_s,
         .interval_us = req.interval_us,
-        .cpu = req.cpu,
-        .allocs = req.allocs,
-    });
+    }, req.what);
     writeFd(1, std.mem.sliceAsBytes(encodeCase(gpa, &raw, &c)));
     std.c._exit(0);
 }
 
-fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options) !void {
+fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options, what: Pass) !void {
     var job: WindowsJob = .{ .memory_limit = memoryLimit(o), .out_cap = 512 << 20 };
     defer job.deinit(gpa);
     try job.request(arena, &.{ session.executable, "bench", "__windows_case" }, CaseRequest{
@@ -1199,8 +1376,7 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
         .cpu_samples = o.cpu_samples,
         .cpu_time_s = o.cpu_time_s,
         .interval_us = o.interval_us,
-        .cpu = o.cpu,
-        .allocs = o.allocs,
+        .what = what,
     });
     job.deadline_ns = job.started_ns +| secondsNs(caseTimeout(o));
     while (job.running()) {
@@ -1211,6 +1387,7 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
     writeFd(2, job.messages.items);
     if (!job.succeeded()) {
         var buf: [128]u8 = undefined;
+        c.limited = job.timed_out or job.over_limit;
         c.failed = failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
         return;
     }
@@ -1220,8 +1397,8 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
     try decodeCase(arena, gpa, raw, c, words);
 }
 
-/// Run one case's passes in a child process; a crash marks the case failed.
-fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options) void {
+/// Run one pass of a case in a child process; a crash marks the case failed.
+fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options, what: Pass) void {
     current_case = std.fmt.allocPrint(arena, "{s} / {s}", .{ w.name, c.label }) catch "";
     defer current_case = null;
     if (o.in_process) {
@@ -1229,11 +1406,11 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         // before the crash says which one it was.
         var b: [512]u8 = undefined;
         writeFd(2, std.fmt.bufPrint(&b, "bench: measuring {s} in this process\n", .{current_case.?}) catch "");
-        runPasses(gpa, raw, w, c, o);
+        runPass(gpa, raw, w, c, o, what);
         return;
     }
     if (native.windows) {
-        windowsCase(arena, gpa, raw, w, c, o) catch |err| {
+        windowsCase(arena, gpa, raw, w, c, o, what) catch |err| {
             c.failed = @errorName(err);
         };
         return;
@@ -1255,7 +1432,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         _ = std.c.sigaction(.TERM, &default, null);
         // The counters must count this process, not the parent.
         counters.afterFork();
-        runPasses(gpa, raw, w, c, o);
+        runPass(gpa, raw, w, c, o, what);
         const words = encodeCase(gpa, raw, c);
         writeFd(data[1], std.mem.sliceAsBytes(words));
         std.c._exit(0);
@@ -1282,7 +1459,10 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
             } else if (residentBytes(pid)) |rss| if (rss > limit_bytes) {
                 stopped = std.fmt.allocPrint(arena, "exceeded the memory limit: {s} resident against {s} (--memory-limit)", .{ agent.fmtBytes(arena, @floatFromInt(rss)), agent.fmtBytes(arena, @floatFromInt(limit_bytes)) }) catch "exceeded the memory limit";
             };
-            if (stopped != null) _ = std.c.kill(pid, .KILL);
+            if (stopped != null) {
+                c.limited = !@atomicLoad(bool, &interrupted, .acquire);
+                _ = std.c.kill(pid, .KILL);
+            }
         }
         if (std.c.poll(&fds, fds.len, 100) <= 0) continue;
         for (&fds, 0..) |*f, i| {
@@ -1496,6 +1676,12 @@ fn headline(c: *const Case) f64 {
     return c.summary[0].median;
 }
 
+/// What a growth limit is judged on, in words. A time is that of the CPU: it
+/// stands still while the measured thread waits.
+fn judgedName() []const u8 {
+    return if (counters.available) "instructions" else "ns of CPU time";
+}
+
 fn headlineName() []const u8 {
     return if (counters.available) "instructions" else "ns";
 }
@@ -1506,6 +1692,9 @@ const min_shown_samples = 50;
 /// What the timing of each case needs said: setup that dominates the wall
 /// time, a pass cut short by its wall-clock cap, runs too short to sample.
 fn caseNotes(arena: std.mem.Allocator, w: *Workload) !void {
+    for (w.cases) |*c| if (c.profile_missing.len > 0) {
+        try w.notes.append(arena, try std.fmt.allocPrint(arena, "at {s}, {s}; the times and counts there are complete", .{ sizeLabel(arena, c), c.profile_missing }));
+    };
     var capped: std.ArrayList(u8) = .empty;
     var sparse: std.ArrayList(u8) = .empty;
     var short_runs = false;
@@ -1584,7 +1773,8 @@ fn medianNoise(c: *const Case, metric: usize) f64 {
 fn caseNoise(c: *const Case, metric: usize) f64 {
     const median = c.summary[metric].median;
     if (median <= 0) return 0;
-    return medianNoise(c, metric) + switch (metric) {
+    const seen = if (metric == 0) @max(medianNoise(c, 0), c.cpu_error) else medianNoise(c, metric);
+    return seen + switch (metric) {
         0 => stats.time_noise + clock_tick_ns / (2 * median),
         1 => instructionJitter() / median,
         else => 0,
@@ -2599,17 +2789,10 @@ fn axisTitle(arena: std.mem.Allocator, a: AxisGrowth) []const u8 {
     return std.fmt.allocPrint(arena, "against {s}", .{a.name}) catch a.name;
 }
 
-/// How many launches agreed that a time is over its limit.
-fn launchWords(arena: std.mem.Allocator, w: *const Workload) []const u8 {
-    if (w.ceiling.launches == 0) return "";
-    return std.fmt.allocPrint(arena, ", in {d} of {d} launches", .{ w.ceiling.launches_over, w.ceiling.launches }) catch "";
-}
-
-/// How a declared `max_growth` fared.
 fn ceilingWords(arena: std.mem.Allocator, w: *const Workload) []const u8 {
     if (w.ceiling.over) {
         const g = w.ceiling.growth.?;
-        return std.fmt.allocPrint(arena, "OVER: {s} grow {s} against {s}{s}", .{ headlineName(), growPhrase(arena, g, null) catch "?", w.ceiling.axis, launchWords(arena, w) }) catch "OVER";
+        return std.fmt.allocPrint(arena, "OVER: {s} grow {s} against {s}", .{ judgedName(), growPhrase(arena, g, null) catch "?", w.ceiling.axis }) catch "OVER";
     }
     return w.ceiling.note;
 }
@@ -2987,6 +3170,20 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
             }
             try j.objectField("warmup_runs");
             try j.write(c.warmup_runs);
+            // The CPU time a growth limit is judged on, with its relative
+            // standard error, and the rounds both come from.
+            if (c.cpu_ns > 0) {
+                try j.objectField("cpu_ns");
+                try j.write(c.cpu_ns);
+                try j.objectField("cpu_ns_error");
+                try j.write(c.cpu_error);
+                try j.objectField("rounds");
+                try j.write(c.rounds);
+            }
+            if (c.profile_missing.len > 0) {
+                try j.objectField("profile_missing");
+                try j.write(c.profile_missing);
+            }
             // When it was measured, from the start of the bench: the order.
             try j.objectField("start_offset_ms");
             try j.write(c.start_offset_ms);
@@ -3101,7 +3298,7 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
             try j.endArray();
             try j.objectField("max_growth");
             if (w.plan.max_growth) |c| {
-                try j.write(.{ .declared = c.words(arena), .over = w.ceiling.over, .judged = w.ceiling.judged, .axis = w.ceiling.axis, .note = w.ceiling.note, .launches = w.ceiling.launches, .launches_over = w.ceiling.launches_over });
+                try j.write(.{ .declared = c.words(arena), .over = w.ceiling.over, .judged = w.ceiling.judged, .axis = w.ceiling.axis, .note = w.ceiling.note });
             } else try j.write(null);
             if (w.instances > 1) {
                 try j.objectField("instances");
@@ -3618,6 +3815,16 @@ const FailedCase = struct {
     message: []const u8,
 };
 
+/// In how many workloads the headline's growth was known: silence about the
+/// others is not an answer.
+fn fittedWords(arena: std.mem.Allocator, workloads: []const Workload) []const u8 {
+    var known: usize = 0;
+    for (workloads) |*w| if (headlineRow(w)) |row| {
+        known += @intFromBool(!row.unsettled() and row.fit.low != .irregular);
+    };
+    return std.fmt.allocPrint(arena, " in the {d} of {d} workload{s} whose {s} could be fitted", .{ known, workloads.len, if (workloads.len == 1) "" else "s", headlineName() }) catch "";
+}
+
 fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []const Workload, ctx: *const AgentContext) agent.Doc {
     var doc = agent.Doc.init(arena);
     var failed_cases: std.ArrayList(FailedCase) = .empty;
@@ -3668,7 +3875,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         if (w.plan.max_growth != null) declared += 1;
         if (!w.ceiling.over) continue;
         over_count += 1;
-        over.print(arena, "{s}{s} ({s} grow {s} against {s}{s}; max_growth {s})", .{ if (over.items.len == 0) "" else "; ", w.name, headlineName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, launchWords(arena, w), w.plan.max_growth.?.words(arena) }) catch {};
+        over.print(arena, "{s}{s} ({s} grow {s} against {s}; max_growth {s})", .{ if (over.items.len == 0) "" else "; ", w.name, judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, w.plan.max_growth.?.words(arena) }) catch {};
     }
     if (failed_cases.items.len > 0 and over_count > 0) {
         doc.p("verdict: FAIL (exit {d}): {d} case{s} failed; {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", over_count, declared, over.items });
@@ -3685,8 +3892,8 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
             metricWords(worst.f.metric), growPhrase(arena, worst.f.growth.?, null) catch "?", waste_words,
         });
     } else if (ranked.items.len > 0) {
-        doc.p("{s}: no {s}super-linear growth{s}; the findings below say where the time and the bytes go\n", .{ growth_label, if (over_count > 0) "other " else "", waste_words });
-    } else doc.p("{s}: no {s}super-linear growth in {d} workload{s}\n", .{ growth_label, if (over_count > 0) "other " else "", workloads.len, if (workloads.len == 1) "" else "s" });
+        doc.p("{s}: no {s}super-linear growth found{s}{s}; the findings below say where the time and the bytes go\n", .{ growth_label, if (over_count > 0) "other " else "", fittedWords(arena, workloads), waste_words });
+    } else doc.p("{s}: no {s}super-linear growth found{s}\n", .{ growth_label, if (over_count > 0) "other " else "", fittedWords(arena, workloads) });
     if (declared > 0) {
         var kept: usize = 0;
         for (workloads) |*w| kept += @intFromBool(w.plan.max_growth != null and w.ceiling.judged and !w.ceiling.over);
@@ -4234,6 +4441,11 @@ fn aggregate(arena: std.mem.Allocator, gpa: std.mem.Allocator, members: []Case) 
     c.instances = members;
     c.cpu_raw = .empty;
     c.alloc_raw = .empty;
+    c.rounds = &.{};
+    c.cpu_values = &.{};
+    c.cpu_ns = 0;
+    c.cpu_error = 0;
+    c.profile_missing = "";
     c.suite_summary = @splat(null);
     c.failed = null;
     var ok: usize = 0;
@@ -4296,6 +4508,7 @@ fn aggregate(arena: std.mem.Allocator, gpa: std.mem.Allocator, members: []Case) 
         c.alloc_profile_allocs += m.alloc_profile_allocs;
         c.alloc_profile_bytes += m.alloc_profile_bytes;
         c.alloc_incomplete += m.alloc_incomplete;
+        if (c.profile_missing.len == 0) c.profile_missing = m.profile_missing;
         c.wall_capped = c.wall_capped or m.wall_capped;
         c.cpu_wall_capped = c.cpu_wall_capped or m.cpu_wall_capped;
         c.interval_us = m.interval_us;
@@ -4311,6 +4524,14 @@ fn aggregate(arena: std.mem.Allocator, gpa: std.mem.Allocator, members: []Case) 
             if (!e.found_existing) e.value_ptr.* = @splat(0);
             for (e.value_ptr, v) |*total, metric| total.* += metric;
         }
+    }
+    if (c.failed == null) {
+        const times = arena.alloc(f64, members.len) catch fail("out of memory", .{});
+        for (times, members) |*t, *m| t.* = m.cpu_ns;
+        std.mem.sort(f64, times, {}, std.sort.asc(f64));
+        c.cpu_ns = (times[times.len / 2] + times[(times.len - 1) / 2]) / 2;
+        c.cpu_error = if (times[0] > 0) 1.2533 * stats.spreadOf(times) / @sqrt(@as(f64, @floatFromInt(times.len))) else 0;
+        for (members) |*m| c.cpu_error = @max(c.cpu_error, m.cpu_error / @sqrt(@as(f64, @floatFromInt(times.len))));
     }
     // Sizes: the median instance's, per size.
     if (members[0].sizes.len > 0) {
@@ -4462,7 +4683,7 @@ fn axisGrowths(arena: std.mem.Allocator, w: *Workload) !void {
         var at: []const u8 = "";
         for (w.cases, 0..) |*c, i| {
             xs[i] = 0;
-            ys[i] = if (c.failed != null) 0 else c.summary[m].median;
+            ys[i] = if (c.failed != null) 0 else if (m == 0) c.cpu_ns else c.summary[m].median;
             noise[i] = caseNoise(c, m);
             if (w.plan.measure != .case) {
                 if (cases_mod.find(c.sizes, name)) |p| xs[i] = p.value.number() orelse 0;
@@ -4511,7 +4732,6 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
     const c = w.plan.max_growth orelse return;
     var unjudged: std.ArrayList(u8) = .empty;
     var tighter: ?Shape = null;
-    var repeated: ?Repeated = null;
     for (w.axes.items) |*a| {
         const g = a.fit orelse {
             a.unjudged = a.reason;
@@ -4524,11 +4744,9 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
             continue;
         }
         const verdict: growth_limit.Verdict = if (a.times != null and session.instrumented) .unsettled else growth_limit.judge(g, c, a.times);
-        // The spread of the headline runs settles no shape. A time that is
-        // over its limit all the same has the launches below to confirm it:
-        // of 120 recorded series of linear code none read as over, on however
-        // busy a machine, while quadratic code did in every one of 25.
-        if (!(a.times != null and verdict == .over) and std.mem.eql(u8, a.name, w.axis)) if (headlineRow(w)) |row| if (row.unsettled()) {
+        // The spread of the headline runs settles no shape. A time has its
+        // own error, between rounds, in the fit.
+        if (a.times == null and std.mem.eql(u8, a.name, w.axis)) if (headlineRow(w)) |row| if (row.unsettled()) {
             a.unjudged = growthLine(arena, row);
             try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
@@ -4548,28 +4766,6 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
         if (verdict == .few_sizes or verdict == .unsettled) {
             try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
-        }
-        if (over and a.times != null and launch_plan.confirm) {
-            if (repeated == null) repeated = repeatSweep(arena, w);
-            const r = repeated.?;
-            var agreed: usize = 1;
-            for (r.over_axes) |axes| {
-                for (axes) |name| if (std.mem.eql(u8, name, a.name)) {
-                    agreed += 1;
-                };
-            }
-            const launches = 1 + r.over_axes.len;
-            if (r.stopped) |why| {
-                a.unjudged = try std.fmt.allocPrint(arena, "{s}, over the limit in {d} of {d} launch{s}, but {s}", .{ try shapeWords(arena, g), agreed, launches, if (launches == 1) "" else "es", why });
-            } else if (agreed < launches) {
-                a.unjudged = try std.fmt.allocPrint(arena, "{s}, over the limit in only {d} of {d} launches, so the measured times do not settle it; a quieter machine or a wider range of sizes may, and so may a system with hardware counters, where instructions are judged and not time", .{ try shapeWords(arena, g), agreed, launches });
-            }
-            if (a.unjudged.len > 0) {
-                try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
-                continue;
-            }
-            w.ceiling.launches = launches;
-            w.ceiling.launches_over = agreed;
         }
         a.judged = true;
         if (over) {
@@ -4596,14 +4792,14 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
         const why = if (unjudged.items.len > 0) unjudged.items else if (w.ceiling.never) try sizesMissing(arena, w.cases) else "`measure` gave no size";
         w.ceiling.note = try std.fmt.allocPrint(arena, "max_growth {s} {s}: {s}", .{ c.words(arena), if (w.ceiling.never) "cannot be judged on these cases" else "is not judged", why });
     } else if (w.ceiling.over) {
-        w.ceiling.note = try std.fmt.allocPrint(arena, "over max_growth {s}: {s} grow {s} against {s}{s}", .{ c.words(arena), headlineName(), try growPhrase(arena, w.ceiling.growth.?, null), w.ceiling.axis, launchWords(arena, w) });
+        w.ceiling.note = try std.fmt.allocPrint(arena, "over max_growth {s}: {s} grow {s} against {s}", .{ c.words(arena), judgedName(), try growPhrase(arena, w.ceiling.growth.?, null), w.ceiling.axis });
     } else if (tighter != null and tighter.? != .exponential) {
         const s = tighter.?;
         w.ceiling.note = try std.fmt.allocPrint(arena, "within max_growth {s}, and it grows no faster than {s}: max_growth could be {s}", .{ c.words(arena), s.roc(), s.roc() });
     } else {
         var kept: std.ArrayList(u8) = .empty;
         for (w.axes.items) |a| try kept.print(arena, "{s}{s} against {s}", .{ if (kept.items.len == 0) "" else ", and ", try growPhrase(arena, a.fit.?, null), a.name });
-        w.ceiling.note = try std.fmt.allocPrint(arena, "within max_growth {s}: {s} grow {s}", .{ c.words(arena), headlineName(), kept.items });
+        w.ceiling.note = try std.fmt.allocPrint(arena, "within max_growth {s}: {s} grow {s}", .{ c.words(arena), judgedName(), kept.items });
     }
     if (w.ceiling.over) {
         const g = w.ceiling.growth.?;
@@ -4616,7 +4812,7 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
             break;
         };
         try w.ranked.append(arena, .{
-            .text = try std.fmt.allocPrint(arena, "{s} grow {s} against {s}, faster than the declared max_growth {s}{s}{s}{s}", .{ headlineName(), try growPhrase(arena, g, null), w.ceiling.axis, c.words(arena), launchWords(arena, w), if (blame.len > 0) "; carried by " else "", if (blame.len > 0) try blameWords(arena, blame, true) else "" }),
+            .text = try std.fmt.allocPrint(arena, "{s} grow {s} against {s}, faster than the declared max_growth {s}{s}{s}", .{ judgedName(), try growPhrase(arena, g, null), w.ceiling.axis, c.words(arena), if (blame.len > 0) "; carried by " else "", if (blame.len > 0) try blameWords(arena, blame, true) else "" }),
             .severity = .major,
             .score = 1000 + scoreOf(g, &.{}),
             .metric = headlineName(),
@@ -4626,111 +4822,6 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
             .ceiling = true,
         });
     }
-}
-
-const launch_flag = "--sweep-launch=";
-
-/// How this process repeats a sweep in new processes.
-var launch_plan: struct {
-    /// False in a process that itself repeats one.
-    confirm: bool = false,
-    flags: []const []const u8 = &.{},
-    /// When the suite stops this process.
-    deadline_ns: u64 = std.math.maxInt(u64),
-} = .{};
-
-const Repeated = struct {
-    /// For each further launch, the axes a time was over its limit along.
-    over_axes: []const []const []const u8,
-    /// Why the launches could not all be run.
-    stopped: ?[]const u8 = null,
-};
-
-/// The options of `argv` that decide what a sweep measures and how.
-fn launchFlags(arena: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
-    const other = [_][]const u8{ "--serve", "--no-open", "--agent", "--drift-sentinel", "--no-cpu", "--no-allocs", "--port=", "--output=", "--target=", "--fail-on=", "--time-left=" };
-    var flags: std.ArrayList([]const u8) = .empty;
-    for (args) |arg| {
-        if (!std.mem.startsWith(u8, arg, "-")) continue;
-        const skip = for (other) |o| {
-            if (if (std.mem.endsWith(u8, o, "=")) std.mem.startsWith(u8, arg, o) else std.mem.eql(u8, arg, o)) break true;
-        } else false;
-        if (!skip) try flags.append(arena, arg);
-    }
-    return flags.items;
-}
-
-/// Measure a sweep again, timed runs only, each time in a new execution of
-/// this program: the layout of its memory, which decides how caches serve it,
-/// is new then, where a fork would keep it. Stops at the first launch that is
-/// not over the limit, which leaves nothing to confirm.
-fn repeatSweep(arena: std.mem.Allocator, w: *const Workload) Repeated {
-    var axes: std.ArrayList([]const []const u8) = .empty;
-    var spent: u64 = 0;
-    for (w.cases) |*c| spent += c.wall_ns;
-    // Starting a process for each case takes time too.
-    const expected = spent + spent / 4 + (w.cases.len + 1) * 200 * std.time.ns_per_ms;
-    const gpa = std.heap.c_allocator;
-    for (2..growth_limit.time_launches + 1) |launch| {
-        const result: Repeated = .{ .over_axes = axes.items };
-        if (@atomicLoad(bool, &interrupted, .acquire)) return .{ .over_axes = result.over_axes, .stopped = "the bench was interrupted before new launches confirmed it" };
-        if (nowNs() +| expected >= launch_plan.deadline_ns) return .{ .over_axes = result.over_axes, .stopped = "no time was left to confirm it in new launches: raise --timeout" };
-        print("bench: {s}: over its max_growth on time; measuring the sweep again in a new process to confirm it (launch {d} of {d}, about {d:.0} s)\n", .{ w.name, launch, growth_limit.time_launches, @ceil(@as(f64, @floatFromInt(expected)) / 1e9) });
-        const over = runLaunch(arena, gpa, w, launch, expected) catch |err| return .{
-            .over_axes = result.over_axes,
-            .stopped = std.fmt.allocPrint(arena, "a new launch could not confirm it ({s})", .{switch (err) {
-                error.LaunchFailed => "it failed",
-                error.LaunchTimedOut => "it took too long",
-                else => @errorName(err),
-            }}) catch "a new launch could not confirm it",
-        };
-        axes.append(arena, over) catch fail("out of memory", .{});
-        if (over.len == 0) break;
-    }
-    return .{ .over_axes = axes.items };
-}
-
-fn runLaunch(arena: std.mem.Allocator, gpa: std.mem.Allocator, w: *const Workload, launch: u64, expected: u64) ![]const []const u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ session.executable, "bench", try std.fmt.allocPrint(arena, "--target={s}", .{w.name}) });
-    try argv.appendSlice(arena, launch_plan.flags);
-    try argv.appendSlice(arena, &.{ "--no-cpu", "--no-allocs", try std.fmt.allocPrint(arena, "{s}{d}", .{ launch_flag, launch }) });
-    var job: serve.Job = .{};
-    defer job.deinit(gpa);
-    try job.exec(arena, argv.items, &.{ "ROC_STAR_BENCH_PROGRESS=0", "ROC_STAR_AGENT=0" });
-    job.deadline_ns = @min(nowNs() +| 3 * expected +| 10 * std.time.ns_per_s, launch_plan.deadline_ns);
-    while (job.running()) {
-        if (@atomicLoad(bool, &interrupted, .acquire)) job.cancel();
-        job.poll(gpa);
-        if (job.running()) serve.napMs(5);
-    }
-    if (job.timed_out) return error.LaunchTimedOut;
-    if (!job.succeeded()) return error.LaunchFailed;
-    return try overAxes(arena, if (native.windows) job.progress.items else job.out.items);
-}
-
-const launch_over = "sweep-over\t";
-const launch_done = "sweep-done";
-
-/// The axes a launch found over the limit. A launch that did not finish its
-/// answer has none.
-fn overAxes(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
-    var over: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-    while (lines.next()) |line| {
-        if (std.mem.eql(u8, line, launch_done)) return over.items;
-        if (std.mem.startsWith(u8, line, launch_over)) try over.append(arena, try arena.dupe(u8, line[launch_over.len..]));
-    }
-    return error.LaunchFailed;
-}
-
-/// What a launch tells the process that started it.
-fn answerLaunch(arena: std.mem.Allocator, workloads: []const Workload) noreturn {
-    var out: Out = .{ .arena = arena };
-    for (workloads) |*w| for (w.axes.items) |a| if (a.over) out.p("{s}{s}\n", .{ launch_over, a.name });
-    out.p("{s}\n", .{launch_done});
-    writeFd(1, out.buf.items);
-    std.c._exit(0);
 }
 
 /// 1 for a failed case, a cost over its declared `max_growth`, or (with
@@ -4769,75 +4860,45 @@ fn headlineRow(w: *const Workload) ?GrowthRow {
     return null;
 }
 
-/// Times the sentinel measures its case again, each in its own process.
-const sentinel_launches = 3;
-
-/// The shortest time the sentinel compares: one tick of the clock is then at
-/// most 1% of it.
-fn sentinelFloor() f64 {
-    return 100 * clock_tick_ns;
-}
-
-/// The change every re-measurement agrees on: the smallest, and none when one
-/// of them went the other way. Processes that run the same case differ by
-/// several percent on a machine whose speed did not change.
-fn agreedDrift(base: f64, medians: []const f64) f64 {
-    var least: f64 = std.math.inf(f64);
-    for (medians) |m| {
-        const drift = (m - base) / base;
-        if (@abs(drift) < @abs(least)) least = drift;
-        if ((drift > 0) != (medians[0] > base)) return 0;
+/// How much the machine's speed changed from the first round of a sweep to
+/// the last: the mean change over the cases, or 0 when that is within three
+/// standard errors.
+fn driftOf(arena: std.mem.Allocator, cases: []const Case) !?f64 {
+    const changes = try arena.alloc(f64, cases.len);
+    var n: usize = 0;
+    for (cases) |c| {
+        if (c.failed != null or c.rounds.len < 2 or c.rounds[0].cpu_ns < 1000) continue;
+        changes[n] = c.rounds[c.rounds.len - 1].cpu_ns / c.rounds[0].cpu_ns;
+        if (changes[n] > 0) n += 1;
     }
-    return least;
+    if (n < 3) return null;
+    var mean: f64 = 0;
+    for (changes[0..n]) |x| mean += @log(x) / @as(f64, @floatFromInt(n));
+    const stderr_of_mean = stats.spreadOf(changes[0..n]) / @sqrt(@as(f64, @floatFromInt(n)));
+    return if (@abs(mean) > 3 * stderr_of_mean) @exp(mean) - 1 else 0;
 }
 
-test "the sentinel reports only a drift that every re-measurement shows" {
-    try std.testing.expectApproxEqAbs(0.06, agreedDrift(100, &.{ 120, 106, 111 }), 1e-9);
-    try std.testing.expectApproxEqAbs(-0.1, agreedDrift(100, &.{ 80, 90, 85 }), 1e-9);
-    try std.testing.expectEqual(0, agreedDrift(100, &.{ 120, 99, 111 }));
-    try std.testing.expectEqual(0, agreedDrift(100, &.{ 100, 120, 130 }));
-}
-
-fn runSentinel(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *Workload, options: *const Options, started: u64) void {
-    if (w.cases.len < 2) return;
-    var pick: ?*const Case = null;
-    for (w.cases) |*c| {
-        const size = c.size orelse continue;
-        if (c.runs == 0 or c.failed != null or c.summary[0].median < sentinelFloor()) continue;
-        if (pick == null or size < pick.?.size.?) pick = c;
+test "a change of speed is reported only beyond its own error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { [4]f64, f64 }{
+        .{ .{ 1.10, 1.11, 1.09, 1.10 }, 0.1 },
+        .{ .{ 1.20, 0.95, 1.12, 0.98 }, 0 },
+        .{ .{ 1, 1, 1, 1 }, 0 },
+    }) |case| {
+        const changes, const expected = case;
+        var cases: [4]Case = undefined;
+        for (&cases, changes, 1..) |*c, change, i| {
+            const first: f64 = 1e6 * @as(f64, @floatFromInt(i));
+            c.* = .{ .label = "", .size = i, .bytes = &.{}, .rounds = try arena.dupe(Round, &.{ .{ .start_ms = 0, .runs = 9, .cpu_ns = first }, .{ .start_ms = 9, .runs = 9, .cpu_ns = first * change } }) };
+        }
+        try std.testing.expectApproxEqAbs(expected, (try driftOf(arena, &cases)).?, 0.005);
+        try std.testing.expectEqual(null, try driftOf(arena, cases[0..2]));
     }
-    const base = pick orelse return;
-    var sentinel: Case = .{
-        .label = std.fmt.allocPrint(arena, "Sentinel · {s}", .{base.label}) catch fail("out of memory", .{}),
-        .size = base.size,
-        .bytes = base.bytes,
-        .params = base.params,
-        .sweep = base.sweep,
-        .seed = base.seed,
-        .in_fit = false,
-        .is_sentinel = true,
-        .start_offset_ms = (nowNs() - started) / std.time.ns_per_ms,
-    };
-    var brief = options.*;
-    brief.min_runs = 3;
-    brief.max_runs = 2000;
-    brief.min_time_s = 0.03;
-    brief.max_time_s = 0.1;
-    brief.cpu = false;
-    brief.allocs = false;
-    const blank = sentinel;
-    var medians: [sentinel_launches]f64 = undefined;
-    for (&medians) |*median| {
-        sentinel = blank;
-        runCase(arena, gpa, raw, w, &sentinel, &brief);
-        if (sentinel.failed != null or sentinel.runs < 3) break;
-        median.* = sentinel.summary[0].median;
-    } else w.sentinel_drift = agreedDrift(base.summary[0].median, &medians);
-    emitSuiteCase(w, &sentinel, w.cases.len * 2) catch |err| fail("cannot record sentinel: {s}", .{@errorName(err)});
 }
 
 pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
-    const launched = nowNs();
     clock_tick_ns = profile_command.clockTickNs() orelse 1;
     host = adapter;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -4950,42 +5011,15 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     armed = true;
     var raw = capture.RawStacks.init(gpa);
     const started = nowNs();
-    const parent = if (native.windows) 0 else std.c.getppid();
     for (workloads.items) |*w| {
-        const order = arena.alloc(usize, w.cases.len) catch fail("out of memory", .{});
-        for (order, 0..) |*index, i| index.* = i;
-        // In ascending order, a machine that slows down over the run would
-        // read as growth. The order repeats from run to run, and a sweep
-        // measured again to confirm a growth has another.
-        var random = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(o.launch orelse 0, w.name));
-        random.random().shuffle(usize, order);
-        for (order, 0..) |case_index, position| {
-            const c = &w.cases[case_index];
-            // The process that asked for this launch is gone.
-            if (!native.windows and o.launch != null and std.c.getppid() != parent) std.c._exit(2);
-            if (tty) {
-                var b: [256]u8 = undefined;
-                writeFd(1, std.fmt.bufPrint(&b, "\r  running {s} / {s} ...\x1b[K", .{ w.name, c.label }) catch "");
-            } else if (position == 0) {
-                // Agent mode keeps stdout for the report; a line per workload
-                // on stderr shows the run is alive.
-                var b: [512]u8 = undefined;
-                writeFd(2, std.fmt.bufPrint(&b, "bench: measuring {s} ({d} case{s})\n", .{ w.name, w.cases.len, if (w.cases.len == 1) "" else "s" }) catch "");
-            }
-            bench_serve.progress("case\t{d}\t{d}\t{s}", .{ @as(usize, @intCast(c - w.cases.ptr)), w.cases.len, c.label });
-            if (@atomicLoad(bool, &interrupted, .acquire)) {
-                c.failed = "not run: the bench was interrupted";
-                continue;
-            }
-            c.start_offset_ms = (nowNs() - started) / std.time.ns_per_ms;
-            runCase(arena, gpa, &raw, w, c, &o);
-            if (suite_wire.active()) emitSuiteCase(w, c, case_index) catch |err| fail("cannot record case: {s}", .{@errorName(err)});
-            if (@atomicLoad(bool, &interrupted, .acquire) and c.failed != null) c.failed = "interrupted while it ran";
-            if (c.failed) |why| bench_serve.progress("failed\t{s}\t{s}", .{ c.label, why });
+        if (!tty) {
+            // Agent mode keeps stdout for the report; a line per workload
+            // on stderr shows the run is alive.
+            var b: [512]u8 = undefined;
+            writeFd(2, std.fmt.bufPrint(&b, "bench: measuring {s} ({d} case{s})\n", .{ w.name, w.cases.len, if (w.cases.len == 1) "" else "s" }) catch "");
         }
-    }
-    if (o.drift_sentinel and !@atomicLoad(bool, &interrupted, .acquire)) {
-        for (workloads.items) |*w| runSentinel(arena, gpa, &raw, w, &o, started);
+        measure(arena, gpa, &raw, w, &o, started, tty) catch fail("out of memory", .{});
+        if (o.drift_sentinel) w.sentinel_drift = driftOf(arena, w.cases) catch fail("out of memory", .{});
     }
     armed = false;
     if (tty) writeFd(1, "\r\x1b[K");
@@ -5009,23 +5043,14 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     bench_sources = table.sources(arena, o.source_dirs.items, session.executable) catch null;
     busy = busyWords(arena, workloads.items);
     analysis_table = table;
-    var given: std.ArrayList([]const u8) = .empty;
-    for (2..argc) |i| given.append(arena, std.mem.span(argv[i])) catch fail("out of memory", .{});
-    launch_plan = .{
-        .confirm = o.launch == null,
-        .flags = launchFlags(arena, given.items) catch fail("out of memory", .{}),
-        // A second to report in.
-        .deadline_ns = if (o.time_left_s) |s| launched +| secondsNs(@max(0, s - 1)) else std.math.maxInt(u64),
-    };
     for (workloads.items) |*w| analyse(arena, table, w) catch |err| fail("analysis failed: {s}", .{@errorName(err)});
-    if (o.launch != null) answerLaunch(arena, workloads.items);
 
     // Notes.
     var notes: std.ArrayList([]const u8) = .empty;
     notes.appendSlice(arena, table.notes.items) catch {};
     if (busy) |b| notes.append(arena, std.fmt.allocPrint(arena, "machine: {s}", .{b}) catch b) catch {};
     if (worstSentinelDrift(workloads.items)) |drift| if (@abs(drift) > 0.05) {
-        notes.append(arena, std.fmt.allocPrint(arena, "machine: sentinel drift {s} between initial and end-of-run re-check", .{fmtDriftPct(arena, drift)}) catch "") catch {};
+        notes.append(arena, std.fmt.allocPrint(arena, "machine: sentinel drift {s} between the first and the last round", .{fmtDriftPct(arena, drift)}) catch "") catch {};
     };
     for (skipped.items) |n| notes.append(arena, std.fmt.allocPrint(arena, "skipped: {s}", .{n}) catch n) catch {};
     const note = struct {
@@ -5036,19 +5061,20 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     if (session.instrumented) {
         note(&notes, arena, "build: instrumented (--fuzz): every number here is distorted by sanitizer-coverage counters and comparison tracing (often several-fold); rebuild with roc build --debug (no --fuzz) to benchmark", .{});
     } else note(&notes, arena, "build: plain (no --fuzz): undistorted", .{});
-    note(&notes, arena, "method: per case, warm-up runs (at least 1, up to 50 ms or 1000 runs), then timed runs until {d} runs and {d:.2} s, capped at {d:.2} s or {d} runs; every run is measured on its own, between the start of the Bench region and the hand-over of its result; setup is not measured", .{ o.min_runs, o.min_time_s, o.max_time_s, o.max_runs });
+    note(&notes, arena, "method: each case is measured in up to {d} rounds, each in a new process, and a round takes all cases in turn. A round has warm-up runs (at least 1, up to 10 ms or 200 runs), then timed runs; together the rounds make at least {d} runs and {d:.2} s, capped at {d:.2} s or {d} runs; every run is measured on its own, between the start of the Bench region and the hand-over of its result; setup is not measured", .{ max_rounds, o.min_runs, o.min_time_s, o.max_time_s, o.max_runs });
     if (counters.available and builtin.os.tag == .linux) {
         note(&notes, arena, "method: user-space instructions and cycles come from Linux perf events on the benchmark thread (read overhead {d} instructions / {d} cycles subtracted). Time comes from the monotonic clock", .{ counters.overhead.instructions, counters.overhead.cycles });
     } else if (counters.available) {
         note(&notes, arena, "method: instructions and cycles come from proc_pid_rusage (read overhead {d} instructions / {d} cycles subtracted); ns from the uptime clock ({d:.2} ns ticks)", .{ counters.overhead.instructions, counters.overhead.cycles, clock_tick_ns });
     } else note(&notes, arena, "method: time comes from the monotonic clock. Hardware counters are unavailable", .{});
+    if (!counters.available) note(&notes, arena, "method: max_growth is judged on the CPU time of the measured thread: the median of the rounds' medians, with the difference between rounds as its error", .{});
     note(&notes, arena, "method: outliers are runs outside Tukey's fences (1.5 IQR beyond the quartiles); mad is the unscaled median absolute deviation", .{});
     if (o.cpu) note(&notes, arena, "cpu: sampled every {d} us, only inside the measured region, until {d} samples or {d:.2} s per case; stacks from {s}", .{ o.interval_us, o.cpu_samples, o.cpu_time_s, if (session.use_tables) "the executable's unwind tables" else "frame-pointer records" });
     if (o.allocs) note(&notes, arena, "allocations: profiles come from one run of each case", .{});
     if ((o.cpu or o.allocs) and !session.use_tables) note(&notes, arena, "stack walks can skip callers in code compiled without frame pointers", .{});
     note(&notes, arena, "growth: each cost is fitted as a fixed part plus a growing part c * g(n), weighted by each point's noise (the spread of its runs, or the sampling error of a share, plus {d:.0}%); the shape g is the simplest of 1, log n, n, n log n, n^2 and n^3 that fits about as well as the best c * n^k (within two standard errors), and a range of shapes is given when the sizes cannot tell them apart. exponent is the log-log slope over the measured sizes, fixed part included. A function's cost in a case is its inclusive share of CPU samples times the case's median {s}", .{ stats.noise_floor * 100, headlineName() });
     note(&notes, arena, "method: allocations and bytes count every request to the platform's allocator, which counts and tracks each one; that bookkeeping is part of the measured time and instructions", .{});
-    if (!o.in_process) note(&notes, arena, "method: each case runs in its own process, so a crash fails that case alone", .{});
+    if (!o.in_process) note(&notes, arena, "method: each round and each profile of a case runs in its own process, so a crash fails that case alone", .{});
     var failed: usize = 0;
     for (workloads.items) |w| for (w.cases) |c| {
         if (c.failed) |message| {
@@ -5056,7 +5082,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             note(&notes, arena, "failed: {s} / {s}: {s}", .{ w.name, c.label, message });
             continue;
         }
-        if (o.allocs and c.instances.len == 0 and (c.alloc_profile_allocs != @as(u64, @intFromFloat(c.summary[3].median)))) note(&notes, arena, "allocations: {s} / {s}: the allocation pass saw {d} allocations, the timed runs a median of {d:.0}", .{ w.name, c.label, c.alloc_profile_allocs, c.summary[3].median });
+        if (o.allocs and c.profile_missing.len == 0 and c.instances.len == 0 and (c.alloc_profile_allocs != @as(u64, @intFromFloat(c.summary[3].median)))) note(&notes, arena, "allocations: {s} / {s}: the allocation pass saw {d} allocations, the timed runs a median of {d:.0}", .{ w.name, c.label, c.alloc_profile_allocs, c.summary[3].median });
         if (o.cpu and c.cpu_total >= min_shown_samples and c.cpu_total < 200) note(&notes, arena, "cpu: {s} / {s} has only {d} samples; its shares are rough", .{ w.name, c.label, c.cpu_total });
         if (o.cpu and c.cpu_incomplete > 0) note(&notes, arena, "cpu: {s} / {s}: {d} stack walks stopped short of the host boundary", .{ w.name, c.label, c.cpu_incomplete });
     };
@@ -5131,7 +5157,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     out.p("\nmeasured in {d:.1} s; wrote {s}, {d} folded stack files in {s}", .{ @as(f64, @floatFromInt(total_ns)) / 1e9, json_path, folded_files, folded_dir });
     out.p("\n", .{});
     if (failed > 0) out.p("{d} case{s} FAILED and left out of the growth fits; see the FAILED rows above\n", .{ failed, if (failed == 1) "" else "s" });
-    for (workloads.items) |*w| if (w.ceiling.over) out.p("{s}: OVER its max_growth {s}: {s} grow {s} against {s}{s}{s}\n", .{ w.name, w.plan.max_growth.?.words(arena), headlineName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, launchWords(arena, w), if (o.fail_on.max_growth) "; exit 1" else "" });
+    for (workloads.items) |*w| if (w.ceiling.over) out.p("{s}: OVER its max_growth {s}: {s} grow {s} against {s}{s}\n", .{ w.name, w.plan.max_growth.?.words(arena), judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, if (o.fail_on.max_growth) "; exit 1" else "" });
     for (workloads.items) |*w| if (w.ceiling.never) out.p("\nWARNING: {s}: {s}\n", .{ w.name, w.ceiling.note });
     if (o.fail_on.super_linear and exitCode(workloads.items, 0, &o) != 0) out.p("super-linear growth found and --fail-on=super-linear: exit 1\n", .{});
     writeFd(1, out.buf.items);
@@ -5144,8 +5170,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
 fn failureReason(arena: std.mem.Allocator, w: *const Workload) !?[]const u8 {
     for (w.cases) |c| if (c.failed) |why| return try reasons_of.benchCase(arena, c.label, why);
     if (!w.ceiling.over) return null;
-    const reason = try reasons_of.growth(arena, headlineName(), try shapeWords(arena, w.ceiling.growth.?), w.ceiling.axis, w.plan.max_growth.?.words(arena));
-    return try std.fmt.allocPrint(arena, "{s}{s}", .{ reason, launchWords(arena, w) });
+    return try reasons_of.growth(arena, headlineName(), try shapeWords(arena, w.ceiling.growth.?), w.ceiling.axis, w.plan.max_growth.?.words(arena));
 }
 
 /// `--serve`: hand this run's report to the report server, with what it
@@ -5389,37 +5414,56 @@ test "bench --agent claims a change only between comparable builds, and never of
     }
 }
 
-test "a repeated sweep keeps the options that decide what is measured" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const kept = try launchFlags(arena_state.allocator(), &.{ "a workload", "--time=1", "--sizes=1,2,3", "--agent", "--output=x", "--serve", "--target=t", "--no-cpu", "--where=n=4", "--time-left=9", "--drift-sentinel", "--fail-on=none" });
-    try std.testing.expectEqual(3, kept.len);
-    for ([_][]const u8{ "--time=1", "--sizes=1,2,3", "--where=n=4" }, kept) |expected, flag| try std.testing.expectEqualStrings(expected, flag);
-}
-
-test "a launch confirms a growth only with a whole answer" {
+test "the error of a time is what its rounds differ by" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const over = try overAxes(arena, "bench: measuring w (5 cases)\r\nsweep-over\tnodes\r\nsweep-over\tdensity\r\nsweep-done\r\n");
-    try std.testing.expectEqual(2, over.len);
-    try std.testing.expectEqualStrings("nodes", over[0]);
-    try std.testing.expectEqualStrings("density", over[1]);
-    try std.testing.expectEqual(0, (try overAxes(arena, "sweep-done\n")).len);
-    try std.testing.expectError(error.LaunchFailed, overAxes(arena, "sweep-over\tnodes\n"));
-    try std.testing.expectError(error.LaunchFailed, overAxes(arena, ""));
+    var cases: [3]Case = undefined;
+    for (&cases, [_][4]f64{ .{ 100, 110, 90, 100 }, .{ 200, 200, 200, 200 }, .{ 400, 0, 0, 0 } }) |*c, medians| {
+        c.* = .{ .label = "", .size = 1, .bytes = &.{} };
+        for (medians, 0..) |median, round| {
+            if (median == 0) continue;
+            // The runs of a round agree within a thousandth, which says
+            // nothing of the next round.
+            var one: Case = .{ .label = "", .size = 1, .bytes = &.{}, .runs = 3 };
+            const ns: u64 = @intFromFloat(median * 1000);
+            one.cpu_values = try arena.dupe(u64, &.{ ns - 100, ns, ns + 100 });
+            for (&one.values) |*vs| vs.* = one.cpu_values;
+            try addRound(arena, c, &one, round);
+        }
+    }
+    try settleTimes(arena, &cases);
+    try std.testing.expectEqual(100_000, cases[0].cpu_ns);
+    try std.testing.expectEqual(12, cases[0].runs);
+    try std.testing.expectEqual(12, cases[0].summary[0].n);
+    // 8% between rounds, over two for four of them.
+    try std.testing.expectApproxEqAbs(0.051, cases[0].cpu_error, 0.002);
+    // Rounds that happen to agree, and a case of one round, take the sweep's.
+    try std.testing.expectApproxEqAbs(0.036, cases[1].cpu_error, 0.002);
+    try std.testing.expectApproxEqAbs(2 * cases[1].cpu_error, cases[2].cpu_error, 0.0001);
+    try std.testing.expect(caseNoise(&cases[1], 0) >= cases[1].cpu_error);
 }
 
-test "a time is judged on neither a --fuzz build nor a suite's last second" {
+test "a limit reached while recording stacks does not fail the case" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c: Case = .{ .label = "size 9", .size = 9, .bytes = &.{}, .runs = 10 };
+    try addProfile(arena, &c, &.{ .label = "", .size = 9, .bytes = &.{}, .failed = "timed out after 300 s (--timeout)", .limited = true }, .allocs);
+    try std.testing.expectEqual(null, c.failed);
+    try std.testing.expectEqualStrings("the allocation profile is missing: roc-star's own recording of the stacks timed out after 300 s (--timeout)", c.profile_missing);
+    try addProfile(arena, &c, &.{ .label = "", .size = 9, .bytes = &.{}, .failed = "in run: [roc crashed] late" }, .cpu);
+    try std.testing.expectEqualStrings("in run: [roc crashed] late", c.failed.?);
+}
+
+test "a time is not judged on a --fuzz build" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const previous_session = session;
-    const previous_plan = launch_plan;
     const available = counters.available;
     defer {
         session = previous_session;
-        launch_plan = previous_plan;
         counters.available = available;
     }
     counters.available = false;
@@ -5430,13 +5474,11 @@ test "a time is judged on neither a --fuzz build nor a suite's last second" {
     for (&costs, sizes) |*cost, n| cost.* = n * n;
     const noise: [sizes.len]f64 = @splat(0.03);
     const fit = stats.fitWithNoise(&sizes, &costs, &noise).?;
-    for ([_]struct { fuzz: bool, confirm: bool, deadline_ns: u64, over: bool, says: []const u8 }{
-        .{ .fuzz = false, .confirm = false, .deadline_ns = std.math.maxInt(u64), .over = true, .says = "over max_growth Linear: ns grow as quadratic against size" },
-        .{ .fuzz = true, .confirm = false, .deadline_ns = std.math.maxInt(u64), .over = false, .says = "a --fuzz build distorts time" },
-        .{ .fuzz = false, .confirm = true, .deadline_ns = 0, .over = false, .says = "over the limit in 1 of 1 launch, but no time was left to confirm it" },
+    for ([_]struct { fuzz: bool, over: bool, says: []const u8 }{
+        .{ .fuzz = false, .over = true, .says = "over max_growth Linear: ns of CPU time grow as quadratic against size" },
+        .{ .fuzz = true, .over = false, .says = "a --fuzz build distorts time" },
     }) |case| {
         sess.instrumented = case.fuzz;
-        launch_plan = .{ .confirm = case.confirm, .deadline_ns = case.deadline_ns };
         var w: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case } };
         try w.axes.append(arena, .{ .name = "size", .source = "case", .fit = fit, .times = .{ .sizes = &sizes, .costs = &costs } });
         try judgeCeiling(arena, &w);
@@ -5510,6 +5552,7 @@ test "a limit that cannot be judged says which of the reasons it is" {
         const ordered = arrange(arena, &cases, sweep, &ignored);
         for (ordered, times[0..ordered.len], 0..) |*c, ns, i| {
             c.summary[0].median = ns;
+            c.cpu_ns = ns;
             if (i > 0) try std.testing.expect(ordered[i - 1].params[0].value.number().? < c.params[0].value.number().?);
         }
         var w: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = ordered, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .constant }, .measure = .case }, .axis = sweep orelse "size" };

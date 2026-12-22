@@ -123,31 +123,31 @@ pub const Verdict = enum {
     unsettled,
 };
 
-/// How far above the limit's exponent the lowest plausible exponent of a time
-/// must lie. A list that outgrows a processor cache takes up to twice as long
-/// per element, on every run: linear code then fits an exponent up to 0.3
-/// above 1. With this margin and the two rules below, none of 39 recorded
-/// series of linear code read as over its limit (7 did without them, and 1
-/// with the margin alone), while quadratic code still does. The price: n^1.5
-/// is not found over `NLogN` on time.
-const time_margin = 0.3;
-
-/// How many launches of a sweep must all be over the limit before a time is.
-/// Launches of one program differ by more than its runs do. In a simulation
-/// with a cache edge at the same size in every launch, and times 5% apart, an
-/// element that costs twice as much past the edge read as over `Linear` in
-/// 2.3% of single launches, 0.25% of pairs and no triple in 4000. Quadratic
-/// code was over in every one. A fourth launch would only add time.
-pub const time_launches = 3;
+/// A time fails a limit only when it grows by at least this power of n faster:
+/// `Linear` and `NLogN` from n^1.5 on. Time grows faster than the work for
+/// reasons that are not in the code. A list that outgrows a processor cache
+/// takes up to twice as long per element, on every run, and linear code then
+/// fits an exponent of up to 1.4. So a time never tells n from n log n; a
+/// count does. In 828 recorded sweeps of linear and n log n code and of
+/// quadratic code, put together in rounds as `bench` does, none of the first
+/// two were over, and 98% to 100% of the sweeps of each quadratic program.
+const time_power = 0.5;
 
 /// The fit has three parameters (a fixed cost, a factor and an exponent), so
 /// fewer sizes leave little to contradict it.
 pub const time_sizes = 5;
 
-/// A cache edge is steep between one or two pairs of neighbouring sizes; a
-/// cost that grows too fast is steep between most of them. This is how far
-/// above the limit's exponent the slope of more than half must lie.
-const time_slope_margin = 0.1;
+/// The exponent a time must be above to fail limit `c`.
+fn timePower(c: Ceiling) f64 {
+    return time_power + switch (c.shape) {
+        .constant, .logarithmic => 0,
+        .linear, .n_log_n => 1,
+        .quadratic => 2,
+        .cubic => 3,
+        .power => c.power,
+        .exponential => std.math.inf(f64),
+    };
+}
 
 /// Whether growth `g` keeps limit `c`. `times` holds the measurements when `g`
 /// is of time, and is null for a count, which repeats from run to run.
@@ -155,25 +155,10 @@ pub fn judge(g: stats.Growth, c: Ceiling, times: ?Times) Verdict {
     if (withinCeiling(g, c)) return .within;
     if (!overCeiling(g, c)) return .unsettled;
     const t = times orelse return .over;
-    if (g.power_low <= ceilingPower(c) + time_margin) return .unsettled;
-    var steep: usize = 0;
-    var pairs: usize = 0;
+    if (g.power_low <= timePower(c)) return .unsettled;
     var points: usize = 0;
-    for (t.sizes, t.costs) |size, cost| {
-        if (size <= 1 or cost <= 0) continue;
-        points += 1;
-        // The next larger size.
-        var next: ?usize = null;
-        for (t.sizes, t.costs, 0..) |other, other_cost, i| {
-            if (other > size and other_cost > 0 and (next == null or other < t.sizes[next.?])) next = i;
-        }
-        const n = next orelse continue;
-        pairs += 1;
-        const slope = @log(t.costs[n] / cost) / @log(t.sizes[n] / size);
-        if (slope > ceilingPower(c) + time_slope_margin) steep += 1;
-    }
-    if (points < time_sizes) return .few_sizes;
-    return if (2 * steep > pairs) .over else .unsettled;
+    for (t.sizes, t.costs) |size, cost| points += @intFromBool(size > 1 and cost > 0);
+    return if (points < time_sizes) .few_sizes else .over;
 }
 
 test "a growth limit is kept only when every plausible growth keeps it" {
@@ -205,11 +190,11 @@ test "a growth limit is kept only when every plausible growth keeps it" {
     }
 }
 
-/// Median times (ns) of linear code, each row one launch, recorded on a shared
+/// Median times (ns) of linear code, each row one round, recorded on a shared
 /// Windows machine with a 100 ns clock: a fold, `List.map` and `U64.to_str`
 /// over a list. The sizes double from `first`.
-const recorded = [_]struct { first: f64, times: []const []const f64 }{
-    .{ .first = 10000, .times = &.{
+const recorded = [_]struct { first: f64, programs: usize = 1, times: []const []const f64 }{
+    .{ .first = 10000, .programs = 2, .times = &.{
         &.{ 500, 900, 1600, 3200, 7900 },
         &.{ 700, 1500, 2400, 7700, 18500 },
         &.{ 500, 800, 1600, 3000, 8100 },
@@ -239,7 +224,7 @@ const recorded = [_]struct { first: f64, times: []const []const f64 }{
         &.{ 7100, 14200, 28300, 56600, 115200 },
         &.{ 7000, 14100, 28000, 56600, 112600 },
     } },
-    .{ .first = 100000, .times = &.{
+    .{ .first = 100000, .programs = 2, .times = &.{
         &.{ 3700, 10200, 22100, 46100, 108100 },
         &.{ 10300, 22700, 47200, 97300, 269650 },
         &.{ 3800, 10300, 22300, 47200, 97700 },
@@ -260,77 +245,111 @@ const recorded = [_]struct { first: f64, times: []const []const f64 }{
     } },
 };
 
-/// Judge doubling sizes from `first` as `bench` does times whose runs agree
-/// within 0.3%.
-fn judgeTimes(first: f64, times: []const f64, limit: Ceiling) Verdict {
+/// Judge doubling sizes from `first` as `bench` does, each row of `rounds`
+/// with the times of one round.
+fn judgeRounds(first: f64, rounds: []const []const f64, limit: Ceiling) Verdict {
+    const count = rounds[0].len;
     var sizes: [8]f64 = undefined;
+    var costs: [8]f64 = undefined;
     var noise: [8]f64 = undefined;
-    for (times, 0..) |t, i| {
+    var by_size: [8][8]f64 = undefined;
+    var cases: [8][]f64 = undefined;
+    var estimates: [8]stats.Estimate = undefined;
+    for (0..count) |i| {
         sizes[i] = first * std.math.pow(f64, 2, @floatFromInt(i));
-        noise[i] = 0.003 + stats.time_noise + 50 / t;
+        for (rounds, 0..) |times, k| by_size[i][k] = times[i];
+        cases[i] = by_size[i][0..rounds.len];
     }
-    const g = stats.fitWithNoise(sizes[0..times.len], times, noise[0..times.len]) orelse return .unsettled;
+    stats.fromRounds(cases[0..count], estimates[0..count]);
+    for (estimates[0..count], 0..) |e, i| {
+        costs[i] = e.value;
+        noise[i] = e.err + stats.time_noise + 50 / e.value;
+    }
+    const g = stats.fitWithNoise(sizes[0..count], costs[0..count], noise[0..count]) orelse return .unsettled;
     if (g.step_to > 0 or g.low == .irregular) return .unsettled;
-    return judge(g, limit, .{ .sizes = sizes[0..times.len], .costs = times });
+    return judge(g, limit, .{ .sizes = sizes[0..count], .costs = costs[0..count] });
 }
 
 test "no recorded time of linear code is over a linear limit" {
-    var count: usize = 0;
-    for (recorded) |set| for (set.times) |times| {
-        count += 1;
-        try std.testing.expect(judgeTimes(set.first, times, .{ .shape = .linear }) != .over);
-        try std.testing.expect(judgeTimes(set.first, times, .{ .shape = .n_log_n }) != .over);
+    var sweeps: usize = 0;
+    for (recorded) |set| for (0..set.programs) |program| {
+        // Every choice of all rounds of a program but one.
+        for (0..set.times.len / set.programs) |without| {
+            var rounds: [8][]const f64 = undefined;
+            var n: usize = 0;
+            for (set.times, 0..) |times, row| {
+                if (row % set.programs != program or row / set.programs == without) continue;
+                rounds[n] = times;
+                n += 1;
+            }
+            sweeps += 1;
+            try std.testing.expect(judgeRounds(set.first, rounds[0..n], .{ .shape = .linear }) != .over);
+            try std.testing.expect(judgeRounds(set.first, rounds[0..n], .{ .shape = .n_log_n }) != .over);
+        }
     };
-    try std.testing.expectEqual(39, count);
+    try std.testing.expectEqual(39, sweeps);
 }
 
-test "a limit on time rarely fails linear code and always fails quadratic code" {
+test "a limit on time never fails linear code and always fails quadratic code" {
     var prng = std.Random.DefaultPrng.init(12);
     const random = prng.random();
     const Cost = enum { linear, cache_edge, n_1_5, quadratic };
-    const launches = 200;
+    const sweeps = 200;
     // Three sizes, then five and seven, from 1000.
     for ([_]usize{ 3, 5, 7 }) |count| for (std.enums.values(Cost)) |cost| {
         var over_linear: usize = 0;
         var over_n_log_n: usize = 0;
         var within_linear: usize = 0;
-        for (0..launches) |_| {
-            // Where the data outgrows a cache and an element costs twice as much.
+        for (0..sweeps) |_| {
+            // Where the data outgrows a cache and an element costs twice as
+            // much, in every round.
             const edge = random.float(f64) * @as(f64, @floatFromInt(count - 1));
-            var times: [7]f64 = undefined;
-            for (times[0..count], 0..) |*t, i| {
-                const step: f64 = @floatFromInt(i);
-                const n = 1000 * std.math.pow(f64, 2, step);
-                const exact = switch (cost) {
-                    .linear => 100 * n,
-                    .cache_edge => 100 * n * (1 + 1 / (1 + @exp(-3 * (step - edge)))),
-                    .n_1_5 => 20 * std.math.pow(f64, n, 1.5),
-                    .quadratic => n * n,
-                };
-                // Launches differ by 5%, and the clock ticks every 100 ns.
-                t.* = @round(exact * @exp(0.05 * random.floatNorm(f64)) / 100) * 100;
+            var times: [5][7]f64 = undefined;
+            var rounds: [5][]const f64 = undefined;
+            for (&times, &rounds) |*row, *round| {
+                for (row[0..count], 0..) |*t, i| {
+                    const doublings: f64 = @floatFromInt(i);
+                    const n = 1000 * std.math.pow(f64, 2, doublings);
+                    const exact = switch (cost) {
+                        .linear => 100 * n,
+                        .cache_edge => 100 * n * (1 + 1 / (1 + @exp(-3 * (doublings - edge)))),
+                        .n_1_5 => 20 * std.math.pow(f64, n, 1.5),
+                        .quadratic => n * n,
+                    };
+                    // Processes differ by 7%.
+                    t.* = exact * @exp(0.07 * random.floatNorm(f64));
+                }
+                round.* = row[0..count];
             }
-            const linear = judgeTimes(1000, times[0..count], .{ .shape = .linear });
+            const linear = judgeRounds(1000, &rounds, .{ .shape = .linear });
             over_linear += @intFromBool(linear == .over);
             within_linear += @intFromBool(linear == .within);
-            over_n_log_n += @intFromBool(judgeTimes(1000, times[0..count], .{ .shape = .n_log_n }) == .over);
+            over_n_log_n += @intFromBool(judgeRounds(1000, &rounds, .{ .shape = .n_log_n }) == .over);
         }
-        const enough = count >= time_sizes;
         switch (cost) {
-            .linear => try std.testing.expectEqual(0, over_linear + over_n_log_n),
-            .cache_edge => try std.testing.expect(over_linear <= launches * 5 / 100 and over_n_log_n == 0),
-            // The price of the margin: over `Linear`, but not over `NLogN`.
-            .n_1_5 => try std.testing.expect(within_linear == 0 and (over_linear >= launches * 95 / 100) == enough),
+            .linear, .cache_edge => try std.testing.expectEqual(0, over_linear + over_n_log_n),
+            // The price of `time_power`: it is not found, and not kept either.
+            .n_1_5 => try std.testing.expectEqual(0, within_linear),
             .quadratic => {
+                const found: usize = if (count >= time_sizes) sweeps else 0;
                 try std.testing.expectEqual(0, within_linear);
-                try std.testing.expectEqual(@as(usize, if (enough) launches else 0), over_linear);
-                try std.testing.expectEqual(@as(usize, if (enough) launches else 0), over_n_log_n);
+                try std.testing.expectEqual(found, over_linear);
+                try std.testing.expectEqual(found, over_n_log_n);
             },
         }
     };
 }
 
 test "too few sizes are named only when a time is otherwise over its limit" {
-    try std.testing.expectEqual(.few_sizes, judgeTimes(1000, &.{ 1e6, 4e6, 16e6, 64e6 }, .{ .shape = .linear }));
-    try std.testing.expectEqual(.unsettled, judgeTimes(1000, &.{ 1e5, 2e5, 4e5 }, .{ .shape = .linear }));
+    try std.testing.expectEqual(.few_sizes, judgeRounds(1000, &.{ &.{ 1e6, 4e6, 16e6, 64e6 }, &.{ 1e6, 4e6, 16e6, 64e6 } }, .{ .shape = .linear }));
+    try std.testing.expectEqual(.unsettled, judgeRounds(1000, &.{ &.{ 1e5, 2e5, 4e5 }, &.{ 1e5, 2e5, 4e5 } }, .{ .shape = .linear }));
+}
+
+test "a time that a change of the machine's speed raised is not over its limit" {
+    // Time for each of 256 to 8192 items of linear code, as recorded with
+    // each size measured once, one after another.
+    const per_item = [_]f64{ 312, 296, 320, 458, 412, 438 };
+    var times: [per_item.len]f64 = undefined;
+    for (&times, per_item, 0..) |*t, cost, i| t.* = cost * 256 * std.math.pow(f64, 2, @floatFromInt(i));
+    try std.testing.expect(judgeRounds(256, &.{ &times, &times }, .{ .shape = .linear }) != .over);
 }
