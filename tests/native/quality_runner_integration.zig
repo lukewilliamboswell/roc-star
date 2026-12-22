@@ -60,7 +60,8 @@ const Suite = struct {
         const word = for (words) |pair| {
             if (std.mem.eql(u8, pair[0], outcome)) break pair[1];
         } else "failed";
-        const line = try std.fmt.allocPrint(self.allocator, "{s}: {s}\n", .{ (try field(report, "target")).string, word });
+        const nothing = std.mem.eql(u8, outcome, "nothing_to_check");
+        const line = if (nothing) "NIL targets to check\n" else try std.fmt.allocPrint(self.allocator, "{s}: {s}\n", .{ (try field(report, "target")).string, word });
         if (std.mem.eql(u8, word, "passed")) return std.testing.expectEqualStrings(line, stdout);
         try std.testing.expectStringStartsWith(stdout, line);
         // A reason follows, and nothing that differs from run to run.
@@ -738,6 +739,9 @@ pub fn main(init: std.process.Init) !void {
     try expectString(invalid_baseline, "baseline_status", "invalid");
     const empty = try suite.run("empty-accept", &.{"accept"}, "empty", 2);
     try expectString(empty, "error_message", "CannotAcceptEmptyExampleInventory");
+    const unrecorded = try suite.run("empty-check", &.{ "check", "--baseline=empty-baseline.json", "--max-growth=alloc-bytes:1.5" }, "empty", 0);
+    try expectString(unrecorded, "outcome", "nothing_to_check");
+    try expectString((try field(unrecorded, "nothing_to_check")).array.items[0], "target", "fixture_target");
     const listed = try std.process.run(allocator, init.io, .{ .argv = &.{ fixture, "examples" }, .cwd = .{ .path = root } });
     try std.testing.expect(listed.term == .exited and listed.term.exited == 0);
     try std.testing.expect(std.mem.indexOf(u8, listed.stdout, "first\trevision 1\tSHA-256") != null);

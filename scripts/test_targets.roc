@@ -729,7 +729,7 @@ bench_step! = |verbose, roc, fixture, work| {
 	cleared = Script.sealed_command!(Path.to_os_str(binary), [])?
 	output = cleared.output!([], directory)?
 	stdout = Str.from_utf8_lossy(output.stdout_bytes)
-	if output.status != Exited(0) or !stdout.contains("skipped") or !stdout.contains("bench") {
+	if output.status != Exited(0) or !stdout.contains("NIL targets to check") or !stdout.contains("bench") {
 		return Err(StepFailed("standalone bench target failed on no-arg invocation\n${tail(output)}"))
 	}
 	measured = cleared.output!(["bench", "--max-size=2000", "--time=0.2", "--min-time=0.1", "--cpu-time=0.2", "--fail-on=none"], directory)?
@@ -760,9 +760,22 @@ verdict_step! = |verbose, roc, root, work| {
 	Path.write_utf8!(Path.join(directory, "words"), "\"good\"\nbad\n")?
 	suite = Script.sealed_command!(Path.to_os_str(binary), [])?
 	bench = Script.sealed_command!(Path.to_os_str(workload), [])?
+	var $others = []
+	for path in ["tests/targets/fixtures/unrecorded.roc", "tests/targets/bench/jsonBench.roc"] {
+		other = Path.join(directory, "other-${$others.len().to_str()}")
+		run_quiet!(verbose, roc, ["build", Path.to_os_str(repository_file!(root, path)?), OsStr.from_str("--output=${Path.display(other)}")], 0)?
+		$others = $others.append(Script.sealed_command!(Path.to_os_str(other), ["TEMP", "TMP", "TMPDIR"])?)
+	}
+	unrecorded = $others.get(0)?
+	mixed = $others.get(1)?
 	var $wrong = []
 	for expected in verdict_table {
-		command = if (expected.program == Suite) suite else bench
+		command = match expected.program {
+			Suite => suite
+			Workload => bench
+			Unrecorded => unrecorded
+			Mixed => mixed
+		}
 		output = command.output!(expected.args.map(OsStr.from_str), directory)?
 		printed = Str.from_utf8_lossy(output.stdout_bytes.concat(output.stderr_bytes))
 		if output.status != Exited(expected.exit) or !expected.says.all(|text| printed.contains(text)) or expected.never.any(|text| printed.contains(text)) {
@@ -789,7 +802,7 @@ verdict_step! = |verbose, roc, root, work| {
 	Script.pass!("Each command gave the verdict that its run earned.")
 }
 
-Verdict : { program : [Suite, Workload], args : List(Str), exit : I32, says : List(Str), never : List(Str) }
+Verdict : { program : [Suite, Workload, Unrecorded, Mixed], args : List(Str), exit : I32, says : List(Str), never : List(Str) }
 
 verdict_table : List(Verdict)
 verdict_table = [
@@ -802,6 +815,17 @@ verdict_table = [
 	{ program: Suite, args: ["--target=borrowed-words", "minimize", "many", "borrowed-words.min", "--time=2"], exit: 0, says: ["(1 of 40 bytes)"], never: ["another reason"] },
 	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--time=2", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
 	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--time=2", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)"], never: ["another reason"] },
+	# Without a recorded input nothing was checked, which is no pass.
+	{ program: Unrecorded, args: ["--target=unrecorded", "check"], exit: 0, says: ["NIL targets to check", "unrecorded: it declares no example"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["NIL targets to check", "recording: it declares no recording"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=sort", "check"], exit: 0, says: ["NIL targets to check", "sort: it is a bench workload"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=unrecorded", "check", "--agent"], exit: 0, says: ["verdict: nothing_to_check (exit 0)"], never: ["passed", "verified", "trust: full"] },
+	{ program: Unrecorded, args: ["--target=absent", "check"], exit: 2, says: ["unknown fuzz target name"], never: ["NIL"] },
+	{ program: Unrecorded, args: ["--target=recorded", "check"], exit: 0, says: ["recorded: passed"], never: ["NIL"] },
+	{ program: Mixed, args: ["check"], exit: 0, says: ["json-round-trip: passed", "NIL to check: encode and parse numbers, "], never: ["NIL targets"] },
+	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--db=mixed.sqlite"], exit: 0, says: ["] fuzz recorded: 1 example only", "[not run] fuzz unrecorded: it declares no example", "[not run] fuzz recording: it declares no recording"], never: ["NIL targets"] },
+	{ program: Unrecorded, args: ["report", "mixed.sqlite", "--agent"], exit: 0, says: ["3 target(s) (1 verified, 0 bounded, 0 improved, 0 finding, 0 inconclusive, 0 error, 2 not run)"], never: ["trust: full"] },
+	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--target=unrecorded", "--db=nothing.sqlite"], exit: 0, says: ["NIL targets to check"], never: ["passed", "verified"] },
 	# An input that never ends is slow every time.
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "replay", "endless", "--timeout=1"], exit: 1, says: ["endless: failed", "used more processor time than the limit"], never: [": passed"] },

@@ -99,7 +99,8 @@ decoded representative. Keep the binary witness when storage shape matters.
 The xref:campaigns.adoc#read-the-verdict[verdict line] on standard output says
 what failed, and `summary.md` adds the commands to run next.
 
-Exit status `0` means success; `1` means a finding (including an allocation
+Exit status `0` means that nothing failed: the targets passed, or had
+xref:campaigns.adoc#read-the-verdict[nothing to check]; `1` means a finding (including an allocation
 above its ceiling, a performance budget or growth-ceiling violation, an example
 that needs fresh acceptance, or an inconclusive campaign); and `2` means an
 infrastructure or configuration failure. Native child termination remains

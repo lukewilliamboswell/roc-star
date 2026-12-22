@@ -1581,51 +1581,58 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
     });
 }
 
-/// Correctness commands skip a Bench workload: it has no property to check.
-/// A campaign command (run, check, accept, explore) succeeds without running
-/// anything, so a loop over a suite's members keeps working; an input
-/// command refuses.
-fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
+/// The Bench workloads among the selected targets. They have no property, so a
+/// command that checks says that it left them out.
+var workloads: std.ArrayList(verdicts.Nothing) = .empty;
+
+fn addWorkload(name: []const u8, kind: bench_command.Kind) void {
+    const a = std.heap.c_allocator;
+    const reason = std.fmt.allocPrint(a, "it is a bench {s}, not a property; measure it with `bench`", .{@tagName(kind)}) catch outOfMemory();
+    workloads.append(a, .{ .target = a.dupe(u8, name) catch outOfMemory(), .reason = reason }) catch outOfMemory();
+}
+
+/// Whether the command checks or searches a property. Without a command, or
+/// with an option in its place, it is `run`.
+fn isCampaign(argc: c_int, argv: [*][*:0]u8) bool {
+    const command: []const u8 = if (argc >= 2) std.mem.span(argv[1]) else "run";
+    for ([_][]const u8{ "run", "check", "accept", "explore" }) |c| if (std.mem.eql(u8, command, c)) return true;
+    return std.mem.startsWith(u8, command, "--");
+}
+
+/// A Bench workload has no property to check. A campaign command says that it
+/// has nothing to check (see `dispatchQuality`), so a loop over a suite's
+/// members keeps working; an input command refuses.
+fn refuseBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
     const command: []const u8 = if (argc >= 2) std.mem.span(argv[1]) else "run";
     const kind = benchKind(selected_target) orelse return;
     const allowed = [_][]const u8{ "examples", "show", "help", "--help", "-h" };
     for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
     // A command's own help is printed whatever the target.
-    if (argc > 2) {
-        for (2..@as(usize, @intCast(argc))) |i| {
-            const arg = std.mem.span(argv[i]);
-            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
-        }
-    }
+    if (argc > 2) for (2..@as(usize, @intCast(argc))) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    };
     // libFuzzer worker protocol and raw flags are never a user's command.
     if (std.mem.startsWith(u8, command, "__") or (std.mem.startsWith(u8, command, "-") and !std.mem.startsWith(u8, command, "--"))) return;
     const name = std.mem.sliceTo(&selected_name, 0);
-    const campaign = [_][]const u8{ "run", "check", "accept", "explore" };
-    var is_campaign = false;
-    for (campaign) |c| if (std.mem.eql(u8, command, c)) {
-        is_campaign = true;
-    };
-    if (std.mem.startsWith(u8, command, "--")) is_campaign = true;
+    if (isCampaign(argc, argv)) {
+        if (workloads.items.len == 0) addWorkload(name, kind);
+        return;
+    }
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const a = arena.allocator();
-    const code: u8 = if (is_campaign) 0 else 2;
     const what = std.fmt.allocPrint(a, "it is a bench {s}, not a property", .{@tagName(kind)}) catch outOfMemory();
     if (agent.enabled) {
         var doc = agent.Doc.init(a);
         doc.p("# roc-star {s}: {s}\n", .{ command, name });
-        doc.p("verdict: skipped (exit {d}): {s}; nothing was checked\n", .{ code, what });
+        doc.p("verdict: error (exit 2): {s}\n", .{what});
         doc.section("Next commands");
         doc.command("measure it", commands.line(a, &.{ executable_name, "bench", name, "--agent" }));
         doc.emit();
-        std.c._exit(code);
+        std.c._exit(2);
     }
-    if (is_campaign) verdicts.say(verdicts.format(a, name, .skipped, what, null) catch outOfMemory()) else {
-        writeErr(std.fmt.allocPrint(a, "{s} refused {s}: {s}\n", .{ command, name, what }) catch outOfMemory());
-    }
-    writeErr("Measure it: ");
-    writeErr(commands.line(a, &.{ executable_name, "bench", name }));
-    writeErr("\n");
-    std.c._exit(code);
+    writeErr(std.fmt.allocPrint(a, "{s} refused {s}: {s}\nMeasure it: {s}\n", .{ command, name, what, commands.line(a, &.{ executable_name, "bench", name }) }) catch outOfMemory());
+    std.c._exit(2);
 }
 
 fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
@@ -1649,6 +1656,8 @@ fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
         .run_one = &runOne,
         .original_snapshot = &originalSnapshot,
         .paired_target = &pairedTargetName,
+        .unchecked = workloads.items,
+        .checks = benchKind(selected_target) == null,
     });
     if (argc.* >= 3 and std.mem.eql(u8, std.mem.span(argv.*[1]), "__quality-explore")) {
         bindSharedEngine();
@@ -2018,12 +2027,23 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     if (requested == null and count > 1) {
         var only: ?u64 = null;
         var properties: usize = 0;
+        var benches: u64 = 0;
         for (0..@intCast(count)) |index| {
+            if (benchKind(@intCast(index)) != null) benches += 1;
             if (suiteKind(@intCast(index)) != .fuzz) continue;
             properties += 1;
             only = @intCast(index);
         }
-        if (properties == 0 and !asksForHelp(argc.*, argv.*)) {
+        const campaign = isCampaign(argc.*, argv.*) and !asksForHelp(argc.*, argv.*);
+        if (campaign and (properties == 1 or benches == count)) for (0..@intCast(count)) |index| {
+            const kind = benchKind(@intCast(index)) orelse continue;
+            const name = abi.roc_star_name(heldTarget(), @intCast(index));
+            defer name.decref(&roc_host);
+            addWorkload(name.asSlice(), kind);
+        };
+        if (campaign and benches == count) {
+            requested = workloads.items[0].target;
+        } else if (properties == 0 and !asksForHelp(argc.*, argv.*)) {
             var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             writeErr("roc-star: nothing was checked: this suite has no property targets; run it with: ");
             writeErr(commands.line(arena.allocator(), &.{ executable_name, "suite" }));
@@ -2138,7 +2158,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     selectMutant(argc, argv);
     dispatchCrashProbe(argc.*, argv.*);
     dispatchVerification(argc.*, argv.*);
-    skipBenchTargets(argc.*, argv.*);
+    refuseBenchTargets(argc.*, argv.*);
     refuseTraceCampaign(argc.*, argv.*);
     crash_probe.validateCommand(argc.*, argv.*, suite_wire.active());
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };

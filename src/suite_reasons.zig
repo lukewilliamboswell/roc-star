@@ -130,6 +130,7 @@ pub fn target(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const kind = try copy(a, row, 0);
     const status = try copy(a, row, 1);
     const summary = try copy(a, row, 2);
+    if (is(status, "nothing_to_check")) return if (summary.len == 0 or is(summary, status)) "It had nothing to check" else summary;
     const errored = is(status, "error");
     if (!errored and !is(status, "finding") and !is(status, "inconclusive")) return null;
     if (std.mem.endsWith(u8, kind, "_mutants")) if (try mutants(a, d, id)) |why| return why;

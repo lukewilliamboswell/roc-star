@@ -85,6 +85,10 @@ pub const Adapter = struct {
     show: *const fn (Allocator, []const u8) anyerror![]const u8,
     original_snapshot: ?*const fn (Allocator, []align(64) const u8) anyerror![]const u8 = null,
     paired_target: ?*const fn (Allocator) anyerror![]const u8 = null,
+    /// The selected targets that no check applies to, and whether the target
+    /// itself is among them.
+    unchecked: []const verdicts.Nothing = &.{},
+    checks: bool = true,
 };
 
 const WorkerWire = struct {
@@ -1278,19 +1282,35 @@ pub fn setFromRecording(source: FromRecording) void {
 /// Whether the target's input is a recording of a run (`Model.trace_target`).
 /// Its declared recordings are then all that `check` and a suite run.
 var recorded_input = false;
+/// Whether the selected target has a property. A Bench workload has none.
+var checks_apply = true;
 
 pub fn setRecordedInput(recorded: bool) void {
     recorded_input = recorded;
 }
 
-/// What a trace target with no declared recording is told.
-const no_recording_message = "the trace target declares no recording, so nothing was checked; declare one in `examples`, or check a database with `validate`";
+/// What gives a target with no recorded input something to check.
+const no_example = "it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`";
+const no_recording = "it declares no recording; add one to `examples`, or check a database with `validate`";
 
-/// A trace target is never fuzzed, so with no declared recording this
-/// command ran no input at all. That is no evidence, and it is not reported
-/// as a pass.
+/// Whether this command ran no input, because none is recorded. That is no
+/// evidence, and it is not reported as a pass.
 fn checkedNothing(report: Report) bool {
-    return recorded_input and report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
+    return report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
+}
+
+const nothing_to_check = "nothing_to_check";
+
+/// Turn `report` into that of a command that had nothing to check.
+fn reportNothing(allocator: Allocator, report: *Report, targets: []const verdicts.Nothing) !void {
+    report.outcome = nothing_to_check;
+    report.nothing_to_check = targets;
+    var said: std.ArrayList(u8) = .empty;
+    for (targets, 0..) |one, i| {
+        if (targets.len > 1) try said.print(allocator, "{s}{s}: ", .{ if (i == 0) "" else "; ", one.target });
+        try said.appendSlice(allocator, one.reason);
+    }
+    report.error_message = said.items;
 }
 
 /// Why a campaign's inputs were no search, when libFuzzer could not see which
@@ -1919,6 +1939,8 @@ const Report = struct {
     preparation: PreparationReport = .{},
     configuration: Configuration = .{},
     goals: GoalsReport = .{},
+    /// The selected targets that had nothing to check.
+    nothing_to_check: []const verdicts.Nothing = &.{},
     /// What the target cannot try, however long it runs.
     limits: []const []const u8 = &.{},
 };
@@ -2957,6 +2979,11 @@ fn walkLimit(allocator: Allocator, diag: ReportDiagnostics) !?[]const u8 {
 
 fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
     var message: std.ArrayList(u8) = .empty;
+    if (commandIs(report.outcome, nothing_to_check)) {
+        for (diag.failure.?.next) |next| try message.print(allocator, "To {s}: {s}\n", .{ next[0], next[1] });
+        try message.print(allocator, "Report: {s}/report.json\n", .{report_dir});
+        return writeFd(2, message.items);
+    }
     try message.print(allocator, "{s}: {s}; baseline {s}; examples {d}; exploration {s} (attempted {d}, accepted {d}, rejected {d})", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
     if (report.goals.declared != 0) try message.print(allocator, "; {s} {d} of {d} goals", .{ if (commandIs(report.goals.status, "not_graded")) "this input reached" else "reached", report.goals.reached, report.goals.declared });
     try message.append(allocator, '\n');
@@ -3045,10 +3072,23 @@ fn inputReason(allocator: Allocator, kind: ?[]const u8, messages: []const []cons
     return verdicts.reason(allocator, kind, messages);
 }
 
+/// What gives the targets of a report with nothing to check a result.
+fn nothingNext(allocator: Allocator, report: Report) ![]const [2][]const u8 {
+    const flag: []const []const u8 = if (agent.enabled) &.{agent.flag} else &.{};
+    if (!checks_apply) {
+        const names = try allocator.alloc([]const u8, report.nothing_to_check.len);
+        for (names, report.nothing_to_check) |*name, one| name.* = one.target;
+        return try allocator.dupe([2][]const u8, &.{.{ "measure it", commands.line(allocator, concat(allocator, concat(allocator, &.{ display_executable, "bench" }, names), flag)) }});
+    }
+    const wanted: []const []const u8 = if (recorded_input) &.{ "validate", "DB", "--query-file=QUERY.sql" } else &.{"run"};
+    return try allocator.dupe([2][]const u8, &.{.{ if (recorded_input) "check the recordings a query makes from a database" else "search for a failing input", agentCommand(allocator, report.target, concat(allocator, wanted, flag)) }});
+}
+
 /// What `report` failed on, or null when it passed. Rendering the input starts
 /// the target once more, so it is asked for only where it is shown.
 fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8, render: bool) !?Failure {
     if (commandIs(report.outcome, "passed")) return null;
+    if (commandIs(report.outcome, nothing_to_check)) return .{ .reason = report.error_message.?, .next = try nothingNext(allocator, report) };
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
     const single_input = commandIs(report.command, "replay") or commandIs(report.command, "measure");
     const stopped = commandIs(report.outcome, "inconclusive");
@@ -3131,11 +3171,13 @@ fn failureOn(allocator: Allocator, report: Report, failure: Failure, kind: []con
 
 /// The verdict on stdout of the commands that give one (verdict.zig).
 fn printVerdict(allocator: Allocator, report: Report, failure: ?Failure) !void {
+    if (commandIs(report.outcome, nothing_to_check)) return verdicts.say(try verdicts.formatNothing(allocator, report.nothing_to_check));
     for ([_][]const u8{ "check", "run", "replay" }) |command| {
         if (commandIs(report.command, command)) break;
     } else return;
     const word: verdicts.Verdict = if (commandIs(report.outcome, "passed")) .passed else if (commandIs(report.outcome, "inconclusive")) .inconclusive else if (commandIs(report.outcome, "infrastructure_error")) .@"error" else .failed;
     verdicts.say(try verdicts.format(allocator, report.target, word, if (failure) |f| f.reason else null, if (failure) |f| f.shown else null));
+    verdicts.say(try verdicts.formatUnchecked(allocator, report.nothing_to_check));
 }
 
 /// A goal name inside a Markdown table cell or list item.
@@ -3398,6 +3440,8 @@ fn saveReportWith(allocator: Allocator, given: Report, report_dir: []const u8, e
             (if (commandIs(report.baseline_status, "improved")) 5 else 0)
         else if (commandIs(report.outcome, "inconclusive"))
             1
+        else if (commandIs(report.outcome, nothing_to_check))
+            6
         else if (commandIs(report.outcome, "infrastructure_error"))
             3
         else
@@ -3749,6 +3793,7 @@ fn agentWorstCases(doc: *agent.Doc, allocator: Allocator, target: []const u8, pa
 
 fn outcomeExit(outcome: []const u8) u8 {
     if (commandIs(outcome, "passed")) return 0;
+    if (commandIs(outcome, nothing_to_check)) return verdicts.nothing_exit;
     if (commandIs(outcome, "infrastructure_error")) return 2;
     return 1;
 }
@@ -3955,10 +4000,13 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         } else if (exploring and report.exploration.accepted == 0) {
             doc.raw(": exploration kept no input, so nothing was tested");
         } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
+    } else if (commandIs(report.outcome, nothing_to_check)) {
+        doc.p(": NIL targets to check: {s}", .{report.error_message.?});
     } else if (report.error_message) |message| {
         doc.p(": {s}", .{message});
     }
     doc.raw("\n");
+    if (!commandIs(report.outcome, nothing_to_check)) doc.raw(try verdicts.formatUnchecked(allocator, report.nothing_to_check));
     if (diag.exploration.missing_feedback != null) {
         doc.raw("trust: degraded (no_coverage_feedback)\n");
     } else if (drift_count > 0 or high_reject or outside_storm or report.limits.len != 0 or !report.exploration.breadcrumb_complete) {
@@ -3984,6 +4032,8 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         doc.raw(")\n");
     } else if (commandIs(report.outcome, "infrastructure_error")) {
         doc.raw("trust: degraded (infrastructure_error)\n");
+    } else if (commandIs(report.outcome, nothing_to_check)) {
+        doc.raw("trust: none (nothing_to_check)\n");
     } else {
         doc.raw("trust: full\n");
     }
@@ -4171,17 +4221,17 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         doc.p("- exploration is evidence, not proof: {d} inputs found no failure\n", .{report.exploration.attempted});
         limits += 1;
     }
-    if (commandIs(report.command, "check") and !commandIs(report.outcome, "infrastructure_error")) {
+    if (commandIs(report.command, "check") and !commandIs(report.outcome, "infrastructure_error") and !commandIs(report.outcome, nothing_to_check)) {
         if (recorded_input) {
             doc.p("- check runs only the declared recordings; `{s}` checks the recordings a query makes from a database\n", .{agentCommand(allocator, target, &.{ "validate", "DB", "--query-file=QUERY.sql", agent.flag })});
         } else doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
         limits += 1;
     }
-    if (commandIs(report.baseline_status, "unbaselined")) {
+    if (commandIs(report.baseline_status, "unbaselined") and !commandIs(report.outcome, nothing_to_check)) {
         doc.p("- no allocation baseline for this host and profile, so allocation changes are not compared; `{s}` records one\n", .{acceptCommand(allocator, target, false, true)});
         limits += 1;
     }
-    if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error")) {
+    if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error") and !commandIs(report.outcome, nothing_to_check)) {
         doc.raw(if (recorded_input) "- the target declares no recording\n" else "- the target declares no examples\n");
         limits += 1;
     }
@@ -4207,6 +4257,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
 
     doc.section("Next commands");
     doc.command("rebuild after a change, to a new file", commands.rebuild(allocator, true, "APP.roc", display_executable));
+    if (commandIs(report.outcome, nothing_to_check)) for (try nothingNext(allocator, report)) |next| doc.p("- {s}: `{s}`\n", .{ next[0], next[1] });
     if (commandIs(report.baseline_status, "improved")) {
         const improved = report.baseline_comparison.improved;
         doc.p("- tighten the allocation baseline to {d} lower {s}: `{s}`\n", .{ improved.len, plural(improved.len, "value", "values"), acceptCommand(allocator, target, false, true) });
@@ -4225,7 +4276,13 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
     const baseline_path = try baselinePath(allocator, target, options.baseline);
     if (try pathsOverlap(allocator, report_dir, baseline_path)) return error.BaselineOverlapsReportDirectory;
     if ((commandIs(options.command, "run") or commandIs(options.command, "explore")) and try pathsOverlap(allocator, report_dir, options.corpus)) return error.CorpusOverlapsReportDirectory;
-    var report = Report{ .target = target, .host_target = hostTarget(), .profile = options.profile, .command = options.command, .baseline_path = baseline_path, .provenance = options.provenance, .configuration = try configuration(allocator, options) };
+    var report = Report{ .target = target, .host_target = hostTarget(), .profile = options.profile, .command = options.command, .baseline_path = baseline_path, .provenance = options.provenance, .configuration = try configuration(allocator, options), .nothing_to_check = adapter.unchecked };
+    checks_apply = adapter.checks;
+    if (!checks_apply) {
+        try reportNothing(allocator, &report, adapter.unchecked);
+        try saveReport(allocator, report, report_dir);
+        return outcomeExit(report.outcome);
+    }
     const prepared = prepareSupervised(allocator, executable, report_dir, log_path, options.timeout_ms) catch |err| {
         report.outcome = "infrastructure_error";
         report.error_message = @errorName(err);
@@ -4367,7 +4424,11 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             }
         }
     }
-    if (commandIs(options.command, "run") or commandIs(options.command, "explore")) {
+    if (checkedNothing(report)) {
+        // A limit or a goal cannot be judged on no input either.
+        const own: verdicts.Nothing = .{ .target = target, .reason = if (recorded_input) no_recording else no_example };
+        try reportNothing(allocator, &report, try std.mem.concat(allocator, verdicts.Nothing, &.{ &.{own}, adapter.unchecked }));
+    } else if (commandIs(options.command, "run") or commandIs(options.command, "explore")) {
         report.exploration = try exploration(allocator, executable, report_dir, log_path, options, examples, tally, adapter, &report_diag.exploration);
         report.goals = try tally.report(allocator, goals_required);
         if (!commandIs(report.exploration.status, "passed")) report.outcome = report.exploration.status;
@@ -4380,10 +4441,6 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         report.outcome = "inconclusive";
         report.error_message = why;
     };
-    if (checkedNothing(report)) {
-        report.outcome = "inconclusive";
-        report.error_message = no_recording_message;
-    }
     // No rule broke, and the campaign did not exercise what the target says a
     // campaign must. That is missing evidence, never a finding.
     if (commandIs(report.outcome, "passed") and report.goals.required and commandIs(report.goals.status, "unreached")) report.outcome = "inconclusive";
@@ -5846,18 +5903,32 @@ test "a walk among more events than a byte can choose says which are left out" {
     try std.testing.expect(std.mem.indexOf(u8, limit, "enables 400 events") != null);
 }
 
-test "a trace target that declares no recording has checked nothing" {
+test "a check without a recorded input has checked nothing" {
     const checked = Report{ .target = "t", .host_target = "h", .profile = "p", .command = "check", .outcome = "passed", .baseline_path = "b" };
-    // A fuzz target with no example is not told this: `run` explores for it.
-    try std.testing.expect(!checkedNothing(checked));
-    recorded_input = true;
-    defer recorded_input = false;
     try std.testing.expect(checkedNothing(checked));
-    // A recording given on the command line is an input that ran.
-    var replayed = checked;
-    replayed.command = "replay";
-    try std.testing.expect(!checkedNothing(replayed));
-    var failed = checked;
-    failed.outcome = "finding";
-    try std.testing.expect(!checkedNothing(failed));
+    // These commands had an input of their own, or a failure to report.
+    var other = checked;
+    for ([_][]const u8{ "replay", "run", "explore" }) |command| {
+        other.command = command;
+        try std.testing.expect(!checkedNothing(other));
+    }
+    other = checked;
+    other.outcome = "finding";
+    try std.testing.expect(!checkedNothing(other));
+}
+
+test "nothing to check is neither passed nor inconclusive in any output" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var report = Report{ .target = "stack", .host_target = "h", .profile = "p", .command = "check", .baseline_path = "b" };
+    const targets = [_]verdicts.Nothing{ .{ .target = "stack", .reason = no_example }, .{ .target = "sort", .reason = "it is a bench workload" } };
+    try reportNothing(a, &report, &targets);
+    try std.testing.expectEqual(verdicts.nothing_exit, outcomeExit(report.outcome));
+    for ([_][]const u8{ try verdicts.formatNothing(a, &targets), try formatAgentReport(a, report, "dir", .{}), try json(a, report) }) |said| {
+        for ([_][]const u8{ "stack", "sort", "bench workload", "add an example" }) |wanted| try std.testing.expect(std.mem.indexOf(u8, said, wanted) != null);
+        for ([_][]const u8{ "outcome\":\"passed", ": passed", "verified", "inconclusive", "trust: full" }) |wrong| try std.testing.expect(std.mem.indexOf(u8, said, wrong) == null);
+    }
+    try std.testing.expectEqualStrings("NIL to check: stack, sort\n", try verdicts.formatUnchecked(a, &targets));
+    try std.testing.expectEqualStrings("", try verdicts.formatUnchecked(a, &.{}));
 }
