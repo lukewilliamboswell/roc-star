@@ -504,6 +504,11 @@
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },
     {
+      "input": "task:check-report",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
       "input": "task:link-inputs",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"

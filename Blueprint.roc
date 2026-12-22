@@ -75,6 +75,9 @@ config = [
 	Task("check-glue", [Use("dev"), Run(["roc-stable", "scripts/check_glue.roc"])]),
 	Task("link-inputs", [Use("dev"), Run(["roc-stable", "scripts/link_input_artifacts.roc"])]),
 	Task("check-link-inputs", [Use("dev"), Run(["roc-stable", "scripts/check_native_libraries.roc"])]),
+	# The dashboard under report/app: its tests, and the built files the host
+	# embeds. `-- --update` rewrites those.
+	Task("check-report", [Use("dev"), Run(["roc-stable", "scripts/check_report.roc"])]),
 	# Targets: check, build and run the cases in tests/targets.json.
 	Task("test-targets", [Use("dev"), Run(["roc-stable", "scripts/test_targets.roc"])]),
 	Task("run-target", [Use("dev"), Run(["roc-stable", "scripts/run_target.roc"])]),
