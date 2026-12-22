@@ -3593,8 +3593,8 @@ corners = |decls| {
 	var $out = [lowest, highest]
 	for i in range_u64(0, U64.min(decls.len(), 4)) {
 		for values in [
-			lowest.map_with_index(|value, at| if at == i (highest.get(at) ?? value) else value),
-			highest.map_with_index(|value, at| if at == i (lowest.get(at) ?? value) else value),
+			lowest.map_with_index(|value, at| if (at == i) (highest.get(at) ?? value) else value),
+			highest.map_with_index(|value, at| if (at == i) (lowest.get(at) ?? value) else value),
 		] {
 			if !$out.contains(values) {
 				$out = $out.append(values)

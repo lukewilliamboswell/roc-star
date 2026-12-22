@@ -76,6 +76,7 @@ blueprint tasks          # list the declared tasks
 blueprint run check      # repository checks and Roc tests
 blueprint run lean       # type-check the foundational theorems
 blueprint run z3         # compare solver results and generated clauses
+blueprint run second-checker # check solver proofs with cake_lpr
 blueprint run graph      # compare temporal verdicts on small graphs
 blueprint shell          # enter the environment and run scripts/*.roc directly
 ----
@@ -155,6 +156,14 @@ Run `blueprint run graph` when changing explicit temporal search. The
 reference test enumerates all 4,096 partial transition graphs with three
 states and two events. It compares three verdicts under fixed fairness
 rules. Keep separate tests for trace reconstruction and reductions.
+
+Run `blueprint run second-checker` after changing `LratCheck`, the clauses or
+the `rocsat` release. It gives the proofs of several claims, and damaged copies
+of them, to `LratCheck` and to https://github.com/tanyongkiam/cake_lpr[cake_lpr],
+a checker whose correctness is proved. The task builds cake_lpr from two files
+at the commit and digests stated in `tests/solve/validate/second_checker.roc`.
+To upgrade it, change all three and the entry in `sbom/composition.json`. The
+build works on x86-64 Linux; elsewhere pass `--checker FILE`.
 
 The `formal` environment extends `dev` with Lean, Python and Z3.
 Platform users need neither Lean nor Z3.
@@ -603,7 +612,7 @@ compile-time checks under `tests/compiler-contracts/`, are declared in
 
 `ci.yml`:: Does the change work on the pinned compiler? The repository
 job runs `blueprint run check`, the Lean proofs, the Z3 and graph
-comparisons, and the API audit. Another job regenerates the
+comparisons, the second proof checker, and the API audit. Another job regenerates the
 host bindings and compares them with the committed file. One builder
 cross-compiles all three hosts around the locked inputs and assembles a
 single bundle. Linux and macOS runners download that bundle and run every
