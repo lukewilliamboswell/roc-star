@@ -702,6 +702,11 @@ fn hostedBenchSize(encoded: abi.RocListWith(u8, false)) callconv(.c) void {
     bench_command.reportSize(encoded.items());
 }
 
+/// The check that the platform says is about to crash (Telemetry.failed_check!).
+/// A program cannot call that, so it cannot name a check here.
+var failed_check: [512]u8 = undefined;
+var failed_check_len: usize = 0;
+
 fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callconv(.c) void {
     defer encoded.decref(&roc_host);
     if (tag_number == 23) {
@@ -710,6 +715,12 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
     }
     if (tag_number == 28) {
         quality.breadcrumb(encoded.items());
+        return;
+    }
+    if (tag_number == 64) {
+        failed_check_len = @min(failed_check.len, encoded.items().len);
+        @memcpy(failed_check[0..failed_check_len], encoded.items()[0..failed_check_len]);
+        std.mem.replaceScalar(u8, failed_check[0..failed_check_len], '\n', ' ');
         return;
     }
     const compact_tag = tag_number & 0xff;
@@ -795,6 +806,11 @@ pub export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     if (crash_probe.inChild()) crash_probe.childCrashed(bytes[0..len]);
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
     if (standalone_evidence != null) last_failure = std.heap.c_allocator.dupe(u8, bytes[0..len]) catch null;
+    if (failed_check_len != 0) {
+        writeErr(quality.failed_check_mark);
+        writeErr(failed_check[0..failed_check_len]);
+        writeErr("\n");
+    }
     writeErr("[roc crashed] ");
     writeProgramText(bytes[0..len]);
     writeErr("\n");

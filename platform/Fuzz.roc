@@ -3,6 +3,7 @@ import Binary
 import Health
 import Star
 import Target
+import Telemetry
 
 to_binary_limits : Fuzz.DecodeLimits -> Binary.Limits
 to_binary_limits = |limits| {
@@ -431,6 +432,7 @@ Fuzz := [].{
 							{ key: "reference", value: ref_text },
 						],
 					)
+					Telemetry.failed_check!("differential")
 					crash "differential mismatch: sut=${sut_text}, reference=${ref_text}"
 				}
 				Keep

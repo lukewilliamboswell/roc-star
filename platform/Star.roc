@@ -1,4 +1,5 @@
 import Target
+import Telemetry
 
 ## Utilities shared by every kind of target: fuzz targets, `Model` targets and
 ## `Bench` workloads.
@@ -309,6 +310,7 @@ Star := [].{
 		value = body!()
 		allocations = Star.alloc_count!() - before
 		if allocations > limit {
+			Telemetry.failed_check!("Star.expect_allocs_at_most!")
 			crash "expected at most ${limit.to_str()} allocations, but ${allocations.to_str()} were performed"
 		}
 		value
@@ -324,6 +326,7 @@ Star := [].{
 		value = body!()
 		allocations = Star.alloc_count!() - before
 		if allocations < limit {
+			Telemetry.failed_check!("Star.expect_allocs_at_least!")
 			crash "expected at least ${limit.to_str()} allocations, but ${allocations.to_str()} were performed"
 		}
 		value
@@ -339,6 +342,7 @@ Star := [].{
 		_ = body!()
 		after = Star.live_alloc_count!()
 		if after > before {
+			Telemetry.failed_check!("Star leak check")
 			crash "expected no leaked allocations, but ${(after - before).to_str()} were still outstanding"
 		}
 		{}
@@ -358,6 +362,7 @@ Star := [].{
 		value = body!()
 		after = Star.live_alloc_count!()
 		if after > before {
+			Telemetry.failed_check!("Star leak check")
 			crash "expected no leaked allocations, but ${(after - before).to_str()} were still outstanding"
 		}
 		value

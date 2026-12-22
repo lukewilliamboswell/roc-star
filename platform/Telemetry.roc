@@ -7,6 +7,12 @@ Telemetry := [].{
 	row! : U32, List((Str, Str)) => {}
 	row! = |tag, columns| emit!(tag, object(columns).to_utf8())
 
+	## Name the check that is about to crash, without the values it failed on.
+	## `minimize` uses the name to tell whether a smaller input fails for the
+	## same reason. Call it right before the `crash`.
+	failed_check! : Str => {}
+	failed_check! = |name| emit!(64, name.to_utf8())
+
 	object : List((Str, Str)) -> Str
 	object = |fields| {
 		body = Str.join_with(fields.map(|(key, value)| "${string(key)}:${value}"), ",")
