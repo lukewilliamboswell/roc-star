@@ -1,6 +1,7 @@
 //! Runs a suite serially and owns the only write connection to its database.
 const std = @import("std");
 const native = @import("native.zig");
+const job_child = @import("job_child.zig");
 const db = @import("report_db.zig");
 const ingest = @import("suite_ingest.zig");
 const wire = @import("suite_wire.zig");
@@ -180,14 +181,19 @@ const ServerJob = struct {
     extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn SetInformationJobObject(*anyopaque, c_int, *const Limits, u32) callconv(.winapi) c_int;
     extern "kernel32" fn AssignProcessToJobObject(*anyopaque, *anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+    extern "kernel32" fn SetLastError(u32) callconv(.winapi) void;
 
     fn hold(process: *anyopaque) ?*anyopaque {
+        if (!native.windows) return null;
         const job = CreateJobObjectW(null, null) orelse return null;
         // KILL_ON_JOB_CLOSE and SILENT_BREAKAWAY_OK.
         const limits: Limits = .{ .flags = 0x2000 | 0x1000 };
         const extended_limits = 9;
         if (SetInformationJobObject(job, extended_limits, &limits, @sizeOf(Limits)) != 0 and AssignProcessToJobObject(job, process) != 0) return job;
+        const refusal = GetLastError();
         _ = native.CloseHandle(job);
+        SetLastError(refusal);
         return null;
     }
 };
@@ -470,8 +476,9 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         try args.appendSlice(a, &.{ exe, "__suite_live", path });
         if (server_options.port) |port| try args.append(a, try std.fmt.allocPrint(a, "--port={d}", .{port}));
         if (!server_options.open_browser) try args.append(a, "--no-open");
-        server = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .pgid = if (native.windows) null else 0 });
-        if (native.windows) server_job = ServerJob.hold(server.?.id.?) orelse return error.CannotSuperviseChild;
+        const held = try job_child.spawn(io, .{ .argv = args.items, .stdin = .ignore, .pgid = if (native.windows) null else 0 }, &ServerJob.hold);
+        server = held.child;
+        server_job = held.job;
     }
 
     if (options.certify) {
@@ -823,17 +830,15 @@ fn streamWorker(
     defer _ = std.c.fclose(log_file);
     const log_fd = fileno(log_file);
     const log_output = native.file(log_fd);
-    var child = try std.process.spawn(io, .{
+    const held = try job_child.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .{ .file = log_output },
         .pgid = if (!native.windows and pgid_isolated) 0 else null,
-    });
-    const group = if (native.windows) native.star_job(child.id.?) orelse {
-        child.kill(io);
-        return error.CannotSuperviseChild;
-    } else if (pgid_isolated) -child.id.? else child.id.?;
+    }, &job_child.whole);
+    var child = held.child;
+    const group = if (native.windows) held.job.? else if (pgid_isolated) -child.id.? else child.id.?;
     defer {
         if (native.windows) {
             _ = native.CloseHandle(group);

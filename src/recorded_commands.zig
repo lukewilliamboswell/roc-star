@@ -201,7 +201,8 @@ fn frontierRows(arena: Allocator, database: db.Database, target_id: i64, target:
     }
 }
 
-/// The arguments that run one target again.
+/// The arguments that run one target again, under the limits that its result
+/// was judged by: without them a failure would pass that nobody has fixed.
 pub fn rerunArguments(arena: Allocator, database: db.Database, target_id: i64, name: []const u8, kind: []const u8) ![]const []const u8 {
     const filters = [_]struct { []const u8, []const u8 }{ .{ "model", "model" }, .{ "fuzz", "fuzz" }, .{ "bench", "bench" }, .{ "solve", "solve" }, .{ "profile", "profile" } };
     const filter = for (filters) |f| {
@@ -210,6 +211,12 @@ pub fn rerunArguments(arena: Allocator, database: db.Database, target_id: i64, n
     var arguments: std.ArrayList([]const u8) = .empty;
     try arguments.appendSlice(arena, &.{ "suite", commands.targetOption(arena, name), try std.fmt.allocPrint(arena, "--only={s}", .{filter}) });
     if (try hasColumn(database, "solve_claims", "certify_requested") and try exists(database, "SELECT 1 FROM solve_claims WHERE target_id=?1 AND certify_requested<>0", target_id)) try arguments.append(arena, "--certify");
+    if (std.mem.eql(u8, filter, "fuzz")) {
+        const query = try database.prepare("SELECT config_json FROM targets WHERE target_id=?1");
+        defer query.finalize();
+        try query.bindInt(1, target_id);
+        if (try query.step() == .row and query.column(0) == .text) try arguments.appendSlice(arena, try recordedLimits(arena, query.column(0).text));
+    }
     return arguments.items;
 }
 
@@ -341,10 +348,10 @@ pub fn resolve(arena: Allocator, io: std.Io, arguments: []const []const u8, prog
     }
     const name = recorded_target.?;
 
-    const settings = try database.prepare("SELECT config_json FROM targets WHERE name=?1 AND kind='fuzz'");
+    const settings = try database.prepare("SELECT config_json FROM targets WHERE name=?1 AND kind IN ('fuzz','profile') ORDER BY kind");
     defer settings.finalize();
     try settings.bindText(1, name);
-    if (try settings.step() != .row) return refuse(arena, "{s} has no property target named {s}", .{ from, name });
+    if (try settings.step() != .row) return refuse(arena, "{s} has no target named {s} that reads an input", .{ from, name });
     var recorded: []const []const u8 = &.{};
     if (settings.column(0) == .text) recorded = try recordedOptions(arena, settings.column(0).text, action, out_of_memory);
 
@@ -438,6 +445,21 @@ fn recordedOptions(arena: Allocator, config: []const u8, action: Action, out_of_
         try out.append(arena, try std.fmt.allocPrint(arena, "--timeout={d}", .{@divFloor(deadline.integer, 1000)}));
     };
     if (action == .replay) if (parsed.object.get("leak_detection")) |leaks| if (leaks == .bool and !leaks.bool) try out.append(arena, "--no-detect-leaks");
+    return out.items;
+}
+
+/// What a recorded run was judged by, as options of `suite`.
+fn recordedLimits(arena: Allocator, config: []const u8) ![]const []const u8 {
+    const Config = struct { allow_unreached_goals: bool = false, exploration_options: []const []const u8 = &.{}, performance_options: []const []const u8 = &.{} };
+    const parsed = std.json.parseFromSliceLeaky(Config, arena, config, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (parsed.performance_options) |option| {
+        if (std.mem.startsWith(u8, option, "--max-") or std.mem.startsWith(u8, option, "--per-byte-floor=")) try out.append(arena, option);
+    }
+    for (parsed.exploration_options) |option| {
+        if (after(option, "-rss_limit_mb=")) |mb| try out.append(arena, try std.fmt.allocPrint(arena, "--memory-limit={s}", .{mb}));
+    }
+    if (parsed.allow_unreached_goals) try out.append(arena, "--allow-unreached-goals");
     return out.items;
 }
 
@@ -639,9 +661,10 @@ test "a command on a recording becomes the same command on the saved input" {
         try database.exec(
             \\UPDATE witnesses SET sha256='039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81' WHERE witness_id=1;
             \\UPDATE witnesses SET sha256='4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a' WHERE witness_id=2;
-            \\UPDATE targets SET config_json='{"performance_options":["--max-allocs=5","--max-growth=allocs:1"],"invocation_deadline_ms":30000}' WHERE target_id=1;
+            \\UPDATE targets SET config_json='{"performance_options":["--max-allocs=5","--max-growth=allocs:1"],"allow_unreached_goals":true,"invocation_deadline_ms":30000}' WHERE target_id=1;
             \\UPDATE targets SET config_json='{"exploration_options":["-runs=1"]}' WHERE target_id=2;
             \\INSERT INTO fuzz_findings(finding_id,target_id,finding_kind,message,witness_id,original_bytes) VALUES (6,2,'oom','',1,3);
+            \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (5,5,'timed','profile','verified');
         );
     }
     const target = "--target=it's \"a\" $parser";
@@ -664,6 +687,17 @@ test "a command on a recording becomes the same command on the saved input" {
     try std.testing.expect(std.mem.startsWith(u8, unnamed.arguments[2], ".roc-star/minimized/finding-1-4bf5122f3445"));
     const kept = (try resolve(arena, io, &.{ "retain", path, "--witness=1", target, "--name=x" }, program)).?;
     try testing.expectArguments(&.{ "retain", large, "--name=x", "--output=.roc-star/retained", target }, kept.arguments);
+
+    {
+        const database = try db.Database.openReadOnly(try arena.dupeSentinel(u8, path, 0));
+        defer database.close();
+        const context: Context = .{ .database_path = path, .executable = "app", .shells = &.{.sh} };
+        // The whole target runs again under the limits that it broke.
+        try std.testing.expect(std.mem.endsWith(u8, testing.find(try rows(arena, database, 1, context), .rerun, .target, 1, null).?.text, " --only=fuzz --max-allocs=5 --max-growth=allocs:1 --allow-unreached-goals"));
+    }
+    // An input of a profile is one of the property of the same name.
+    const profiled = (try resolve(arena, io, &.{ "replay", path, "--witness=1", "--target=timed" }, program)).?;
+    try testing.expectArguments(&.{ "replay", large, "--target=timed" }, profiled.arguments);
 
     // Memory is a limit of the campaign, so the replay gets it too.
     const memory = (try resolve(arena, io, &.{ "replay", path, "--finding=6" }, program)).?;

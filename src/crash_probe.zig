@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const native = @import("native.zig");
+const job_child = @import("job_child.zig");
 const observation = @import("observation.zig");
 const goals = @import("goals.zig");
 const time_limit = @import("time_limit.zig");
@@ -969,24 +970,28 @@ const Exchange = struct {
     }
 };
 
+fn holdProbe(process: *anyopaque) ?*anyopaque {
+    return job_child.limited(process, windows_job_memory_bytes, windows_job_active_processes);
+}
+
 fn runReexecCommand(
     tag: []const u8,
     exchange: *const Exchange,
     command_argv: []const []const u8,
 ) ProbeOutcome {
     var deadline: Deadline = .{ .spawned = nowMs(), .replay_ms = replayBudget(input_timeout_ms, nowMs() - input_started), .probe_ms = probeDeadline() };
-    var child = std.process.spawn(io(), .{
+    const held = job_child.spawn(io(), .{
         .argv = command_argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .inherit,
-    }) catch return .{ .host = "cannot spawn crash-probe reexec child" };
+    }, &holdProbe) catch |err| return .{ .host = if (err == error.CannotSuperviseChild) "cannot limit Windows crash-probe job" else "cannot spawn crash-probe reexec child" };
+    var child = held.child;
 
     var status_buf: [max_status_bytes]u8 = undefined;
     if (native.windows) {
         defer child.kill(io());
-        const job = native.star_job_limited(child.id.?, windows_job_memory_bytes, windows_job_active_processes) orelse return .{ .host = "cannot limit Windows crash-probe job" };
-        defer _ = native.CloseHandle(job);
+        defer _ = native.CloseHandle(held.job.?);
         while (true) {
             const wait = native.WaitForSingleObject(child.id.?, 10);
             switch (wait) {

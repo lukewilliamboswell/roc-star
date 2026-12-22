@@ -37,4 +37,5 @@ test {
     if (!@import("native.zig").windows) _ = @import("c_malloc.zig");
     _ = @import("coverage.zig");
     _ = @import("windows_job.zig");
+    _ = @import("job_child.zig");
 }

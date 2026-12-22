@@ -2277,6 +2277,7 @@ fn judgeCandidate(input: []const u8) void {
 }
 
 fn testInput(input: []const u8) c_int {
+    memory_limit.start();
     current_input_ptr = input.ptr;
     current_input_len = input.len;
     // A completed iteration must free everything it allocated, including the

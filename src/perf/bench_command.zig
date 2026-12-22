@@ -4203,6 +4203,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         const w = item.w;
         const f = item.f;
         const largest = &w.cases[w.largest orelse w.cases.len - 1];
+        const again = benchCommand(arena, ctx, w.name);
         if (f.growth) |g| {
             const m = metricIndex(f.metric);
             const tag: []const u8 = if (f.ceiling) std.fmt.allocPrint(arena, " against {s} [over max_growth {s}]", .{ w.ceiling.axis, w.plan.max_growth.?.words(arena) }) catch "" else if (f.severity == .minor) " [minor]" else "";
@@ -4231,7 +4232,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
             doc.p("### {d}. {s}: {s}\n", .{ number, w.name, f.text });
             doc.raw("- sites (bytes requested in one run of the largest case):\n");
             for (f.sites) |site| doc.p("  - {s}\n", .{siteWords(arena, site)});
-            doc.p("- re-check: `{s}`\n", .{benchCommand(arena, ctx, w.name)});
+            doc.p("- re-check: `{s}`\n", .{again});
             continue;
         } else {
             doc.p("### {d}. {s}: where the time goes ({s}, {d} case{s}, no growth to fit)\n", .{ number, w.name, @tagName(w.kind), w.cases.len, if (w.cases.len == 1) "" else "s" });
@@ -4269,7 +4270,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
                 agentExcerpt(&doc, x.row, x.line);
             }
         }
-        doc.p("- re-check: `{s}`\n", .{benchCommand(arena, ctx, w.name)});
+        doc.p("- re-check: `{s}`\n", .{again});
     }
 
     if (ctx.previous.value) |previous| {

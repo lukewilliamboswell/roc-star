@@ -767,6 +767,9 @@
             "null"
           ]
         },
+        "allow_unreached_goals": {
+          "type": "boolean"
+        },
         "exploration_options": {
           "type": "array",
           "items": {
