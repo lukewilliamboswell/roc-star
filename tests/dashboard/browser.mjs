@@ -157,6 +157,14 @@ async function check_rules() {
     "state names: chart \"same names\"", "state overlap: chart \"overlapping states\"", "target size: button.tiny", "text size: p.odd-size",
   ].sort();
   if (JSON.stringify(found) !== JSON.stringify(expected)) throw new Error(`the page checks do not find the known defects\nexpected ${JSON.stringify(expected, null, 1)}\nfound ${JSON.stringify(found, null, 1)}`);
+  // Under a bar that stays, a small control with space around it is too small,
+  // wherever the page stands.
+  await evaluate(`document.body.insertAdjacentHTML("beforeend", '<p style="position: fixed; bottom: 0; right: 0; margin: 0"><button style="height: 30px">In the bar</button></p>')`);
+  for (const top of [0, 200]) {
+    await evaluate(`scrollTo(0, ${top})`);
+    const small = (await evaluate(audit_source)).filter((d) => d.rule === "target size").map((d) => d.at).sort();
+    if (small.join() !== "button.lone,button.tiny,input.named") throw new Error(`under a bar that stays, the page checks find ${small.join() || "nothing"} at ${top}px`);
+  }
   server.close();
   await send("Page.navigate", { url: "about:blank" });
   await sleep(50);
