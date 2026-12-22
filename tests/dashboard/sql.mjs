@@ -1,4 +1,5 @@
-// The SQL page: what its saved queries say about a recording.
+// The SQL page: what its saved queries say about a recording, the way back from
+// a link in a result, and the page on a phone.
 // browser.mjs runs this.
 
 /** Goals in every state, in place of the tables of a recording, and what the page says about each. */
@@ -39,7 +40,7 @@ const made_up = () => {
   ].join(",\n");
 };
 
-export function sql_page({ page, until, settle, fail, at }) {
+export function sql_page({ page, until, settle, fail, at, look, wide }) {
   const { send, evaluate } = page;
 
   const open = async (server) => {
@@ -74,5 +75,96 @@ export function sql_page({ page, until, settle, fail, at }) {
     return Object.keys(saved).length;
   }
 
-  return { check_saved_queries };
+  const press = async (key, code, text) => {
+    for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code, ...(text ? { text } : {}) });
+    await settle();
+  };
+  const click = async (name) => {
+    const found = await evaluate(`(() => { const b = [...document.querySelectorAll(".suite-sql-view button")].find((e) => e.checkVisibility() && e.textContent.trim() === ${JSON.stringify(name)}); b?.click(); return !!b; })()`);
+    if (!found) fail(where, "button", `there is no button "${name}"`);
+    await settle();
+  };
+  let where = "";
+  const name = (text) => { where = text; at(text); };
+  const answered = () => until("!!document.querySelector('.suite-sql-results tbody tr')");
+
+  /** The link in focus: its row and column on the page, and whether it is in sight. */
+  const focused = () => evaluate(`(() => {
+    const [cell, box] = [document.activeElement.closest(".suite-sql-results td"), document.activeElement.getBoundingClientRect()];
+    const inner = document.activeElement.closest(".suite-table-wrap")?.getBoundingClientRect();
+    const head = document.querySelector(".suite-sql-results thead")?.getBoundingClientRect();
+    return { at: cell && [cell.parentElement.sectionRowIndex, cell.cellIndex], on: document.activeElement.textContent.slice(0, 40), pages: document.querySelector(".suite-sql-results [role=status]:has(~ button)")?.textContent ?? "",
+      seen: box.top >= Math.max(0, inner?.top ?? 0, head?.height ? head.bottom - 1 : 0) - 1 && box.bottom <= Math.min(innerHeight, inner?.bottom ?? innerHeight) + 1 };
+  })()`);
+
+  /** Follow the last link of a result with the keyboard and come back, on a
+      page of its own and as a list. */
+  async function check_way_back(server) {
+    let tried = 0;
+    for (const [width, height, query, list, next] of [[1440, 900, "Bench case summary", false, true], [1440, 900, "Run times by case", false, false], [390, 844, "Bench case summary", true, true], [320, 700, "Targets needing attention", false, false]]) {
+      name(`back to "${query}" (${width} px${list ? ", as a list" : ""})`);
+      await look({ ...wide, width: 1440 });
+      await open(server);
+      await click(query);
+      await answered();
+      await look({ ...wide, width, height });
+      if (list) await click("List");
+      if (next) await click("Next");
+      const before = await evaluate(`(() => { const links = [...document.querySelectorAll(".suite-sql-results tbody a")]; const link = links.at(-1); link?.focus(); return link && links.filter((l) => l.href === link.href).length; })()`);
+      await settle();
+      const left = await focused();
+      if (!before || !left.at) { fail(where, "way back", "the result has no link"); continue; }
+      await press("Enter", 13, "\r");
+      if (!await until("!!document.querySelector('[data-testid=suite-target-title]')")) { fail(where, "way back", "the link does not lead to a target"); continue; }
+      await settle();
+      await evaluate("history.back()");
+      await answered();
+      await settle();
+      const back = await focused();
+      if (JSON.stringify([back.at, back.pages]) !== JSON.stringify([left.at, left.pages])) fail(where, "way back", `left row and column ${left.at} (${left.pages}), and came back to ${back.at ?? `"${back.on}"`} (${back.pages})`);
+      else if (!back.seen) fail(where, "way back", "the link in focus is out of sight");
+      tried++;
+    }
+    await look(wide);
+    return tried;
+  }
+
+  /** On a phone the records follow their count, and only the page scrolls up and down. */
+  async function check_phone(server) {
+    for (const width of [320, 390]) {
+      name(`the SQL page (${width} px)`);
+      await look({ ...wide, width, height: 844 });
+      await open(server);
+      const shown = (selector) => evaluate(`!!document.querySelector(${JSON.stringify(selector)})?.checkVisibility()`);
+      const says = await evaluate("document.querySelector('.suite-sql-view').innerText");
+      if (!says.includes("Choose a saved query, then press Run query")) fail(where, "saved query", "the page does not say how to run a saved query");
+      await evaluate(`(() => { const s = document.querySelector("select[data-testid=suite-sql-pick], [data-testid=suite-sql-pick] select"); s.selectedIndex = [...s.options].findIndex((o) => o.textContent === "Targets needing attention"); s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await settle();
+      if (!await shown("[data-testid=suite-sql-text]")) fail(where, "editor", "a query that has not run is out of sight");
+      await click("Run query");
+      await answered();
+      await settle();
+      if (await shown("[data-testid=suite-sql-text]")) fail(where, "editor", "the editor stays open over the result of a saved query");
+      for (const as of ["Table", "List"]) {
+        await click(as);
+        const found = await evaluate(`(() => {
+          const [box, count] = [document.querySelector(".suite-sql-results .suite-table-wrap"), document.querySelector("[data-testid=suite-sql-extent]")];
+          const row = box.querySelector("tbody tr"), style = getComputedStyle(box);
+          const cells = [...box.querySelectorAll("tbody td")];
+          return { inner: box.scrollHeight - box.clientHeight, gap: Math.round(row.getBoundingClientRect().top - count.getBoundingClientRect().bottom), top: Math.round(row.getBoundingClientRect().top + scrollY),
+            cut: cells.filter((c) => c.getBoundingClientRect().right > innerWidth + 1).length, page: document.documentElement.scrollWidth - innerWidth, pressed: [...document.querySelectorAll(".suite-sql-results [role=group] [aria-pressed=true]")].map((b) => b.textContent.trim()).join() };
+        })()`);
+        if (found.inner > 1) fail(where, "scrolling", `the ${as} view scrolls ${found.inner} px inside the page`);
+        if (found.gap > 60) fail(where, "first record", `the first record of the ${as} view is ${found.gap} px below the count`);
+        if (found.top > 844) fail(where, "first record", `the first record of the ${as} view is at ${found.top} px, below the first screen`);
+        if (found.page > 0 || (as === "List" && found.cut)) fail(where, "width", `the ${as} view is wider than the screen`);
+        if (found.pressed !== as) fail(where, "pressed", `"${found.pressed}" is pressed, not "${as}"`);
+      }
+      await click("Edit SQL");
+      if (!await shown("[data-testid=suite-sql-text]")) fail(where, "editor", '"Edit SQL" does not open the editor');
+    }
+    await look(wide);
+  }
+
+  return { check_saved_queries, check_way_back, check_phone };
 }
