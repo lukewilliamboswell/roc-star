@@ -6,7 +6,7 @@ import Fmt
 DrawModel := [].{
 	frontier : List(Decode.Row), Decode.Row -> Chart.Layout
 	frontier = |depth, run| {
-		if depth.is_empty() { return { svg: "<p class=\"muted\">No frontier counts recorded.</p>", hits: [] } }
+		if depth.is_empty() { return { svg: "<p class=\"muted\">No state counts were recorded.</p>", hits: [] } }
 		series = ["new_states", "revisited_transitions", "self_loops"]
 		sizes = depth.map(|r| series.map(|key| Decode.uint(r, key)))
 		maximum = sizes.fold(1.U64, |max_, parts| max_.max(parts.fold(0.U64, |a, n| a + n))).to_f64()
@@ -28,12 +28,12 @@ DrawModel := [].{
 			})
 			visible_label = if depth.len() < 14 or i % (depth.len() // 10 + 1) == 0 { "<text x=\"${Draw.px(center)}\" y=\"202\" text-anchor=\"middle\" font-size=\"10.5\">${Fmt.xml(i_d)}</text>" } else { "" }
 			deadlocks = Decode.uint(row, "deadlocks")
-			dead_txt = if deadlocks > 0 { " · ${Fmt.grouped(deadlocks)} deadlocks" } else { "" }
+			dead_txt = if deadlocks > 0 { " · ${Fmt.plural(deadlocks, "state", "states")} with no further events" } else { "" }
 			{
 				shapes: "${Str.join_with(bars.boxes, "")}${visible_label}",
 				hit: {
 					id: "",
-					label: "Depth ${i_d} · ${Fmt.grouped(Decode.uint(row, "new_states"))} new states · ${Fmt.grouped(Decode.uint(row, "revisited_transitions"))} revisited · ${Fmt.grouped(Decode.uint(row, "self_loops"))} self-loops${dead_txt}",
+					label: "${i_d} from the start · ${Fmt.plural(Decode.uint(row, "new_states"), "new state", "new states")} · ${Fmt.grouped(Decode.uint(row, "revisited_transitions"))} led to a state seen before · ${Fmt.grouped(Decode.uint(row, "self_loops"))} changed nothing${dead_txt}",
 					x: (center * 10000 / 600).round_to_u64_try() ?? 0,
 					y: ((bars.y + 185) * 5000 / 240).round_to_u64_try() ?? 0,
 					half_x: (width * 5000 / 600).round_to_u64_try() ?? 0,
@@ -47,12 +47,12 @@ DrawModel := [].{
 		})
 		extent = Decode.text(run, "extent")
 		horizon = match extent {
-			"Exhausted" => "<line x1=\"549\" x2=\"549\" y1=\"32\" y2=\"185\" stroke=\"var(--ok)\" stroke-width=\"2\"/><text x=\"545\" y=\"28\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--ok)\">All states reached</text>"
-			"Bounded" => "<line x1=\"549\" x2=\"549\" y1=\"32\" y2=\"185\" stroke=\"var(--warnc)\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/><text x=\"545\" y=\"28\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--warnc)\">Depth limit</text>"
+			"Exhausted" => "<line x1=\"549\" x2=\"549\" y1=\"32\" y2=\"185\" stroke=\"var(--ok)\" stroke-width=\"2\"/><text x=\"545\" y=\"28\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--ok)\">No new states after this</text>"
+			"Bounded" => "<line x1=\"549\" x2=\"549\" y1=\"32\" y2=\"185\" stroke=\"var(--warnc)\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/><text x=\"545\" y=\"28\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--warnc)\">Search stopped here</text>"
 			_ => ""
 		}
-		legend = "<rect x=\"74\" y=\"10\" width=\"9\" height=\"9\" rx=\"2\" fill=\"var(--c0)\"/><text x=\"87\" y=\"18\" font-size=\"10\" fill=\"var(--muted)\">New states</text><rect x=\"162\" y=\"10\" width=\"9\" height=\"9\" rx=\"2\" fill=\"var(--muted)\"/><text x=\"175\" y=\"18\" font-size=\"10\" fill=\"var(--muted)\">Revisited</text><rect x=\"240\" y=\"10\" width=\"9\" height=\"9\" rx=\"2\" fill=\"var(--warnc)\"/><text x=\"253\" y=\"18\" font-size=\"10\" fill=\"var(--muted)\">Self-loops</text>"
-		svg = "<svg class=\"suite-svg\" viewBox=\"0 0 600 240\" role=\"img\" aria-label=\"States and transitions by depth\">${legend}${Str.join_with(ticks, "")}<path d=\"M 74 37 V 185 H 549\" fill=\"none\" stroke=\"var(--line)\"/>${Str.join_with(stacks.map(|p| p.shapes), "")}${horizon}<text x=\"16\" y=\"110\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--muted)\" transform=\"rotate(-90 16 110)\">States / transitions</text><text x=\"312\" y=\"226\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--muted)\">Search depth</text></svg>"
+		legend = "<rect x=\"74\" y=\"10\" width=\"9\" height=\"9\" rx=\"2\" fill=\"var(--c0)\"/><text x=\"87\" y=\"18\" font-size=\"10\" fill=\"var(--muted)\">New states</text><rect x=\"162\" y=\"10\" width=\"9\" height=\"9\" rx=\"2\" fill=\"var(--muted)\"/><text x=\"175\" y=\"18\" font-size=\"10\" fill=\"var(--muted)\">Seen before</text><rect x=\"256\" y=\"10\" width=\"9\" height=\"9\" rx=\"2\" fill=\"var(--warnc)\"/><text x=\"269\" y=\"18\" font-size=\"10\" fill=\"var(--muted)\">No change</text>"
+		svg = "<svg class=\"suite-svg\" viewBox=\"0 0 600 240\" role=\"img\" aria-label=\"Steps checked at each distance from the start\">${legend}${Str.join_with(ticks, "")}<path d=\"M 74 37 V 185 H 549\" fill=\"none\" stroke=\"var(--line)\"/>${Str.join_with(stacks.map(|p| p.shapes), "")}${horizon}<text x=\"16\" y=\"110\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--muted)\" transform=\"rotate(-90 16 110)\">Steps checked</text><text x=\"312\" y=\"226\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--muted)\">Steps from the start</text></svg>"
 		{ svg, hits: stacks.map(|p| p.hit) }
 	}
 }
