@@ -1,6 +1,5 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
-import pf.Bench
 import pf.Fuzz
 import pf.Model
 import pf.Solve
@@ -8,7 +7,7 @@ import pf.Star
 
 # One failure of each kind that a suite recording offers commands for, under
 # names that a shell reads as something else. scripts/test_commands.roc runs
-# every command it offers, then checks each finding against this file built with `broken` false.
+# every command it offers, then the ones that verify a fix against this file built with `broken` false.
 broken = Bool.True
 
 crashing = Fuzz.target_with({
@@ -88,24 +87,22 @@ search = Model.explore_exact_target({
 claim = Solve.prove_target({
 	name: "say \"hi\"",
 	vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
-	claim: |v| v.lo.lte(v.hi),
+	claim: |v| if broken v.lo.lte(v.hi) else v.lo.lte(v.lo),
 	variable_names: ["lo", "hi"],
 })
 
-slow = Bench.workload({
-	name: "slow sum",
-	cases: [64, 128, 256, 512, 1024],
-	setup: |n| n,
-	run: |n| {
-		var $sum = 0
-		for i in 0.U64..<n {
-			for j in 0.U64..<n {
-				$sum = ($sum + i * j) % 1_000_003
-			}
+## No input can show that this one is fixed: the target must run again.
+goal = Fuzz.target_with!({
+	name: "a goal",
+	examples: [Fuzz.example({ name: "low", revision: "1", make: || 1.U8 })],
+	generator: Fuzz.u8,
+	test!: |_| {
+		if !broken {
+			Star.mark!("reached")
 		}
-		$sum
+		Fuzz.keep
 	},
-	max_growth: Linear,
-})
+	show: Str.inspect,
+}).with_goals(["reached"])
 
-target = Star.suite([crashing, costly, contract, search, claim, slow])
+target = Star.suite([crashing, costly, contract, search, claim, goal])
