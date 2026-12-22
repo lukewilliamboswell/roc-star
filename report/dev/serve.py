@@ -2,9 +2,9 @@
 """Throwaway dev server for the roc-signals profile report.
 
 Stands in for the server the target runs (`TARGET profile --serve`): it
-serves the files `blueprint run check-report` built and answers the profile part of the report's API from a
-fixture. It needs no access token. A bench fixture loads too, without the
-live bench API (`POST /api/bench/runs`); test that against a real target
+serves the files `blueprint run check-report` built and answers the profile
+part of the report's API from a fixture. It needs no access token. A bench
+fixture loads too, without the live bench API (`POST /api/bench/runs`); test that against a real target
 (`TARGET bench --serve`).
 
     python3 report/dev/serve.py [--fixture realistic] [--port 8765] [--latency-ms 0]

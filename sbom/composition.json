@@ -440,6 +440,11 @@
       "reason": "jq is a development and release tool; nothing it provides ships"
     },
     {
+      "input": "tool:nix#nodejs",
+      "component": "",
+      "reason": "Node.js runs the browser test of the dashboard; nothing it provides ships"
+    },
+    {
       "input": "tool:nix#llvm",
       "component": "llvm-objcopy",
       "reason": "llvm-objcopy strips the host's debug information when it is built; nothing it provides ships"
@@ -631,6 +636,11 @@
     },
     {
       "input": "task:check-report",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
+      "input": "task:test-dashboard",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },

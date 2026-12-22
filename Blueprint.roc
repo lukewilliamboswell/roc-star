@@ -57,6 +57,8 @@ config = [
 	Shell("default", [Use("dev")]),
 	# Only the proof checks need these independent oracles.
 	Environment("formal", [Extend("dev")].concat(unix_tools(["nix#lean4", "nix#python3", "nix#z3"]))),
+	# The browser test of the dashboard drives Chrome with Node.
+	Environment("browser", [Extend("dev")].concat(unix_tools(["nix#nodejs"]))),
 	Task("lean", [Use("formal"), Run(["lean", "-DwarningAsError=true", "proofs/Assurance.lean"])]),
 	Task("z3", [Use("formal"), Run(["python3", "tests/solve/validate/run_z3_diff.py", "--strict"])]),
 	Task("graph", [Use("formal"), Run(["python3", "tests/model/run_graph_diff.py"])]),
@@ -78,6 +80,8 @@ config = [
 	# The dashboard under report/app: its tests, and the built files the host
 	# embeds. `-- --update` rewrites those.
 	Task("check-report", [Use("dev"), Run(["roc-stable", "scripts/check_report.roc"])]),
+	# Record a suite with known failures, and check the dashboard it gives.
+	Task("test-dashboard", [Use("browser"), Run(["roc-stable", "scripts/test_dashboard.roc"])]),
 	# Targets: check, build and run the cases in tests/targets.json.
 	Task("test-targets", [Use("dev"), Run(["roc-stable", "scripts/test_targets.roc"])]),
 	Task("run-target", [Use("dev"), Run(["roc-stable", "scripts/run_target.roc"])]),
