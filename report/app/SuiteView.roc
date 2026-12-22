@@ -4,72 +4,11 @@ import Route
 import Decode
 import SqlView
 import Fmt
+import Outcome
+import CheckPage
+import ProfileView
 
 SuiteView := [].{
-	kind_name : Str -> Str
-	kind_name = |kind| match kind {
-		"solve" => "Proof"
-		"model_explore" => "State machine"
-		"model_mutants" => "Model mutants"
-		"fuzz" => "Fuzz"
-		"trace_replay" => "Trace"
-		"fuzz_mutants" => "Fuzz mutants"
-		"bench_workload" => "Benchmark"
-		"bench_scenario" => "Benchmark scenario"
-		"profile" => "Profile"
-		_ => kind
-	}
-
-	effective_kind : Decode.Slice, Decode.Row -> Str
-	effective_kind = |data, row| {
-		tid = Decode.text(row, "target_id")
-		is_trace = Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == tid and Decode.text(n, "code") == "trace_target")
-		if is_trace { "trace_replay" } else { Decode.text(row, "kind") }
-	}
-
-	status : Str -> Str
-	status = |code| match code {
-		"pending" => "○ Waiting"
-		"running" => "▷ Running"
-		"verified" => "✓ Passed"
-		"passed_bounded" => "◐ Passed within bounds"
-		"improved" => "↑ Improved"
-		"inconclusive" => "◇ Inconclusive"
-		"finding" => "! Issue found"
-		"error" => "× Error"
-		_ => if code.is_empty() { "Unknown status" } else { code }
-	}
-
-	status_for : Decode.Slice, Decode.Row -> Str
-	status_for = |data, row| {
-		code = Decode.text(row, "status")
-		trust_code = Decode.text(row, "trust_level")
-		kind = SuiteView.effective_kind(data, row)
-		if code == "verified" and trust_code == "caveat" {
-			assurance = Decode.assurance_for(data, Decode.text(row, "target_id"))
-			examples_only = kind == "fuzz" and Decode.uint(assurance, "fuzz_attempted") == 0 and Decode.uint(assurance, "fuzz_examples_total") > 0
-			if examples_only { "◐ Examples only" } else { "◐ Passed with caveats" }
-		} else if code == "verified" and trust_code != "degraded" {
-			match kind {
-				"solve" => "✓ Proved"
-				"trace_replay" => "✓ Replayed"
-				"bench_workload" | "bench_scenario" | "profile" => "✓ Recorded"
-				"model_explore" => "✓ Checked"
-				_ => "✓ Passed"
-			}
-		} else {
-			SuiteView.status(code)
-		}
-	}
-
-	trust : Str -> Str
-	trust = |trust_code| match trust_code {
-		"full" => "Full evidence"
-		"caveat" => "Caveats"
-		"degraded" => "Partial evidence"
-		_ => ""
-	}
-
 	measurement : Decode.Row -> Str
 	measurement = |meta| {
 		metric = Decode.text(meta, "headline_metric")
@@ -107,7 +46,7 @@ SuiteView := [].{
 		id = Decode.text(target, "target_id")
 		kind = Decode.text(target, "kind")
 		status_ = Decode.text(target, "status")
-		stroke = SuiteView.timeline_color(target)
+		stroke = SuiteView.color(Outcome.target(data, target).tone)
 		if kind == "solve" {
 			rows = Decode.rows(data, "solve_points").keep_if(|r| Decode.text(r, "target_id") == id and Decode.number(r, "conflicts").is_ok())
 			best = rows.fold({ hi_pct: 0.F64, hi_c: 0.F64 }, |acc, r| {
@@ -180,351 +119,185 @@ SuiteView := [].{
 		}
 	}
 
-	micro : List(F64) -> Str
-	micro = |ys| SuiteView.micro_styled(ys, "var(--c0)")
-
-	## Use the same outcome as the ledger, including degraded evidence and
-	## checks with both a finding and a caveat.
-	timeline_color : Decode.Row -> Str
-	timeline_color = |row| match SuiteView.tone(row) {
-		"pass" => "var(--ok)"
-		"caution" => "var(--warnc)"
-		"running" => "var(--accent)"
-		_ => "var(--bad)"
-	}
-
-	timeline : List(Decode.Row), Str -> Str
-	timeline = |entries, token| {
-		started = entries.keep_if(|row| !Decode.text(row, "started_ms").is_empty() or (Decode.number(row, "duration_ms") ?? 0) > 0)
-		if started.len() < 2 { return "" }
-		raw_starts = started.fold([], |acc, row| match Decode.number(row, "started_ms") { Ok(s) => acc.append(s), Err(_) => acc })
-		origin = raw_starts.fold(raw_starts.first() ?? 0.F64, |lo, s| lo.min(s))
-		laid = started.fold({ cursor: 0.F64, items: [] }, |acc, row| {
-			dur = (Decode.number(row, "duration_ms") ?? 0).max(1)
-			start = match Decode.number(row, "started_ms") {
-				Ok(s) => (s - origin).max(0)
-				Err(_) => acc.cursor
-			}
-			{ cursor: (start + dur).max(acc.cursor), items: acc.items.append({ row, start, dur }) }
-		})
-		extent = laid.cursor.max(1)
-		segments = laid.items.map(|item| {
-			x = Fmt.fixed(item.start / extent * 776, 2)
-			width = Fmt.fixed((item.dur / extent * 776).max(3), 2)
-			fill = SuiteView.timeline_color(item.row)
-			label = Fmt.xml("${Decode.text(item.row, "name")} (${SuiteView.kind_name(Decode.text(item.row, "kind"))}) · ${SuiteView.status(Decode.text(item.row, "status"))} · ${SuiteView.row_time(item.row)}")
-			href = Fmt.xml(SuiteView.target_href(item.row, token))
-			"<a href=\"${href}\" aria-label=\"${label}\"><rect x=\"${x}\" y=\"0\" width=\"${width}\" height=\"6\" fill=\"${fill}\"><title>${label}</title></rect></a>"
-		})
-		label = SuiteView.duration(extent)
-		"<svg class=\"suite-svg\" viewBox=\"0 0 776 6\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Serial execution over ${label}\"><rect x=\"0\" y=\"0\" width=\"776\" height=\"6\" fill=\"var(--line)\"/>${Str.join_with(segments, "")}</svg>"
-	}
-
-	counts : List(Decode.Row) -> Str
-	counts = |rows| {
-		groups = [("Needs attention", "need attention"), ("Passed with caveats", "passed with caveats"), ("Passed", "passed"), ("In progress", "in progress")]
-		Str.join_with(groups.fold([], |parts, (label, caption)| {
-			n = rows.keep_if(|row| SuiteView.group(row) == label).len()
-			if n == 0 { parts } else if n == 1 and label == "Needs attention" { parts.append("1 needs attention") } else { parts.append("${n.to_str()} ${caption}") }
-		}), " · ")
-	}
-
-	filters = [("", "All"), ("solve", "Proofs"), ("model", "State machines"), ("fuzz", "Fuzz"), ("trace_replay", "Traces"), ("bench", "Benchmarks"), ("profile", "Profiles")]
-
-	group : Decode.Row -> Str
-	group = |row| {
-		code = Decode.text(row, "status")
-		trust_code = Decode.text(row, "trust_level")
-		if ["pending", "running"].contains(code) {
-			"In progress"
-		} else if !["verified", "improved", "passed_bounded"].contains(code) or trust_code == "degraded" {
-			"Needs attention"
-		} else if trust_code == "caveat" or code == "passed_bounded" {
-			"Passed with caveats"
-		} else {
-			"Passed"
-		}
-	}
-
-	tone : Decode.Row -> Str
-	tone = |row| match SuiteView.group(row) {
-		"Passed" => "pass"
-		"Passed with caveats" => "caution"
-		"In progress" => "running"
-		_ => "problem"
-	}
-
-	headline : List(Decode.Row) -> Str
-	headline = |rows| {
-		attention = rows.keep_if(|row| SuiteView.group(row) == "Needs attention").len()
-		caveats = rows.keep_if(|row| SuiteView.group(row) == "Passed with caveats").len()
-		if attention > 0 {
-			"${attention.to_str()} ${if attention == 1 { "check needs" } else { "checks need" }} attention"
-		} else if rows.any(|row| SuiteView.group(row) == "In progress") {
-			"Checks are running"
-		} else if caveats > 0 {
-			"${caveats.to_str()} ${if caveats == 1 { "check passed" } else { "checks passed" }} with caveats"
-		} else if rows.is_empty() {
-			"No checks recorded"
-		} else {
-			"All checks passed"
-		}
-	}
-
-	duration : F64 -> Str
-	duration = |ms| if ms < 1000 { "${Fmt.fixed(ms, 0)} ms" } else { "${Fmt.fixed(ms / 1000, 1)} s" }
-
-	row_time : Decode.Row -> Str
-	row_time = |row| {
-		if ["pending", "running"].contains(Decode.text(row, "status")) { return "…" }
-		match Decode.number(row, "duration_ms") {
-			Ok(ms) => SuiteView.duration(ms)
-			Err(_) => "—"
-		}
-	}
-
-	elapsed : List(Decode.Row) -> Str
-	elapsed = |rows| {
-		times = rows.keep_if(|row| !Decode.text(row, "duration_ms").is_empty())
-		ms = times.fold(0.F64, |total, row| total + (Decode.number(row, "duration_ms") ?? 0))
-		if times.is_empty() { "" } else { "${SuiteView.duration(ms)} of checks" }
-	}
-
-	badge : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
-	badge = |data, row| Html.span_s(data.map2(row, SuiteView.status_for), [
-		Engine.class_s(row.map(|r| "suite-badge ${SuiteView.tone(r)}")),
-	])
+	filters = [("", "All"), ("solve", "Proofs"), ("model", "Models"), ("fuzz", "Fuzzing"), ("trace_replay", "Traces"), ("bench", "Benchmarks"), ("profile", "Profiles")]
 
 	target_href : Decode.Row, Str -> Str
 	target_href = |row, key| Route.link(Route.target(Decode.text(row, "kind"), Decode.uint(row, "target_id")), key)
 
-	## The fuzz runner can leave a temporary path or a generic "passed"
-	## label in summary_line. Prefer the saved evidence in those cases.
-	description : Decode.Row -> Str
-	description = |record| {
-		line = Decode.text(record, "summary_line")
-		if line.starts_with("Report: ") or line == "passed" or line == Decode.text(record, "status") { "" } else { line }
+	color : Outcome.Tone -> Str
+	color = |tone| match tone { Good => "var(--ok)", Caution => "var(--warnc)", Bad => "var(--bad)", Neutral => "var(--muted)" }
+
+	group_of : Decode.Slice, Decode.Row -> Outcome.Group
+	group_of = |data, row| Outcome.group({ status: Decode.text(row, "status"), reading: Outcome.target(data, row) })
+
+	groups : List({ id : Outcome.Group, title : Str, one : Str, many : Str })
+	groups = [
+		{ id: Attention, title: "Failed or not finished", one: "needs attention", many: "need attention" },
+		{ id: Running, title: "Running", one: "is still running", many: "are still running" },
+		{ id: Limited, title: "Checked with limits", one: "has limits", many: "have limits" },
+		{ id: Unrecorded, title: "Result not recorded", one: "has no recorded result", many: "have no recorded result" },
+		{ id: Passed, title: "Passed", one: "passed", many: "passed" },
+	]
+
+	tally : Decode.Slice, List(Decode.Row) -> List({ title : Str, text : Str, count : U64, id : Outcome.Group })
+	tally = |data, rows| {
+		found = rows.map(|r| SuiteView.group_of(data, r))
+		SuiteView.groups.map(|g| {
+			count = found.keep_if(|x| x == g.id).len()
+			{ id: g.id, title: g.title, count, text: "${count.to_str()} ${if count == 1 { g.one } else { g.many }}" }
+		}).keep_if(|g| g.count > 0)
 	}
 
-	check_summary : Decode.Slice, Decode.Row -> Str
-	check_summary = |data, record| {
-		tid = Decode.text(record, "target_id")
-		kind = SuiteView.effective_kind(data, record)
-		caveat_note = Decode.rows(data, "notes").find_first(|n| Decode.text(n, "target_id") == tid and !["", "info"].contains(Decode.text(n, "severity"))).map_ok(|n| Decode.text(n, "message")) ?? ""
-		summary = SuiteView.description(record)
-		status_ = Decode.text(record, "status")
-		if ["finding", "error", "inconclusive"].contains(status_) {
-			repair = Decode.rows(data, "repairs").find_first(|r| Decode.text(r, "target_id") == tid) ?? []
-			mode = Decode.text(repair, "failure_mode")
-			if !mode.is_empty() and mode != status_ {
-				cause = if mode == "roc_crash" { "Roc crash" } else { mode.replace_each("_", " ") }
-				return if summary.is_empty() or summary == cause { cause } else { "${cause} · ${summary}" }
-			}
-		}
-		if !summary.is_empty() {
-			return if !caveat_note.is_empty() and !summary.contains(caveat_note) { "${summary} · ${caveat_note}" } else { summary }
-		}
-		assurance = Decode.assurance_for(data, tid)
-		raw_evidence = Decode.text(assurance, "evidence_summary")
-		if !raw_evidence.is_empty() and raw_evidence != status_ {
-			cleaned = raw_evidence
-				.replace_each("DRUP certified", "proof checked")
-				.replace_each("vacuity witnessed", "preconditions reachable")
-				.replace_each("Exhausted (", "All states checked (")
-			# The stored summary rounds to whole percent. The chart shows
-			# low but nonzero usage using the individual conflict counts.
-			no_zero_budget = if kind == "solve" and cleaned.ends_with(" · 0% budget") {
-				cleaned.drop_suffix(" · 0% budget")
-			} else {
-				cleaned
-			}
-			return if !caveat_note.is_empty() and !no_zero_budget.contains(caveat_note) { "${no_zero_budget} · ${caveat_note}" } else { no_zero_budget }
-		}
-		if kind == "profile" {
-			pts = Decode.rows(data, "profile_points").keep_if(|r| Decode.text(r, "target_id") == tid)
-			if !pts.is_empty() {
-				times = pts.fold([], |acc, r| match Decode.number(r, "ns_median") { Ok(ns) => acc.append(ns), Err(_) => acc })
-				count_txt = "${Fmt.plural(pts.len(), "input", "inputs")} profiled"
-				return match (times.first(), times.fold(Err(Missing), |lo, n| match lo { Ok(a) => Ok(a.min(n)), Err(_) => Ok(n) }), times.fold(Err(Missing), |hi, n| match hi { Ok(a) => Ok(a.max(n)), Err(_) => Ok(n) })) {
-					(Ok(_), Ok(lo), Ok(hi)) => if lo == hi { "${count_txt} · ${Fmt.unit(lo, "ns")}" } else { "${count_txt} · ${Fmt.unit(lo, "ns")}–${Fmt.unit(hi, "ns")}" }
-					_ => count_txt
-				}
-			}
-		}
-		if kind.starts_with("bench") {
-			validity = Decode.slice("{\"validity\":[${Decode.text(record, "validity_json")}]}") ?? []
-			quality = Decode.first(validity, "validity")
-			series = SuiteView.card_points(data, record)
-			metric = Decode.text(Decode.first(data, "run_meta"), "headline_metric")
-			base_bench = match (series.first(), series.last()) {
-				(Ok(first), Ok(last)) => {
-					format = |value| if metric == "ns" { Fmt.unit(value, "ns") } else { "${Fmt.compact(value)} insns" }
-					if series.len() == 1 { format(first) } else { "${format(first)} → ${format(last)}" }
-				}
-				_ => ""
-			}
-			worst_growth = Decode.rows(data, "bench_growth").keep_if(|r| Decode.text(r, "target_id") == tid).fold([], |best, r| {
-				exp = Decode.number(r, "exponent") ?? -1.0
-				best_exp = Decode.number(best, "exponent") ?? -1.0
-				over = Decode.text(r, "max_growth_over") == "1"
-				best_over = Decode.text(best, "max_growth_over") == "1"
-				if best.is_empty() or (over and !best_over) or (over == best_over and exp > best_exp) { r } else { best }
-			})
-			growth_txt = match Decode.number(worst_growth, "exponent") {
-				Ok(exp) => if exp >= 1.35 or Decode.text(worst_growth, "max_growth_over") == "1" {
-					"${Fmt.metric_label(Decode.text(worst_growth, "metric"))} n^${Fmt.fixed(exp, 2)} (${Decode.text(worst_growth, "class")})"
-				} else {
-					""
-				}
-				Err(_) => ""
-			}
-			warn_txt = if ["1", "true"].contains(Decode.text(quality, "machine_busy")) {
-				"Noisy wall-clock timings"
-			} else {
-				drift = Decode.number(quality, "sentinel_drift") ?? 0
-				if drift.abs() > 0.05 { "Repeat timing shifted by ${Fmt.share(drift.abs())}" } else { "" }
-			}
-			parts = [base_bench, growth_txt, warn_txt, caveat_note].drop_if(Str.is_empty)
-			if !parts.is_empty() {
-				return Str.join_with(parts, " · ")
-			}
-		}
-		if !caveat_note.is_empty() {
-			caveat_note
-		} else if ["caveat", "degraded"].contains(Decode.text(record, "trust_level")) {
-			SuiteView.trust(Decode.text(record, "trust_level"))
+	## The first line of the report. It says "passed" only when every check did.
+	headline : Decode.Slice, List(Decode.Row) -> Str
+	headline = |data, rows| {
+		if rows.is_empty() { return "No checks were recorded" }
+		tallied = SuiteView.tally(data, rows)
+		n = |id| tallied.find_first(|c| c.id == id).map_ok(|c| c.count) ?? 0
+		checks = |count, one, many| "${count.to_str()} ${if count == 1 { "check ${one}" } else { "checks ${many}" }}"
+		if n(Attention) > 0 {
+			checks(n(Attention), "needs attention", "need attention")
+		} else if n(Running) > 0 {
+			"Checks are still running"
+		} else if n(Unrecorded) > 0 {
+			"${checks(n(Unrecorded), "has", "have")} no recorded result"
+		} else if n(Limited) > 0 {
+			"Nothing failed, but ${checks(n(Limited), "has limits", "have limits")}"
 		} else {
-			""
+			"Every check passed"
 		}
 	}
 
-	Chip : { label : Str, tone : Str }
+	counts : Decode.Slice, List(Decode.Row) -> Str
+	counts = |data, rows| {
+		all = SuiteView.tally(data, rows)
+		if all.len() < 2 { "" } else { Outcome.stop("Of ${rows.len().to_str()} checks, ${Str.join_with(all.map(|c| c.text), ", ")}") }
+	}
 
-	assurance_chips : Decode.Slice, Decode.Row -> List(SuiteView.Chip)
-	assurance_chips = |data, record| {
-		assurance = Decode.assurance_for(data, Decode.text(record, "target_id"))
-		if assurance.is_empty() {
-			return []
+	expect {
+		row = |id, status, trust| [("target_id", id), ("kind", "model_explore"), ("status", status), ("trust_level", trust)]
+		words = |rows| SuiteView.headline([("targets", rows)], rows)
+		words([row("1", "passed_bounded", "full")]).starts_with("Nothing failed, but 1 check has limits")
+			and words([row("1", "from_the_future", "full")]) == "1 check has no recorded result"
+			and words([row("1", "finding", "full"), row("2", "error", "full")]) == "2 checks need attention"
+	}
+
+	## When, with what and how the recording was made.
+	run_facts : Decode.Slice -> List((Str, Str))
+	run_facts = |data| {
+		meta = Decode.first(data, "run_meta")
+		state = match Decode.text(meta, "status") {
+			"running" => "Still running"
+			"interrupted" => "Stopped before every check ran"
+			"error" => "Ended early because of an error"
+			_ => ""
 		}
-		kind = Decode.text(record, "kind")
-		claim_count = Decode.uint(assurance, "claim_count")
-		certifiable = match Decode.uint_opt(assurance, "certifiable_claims") {
-			Ok(n) => n
-			Err(_) => claim_count
+		[
+			("Recorded", SuiteView.stamp(Decode.recorded(meta, "started_at_utc"))),
+			("roc-star", Decode.recorded(meta, "platform_release")),
+			("Roc", Decode.recorded(meta, "roc_version")),
+			("Run", state),
+		].drop_if(|(_, value)| value.is_empty())
+	}
+
+	## "2026-07-01T09:10:11.123Z" as "2026-07-01 09:10 UTC".
+	stamp : Str -> Str
+	stamp = |raw| {
+		bytes = raw.to_utf8()
+		if bytes.len() >= 16 and bytes.get(10) == Ok('T') and raw.ends_with("Z") {
+			"${Str.from_utf8_lossy(bytes.take_first(10))} ${Str.from_utf8_lossy(bytes.sublist({ start: 11, len: 5 }))} UTC"
+		} else {
+			raw
 		}
-		certified = Decode.uint(assurance, "certified_claims")
-		vac_ignored = Decode.uint(assurance, "vacuity_ignored_claims")
-		max_budget = Decode.number(assurance, "max_budget_pct") ?? 0.0
-		extent = Decode.text(assurance, "model_extent")
-		model_mode = Decode.text(assurance, "model_mode")
-		dedup = Decode.text(assurance, "dedup_mode")
-		verify = Decode.text(assurance, "verify_mode")
-		por = Decode.text(assurance, "por_mode")
-		dead_events = Decode.uint(assurance, "dead_events")
-		fuzz_attempted = Decode.uint(assurance, "fuzz_attempted")
-		fuzz_acc_pct = Decode.number(assurance, "fuzz_accepted_pct")
-		paired_fuzz_id = Decode.text(assurance, "paired_fuzz_id")
-		paired_fuzz_status = Decode.text(assurance, "paired_fuzz_status")
-		paired_spec_id = Decode.text(assurance, "paired_spec_id")
-		mut_score = match Decode.number(assurance, "mutation_score_pct") {
-			Ok(v) => Ok(v)
-			Err(_) => Decode.number(assurance, "paired_mutation_score_pct")
-		}
-		caution = [
-			if Decode.uint(assurance, "vacuous_claims") > 0 {
-				[{ label: "Vacuous", tone: "warn" }]
-			} else {
-				[]
-			},
-			if Decode.uint(assurance, "vacuity_incomplete_claims") > 0 or Decode.uint(assurance, "capped") > 0 {
-				[{ label: "Preconditions incomplete", tone: "warn" }]
-			} else {
-				[]
-			},
-			if Decode.uint(assurance, "necessity_skipped_claims") > 0 {
-				[{ label: "Necessity skipped", tone: "warn" }]
-			} else {
-				[]
-			},
-			if Decode.uint(assurance, "disabled_claims") > 0 {
-				[{ label: "Disabled premise", tone: "warn" }]
-			} else {
-				[]
-			},
-			if Decode.uint(assurance, "conditional_bridge") > 0 { [{ label: "Conditional bridge", tone: "warn" }] } else { [] },
-			if Decode.uint(assurance, "enumeration_limit") > 0 { [{ label: "Enumeration limit", tone: "warn" }] } else { [] },
-			if extent == "Conditional" {
-				[{ label: "Conditional", tone: "warn" }]
-			} else {
-				[]
-			},
-			if vac_ignored > 0 { [{ label: "Preconditions ignored", tone: "warn" }] } else { [] },
-			if max_budget >= 75.0 { [{ label: "Budget ≥75%", tone: "warn" }] } else { [] },
-			if extent == "Bounded" { [{ label: "Bounded", tone: "warn" }] } else { [] },
-			if dedup == "Fingerprint128" { [{ label: "Fingerprint128", tone: "warn" }] } else { [] },
-			if dead_events > 0 { [{ label: "Dead events", tone: "warn" }] } else { [] },
-			if kind == "fuzz" and fuzz_attempted > 0 and (match fuzz_acc_pct { Ok(pct) => pct < 20.0, Err(_) => False }) { [{ label: "Low accept", tone: "warn" }] } else { [] },
-			if (match mut_score { Ok(pct) => pct < 100.0, Err(_) => False }) { [{ label: "Mutants <100%", tone: "warn" }] } else { [] },
-		].fold([], |acc, xs| acc.concat(xs))
-		positive = [
-			if certifiable > 0 and certified >= certifiable { [{ label: "Proof checked", tone: "ok" }] } else { [] },
-			if extent == "Exhausted" { [{ label: "All states checked", tone: "ok" }] } else { [] },
-			if !paired_fuzz_id.is_empty() and ["verified", "improved", "passed_bounded"].contains(paired_fuzz_status) { [{ label: "Paired fuzz passed", tone: "ok" }] } else { [] },
-			if (match mut_score { Ok(pct) => pct >= 100.0, Err(_) => False }) { [{ label: "Mutants 100%", tone: "ok" }] } else { [] },
-		].fold([], |acc, xs| acc.concat(xs))
-		neutral = [
-			if kind == "fuzz" and !paired_spec_id.is_empty() { [{ label: "Paired", tone: "" }] } else { [] },
-			if certifiable > 0 and certified < certifiable and (kind == "solve" or model_mode.starts_with("symbolic_")) { [{ label: "Uncertified", tone: "" }] } else { [] },
-			if dedup == "Exact" { [{ label: "Exact", tone: "" }] } else { [] },
-			if dedup == "KeyOnly" or dedup == "Key-only" { [{ label: "Key-only", tone: "" }] } else { [] },
-			if verify == "EveryStep" { [{ label: "EveryStep", tone: "" }] } else { [] },
-			if por == "active" { [{ label: "POR on", tone: "" }] } else { [] },
-		].fold([], |acc, xs| acc.concat(xs))
-		if caution.len() >= 3 { caution } else { caution.concat(positive).concat(neutral).take_first(3) }
+	}
+
+	expect SuiteView.stamp("2026-07-01T09:10:11.123Z") == "2026-07-01 09:10 UTC" and SuiteView.stamp("Not recorded") == "Not recorded"
+
+	## Recordings before 0.12 lack roc-star's version. Say so.
+	expect {
+		facts = SuiteView.run_facts([("run_meta", [[("started_at_utc", "2026-07-01T09:10:11Z"), ("roc_version", "0.1.0"), ("status", "interrupted")]])])
+		facts.contains(("roc-star", "Not recorded")) and facts.contains(("Run", "Stopped before every check ran"))
+	}
+
+	row_time : Decode.Row -> Str
+	row_time = |row| {
+		if ["pending", "running"].contains(Decode.text(row, "status")) { return "" }
+		match Decode.number(row, "duration_ms") { Ok(ms) => CheckPage.duration(ms), Err(_) => "" }
+	}
+
+	## The share of the run each check took, in the order they ran.
+	timeline : Decode.Slice, List(Decode.Row), Str -> Str
+	timeline = |data, rows, token| {
+		timed = rows.fold([], |acc, row| match Decode.number(row, "duration_ms") { Ok(ms) => if ms > 0 { acc.append({ row, ms }) } else { acc }, Err(_) => acc })
+		total = timed.fold(0.F64, |sum, t| sum + t.ms)
+		if timed.len() < 2 or total <= 0 { return "" }
+		# Every check stays wide enough to see and to click.
+		least = (776 / timed.len().to_f64() / 2).min(8)
+		spare = 776 - least * timed.len().to_f64()
+		drawn = timed.fold({ x: 0.F64, parts: [] }, |acc, t| {
+			width = least + t.ms / total * spare
+			name = Fmt.xml("${Decode.text(t.row, "name")}: ${CheckPage.duration(t.ms)}, ${Outcome.target(data, t.row).badge.with_ascii_lowercased()}")
+			part = "<a href=\"${Fmt.xml(SuiteView.target_href(t.row, token))}\" aria-label=\"${name}\"><rect x=\"${Fmt.fixed(acc.x, 2)}\" y=\"0\" width=\"${Fmt.fixed((width - 1).max(1), 2)}\" height=\"10\" fill=\"${SuiteView.color(Outcome.target(data, t.row).tone)}\"><title>${name}</title></rect></a>"
+			{ x: acc.x + width, parts: acc.parts.append(part) }
+		})
+		"<p class=\"suite-timeline-label\">Time taken by each check, in the order they ran · ${CheckPage.duration(total)} in total</p><svg class=\"suite-svg\" viewBox=\"0 0 776 10\" preserveAspectRatio=\"none\" role=\"group\" aria-label=\"Time taken by each check\">${Str.join_with(drawn.parts, "")}</svg>"
 	}
 
 	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str) -> Elem(ctx)
 	check_row = |data, item, token| {
-		href = item.map2(token, SuiteView.target_href)
-		spark = data.map2(item, SuiteView.micro_for)
-		summary_text = data.map2(item, SuiteView.check_summary)
-		chips = data.map2(item, |doc, row| {
-			facts = SuiteView.assurance_chips(doc, row)
-			if Decode.text(row, "trust_level") == "degraded" { facts.prepend({ label: "Partial evidence", tone: "bad" }) } else { facts }
-		})
-		Engine.element("a", [Engine.attr_s("href", href), Engine.class_s(item.map(|r| "suite-target ${SuiteView.tone(r)}")), Engine.test_id("suite-target")], [
+		reading = data.map2(item, Outcome.target)
+		Engine.element("a", [Engine.attr_s("href", item.map2(token, SuiteView.target_href)), Engine.class_s(reading.map(|r| "suite-target ${Outcome.tone_class(r.tone)}")), Engine.test_id("suite-target")], [
 			Html.div("suite-target-identity", [
 				Html.span_s(item.map(|row| Decode.text(row, "name")), [Engine.class("suite-target-name")]),
 				Html.span_s(data.map2(item, |doc, row| {
-					kind = SuiteView.kind_name(SuiteView.effective_kind(doc, row))
+					kind = Outcome.kind_name(Outcome.kind_of(doc, row))
 					module_ = Decode.text(row, "module_hint")
-					if module_.is_empty() { kind } else { "${kind} · ${module_}" }
+					measured = ProfileView.overview_line(doc, Decode.text(row, "target_id"))
+					Str.join_with([kind, module_, measured].drop_if(Str.is_empty), " · ")
 				}), [Engine.class("suite-kind")]),
 			]),
-			SuiteView.badge(data, item),
-			Engine.element("span", [Engine.class("suite-summary")], [
-				Engine.when(summary_text.map(|txt| !txt.is_empty()), || Html.span_s(summary_text, []), || Engine.text("")),
-				Engine.when(
-					chips.map(|cs| !cs.is_empty()),
-					|| Engine.element("span", [Engine.class("suite-chip-row suite-summary-chips")], [
-						Engine.each(chips.map(|cs| Engine.Rows.distinct(cs, |c| c.label)), |chip| Html.span_s(
-							chip.field(|c| c.label),
-							[Engine.class_s(chip.field(|c| if c.tone.is_empty() { "suite-event-chip" } else { "suite-event-chip ${c.tone}" }))],
-						)),
-					]),
-					|| Engine.text(""),
-				),
-			]),
+			CheckPage.badge(reading),
+			Engine.element("span", [Engine.class("suite-summary"), Engine.test_id("suite-reason")], [CheckPage.rich(reading.map(|r| r.sentence))]),
 			Html.unsafe_html("span", [Engine.class("suite-micro-box"), Engine.attr_s("title", item.map(|r| match Decode.text(r, "kind") {
-				"fuzz" => "Accepted inputs by sample"
-				"model_explore" => "New states by search depth"
-				"solve" => "Highest conflict budget usage among sampled claims"
+				"fuzz" => "Inputs kept as the check went on"
+				"model_explore" => "New states at each distance from the start"
+				"solve" => "The most of the work limit any claim used"
 				"profile" => "Median time by input size"
-				"bench_workload" => "Median cost by case"
-				"bench_scenario" => "Median cost by case"
+				"bench_workload" | "bench_scenario" => "Median cost by case"
 				_ => ""
-			}))], spark),
-			Html.span_s(item.map(|row| "${SuiteView.row_time(row)} ›"), [Engine.class("suite-duration")]),
+			}))], data.map2(item, SuiteView.micro_for)),
+			Html.span_s(item.map(SuiteView.row_time), [Engine.class("suite-duration")]),
+		])
+	}
+
+	Gap : { row : Decode.Row, items : List(Str) }
+
+	gaps : Decode.Slice, List(Decode.Row) -> List(SuiteView.Gap)
+	gaps = |data, rows| rows.map(|row| { row, items: Outcome.unchecked(data, row) }).keep_if(|g| !g.items.is_empty() and !["pending", "running"].contains(Decode.text(g.row, "status")))
+
+	## The one place that lists what this run left out.
+	not_checked : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
+	not_checked = |data, inventory, token| {
+		all = data.map2(inventory, SuiteView.gaps)
+		Engine.element("section", [Engine.class("suite-panel suite-gaps"), Engine.test_id("suite-unchecked")], [
+			Html.h2("What was not checked", ""),
+			Engine.when(
+				all.map2(data, |gs, d| gs.is_empty() and Outcome.run_gaps(d).is_empty()),
+				|| Html.p_s(data.map(|d| if Decode.text(Decode.first(d, "run_meta"), "status") == "running" { "The run has not finished." } else { "The recording lists nothing that was left out." }), []),
+				|| Engine.element("dl", [], [
+					Engine.when(data.map(|d| !Outcome.run_gaps(d).is_empty()), || Html.div("suite-gap", [
+						Engine.element("dt", [], [Engine.text("The whole run")]),
+						Engine.each(data.map(|d| Engine.Rows.by_position(Outcome.run_gaps(d))), |gap| Engine.element("dd", [], [Engine.text_s(gap.item())])),
+					]), || Engine.text("")),
+					Engine.each(all.map(|gs| Engine.Rows.distinct(gs, |g| Decode.text(g.row, "target_id"))), |entry| Html.div("suite-gap", [
+						Engine.element("dt", [], [
+							Engine.element("a", [Engine.attr_s("href", entry.item().map2(token.lift_row(), |g, key| SuiteView.target_href(g.row, key)))], [Engine.text_s(entry.field(|g| Decode.text(g.row, "name")))]),
+							Html.span_s(entry.item().map2(data.lift_row(), |g, d| Outcome.kind_name(Outcome.kind_of(d, g.row))), [Engine.class("suite-kind")]),
+						]),
+						Engine.each(entry.field(|g| Engine.Rows.by_position(g.items)), |gap| Engine.element("dd", [], [CheckPage.rich(gap.item())])),
+					])),
+				]),
+			),
 		])
 	}
 
@@ -544,7 +317,7 @@ SuiteView := [].{
 			Html.h2("What each module is checked with", ""),
 			Engine.when(
 				modules.map(|names| !names.is_empty()),
-				|| Html.p("Blank cells show where a module has no check of that kind yet. Click any result to open it.", "muted"),
+				|| Html.p("A dot means the module has no check of that kind.", "muted"),
 				|| Engine.text(""),
 			),
 			Engine.when(
@@ -575,9 +348,10 @@ SuiteView := [].{
 										Engine.when(matching.map(|rows| rows.is_empty()), || Engine.element("span", [Engine.class("muted"), Engine.attr("aria-label", "No check")], [Engine.text("·")]), || Engine.text("")),
 										Engine.each(matching.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |target| {
 											item = target.field(|r| r)
-											Engine.element("a", [Engine.class("suite-matrix-check"), Engine.attr_s("href", item.map2(token.lift_row().lift_row(), SuiteView.target_href)), Engine.attr_s("title", item.map(|r| SuiteView.status(Decode.text(r, "status"))))], [
-												Engine.element("span", [Engine.class_s(item.map(|r| "suite-dot ${SuiteView.tone(r)}")), Engine.attr("aria-hidden", "true")], []),
+											Engine.element("a", [Engine.class("suite-matrix-check"), Engine.attr_s("href", item.map2(token.lift_row().lift_row(), SuiteView.target_href)), Engine.attr_s("aria-label", data.lift_row().lift_row().map2(item, |d, r| "${Decode.text(r, "name")}: ${Outcome.target(d, r).badge}"))], [
+												Engine.element("span", [Engine.class_s(data.lift_row().lift_row().map2(item, |d, r| "suite-dot ${Outcome.tone_class(Outcome.target(d, r).tone)}")), Engine.attr("aria-hidden", "true")], []),
 												Engine.text_s(item.map(|r| Decode.text(r, "name"))),
+												Html.span_s(data.lift_row().lift_row().map2(item, |d, r| Outcome.target(d, r).badge), [Engine.class("suite-kind")]),
 											])
 										}),
 									])
@@ -592,19 +366,19 @@ SuiteView := [].{
 
 	link_label : Str -> Str
 	link_label = |kind| match kind {
-		"fuzz_to_profile" => "Fuzz input profiled"
-		"fuzz_to_bench" => "Fuzz input benchmarked"
-		"solve_to_fuzz" => "Proof example fuzzed"
-		"model_to_fuzz" => "Model witness fuzzed"
-		"mutants_to_spec" => "Mutants audit spec"
-		"symbolic_to_model" => "Symbolic proof checks model"
+		"fuzz_to_profile" => "Profiles the inputs that fuzzing found"
+		"fuzz_to_bench" => "Measures the inputs that fuzzing found"
+		"solve_to_fuzz" => "Fuzzing also tries the solver's examples"
+		"model_to_fuzz" => "Fuzzing follows the same model"
+		"mutants_to_spec" => "Deliberate faults test this check"
+		"symbolic_to_model" => "Proves rules of the same model"
 		_ => kind.replace_each("_", " ")
 	}
 
 	resolve_link : Decode.Slice, List(Decode.Row), Str, Str -> { name : Str, href : Str }
 	resolve_link = |data, rows, tid, key| match rows.find_first(|t| Decode.text(t, "target_id") == tid) {
 		Ok(t) => {
-			kind = SuiteView.kind_name(SuiteView.effective_kind(data, t))
+			kind = Outcome.kind_name(Outcome.kind_of(data, t))
 			{ name: "${Decode.text(t, "name")} (${kind})", href: SuiteView.target_href(t, key) }
 		}
 		Err(_) => { name: tid, href: "" }
@@ -633,13 +407,13 @@ SuiteView := [].{
 			all.keep_if(|r| ids.contains(Decode.text(r, "from_target_id")) or ids.contains(Decode.text(r, "to_target_id")))
 		})
 		Engine.when(links.map(|ls| !ls.is_empty()), || Html.div("suite-panel suite-group", [
-			Html.h2("Related evidence between checks", ""),
+			Html.h2("Checks that belong together", ""),
 			Html.div("suite-table-wrap", [
 				Engine.element("table", [Engine.class("suite-table")], [
 					Engine.element("thead", [], [Engine.element("tr", [], [
 						Engine.element("th", [], [Engine.text("From")]),
 						Engine.element("th", [], [Engine.text("To")]),
-						Engine.element("th", [], [Engine.text("Relationship")]),
+						Engine.element("th", [], [Engine.text("How")]),
 						Engine.element("th", [], [Engine.text("Note")]),
 					])]),
 					Engine.element("tbody", [], [
@@ -660,7 +434,7 @@ SuiteView := [].{
 		]), || Engine.text(""))
 	}
 
-	outcomes = ["Needs attention", "In progress", "Passed with caveats", "Passed"]
+	outcomes = SuiteView.groups.map(|g| g.title)
 
 	fold_case : Str -> Str
 	fold_case = |s| Str.from_utf8_lossy(s.to_utf8().map(|b| if b >= 'A' and b <= 'Z' { b + 32 } else { b }))
@@ -669,18 +443,28 @@ SuiteView := [].{
 	visible = |data, rows, kind, outcome, query| {
 		needle = SuiteView.fold_case(query.trim())
 		rows.keep_if(|r|
-			(kind.is_empty() or SuiteView.effective_kind(data, r).starts_with(kind))
-				and (outcome == "All outcomes" or SuiteView.group(r) == outcome)
+			(kind.is_empty() or Outcome.kind_of(data, r).starts_with(kind))
+				and (outcome == "All results" or SuiteView.groups.any(|g| g.title == outcome and g.id == SuiteView.group_of(data, r)))
 				and (needle.is_empty()
 					or SuiteView.fold_case(Decode.text(r, "name")).contains(needle)
 					or SuiteView.fold_case(Decode.text(r, "module_hint")).contains(needle))
 		)
 	}
 
+	command_line : Signal(ctx, Str) -> Elem(ctx)
+	command_line = |command| Html.div("suite-command", [
+		Engine.element("span", [Engine.class("suite-kind")], [Engine.text("Command")]),
+		Engine.when(
+			command.map(|c| c.is_empty()),
+			|| Engine.text("Not recorded"),
+			|| Engine.element("code", [Engine.test_id("suite-command")], [Engine.text_s(command)]),
+		),
+	])
+
 	Panel : { tab : Str, filter : Str, outcome : Str, query : Str }
 
 	initial : SuiteView.Panel
-	initial = { tab: "checks", filter: "", outcome: "All outcomes", query: "" }
+	initial = { tab: "checks", filter: "", outcome: "All results", query: "" }
 
 	overview_tab : Route.Page -> Str
 	overview_tab = |page| match page {
@@ -695,7 +479,7 @@ SuiteView := [].{
 		href = token.map(|tok| Route.link(page, tok))
 		Engine.element("a", [
 			Engine.attr_s("href", href),
-			Engine.attr_s("aria-pressed", active_tab.map(|t| if t == id { "true" } else { "false" })),
+			Engine.attr_presence("aria-current", active_tab.map(|t| if t == id { Present("page") } else { Absent })),
 			Engine.class_s(active_tab.map(|t| if t == id { "tab active" } else { "tab" })),
 			Engine.on_click(Engine.handle_by(href, |url, click| if click.ctrl or click.meta or click.shift or click.alt { [] } else { go(Route.parse(url)) })),
 		], [Engine.text(label)])
@@ -710,16 +494,16 @@ SuiteView := [].{
 		state = panel.signal()
 		shown = { data, inventory, state }.Engine.Signal.map(|v| SuiteView.visible(v.data, v.inventory, v.state.filter, v.state.outcome, v.state.query))
 		Html.div("suite-hub", [
-			Html.div("suite-run-heading", [
-				Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(inventory.map(SuiteView.headline))]),
-				Html.span_s(inventory.map(SuiteView.elapsed), [Engine.class("suite-elapsed")]),
+			Engine.element("header", [Engine.class("suite-run-heading")], [
+				Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(data.map2(inventory, SuiteView.headline))]),
+				Html.p_s(data.map2(inventory, SuiteView.counts), [Engine.class("suite-takeaway"), Engine.test_id("suite-counts")]),
+				CheckPage.facts(data.map(SuiteView.run_facts)),
+				SuiteView.command_line(data.map(|d| Decode.text(Decode.first(d, "run_meta"), "command"))),
 			]),
-			Html.p_s(inventory.map(SuiteView.counts), [Engine.class("suite-takeaway")]),
-			Html.unsafe_html("div", [Engine.class("suite-timeline")], inventory.map2(token, SuiteView.timeline)),
-			Html.div("tabs suite-lens-tabs", [
+			Engine.element("nav", [Engine.class("tabs suite-lens-tabs"), Engine.attr("aria-label", "Report pages")], [
 				SuiteView.overview_tab_link(Suite, "checks", active_tab, token, "Checks", go),
-				SuiteView.overview_tab_link(Modules, "coverage", active_tab, token, "Checks by module", go),
-				SuiteView.overview_tab_link(Sql, "sql", active_tab, token, "Query data (SQL)", go),
+				SuiteView.overview_tab_link(Modules, "coverage", active_tab, token, "By module", go),
+				SuiteView.overview_tab_link(Sql, "sql", active_tab, token, "Query with SQL", go),
 			]),
 			Engine.switch(active_tab, ["checks", "coverage", "sql"], |tab| if tab == "sql" {
 				SqlView.view(token, shortcut)
@@ -727,11 +511,12 @@ SuiteView := [].{
 				SuiteView.matrix(data, inventory, token)
 			} else {
 				Html.div("suite-checks", [
+					Html.unsafe_html("div", [Engine.class("suite-timeline")], { data, inventory, token }.Engine.Signal.map(|v| SuiteView.timeline(v.data, v.inventory, v.token))),
 					Engine.when(
 						inventory.map(|all| all.len() > 2),
 						|| Html.div("suite-check-tools", [
 							Html.div("suite-filters", SuiteView.filters.map(|(kind, label)| Engine.when(
-								data.map2(inventory, |d, all| kind.is_empty() or all.any(|r| SuiteView.effective_kind(d, r).starts_with(kind))),
+								data.map2(inventory, |d, all| kind.is_empty() or all.any(|r| Outcome.kind_of(d, r).starts_with(kind))),
 								|| Html.button(label, [
 									Engine.class_s(state.map(|s| if s.filter == kind { "active" } else { "" })),
 									Engine.attr_s("aria-pressed", state.map(|s| if s.filter == kind { "true" } else { "false" })),
@@ -739,8 +524,8 @@ SuiteView := [].{
 								|| Engine.text(""),
 							))),
 							Html.select(
-								Engine.const("Filter by outcome"), state.map(|s| s.outcome),
-								Engine.const(Engine.Rows.distinct(SuiteView.outcomes.prepend("All outcomes"), |v| v)),
+								Engine.const("Filter by result"), state.map(|s| s.outcome),
+								Engine.const(Engine.Rows.distinct(SuiteView.outcomes.prepend("All results"), |v| v)),
 								{ key: |v| v, label: |v| v },
 								[Engine.class("suite-outcome"), Engine.test_id("suite-outcome")],
 								panel.set_value(|s, event| match event {
@@ -761,15 +546,16 @@ SuiteView := [].{
 						|| Engine.text(""),
 					),
 					Engine.when(shown.map2(inventory, |rows, all| rows.is_empty() and !all.is_empty()), || Html.p("No checks match these filters.", "muted"), || Engine.text("")),
-					Html.div("", SuiteView.outcomes.map(|label| {
-						rows = shown.map(|all| all.keep_if(|row| SuiteView.group(row) == label))
+					Html.div("", SuiteView.groups.map(|g| {
+						rows = data.map2(shown, |d, all| all.keep_if(|row| SuiteView.group_of(d, row) == g.id))
 						Engine.when(rows.map(|rs| !rs.is_empty()), || Html.div("suite-group", [
-							Engine.element("h2", [], [Engine.text_s(rows.map(|rs| "${label} (${rs.len().to_str()})"))]),
+							Engine.element("h2", [], [Engine.text_s(rows.map(|rs| "${g.title} (${rs.len().to_str()})"))]),
 							Html.div("suite-ledger", [
 								Engine.each(rows.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift_row(), r.field(|row| row), token.lift_row())),
 							]),
 						]), || Engine.text(""))
 					})),
+					SuiteView.not_checked(data, inventory, token),
 					SuiteView.related_evidence(data, inventory, shown, token),
 				])
 			}),

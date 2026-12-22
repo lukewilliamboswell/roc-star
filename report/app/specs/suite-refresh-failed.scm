@@ -1,0 +1,20 @@
+(test "A failed refresh keeps the running suite on screen and tries again"
+  (setup (initial-location "/#/suite?token=abcd"))
+  (steps
+    (stub-http "running" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"status\":\"running\"}],\"targets\":[{\"target_id\":1,\"seq_order\":1,\"name\":\"lookup cost\",\"kind\":\"profile\",\"status\":\"verified\",\"trust_level\":\"full\"},{\"target_id\":2,\"seq_order\":2,\"name\":\"midpoint\",\"kind\":\"fuzz\",\"status\":\"running\"}],\"assurance\":[],\"notes\":[],\"evidence_links\":[],\"profile_points\":[{\"target_id\":1,\"input_id\":1,\"byte_len\":8,\"ns_median\":120}],\"profile_summary\":[{\"target_id\":1,\"inputs\":4096,\"ns_min\":120,\"ns_max\":980}]}")
+    (run-effect 1)
+    ; The count is what was recorded, not the points sent for the small chart.
+    (expect-visible (text "Profile · 4,096 inputs, 120 ns to 980 ns"))
+    (expect-absent (test-id "suite-stale"))
+    (tick-interval 2000)
+    (stub-http "locked" :url "/api/suite" :status 503 :body "{\"error\":\"The recording is locked.\"}")
+    (run-effect 2)
+    (expect-visible (text "lookup cost"))
+    (expect-visible (test-id "suite-stale"))
+    (expect-visible (text "This page could not be refreshed, so it shows the last answer. The recording is locked."))
+    (tick-interval 2000)
+    (stub-http "back" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"status\":\"passed\"}],\"targets\":[{\"target_id\":1,\"seq_order\":1,\"name\":\"lookup cost, finished\",\"kind\":\"profile\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"assurance\":[],\"notes\":[],\"evidence_links\":[]}")
+    (run-effect 3)
+    (expect-visible (text "lookup cost, finished"))
+    (expect-absent (test-id "suite-stale"))
+  ))

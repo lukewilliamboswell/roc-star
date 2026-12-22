@@ -1,183 +1,67 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
-import pf.Clipboard
 import Chart
+import CheckPage
 import Decode
 import Draw
 import DrawModel
-import SliceUi
-import SuiteLenses
-import ReportTable
+import DrawStateGraph
 import Fmt
+import Outcome
+import ReportTable
+import SliceUi
 
 ModelView := [].{
-	col = ReportTable.column
-
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, active, event| {
+	view = |data, token, active, tab| {
 		run = data.map(|d| Decode.first(d, "run"))
-		claims = data.map(|d| Decode.rows(d, "claims"))
-		links = data.map(ModelView.paired_links)
-		depth = data.map(|d| Decode.rows(d, "frontier"))
-		trace_steps = data.map(|d| Decode.rows(d, "traces"))
-		edges = data.map(|d| Decode.rows(d, "edges"))
-		rules = data.map(|d| Decode.rows(d, "rules"))
-		available = trace_steps.map2(rules, ModelView.trace_options)
-		selected = SliceUi.selected(available, "trace_id", active)
-		selected_trace = SliceUi.selected_rows(data, selected, "traces", "trace_id")
-		goal = selected.map(|r| Decode.text(r, "trace_purpose") == "goal_witness")
-		failed = goal.map2(data, |is_goal, d| !is_goal and ["finding", "error"].contains(Decode.text(Decode.first(d, "target"), "status")))
+		row = data.map(|d| Decode.first(d, "target"))
+		options = data.map(|d| ModelView.trace_options(Decode.rows(d, "traces"), Decode.rows(d, "rules")))
+		failures = options.map(|xs| xs.keep_if(|o| Decode.text(o, "trace_purpose") != "goal_witness"))
+		chosen = SliceUi.selected(options, "trace_id", active)
+		trace = SliceUi.selected_rows(data, chosen, "traces", "trace_id")
+		rules = data.map(ModelView.rule_rows)
+		CheckPage.body({
+			data,
+			row,
+			token,
+			evidence_title: failures.map(|xs| if xs.is_empty() { "What was checked" } else { "How it fails" }),
+			evidence: [
+				Engine.when(failures.map(|xs| !xs.is_empty()), || ModelView.trace_panel(options, chosen, trace, run, active), || Engine.text("")),
+				Engine.when(data.map(|d| Decode.missing(d, ["rules"]).is_empty() and Decode.rows(d, "rules").is_empty()), || Html.p("No rule or goal was recorded for this check.", "check-note"), || Engine.text("")),
+				Engine.when(rules.map(|rs| !rs.is_empty()), || ReportTable.typed("Rules and goals", [
+					ReportTable.words("Name", |r| Decode.text(r, "name")),
+					ReportTable.words("What it says", |r| Outcome.rule_kind(Decode.text(r, "rule_kind"))),
+					ReportTable.result("Result", |r| Outcome.rule_verdict({ verdict: Decode.text(r, "verdict"), extent: Decode.text(r, "extent") })),
+				], rules, ""), || Engine.text("")),
+			],
+			subjects: Engine.const([]),
+			next: [
+				CheckPage.snippet({
+					title: "Keep this path as a test",
+					note: "Replace your_machine with the machine this check explores, and put the test in the same file. It fails until the rule holds along this path.",
+					text: data.map2(chosen, ModelView.replay_snippet),
+				}),
+			],
+			details: [
+				{ id: "search", label: "How the search went", hidden: Engine.const(False), body: || ModelView.search_detail(data, run) },
+				{ id: "goals", label: "Paths to goals", hidden: options.map2(failures, |all, bad| all.is_empty() or !bad.is_empty()), body: || ModelView.trace_panel(options, chosen, trace, run, active) },
+				{ id: "states", label: "States and events", hidden: data.map(|d| Decode.rows(d, "edges").is_empty() and Decode.rows(d, "events").is_empty()), body: || ModelView.states_detail(data) },
+				{ id: "solver", label: "Solver", hidden: data.map(|d| Decode.rows(d, "claims").is_empty()), body: || ModelView.solver_detail(data) },
+				{ id: "fuzz", label: "Fuzzing this model", hidden: data.map(|d| Decode.rows(d, "companion").is_empty()), body: || ModelView.companion(data) },
+			],
+			tab,
+		})
+	}
 
-		frontier = depth.map2(run, DrawModel.frontier)
-		visible_edges = edges.map2(event.signal(), |rs, name| rs.keep_if(|r| name.is_empty() or Decode.text(r, "event_name") == name))
-		Engine.state(
-			"",
-			|lens| {
-				document = data.lift()
-				steps = trace_steps.lift()
-				graph_edges = edges.lift()
-				filtered_edges = visible_edges.lift()
-				options = available.lift()
-				trace = selected_trace.lift()
-				rule_rows = rules.lift()
-				shown = lens.signal().map2(
-					steps,
-					|current, rs| if current.is_empty() {
-						if rs.is_empty() {
-							"Search coverage"
-						} else {
-							"Witness trace"
-						}
-					} else {
-						current
-					},
-				)
-				lenses = ["Witness trace", "Search coverage", "Transitions"]
-				Html.div(
-					"suite-discipline",
-					[
-						SliceUi.evidence_strip({
-							test_id: "model-evidence-strip",
-							items: document.map(ModelView.evidence_items),
-							links: links.lift(),
-							token: token.lift(),
-							empty_links_label: "",
-						}),
-						ModelView.claims_panel(claims.lift()),
-						SuiteLenses.bar(lenses, shown, lens, []),
-						Engine.switch(
-							shown,
-							lenses,
-							|view_name| match view_name {
-								"Witness trace" => Engine.when(
-									steps.map(|rs| !rs.is_empty()),
-									|| Html.section(
-										"Shortest recorded trace",
-										"suite-panel",
-										[
-											Html.h2_s(trace.map(|rs| "Shortest recorded trace (${(rs.len().max(1) - 1).to_str()} steps)"), []),
-											Html.p_s(run.lift().map(ModelView.horizon), [Engine.class("bench-section-note"), Engine.test_id("model-horizon")]),
-											SliceUi.pick(options, "trace_id", "trace_label", "Rule witness", active),
-											ModelView.filmstrip(trace, failed.lift(), run.lift()),
-										],
-									),
-									|| Html.p("No witness trace was recorded.", "muted"),
-								)
-								"Transitions" => Html.div(
-									"suite-lenses",
-									[
-										Engine.when(
-											graph_edges.map(|rs| !rs.is_empty()),
-											|| Html.section(
-												"Small-world transitions",
-												"suite-panel",
-												[
-													Chart.view("model-graph", "Small-world transitions", graph_edges.map(ModelView.graph), |name| [event.set(name)]),
-													Html.div("suite-plot-legend", [
-														Html.p("Start state", "plot-key typical"),
-														Html.p("At-rest state", "plot-key accepted"),
-														Html.p("Stranded state", "plot-key budget"),
-														Html.p("Counterexample edge", "plot-key worst"),
-													]),
-													SliceUi.pick(graph_edges.map(|rs| [[("event_name", ""), ("label", "All transitions")]].concat(rs.map(|r| r.append(("label", Decode.text(r, "event_name")))))), "event_name", "label", "Transition", event),
-													ReportTable.named("Transition edges", [ModelView.col("from_label", "From"), ModelView.col("event_name", "Event"), ModelView.col("to_label", "To"), ModelView.col("transition_count", "Count")], filtered_edges),
-												],
-											),
-											|| Engine.text(""),
-										),
-										Engine.when(document.map(|d| !Decode.rows(d, "companion").is_empty()), || ModelView.companion(document), || Engine.text("")),
-										ReportTable.named(
-											"Event activity",
-											[
-												ModelView.col("event_name", "Event"),
-												ModelView.col("times_enabled", "Enabled"),
-												ModelView.col("times_taken", "Taken"),
-												ModelView.col("self_loops", "Self-loops"),
-												ModelView.col("times_disabled", "Disabled"),
-												ModelView.col("violated_fmt", "Rules violated"),
-												ModelView.col("reached_fmt", "Rules reached"),
-											],
-											document.map(|d| Decode.rows(d, "events").map(|r| {
-												fmt_list = |k| {
-													items = Decode.list_text(Decode.text(r, k))
-													if items.is_empty() { "—" } else { Str.join_with(items, ", ") }
-												}
-												r.concat([("violated_fmt", fmt_list("rules_violated_json")), ("reached_fmt", fmt_list("rules_reached_json"))])
-											})),
-										),
-									],
-								)
-								_ => Html.div(
-									"suite-split-equal",
-									[
-										Html.div(
-											"suite-panel",
-											[
-												Html.p_s(run.lift().map(ModelView.horizon), [Engine.class("bench-section-note"), Engine.test_id("model-horizon")]),
-												Chart.view("model-frontier", "States found by depth", frontier.lift(), |_| []),
-											],
-										),
-										ReportTable.named(
-											"Rules checked",
-											[ModelView.col("name", "Rule"), ModelView.col("kind_fmt", "Kind"), ModelView.col("verdict_fmt", "Verdict"), ModelView.col("hit_count", "Hits")],
-											rule_rows.map(|rs| rs.map(|r| {
-												kind_fmt = match Decode.text(r, "rule_kind") {
-													"invariant" | "always" => "Always holds"
-													"step_always" => "Step always holds"
-													"at_rest" => "At rest when halted"
-													"always_reachable" => "Always reachable"
-													"eventually" => "Must eventually hold"
-													"leads_to" => "Response (leads to)"
-													"weakly_fair" => "Weak fairness assumption"
-													"strongly_fair" => "Strong fairness assumption"
-													"never" => "Must never happen"
-													"goal" | "sometimes" | "step_sometimes" | "reach" => "Reachable scenario"
-													"liveness" => "Must eventually recover"
-													other => other.replace_each("_", " ")
-												}
-												verdict_fmt = match Decode.text(r, "verdict") {
-													"passed" | "verified" | "held" => "✓ Passed"
-													"reached" => "✓ Reached"
-													"violated" | "failed" | "finding" => "! Violated"
-													"stranded" => "! Stranded"
-													"unfulfilled" => "! Unfulfilled"
-													"unreached" => "! Never reached"
-													"assumption" => "Assumed fair"
-													"bounded" | "passed_bounded" => "◐ Passed within depth limit"
-													other => other.replace_each("_", " ")
-												}
-												r.concat([("kind_fmt", kind_fmt), ("verdict_fmt", verdict_fmt)])
-											})),
-										),
-									],
-								)
-							},
-						),
-					],
-				)
-			},
-		)
+	## Broken rules first, then rules without a full answer.
+	rule_rows : Decode.Slice -> List(Decode.Row)
+	rule_rows = |data| {
+		extent = Decode.text(Decode.first(data, "run"), "extent")
+		rows = Decode.rows(data, "rules").map(|r| r.append(("extent", extent)))
+		pick = |tone| rows.keep_if(|r| Outcome.rule_verdict({ verdict: Decode.text(r, "verdict"), extent }).tone == tone)
+		[Bad, Caution, Neutral, Good].map(pick).join()
 	}
 
 	## A crash or key collision may have no rule reference. Select from
@@ -193,11 +77,11 @@ ModelView := [].{
 			if acc.seen.contains(id) { return acc }
 			purpose = Decode.text(step, "trace_purpose")
 			rule_name = Decode.text(step, "rule_name")
-			name = if rule_name.is_empty() { names.get(id) ?? "Trace #${id}" } else { rule_name }
+			name = if rule_name.is_empty() { names.get(id) ?? "path ${id}" } else { rule_name }
 			label = match purpose {
-				"goal_witness" => "Goal · ${name}"
-				"counterexample" | "lasso_stem" | "lasso_cycle" => "Counterexample · ${name}"
-				"crash_trace" => "Crash · ${name}"
+				"goal_witness" => "Reaches: ${name}"
+				"counterexample" | "lasso_stem" | "lasso_cycle" => "Breaks: ${name}"
+				"crash_trace" => "Crashes"
 				_ => name
 			}
 			item = step.append(("trace_label", label))
@@ -215,411 +99,243 @@ ModelView := [].{
 		goal = [("trace_id", "2"), ("trace_purpose", "goal_witness")]
 		fault = [("trace_id", "3"), ("trace_purpose", "counterexample"), ("rule_name", "key collision")]
 		items = ModelView.trace_options([goal, goal, fault], [[("shortest_trace_id", "2"), ("name", "sent")]])
-		items.map(|r| Decode.text(r, "trace_label")) == ["Counterexample · key collision", "Goal · sent"]
+		items.map(|r| Decode.text(r, "trace_label")) == ["Breaks: key collision", "Reaches: sent"]
 	}
 
-	horizon : Decode.Row -> Str
-	horizon = |run| {
-		states = Decode.text(run, "total_states")
-		mode = Decode.text(run, "mode")
-		verdict_ = Decode.text(run, "verdict")
-		extent = Decode.text(run, "extent")
-		depth_lim = Decode.text(run, "depth_limit")
-		k_bound = Decode.text(run, "k_bound")
-		actions = Decode.text(run, "actions_checked")
-		cycle_start = Decode.text(run, "cycle_start_step")
-		bounded_why = Decode.text(run, "bounded_reason")
-		por_off = Decode.text(run, "por_disabled_reason")
-		dedup = Decode.text(run, "dedup_mode")
-		extras = Str.join_with(
-			[
-				if k_bound.is_empty() { "" } else { "k = ${k_bound}" },
-				if actions.is_empty() { "" } else { "${actions} actions checked" },
-				if bounded_why.is_empty() or bounded_why == "None" { "" } else { "stopped by ${bounded_why}" },
-				if por_off.is_empty() { "" } else { "POR off (${por_off})" },
-				if dedup.is_empty() or dedup == "Exact" { "" } else { "dedup: ${dedup}" },
-			].drop_if(Str.is_empty),
-			" · ",
-		)
-		base = if verdict_ == "Crashed" {
-			"Crashed during verification · pre-crash snapshot recovered"
-		} else if mode.starts_with("symbolic_") {
-			match verdict_ {
-				"Proved" => "Symbolically proved across all reachable states"
-				"Holds" => "Bounded symbolic check held up to k = ${if k_bound.is_empty() { depth_lim } else { k_bound }} · no unbounded proof"
-				"NotInductive" => "Invariant is not inductive · reachable or unreachable spurious predecessor"
-				"Stuck" => "Deadlock candidate in inductive step · verify reachability from init"
-				"StepCrashes" | "InductiveCrashes" | "BaseCrashes" => "Transition crashes under symbolic assignment"
-				"WeakProgressWitness" => "Parameterized progress witness missed a valid step"
-				"VacuousAction" => "An action guard was unsatisfiable under the model invariants"
-				"InvalidProof" => "DRUP proof certificate failed independent verification"
-				"Disagreement" => "Concrete evaluator disagreed with symbolic assignment"
-				"GaveUp" => "Symbolic solver reached its conflict budget"
-				_ => "${mode.replace_each("_", " ")} · ${verdict_}"
-			}
-		} else if verdict_ == "KeyCollision" {
-			"Different states shared a key. Review the equivalence or use the full state."
-		} else if verdict_ == "Unfulfilled" {
-			if cycle_start.is_empty() {
-				"Unfulfilled liveness · ${states} unique states · finite halting trace"
-			} else {
-				"Unfulfilled liveness · ${states} unique states · repeating lasso cycle starts at step ${cycle_start}"
-			}
-		} else {
-			match extent {
-				"Conditional" => "Search depends on reduction assumptions · review the verification notes"
-				"Exhausted" => "All states checked · no open states · ${states} unique states"
-				"Bounded" => "Bounded at depth ${depth_lim} · ${states} unique states · the search made no claim beyond this depth"
-				_ => verdict_
-			}
-		}
-		if extras.is_empty() { base } else { "${base} · ${extras}" }
-	}
-
-	paired_links : Decode.Slice -> List(Decode.RelatedLink)
-	paired_links = |data| {
-		direct = Decode.related_links(data)
-		if !direct.is_empty() {
-			direct
-		} else {
-			comp = Decode.first(data, "companion")
-			if comp.is_empty() {
-				[]
-			} else {
-				[{
-					link_id: "companion",
-					link_kind: "model_to_fuzz",
-					direction: "outgoing",
-					note: "",
-					peer_target_id: Decode.uint(comp, "target_id"),
-					peer_name: Decode.text(comp, "name"),
-					peer_kind: Decode.text(comp, "kind"),
-					peer_status: Decode.text(comp, "status"),
-					peer_trust_level: Decode.text(comp, "trust_level"),
-					peer_mutation_score_pct: Err(Missing),
-				}]
-			}
-		}
-	}
-
-	evidence_items : Decode.Slice -> List(SliceUi.EvidenceItem)
-	evidence_items = |data| {
+	## A test that replays the recorded events. It is offered only where
+	## `Model.replay` can see the failure, and only for a model whose events
+	## are written as Roc.
+	replay_snippet : Decode.Slice, Decode.Row -> Str
+	replay_snippet = |data, option| {
 		run = Decode.first(data, "run")
-		assurance = Decode.first(data, "assurance")
-		rules = Decode.rows(data, "rules")
-		events = Decode.rows(data, "events")
-		claims = Decode.rows(data, "claims")
-		pick = |a, b| if !a.is_empty() { a } else { b }
-		mode = pick(Decode.text(run, "mode"), Decode.text(assurance, "model_mode"))
-		verdict_ = pick(Decode.text(run, "verdict"), Decode.text(assurance, "model_verdict"))
-		extent = pick(Decode.text(run, "extent"), Decode.text(assurance, "model_extent"))
-		dedup = pick(Decode.text(run, "dedup_mode"), Decode.text(assurance, "dedup_mode"))
-		verify = pick(Decode.text(run, "verify_mode"), Decode.text(assurance, "verify_mode"))
-		por = pick(Decode.text(run, "por_mode"), Decode.text(assurance, "por_mode"))
-		por_why = pick(Decode.text(run, "por_disabled_reason"), Decode.text(assurance, "por_disabled_reason"))
-		cov_items = if extent == "Conditional" or Decode.uint(assurance, "assumed_symmetry") > 0 {
-			[SliceUi.item("Coverage", "Conditional", Caution)]
-		} else if extent == "Exhausted" {
-			[SliceUi.item("Coverage", "All states checked", Good)]
-		} else if extent == "Bounded" {
-			[SliceUi.item("Coverage", "Bounded", Caution)]
-		} else if mode.starts_with("symbolic_") and verdict_ == "Proved" {
-			[SliceUi.item("Coverage", "Proved", Good)]
-		} else if !extent.is_empty() {
-			[SliceUi.item("Coverage", extent, if extent == "Inconclusive" { Caution } else { Neutral })]
-		} else if !verdict_.is_empty() {
-			[SliceUi.item("Coverage", verdict_, Neutral)]
-		} else {
-			[]
+		id = Decode.text(option, "trace_id")
+		steps = Decode.rows(data, "traces").keep_if(|r| Decode.text(r, "trace_id") == id).drop_first(1)
+		events = steps.fold(Ok([]), |acc, r| match (acc, CheckPage.roc_tag(Decode.text(r, "event_name"))) {
+			(Ok(xs), Ok(event)) => Ok(xs.append(event))
+			_ => Err(NotRoc)
+		})
+		visible = ["Violated", "Deadlock", "Crashed"].contains(Decode.text(run, "verdict"))
+		if id.is_empty() or Decode.text(option, "trace_purpose") == "goal_witness" or !visible or Decode.text(run, "mode").starts_with("symbolic_") {
+			return ""
 		}
-		cert_items = if claims.is_empty() {
-			[]
-		} else {
-			certifiable = claims.keep_if(|c| ["Proved", "None"].contains(Decode.text(c, "verdict")) and Decode.text(c, "vacuous") != "1")
-			if certifiable.is_empty() {
-				[]
-			} else {
-				cert_n = certifiable.keep_if(|c| Decode.text(c, "certified") == "1").len()
-				total_steps = certifiable.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
-				has_lrat = certifiable.any(|c| Decode.text(c, "proof_format").contains("LRAT") or Decode.text(c, "diagnostic_json").contains("lrat"))
-				fmt = if has_lrat { "LRAT" } else { "DRUP" }
-				val_txt = if has_lrat { "Proof checked (LRAT · ${Fmt.grouped(total_steps)} steps)" } else { "Proof checked (${Fmt.grouped(total_steps)} steps)" }
-				if cert_n >= certifiable.len() {
-					[SliceUi.item_tip("Certification", val_txt, Good, "Independent ${fmt} UNSAT certificate verified.")]
-				} else if cert_n > 0 {
-					[SliceUi.item("Certification", "${cert_n.to_str()}/${certifiable.len().to_str()} checked", Caution)]
-				} else {
-					[SliceUi.item("Certification", "Uncertified", Neutral)]
-				}
+		match events {
+			Ok(xs) => if xs.is_empty() { "" } else {
+				shown = Str.join_with(xs, ", ")
+				listed = if shown.to_utf8().len() <= 72 { "[${shown}]" } else { "[\n        ${Str.join_with(xs, ",\n        ")},\n    ]" }
+				"expect {\n    events = ${listed}\n    Model.replay(your_machine, events).verdict == Completed\n}"
 			}
+			Err(_) => ""
 		}
-		dedup_items = if dedup.is_empty() {
-			[]
-		} else {
-			[SliceUi.item("Dedup", dedup, if dedup == "Fingerprint128" { Caution } else { Neutral })]
-		}
-		verify_items = if verify.is_empty() {
-			[]
-		} else {
-			[SliceUi.item("Verify", verify, Neutral)]
-		}
-		por_items = if Decode.uint(assurance, "validated_por") > 0 {
-			[SliceUi.item("POR", "Validated", Good)]
-		} else if por == "active" {
-			[SliceUi.item("POR", "Conditional", Caution)]
-		} else if por == "auto_disabled" or (!por_why.is_empty() and por != "active") {
-			val = if por_why.is_empty() { "Auto-disabled" } else { "Auto-disabled (${por_why})" }
-			[SliceUi.item("POR", val, Caution)]
-		} else if por == "disabled" {
-			[SliceUi.item("POR", "Off", Neutral)]
-		} else {
-			[]
-		}
-		goals_total = match Decode.uint_opt(assurance, "goals_total") {
-			Ok(n) => n
-			Err(_) => rules.keep_if(|r| ["sometimes", "step_sometimes"].contains(Decode.text(r, "rule_kind"))).len()
-		}
-		goals_reached = match Decode.uint_opt(assurance, "goals_reached") {
-			Ok(n) => n
-			Err(_) => rules.keep_if(|r| ["sometimes", "step_sometimes"].contains(Decode.text(r, "rule_kind")) and Decode.text(r, "verdict") == "reached").len()
-		}
-		dead_events = match Decode.uint_opt(assurance, "dead_events") {
-			Ok(n) => n
-			Err(_) => events.keep_if(|e| Decode.text(e, "times_enabled") == "0").len()
-		}
-		dead_txt = if dead_events > 0 { "${Fmt.plural(dead_events, "dead event", "dead events")}" } else { "" }
-		goal_items = if goals_total > 0 and dead_events > 0 {
-			[SliceUi.item("Goals", "${goals_reached.to_str()}/${goals_total.to_str()} · ${dead_txt}", Caution)]
-		} else if goals_total > 0 {
-			[SliceUi.item("Goals", "${goals_reached.to_str()}/${goals_total.to_str()}", if goals_reached == goals_total { Good } else { Caution })]
-		} else if dead_events > 0 {
-			[SliceUi.item("Goals", dead_txt, Caution)]
-		} else {
-			[]
-		}
-		cov_items.concat(cert_items).concat(dedup_items).concat(verify_items).concat(por_items).concat(goal_items)
 	}
 
-	claims_panel : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
-	claims_panel = |claims| {
-		summary_info = claims.map(|cs| {
-			total = cs.len()
-			certifiable = cs.keep_if(|c| ["Proved", "None"].contains(Decode.text(c, "verdict")) and Decode.text(c, "vacuous") != "1")
-			cert = certifiable.keep_if(|c| Decode.text(c, "certified") == "1").len()
-			steps = certifiable.fold(0.U64, |acc, c| acc + Decode.uint(c, "proof_steps"))
-			(badge_txt, badge_cls) = if certifiable.is_empty() {
-				("SAT only", "suite-badge")
-			} else if cert >= certifiable.len() {
-				has_lrat = certifiable.any(|c| Decode.text(c, "proof_format").contains("LRAT") or Decode.text(c, "diagnostic_json").contains("lrat"))
-				if has_lrat {
-					("✓ Proof checked (LRAT · ${Fmt.grouped(steps)} steps)", "suite-badge pass")
-				} else {
-					("✓ Proof checked (${Fmt.grouped(steps)} steps)", "suite-badge pass")
-				}
-			} else if cert > 0 {
-				("${cert.to_str()}/${certifiable.len().to_str()} checked", "suite-badge caution")
-			} else {
-				("Uncertified", "suite-badge")
-			}
-			{ title: "Symbolic solver claims (${total.to_str()})", badge_txt, badge_cls }
-		})
-		table_rows = claims.map(|cs| cs.map(|c| {
-			verdict_c = Decode.text(c, "verdict")
-			cert_txt = if Decode.text(c, "certified") == "1" {
-				s = Decode.text(c, "proof_steps")
-				if s.is_empty() { "✓ Checked" } else { "✓ Checked (${Fmt.grouped(Decode.uint(c, "proof_steps"))})" }
-			} else if !["Proved", "None"].contains(verdict_c) or Decode.text(c, "vacuous") == "1" {
-				"—"
-			} else {
-				"Uncertified"
-			}
-			clauses = if Decode.text(c, "clauses").is_empty() { "—" } else { Fmt.grouped(Decode.uint(c, "clauses")) }
-			conflicts = Decode.uint(c, "conflicts")
-			budget = Decode.uint(c, "conflict_budget")
-			effort = if budget > 0 { "${Fmt.grouped(conflicts)} / ${Fmt.grouped(budget)}" } else if !Decode.text(c, "conflicts").is_empty() { Fmt.grouped(conflicts) } else { "—" }
-			wall = match Decode.number(c, "wall_ns") { Ok(ns) => Fmt.unit(ns, "ns"), Err(_) => "—" }
-			[Decode.text(c, "name"), Decode.text(c, "verdict"), cert_txt, clauses, effort, wall]
-		}))
-		Engine.when(
-			claims.map(|cs| !cs.is_empty()),
-			|| Engine.element("details", [Engine.class("suite-panel suite-claims-panel"), Engine.test_id("model-claims-details")], [
-				Engine.element("summary", [], [
-					Html.div("suite-title-row", [
-						Engine.text_s(summary_info.map(|s| s.title)),
-						Html.span_s(summary_info.map(|s| s.badge_txt), [Engine.class_s(summary_info.map(|s| s.badge_cls)), Engine.test_id("model-certified-badge")]),
-					]),
-				]),
-				ReportTable.view(["Claim", "Verdict", "Proof", "Clauses", "Conflicts / Budget", "Wall time"], table_rows),
-			]),
-			|| Engine.text(""),
-		)
+	## All four events of visual/fail.sqlite target 3, written as Roc.
+	expect {
+		step = |event| [("trace_id", "1"), ("trace_purpose", "counterexample"), ("event_name", event)]
+		data = [("run", [[("mode", "bfs_search"), ("verdict", "Violated")]]), ("traces", [step(""), step("Request"), step("Request"), step("Enter"), step("Enter")])]
+		ModelView.replay_snippet(data, step("")) == "expect {\n    events = [Request, Request, Enter, Enter]\n    Model.replay(your_machine, events).verdict == Completed\n}"
 	}
 
-	filmstrip : Signal(ctx, List(Decode.Row)), Signal(ctx, Bool), Signal(ctx, Decode.Row) -> Elem(ctx)
-	filmstrip = |steps, finding, run_row| Engine.remount_on(steps.map(|rs| Decode.text(rs.first() ?? [], "trace_id")), || Engine.state(U64.highest, |cursor| {
-		rows = steps.lift()
-		cycle_start_sig = run_row.lift().map2(rows, |r, rs| if Decode.text(rs.first() ?? [], "trace_purpose") == "goal_witness" { 0 } else { Decode.uint(r, "cycle_start_step") })
-		position = { rows, finding: finding.lift(), picked: cursor.signal() }.Engine.Signal.map(|r| {
-			last = r.rows.len().max(1) - 1
-			index = if r.picked == U64.highest { if r.finding { last } else { 0 } } else { r.picked.min(last) }
-			{ index, last }
-		})
-		chosen = rows.map2(position, |rs, pos| rs.get(pos.index) ?? [])
-		lasso_info = rows.map2(cycle_start_sig, |rs, cs| {
-			has_cycle = cs > 0 or rs.any(|r| Decode.text(r, "trace_purpose") == "lasso_cycle")
-			has_crash = rs.any(|r| Decode.text(r, "trace_purpose") == "crash_trace")
-			if has_crash {
-				"Recovered pre-crash trace snapshot"
-			} else if has_cycle {
-				effective = if cs > 0 {
-					cs
-				} else {
-					rs.fold({ found: 0.U64, idx: 0.U64 }, |acc, r| if acc.found > 0 { acc } else if acc.idx > 0 and Decode.text(r, "trace_purpose") == "lasso_cycle" { { found: acc.idx, idx: acc.idx + 1 } } else { { ..acc, idx: acc.idx + 1 } }).found
-				}
-				if effective > 0 { "Lasso cycle repeats from Step ${effective.to_str()}" } else { "Fairness lasso counterexample" }
+	## No snippet where the test would pass at once, or would not compile.
+	expect {
+		step = |event| [("trace_id", "1"), ("trace_purpose", "counterexample"), ("event_name", event)]
+		text = |verdict, event| ModelView.replay_snippet([("run", [[("mode", "bfs_search"), ("verdict", verdict)]]), ("traces", [step(""), step(event)])], step(""))
+		text("Unfulfilled", "Try").is_empty() and text("Violated", "worker one").is_empty() and text("Violated", "Add(<fn>)").is_empty() and !text("Violated", "Add(2)").is_empty()
+	}
+
+	# --------------------------------------------------------------- trace
+
+	Step : { index : U64, event : Str, change : Str, mark : Str, repeats : Bool }
+
+	## Each row of the path in words. The last row says how the path ends.
+	path_steps : List(Decode.Row), Decode.Row -> List(ModelView.Step)
+	path_steps = |rows, run| {
+		first = rows.first() ?? []
+		purpose = Decode.text(first, "trace_purpose")
+		rule = Decode.text(first, "rule_name")
+		start = ModelView.loop_start(rows, run)
+		last = rows.len().max(1) - 1
+		rows.map_with_index(|r, index| {
+			after = ModelView.summary(r, "state_after_json")
+			is_crash = after == "<crashed>"
+			moves = ModelView.changes(r)
+			change = if index == 0 {
+				if ModelView.unknown_state(after) { "State not recorded" } else { after }
+			} else if is_crash {
+				"The step crashed, so there is no state after it"
+			} else if ModelView.unknown_state(after) {
+				"State not recorded"
+			} else if !moves.is_empty() {
+				Str.join_with(moves.map(|c| "${c.field}: ${ModelView.or_none(c.before)} → ${ModelView.or_none(c.after)}"), ", ")
+			} else if Decode.text(r, "state_before_json") != Decode.text(r, "state_after_json") {
+				before = ModelView.summary(r, "state_before_json")
+				if ModelView.unknown_state(before) { after } else { "${before} → ${after}" }
 			} else {
+				"The state stays the same"
+			}
+			mark = if is_crash {
+				"Crashes here"
+			} else if index != last or purpose == "goal_witness" {
 				""
-			}
-		})
-		loop_target = rows.map2(cycle_start_sig, |rs, cs| {
-			last = rs.len().max(1) - 1
-			effective = if cs > 0 {
-				cs
+			} else if start > 0 {
+				""
 			} else {
-				rs.fold({ found: 0.U64, idx: 0.U64 }, |acc, r| if acc.found > 0 { acc } else if acc.idx > 0 and Decode.text(r, "trace_purpose") == "lasso_cycle" { { found: acc.idx, idx: acc.idx + 1 } } else { { ..acc, idx: acc.idx + 1 } }).found
+				match Decode.text(run, "verdict") {
+					"Violated" => "Breaks the rule"
+					"Deadlock" => "No event is possible here"
+					"Unfulfilled" => "The path ends here without it"
+					"KeyCollision" => "Shares a key with a different state"
+					"Stranded" => "Can no longer get there from here"
+					_ => if rule.is_empty() { "" } else { "Breaks the rule" }
+				}
 			}
-			if effective > 0 and effective <= last { Ok(effective) } else { Err(NoLasso) }
+			{ index, event: if index == 0 { "Start" } else { Decode.text(r, "event_name") }, change, mark, repeats: start > 0 and index >= start }
 		})
-		left = Engine.Chord.plain("ArrowLeft")
-		right = Engine.Chord.plain("ArrowRight")
-		Html.div_attrs([
-			Engine.class("suite-filmstrip"),
-			Engine.attr("tabindex", "0"),
-			Html.aria_label("Trace steps. Use the left and right arrows to step."),
-			Engine.on_key({ keymap: Engine.const(Engine.Keymap.prevent([left, right])) }, cursor.set_value_by(position, |_, pos, press|
-				if press.heard == left { pos.index.max(1) - 1 } else { (pos.index + 1).min(pos.last) }
-			)),
-		], [
-			Html.div("suite-trace-toolbar", [
-				Html.div("suite-crumb", [
-					Html.p_s(position.map(|pos| "Step ${pos.index.to_str()} of ${pos.last.to_str()}"), [Engine.class("muted")]),
-					Engine.when(lasso_info.map(|s| !s.is_empty()), || Html.span_s(lasso_info, [Engine.class("suite-event-chip warn"), Engine.test_id("model-lasso-summary")]), || Engine.text("")),
+	}
+
+	or_none : Str -> Str
+	or_none = |text| if text.is_empty() { "nothing" } else { text }
+
+	## A crash keeps only the last state. The others are placeholders.
+	unknown_state : Str -> Bool
+	unknown_state = |text| ["", "...", "…", "<init>"].contains(text)
+
+	## The first step of the part that repeats, or 0.
+	loop_start : List(Decode.Row), Decode.Row -> U64
+	loop_start = |rows, run| {
+		purpose = Decode.text(rows.first() ?? [], "trace_purpose")
+		recorded = Decode.uint(run, "cycle_start_step")
+		found = rows.find_first_index(|r| Decode.text(r, "trace_purpose") == "lasso_cycle") ?? 0
+		start = if found > 0 { found } else if ["goal_witness", "crash_trace"].contains(purpose) { 0 } else { recorded }
+		if start < rows.len() { start } else { 0 }
+	}
+
+	## evidence/apps/model.sqlite target 8 records "..." for lost states.
+	expect {
+		step = |event, before, after| [("trace_purpose", "crash_trace"), ("rule_name", "crash (step)"), ("event_name", event), ("state_before_json", "\"${before}\""), ("state_after_json", "\"${after}\""), ("diff_json", "{}")]
+		rows = ModelView.path_steps([step("", "<init>", "..."), step("Up", "...", "..."), step("Up", "...", "3"), step("Up", "3", "<crashed>")], [("verdict", "Crashed")])
+		rows.map(|r| r.change) == ["State not recorded", "State not recorded", "3", "The step crashed, so there is no state after it"] and rows.map(|r| r.mark) == ["", "", "", "Crashes here"]
+	}
+
+	trace_panel : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	trace_panel = |options, chosen, trace, run, active| Html.div("model-trace", [
+		Engine.when(options.map(|xs| xs.len() > 1), || SliceUi.pick(options, "trace_id", "trace_label", "Path", active), || Engine.text("")),
+		Html.p_s(chosen.map2(trace, ModelView.trace_intro), [Engine.class("check-note")]),
+		ModelView.walk(trace, run),
+	])
+
+	trace_intro : Decode.Row, List(Decode.Row) -> Str
+	trace_intro = |option, rows| {
+		count = Fmt.plural(rows.len().max(1) - 1, "event", "events")
+		match Decode.text(option, "trace_purpose") {
+			"goal_witness" => "The shortest path found to this goal takes ${count}."
+			"crash_trace" => "${count} lead to the crash. The states before it were lost with the process, apart from the last one."
+			"lasso_stem" | "lasso_cycle" => "The marked steps can repeat forever, so what must happen never does."
+			_ => "The shortest path found to the failure takes ${count}."
+		}
+	}
+
+	## The whole path as a list, and the state after the chosen step.
+	walk : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row) -> Elem(ctx)
+	walk = |trace, run_row| Engine.remount_on(trace.map(|rs| Decode.text(rs.first() ?? [], "trace_id")), || Engine.state({ picked: U64.highest, all: False }, |cursor| {
+		rows = trace.lift()
+		listed = rows.map2(run_row.lift(), ModelView.path_steps)
+		held = cursor.signal()
+		position = rows.map2(held, |rs, h| {
+			last = rs.len().max(1) - 1
+			{ index: h.picked.min(last), last }
+		})
+		current = rows.map2(position, |rs, pos| rs.get(pos.index) ?? [])
+		start = rows.map2(run_row.lift(), ModelView.loop_start)
+		# The end of a long path explains the failure, so keep it in view.
+		shown = listed.map2(held, |xs, h| if h.all or xs.len() <= 14 { xs } else { xs.take_first(2).concat(xs.take_last(10)) })
+		skipped = listed.map2(shown, |xs, ys| xs.len().max(ys.len()) - ys.len())
+		up = Engine.Chord.plain("ArrowUp")
+		down = Engine.Chord.plain("ArrowDown")
+		Html.div("model-walk", [
+			Html.div("model-path", [
+				Html.div_attrs([
+					Engine.class("model-steps"),
+					Engine.attr("role", "group"),
+					Html.aria_label("Steps. The up and down arrow keys move between them."),
+					Engine.on_key({ keymap: Engine.const(Engine.Keymap.prevent([up, down])) }, cursor.set_value_by(position, |h, pos, press|
+						{ ..h, all: True, picked: if press.heard == up { pos.index.max(1) - 1 } else { (pos.index + 1).min(pos.last) } }
+					)),
+				], [
+					Engine.each(shown.map(|xs| Engine.Rows.distinct(xs, |s| s.index.to_str())), |entry| {
+						step = entry.item()
+						is_current = step.map2(position.lift_row(), |s, pos| s.index == pos.index)
+						Html.div("model-step-row", [
+							Engine.when(step.map2(skipped.lift_row(), |s, n| n > 0 and s.index == n + 2), || Html.p_s(skipped.lift_row().map(|n| "${Fmt.plural(n, "step", "steps")} not shown"), [Engine.class("check-note")]), || Engine.text("")),
+							Engine.element("button", [
+								Engine.attr("type", "button"),
+								Engine.class_s(step.map2(is_current, |s, c| "model-step${if c { " active" } else { "" }}${if s.mark.is_empty() { "" } else { " fault" }}${if s.repeats { " repeats" } else { "" }}")),
+								Engine.attr_s("aria-pressed", is_current.map(|c| if c { "true" } else { "false" })),
+								Engine.on_click(cursor.lift_row().update_by(step, |h, s| { ..h, picked: s.index })),
+							], [
+								Html.span_s(step.map(|s| s.index.to_str()), [Engine.class("model-step-index")]),
+								Html.span_s(step.map(|s| s.event), [Engine.class("model-step-event")]),
+								Html.span_s(step.map(|s| s.change), [Engine.class("model-step-change")]),
+								Engine.when(step.map(|s| s.repeats), || Engine.element("span", [Engine.class("model-step-mark")], [Engine.text("Repeats")]), || Engine.text("")),
+								Engine.when(step.map(|s| !s.mark.is_empty()), || Html.span_s(step.map(|s| s.mark), [Engine.class("model-step-mark bad")]), || Engine.text("")),
+							]),
+						])
+					}),
 				]),
-				Html.div("toolbar", [
-					ModelView.copy_replay_snippet(rows),
+				Engine.when(skipped.map(|n| n > 0), || Html.button_s(listed.map(|xs| "Show all ${(xs.len().max(1) - 1).to_str()} steps"), [Engine.class("small"), Engine.test_id("model-all-steps")], cursor.update(|h| { ..h, all: True })), || Engine.text("")),
+				Engine.when(start.map(|s| s > 0), || Html.button_s(start.map(|s| "Then back to step ${s.to_str()}, again and again"), [Engine.class("small model-loop"), Engine.test_id("model-loop")], cursor.update_by(start, |h, s| { ..h, picked: s })), || Engine.text("")),
+			]),
+			Html.div("model-state", [
+				Html.div("model-state-head", [
+					Engine.element("h3", [Engine.test_id("model-state-title")], [Engine.text_s(position.map(|pos| if pos.index == 0 { "At the start" } else { "After step ${pos.index.to_str()} of ${pos.last.to_str()}" }))]),
 					Html.div("bench-segment", [
-						Html.action_button(Engine.const("← Previous"), position.map(|pos| pos.index == 0), [Engine.attr("aria-label", "Previous step")], cursor.update_by(position, |_, pos| pos.index.max(1) - 1)),
-						Html.action_button(Engine.const("Next →"), position.map(|pos| pos.index == pos.last), [Engine.attr("aria-label", "Next step"), Engine.test_id("model-next-step")], cursor.update_by(position, |_, pos| (pos.index + 1).min(pos.last))),
+						Html.action_button(Engine.const("Previous"), position.map(|pos| pos.index == 0), [Engine.attr("aria-label", "Previous step"), Engine.test_id("model-previous-step")], cursor.update_by(position, |h, pos| { ..h, all: True, picked: pos.index.max(1) - 1 })),
+						Html.action_button(Engine.const("Next"), position.map(|pos| pos.index == pos.last), [Engine.attr("aria-label", "Next step"), Engine.test_id("model-next-step")], cursor.update_by(position, |h, pos| { ..h, all: True, picked: (pos.index + 1).min(pos.last) })),
 					]),
 				]),
-			]),
-			Html.div("suite-step-buttons suite-trace-cards", [
-				Engine.each(rows.map(|rs| Engine.Rows.distinct(rs.map_with_index(|entry, i| (i, entry)), |(i, _)| i.to_str())), |entry| {
-					index = entry.field(|(i, _)| i)
-					current = position.lift_row().map2(index, |pos, i| pos.index == i)
-					transition = entry.field(|(_, r)| Decode.text(r, "event_name"))
-					is_cycle = { cs: cycle_start_sig.lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
-						(i, r) = x.item
-						i > 0 and (Decode.text(r, "trace_purpose") == "lasso_cycle" or (x.cs > 0 and i >= x.cs))
-					})
-					is_fault = { pos: position.lift_row(), fin: finding.lift().lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
-						(i, r) = x.item
-						crashed = Decode.text(r, "trace_purpose") == "crash_trace" and Decode.text(r, "state_after_json") == "\"<crashed>\""
-						(x.fin and i == x.pos.last) or crashed
-					})
-					card_cls = { selected: current, fault: is_fault, cycle: is_cycle }.Engine.Signal.map(|c| {
-						base_ = if c.selected and c.fault { "suite-trace-card active fault" }
-						else if c.selected { "suite-trace-card active" }
-						else if c.fault { "suite-trace-card fault" }
-						else { "suite-trace-card" }
-						if c.cycle { "${base_} lasso-cycle" } else { base_ }
-					})
-					phase_label = { fin: finding.lift().lift_row(), pos: position.lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
-						(i, r) = x.item
-						purpose = Decode.text(r, "trace_purpose")
-						rule = Decode.text(r, "rule_name")
-						if purpose == "crash_trace" and Decode.text(r, "state_after_json") == "\"<crashed>\"" {
-							if rule.is_empty() { "Crash" } else { "Crash: ${rule}" }
-						} else if x.fin and i == x.pos.last and !rule.is_empty() {
-							"Violated: ${rule}"
-						} else if i > 0 and purpose == "lasso_cycle" {
-							"Cycle"
-						} else if i > 0 and purpose == "lasso_stem" {
-							"Stem"
-						} else {
-							""
-						}
-					})
-					Html.div("suite-trace-step", [
-						Engine.when(index.map(|i| i > 0), || Html.span_s(transition.map(|event| "→ ${event} →"), [Engine.class("suite-trace-arrow")]), || Engine.text("")),
-						Engine.element("button", [
-							Engine.attr("type", "button"),
-							Engine.class_s(card_cls),
-							Engine.attr_s("aria-pressed", current.map(|selected| if selected { "true" } else { "false" })),
-							Engine.on_click(cursor.lift_row().update_by(index, |_, i| i)),
-						], [
-							Html.span_s(index.map(|i| if i == 0 { "Start" } else { "Step ${i.to_str()}" }), [Engine.class("suite-trace-step-name")]),
-							Html.span_s(entry.field(|(i, r)| {
-								if i == 0 {
-									"initial state"
-								} else {
-									n_ch = ModelView.changes(r).len()
-									if n_ch > 0 {
-										"${n_ch.to_str()} ${if n_ch == 1 { "field changed" } else { "fields changed" }}"
-									} else if Decode.text(r, "state_before_json") != Decode.text(r, "state_after_json") {
-										"state changed"
-									} else {
-										"no visible change"
-									}
-								}
-							}), [Engine.class("suite-trace-step-meta")]),
-							Engine.when(phase_label.map(|lbl| !lbl.is_empty()), || Html.span_s(phase_label, [Engine.class("suite-event-chip warn")]), || Engine.text("")),
-						]),
-					])
-				}),
-				Engine.when(
-					loop_target.map(|res| match res { Ok(_) => True, Err(_) => False }),
-					|| Engine.element("button", [
-						Engine.attr("type", "button"),
-						Engine.class("suite-lasso-loop"),
-						Engine.test_id("model-lasso-loop"),
-						Engine.on_click(cursor.set_value_by(loop_target, |_, res, _| match res { Ok(step) => step, Err(_) => 0 })),
-					], [
-						Engine.text_s(loop_target.map(|res| match res { Ok(step) => "↻ Loops back to Step ${step.to_str()}", Err(_) => "" })),
-					]),
-					|| Engine.text(""),
-				),
-			]),
-			Html.div("suite-split-equal suite-trace-evidence", [
-				ModelView.state_change(chosen),
-				Html.section("Possible events", "", [
-					Html.h3("Events available in this state", ""),
-					Html.div("suite-trace-state", [
-						ModelView.event_list("Enabled", chosen, "enabled_events_json", "enabled"),
-						ModelView.event_list("Disabled", chosen, "disabled_events_json", "disabled"),
-						ModelView.event_list("Rules triggered", chosen, "rules_triggered_json", "triggered"),
-					]),
-				]),
+				Html.pre_s(current.map(|r| ModelView.state_text(ModelView.summary(r, "state_after_json"))), [Engine.class("suite-source"), Engine.test_id("model-state")]),
+				ModelView.event_lists(current.map2(position, |r, pos| ModelView.possible(r, pos.index))),
+				Engine.when(position.map(|pos| pos.index > 0), || Engine.element("details", [Engine.class("suite-trace-before")], [
+					Engine.element("summary", [], [Engine.text("State before this step")]),
+					Html.pre_s(current.map(|r| ModelView.state_text(ModelView.summary(r, "state_before_json"))), [Engine.class("suite-source")]),
+				]), || Engine.text("")),
 			]),
 		])
 	}))
 
-	copy_replay_snippet : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
-	copy_replay_snippet = |rows| {
-		snippet = rows.map(|rs| {
-			rule = Decode.text(rs.first() ?? [], "rule_name")
-			events = rs.drop_first(1).map(|r| "\"${Decode.text(r, "event_name")}\"").drop_if(|e| e == "\"\"")
-			header = if rule.is_empty() { "# Model trace replay" } else { "# Replay trace for ${rule}" }
-			"${header}\nexpect {\n    events = [${Str.join_with(events, ", ")}]\n    replay_model_trace(events)\n}"
-		})
-		Engine.state({ box: Engine.outbox({}), notice: "" }, |copied| Html.div("suite-crumb", [
-			Html.button("Copy replay snippet", [Engine.class("small"), Engine.test_id("model-copy-replay")], copied.update_by(snippet.lift(), |s, text| { box: s.box.post(text), notice: "" })),
-			Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
-			Engine.on_post(copied.signal().map(|s| s.box), |text| [Clipboard.text(text)], copied.on_result(|s, _, res| {
-				{ ..s, notice: if res.is_ok() { "Copied!" } else { "Copy blocked." } }
-			})),
-		]))
+	state_text : Str -> Str
+	state_text = |text| if text == "<crashed>" { "No state: the step crashed" } else if ModelView.unknown_state(text) { "Not recorded" } else { text }
+
+	Possible : { title : Str, enabled : Str, disabled : Str }
+
+	## Recordings before 0.12 list the events of the state before the step.
+	## At the start the two are the same.
+	possible : Decode.Row, U64 -> ModelView.Possible
+	possible = |r, index| {
+		fresh = Decode.text(r, "enabled_state") == "after" or index == 0
+		none = |key, text| {
+			items = Decode.list_text(Decode.text(r, key))
+			if Decode.text(r, key).is_empty() { "Not recorded" } else if items.is_empty() { text } else { Str.join_with(items, ", ") }
+		}
+		{
+			title: if fresh { "Events that can happen next" } else { "Events that could happen before this step" },
+			enabled: none("enabled_events_json", "None"),
+			disabled: none("disabled_events_json", "None"),
+		}
 	}
+
+	expect ModelView.possible([("enabled_state", "after"), ("enabled_events_json", "[\"Leave\"]")], 4) == { title: "Events that can happen next", enabled: "Leave", disabled: "Not recorded" }
+	expect ModelView.possible([("enabled_events_json", "[]"), ("disabled_events_json", "[]")], 4) == { title: "Events that could happen before this step", enabled: "None", disabled: "None" }
+
+	event_lists : Signal(ctx, ModelView.Possible) -> Elem(ctx)
+	event_lists = |info| Html.div("model-events", [
+		Engine.element("h4", [Engine.test_id("model-events-title")], [Engine.text_s(info.map(|i| i.title))]),
+		Html.p_s(info.map(|i| i.enabled), [Engine.class("mono"), Engine.test_id("model-enabled")]),
+		Engine.when(info.map(|i| !["None", "Not recorded"].contains(i.disabled)), || Html.div("", [
+			Engine.element("h4", [], [Engine.text("Not possible there")]),
+			Html.p_s(info.map(|i| i.disabled), [Engine.class("mono muted"), Engine.test_id("model-disabled")]),
+		]), || Engine.text("")),
+	])
 
 	Change : { field : Str, before : Str, after : Str }
 
@@ -632,139 +348,142 @@ ModelView := [].{
 	summary : Decode.Row, Str -> Str
 	summary = |step, key| {
 		text = Decode.text(step, key)
-		decoded = Decode.object_text(text)
-		value = Decode.text(decoded, "summary")
-		if value.is_empty() { text } else { value }
+		value = Decode.text(Decode.object_text(text), "summary")
+		if !value.is_empty() { return value }
+		# A crash trace records its states as JSON strings.
+		(Decode.list_text("[${text}]").first()) ?? text
 	}
 
-	state_change : Signal(ctx, Decode.Row) -> Elem(ctx)
-	state_change = |step| Html.section("State after selected step", "", [
-		Html.h3("State after selected step", ""),
-		Html.div("suite-trace-state", [
-			Html.pre_s(step.map(|r| ModelView.summary(r, "state_after_json")), [Engine.class("suite-trace-code")]),
-			Engine.each(step.map(|s| Engine.Rows.distinct(ModelView.changes(s), |change| change.field)), |r| {
-				cl = r.field(|c| if c.before.is_empty() { "suite-added" } else if c.after.is_empty() { "suite-removed" } else { "suite-changed" })
-				Html.p_s(r.field(|c| {
-					before = if c.before.is_empty() { "—" } else { c.before }
-					after = if c.after.is_empty() { "—" } else { c.after }
-					"${c.field} · ${before} → ${after}"
-				}), [Engine.class_s(cl), Engine.attr("style", "font-weight:600"), Engine.test_id("model-field-change")])
-			}),
-		]),
-		Engine.element("details", [Engine.class("suite-trace-before")], [
-			Engine.element("summary", [], [Engine.text("State before this step")]),
-			Html.pre_s(step.map(|r| ModelView.summary(r, "state_before_json")), [Engine.class("suite-source")]),
-		]),
+	# ------------------------------------------------------------- details
+
+	search_detail : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	search_detail = |data, run| Html.div("suite-lenses", [
+		CheckPage.facts(data.map(ModelView.search_facts)),
+		Engine.when(data.map(|d| !Decode.rows(d, "frontier").is_empty()), || Chart.view("model-frontier", "States found at each distance from the start", data.map2(run, |d, r| DrawModel.frontier(Decode.rows(d, "frontier"), r)), |_| []), || Engine.text("")),
 	])
 
-	event_list : Str, Signal(ctx, Decode.Row), Str, Str -> Elem(ctx)
-	event_list = |label, step, key, tone| {
-		items = step.map(|r| Decode.list_text(Decode.text(r, key)))
-		Html.div("suite-trace-events", [
-			Engine.element("h4", [], [Engine.text(label)]),
-			Engine.when(
-				items.map(|xs| xs.is_empty()),
-				|| Html.p("None recorded", "muted"),
-				|| Html.div("suite-chip-row", [
-					Engine.each(items.map(|xs| Engine.Rows.distinct(xs, |ev| ev)), |ev| Html.span_s(ev.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
-				]),
-			),
-		])
+	search_facts : Decode.Slice -> List((Str, Str))
+	search_facts = |data| {
+		run = Decode.first(data, "run")
+		n = |key| match Decode.uint_opt(run, key) { Ok(v) => Fmt.grouped(v), Err(_) => "" }
+		deepest = match Decode.uint_opt(run, "max_depth_reached") { Ok(v) => Fmt.plural(v, "step", "steps"), Err(_) => "" }
+		allowed = match Decode.uint_opt(run, "depth_limit") { Ok(v) => Fmt.plural(v, "step", "steps"), Err(_) => "" }
+		stopped = Outcome.limit(Decode.text(run, "bounded_reason"))
+		[
+			("Method", match Decode.text(run, "mode") {
+				"bfs_search" => "Tries every event from every state"
+				"symbolic_inductive" | "symbolic_k_inductive" => "Solver proof over all states"
+				"symbolic_bmc" => "Solver check of the first steps"
+				_ => ""
+			}),
+			("Different states found", n("total_states")),
+			("Steps checked", n("total_steps")),
+			("Furthest from the start", if Decode.text(run, "mode").ends_with("inductive") { "" } else { deepest }),
+			("Step limit", allowed),
+			("Stopped by", stopped),
+			("Solver steps per proof", n("k_bound")),
+			("Event kinds in the proof", n("actions_checked")),
+			("How repeated states are found", match Decode.text(run, "dedup_mode") {
+				"Exact" => "By comparing whole states"
+				"Fingerprint128" => "By a 128-bit fingerprint"
+				"KeyOnly" | "Key-only" => "By the key the check supplies"
+				_ => ""
+			}),
+			("Rules are checked", match Decode.text(run, "verify_mode") {
+				"EveryStep" => "After every step"
+				"NewStates" => "In each new state"
+				_ => ""
+			}),
+			("Skipping equivalent event orders", match Decode.text(run, "por_mode") {
+				"active" => "On"
+				"auto_disabled" => "Turned off for this check"
+				"disabled" => "Off"
+				_ => ""
+			}),
+		].drop_if(|(_, value)| value.is_empty())
 	}
+
+	## The furthest step is what was reached, not the limit that was allowed:
+	## evidence/apps/model.sqlite target 5.
+	expect {
+		run = [("mode", "bfs_search"), ("bounded_reason", "max_states"), ("depth_limit", "100"), ("max_depth_reached", "10"), ("total_states", "60")]
+		facts = ModelView.search_facts([("run", [run])])
+		facts.contains(("Furthest from the start", "10 steps")) and facts.contains(("Step limit", "100 steps")) and facts.contains(("Stopped by", "its limit on states"))
+	}
+
+	states_detail : Signal(ctx, Decode.Slice) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	states_detail = |data| Engine.state("", |event| {
+		doc = data.lift()
+		edges = doc.map(|d| Decode.rows(d, "edges"))
+		names = edges.map(|rs| rs.fold([""], |seen, r| {
+			name = Decode.text(r, "event_name")
+			if seen.contains(name) { seen } else { seen.append(name) }
+		}))
+		picked = names.map2(event.signal(), |ns, name| if ns.contains(name) { name } else { "" })
+		Html.div("suite-lenses", [
+			Engine.when(edges.map(|rs| !rs.is_empty()), || Html.div("suite-lenses", [
+				Chart.view("model-graph", "How events move between states", edges.map(DrawStateGraph.graph), |_| []),
+				Html.div("toolbar", [
+					Html.span_s(Engine.const("Event"), [Engine.class("muted")]),
+					Html.select(Engine.const("Event"), picked, names.map(|xs| Engine.Rows.distinct(xs, |v| v)), { key: |v| v, label: |v| if v.is_empty() { "All events" } else { v } }, [], event.set_value(|s, choice| match choice { Chose(v) => v, NotOffered => s })),
+				]),
+				ReportTable.typed("Moves between states", [
+					ReportTable.code("From", |r| Decode.text(r, "from_label")),
+					ReportTable.code("Event", |r| Decode.text(r, "event_name")),
+					ReportTable.code("To", |r| Decode.text(r, "to_label")),
+					ReportTable.number("Times", |r| Fmt.grouped(Decode.uint(r, "transition_count"))),
+				], edges.map2(picked, |rs, name| rs.keep_if(|r| name.is_empty() or Decode.text(r, "event_name") == name)), "No move was recorded."),
+			]), || Engine.text("")),
+			ReportTable.typed("Events", [
+				ReportTable.code("Event", |r| Decode.text(r, "event_name")),
+				ReportTable.number("States where it was possible", |r| ModelView.figure(r, "times_enabled")),
+				ReportTable.number("Times taken", |r| ModelView.figure(r, "times_taken")),
+				ReportTable.number("Times it changed nothing", |r| ModelView.figure(r, "self_loops")),
+				ReportTable.words("Broke", |r| Str.join_with(Decode.list_text(Decode.text(r, "rules_violated_json")), ", ")),
+				ReportTable.words("Reached", |r| Str.join_with(Decode.list_text(Decode.text(r, "rules_reached_json")), ", ")),
+			], doc.map(|d| Decode.rows(d, "events")), "No event was recorded."),
+		])
+	})
+
+	figure : Decode.Row, Str -> Str
+	figure = |r, key| match Decode.uint_opt(r, key) { Ok(n) => Fmt.grouped(n), Err(_) => "" }
+
+	solver_detail : Signal(ctx, Decode.Slice) -> Elem(ctx)
+	solver_detail = |data| ReportTable.typed("Questions given to the solver", [
+		ReportTable.words("Question", |c| Decode.text(c, "name")),
+		ReportTable.result("Answer", Outcome.claim_words),
+		ReportTable.words("Proof checked independently", ModelView.certificate),
+		ReportTable.number("Clauses", |c| ModelView.figure(c, "clauses")),
+		ReportTable.number("Conflicts", |c| ModelView.figure(c, "conflicts")),
+		ReportTable.number("Conflict limit", |c| ModelView.figure(c, "conflict_budget")),
+		ReportTable.number("Time", |c| match Decode.number(c, "wall_ns") { Ok(ns) => Fmt.unit(ns, "ns"), Err(_) => "" }),
+	], data.map(|d| Decode.rows(d, "claims")), "No solver question was recorded.")
+
+	certificate : Decode.Row -> Str
+	certificate = |c| if Decode.text(c, "certified") == "1" { "Yes" } else if ["Proved", "None"].contains(Decode.text(c, "verdict")) { "No" } else { "No proof to check" }
 
 	companion : Signal(ctx, Decode.Slice) -> Elem(ctx)
-	companion = |data| Html.section("Paired fuzz target", "suite-panel", [
-		SliceUi.detail("Paired fuzz target", data.map(|d| Decode.first(d, "companion")), [ModelView.col("name", "Target"), ModelView.col("outside_rejects", "Outside rejects"), ModelView.col("trace_len_p50", "Median trace length"), ModelView.col("trace_len_max", "Longest trace")]),
-		ReportTable.named(
-			"Goals reached while fuzzing",
-			[ModelView.col("name", "Goal"), ModelView.col("reached_fmt", "Status"), ModelView.col("hit_inputs", "Inputs")],
-			data.map(|d| Decode.rows(d, "companion_goals").map(|r| r.append(("reached_fmt", if Decode.text(r, "reached") == "1" { "Reached" } else { "Never reached" })))),
-		),
-		ReportTable.named("Trace length distribution", [ModelView.col("minimum", "From"), ModelView.col("maximum", "Through"), ModelView.col("count", "Traces")], data.map(|d| Decode.rows(d, "companion_histogram"))),
+	companion = |data| Html.div("suite-lenses", [
+		CheckPage.facts(data.map(|d| {
+			c = Decode.first(d, "companion")
+			[
+				("Fuzz check", Decode.text(c, "name")),
+				("Typical path length", ModelView.figure(c, "trace_len_p50")),
+				("Longest path", ModelView.figure(c, "trace_len_max")),
+				("Inputs outside the model", ModelView.figure(c, "outside_rejects")),
+			].drop_if(|(_, value)| value.is_empty())
+		})),
+		ReportTable.typed("Goals while fuzzing", [
+			ReportTable.words("Goal", |r| Decode.text(r, "name")),
+			ReportTable.result("Result", |r| if Decode.text(r, "reached") == "1" { { text: "Reached", tone: Good } } else { { text: "Not reached by any passing input", tone: Caution } }),
+			ReportTable.number("Inputs", |r| ModelView.figure(r, "hit_inputs")),
+		], data.map(|d| Decode.rows(d, "companion_goals")), "No goal was recorded."),
+		ReportTable.typed("Path lengths", [
+			ReportTable.number("From", |r| ModelView.figure(r, "minimum")),
+			ReportTable.number("To", |r| ModelView.figure(r, "maximum")),
+			ReportTable.number("Paths", |r| ModelView.figure(r, "count")),
+		], data.map(|d| Decode.rows(d, "companion_histogram")), "No path length was recorded."),
 	])
-
-	graph : List(Decode.Row) -> Chart.Layout
-	graph = |edges| {
-		nodes = edges.fold([], |xs, edge| {
-			from = {
-				id: Decode.text(edge, "from_state_id"),
-				title: Decode.text(edge, "from_label"),
-				depth: Decode.uint(edge, "from_depth"),
-				is_init: Decode.text(edge, "from_is_init") == "1" or Decode.text(edge, "is_init") == "1" or Decode.uint(edge, "from_depth") == 0,
-				is_rest: Decode.text(edge, "from_is_at_rest") == "1",
-				is_stranded: Decode.text(edge, "from_is_stranded_scc") == "1",
-			}
-			to = {
-				id: Decode.text(edge, "to_state_id"),
-				title: Decode.text(edge, "to_label"),
-				depth: Decode.uint(edge, "to_depth"),
-				is_init: Decode.text(edge, "to_is_init") == "1" or Decode.uint(edge, "to_depth") == 0,
-				is_rest: Decode.text(edge, "to_is_at_rest") == "1" or Decode.text(edge, "is_at_rest") == "1",
-				is_stranded: Decode.text(edge, "to_is_stranded_scc") == "1" or Decode.text(edge, "is_stranded_scc") == "1",
-			}
-			w_from = if xs.any(|n| n.id == from.id) { xs } else { xs.append(from) }
-			if w_from.any(|n| n.id == to.id) { w_from } else { w_from.append(to) }
-		})
-		if nodes.is_empty() { return { svg: "<p class=\"muted\">No abstract state transitions were recorded.</p>", hits: [] } }
-		if nodes.len() > 40 { return { svg: "<p class=\"muted\">The transition graph has ${nodes.len().to_str()} states and is hidden to keep the diagram readable. Filter the transition table below or query model_abstract_edges in SQL.</p>", hits: [] } }
-		max_depth = nodes.fold(1.U64, |m, n| m.max(n.depth)).min(40)
-		svg_h = 280.U64
-		pos = |id| {
-			n = nodes.find_first(|node| node.id == id) ?? { id, title: id, depth: 0, is_init: False, is_rest: False, is_stranded: False }
-			layer = nodes.keep_if(|node| node.depth == n.depth)
-			index = layer.fold({ ordinal: 0.U64, seen: False }, |m, node| if m.seen { m } else if node.id == id { { ..m, seen: True } } else { { ..m, ordinal: m.ordinal + 1 } }).ordinal
-			{ x: 56 + n.depth.min(max_depth) * 488 // max_depth, y: 26 + (index + 1) * 228 // (layer.len() + 1) }
-		}
-		arcs = edges.map(|edge| {
-			from_id = Decode.text(edge, "from_state_id")
-			to_id = Decode.text(edge, "to_state_id")
-			a = pos(from_id)
-			b = pos(to_id)
-			event_name = Decode.text(edge, "event_name")
-			on_ce = Decode.text(edge, "on_counterexample") == "1"
-			stroke = if on_ce { "var(--bad)" } else { "var(--muted)" }
-			sw = if on_ce { "2" } else { "1.2" }
-			marker_end = if on_ce { "url(#model-arr-ce)" } else { "url(#model-arr)" }
-			(shape, mx, my) = if from_id == to_id {
-				lx = a.x.to_f64()
-				ly = a.y.to_f64()
-				("<path d=\"M ${Draw.px(lx - 10)} ${Draw.px(ly - 11)} C ${Draw.px(lx - 18)} ${Draw.px(ly - 34)} ${Draw.px(lx + 18)} ${Draw.px(ly - 34)} ${Draw.px(lx + 10)} ${Draw.px(ly - 11)}\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"${sw}\" marker-end=\"${marker_end}\"/>", a.x, a.y.max(24) - 24)
-			} else if a.x >= b.x {
-				cx = (a.x + b.x) // 2
-				cy = ((a.y + b.y) // 2 + 28).min(266)
-				("<path d=\"M ${a.x.to_str()} ${a.y.to_str()} Q ${cx.to_str()} ${cy.to_str()} ${b.x.to_str()} ${b.y.to_str()}\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"${sw}\" stroke-dasharray=\"4 2\" marker-end=\"${marker_end}\"/>", cx, (a.y + b.y + cy * 2) // 4)
-			} else {
-				("<line x1=\"${a.x.to_str()}\" y1=\"${a.y.to_str()}\" x2=\"${b.x.to_str()}\" y2=\"${b.y.to_str()}\" stroke=\"${stroke}\" stroke-width=\"${sw}\" marker-end=\"${marker_end}\"/>", (a.x + b.x) // 2, (a.y + b.y) // 2)
-			}
-			{
-				shape,
-				hit: {
-					x: mx * 10000 // 600, y: my * 10000 // svg_h, half_x: 240, half_y: 260, id: event_name,
-					label: "${Decode.text(edge, "from_label")} → ${Decode.text(edge, "to_label")} via ${event_name} (${Decode.text(edge, "transition_count")}×)",
-				},
-			}
-		})
-		node_elems = nodes.map(|n| {
-			p = pos(n.id)
-			lbl = Fmt.clip(n.title, 12)
-			w = (lbl.to_utf8().len() * 6 + 14).max(34).min(88)
-			rx = p.x.to_f64() - w.to_f64() / 2
-			ry = p.y.to_f64() - 11
-			(fill, stroke) = if n.is_stranded {
-				("var(--warn-bg)", "var(--warnc)")
-			} else if n.is_rest {
-				("var(--ok-bg)", "var(--ok)")
-			} else if n.is_init {
-				("var(--info-bg)", "var(--c0)")
-			} else {
-				("var(--panel)", "var(--line)")
-			}
-			"<g><rect x=\"${Draw.px(rx)}\" y=\"${Draw.px(ry)}\" width=\"${w.to_str()}\" height=\"22\" rx=\"6\" fill=\"${fill}\" stroke=\"${stroke}\" stroke-width=\"1.4\"/><text x=\"${p.x.to_str()}\" y=\"${(p.y + 4).to_str()}\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--ink)\">${Fmt.xml(lbl)}</text><title>${Fmt.xml(n.title)}</title></g>"
-		})
-		defs = "<defs><marker id=\"model-arr\" viewBox=\"0 0 10 10\" refX=\"18\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"var(--muted)\"/></marker><marker id=\"model-arr-ce\" viewBox=\"0 0 10 10\" refX=\"18\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"var(--bad)\"/></marker></defs>"
-		{
-			svg: "<svg class=\"suite-svg\" viewBox=\"0 0 600 ${svg_h.to_str()}\" role=\"img\" aria-label=\"State-transition graph\">${defs}${Str.join_with(arcs.map(|a| a.shape), "")}${Str.join_with(node_elems, "")}</svg>",
-			hits: arcs.map(|a| a.hit),
-		}
-	}
 }

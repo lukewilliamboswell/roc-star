@@ -644,6 +644,11 @@ const AxisGrowth = struct {
     fit: ?stats.Growth = null,
     /// Why there is no fit.
     reason: []const u8 = "",
+    /// Whether the declared `max_growth` was judged here, and exceeded.
+    judged: bool = false,
+    over: bool = false,
+    /// Why it was not judged.
+    unjudged: []const u8 = "",
 };
 
 const CeilingVerdict = struct {
@@ -670,7 +675,7 @@ const Attribution = struct {
     profiled: bool = false,
 
     /// Below this share findings name no functions.
-    pub const withhold_below = 0.8;
+    pub const withhold_below = model.stacks_needed;
     /// Below this share findings say their shares are a lower bound.
     pub const caveat_below = 0.98;
 
@@ -1429,10 +1434,11 @@ fn isAnalysed(kind: symbols.Kind) bool {
 }
 
 /// Harness frames: the platform glue every sample passes through.
-fn isHarness(name: []const u8, module: []const u8) bool {
-    const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target" };
-    for (glue) |m| if (std.mem.eql(u8, module, m)) return true;
-    return std.mem.eql(u8, module, "main") and symbols.isPlatformMain(name);
+fn isHarness(f: model.FrameKey) bool {
+    const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target", "main" };
+    if (f.kind != .platform) return false;
+    for (glue) |m| if (std.mem.eql(u8, f.module, m)) return true;
+    return false;
 }
 
 fn mergeWeights(arena: std.mem.Allocator, table: *model.Table, raw: *const capture.RawStacks, keys: []const u32, weights: []const u64) ![]const [2]u64 {
@@ -1477,7 +1483,7 @@ fn symbolize(arena: std.mem.Allocator, table: *model.Table, raw: *const capture.
             var cow = false;
             for (frames) |frame| {
                 const info = table.frames()[frame];
-                if (info.kind == .roc and !isHarness(info.name, info.module)) blame = frame;
+                if (info.kind == .roc) blame = frame;
                 cow = cow or isUniquenessCopy(info.name);
             }
             try sites.append(arena, .{ .frame = blame, .stack = stack, .allocs = v[0], .requested_bytes = v[1], .moved_bytes = v[2], .peak_live_bytes = v[3], .short_lived_allocs = v[4], .is_cow_copy = cow });
@@ -1688,7 +1694,7 @@ fn functionShares(arena: std.mem.Allocator, table: *model.Table, w: *Workload, p
             seen.clearRetainingCapacity();
             for (all_stacks[@intCast(wt[0])]) |fid| {
                 const f = frames[fid];
-                if (!isAnalysed(f.kind) or f.instrumentation or isHarness(f.name, f.module)) continue;
+                if (!isAnalysed(f.kind) or f.instrumentation or isHarness(f)) continue;
                 const e = try index.getOrPut(arena, .{ .name = f.name, .module = f.module });
                 if (!e.found_existing) {
                     e.value_ptr.* = rows.items.len;
@@ -1960,7 +1966,7 @@ fn callPath(arena: std.mem.Allocator, table: *const model.Table, weights: []cons
         const f = frames[fid];
         // Closures have no name of their own (`Module:LINE#hash`,
         // `<roc-generated>#hash`): the path names the functions around them.
-        if (!(f.kind == .roc or f.kind == .builtin) or f.instrumentation or isHarness(f.name, f.module) or std.mem.indexOfScalar(u8, f.name, '#') != null) continue;
+        if (!(f.kind == .roc or f.kind == .builtin) or f.instrumentation or isHarness(f) or std.mem.indexOfScalar(u8, f.name, '#') != null) continue;
         const name = if (std.mem.startsWith(u8, f.name, "Builtin.")) f.name["Builtin.".len..] else f.name;
         if (path.items.len > 0 and std.mem.eql(u8, path.items[path.items.len - 1], name)) continue;
         if (std.mem.eql(u8, f.name, r.name) and std.mem.eql(u8, f.module, r.module)) continue;
@@ -2272,7 +2278,7 @@ fn allocSites(arena: std.mem.Allocator, table: *const model.Table, c: *const Cas
         var fallback: ?model.FrameKey = null;
         for (st[0..end]) |fid| {
             const f = frames[fid];
-            if (f.instrumentation or isHarness(f.name, f.module) or f.line == 0) continue;
+            if (f.instrumentation or isHarness(f) or f.line == 0) continue;
             if (f.kind == .roc) site = f;
             if (f.kind == .builtin and !isUniquenessCopy(f.name)) fallback = f;
         }
@@ -3046,10 +3052,15 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
                 try j.write(a.at);
                 try j.objectField("metric");
                 try j.write(headlineName());
-                if (a.fit) |f| try writeGrowth(&j, f) else {
+                if (a.fit) |f| try writeGrowth(&j, f);
+                if (a.fit == null or a.unjudged.len > 0) {
                     try j.objectField("reason");
-                    try j.write(a.reason);
+                    try j.write(if (a.unjudged.len > 0) a.unjudged else a.reason);
                 }
+                try j.objectField("judged");
+                try j.write(a.judged);
+                try j.objectField("over");
+                try j.write(a.over);
                 try j.endObject();
             }
             try j.endArray();
@@ -3122,7 +3133,7 @@ fn writeFolded(arena: std.mem.Allocator, table: *const model.Table, path: []cons
         // them out, keeping at least the innermost frame.
         var skip: usize = 0;
         while (skip + 1 < full.len and frames[full[skip]].kind != .roc and frames[full[skip]].kind != .builtin) skip += 1;
-        while (skip + 1 < full.len and isHarness(frames[full[skip]].name, frames[full[skip]].module)) skip += 1;
+        while (skip + 1 < full.len and isHarness(frames[full[skip]])) skip += 1;
         const st = full[skip..];
         for (st, 0..) |fid, i| {
             if (i > 0) try buf.append(arena, ';');
@@ -3844,8 +3855,8 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         if (std.mem.indexOf(u8, missing.items, x.row.module) != null) continue;
         missing.print(arena, "{s}{s}", .{ if (missing.items.len == 0) "" else ", ", x.row.module }) catch {};
     };
-    for (model.mismatched.keys(), model.mismatched.values()) |module, path| {
-        doc.p("- no excerpts from {s}: {s}\n", .{ module, path });
+    for (model.mismatched.keys(), model.mismatched.values()) |module, refusal| {
+        doc.p("- no excerpts from {s}: {s}: {s}\n", .{ module, refusal.path, refusal.reason });
         limits += 1;
     }
     if (missing.items.len > 0) {
@@ -4406,22 +4417,27 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
     const c = w.plan.max_growth orelse return;
     var unjudged: std.ArrayList(u8) = .empty;
     var tighter: ?Shape = null;
-    for (w.axes.items) |a| {
+    for (w.axes.items) |*a| {
         const g = a.fit orelse {
-            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.reason });
+            a.unjudged = a.reason;
+            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         };
         if (g.step_to > 0 or g.low == .irregular) {
-            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, try shapeWords(arena, g) });
+            a.unjudged = try shapeWords(arena, g);
+            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         }
         // The spread of the headline runs settles no shape.
         if (std.mem.eql(u8, a.name, w.axis)) if (headlineRow(w)) |row| if (row.unsettled()) {
-            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, growthLine(arena, row) });
+            a.unjudged = growthLine(arena, row);
+            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         };
         w.ceiling.judged = true;
+        a.judged = true;
         if (overCeiling(g, c)) {
+            a.over = true;
             if (!w.ceiling.over) {
                 w.ceiling.over = true;
                 w.ceiling.axis = a.name;

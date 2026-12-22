@@ -1,467 +1,549 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Chart
+import ChartFrame
 import Decode
-import Fmt
 import DrawFlame
+import Fmt
+import CheckPage
+import ProbeView
 import ReportTable
 import SliceUi
-import SourceView
+import SourcePane
 import WitnessView
-import ProbeView
 
+## One profile: what each saved input cost, which code the cost was in, and
+## the source of that code.
 ProfileView := [].{
 	col = ReportTable.column
+	tabs = ["Inputs", "Stacks & source"]
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token_, probe, input, source, focus| Engine.state(
-		ProfileView.blank_brush,
-		|brush| {
-			document = data.lift()
-			token = token_.lift()
-			items = document.map(|d| Decode.rows(d, "inputs"))
-			visible = items.map2(
-				brush.signal(),
-				|rows, selected| match selected.filter {
-					All => rows
-					Brushed(ids) => rows.keep_if(|r| ids.contains(Decode.text(r, "input_id")))
-				},
-			)
-			selection = SliceUi.selected(visible, "input_id", input)
-			probe_inputs = { chosen: selection, visible, filter: brush.signal().map(|s| s.filter) }.Engine.Signal.map(
-				|r| {
-					rows = if r.filter == All {
-						[r.chosen]
-					} else {
-						r.visible
-					}
-					rows.map(|row| Decode.uint(row, "witness_id")).keep_if(|id| id > 0)
-				},
-			)
-			target = document.map(|d| Decode.uint(Decode.first(d, "target"), "target_id"))
-			sources = document.map(|d| Decode.rows(d, "sources"))
-			snapshot = SliceUi.selected(sources, "source_id", source).map(|r| Decode.text(r, "source_id"))
-			functions = document.map(ProfileView.app_functions)
-			focused = functions.map2(focus.signal(), |rows, name| rows.find_first(|r| !name.is_empty() and Decode.text(r, "name") == name) ?? [])
-			location = sources.map2(
-				focused,
-				|rows, r| {
-					module_ = Decode.text(r, "module")
-					match rows.find_first(|s| !module_.is_empty() and Decode.text(s, "module") == module_) {
-						Ok(src) => { id: Decode.text(src, "source_id"), line: Decode.uint(r, "line") }
-						Err(_) => { id: "", line: 0 }
-					}
-				},
-			)
-			tabs = ["Inputs", "Stacks & source"]
-			shown = brush.signal().map(|state| state.lens)
+	view = |data, token_, probe, input, source, focus, tab| {
+		everything : List(Str)
+		everything = []
+		Engine.state(
+			everything,
+			|chosen| {
+				document = data.lift()
+				token = token_.lift()
+				items = document.map(|d| Decode.rows(d, "inputs"))
+				visible = items.map2(chosen.signal(), ProfileView.kept)
+				selection = SliceUi.selected(visible, "input_id", input)
+				probe_inputs = { selection, visible, all: chosen.signal().map(|ids| ids.is_empty()) }.Engine.Signal.map(
+					|r| (
+						if r.all {
+							[r.selection]
+						} else {
+							r.visible
+						}
+					).map(|row| Decode.uint(row, "witness_id")).keep_if(|id| id > 0),
+				)
+				target = document.map(|d| Decode.first(d, "target"))
+				functions = document.map(ProfileView.app_functions)
+				CheckPage.body({
+					data: document,
+					token,
+					tab,
+					row: target,
+					evidence_title: Engine.const("Where the time and memory went"),
+					evidence: [
+						Engine.state(
+							"Inputs",
+							|lens| {
+								shown = lens.signal()
+								Html.div(
+									"suite-lenses",
+									[
+										Html.div(
+											"tabs",
+											ProfileView.tabs.map(
+												|label| Html.button(
+													label,
+													[
+														Engine.class_s(
+															shown.map(
+																|now| if now == label {
+																	"tab active"
+																} else {
+																	"tab"
+																},
+															),
+														),
+														Engine.attr_s(
+															"aria-pressed",
+															shown.map(
+																|now| if now == label {
+																	"true"
+																} else {
+																	"false"
+																},
+															),
+														),
+													],
+													lens.update(|_| label),
+												),
+											),
+										),
+										Engine.switch(
+											shown,
+											ProfileView.tabs,
+											|pane| if pane == "Inputs" {
+												ProfileView.inputs({ token: token.lift(), items: items.lift(), visible: visible.lift(), selection: selection.lift(), chosen: chosen.lift(), input })
+											} else {
+												ProfileView.stacks(document.lift(), token.lift(), source.state(), focus)
+											},
+										),
+									],
+								)
+							},
+						),
+					],
+					subjects: Engine.const([]),
+					next: [ProbeView.profile(token, target.map(|r| Decode.uint(r, "target_id")), probe_inputs, probe.lift())],
+					details: [
+						{ id: "inputs", label: "Saved inputs table", hidden: items.map(|rs| rs.is_empty()), body: || ProfileView.input_table(items) },
+						{ id: "coverage", label: "Function coverage", hidden: functions.map(|rs| rs.is_empty()), body: || ReportTable.named("Function coverage", [ProfileView.col("name", "Function"), ProfileView.col("module", "Module"), ProfileView.col("line", "Line"), ProfileView.col("edges_hit", "Branches run"), ProfileView.col("edges_total", "Branches")], functions) },
+					],
+				})
+			},
+		)
+	}
+
+	# ------------------------------------------------------------- the inputs
+
+	Inputs(ctx, st) : {
+		token : Signal(ctx, Str),
+		items : Signal(ctx, List(Decode.Row)),
+		visible : Signal(ctx, List(Decode.Row)),
+		selection : Signal(ctx, Decode.Row),
+		chosen : Engine.State(ctx, List(Str)),
+		input : Engine.Cell(st, Str),
+	}
+
+	inputs : ProfileView.Inputs(ctx, st) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	inputs = |p| Html.div(
+		"bench-split-main",
+		[
+			ProfileView.cost_plot(p),
 			Html.div(
-				"suite-discipline",
+				"suite-panel suite-profile-selected",
 				[
-					Html.div(
-						"bench-lens-bar",
+					Engine.element(
+						"h2",
+						[],
 						[
-							Html.div(
-								"tabs",
-								tabs.map(
-									|label| Html.button(
-										label,
-										[
-											Engine.class_s(
-												shown.map(
-													|now| if now == label {
-														"tab active"
-													} else {
-														"tab"
-													},
-												),
-											),
-											Engine.attr_s(
-												"aria-pressed",
-												shown.map(
-													|now| if now == label {
-														"true"
-													} else {
-														"false"
-													},
-												),
-											),
-										],
-										brush.update(|state| { ..state, lens: label }),
-									),
+							Engine.text_s(
+								p.selection.map(
+									|r| if r.is_empty() {
+										"No input was recorded"
+									} else {
+										"Selected input: ${ProfileView.input_name(r)}"
+									},
 								),
 							),
 						],
 					),
-					Engine.switch(
-						shown,
-						tabs,
-						|pane| if pane == "Inputs" {
+					Html.p_s(p.selection.map(ProfileView.input_summary), [Engine.class("bench-section-note")]),
+					WitnessView.preview(p.token, p.selection.map(|r| Decode.text(r, "witness_id"))),
+					Engine.when(p.visible.map(|rs| rs.len() > 1), || SliceUi.pick(p.visible.map(|rs| rs.map(|r| r.append(("choice", ProfileView.input_name(r))))), "input_id", "choice", "Saved input", p.input), || Engine.text("")),
+				],
+			),
+		],
+	)
+
+	cost_plot : ProfileView.Inputs(ctx, st) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	cost_plot = |p| Engine.state(
+		{ scale: "Per byte", metric: "ns_median" },
+		|look| {
+			items = p.items.lift()
+			chosen = p.chosen.lift()
+			offered = items.map(ProfileView.available_metrics)
+			metric = offered.map2(
+				look.signal(),
+				|ms, s| if ms.contains(s.metric) {
+					s.metric
+				} else {
+					ms.first() ?? "ns_median"
+				},
+			)
+			frame = { items, scale: look.signal().map(|s| s.scale), metric, id: p.selection.lift().map(|r| Decode.text(r, "input_id")) }.Engine.Signal.map(|v| ProfileView.scatter(v.items, v.scale, v.metric, v.id))
+			Html.section(
+				"Input cost",
+				"suite-panel suite-input-cost",
+				[
+					Html.div(
+						"bench-section-head",
+						[
+							Engine.element("h2", [], [Engine.text_s(items.map(|rs| "Cost of ${Fmt.plural(rs.len(), "saved input", "saved inputs")}"))]),
 							Html.div(
-								"suite-lenses",
+								"toolbar",
 								[
-									Html.div(
-										"bench-split-main",
-										[
-											Engine.state(
-												{ scale: "Per byte", metric: "ns_median" },
-												|metric_lens| {
-													avail = items.lift().map(ProfileView.available_metrics)
-													active_metric = avail.map2(metric_lens.signal(), |ms, s| if ms.contains(s.metric) { s.metric } else { ms.first() ?? "ns_median" })
-													selected_id = selection.lift().map(|r| Decode.text(r, "input_id"))
-													geometry = { items: items.lift(), scale: metric_lens.signal().map(|s| s.scale), metric: active_metric, sel: selected_id }.Engine.Signal.map(|v| ProfileView.scatter(v.items, v.scale, v.metric, v.sel))
-													Html.section(
-														"Input cost",
-														"suite-panel suite-profile-plot",
-														[
-															Html.h2_s(items.lift().map(|rs| "Cost of each saved input (${rs.len().to_str()} ${if rs.len() == 1 { "input" } else { "inputs" }})"), []),
-															Html.p("Select a point to inspect it. Drag across the plot to brush and re-profile a subset of inputs.", "bench-section-note"),
-															Html.div(
-																"toolbar",
-																[
-																	Html.div(
-																		"bench-segment",
-																		["Per byte", "Log–log", "Linear"].map(
-																			|name| Html.button(
-																				name,
-																				[
-																					Engine.class_s(
-																						metric_lens.signal().map(
-																							|st| if st.scale == name {
-																								"active"
-																							} else {
-																								""
-																							},
-																						),
-																					),
-																				],
-																				metric_lens.update(|st| { ..st, scale: name }),
-																			),
-																		),
-																	),
-																	Engine.when(
-																		avail.map(|ms| ms.len() > 1),
-																		|| Html.select(
-																			Engine.const("Profile metric"),
-																			active_metric,
-																			avail.map(|xs| Engine.Rows.distinct(xs, |k| k)),
-																			{ key: |k| k, label: ProfileView.metric_label },
-																			[],
-																			metric_lens.set_value(|st, ev| match ev { Chose(k) => { ..st, metric: k }, NotOffered => st }),
-																		),
-																		|| Engine.text(""),
-																	),
-																],
-															),
-															ProfileView.input_chart(geometry, brush.lift(), input),
-															Html.div("suite-plot-legend", [
-																Html.p("Accepted corpus", "plot-key shape-square accepted"),
-																Html.p("Example", "plot-key shape-circle typical"),
-																Html.p("Worst-case witness", "plot-key shape-cross worst"),
-																Html.p("Rejected corpus", "plot-key shape-triangle budget"),
-															]),
-														],
-													)
+									Engine.when(
+										offered.map(|ms| ms.len() > 1),
+										|| Html.select(
+											Engine.const("Profile metric"),
+											metric,
+											offered.map(|xs| Engine.Rows.distinct(xs, |k| k)),
+											{ key: |k| k, label: Fmt.metric_label },
+											[],
+											look.set_value(
+												|st, ev| match ev {
+													Chose(k) => { ..st, metric: k }
+													NotOffered => st
 												},
 											),
-											Html.div(
-												"suite-panel suite-profile-selected",
+										),
+										|| Engine.text(""),
+									),
+									Html.div(
+										"bench-segment",
+										["Per byte", "Log–log", "Linear"].map(
+											|name| Html.button(
+												name,
 												[
-													Html.h2_s(selection.map(|r| {
-														name = Decode.text(r, "name")
-														if name.is_empty() { "Selected input" } else { "Selected input · ${name}" }
-													}), []),
-													Html.p_s(selection.map(ProfileView.input_summary), [Engine.class("bench-section-note")]),
-													WitnessView.preview(token, selection.map(|r| Decode.text(r, "witness_id"))),
-													Engine.when(brush.signal().map(|r| r.filter != All), || Html.button("Clear input selection", [], brush.update(|_| ProfileView.blank_brush)), || Engine.text("")),
-													Engine.when(visible.map(|rs| rs.len() > 1), || SliceUi.pick(visible, "input_id", "name", "Saved input", input), || Engine.text("")),
-												],
-											),
-										],
-									),
-
-									Engine.element("details", [Engine.class("suite-lens-details")], [
-										Engine.element("summary", [], [Engine.text("Saved inputs table")]),
-										ReportTable.named(
-											"Saved inputs",
-											[
-												ProfileView.col("name", "Input"),
-												ProfileView.col("origin_fmt", "Origin"),
-												ProfileView.col("bytes_fmt", "Size"),
-												ProfileView.col("ns_fmt", "Median time"),
-												ProfileView.col("insns_fmt", "Instructions"),
-												ProfileView.col("alloc_fmt", "Allocated"),
-											],
-											visible.map(|rs| rs.map(|r| {
-												fmt_b = |k| match Decode.number(r, k) { Ok(n) => Fmt.unit(n, "bytes"), Err(_) => "—" }
-												ns = match Decode.number(r, "ns_median") { Ok(n) => Fmt.unit(n, "ns"), Err(_) => "—" }
-												insns = match Decode.number(r, "insns_median") { Ok(n) => Fmt.compact(n), Err(_) => "—" }
-												r.concat([
-													("origin_fmt", ProfileView.source_label(Decode.text(r, "source_kind"))),
-													("bytes_fmt", fmt_b("byte_len")),
-													("ns_fmt", ns),
-													("insns_fmt", insns),
-													("alloc_fmt", fmt_b("alloc_bytes")),
-												])
-											})),
-										),
-									]),
-								],
-							)
-						} else {
-							Html.div(
-								"suite-lenses",
-								[
-									Engine.when(
-										document.map(|d| !Decode.rows(d, "weights").is_empty()),
-										|| Engine.state(
-											"",
-											|series| {
-												series_options = document.lift().map(ProfileView.series_keys)
-												displayed = series_options.map2(
-													series.signal(),
-													|keys, key| {
-														if keys.contains(key) {
-															key
-														} else if keys.contains("cpu_uninstrumented") {
-															"cpu_uninstrumented"
-														} else if keys.contains("cpu") {
-															"cpu"
-														} else {
-															keys.first() ?? ""
-														}
-													},
-												)
-												Html.section(
-													"Profile stacks",
-													"suite-panel",
-													[
-														Html.div(
-															"toolbar",
-															[
-																Html.select(
-																	Engine.const("Profile series"),
-																	displayed,
-																	series_options.map(|xs| Engine.Rows.distinct(xs, |s| s)),
-																	{ key: |s| s, label: Fmt.metric_label },
-																	[],
-																	series.set_value(
-																		|held, change| match change {
-																			Chose(value) => value
-																			NotOffered => held
-																		},
-																	),
-																),
-															],
+													Engine.class_s(
+														look.signal().map(
+															|st| if st.scale == name {
+																"active"
+															} else {
+																""
+															},
 														),
-														DrawFlame.graph(document.lift(), displayed, focus),
-													],
-												)
-											},
-										),
-										|| Engine.text(""),
-									),
-									Engine.when(
-										functions.map(|rs| !rs.is_empty()),
-										|| Html.div(
-											"suite-panel",
-											[
-												SliceUi.pick(functions, "name", "name", "Highlight function", focus),
-												ReportTable.named("Function coverage", [ProfileView.col("name", "Function"), ProfileView.col("module", "Module"), ProfileView.col("line", "Line"), ProfileView.col("edges_hit", "Edges hit"), ProfileView.col("edges_total", "Total edges")], functions),
-											],
-										),
-										|| Engine.text(""),
-									),
-									Engine.when(
-										sources.map(|rs| !rs.is_empty()),
-										|| Html.div(
-											"suite-panel",
-											[
-												SliceUi.pick(sources, "source_id", "path", "Source file", source),
-												Engine.watch_changes(
-													location,
-													|_| [Engine.again({})],
-													Engine.react(
-														|loc, _| if loc.id.is_empty() {
-															[]
-														} else {
-															[source.set(loc.id)]
-														},
 													),
-												),
-												SourceView.view(
-													token,
-													snapshot,
-													document.map(|d| Decode.rows(d, "lines")),
-													location.map2(
-														snapshot,
-														|loc, id| if loc.id == id {
-															loc.line
-														} else {
-															0
-														},
+													Engine.attr_s(
+														"aria-pressed",
+														look.signal().map(
+															|st| if st.scale == name {
+																"true"
+															} else {
+																"false"
+															},
+														),
 													),
-												),
-											],
+												],
+												look.update(|st| { ..st, scale: name }),
+											),
 										),
-										|| Engine.text(""),
 									),
 								],
-							)
-						},
+							),
+						],
 					),
-					ProbeView.profile(token, target, probe_inputs, probe.lift()),
+					ChartFrame.brushed("profile-inputs", "Input cost by size", frame, chosen, |id| [p.input.set(id)]),
+					Html.p("Select a point to see its input. Drag across several to profile only those again.", "bench-section-note"),
+					Engine.when(
+						chosen.signal().map(|ids| !ids.is_empty()),
+						|| Html.div(
+							"toolbar",
+							[
+								Html.span_s(chosen.signal().map(|ids| "${Fmt.plural(ids.len(), "input", "inputs")} chosen"), [Engine.class("muted")]),
+								Html.button("Choose all inputs", [], chosen.update(|_| [])),
+							],
+						),
+						|| Engine.text(""),
+					),
 				],
 			)
 		},
 	)
 
+	kept : List(Decode.Row), List(Str) -> List(Decode.Row)
+	kept = |rows, ids| if ids.is_empty() {
+		rows
+	} else {
+		rows.keep_if(|r| ids.contains(Decode.text(r, "input_id")))
+	}
+
+	## A corpus file's name is a hash in a directory that no longer exists;
+	## its first digits identify it. A second measurement says so.
+	input_name : Decode.Row -> Str
+	input_name = |row| {
+		name = Decode.text(row, "name")
+		file = name.replace_each("\\", "/").split_on("/").last() ?? name
+		is_hash = file.count_utf8_bytes() >= 32 and file.to_utf8().all(|b| (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f'))
+		short = if is_hash {
+			"corpus ${Str.from_utf8_lossy(file.to_utf8().take_first(8))}"
+		} else if name.replace_each("\\", "/").contains("/worst-witnesses/") {
+			# A costly input that a fuzz check saved, under a temporary folder.
+			"worst case ${file.drop_suffix(".bin")}"
+		} else {
+			name
+		}
+		seq = Decode.uint(row, "probe_seq")
+		if seq > 0 {
+			"${short} · repeat ${seq.to_str()}"
+		} else {
+			short
+		}
+	}
+
+	## A figure that was not recorded is left out.
 	input_summary : Decode.Row -> Str
 	input_summary = |row| {
-		unit = |key, format| Decode.number(row, key).map_ok(|value| Fmt.unit(value, format)) ?? ""
-		bytes = unit("byte_len", "bytes")
+		unit = |key, kind, words| Decode.number(row, key).map_ok(|value| "${words}${Fmt.unit(value, kind)}") ?? ""
 		instructions = Decode.number(row, "insns_median").map_ok(|value| "${Fmt.compact(value)} instructions") ?? ""
-		time = unit("ns_median", "ns")
-		spread = unit("ns_iqr", "ns")
-		Str.join_with([
-			bytes, instructions,
-			if time.is_empty() { "" } else { "median ${time}" },
-			if spread.is_empty() { "" } else { "middle 50% spread ${spread}" },
-		].drop_if(Str.is_empty), " · ")
+		Str.join_with([unit("byte_len", "bytes", ""), unit("ns_median", "ns", "median "), unit("ns_iqr", "ns", "middle half within "), instructions, unit("alloc_bytes", "bytes", "allocated ")].drop_if(Str.is_empty), " · ")
 	}
 
-	Position : { x : U64, y : U64 }
-	Brush : { drag : [Idle, Dragging(ProfileView.Position, ProfileView.Position)], filter : [All, Brushed(Set(Str))], hover : Str, lens : Str }
-
-	blank_brush : ProfileView.Brush
-	blank_brush = { drag: Idle, filter: All, hover: "", lens: "Inputs" }
-
-	position : Engine.Pointer -> Try(ProfileView.Position, [Outside])
-	position = |pointer| match pointer.at {
-		In({ x, y, .. }) => Ok({ x: x.to_u64(), y: y.to_u64() })
-		Outside => Err(Outside)
-	}
-
-	between : U64, U64, U64 -> Bool
-	between = |n, a, b| n >= a.min(b) and n <= a.max(b)
-
-	box_style : ProfileView.Brush -> Str
-	box_style = |gesture| match gesture.drag {
-		Idle => "display:none"
-		Dragging(a, b) => {
-			percent = |n| Fmt.fixed(n.to_f64() / 100, 2)
-			"left:${percent(a.x.min(b.x))}%;top:${percent(a.y.min(b.y))}%;width:${percent(a.x.max(b.x) - a.x.min(b.x))}%;height:${percent(a.y.max(b.y) - a.y.min(b.y))}%"
-		}
-	}
-
-	input_chart : Signal(ctx, Chart.Layout), Engine.State(ctx, ProfileView.Brush), Engine.Cell(st, Str) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	input_chart = |geometry, brush, active| Engine.derive(geometry, |layout| {
-		state = brush.lift()
-		held = state.signal()
-		Html.div("suite-chart", [
-			Html.h3("Input cost by size", ""),
-			Html.div_attrs([
-				Engine.class("suite-brush-zone"),
-				Html.zone("profile-inputs"),
-				Html.on_pointer_down_capture(state.set_value(|b, pointer| match ProfileView.position(pointer) { Ok(at) => { ..b, drag: Dragging(at, at) }, Err(_) => b })),
-				Html.on_pointer_move_paced(state.set_value_by(layout, |b, geometry_, pointer| {
-					hover = (Chart.at(geometry_, pointer).map_ok(|hit| hit.label)) ?? ""
-					next = match (b.drag, ProfileView.position(pointer)) {
-						(Dragging(start, _), Ok(at)) => Dragging(start, at)
-						_ => b.drag
-					}
-					{ ..b, hover, drag: next }
-				})),
-				Html.on_pointer_up(
-					Engine.handle_by(layout.map2(held, |g, b| (g, b)), |(g, b), pointer| match (b.drag, ProfileView.position(pointer)) {
-						(Dragging(a, _), Ok(end)) => if !ProfileView.was_drag(a, end) {
-							match Chart.at(g, pointer) { Ok(hit) => [active.set(hit.id)], Err(_) => [] }
-						} else {
-							[]
-						}
-						_ => []
-					}).also(state.set_value_by(layout, ProfileView.released)),
-				),
-				Html.on_pointer_cancel(state.update(|b| { ..b, drag: Idle, hover: "" })),
-				Engine.on("pointerleave", state.update(|b| { ..b, hover: "" })),
-			], [
-				Html.unsafe_html("div", [], layout.map(|l| l.svg)),
-				Html.div_attrs([Engine.class("suite-brush-region"), Engine.attr_s("style", held.map(ProfileView.box_style))], []),
-			]),
-			Html.p_s(held.map(|b| b.hover), [Engine.class("suite-tooltip muted")]),
-		])
-	})
-
-	was_drag : ProfileView.Position, ProfileView.Position -> Bool
-	was_drag = |a, b| (a.x.max(b.x) - a.x.min(b.x)) > 250 or (a.y.max(b.y) - a.y.min(b.y)) > 250
-
-	released : ProfileView.Brush, Chart.Layout, Engine.Pointer -> ProfileView.Brush
-	released = |brush, layout, pointer| match (brush.drag, ProfileView.position(pointer)) {
-		(Dragging(a, _), Ok(end)) => if ProfileView.was_drag(a, end) {
-			ids = layout.hits.fold(Set.empty(), |xs, hit| if ProfileView.between(hit.x, a.x, end.x) and ProfileView.between(hit.y, a.y, end.y) { xs.insert(hit.id) } else { xs })
-			{ ..brush, drag: Idle, filter: Brushed(ids) }
-		} else {
-			{ ..brush, drag: Idle, filter: All }
-		}
-		_ => { ..brush, drag: Idle }
-	}
-
-	series_keys : Decode.Slice -> List(Str)
-	series_keys = |data| Decode.rows(data, "weights").fold([], |xs, r| {
-		key = Decode.text(r, "series")
-		if xs.contains(key) { xs } else { xs.append(key) }
-	})
-
-	app_functions : Decode.Slice -> List(Decode.Row)
-	app_functions = |data| {
-		frames = Dict.from_list(Decode.rows(data, "frames").map(|r| (Decode.text(r, "frame_id"), r)))
-		Decode.rows(data, "functions").fold([], |rs, r| {
-			f = frames.get(Decode.text(r, "frame_id")) ?? []
-			# Limit missing-coverage lists to the reader's app code.
-			if Decode.text(f, "kind") == "roc" { rs.append(r.concat(f)) } else { rs }
-		})
-	}
+	input_table : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	input_table = |items| ReportTable.named(
+		"Saved inputs",
+		[
+			ProfileView.col("short", "Input"),
+			ProfileView.col("origin_fmt", "Origin"),
+			ProfileView.col("bytes_fmt", "Size"),
+			ProfileView.col("ns_fmt", "Median time"),
+			ProfileView.col("insns_fmt", "Instructions"),
+			ProfileView.col("alloc_fmt", "Allocated"),
+		],
+		items.map(
+			|rs| rs.map(
+				|r| {
+					value = |k, unit| Decode.number(r, k).map_ok(|n| Fmt.unit(n, unit)) ?? "—"
+					r.concat([
+						("short", ProfileView.input_name(r)),
+						("origin_fmt", ProfileView.origin(r).label),
+						("bytes_fmt", value("byte_len", "bytes")),
+						("ns_fmt", value("ns_median", "ns")),
+						("insns_fmt", Decode.number(r, "insns_median").map_ok(Fmt.compact) ?? "—"),
+						("alloc_fmt", value("alloc_bytes", "bytes")),
+					])
+				},
+			),
+		),
+	)
 
 	available_metrics : List(Decode.Row) -> List(Str)
-	available_metrics = |items| ["ns_median", "insns_median", "alloc_bytes", "peak_live_bytes"].keep_if(|k| items.any(|r| Decode.number(r, k) != Err(Missing)))
+	available_metrics = |items| ["ns_median", "insns_median", "alloc_bytes", "peak_live_bytes"].keep_if(|k| items.any(|r| Decode.number(r, k).is_ok()))
 
-	metric_label : Str -> Str
-	metric_label = Fmt.metric_label
-
-	source_label : Str -> Str
-	source_label = |kind| match kind {
-		"example" => "Example"
-		"worst_witness" => "Worst-case witness"
-		"corpus_rejected" => "Rejected corpus"
-		"corpus_accepted" | "corpus" => "Accepted corpus"
-		_ => kind.replace_each("_", " ")
+	## Where an input came from, and the series that draws it.
+	origin : Decode.Row -> { label : Str, series : U64 }
+	origin = |row| match Decode.text(row, "source_kind") {
+		"example" => { label: "Example", series: 0 }
+		"worst_witness" => { label: "Worst case found", series: 4 }
+		"corpus_rejected" => { label: "Rejected corpus input", series: 3 }
+		"corpus_accepted" | "corpus" => { label: "Corpus input", series: 1 }
+		other => {
+			label: if other.is_empty() {
+				"Origin not recorded"
+			} else {
+				other.replace_each("_", " ")
+			},
+			series: 6,
+		}
 	}
 
 	scatter : List(Decode.Row), Str, Str, Str -> Chart.Layout
 	scatter = |items, mode, metric, selected_id| {
-		scale = match mode { "Per byte" => NormalizedPerX, "Log–log" => Log10, _ => Linear }
-		points = items.fold([], |xs, r| {
-			series = match Decode.text(r, "source_kind") { "example" => 0, "worst_witness" => 4, "corpus_rejected" => 3, _ => 1 }
-			match (Decode.number(r, "byte_len"), Decode.number(r, metric)) {
-				(Ok(bx), Ok(by)) => {
-					name = Decode.text(r, "name")
-					origin = ProfileView.source_label(Decode.text(r, "source_kind"))
-					val_str = if metric == "ns_median" { Fmt.unit(by, "ns") } else if metric.ends_with("bytes") { Fmt.unit(by, "bytes") } else { Fmt.compact(by) }
-					per_byte = if bx > 0 { " · ${Fmt.compact(by / bx)} / byte" } else { "" }
-					xs.append({
-						x: bx,
-						y: by,
-						id: Decode.text(r, "input_id"),
-						label: "${name} (${origin}) · ${Fmt.unit(bx, "bytes")} · ${val_str}${per_byte}",
-						series,
-					})
+		scale = match mode {
+			"Per byte" => NormalizedPerX
+			"Log–log" => Log10
+			_ => Linear
+		}
+		series_of = |r| if Decode.uint(r, "probe_seq") > 0 {
+			{ label: "Repeated measurement", series: 2 }
+		} else {
+			ProfileView.origin(r)
+		}
+		# An example is often a corpus input too, so examples are drawn on top.
+		(others, examples) = (items.keep_if(|r| Decode.text(r, "source_kind") != "example"), items.keep_if(|r| Decode.text(r, "source_kind") == "example"))
+		drawn = others.concat(examples).keep_if(|r| Decode.number(r, "byte_len").is_ok() and Decode.number(r, metric).is_ok())
+		points = drawn.map(
+			|r| {
+				size = Decode.number(r, "byte_len") ?? 0
+				cost = Decode.number(r, metric) ?? 0
+				per_byte = if size > 0 {
+					" · ${Fmt.metric_value(cost / size, metric)} per byte"
+				} else {
+					""
 				}
-				_ => xs
+				{
+					x: size,
+					y: cost,
+					id: Decode.text(r, "input_id"),
+					label: "${ProfileView.input_name(r)} (${ProfileView.origin(r).label}) · ${Fmt.unit(size, "bytes")} · ${Fmt.metric_value(cost, metric)}${per_byte}",
+					series: series_of(r).series,
+				}
+			},
+		)
+		y_label = if scale == NormalizedPerX {
+			"${Fmt.metric_label(metric)} / byte"
+		} else {
+			Fmt.metric_label(metric)
+		}
+		keys = drawn.map(series_of).fold(
+			[],
+			|out, s| if out.any(|k| k.label == s.label) {
+				out
+			} else {
+				out.append(Chart.key(s.label, s.series))
+			},
+		)
+		frame = Chart.layout_ext("profile-inputs", "Input size (bytes)", y_label, scale, Dots, points, selected_id, Err(NoCeiling))
+		if frame.marks.is_empty() {
+			frame
+		} else {
+			{ ..frame, keys }
+		}
+	}
+
+	# --------------------------------------------------- the stacks and source
+
+	stacks : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	stacks = |document, token, source, focus| {
+		keys = document.map(ProfileView.series_keys)
+		frames = document.map(|d| Decode.rows(d, "frames").keep_if(|r| Decode.text(r, "kind") == "roc"))
+		choices = frames.map(DrawFlame.choices)
+		current = { frames, choices, focus: focus.signal() }.Engine.Signal.map(|v| DrawFlame.choice_id(v.frames, v.choices, v.focus))
+		Html.div(
+			"suite-lenses",
+			[
+				Engine.when(
+					keys.map(|ks| ks.is_empty()),
+					|| Html.p("No stacks were recorded for this profile, so its cost cannot be split by function.", "muted"),
+					|| Engine.state(
+						"",
+						|series| {
+							offered = keys.lift()
+							displayed = offered.map2(series.signal(), ProfileView.series_shown)
+							Html.section(
+								"Profile stacks",
+								"suite-panel",
+								[
+									Html.div(
+										"bench-section-head",
+										[
+											Html.h2("Which calls the cost was in", ""),
+											Html.select(
+												Engine.const("Profile series"),
+												displayed,
+												offered.map(|xs| Engine.Rows.distinct(xs, |s| s)),
+												{ key: |s| s, label: Fmt.metric_label },
+												[],
+												series.set_value(
+													|held, change| match change {
+														Chose(value) => value
+														NotOffered => held
+													},
+												),
+											),
+										],
+									),
+									DrawFlame.bench_graph(document.lift(), displayed, focus),
+								],
+							)
+						},
+					),
+				),
+				Engine.when(
+					document.map(|d| Decode.rows(d, "sources").is_empty()),
+					|| Html.p("No source was recorded for this profile.", "muted"),
+					|| Html.div(
+						"suite-panel",
+						[
+							Html.h2("What each line cost", ""),
+							SliceUi.pick_with(choices, "frame_id", "choice", "Function", current, focus),
+							SourcePane.browse({
+								uid: "profile-source",
+								token,
+								data: document,
+								stacks: document.map(|d| { cpu: { doc: d, name: ProfileView.cpu_series(d) }, bytes: { doc: d, name: "alloc_bytes" }, lead: Cpu }),
+								focus: focus.signal(),
+								picked: source,
+							}),
+						],
+					),
+				),
+			],
+		)
+	}
+
+	series_keys : Decode.Slice -> List(Str)
+	series_keys = |data| Decode.rows(data, "weights").fold(
+		[],
+		|xs, r| {
+			key = Decode.text(r, "series")
+			if xs.contains(key) {
+				xs
+			} else {
+				xs.append(key)
 			}
-		})
-		y_lbl = if scale == NormalizedPerX { "${ProfileView.metric_label(metric)} / byte" } else { ProfileView.metric_label(metric) }
-		Chart.layout_ext("profile-inputs", "Input size (bytes)", y_lbl, scale, Dots, points, selected_id, Err(NoCeiling))
+		},
+	)
+
+	## Samples from the run without coverage counters show the real cost, so
+	## they come first.
+	series_shown : List(Str), Str -> Str
+	series_shown = |keys, wanted| [wanted, "cpu_uninstrumented", "cpu"].find_first(|k| !k.is_empty() and keys.contains(k)) ?? (keys.first() ?? "")
+
+	cpu_series : Decode.Slice -> Str
+	cpu_series = |data| if ProfileView.series_keys(data).contains("cpu_uninstrumented") {
+		"cpu_uninstrumented"
+	} else {
+		"cpu"
+	}
+
+	## Coverage of the reader's own code.
+	app_functions : Decode.Slice -> List(Decode.Row)
+	app_functions = |data| {
+		frames = Dict.from_list(Decode.rows(data, "frames").map(|r| (Decode.text(r, "frame_id"), r)))
+		Decode.rows(data, "functions").fold(
+			[],
+			|rs, r| {
+				f = frames.get(Decode.text(r, "frame_id")) ?? []
+				if Decode.text(f, "kind") == "roc" {
+					rs.append(r.concat(f))
+				} else {
+					rs
+				}
+			},
+		)
+	}
+
+	# ----------------------------------------------------------- the overview
+
+	## What the overview says about one profile, from the recording's own
+	## summary, or empty when there is none.
+	overview_line : Decode.Slice, Str -> Str
+	overview_line = |suite, target_id| match Decode.rows(suite, "profile_summary").find_first(|r| Decode.text(r, "target_id") == target_id) {
+		Err(_) => ""
+		Ok(r) => {
+			count = Fmt.plural(Decode.uint(r, "inputs"), "input", "inputs")
+			match (Decode.number(r, "ns_min"), Decode.number(r, "ns_max")) {
+				(Ok(lo), Ok(hi)) => if lo == hi {
+					"${count}, ${Fmt.unit(lo, "ns")}"
+				} else {
+					"${count}, ${Fmt.unit(lo, "ns")} to ${Fmt.unit(hi, "ns")}"
+				}
+				_ => count
+			}
+		}
 	}
 }
+
+## The overview counts what was recorded, not the points it was sent.
+expect {
+	suite = [("profile_points", [[("target_id", "4")]]), ("profile_summary", [[("target_id", "4"), ("inputs", "4096"), ("ns_min", "120"), ("ns_max", "9800")]])]
+	ProfileView.overview_line(suite, "4") == "${Fmt.plural(4096, "input", "inputs")}, ${Fmt.unit(120, "ns")} to ${Fmt.unit(9800, "ns")}" and ProfileView.overview_line(suite, "5").is_empty()
+}
+
+expect ProfileView.input_name([("name", "roc-star-suite-5ec92a/corpus-00b1\\3111fa64bbd842693f0627f536f0d9bcfe443c27")]) == "corpus 3111fa64"
+expect ProfileView.input_name([("name", "example/every goal"), ("probe_seq", "1")]) == "example/every goal · repeat 1"
+
+## A repeated measurement has its own symbol, and the legend lists only what
+## is drawn.
+expect {
+	row = |id, kind, seq| [("input_id", id), ("name", id), ("source_kind", kind), ("probe_seq", seq), ("byte_len", "8"), ("ns_median", "90")]
+	frame = ProfileView.scatter([row("1", "example", "0"), row("2", "example", "1")], "Linear", "ns_median", "")
+	frame.keys.map(|k| k.label) == ["Example", "Repeated measurement"] and frame.keys.map(|k| k.symbol) == [Dot, Diamond]
+}
+
+expect ProfileView.series_shown(["cpu", "cpu_uninstrumented"], "") == "cpu_uninstrumented"
+expect ProfileView.series_shown(["alloc_bytes"], "cpu") == "alloc_bytes"
+
+expect ProfileView.input_name([("name", "roc-star-suite-bd49cd/4\\worst-witnesses\\12.bin")]) == "worst case 12"
