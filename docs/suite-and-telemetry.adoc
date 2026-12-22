@@ -48,7 +48,7 @@ roc build --fuzz formats.roc --output=formats
 
 When a sub-system combines proofs, models, properties, traces, and workloads
 under one name, `Star.spec_suite` packages them from a single
-`SpecBundleConfig` record (see `examples/midpoint.roc`):
+`SpecBundleConfig` record:
 
 [source,roc]
 ----
@@ -199,11 +199,8 @@ Keep the compiler version and build mode consistent whenever you compare
 allocation baselines or benchmark numbers. Single-target executables need no
 `--target` selector.
 
-Runnable suite examples: `examples/multipleTargets/main.roc` groups
-collection and text fuzz properties from separate modules;
-`examples/numberFormats.roc` groups signed and unsigned decimal round trips;
-and `examples/bench/jsonBench.roc` pairs a fuzz property with `Bench.workload`
-and `Bench.scenario` targets.
+For a runnable suite, `examples/invoiceSuite/` checks one module with a proof, a
+fuzz property and a `Bench.workload`.
 
 Each property in a suite keeps its own declared examples, corpus encoding,
 allocation baseline, and report identity. `--target=NAME` propagates across
