@@ -2,7 +2,9 @@ app [target] { star: platform "../../../platform/main.roc" }
 
 # One workload keeps its limit. The others grow too fast for theirs, one of
 # them on too few sizes to judge a time. `down` calls itself, so its stacks are
-# as deep as its input is large.
+# as deep as its input is large. `instant` is shorter than a tick of the
+# Windows clock. Nothing says that the last two have integers for cases, so Roc
+# makes them Dec.
 
 import star.Bench
 import star.Star
@@ -34,6 +36,27 @@ target = Star.suite([
 		cases: [500, 1000, 2000, 4000],
 		setup: |n| n,
 		run: |n| down(n),
+	}),
+	Bench.workload({
+		name: "instant",
+		cases: [256.U64, 1024, 4096, 16384, 65536],
+		setup: |n| List.repeat(1.U8, n),
+		run: |xs| xs.len(),
+		max_growth: Constant,
+	}),
+	Bench.workload({
+		name: "sizes without a type",
+		cases: [4096, 1024, 16384, 65536, 32768],
+		setup: |n| numbers(n.to_u64_wrap()),
+		run: |xs| total(xs),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "fractions",
+		cases: [1.5, 10.5, 9.5],
+		setup: |n| n,
+		run: |n| n * n,
+		max_growth: Constant,
 	}),
 ])
 
