@@ -400,7 +400,7 @@ var unknown_option: ?[]const u8 = null;
 /// Set when the user, or the system, asks this command to stop. The child that
 /// runs gets the same request, and no other child is started.
 var stop_asked = false;
-const interrupted_exit = 130;
+pub const interrupted_exit = 130;
 const interrupted_reason = "it was interrupted, so what was left was not checked";
 /// How long a child that is asked to stop may take before it is ended.
 const interrupt_grace_ms = 2000;

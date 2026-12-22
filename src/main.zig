@@ -2014,10 +2014,7 @@ fn refuseUnknownCommand(argc: c_int, argv: [*][*:0]u8) void {
     if (argc < 2) return;
     const command = std.mem.span(argv[1]);
     if (std.mem.startsWith(u8, command, "-") or std.mem.startsWith(u8, command, "__")) return;
-    for ([_][]const u8{
-        "run",      "check",         "accept",  "explore", "examples", "show",  "replay", "validate", "measure", "retain",
-        "minimize", "reduce-corpus", "profile", "cost",    "bench",    "suite", "report", "serve",    "raw",     "help",
-    }) |known| if (std.mem.eql(u8, command, known)) return;
+    for (commands.target_commands) |one| if (std.mem.eql(u8, command, one)) return;
     writeErr("roc-star: unknown command ");
     writeErr(command);
     writeErr("; TARGET --help lists the commands\n");
