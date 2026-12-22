@@ -27,7 +27,9 @@ SuiteApp := [].{
 	## the scroll position go. `Stay` leaves the focus where it is. `Back` names
 	## the element to focus, or nothing for the start of the view; the browser
 	## scrolls. `ToRow` is a link to a list: it scrolls to that element too.
-	Move : [ToContent, Stay, Back(Str), ToRow(Str)]
+	## `ToCell` is Back to a table that scrolls in its own box, which the browser
+	## leaves at the top.
+	Move : [ToContent, Stay, Back(Str), ToRow(Str), ToCell(Str)]
 
 	Cells(st) : {
 		location : Engine.Cell(st, Route.Location),
@@ -244,8 +246,8 @@ SuiteApp := [].{
 	## Where the focus goes when the reader comes back from the check `from` to
 	## a list: the link of that check, or the count of the matches when a
 	## filter or a change of the run took it out.
-	return_to : Decode.Slice, SuiteView.Panel, Route.Location, Route.Location -> Str
-	return_to = |run, panel, from, to| {
+	return_to : Decode.Slice, SuiteView.Panel, SqlView.State, Route.Location, Route.Location -> Str
+	return_to = |run, panel, sql, from, to| {
 		id = Decode.text(SuiteApp.current_target(run, from), "target_id")
 		rows = Decode.rows(run, "targets")
 		if id.is_empty() {
@@ -263,6 +265,7 @@ SuiteApp := [].{
 			} else {
 				SuiteView.row_ref(id)
 			}
+			Sql => SqlView.return_ref(sql)
 			_ => ""
 		}
 	}
@@ -271,10 +274,10 @@ SuiteApp := [].{
 		rows = [("7", "count"), ("8", "other")].map(|(id, name)| [("target_id", id), ("kind", "solve"), ("name", name)])
 		run = [("targets", rows)]
 		(check, list) = (Route.parse("#/solve/7?token=k"), Route.parse("#/suite?token=k"))
-		back = |query| SuiteApp.return_to(run, { ..SuiteView.initial, query }, check, list)
+		back = |query| SuiteApp.return_to(run, { ..SuiteView.initial, query }, SqlView.initial, check, list)
 		back("") == SuiteView.row_ref("7") and back("count") == SuiteView.row_ref("7") and back("other") == SuiteView.count_ref
-			and SuiteApp.return_to(run, SuiteView.initial, list, list).is_empty()
-			and SuiteApp.return_to(run, SuiteView.initial, check, Route.parse("#/solve/8?token=k")).is_empty()
+			and SuiteApp.return_to(run, SuiteView.initial, SqlView.initial, list, list).is_empty()
+			and SuiteApp.return_to(run, SuiteView.initial, SqlView.initial, check, Route.parse("#/solve/8?token=k")).is_empty()
 	}
 
 	view : SuiteApp.Cells(st), Str -> Elem(ctx)
@@ -321,14 +324,20 @@ SuiteApp := [].{
 					Engine.const({}),
 					|_| [Engine.popstate({})],
 					Engine.react_by(
-						{ now: location, link: cells.followed.signal(), run, panel: cells.panel.signal() }.Engine.Signal.map(|v| v),
+						{ now: location, link: cells.followed.signal(), run, panel: cells.panel.signal(), sql: cells.sql.signal() }.Engine.Signal.map(|v| v),
 						|seen, _, response| match response.map_ok(Route.parse) {
 							Ok(to) => if to == seen.now {
 								[]
 							} else if Route.parse(seen.link.to) == to {
 								SuiteApp.go(cells, to, seen.link.how).append(cells.followed.set({ to: "", how: Back("") }))
 							} else {
-								SuiteApp.go(cells, to, Back(SuiteApp.return_to(seen.run, seen.panel, seen.now, to)))
+								name = SuiteApp.return_to(seen.run, seen.panel, seen.sql, seen.now, to)
+								how = if to.page == Sql and !name.is_empty() {
+									ToCell(name)
+								} else {
+									Back(name)
+								}
+								SuiteApp.go(cells, to, how)
 							}
 							Err(_) => []
 						},
@@ -392,6 +401,7 @@ SuiteApp := [].{
 							ToContent => [Engine.command(FocusInPlace("suite-main")), top]
 							Stay => [top]
 							ToRow(name) => [Engine.command(FocusInPlace(name)), Engine.command(Engine.scroll_into_view(name, { block: Center, behavior: Instant }))]
+							ToCell(name) => [Engine.command(FocusInPlace(name)), Engine.command(Engine.scroll_into_view(name, { block: Nearest, behavior: Instant }))]
 							# The browser puts the scroll position back.
 							Back(name) => [
 								Engine.command(
@@ -875,12 +885,12 @@ SuiteApp := [].{
 									Engine.attr_s("href", token.map(|key| Route.link(Suite, key))),
 									Engine.on_click(
 										Engine.handle_by(
-											{ run, now: location, panel: cells.panel.signal() }.Engine.Signal.map(|v| v),
+											{ run, now: location, panel: cells.panel.signal(), sql: cells.sql.signal() }.Engine.Signal.map(|v| v),
 											|seen, click| match SuiteApp.destination(click) {
 												# Its address is always the same.
 												Ok(href) => {
 													to = Route.parse(href)
-													row = SuiteApp.return_to(seen.run, seen.panel, seen.now, to)
+													row = SuiteApp.return_to(seen.run, seen.panel, seen.sql, seen.now, to)
 													how = if row.is_empty() {
 														ToContent
 													} else {

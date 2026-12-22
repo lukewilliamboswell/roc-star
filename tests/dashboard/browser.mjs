@@ -501,8 +501,9 @@ try {
   await read.check_focus(server, targets);
   console.log(`Read the charts of ${await read.check_chart_keys(server, targets)} kinds of check with the keyboard, and jumped to ${await read.check_line_jumps(server, targets)} source lines.`);
   await read.check_stopped_run({ executable: resolve(executable), output: resolve(output), serve });
-  const queries = sql_page({ page, until, settle, fail, at: tools.at });
-  console.log(`Ran ${await queries.check_saved_queries(server)} saved queries.`);
+  const queries = sql_page({ page, until, settle, fail, at: tools.at, look, wide: views[0] });
+  console.log(`Ran ${await queries.check_saved_queries(server)} saved queries, and came back to ${await queries.check_way_back(server)} links in their results.`);
+  await queries.check_phone(server);
   await look(views[0]);
   if (process.env.ONLY === "motion") throw "stop";
   where = "suite";
