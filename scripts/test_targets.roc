@@ -356,7 +356,7 @@ run_step! = |stage, settings, roc, item, work|
 			run_quiet!(settings.verbose, executable, ["replay", Path.to_os_str(seed)], expected_code(item))
 		}
 		Measure => measure_step!(roc, item, work)
-		Quality => quality_step!(item, work, expected_for(settings.outcomes, item.name))
+		Quality => quality_step!(roc, item, work, expected_for(settings.outcomes, item.name))
 		Fuzz => fuzz_step!(settings, item, work)
 	}
 
@@ -726,7 +726,7 @@ measure_step! = |roc, item, work| {
 }
 
 ## The real executable checks and accepts its source-authored inventory.
-quality_step! = |item, work, stated| {
+quality_step! = |roc, item, work, stated| {
 	# Without an entry, the declared examples must pass.
 	wanted = match stated {
 		Ok(entry) => entry.check
@@ -790,6 +790,9 @@ quality_step! = |item, work, stated| {
 		if explored.status != Exited(0) or !log.contains("Loaded 1 modules") {
 			return Err(StepFailed("a target without goals registered more than its own coverage\n${tail(explored)}"))
 		}
+	}
+	if item.name == "coverageGuided" {
+		coverage_feedback!(roc, item, work, directory)?
 	}
 	if item.name == "starCounters" {
 		cleared = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?
@@ -964,10 +967,35 @@ ratchet! = |executable, directory, outcome| {
 	Ok({})
 }
 
+## Coverage feedback finds the planted bug from an empty corpus within a fixed
+## number of attempts, where random inputs would not. Without feedback, which a
+## build without `--fuzz` never has, a campaign that finds nothing is
+## inconclusive.
+coverage_feedback! = |roc, item, work, directory| {
+	executable = Script.command(Path.to_os_str(executable_path(work, item)))
+	guided = executable.output!(["explore", "guided-corpus", "--runs=4000000", "--seed=1", "--report-dir=guided"], directory)?
+	report : { exploration : { coverage_counters : U64, finding_kind : Str } }
+	report = Json.parse(Path.read_utf8!(Path.join(directory, "guided/report.json"))?)?
+	input = Path.read_bytes!(Path.join(directory, "guided/original-input.bin"))?
+	if guided.status != Exited(1) or report.exploration.finding_kind != "roc_crash" or report.exploration.coverage_counters == 0 or input.take_first(4) != Str.to_utf8("ROC!") {
+		return Err(StepFailed("exploration did not find the planted bug in 4000000 attempts\n${tail(guided)}"))
+	}
+	plain = Path.join(directory, "plain")
+	run_quiet!(Bool.False, roc, ["build", Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(plain)}")], 0)?
+	blind = Script.command(Path.to_os_str(plain)).output!(["explore", "blind-corpus", "--runs=1000", "--report-dir=blind"], directory)?
+	blind_report : { outcome : Str, exploration : { attempted : U64, coverage_counters : U64 } }
+	blind_report = Json.parse(Path.read_utf8!(Path.join(directory, "blind/report.json"))?)?
+	if blind.status != Exited(1) or blind_report.outcome != "inconclusive" or blind_report.exploration.attempted == 0 or blind_report.exploration.coverage_counters != 0 {
+		return Err(StepFailed("a campaign without coverage feedback was not inconclusive\n${tail(blind)}"))
+	}
+	Ok({})
+}
+
 ## Exploration reaches every goal and keeps the first input to reach each:
 ## the witness replays to its goal, retains as a saved example, and a reduced
 ## corpus still reaches every goal. The goals are one more coverage module, of
-## one counter each.
+## one counter each; libFuzzer prints its address after `[`, as `0x...` or, on
+## Windows, as bare digits.
 goal_witnesses! = |executable, directory, names| {
 	explored = executable.output!(["explore", "goal-corpus", "--runs=200", "--report-dir=explored"], directory)?
 	if explored.status != Exited(0) {
@@ -979,7 +1007,7 @@ goal_witnesses! = |executable, directory, names| {
 	if report.format != "roc-star-quality/2" or report.goals.status != "reached" or report.goals.inventory.map(|goal| goal.name) != names {
 		return Err(StepFailed("exploration reported the wrong goals"))
 	}
-	if !log.contains("Loaded 2 modules") or !log.contains(", ${names.len().to_str()} [0x") {
+	if !log.contains("Loaded 2 modules") or !log.contains(", ${names.len().to_str()} [") {
 		return Err(StepFailed("the goals were not one coverage module of their own"))
 	}
 	var $index = 0.U64

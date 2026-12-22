@@ -326,6 +326,15 @@
       "skip_fuzz": false
     },
     {
+      "name": "coverageGuided",
+      "path": "tests/targets/fixtures/coverageGuided.roc",
+      "seed_hex": "524f4321",
+      "libfuzzer_seed": 2264,
+      "expected_failure": true,
+      "skip_seed": false,
+      "skip_fuzz": false
+    },
+    {
       "name": "fuzzDecodeValidation",
       "path": "tests/targets/fixtures/fuzzDecodeValidation.roc",
       "seed_hex": "0102030405060708",
