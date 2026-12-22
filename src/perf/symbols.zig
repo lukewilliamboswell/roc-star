@@ -998,7 +998,15 @@ fn kindOfOrigin(origin: origins.Origin) Kind {
     return switch (origin) {
         .app => .roc,
         .platform => .platform,
+        .unknown => .unknown,
     };
+}
+
+/// A frame of code whose file is one of two of the same name names neither,
+/// nor a line in it.
+fn placed(name: []const u8, module: []const u8, line: u32, kind: Kind, inlined: bool) Frame {
+    if (kind == .unknown) return .{ .name = name, .module = "", .line = 0, .kind = kind, .inlined = inlined };
+    return .{ .name = name, .module = module, .line = line, .kind = kind, .inlined = inlined };
 }
 
 /// The kind a module's name settles by itself.
@@ -1135,9 +1143,12 @@ const DwarfIndex = struct {
         var at = n;
         while (at != none) : (at = d.nodes[at].parent) {
             const f = d.nodes[at].func;
-            if (!std.mem.eql(u8, d.funcs[f].module, module)) continue;
-            around = d.origin.ofFunction(f);
-            if (at == n) return kindOfOrigin(around.?);
+            if (std.mem.eql(u8, d.funcs[f].module, module)) {
+                around = d.origin.ofFunction(f);
+                break;
+            }
+            if (origins.Origins.isBuiltin(d.funcs[f].module, d.funcs[f].display)) continue;
+            if (d.funcs[f].module.len == 0) around = d.origin.ofName(module, d.funcs[f].display, line);
             break;
         }
         return kindOfOrigin(d.origin.ofCode(module, line, around));
@@ -1187,14 +1198,14 @@ const DwarfIndex = struct {
         var i: usize = 0;
         if (n == none) {
             // Roc CU code outside any subprogram DIE.
-            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = d.kindAt(loc_module, loc_line, none), .inlined = false };
+            out[0] = placed("<roc code>", loc_module, loc_line, d.kindAt(loc_module, loc_line, none), false);
             return 1;
         }
         while (n != none and i < max_frames_per_pc) : (i += 1) {
             const node = d.nodes[n];
             const f = d.funcs[node.func];
             const module = if (loc_module.len != 0) loc_module else f.module;
-            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = d.kindAt(module, loc_line, n), .inlined = node.inlined };
+            out[i] = placed(f.display, module, loc_line, d.kindAt(module, loc_line, n), node.inlined);
             loc_module = node.call_module;
             loc_line = node.call_line;
             n = node.parent;
@@ -1800,11 +1811,16 @@ const Builder = struct {
             const parent = nodes[n.parent].func;
             if (parent != n.func) functions[n.func].parent = parent;
         };
-        const placed: DwarfIndex = .{ .seg_start = seg_start, .seg_node = seg_node };
+        const located: DwarfIndex = .{ .seg_start = seg_start, .seg_node = seg_node };
         var lines: std.ArrayList(origins.Row) = .empty;
+        for (nodes) |n| {
+            if (n.parent == none or !n.inlined) continue;
+            const caller = nodes[n.parent].func;
+            if (n.call_line != 0 and std.mem.eql(u8, funcs[caller].module, n.call_module)) try lines.append(a, .{ .function = caller, .line = n.call_line });
+        }
         for (rows) |row| {
             if (row.end_sequence or row.line == 0) continue;
-            const n = placed.nodeAt(row.addr);
+            const n = located.nodeAt(row.addr);
             if (n == none) continue;
             const f = nodes[n].func;
             if (std.mem.eql(u8, funcs[f].module, row.module)) try lines.append(a, .{ .function = f, .line = row.line });
@@ -1977,7 +1993,19 @@ const Builder = struct {
             try functions.append(a, .{ .name = f.display, .module = f.module, .decl_line = f.decl_line, .low_pc = @intCast(fn_lo[i]), .high_pc = @intCast(fn_hi[i]) });
         }
         const origin = try findOrigins(a, funcs.items, nodes, b.rows.items, seg_start.items, seg_node.items);
-        for (functions.items, function_index.items) |*f, index| f.kind = compilerModule(f.module) orelse kindOfOrigin(origin.ofFunction(index));
+        // The name of a closure is a file and a line in it. Of two files with
+        // that name, say that it is not known which is meant.
+        for (funcs.items, 0..) |*f, index| if (compilerModule(f.module) == null and origin.ofFunction(@intCast(index)) == .unknown) {
+            f.display = try std.fmt.allocPrint(a, "{s} (of the app or of the platform)", .{f.display});
+        };
+        for (functions.items, function_index.items) |*f, index| {
+            f.name = funcs.items[index].display;
+            f.kind = compilerModule(f.module) orelse kindOfOrigin(origin.ofFunction(index));
+            if (f.kind == .unknown) {
+                f.module = "";
+                f.decl_line = 0;
+            }
+        }
         std.mem.sort(Function, functions.items, {}, struct {
             fn lt(_: void, x: Function, y: Function) bool {
                 return x.low_pc < y.low_pc;
