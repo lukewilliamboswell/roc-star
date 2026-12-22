@@ -168,7 +168,7 @@ record! = |directory, executable, recording, verifier| {
 	if Path.is_file!(recording)? {
 		Path.delete!(recording)?
 	}
-	output = Script.command(Path.to_os_str(executable)).cmd(["suite", OsStr.from_str("--db=${Path.display(recording)}"), "--time=5", "--timeout=60"]).cwd(directory).timeout(minutes(15)).run!()?
+	output = Script.command(Path.to_os_str(executable)).cmd(["suite", OsStr.from_str("--db=${Path.display(recording)}"), OsStr.from_str(DashboardOffers.search_time), "--timeout=60"]).cwd(directory).timeout(minutes(15)).run!()?
 	# One profile stops at the crash it is given, so the suite ends with 2.
 	suite = output.status == Exited(2)
 	if !suite {
@@ -198,8 +198,8 @@ validate! = |directory, executable, recording| {
 	}
 }
 
-## Run one command of each shape unchanged, in each of its shells and from an
-## empty directory of its own. `tests/dashboard/browser.mjs` has checked that
+## Run one command of each shape, in each of its shells and from an empty
+## directory of its own. Only the time of a search is added to its text. `tests/dashboard/browser.mjs` has checked that
 ## every command names a check, input or finding of the recording.
 run_commands! = |work, offered| {
 	commands = DashboardOffers.one_of_each_shape(offered)
