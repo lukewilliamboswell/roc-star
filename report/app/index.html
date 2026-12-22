@@ -238,6 +238,8 @@
       .suite-report p:empty { display: none; }
       .suite-report a { color: inherit; }
       .suite-report :is(code, .suite-code, .mono) { font-family: var(--mono); font-size: inherit; overflow-wrap: anywhere; }
+      .suite-ticks { display: flex; flex-wrap: wrap; gap: 4px 18px; max-height: 220px; margin: 0 0 14px; padding: 8px 12px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+      .suite-ticks label { display: inline-flex; align-items: center; min-height: 28px; overflow-wrap: anywhere; }
       .suite-report :is(small, .muted, .suite-kind, .check-note) { color: var(--muted); }
       .suite-report :is(small, .suite-kind) { font-size: var(--small); }
       .suite-report :is(button, select, input) {

@@ -26,63 +26,114 @@ ProfileView := [].{
 		everything = []
 		Engine.state(
 			everything,
-			|chosen| {
-				document = data.lift()
-				token = token_.lift()
-				items = document.map(|d| Decode.rows(d, "inputs"))
-				subject = document.map(Decode.subject)
-				# Inputs chosen in another profile are not in this one.
-				picked = chosen.signal().map2(items, |ids, rows| ids.keep_if(|id| rows.any(|r| Decode.text(r, "input_id") == id)))
-				visible = items.map2(picked, ProfileView.only)
-				selection = SliceUi.selected(visible, "input_id", input)
-				probe_inputs = { selection, visible, all: picked.map(|ids| ids.is_empty()) }.Engine.Signal.map(
-					|r| (
-						if r.all {
-							[r.selection]
-						} else {
-							r.visible
-						}
-					).map(|row| Decode.uint(row, "witness_id")).keep_if(|id| id > 0),
-				)
-				target = document.map(|d| Decode.first(d, "target"))
-				functions = document.map(ProfileView.app_functions)
-				has_inputs = items.map(|rs| !rs.is_empty())
-				has_stacks = document.map(|d| !ProfileView.series_keys(d).is_empty())
-				CheckPage.body({
-					data: document,
-					token,
-					kept,
-					row: target,
-					evidence_title: Engine.const("Where the time and memory went"),
-					evidence: [
-						Engine.when(
-							has_inputs.map2(has_stacks, |some_inputs, some_stacks| !some_inputs and !some_stacks),
-							|| Engine.element("p", [Engine.test_id("profile-nothing")], [Engine.text_s(document.map(ProfileView.nothing))]),
-							|| Engine.when(
-								has_inputs,
-								|| ProfileView.panes({ token, items, visible, selection, chosen, picked, document, input }, subject, source, focus),
-								# What was sampled before the profile stopped is still of use.
-								|| ProfileView.stacks(document, token, source.state(), focus),
+			|chosen_| Engine.state(
+				ProbeView.blank,
+				|measuring| {
+					chosen = chosen_.lift()
+					document = data.lift().lift()
+					token = token_.lift().lift()
+					offered = measuring.signal().map(|s| ProbeView.enabled(s.data))
+					items = document.map(|d| Decode.rows(d, "inputs"))
+					subject = document.map(Decode.subject)
+					# Inputs chosen in another profile are not in this one.
+					picked = chosen.signal().map2(items, |ids, rows| ids.keep_if(|id| rows.any(|r| Decode.text(r, "input_id") == id)))
+					visible = items.map2(picked, ProfileView.only)
+					selection = SliceUi.selected(visible, "input_id", input)
+					probe_inputs = { selection, visible, all: picked.map(|ids| ids.is_empty()) }.Engine.Signal.map(
+						|r| (
+							if r.all {
+								[r.selection]
+							} else {
+								r.visible
+							}
+						).map(|row| Decode.uint(row, "witness_id")).keep_if(|id| id > 0),
+					)
+					target = document.map(|d| Decode.first(d, "target"))
+					target_id = target.map(|r| Decode.uint(r, "target_id"))
+					batch = { id: target_id, witnesses: probe_inputs, is_scenario: Engine.const(False) }.Engine.Signal
+					functions = document.map(ProfileView.app_functions)
+					has_inputs = items.map(|rs| !rs.is_empty())
+					has_stacks = document.map(|d| !ProfileView.series_keys(d).is_empty())
+					CheckPage.body({
+						data: document,
+						token,
+						kept,
+						row: target,
+						evidence_title: Engine.const("Where the time and memory went"),
+						evidence: [
+							CheckPage.failing(document, token, kept.ahead),
+							Engine.when(
+								has_inputs.map2(has_stacks, |some_inputs, some_stacks| !some_inputs and !some_stacks),
+								|| Engine.element("p", [Engine.test_id("profile-nothing")], [Engine.text_s(document.map(ProfileView.nothing))]),
+								|| Engine.when(
+									has_inputs,
+									|| ProfileView.panes({ token, items, visible, selection, chosen, picked, document, input, offered, measuring, batch }, subject, source, focus),
+									# What was sampled before the profile stopped is still of use.
+									|| ProfileView.stacks(document, token, source.state(), focus),
+								),
 							),
-						),
-					],
-					subjects: Engine.const([]),
-					advice: Engine.const(""),
-					next: [ProbeView.profile(token, target.map(|r| Decode.uint(r, "target_id")), probe_inputs, probe.lift())],
-					details: [
-						{ id: "inputs", label: "Saved inputs table", hidden: items.map(|rs| rs.is_empty()), body: || ProfileView.input_table(items) },
-						{ id: "coverage", label: "Function coverage", hidden: functions.map(|rs| rs.is_empty()), body: || ReportTable.named(Called("Function coverage"), [ProfileView.col("name", "Function"), ProfileView.col("module", "Module"), ProfileView.col("line", "Line"), ProfileView.col("edges_hit", "Branches run"), ProfileView.col("edges_total", "Branches")], functions) },
-					],
-				})
-			},
+						],
+						subjects: Engine.const([]),
+						advice: Engine.const(""),
+						next: [ProbeView.profile(measuring, token, target_id, probe_inputs.map2(picked, |ids, some| if (some.is_empty()) ids else []), probe.lift().lift())],
+						details: [
+							{
+								id: "inputs",
+								label: "Saved inputs table",
+								hidden: items.map(|rs| rs.is_empty()),
+								body: || Html.div(
+									"",
+									[
+										Engine.when(offered.map2(items, |can, rs| can and rs.len() > 1), || ProfileView.tick_list(items, chosen), || Engine.text("")),
+										ProfileView.input_table(items),
+									],
+								),
+							},
+							{ id: "coverage", label: "Function coverage", hidden: functions.map(|rs| rs.is_empty()), body: || ReportTable.named(Called("Function coverage"), [ProfileView.col("name", "Function"), ProfileView.col("module", "Module"), ProfileView.col("line", "Line"), ProfileView.col("edges_hit", "Branches run"), ProfileView.col("edges_total", "Branches")], functions) },
+						],
+					})
+				},
+			),
 		)
 	}
+
+	## The same choice as a drag across the plot, for the keyboard.
+	tick_list : Signal(ctx, List(Decode.Row)), Engine.State(ctx, List(Str)) -> Elem(ctx)
+	tick_list = |items, chosen| Engine.element(
+		"fieldset",
+		[Engine.class("suite-ticks"), Engine.test_id("profile-ticks")],
+		[
+			Engine.element("legend", [], [Engine.text("Inputs to profile again")]),
+			Engine.each(
+				items.map(|rs| Engine.Rows.distinct(rs, |r| Decode.text(r, "input_id"))),
+				|r| {
+					row = r.item()
+					id = row.map(|v| Decode.text(v, "input_id"))
+					name = row.map(ProfileView.input_name)
+					Engine.element(
+						"label",
+						[Engine.class("check")],
+						[
+							Html.checkbox(
+								name,
+								chosen.signal().lift_row().map2(id, |ids, one| ids.contains(one)),
+								[],
+								chosen.lift_row().set_value_by(id, |ids, one, on| if (on) ids.drop_if(|other| other == one).append(one) else ids.drop_if(|other| other == one)),
+							),
+							Engine.text(" "),
+							Engine.text_s(name),
+						],
+					)
+				},
+			),
+		],
+	)
 
 	## Why there is nothing to show. The top of the page says what ended the
 	## profile.
 	nothing : Decode.Slice -> Str
 	nothing = |d| match Outcome.status_of(d, Decode.first(d, "target")) {
-		"error" | "finding" => "Profiling stopped before any input was measured, so there are no costs and no stacks to show."
+		"error" | "finding" => "Profiling stopped before it recorded any cost."
 		"going" | "waiting" | "pending" | "running" => "No input has been measured yet."
 		_ => "The recording holds no measurements of this profile."
 	}
@@ -139,7 +190,7 @@ ProfileView := [].{
 						shown,
 						ProfileView.tabs,
 						|pane| if pane == "Inputs" {
-							ProfileView.inputs({ token: p.token.lift(), items: p.items.lift(), visible: p.visible.lift(), selection: p.selection.lift(), chosen: p.chosen.lift(), picked: p.picked.lift(), document: p.document.lift(), input: p.input })
+							ProfileView.inputs({ token: p.token.lift(), items: p.items.lift(), visible: p.visible.lift(), selection: p.selection.lift(), chosen: p.chosen.lift(), picked: p.picked.lift(), document: p.document.lift(), input: p.input, offered: p.offered.lift(), measuring: p.measuring.lift(), batch: p.batch.lift() })
 						} else {
 							ProfileView.stacks(p.document.lift(), p.token.lift(), source.state(), focus)
 						},
@@ -160,6 +211,11 @@ ProfileView := [].{
 		picked : Signal(ctx, List(Str)),
 		document : Signal(ctx, Decode.Slice),
 		input : Engine.Cell(st, Str),
+
+		## Whether this server can measure, and what it would measure.
+		offered : Signal(ctx, Bool),
+		measuring : Engine.State(ctx, ProbeView.State),
+		batch : Signal(ctx, { id : U64, witnesses : List(U64), is_scenario : Bool }),
 	}
 
 	inputs : ProfileView.Inputs(ctx, st) -> Elem(ctx)
@@ -297,15 +353,25 @@ ProfileView := [].{
 							),
 						],
 					),
-					ChartFrame.brushed("profile-inputs", "Input cost by size", frame, chosen, |id| [p.input.set(id)]),
-					Html.p("Select a point to see its input. Drag across several to profile only those again.", "check-note"),
+					ChartFrame.brushed("profile-inputs", "Input cost by size", frame, p.offered.lift(), chosen, |id| [p.input.set(id)]),
+					Html.p_s(
+						p.offered.lift().map(
+							|can| if can {
+								"Select a point to see its input. To profile several again, drag across them, or tick them in the saved inputs table."
+							} else {
+								"Select a point to see its input."
+							},
+						),
+						[Engine.class("check-note")],
+					),
 					Engine.when(
 						picked.map(|ids| !ids.is_empty()),
 						|| Html.div(
 							"toolbar",
 							[
-								Html.span_s(picked.map(|ids| "${Fmt.plural(ids.len(), "input", "inputs")} chosen"), [Engine.class("muted")]),
-								Html.button("Choose all inputs", [], chosen.update(|_| [])),
+								Html.span_s(picked.map(|ids| "${Fmt.plural(ids.len(), "input", "inputs")} selected"), [Engine.class("muted")]),
+								ProbeView.form(Profile, p.batch.lift(), p.measuring.lift()),
+								Html.button("Clear selection", [], chosen.update(|_| [])),
 							],
 						),
 						|| Engine.text(""),

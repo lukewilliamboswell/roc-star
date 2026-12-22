@@ -1,0 +1,18 @@
+(test "A server that can measure offers to profile the inputs that are ticked"
+  (setup (initial-location "/#/profile/6?token=abcd"))
+  (steps
+    (stub-http "profile" :url "/api/profile/6" :status 200 :body "{\"run_meta\": [{\"status\": \"findings\"}], \"target\": [{\"target_id\": 6, \"name\": \"Samples\", \"kind\": \"profile\", \"status\": \"verified\"}], \"inputs\": [{\"input_id\": 1, \"witness_id\": 11, \"name\": \"short\", \"byte_len\": 8, \"source_kind\": \"example\", \"ns_median\": 120, \"probe_seq\": 0}, {\"input_id\": 2, \"witness_id\": 12, \"name\": \"middle\", \"byte_len\": 64, \"source_kind\": \"example\", \"ns_median\": 700, \"probe_seq\": 0}, {\"input_id\": 3, \"witness_id\": 13, \"name\": \"long\", \"byte_len\": 512, \"source_kind\": \"example\", \"ns_median\": 5000, \"probe_seq\": 0}], \"related_links\": [{\"link_id\": 1, \"link_kind\": \"fuzz_to_profile\", \"direction\": \"incoming\", \"peer_target_id\": 4, \"peer_name\": \"rows survive\", \"peer_kind\": \"fuzz\", \"peer_status\": \"finding\"}]}")
+    (run-effect 1)
+    (stub-http "saved probes" :url "/api/probes?target=6" :status 200 :body "{\"live\": [{\"enabled\": 1, \"busy\": 0}], \"probes\": []}")
+    (run-effect 4)
+    (expect-text (test-id "check-failing") "A related target failed: rows survive, the fuzz target the inputs come from.")
+    (expect-visible (test-id "profile-ticks"))
+(check (label "short"))
+    (check (label "long"))
+    (expect-visible (text "2 inputs selected"))
+    (stub-http "measure" :url "/api/profile" :status 200 :body "{}")
+    (click (role button :name "Profile 2 selected inputs"))
+    (click (role button :name "Clear selection"))
+    (expect-absent (text "2 inputs selected"))
+    (expect-visible (role button :name "Profile 1 selected input"))
+  ))
