@@ -74,11 +74,13 @@ BenchDraw := [].{
 	cost = |c| {
 		pts = c.points.keep_if(|p| p.x > 0 and p.y > 0)
 		name = Fmt.metric_label(c.metric)
+		no_x = c.points.keep_if(|p| p.x <= 0).len()
+		zeros = ChartFrame.zeros({ total: c.points.len(), x: "Size", no_x, y: name, no_y: c.points.len() - pts.len() - no_x })
 		if pts.is_empty() {
-			return ChartFrame.none("No case has a positive size and a cost in ${name}.")
+			return ChartFrame.none(if (c.points.is_empty()) "No case has a size and a cost in ${name}." else zeros)
 		}
 		xs = pts.map(|p| p.x)
-		joined = c.lines.map(|s| { name: s.name, at: List.map2(xs, s.ys, |x, y| (x, y)).keep_if(|(_, y)| y > 0) })
+		joined = c.lines.map(|s| { name: s.name, at: List.map2(c.points.map(|p| p.x), s.ys, |x, y| (x, y)).keep_if(|(x, y)| x > 0 and y > 0) })
 		seen = pts.fold([], |out, p| out.concat([p.y, p.lo, p.hi].keep_if(|v| v > 0))).concat(joined.fold([], |out, s| out.concat(s.at.map(|(_, y)| y))))
 		(low, high) = (Stats.min(xs), Stats.max(xs))
 		top = Stats.max(seen)
@@ -127,6 +129,7 @@ BenchDraw := [].{
 		show = |v| Fmt.metric_value(v, c.metric)
 		{
 			..ChartFrame.blank,
+			aside: zeros,
 			about: "${name} of ${Fmt.plural(pts.len(), "case", "cases")} against size, on logarithmic scales.",
 			height: 280,
 			x: { ..ChartFrame.axis("Size", "", xs), log: True, whole: True },
@@ -221,6 +224,15 @@ expect {
 }
 
 expect BenchDraw.cost({ points: [], exponent: NoFit, lines: [], metric: "instructions" }).empty.starts_with("No case")
+
+## A size that allocated nothing was measured, and has no place on a log scale.
+expect {
+	at = |costs| BenchDraw.cost({ points: costs.map_with_index(|y, i| { x: 64 * (i + 1).to_f64(), y, lo: y, hi: y, label: "" }), exponent: NoFit, lines: [{ name: "scan", ys: costs }], metric: "allocs" })
+	some = at([0, 4, 8])
+	some.aside == "Allocation calls: 1 of 3 points is zero, which this scale cannot show."
+		and some.marks.any(|m| m == Poly([(128, 4), (192, 8)], ChartFrame.line("var(--c1)", 1.5)))
+		and at([0, 0]).empty == "Allocation calls: all 2 points are zero, which this scale cannot show." and at([4, 8]).aside.is_empty()
+}
 
 expect BenchDraw.shares([0.5, 1], ["a", "b"], 20, 10).contains("share last")
 
