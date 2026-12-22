@@ -15,12 +15,21 @@ Api := [].{
 	post_json : Str, Str, Str -> Engine.Ask(Engine.Response, Engine.HttpFailure)
 	post_json = |token, url, body| Engine.http({ url, method: "POST", headers: [("content-type", "application/json"), (Live.token_header, token)], body, cache: NoStore })
 
+	no_access = "This page was opened without the access key of the report. Open the full address that roc-star printed. It has the form http://127.0.0.1:PORT/#/suite?token=…"
+	not_found = "This report has no such check. It may be from another recording."
+
+	## Whether asking again can help.
+	can_retry : Str -> Bool
+	can_retry = |why| why != Api.no_access and why != Api.not_found
+
 	answer : Try(Engine.Response, Engine.HttpFailure) -> Try(Str, Str)
 	answer = |result| match result {
 		Ok(response) => if response.status >= 200 and response.status < 300 {
 			Ok(response.body)
 		} else if response.status == 401 {
-			Err("Open the full report URL printed by the target to load its data.")
+			Err(Api.no_access)
+		} else if response.status == 404 {
+			Err(Api.not_found)
 		} else {
 			message = Decode.error_message(response.body)
 			Err(if message.is_empty() { "The server answered HTTP ${response.status.to_str()}." } else { message })

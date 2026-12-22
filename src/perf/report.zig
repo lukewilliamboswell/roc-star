@@ -287,18 +287,10 @@ pub fn foldedText(arena: Allocator, model: *const Model, p: *const Profile) ![]u
 
 // ---------------------------------------------------------------- summary
 
-const platform_modules = [_][]const u8{ "Fuzz", "Star", "Target", "Arbitrary", "Binary", "Blast", "Circuit", "Engine", "Model", "Solve", "Term", "solver", "main", "Builtin" };
-
-/// A coverage function of the platform: by its recorded kind, which tells
-/// the platform's `main.roc` from an app file of that name, else its module.
+/// A function of the platform or of Roc's builtins, as the profile recorded.
 fn isPlatformFunction(f: std.json.Value) bool {
-    if (string(field(f, "kind"))) |kind| return std.mem.eql(u8, kind, "platform") or std.mem.eql(u8, kind, "builtin");
-    return isPlatformModule(string(field(f, "module")) orelse "");
-}
-
-fn isPlatformModule(m: []const u8) bool {
-    for (platform_modules) |p| if (std.mem.eql(u8, p, m)) return true;
-    return false;
+    const kind = string(field(f, "kind")) orelse return false;
+    return std.mem.eql(u8, kind, "platform") or std.mem.eql(u8, kind, "builtin");
 }
 
 const Style = struct {
@@ -962,7 +954,7 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
     };
     if (field(v, "source_mismatches")) |m| if (m == .object) {
         var it = m.object.iterator();
-        while (it.next()) |e| try limits.append(arena, try std.fmt.allocPrint(arena, "no excerpts from {s}: {s}", .{ e.key_ptr.*, string(e.value_ptr.*) orelse "?" }));
+        while (it.next()) |e| try limits.append(arena, try std.fmt.allocPrint(arena, "no excerpts from {s}: {s}: {s}", .{ e.key_ptr.*, string(field(e.value_ptr.*, "path")) orelse "?", string(field(e.value_ptr.*, "reason")) orelse "?" }));
     };
     if (field(v, "sources") == null and top_app.len > 0) try limits.append(arena, "no source found for your modules (searched 4 levels below the current and executable directories); pass --source-dir=DIR for excerpts");
     out.raw("\n## Limits\n");

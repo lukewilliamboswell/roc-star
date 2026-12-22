@@ -1359,9 +1359,9 @@ fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void
     standalone_evidence = null;
     const a = evidence.arena;
     const name = std.mem.sliceTo(&selected_name, 0);
-    const why = ended_by orelse evidence.why orelse switch (verdict) {
-        .inconclusive => "the search ended before it could decide",
-        else => "the run ended without saying why",
+    const why = ended_by orelse evidence.why() orelse switch (verdict) {
+        .inconclusive => "The search ended before it could decide",
+        else => "The run ended without saying why",
     };
     verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
     if (verdict == .passed) return;

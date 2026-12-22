@@ -241,7 +241,7 @@ pub fn beyondReplay(kind: []const u8, message: []const u8) ?[]const u8 {
 /// target's, which tells it where the finding only names its example.
 fn isContract(message: []const u8, summary: []const u8) bool {
     if (std.ascii.startsWithIgnoreCase(message, "crash contract ")) return true;
-    return std.mem.startsWith(u8, message, "Example ") and std.mem.indexOf(u8, summary, "crash contract \"") != null;
+    return std.mem.startsWith(u8, message, "Example ") and std.mem.indexOf(u8, summary, "rash contract ") != null;
 }
 
 const input_folder = ".roc-star/inputs";

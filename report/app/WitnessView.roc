@@ -66,13 +66,13 @@ WitnessView := [].{
 				"—"
 			}
 			in_loop = Decode.text(obj, "in_loop") == "1"
-			note = if in_loop { "In loop" } else { "" }
+			note = if in_loop { "Repeats" } else { "" }
 			[("seq", seq), ("event", ev_fmt), ("state", state_fmt), ("note", note)]
 		})
 		parts = [
 			Fmt.plural(rows.len(), "state", "states"),
-			if loop_idx.is_empty() { "" } else { "loop @ ${loop_idx}" },
-			if snapshot_mode { "snapshot mode" } else { "" },
+			if loop_idx.is_empty() { "" } else { "the last states repeat from state ${loop_idx}" },
+			if snapshot_mode { "compared as whole states" } else { "" },
 		].drop_if(Str.is_empty)
 		{ is_trace: True, summary: Str.join_with(parts, " · "), snapshot_mode, rows }
 	}
@@ -82,7 +82,7 @@ WitnessView := [].{
 		Html.button("Copy text", [], copied.update_by(text.lift(), |s, t| { box: s.box.post(t), notice: "" })),
 		Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
 		Engine.on_post(copied.signal().map(|s| s.box), |t| [Clipboard.text(t)], copied.on_result(|s, _, res| {
-			{ ..s, notice: if res.is_ok() { "Copied." } else { "Copy blocked." } }
+			{ ..s, notice: if res.is_ok() { "Copied." } else { "The browser blocked the copy. Select the text to copy it." } }
 		})),
 	]))
 
@@ -100,7 +100,7 @@ WitnessView := [].{
 				shown_sig = row.map(|r| Decode.text(r, "shown_text"))
 				has_text = shown_sig.map(|t| !t.is_empty())
 				parsed = shown_sig.map(WitnessView.parse_recording)
-				details = SliceUi.detail("Saved input", row, [ReportTable.column("witness_id", "Witness"), ReportTable.column("size_fmt", "Size"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes (hex)")])
+				details = SliceUi.detail("Saved input", row, [ReportTable.column("size_fmt", "Size"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes in hex")])
 				excerpt = Html.div("", [
 					Html.pre_s(shown_sig, [Engine.class("suite-source suite-witness-text")]),
 					Engine.when(has_text, || WitnessView.copy_text(shown_sig), || Engine.text("")),
@@ -111,17 +111,17 @@ WitnessView := [].{
 					|| Html.div("suite-lenses", [
 						Html.p_s(parsed.map(|p| p.summary), [Engine.class("muted")]),
 						ReportTable.named(
-							"Recorded trace states",
+							"Recorded states",
 							[
 								ReportTable.column("seq", "Step"),
 								ReportTable.column("event", "Event"),
 								ReportTable.column("state", "State"),
-								ReportTable.column("note", "Loop"),
+								ReportTable.column("note", "Remarks"),
 							],
 							parsed.map(|p| p.rows),
 						),
 						Engine.element("details", [], [
-							Engine.element("summary", [], [Engine.text("Raw trace JSONL")]),
+							Engine.element("summary", [], [Engine.text("The recording as text")]),
 							excerpt,
 						]),
 					]),
@@ -134,7 +134,7 @@ WitnessView := [].{
 				bytes_block = Engine.when(
 					has_text,
 					|| Engine.element("details", [], [
-						Engine.element("summary", [], [Engine.text("Input metadata and raw bytes")]),
+						Engine.element("summary", [], [Engine.text("Size, hash and raw bytes")]),
 						details,
 						save,
 					]),
@@ -171,12 +171,12 @@ WitnessView := [].{
 			Engine.on_post(control.map(|r| r.saves), |(file, file_name)| [Engine.command(File.download(file, { name: Named(file_name) }))], Engine.ignore({})),
 			Engine.switch(control.map(|r| match r.result { Waiting => "prepare", Failed => "retry", Ready(_) => "save" }), ["prepare", "retry", "save"], |mode|
 				if mode == "save" {
-					Html.button("Save raw input", [], state.update_by(id.lift(), |r, witness| match r.result {
+					Html.button("Save the raw input", [], state.update_by(id.lift(), |r, witness| match r.result {
 						Ready(file) => { ..r, saves: r.saves.post((file, "witness-${witness}.bin")) }
 						_ => r
 					}))
 				} else {
-					Html.button(if mode == "retry" { "Retry raw input download" } else { "Prepare raw input download" }, [], state.update(|r| { ..r, serial: r.serial + 1 }))
+					Html.button(if mode == "retry" { "Try the download again" } else { "Download the raw input" }, [], state.update(|r| { ..r, serial: r.serial + 1 }))
 				},
 			),
 		])

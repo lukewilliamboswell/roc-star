@@ -12,6 +12,7 @@ const observation = @import("observation.zig");
 pub const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const verdicts = @import("verdict.zig");
+const suite_reasons = @import("suite_reasons.zig");
 const Allocator = std.mem.Allocator;
 
 pub const worker_format = "roc-star-worker/1";
@@ -2316,6 +2317,11 @@ pub fn canMinimize(kind: []const u8) bool {
     return false;
 }
 
+fn inputReason(allocator: Allocator, kind: ?[]const u8, messages: []const []const u8, trace: ?std.json.Value) ![]const u8 {
+    if (kind) |known| if (commandIs(known, "trace_violation")) if (try suite_reasons.brokenTraceRule(allocator, trace)) |why| return why;
+    return verdicts.reason(allocator, kind, messages);
+}
+
 /// What `report` failed on, or null when it passed. Rendering the input starts
 /// the target once more, so it is asked for only where it is shown.
 fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8, render: bool) !?Failure {
@@ -2325,7 +2331,7 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
     for (report.examples) |example| {
         if (commandIs(example.outcome, "passed")) continue;
         const messages = logFacts(allocator, log_path, example.log).messages;
-        const reason = try verdicts.reason(allocator, example.finding_kind, messages);
+        const reason = try inputReason(allocator, example.finding_kind, messages, example.diagnostics);
         return try failureOn(allocator, report, .{
             .reason = if (single_input) reason else try std.fmt.allocPrint(allocator, "example {s}: {s}", .{ example.name, reason }),
             .messages = messages,
@@ -2336,7 +2342,8 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
         const facts = logFacts(allocator, log_path, report.exploration.log orelse .{});
         const kind = report.exploration.finding_kind orelse "unknown";
         const complete = if (report.exploration.original_input_complete) report.exploration.original_input else null;
-        return try failureOn(allocator, report, .{ .reason = try verdicts.reason(allocator, kind, facts.messages), .messages = facts.messages, .input_path = facts.witness orelse complete }, kind, true, render);
+        const trace: ?std.json.Value = if (report.exploration.original_trace) |path| (if (readFile(allocator, path, max_json_len)) |bytes| std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always }) catch null else |_| null) else null;
+        return try failureOn(allocator, report, .{ .reason = try inputReason(allocator, kind, facts.messages, trace), .messages = facts.messages, .input_path = facts.witness orelse complete }, kind, true, render);
     }
     if (report.error_message) |message| {
         const said = if (commandIs(report.outcome, "infrastructure_error")) logFacts(allocator, log_path, report.preparation.log orelse .{}).messages else &.{};
@@ -2350,7 +2357,7 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
         return .{ .reason = try std.fmt.allocPrint(allocator, "never reached: {s}", .{joinNames(allocator, report.goals.unreached, 20)}), .listed = true, .next = if (recorded_input) &.{} else longer };
     }
     if (report.exploration.accepted == 0) return .{ .reason = "every input was rejected, so nothing was tested" };
-    return .{ .reason = "the run ended without saying why" };
+    return .{ .reason = "The run ended without saying why" };
 }
 
 fn hasBytes(path: []const u8) bool {
@@ -2625,6 +2632,7 @@ fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, 
             try evidence.put(allocator, key, data);
         }
         try report_json.object.put(allocator, "suite_finding_evidence", .{ .object = evidence });
+        try report_json.object.put(allocator, "failure_messages", try failureMessages(allocator, report, report_dir));
         if (current_paired_target.len > 0) try report_json.object.put(allocator, "paired_target_name", .{ .string = current_paired_target });
         emitSuiteDiagnosticNotes(allocator, report, diag);
         suite_wire.emit(.fuzz_report, report_json);
@@ -2800,6 +2808,22 @@ const LogFacts = struct {
     /// The last lines, when nothing else explains the end.
     tail: []const []const u8 = &.{},
 };
+
+/// The failure lines of each example that failed, by name, and of exploration
+/// under "", for the suite's recording.
+fn failureMessages(allocator: Allocator, report: Report, report_dir: []const u8) !std.json.Value {
+    const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
+    var by_input: std.json.ObjectMap = .empty;
+    for (report.examples) |example| if (example.finding_kind != null) try by_input.put(allocator, example.name, try messageList(allocator, log_path, example.log));
+    if (report.exploration.finding_kind != null) if (report.exploration.log) |span| try by_input.put(allocator, "", try messageList(allocator, log_path, span));
+    return .{ .object = by_input };
+}
+
+fn messageList(allocator: Allocator, log_path: []const u8, span: LogSpan) !std.json.Value {
+    var list = std.json.Array.init(allocator);
+    for (logFacts(allocator, log_path, span).messages) |message| try list.append(.{ .string = message });
+    return .{ .array = list };
+}
 
 fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     const limit: u64 = 1024 * 1024;
