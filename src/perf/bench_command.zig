@@ -46,6 +46,7 @@ const alloc_profile = @import("alloc_profile.zig");
 const counters = @import("counters.zig");
 const model = @import("model.zig");
 const suite_wire = @import("../suite_wire.zig");
+const verdicts = @import("../verdict.zig");
 const profile_command = @import("profile_command.zig");
 const stats = @import("bench_stats.zig");
 const symbols = @import("symbols.zig");
@@ -4757,6 +4758,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             .debug_info = table.debug_info,
         });
         suite_wire.emitRaw(.bench_report, json);
+        for (workloads.items) |*w| {
+            const reason = failureReason(arena, w) catch continue orelse continue;
+            writeFd(2, std.fmt.allocPrint(arena, "{s}{s}\n", .{ verdicts.worker_mark, reason }) catch "");
+        }
         table.deinit();
         std.c._exit(exitCode(workloads.items, failed, &o));
     }
@@ -4816,6 +4821,15 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     table.deinit();
     if (o.serve) serveReport(arena, argc, argv, workloads.items, json, &o);
     std.c._exit(exitCode(workloads.items, failed, &o));
+}
+
+/// What failed in one workload, as a sentence.
+fn failureReason(arena: std.mem.Allocator, w: *const Workload) !?[]const u8 {
+    for (w.cases) |c| if (c.failed) |why| {
+        return try std.fmt.allocPrint(arena, "the case {s} failed: {s}", .{ c.label, std.mem.trimEnd(u8, if (std.mem.indexOfScalar(u8, why, '\n')) |end| why[0..end] else why, "\r") });
+    };
+    if (!w.ceiling.over) return null;
+    return try std.fmt.allocPrint(arena, "{s} grow {s} against {s}, over the declared {s} limit", .{ headlineName(), try growPhrase(arena, w.ceiling.growth.?, null), w.ceiling.axis, w.plan.max_growth.?.words(arena) });
 }
 
 /// `--serve`: hand this run's report to the report server, with what it

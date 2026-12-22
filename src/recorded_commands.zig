@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const commands = @import("commands.zig");
-const db = @import("report_db.zig");
+pub const commands = @import("commands.zig");
+pub const db = @import("report_db.zig");
 const environment = @import("suite_environment.zig");
 const quality = @import("quality_runner.zig");
 const Allocator = std.mem.Allocator;

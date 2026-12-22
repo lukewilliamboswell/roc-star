@@ -4,6 +4,7 @@
 //! Paths, times and counts stay on stderr.
 
 const std = @import("std");
+const native = @import("native.zig");
 const wire = @import("suite_wire.zig");
 const Allocator = std.mem.Allocator;
 
@@ -22,6 +23,24 @@ pub fn format(arena: Allocator, name: []const u8, verdict: Verdict, why: ?[]cons
     return out.items;
 }
 
+extern "c" fn _setmode(c_int, c_int) c_int;
+const binary = 0x8000;
+
+/// Write what `format` made to stdout, with the same line ends everywhere.
+pub fn say(text: []const u8) void {
+    const windows = @import("builtin").os.tag == .windows;
+    const before = if (windows) _setmode(1, binary) else 0;
+    defer if (windows and before != -1) {
+        _ = _setmode(1, before);
+    };
+    var left = text;
+    while (left.len > 0) {
+        const written = native.write(1, left.ptr, left.len);
+        if (written <= 0) return;
+        left = left[@intCast(written)..];
+    }
+}
+
 fn indented(arena: Allocator, out: *std.ArrayList(u8), label: []const u8, text: []const u8, limit: usize) !void {
     var end = @min(limit, text.len);
     while (end > 0 and end < text.len and text[end] & 0xC0 == 0x80) end -= 1;
@@ -33,6 +52,10 @@ fn indented(arena: Allocator, out: *std.ArrayList(u8), label: []const u8, text: 
     }
     try out.appendSlice(arena, if (end < text.len) " ...\n" else "\n");
 }
+
+/// Starts the line on which a suite's worker tells its supervisor why the
+/// target failed, in the words that a run outside a suite prints.
+pub const worker_mark = "[roc-star failed] ";
 
 /// Why an input failed, as one plain sentence: the program's own words when it
 /// crashed or an expect failed, and otherwise what the kind of failure means.
@@ -112,7 +135,7 @@ pub const Evidence = struct {
                 if (is(said, "violated")) self.because(4, try std.fmt.allocPrint(a, "the rule \"{s}\" is broken", .{name}));
                 if (is(said, "stranded")) self.because(4, try std.fmt.allocPrint(a, "a run can reach a state from which \"{s}\" is out of reach", .{name}));
                 if (is(said, "unfulfilled")) self.because(4, try std.fmt.allocPrint(a, "a run can go on for ever without \"{s}\"", .{name}));
-                if (is(said, "unreached")) {
+                if (is(said, "unreached") or is(said, "unreached_bounded")) {
                     try self.unreached.print(a, "{s}{s}", .{ if (self.unreached.items.len == 0) "" else ", ", name });
                     self.because(3, try std.fmt.allocPrint(a, "never reached: {s}", .{self.unreached.items}));
                 }
@@ -140,10 +163,20 @@ pub const Evidence = struct {
             .solve_variables => {
                 const claim = number(row, "claim_index");
                 if (number(row, "solution_index") != 0) return;
-                if (claim != self.values_claim) self.values.clearRetainingCapacity();
-                self.values_claim = claim;
-                if (self.failed_claim != claim) return;
-                const value = string(row, "value_u64");
+                if (claim != self.values_claim) {
+                    // Keep those of the claim that failed.
+                    if (self.values_claim >= 0 and self.values_claim == self.failed_claim) return;
+                    self.values.clearRetainingCapacity();
+                    self.values_claim = claim;
+                }
+                const found = (if (row == .object) row.object.get("value_u64") else null) orelse return;
+                const flag = is(string(row, "sort"), "flag");
+                // A number above the signed range comes as text.
+                const value = switch (found) {
+                    .integer => |n| if (flag) (if (n == 0) "false" else "true") else try std.fmt.allocPrint(a, "{d}", .{n}),
+                    .string => |text| text,
+                    else => "",
+                };
                 if (value.len > 0) try self.values.print(a, "{s}{s} = {s}", .{ if (self.values.items.len == 0) "" else ", ", string(row, "name"), value });
             },
             .worker_note => if (is(string(row, "severity"), "error")) self.because(2, string(row, "message")),
@@ -160,7 +193,7 @@ pub const Evidence = struct {
 
     pub fn input(self: *const Evidence) ?[]const u8 {
         if (self.trace.items.len > 0) return std.fmt.allocPrint(self.arena, "[{s}]", .{self.trace.items}) catch null;
-        return if (self.values.items.len > 0) self.values.items else null;
+        return if (self.values.items.len > 0 and self.values_claim == self.failed_claim) self.values.items else null;
     }
 };
 
@@ -196,12 +229,13 @@ test "evidence of a claim names it and the values that refute it" {
     defer arena.deinit();
     var evidence: Evidence = .{ .arena = arena.allocator() };
     evidence.observe(.solve_claims, "{\"claim_index\":0,\"name\":\"fits\",\"verdict\":\"Proved\",\"diagnostic_json\":null}");
+    evidence.observe(.solve_variables, "{\"claim_index\":0,\"solution_index\":0,\"name\":\"other\",\"value_u64\":9}");
     evidence.observe(.solve_claims, "{\"claim_index\":1,\"name\":\"average\",\"verdict\":\"Refuted\",\"diagnostic_json\":null}");
-    evidence.observe(.solve_variables, "{\"claim_index\":1,\"solution_index\":0,\"name\":\"lo\",\"value_u64\":\"1\"}");
-    evidence.observe(.solve_variables, "{\"claim_index\":1,\"solution_index\":0,\"name\":\"hi\",\"value_u64\":\"0\"}");
+    evidence.observe(.solve_variables, "{\"claim_index\":1,\"solution_index\":0,\"name\":\"lo\",\"value_u64\":1}");
+    evidence.observe(.solve_variables, "{\"claim_index\":1,\"solution_index\":0,\"name\":\"hi\",\"value_u64\":\"18446744073709551615\"}");
     evidence.observe(.solve_variables, "{\"claim_index\":1,\"solution_index\":1,\"name\":\"hi\",\"value_u64\":\"7\"}");
     try std.testing.expectEqualStrings("the claim \"average\" is false", evidence.why.?);
-    try std.testing.expectEqualStrings("lo = 1, hi = 0", evidence.input().?);
+    try std.testing.expectEqualStrings("lo = 1, hi = 18446744073709551615", evidence.input().?);
 }
 
 test "a verdict is one line, then the reason and the input" {
