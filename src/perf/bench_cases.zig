@@ -24,8 +24,11 @@ pub const prefix = [_]u8{ 82, 70, 90, 1, 1 };
 pub const seed_name = "seed";
 
 pub const Value = union(enum) {
-    /// An integer of any width, with where its bytes are in the encoding.
-    int: struct { value: i128, offset: usize, width: u8, signed: bool },
+    /// A whole number, with where its bytes are in the encoding. `[1024]`
+    /// is a list of Dec where nothing says that it is one of integers, and
+    /// its author wrote a whole number all the same.
+    int: struct { value: i128, offset: usize, width: u8, signed: bool, written: Written = .integer },
+    /// A number with a fraction, or one too large to be exact.
     float: f64,
     boolean: bool,
     text: []const u8,
@@ -42,6 +45,16 @@ pub const Value = union(enum) {
         };
     }
 };
+
+/// The type that a whole number is encoded in.
+pub const Written = enum { integer, dec, f32, f64 };
+
+const dec_one: i128 = 1_000_000_000_000_000_000;
+
+/// The number `x` as a whole number, when it is one that doubles hold exactly.
+fn wholeOf(x: f64) ?i128 {
+    return if (@abs(x) <= 1 << 53 and @trunc(x) == x) @intFromFloat(x) else null;
+}
 
 pub const Param = struct {
     /// The field's name, `outer.inner` for a nested record, or "size" for a
@@ -141,16 +154,24 @@ fn readValue(arena: std.mem.Allocator, r: *Reader, name: []const u8, out: *std.A
         0 => try out.append(arena, .{ .name = name, .value = .{ .text = try r.string() } }),
         1 => try out.append(arena, .{ .name = name, .value = .{ .boolean = (try r.byte()) != 0 } }),
         12 => {
-            const bits = std.mem.readInt(u32, (try r.take(4))[0..4], .little);
-            try out.append(arena, .{ .name = name, .value = .{ .float = @as(f32, @bitCast(bits)) } });
+            const offset = r.at;
+            const x: f32 = @bitCast(std.mem.readInt(u32, (try r.take(4))[0..4], .little));
+            // Past 2^24 a single holds only some of the whole numbers.
+            const whole = if (@abs(x) <= 1 << 24) wholeOf(x) else null;
+            try out.append(arena, .{ .name = name, .value = if (whole) |v| .{ .int = .{ .value = v, .offset = offset, .width = 4, .signed = true, .written = .f32 } } else .{ .float = x } });
         },
         13 => {
-            const bits = std.mem.readInt(u64, (try r.take(8))[0..8], .little);
-            try out.append(arena, .{ .name = name, .value = .{ .float = @bitCast(bits) } });
+            const offset = r.at;
+            const x: f64 = @bitCast(std.mem.readInt(u64, (try r.take(8))[0..8], .little));
+            try out.append(arena, .{ .name = name, .value = if (wholeOf(x)) |v| .{ .int = .{ .value = v, .offset = offset, .width = 8, .signed = true, .written = .f64 } } else .{ .float = x } });
         },
         14 => {
+            const offset = r.at;
             const attos = std.mem.readInt(i128, (try r.take(16))[0..16], .little);
-            try out.append(arena, .{ .name = name, .value = .{ .float = @as(f64, @floatFromInt(attos)) / 1e18 } });
+            try out.append(arena, .{ .name = name, .value = if (@rem(attos, dec_one) == 0)
+                .{ .int = .{ .value = @divExact(attos, dec_one), .offset = offset, .width = 16, .signed = true, .written = .dec } }
+            else
+                .{ .float = @as(f64, @floatFromInt(attos)) / 1e18 } });
         },
         15 => {},
         21 => {
@@ -205,22 +226,36 @@ pub fn find(params: []const Param, name: []const u8) ?Param {
     return null;
 }
 
-/// Whether a parameter is a size: an integer that is not the seed.
+/// Whether a parameter is a size: a whole number that is not the seed.
 pub fn isSize(p: Param) bool {
     return p.value == .int and !std.mem.eql(u8, p.name, seed_name);
 }
 
-/// The encoded case with integer parameter `name` set to `value`, or an
+/// The encoded case with whole parameter `name` set to `value`, or an
 /// error when the case has no such parameter or the value does not fit.
 pub fn withValue(arena: std.mem.Allocator, bytes: []const u8, params: []const Param, name: []const u8, value: u64) (Error || error{ NoSuchParameter, DoesNotFit })![]u8 {
     const p = find(params, name) orelse return error.NoSuchParameter;
     if (p.value != .int) return error.NoSuchParameter;
     const i = p.value.int;
-    const bits: u16 = @as(u16, i.width) * 8 - @intFromBool(i.signed);
-    if (bits < 64 and value >> @intCast(bits) != 0) return error.DoesNotFit;
     const out = try arena.dupe(u8, bytes);
     var buf: [16]u8 = @splat(0);
-    std.mem.writeInt(u64, buf[0..8], value, .little);
+    switch (i.written) {
+        .integer => {
+            const bits: u16 = @as(u16, i.width) * 8 - @intFromBool(i.signed);
+            if (bits < 64 and value >> @intCast(bits) != 0) return error.DoesNotFit;
+            std.mem.writeInt(u64, buf[0..8], value, .little);
+        },
+        // The largest Dec is near 1.7e20, above every u64.
+        .dec => std.mem.writeInt(i128, &buf, value * dec_one, .little),
+        .f32 => {
+            if (value > 1 << 24) return error.DoesNotFit;
+            std.mem.writeInt(u32, buf[0..4], @bitCast(@as(f32, @floatFromInt(value))), .little);
+        },
+        .f64 => {
+            if (value > 1 << 53) return error.DoesNotFit;
+            std.mem.writeInt(u64, buf[0..8], @bitCast(@as(f64, @floatFromInt(value))), .little);
+        },
+    }
     @memcpy(out[i.offset .. i.offset + i.width], buf[0..i.width]);
     return out;
 }
@@ -256,6 +291,25 @@ pub fn labelExcept(arena: std.mem.Allocator, params: []const Param, except: ?[]c
     };
     if (out.items.len == 0) return "case";
     return out.items;
+}
+
+/// The order of two cases by their parameters: numbers by their value, all
+/// else by its text.
+pub fn order(arena: std.mem.Allocator, a: []const Param, b: []const Param) std.math.Order {
+    for (a, 0..) |x, i| {
+        if (i >= b.len) return .gt;
+        const y = b[i];
+        const by_name = std.mem.order(u8, x.name, y.name);
+        if (by_name != .eq) return by_name;
+        const by_value = if (x.value == .int and y.value == .int)
+            std.math.order(x.value.int.value, y.value.int.value)
+        else if (x.value.number() != null and y.value.number() != null)
+            std.math.order(x.value.number().?, y.value.number().?)
+        else
+            std.mem.order(u8, valueText(arena, x.value) catch "", valueText(arena, y.value) catch "");
+        if (by_value != .eq) return by_value;
+    }
+    return if (a.len < b.len) .lt else .eq;
 }
 
 /// The value of a parameter as text, for listings and JSON.
@@ -296,6 +350,44 @@ test "a bare number is a case named by its size" {
     const bigger = try withValue(a, buf.items, params, "size", 8192);
     const again = try decode(a, bigger, "size");
     try std.testing.expectEqual(@as(f64, 8192), again[0].value.number().?);
+}
+
+test "a whole number is a size, whatever type Roc gave it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_]Written{ .dec, .f64, .f32 }) |written| {
+        const tag: u8, const width: usize = switch (written) {
+            .dec => .{ 14, 16 },
+            .f64 => .{ 13, 8 },
+            else => .{ 12, 4 },
+        };
+        const encode = struct {
+            fn of(gpa: std.mem.Allocator, w: Written, t: u8, n: usize, x: f64) ![]u8 {
+                var b: [16]u8 = @splat(0);
+                switch (w) {
+                    .dec => std.mem.writeInt(i128, &b, @intFromFloat(x * 1e18), .little),
+                    .f64 => std.mem.writeInt(u64, b[0..8], @bitCast(x), .little),
+                    else => std.mem.writeInt(u32, b[0..4], @bitCast(@as(f32, @floatCast(x))), .little),
+                }
+                return std.mem.concat(gpa, u8, &.{ &prefix, &.{t}, b[0..n] });
+            }
+        }.of;
+        const bytes = try encode(a, written, tag, width, 1024);
+        const params = try decode(a, bytes, "size");
+        try std.testing.expect(isSize(params[0]));
+        try std.testing.expectEqual(@as(i128, 1024), params[0].value.int.value);
+        try std.testing.expectEqualStrings("size 1024", try label(a, params, true));
+        // The number set in its place is written as the program reads it.
+        try std.testing.expectEqualSlices(u8, try encode(a, written, tag, width, 4096), try withValue(a, bytes, params, "size", 4096));
+        const half = try decode(a, try encode(a, written, tag, width, 0.5), "size");
+        try std.testing.expect(!isSize(half[0]));
+        try std.testing.expectEqual(std.math.Order.lt, order(a, half, params));
+        // Text would put 10 before 9.
+        const nine = try decode(a, try encode(a, written, tag, width, 9.5), "size");
+        const ten = try decode(a, try encode(a, written, tag, width, 10.5), "size");
+        try std.testing.expectEqual(std.math.Order.lt, order(a, nine, ten));
+    }
 }
 
 test "a record case gives a parameter per field, a seed and labels" {

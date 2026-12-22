@@ -510,6 +510,7 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
                     while (row + 1 < rows.len and rows[row + 1].pc <= edge.pc) row += 1;
                     if (rows[row].pc > edge.pc or rows[row].line == 0) continue;
                     // The app's file, not the platform's of the same name.
+                    if (rows[row].kind == .unknown and rows[row].module.len > 0) continue;
                     if (rows[row].kind == .platform and app_modules.contains(rows[row].module)) continue;
                     const entry = try map.getOrPut(arena, .{ .module = rows[row].module, .line = rows[row].line });
                     if (!entry.found_existing) entry.value_ptr.* = 0;
