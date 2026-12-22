@@ -188,9 +188,11 @@ async function screenshots(name) {
 const tabs = "[role=tab], .bench-lens-bar .tabs button, .suite-tabs button, .tabs button";
 const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.checkVisibility())`;
 
-/** Press every Copy button on screen; say what each put on the clipboard. */
+/** Press every Copy button on screen; say what each put on the clipboard.
+    A command in a closed disclosure is offered too. */
 async function copied() {
   const found = [];
+  await evaluate(`${shown("details.check-more-commands")}.forEach((e) => { e.open = true; })`);
   const labels = await evaluate(`${shown("button")}.map((e) => e.getAttribute("aria-label") ?? e.textContent.trim())`);
   for (const [index, label] of labels.entries()) {
     if (!/^Copy\b/.test(label)) continue;
@@ -275,7 +277,10 @@ async function check_limits(server, target) {
   for (const { code, message } of notes) if (!reworded.includes(code) && !said.includes(plain(message))) fail(at, "limit", `the recording says "${message}" and the page does not`);
   if (measured && run.instrumented && !said.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
   const top = await evaluate(`document.querySelector("main")?.innerText ?? ""`);
-  if ((target.status === "nothing_to_check") !== top.includes("NIL targets to check")) fail(at, "outcome", `the recorded status is ${target.status}, and the page says something else about having nothing to check`);
+  // A trace is stored as a fuzz check with a note, and has words of its own.
+  const trace = (await server.sql(`SELECT code FROM notes WHERE target_id=${target.target_id} AND code='trace_target'`)).length > 0;
+  const empty = trace ? "No recording to replay" : "NIL targets to check";
+  if ((target.status === "nothing_to_check") !== top.includes(empty)) fail(at, "outcome", `the recorded status is ${target.status}, and the page says something else about having nothing to check`);
   // Nothing ran, so no fact on the page may state a result.
   if (target.status === "nothing_to_check") {
     const result = top.match(/^(?:.*\t)?(Not reached|Reached|Passed|Failed|Kept|Broken|Caught|Not caught)(?:\t.*)?$/m)?.[1];
@@ -367,7 +372,7 @@ async function check_offers(server, target, path, clipboard) {
     offered.commands.push({ page: at, shell: command.shell, action: command.action, outcome: failed ?? "unknown", text: command.text });
   }
   for (const { label, text, where: from } of clipboard) {
-    if (/Roc code|snippet|expect template/i.test(label)) {
+    if (/test template/i.test(label)) {
       if (!offered.snippets.some((s) => s.target === target.name && s.text === text)) offered.snippets.push({ page: from, target: target.name, text });
     } else if (/command/i.test(label) && !commands.some((c) => c.text === text)) {
       fail(from, "commands", `"${label}" copies a command the server did not send: ${text}`);
