@@ -13,6 +13,16 @@ Telemetry := [].{
 		"{${body}}"
 	}
 
+	## A crash from here on belongs to a compiled function that is run on the
+	## counterexample to a proof. It becomes a note with this code, whose
+	## message is `before` and what the crash said. The finding stands.
+	replay! : { code : Str, before : Str } => {}
+	replay! = |{ code, before }| row!(65, [("code", string(code)), ("before", string(before))])
+
+	## The compiled function returned.
+	replay_done! : () => {}
+	replay_done! = || emit!(65, [])
+
 	array : List(Str) -> Str
 	array = |items| "[${Str.join_with(items, ",")}]"
 

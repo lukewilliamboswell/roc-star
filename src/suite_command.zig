@@ -3051,7 +3051,8 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
         }
         if (caveatHasCode(caveats.items, "solve_redundant_given") or
             caveatHasCode(caveats.items, "solve_disabled_by_truth_false") or
-            caveatHasCode(caveats.items, "solve_vacuous_disjunction"))
+            caveatHasCode(caveats.items, "solve_vacuous_disjunction") or
+            caveatHasCode(caveats.items, "solve_copy_differs"))
         {
             has_spec = true;
         }
