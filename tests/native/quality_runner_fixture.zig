@@ -49,6 +49,19 @@ fn stopFromOutside() noreturn {
     unreachable;
 }
 
+/// The length of the input that a search makes smaller.
+var searched: usize = 0;
+
+/// One input of a search for a smaller one, which ends the process if it fails.
+fn smallerInput(input: []const u8) void {
+    if (searched == 3 and input.len == 1) return;
+    if (modeIs("minimize-interrupted") and input.len == 1) interruptSupervisor();
+    if (modeIs("minimize-slow") and input.len == 1) return sleepSeconds(2);
+    for ([_][]const u8{ "minimize-smaller", "minimize-unstable", "minimize-stopped", "minimize-interrupted", "minimize-slow" }) |mode| {
+        if (modeIs(mode)) std.c._exit(77);
+    }
+}
+
 /// Ask the supervisor to stop, as Ctrl-C does. On Windows that reaches every
 /// process of the console, and the test gives the supervisor one of its own.
 fn interruptSupervisor() void {
@@ -247,17 +260,18 @@ pub fn main(init: std.process.Init) !void {
         }
         const input = try std.Io.Dir.cwd().readFileAlloc(init.io, args[args.len - 1], allocator, .limited(4 * 1024 * 1024));
         for (args) |argument| {
-            if (!std.mem.startsWith(u8, argument, "-exact_artifact_path=")) continue;
-            // One step of a search for a smaller input than the last argument.
-            if (input.len < 2 or !(modeIs("minimize-smaller") or modeIs("minimize-unstable"))) return;
-            const smaller = if (modeIs("minimize-unstable") and input.len == 2) "u" else input[0 .. input.len - 1];
-            try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = argument[21..], .data = smaller });
-            std.c._exit(77);
+            // The search for a smaller input than the last argument.
+            if (!std.mem.startsWith(u8, argument, quality.minimize.argument)) continue;
+            try quality.minimize.assign(argument[quality.minimize.argument.len..]);
+            searched = input.len;
+            if (!quality.minimize.work(input, &smallerInput)) std.c._exit(2);
+            return;
         }
         // One input on its own: it fails, unless the case says otherwise.
         if (modeIs("minimize-broken")) std.c._exit(1);
         writeErr("Running: the input\n");
-        if (modeIs("minimize-passes") or std.mem.eql(u8, input, "u")) return;
+        if (modeIs("minimize-passes") or (modeIs("minimize-unstable") and input.len == 1)) return;
+        if (modeIs("minimize-stopped") and input.len == 1) stopFromOutside();
         std.c._exit(77);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "__quality-explore")) {

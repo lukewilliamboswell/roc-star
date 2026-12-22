@@ -180,7 +180,7 @@ Ask roc-star to shrink the witness into a smaller reproducing input:
 ----
 
 Minimization matters most on larger structured inputs, where shrinking strips
-unrelated bytes down to the smallest reproducing trigger.
+unrelated bytes and leaves those that trigger the failure.
 
 Now fix `push` in `Stack.roc` so both operations use the front of
 the list:
