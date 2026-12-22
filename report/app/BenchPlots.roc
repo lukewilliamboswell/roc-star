@@ -224,7 +224,7 @@ BenchPlots := [].{
 			_ => []
 		}
 		guides = match anchor {
-			Ok((ax, ay)) if mode == Log10 => [("Linear", "O(n)"), ("NLogN", "O(n log n)"), ("Quadratic", "O(n²)")].fold(
+			Ok((ax, ay)) if mode == Log10 => [("Linear", "O(n)"), ("NLogN", "O(n log n)"), ("Quadratic", "O(n²)")].drop_if(|(class, _)| class == declared).fold(
 				[],
 				|out, (class, tag)| {
 					ps = curve(|x| BenchPlots.ceiling(class, ax, ay, x))
@@ -794,6 +794,19 @@ expect {
 		},
 	)
 	line == [(10, 100), (20, 200)] and frame.hits.any(|h| h.label.starts_with("size 10 · repeat 1")) and frame.keys.map(|k| k.symbol) == [Line, Dot, Square, Diamond]
+}
+
+## The declared limit is not drawn a second time as a guide.
+expect {
+	limited = repeated.append(("growth", [[("metric", "ns"), ("max_growth_declared", "NLogN")]]))
+	notes = BenchPlots.scaling(limited, "ns", Log10, [], "").marks.fold(
+		[],
+		|out, m| match m {
+			Note(_, _, text, _) => out.append(text)
+			_ => out
+		},
+	)
+	notes == ["Limit: NLogN", "O(n)", "O(n²)"]
 }
 
 ## A failed case is drawn as the cross that the legend names.
