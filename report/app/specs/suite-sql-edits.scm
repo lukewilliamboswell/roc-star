@@ -14,6 +14,6 @@
     (expect-visible (text "NULL"))
     (expect-visible (text "''"))
     (expect-visible (text "1 row · 3 ms"))
-    (click (role button :name "Restore last query"))
+    (click (role button :name "Revert to displayed query"))
     (expect-value (test-id "suite-sql-text") "SELECT NULL, ''")
-    (expect-absent (role button :name "Restore last query"))))
+    (expect-absent (role button :name "Revert to displayed query"))))
