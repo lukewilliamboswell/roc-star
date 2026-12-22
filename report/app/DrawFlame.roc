@@ -353,21 +353,25 @@ DrawFlame := [].{
 								),
 							],
 						),
-						Html.div(
-							"toolbar suite-flame-crumbs",
-							[
-								Engine.each(
-									breadcrumb.map(|xs| Engine.Rows.distinct(xs, |row| row.id)),
-									|row| {
-										Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
-									},
-								),
-								Engine.when(
-									zoom.map(|z| z > 0),
-									|| Html.button("Reset zoom", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
-									|| Engine.text(""),
-								),
-							],
+						Engine.when(
+							zoom.map(|z| z > 0),
+							|| Html.div(
+								"toolbar suite-flame-crumbs",
+								[
+									Engine.each(
+										breadcrumb.map(|xs| Engine.Rows.distinct(xs, |row| row.id)),
+										|row| {
+											Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
+										},
+									),
+									Engine.when(
+										zoom.map(|z| z > 0),
+										|| Html.button("Reset zoom", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
+										|| Engine.text(""),
+									),
+								],
+							),
+							|| Engine.text(""),
 						),
 						Chart.view(
 							if diff {

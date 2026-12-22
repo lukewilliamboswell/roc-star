@@ -171,7 +171,7 @@ ProfileView := [].{
 			frame = { items, scale: look.signal().map(|s| s.scale), metric, id: p.selection.lift().map(|r| Decode.text(r, "input_id")) }.Engine.Signal.map(|v| ProfileView.scatter(v.items, v.scale, v.metric, v.id))
 			Html.section(
 				"Input cost",
-				"suite-panel",
+				"suite-panel suite-input-cost",
 				[
 					Html.div(
 						"bench-section-head",
@@ -344,13 +344,15 @@ ProfileView := [].{
 		} else {
 			ProfileView.origin(r)
 		}
-		drawn = items.keep_if(|r| Decode.number(r, "byte_len").is_ok() and Decode.number(r, metric).is_ok())
+		# An example is often a corpus input too, so examples are drawn on top.
+		(others, examples) = (items.keep_if(|r| Decode.text(r, "source_kind") != "example"), items.keep_if(|r| Decode.text(r, "source_kind") == "example"))
+		drawn = others.concat(examples).keep_if(|r| Decode.number(r, "byte_len").is_ok() and Decode.number(r, metric).is_ok())
 		points = drawn.map(
 			|r| {
 				size = Decode.number(r, "byte_len") ?? 0
 				cost = Decode.number(r, metric) ?? 0
 				per_byte = if size > 0 {
-					" · ${Fmt.unit(cost / size, metric)} per byte"
+					" · ${Fmt.metric_value(cost / size, metric)} per byte"
 				} else {
 					""
 				}
@@ -358,7 +360,7 @@ ProfileView := [].{
 					x: size,
 					y: cost,
 					id: Decode.text(r, "input_id"),
-					label: "${ProfileView.input_name(r)} (${ProfileView.origin(r).label}) · ${Fmt.unit(size, "bytes")} · ${Fmt.unit(cost, metric)}${per_byte}",
+					label: "${ProfileView.input_name(r)} (${ProfileView.origin(r).label}) · ${Fmt.unit(size, "bytes")} · ${Fmt.metric_value(cost, metric)}${per_byte}",
 					series: series_of(r).series,
 				}
 			},

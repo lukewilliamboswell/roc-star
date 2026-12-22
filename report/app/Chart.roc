@@ -43,7 +43,7 @@ Chart := [].{
 
 	## Series differ by shape as well as colour.
 	symbol : U64 -> ChartFrame.Symbol
-	symbol = |series| [Dot, Square, Diamond, Triangle, Ring].get(series % 5) ?? Dot
+	symbol = |series| [Dot, Square, Diamond, Triangle, Ring, Hollow].get(series % 6) ?? Dot
 
 	key : Str, U64 -> ChartFrame.Key
 	key = |label, series| { label, symbol: Chart.symbol(series), color: Chart.color(series) }

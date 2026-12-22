@@ -120,6 +120,10 @@ SourcePane := [].{
 		has_cpu = r.cpu.total > 0
 		has_bytes = r.bytes.total > 0
 		has_hits = !r.coverage.is_empty()
+		# A counter can be on another line than the code it counts, so a line
+		# with a cost of its own did run whatever its counter says.
+		costly = |line| r.cpu.lines.contains(line) or r.bytes.lines.contains(line)
+		idle = |c| c.hits == 0 and !costly(c.line)
 		column = |shown, key, label, help, color| if shown {
 			[{ key, label, help, color }]
 		} else {
@@ -155,13 +159,15 @@ SourcePane := [].{
 			|held, c| held.insert(
 				(c.line, "hits"),
 				{
-					text: if c.hits == 0 {
-						"0"
-					} else {
+					text: if c.hits > 0 {
 						"${Fmt.compact(c.hits.to_f64())}×"
+					} else if costly(c.line) {
+						"ran"
+					} else {
+						"0"
 					},
 					heat: 0,
-					missed: c.hits == 0,
+					missed: idle(c),
 				},
 			),
 		)
@@ -173,15 +179,15 @@ SourcePane := [].{
 		heavy = SourcePane.hottest(r.bytes.lines, own)
 		missed = r.coverage.fold(
 			0.U64,
-			|first, c| if c.hits == 0 and (first == 0 or c.line < first) {
+			|first, c| if idle(c) and (first == 0 or c.line < first) {
 				c.line
 			} else {
 				first
 			},
 		)
-		covered = r.coverage.count_if(|c| c.hits > 0)
+		covered = r.coverage.count_if(|c| !idle(c))
 		{
-			columns: column(has_hits, "hits", "Times run", "How often the line ran in the coverage pass", "")
+			columns: column(has_hits, "hits", "Times run", "How often the line ran in the coverage pass. \"ran\" means it had a cost but no count of its own", "")
 				.concat(column(has_cpu, "cpu", "CPU self", "Share of CPU samples taken on this line, with the builtins and host code it called", "var(--warnc)"))
 				.concat(column(has_cpu, "within", "CPU inclusive", "Share of CPU samples on this line or in anything it called", "var(--warnc)"))
 				.concat(column(has_bytes, "bytes", "Allocated self", "Bytes this line asked for, with the builtins it called", "var(--c0)")),
@@ -336,13 +342,24 @@ SourcePane := [].{
 		uid : Str,
 		token : Signal(ctx, Str),
 		data : Signal(ctx, Decode.Slice),
+
 		## `lead` says which cost orders the files and picks the first line.
 		stacks : Signal(ctx, { cpu : SourcePane.Series, bytes : SourcePane.Series, lead : [Cpu, Memory] }),
 		focus : Signal(ctx, Str),
 		picked : Engine.State(ctx, Str),
 	} -> Elem(ctx)
 	browse = |p| Engine.derive(
-		p.data.map2(p.stacks, |d, s| SourcePane.ordered(Decode.rows(d, "sources"), if s.lead == Memory { s.bytes } else { s.cpu })),
+		p.data.map2(
+			p.stacks,
+			|d, s| SourcePane.ordered(
+				Decode.rows(d, "sources"),
+				if s.lead == Memory {
+					s.bytes
+				} else {
+					s.cpu
+				},
+			),
+		),
 		|files| {
 			picked = p.picked.lift()
 			Engine.derive(
@@ -351,10 +368,10 @@ SourcePane := [].{
 					{ shown, stacks: p.stacks.lift().lift(), data: p.data.lift().lift() }.Engine.Signal.map(
 						|v| {
 							costs = SourcePane.gutter({
-							cpu: SourcePane.attribute(v.stacks.cpu.doc, v.stacks.cpu.name, v.shown.module_, v.shown.kind),
-							bytes: SourcePane.attribute(v.stacks.bytes.doc, v.stacks.bytes.name, v.shown.module_, v.shown.kind),
-							coverage: Decode.rows(v.data, "lines").keep_if(|r| Decode.text(r, "source_id") == v.shown.id).map(|r| { line: Decode.uint(r, "line"), hits: Decode.uint(r, "hits") }),
-						})
+								cpu: SourcePane.attribute(v.stacks.cpu.doc, v.stacks.cpu.name, v.shown.module_, v.shown.kind),
+								bytes: SourcePane.attribute(v.stacks.bytes.doc, v.stacks.bytes.name, v.shown.module_, v.shown.kind),
+								coverage: Decode.rows(v.data, "lines").keep_if(|r| Decode.text(r, "source_id") == v.shown.id).map(|r| { line: Decode.uint(r, "line"), hits: Decode.uint(r, "hits") }),
+							})
 							heaviest = costs.jumps.find_first(|jump| jump.label == "Most allocated")
 							match heaviest {
 								Ok(jump) if v.stacks.lead == Memory => { ..costs, open_at: jump.line }
@@ -756,4 +773,10 @@ expect {
 	lost = SourcePane.resolve(data, files, "5", "")
 	other = SourcePane.resolve(data, files, "1", "2")
 	files.map(|r| Decode.text(r, "source_id")) == ["3", "2", "1"] and none.id == "3" and go.id == "3" and go.line == 8 and lost.id.is_empty() and lost.subject == "lost, line 3" and other.id == "2" and other.line == 0
+}
+
+## A line with samples is never reported as one that never ran.
+expect {
+	g = SourcePane.gutter({ cpu: SourcePane.attribute(stacks, "cpu", "main", "roc"), bytes: { lines: Dict.empty(), total: 0 }, coverage: [{ line: 12, hits: 0 }, { line: 30, hits: 0 }] })
+	g.cells.get((12, "hits")).map_ok(|c| (c.text, c.missed)) == Ok(("ran", False)) and g.jumps.last().map_ok(|j| j.line) == Ok(30) and g.note.starts_with("1 of 2")
 }
