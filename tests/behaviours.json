@@ -5464,6 +5464,19 @@
       ]
     },
     {
+      "id": "SOL-14",
+      "promise": "The page of a refuted claim says which inputs break it only where the claim is one comparison with a constant, and then it names all of them. The test it offers says what it asserts, and compiles.",
+      "because": "It is what the dashboard shows and not what a program prints. scripts/test_dashboard.roc reads the page for a claim in each form, tries every byte, and runs the offered tests.",
+      "tests": [
+        {
+          "file": "tests/dashboard/proof.mjs"
+        },
+        {
+          "file": "scripts/test_dashboard.roc"
+        }
+      ]
+    },
+    {
       "id": "MOD-09",
       "promise": "Given an unsound `independent`, the search reports it and does not pass.",
       "because": "tests/model/AssuranceTests.roc and ReductionOracleTests.roc. The finding leaves by the same way as MOD-05.",

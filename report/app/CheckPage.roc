@@ -140,7 +140,7 @@ CheckPage := [].{
 								id: "summary",
 								title: "What the summary holds",
 								copy: "Copy report summary",
-								note: "It leaves out the access token, the saved input and the source code. Look for private details in the names and notes before you share it.",
+								note: Engine.const("It leaves out the access token, the saved input and the source code. Look for private details in the names and notes before you share it."),
 								text: props.data.map2(props.row, CheckPage.summary),
 							}),
 						],
@@ -771,7 +771,7 @@ CheckPage := [].{
 
 	## Text to paste into a Roc file. `text` must compile once the reader has
 	## filled in the one name that `note` tells them about.
-	snippet : { id : Str, title : Str, copy : Str, note : Str, text : Signal(ctx, Str) } -> Elem(ctx)
+	snippet : { id : Str, title : Str, copy : Str, note : Signal(ctx, Str), text : Signal(ctx, Str) } -> Elem(ctx)
 	snippet = |props| Engine.when(
 		props.text.map(|t| !t.is_empty()),
 		|| Engine.state(
@@ -795,14 +795,14 @@ CheckPage := [].{
 								},
 							),
 						),
+						Html.h3(props.title, ""),
+						Engine.element("p", [Engine.class("check-note")], [CheckPage.rich(props.note.lift())]),
 						Html.div(
 							"check-command-head",
 							[
-								Html.h3(props.title, ""),
 								Html.button(props.copy, [Engine.class("small"), Engine.test_id("check-copy-${props.id}"), Html.aria_label("${props.copy}: ${props.title}")], state.update_by(text, |s, t| { box: s.box.post(t), notice: "" })),
 							],
 						),
-						Html.p(props.note, "check-note"),
 						Html.pre_s(text, [Engine.class("suite-source check-command-text"), Engine.test_id("check-${props.id}")]),
 						Html.p_s(state.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
 					],
