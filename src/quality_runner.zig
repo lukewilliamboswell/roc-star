@@ -2365,7 +2365,11 @@ fn failureOn(allocator: Allocator, report: Report, failure: Failure, kind: []con
     const budgets = budgetArguments(allocator);
     const alone = !commandIs(kind, "oom") and !std.mem.startsWith(u8, if (failure.messages.len == 0) "" else failure.messages[0], "[roc-star budget exceeded] growth");
     if (replayable and alone) try next.append(allocator, .{ "replay it", agentCommand(allocator, report.target, concat(allocator, &.{ "replay", path }, budgets)) });
-    if (alone and canMinimize(kind) and hasBytes(path)) try next.append(allocator, .{ "find a smaller input", agentCommand(allocator, report.target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, budgets)) });
+    // The minimizer runs inputs as exploration does, without crash probes.
+    const probed = for (failure.messages) |line| {
+        if (std.mem.startsWith(u8, line, "[roc crashed] crash contract ")) break true;
+    } else false;
+    if (alone and !probed and canMinimize(kind) and hasBytes(path)) try next.append(allocator, .{ "find a smaller input", agentCommand(allocator, report.target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, budgets)) });
     if (!commandIs(kind, "rejected")) try next.append(allocator, .{ "keep it as an example", agentCommand(allocator, report.target, &.{ "retain", path, retainedName(allocator, path), "--output=.roc-star/retained" }) });
     result.next = next.items;
     return result;

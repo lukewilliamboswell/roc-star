@@ -476,7 +476,11 @@ fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const 
     const status = query.column(1).text;
     const failed = std.mem.eql(u8, status, "error");
     if (!failed and !std.mem.eql(u8, status, "finding") and !std.mem.eql(u8, status, "inconclusive")) return null;
-    const summary: []const u8 = if (query.column(2) == .text) try a.dupe(u8, query.column(2).text) else "";
+    var summary: []const u8 = if (query.column(2) == .text) try a.dupe(u8, query.column(2).text) else "";
+    // An earlier release kept the log's line, which starts with a code.
+    if (std.mem.startsWith(u8, summary, "[ro")) if (std.mem.indexOf(u8, summary, "] ")) |end| {
+        summary = summary[end + 2 ..];
+    };
     // Rows an errored target left behind say nothing about why it stopped.
     if (failed) {
         const why = if (std.mem.startsWith(u8, summary, "roc-star: ")) summary["roc-star: ".len..] else if (summary.len > 0 and !std.mem.eql(u8, summary, status)) summary else "its worker did not say why";
@@ -3949,7 +3953,7 @@ test "a failed target says why, and one that did not run never blames its rows" 
     defer database.close();
     try database.exec(
         \\INSERT INTO targets(target_id,seq_order,name,kind,status,summary_line) VALUES
-        \\ (1,1,'search','model_explore','finding','finding'),(2,2,'claims','solve','finding','finding'),(3,3,'parser','fuzz','finding','row changed'),
+        \\ (1,1,'search','model_explore','finding','finding'),(2,2,'claims','solve','finding','finding'),(3,3,'parser','fuzz','finding','[roc crashed] row changed'),
         \\ (4,4,'broken','model_explore','error','roc-star: BadPathName'),(5,5,'fine','fuzz','verified','passed'),(6,6,'gone','bench_workload','error',NULL);
         \\INSERT INTO model_rules(target_id,name,rule_kind,verdict,blamed) VALUES
         \\ (1,'reaches two','sometimes','unreached',0),(1,'one lock','always','violated',1),(4,'one lock','always','violated',1);
