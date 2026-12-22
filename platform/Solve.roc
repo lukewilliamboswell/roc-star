@@ -1491,7 +1491,7 @@ Solve := [].{
 	prove_when : ProveWhenSpec(v) -> Try([Proved({ witness : v, effort : Effort }), Vacuous({ effort : Effort }), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
 	prove_when = |{ vars, given, claim, budget }| {
 		compiled_impl = compile(vars, |v| given(v).implies(claim(v)), |_| [])?
-		(proof_answer, proof_effort) = Engine.fresh_detail(compiled_impl, Failing, [], [], budget)?
+		{ answer: proof_answer, effort: proof_effort, .. } = decide(compiled_impl, Failing, [], [], budget, Off, Bool.False)?
 		match proof_answer {
 			GaveUp(spent) => Ok(GaveUp(spent))
 			Values(values) => match Term.holds(compiled_impl.term, values) {
@@ -2928,32 +2928,139 @@ should_certify_directly = |mode, clauses| match mode {
 	Auto => clauses <= Solve.auto_certify_max_clauses
 }
 
-Decided : { answer : Engine.Answer, effort : Solve.Effort, certified : Bool, proof_steps : Try(U64, [NotCertified]), too_large : Bool }
+Decided : { answer : Engine.Answer, effort : Solve.Effort, certified : Bool, proof_steps : Try(U64, [NotCertified]), too_large : Bool, tried : Tried }
+
+# How many values a proved claim was evaluated on, and on how many of those its
+# premise held.
+Tried : { values : U64, met : U64 }
+
+max_tried_values : U64
+max_tried_values = 256
+
+# Parts of terms evaluated for one claim, so that a huge claim costs no more
+# than a small one.
+max_tried_parts : U64
+max_tried_parts = 200_000
+
+count_parts : Term -> U64
+count_parts = |term| match term {
+	Given(defs, body) => defs.fold(count_parts(body), |total, def| total + count_parts(def))
+	_ => Term.operation(term).args.fold(1, |total, arg| total + count_parts(arg))
+}
+
+next_random : U64 -> { state : U64, value : U64 }
+next_random = |state0| {
+	state = state0.plus_wrap(0x9E3779B97F4A7C15)
+	a = state.bitwise_xor(state.shr_wrap(30)).times_wrap(0xBF58476D1CE4E5B9)
+	b = a.bitwise_xor(a.shr_wrap(27)).times_wrap(0x94D049BB133111EB)
+	{ state, value: b.bitwise_xor(b.shr_wrap(31)) }
+}
+
+# Half the numbers are spread over the range, a quarter each lie near an end.
+random_within : Engine.Decl, U64 -> { state : U64, value : U64 }
+random_within = |decl, state0| {
+	pick = next_random(state0)
+	draw = next_random(pick.state)
+	span = decl.hi - decl.lo
+	offset = if span == U64.highest {
+		draw.value
+	} else {
+		draw.value % (span + 1)
+	}
+	near = U64.min(draw.value % 8, span)
+	value = match pick.value % 4 {
+		0 => decl.lo + near
+		1 => decl.hi - near
+		_ => decl.lo + offset
+	}
+	{ state: draw.state, value }
+}
+
+# A certificate covers the clauses that the solver was given, not the step
+# that turned the claim into clauses. So a proved claim is also evaluated, at
+# the ends of its ranges and on a fixed sequence of values. One that breaks it
+# means that roc-star built the wrong formula. This is a test, not a proof.
+try_values : Engine.Compiled -> Try(Tried, [Disagreement])
+try_values = |compiled| {
+	limit = U64.min(max_tried_values, max_tried_parts // count_parts(compiled.term))
+	(defs, body) = split_definitions(compiled.term)
+	premise = match body {
+		Implies(given, _) => under_definitions(defs, given)
+		_ => Truth(Bool.True)
+	}
+	ends = corners(compiled.decls)
+	var $state = 1
+	var $met = 0
+	var $done = 0
+	while $done < limit {
+		values = match ends.get($done) {
+			Ok(corner) => corner
+			Err(_) => {
+				var $drawn = []
+				for decl in compiled.decls {
+					next = random_within(decl, $state)
+					$drawn = $drawn.append(next.value)
+					$state = next.state
+				}
+				$drawn
+			}
+		}
+		if Term.holds(compiled.term, values) != Ok(Bool.True) {
+			return Err(Disagreement)
+		}
+		if Term.holds(premise, values) == Ok(Bool.True) {
+			$met = $met + 1
+		}
+		$done = $done + 1
+	}
+	Ok({ values: limit, met: $met })
+}
+
+tried_note : Tried, Str -> WorkerNotePayload
+tried_note = |{ values, met }, name| {
+	severity: "info",
+	code: "solve_values_tried",
+	trust_level: "full",
+	message: if values == 0 {
+		"'${name}' is too large to evaluate on sample values after its proof, so the step from the claim to the solver's clauses was not tested."
+	} else {
+		"'${name}' was also evaluated on ${values.to_str()} values, ${met.to_str()} of which meet its premise, and held on each. This tests how the claim was given to the solver. It is no part of the proof."
+	},
+}
 
 # One question to the solver, with a checked proof when `directly` is set. A
 # proof too large to check leaves the answer uncertified. Under `Always` it
 # leaves the question open, because the caller asked for a certificate.
 decide : Engine.Compiled, [Holding, Failing], List(U64), List(U64), U64, Solve.Certify, Bool -> Try(Decided, Solve.Problem)
-decide = |compiled, wanted, proposed, assumed, budget, certify, directly| if directly {
-	(answer, effort, certificate) = Engine.check_certified_assuming(compiled, wanted, proposed, assumed, budget)?
-	Ok(settle_certificate(answer, effort, certificate, certify))
-} else {
-	(answer, effort) = Engine.fresh_detail(compiled, wanted, proposed, assumed, budget)?
-	Ok({ answer, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.False })
+decide = |compiled, wanted, proposed, assumed, budget, certify, directly| {
+	solved = if directly {
+		(answer, effort, certificate) = Engine.check_certified_assuming(compiled, wanted, proposed, assumed, budget)?
+		settle_certificate(answer, effort, certificate, certify)
+	} else {
+		(answer, effort) = Engine.fresh_detail(compiled, wanted, proposed, assumed, budget)?
+		{ answer, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.False, tried: nothing_tried }
+	}
+	match (solved.answer, wanted) {
+		(Nothing, Failing) if assumed.is_empty() => Ok({ ..solved, tried: try_values(compiled)? })
+		_ => Ok(solved)
+	}
 }
+
+nothing_tried : Tried
+nothing_tried = { values: 0, met: 0 }
 
 settle_certificate : Engine.Answer, Solve.Effort, Engine.Certificate, Solve.Certify -> Decided
 settle_certificate = |answer, effort, certificate, certify| match (answer, certificate) {
-	(Nothing, Checked(steps)) => { answer, effort, certified: Bool.True, proof_steps: Ok(steps), too_large: Bool.False }
+	(Nothing, Checked(steps)) => { answer, effort, certified: Bool.True, proof_steps: Ok(steps), too_large: Bool.False, tried: nothing_tried }
 	(Nothing, _) => {
 		kept = if certify == Always {
 			GaveUp(effort)
 		} else {
 			answer
 		}
-		{ answer: kept, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.True }
+		{ answer: kept, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.True, tried: nothing_tried }
 	}
-	_ => { answer, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.False }
+	_ => { answer, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.False, tried: nothing_tried }
 }
 
 # Building the formula simplifies as it goes. A claim that became true there
@@ -3519,7 +3626,7 @@ prove_and_check_with = |config| {
 	shared_sym = |_| out
 	bound_claim = |_| bound
 	premise = |_| g
-	proof_spec = make_claim_spec({
+	proof_config = {
 		name: proof_name,
 		vars: config.vars,
 		claim: |_| g.implies(bound),
@@ -3534,19 +3641,19 @@ prove_and_check_with = |config| {
 		check_necessity: config.check_necessity,
 		given_pair: Pair(premise, bound_claim),
 		required_symbolic: Required(shared_sym),
-	})
+	}
 	proof_target = Solve.group(
 		proof_name,
 		[
 			match config.seed {
-				Seeded(_) => proof_spec
+				Seeded(lower) => with_replay(proof_config, |values| replay_compiled!(config, frozen, lower, proof_name, values))
 				Unseeded => with_note(
-					proof_spec,
+					make_claim_spec(proof_config),
 					{
 						severity: "info",
 						code: "solve_pair_without_seed",
 						trust_level: "full",
-						message: "'${check_name}' has no `seed`, so it cannot try the ends of the ranges or the inputs on which '${proof_name}' skips a crash. Its inputs come from its own examples and generator. Set `seed: Seeded(...)`.",
+						message: "'${check_name}' has no `seed`, so it cannot try the ends of the ranges, the inputs on which '${proof_name}' skips a crash, or a counterexample. Its inputs come from its own examples and generator. Set `seed: Seeded(...)`.",
 					},
 				)
 			},
@@ -3566,9 +3673,15 @@ prove_and_check_with = |config| {
 					Err(prob) => crash "Solve.prove_and_check: bound claim validation failed (${Str.inspect(prob)}) for \"${label}\""
 					Ok({}) => {}
 				}
-				match Solve.find_within(vars, |v| given(v).both(bound_claim(v)), budget) {
-					Ok(Found(witness)) => lower(witness)
-					Ok(None) => crash "Solve.prove_and_check: no witness satisfies given and claim for \"${label}\""
+				# When the claim fails for every input, the proof says so. The
+				# check still runs the function, on an input that meets `given`.
+				witness = match Solve.find_within(vars, |v| given(v).both(bound_claim(v)), budget) {
+					Ok(None) => Solve.find_within(vars, given, budget)
+					other => other
+				}
+				match witness {
+					Ok(Found(values)) => lower(values)
+					Ok(None) => crash "Solve.prove_and_check: no input satisfies given for \"${label}\""
 					Ok(GaveUp(eff)) => crash "Solve.prove_and_check: witness search gave up after ${eff.conflicts.to_str()} conflicts for \"${label}\""
 					Err(prob) => crash "Solve.prove_and_check: witness search failed (${Str.inspect(prob)}) for \"${label}\""
 				}
@@ -3636,6 +3749,64 @@ prove_and_check_with = |config| {
 	})
 	Target.new_suite([proof_target, check_target])
 }
+
+# A failed proof is about the symbolic copy. Run the compiled function on the
+# same values, and say whether it fails there too or whether the copy is wrong.
+replay_compiled! : ProveAndCheckInternal(input, v, out), Frozen, (v -> input), Str, List(U64) => {}
+	where [out.is_eq : out, out -> Bool]
+replay_compiled! = |config, frozen, lower, name, values| {
+	read = config.read
+	show_out = config.show_out
+	assignment = config.assignment
+	valid = config.valid
+	show = config.show
+	concrete = config.concrete
+	untried! = |why| report_note!({
+		severity: "caveat",
+		code: compiled_untried_code,
+		trust_level: "caveat",
+		message: "The compiled function was not run on this input, because ${why}. The mistake may be in the function or in its symbolic copy.",
+	})
+	match eval_given(frozen, values) {
+		Ok(Bool.True) => {
+			Telemetry.replay!({ code: compiled_untried_code, before: "The compiled function was not run on this input, because the input could not be built: " })
+			input = lower(fill(config.vars, values))
+			same = assignment(input) == values and valid(input)
+			shown = show(input)
+			Telemetry.replay_done!()
+			if !same {
+				return untried!("`seed` and `assignment` do not undo each other")
+			}
+			Telemetry.replay!({ code: "solve_compiled_fails", before: "The compiled function crashes on this input too: " })
+			actual = concrete(input)
+			Telemetry.replay_done!()
+			copy = eval_output(frozen, values, read)
+			if copy == Ok(actual) {
+				report_note!({
+					severity: "info",
+					code: "solve_compiled_fails",
+					trust_level: "full",
+					message: "The compiled function returns the same value on this input, ${show_out(actual)}, so it breaks the claim too",
+				})
+			} else {
+				gave = match copy {
+					Ok(value) => "gives ${show_out(value)}"
+					Err(problem) => "crashes (${Str.inspect(problem)})"
+				}
+				report_note!({
+					severity: "caveat",
+					code: "solve_copy_differs",
+					trust_level: "caveat",
+					message: "The symbolic copy in `${name}` disagrees with the compiled function, so this says nothing against the function: on ${shown} the copy ${gave} and the function returns ${show_out(actual)}. Correct the copy",
+				})
+			}
+		}
+		_ => untried!("the premise itself crashes on it")
+	}
+}
+
+compiled_untried_code : Str
+compiled_untried_code = "solve_compiled_untried"
 
 validate_bound_claim : Solve.Vars(v), (v -> Term), (v -> Solve.Claim) -> Try({}, Solve.Problem)
 validate_bound_claim = |Solve.Vars.(declare), mk_sym, mk_claim| {
@@ -3888,9 +4059,40 @@ make_claim_spec : ClaimConfig(v) -> Solve.ClaimSpec
 make_claim_spec = |config| Solve.ClaimSpec.(
 	{
 		name: config.name,
-		run!: |{ index, certify_override }| run_claim!(config, index, certify_override),
+		run!: |{ index, certify_override }| run_claim!(config, index, certify_override).status,
 		evaluate: |certify_override| evaluate_claim_config(config, certify_override),
 	},
+)
+
+# After a failed proof, `replay!` receives the values that break the claim. The
+# claim is recorded by then, so nothing is lost if the function crashes.
+with_replay : ClaimConfig(v), (List(U64) => {}) -> Solve.ClaimSpec
+with_replay = |config, replay!| {
+	Solve.ClaimSpec.(plain) = make_claim_spec(config)
+	Solve.ClaimSpec.(
+		{
+			..plain,
+			run!: |{ index, certify_override }| {
+				ended = run_claim!(config, index, certify_override)
+				match ended.broken_by {
+					Broken(values) => replay!(values)
+					Unbroken => {}
+				}
+				ended.status
+			},
+		},
+	)
+}
+
+report_note! : WorkerNotePayload => {}
+report_note! = |note| Telemetry.row!(
+	29,
+	[
+		("severity", Telemetry.string(note.severity)),
+		("code", Telemetry.string(note.code)),
+		("trust_level", Telemetry.string(note.trust_level)),
+		("message", Telemetry.string(note.message)),
+	],
 )
 
 # Every legal target assignment is universally quantified in this query.
@@ -3939,15 +4141,7 @@ with_note = |Solve.ClaimSpec.(spec), note| {
 		{
 			name: spec.name,
 			run!: |options| {
-				Telemetry.row!(
-					29,
-					[
-						("severity", Telemetry.string(note.severity)),
-						("code", Telemetry.string(note.code)),
-						("trust_level", Telemetry.string(note.trust_level)),
-						("message", Telemetry.string(note.message)),
-					],
-				)
+				report_note!(note)
 				(spec.run!)(options)
 			},
 			evaluate: |mode| {
@@ -4398,7 +4592,10 @@ evaluate_claim_config = |config, certify_override| {
 	evaluate_claim_plan(compiled, given_terms, config, certify_override)
 }
 
-run_claim! : ClaimConfig(v), U64, [Forced, Default] => U8
+# The status of the claim, and the values that break it.
+ClaimEnd : { status : U8, broken_by : [Broken(List(U64)), Unbroken] }
+
+run_claim! : ClaimConfig(v), U64, [Forced, Default] => ClaimEnd
 run_claim! = |config, index, certify_override| {
 	Telemetry.row!(11, [("claim_index", index.to_str())])
 	kind = match config.query {
@@ -4426,7 +4623,7 @@ run_claim! = |config, index, certify_override| {
 		("expect_mode", exp_json),
 	]
 	match compile_claim_config(config) {
-		Err(problem) => claim_problem!(base, problem)
+		Err(problem) => { status: claim_problem!(base, problem), broken_by: Unbroken }
 		Ok({ compiled, given_terms }) => {
 			size = Engine.size(compiled)
 			fields = base.concat([
@@ -4444,19 +4641,11 @@ run_claim! = |config, index, certify_override| {
 				Err(problem) => {
 					status = claim_problem!(fields, problem)
 					report_blast!(index, compiled)
-					status
+					{ status, broken_by: Unbroken }
 				}
 				Ok(result) => {
 					for note in result.notes {
-						Telemetry.row!(
-							29,
-							[
-								("severity", Telemetry.string(note.severity)),
-								("code", Telemetry.string(note.code)),
-								("trust_level", Telemetry.string(note.trust_level)),
-								("message", Telemetry.string(note.message)),
-							],
-						)
+						report_note!(note)
 					}
 					proof_steps_json = match result.proof_steps {
 						Ok(steps) => Telemetry.unsigned(steps)
@@ -4501,7 +4690,11 @@ run_claim! = |config, index, certify_override| {
 						report_solution!(index, $solution_index, compiled, values, config.variable_names, proposed)
 						$solution_index = $solution_index + 1
 					}
-					result.status
+					broken_by = match (result.verdict, result.solutions.first()) {
+						("Refuted", Ok(values)) | ("Crashes", Ok(values)) => Broken(values)
+						_ => Unbroken
+					}
+					{ status: result.status, broken_by }
 				}
 			}
 		}
@@ -4587,7 +4780,7 @@ proof_notes = |solved, compiled, auto_skipped, name, clauses| {
 	if folds_to_true(compiled) {
 		$notes = $notes.append(folded_note(name))
 	}
-	$notes.concat(skipped_note(compiled, name))
+	$notes.concat(skipped_note(compiled, name)).append(tried_note(solved.tried, name))
 }
 
 # An open question: the budget ran out, or a certificate was asked for and the
@@ -5359,7 +5552,7 @@ expect {
 				and f.verdict == "Vacuous" and f.vacuous and f.status == 2 and !f.certified
 				and g.verdict == "Incomplete" and !g.vacuous and g.status == 1 and !g.certified
 				and g.vacuity_status == SkippedLiteralFalse
-				and g.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_claim_folds_to_true", "info", "full"), ("solve_disabled_by_truth_false", "caveat", "caveat")]
+				and g.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_claim_folds_to_true", "info", "full"), ("solve_values_tried", "info", "full"), ("solve_disabled_by_truth_false", "caveat", "caveat")]
 				and h.verdict == "Proved" and h.certified and h.certify_requested and h.vacuity_status == CheckedWitnessed and h.solutions.len() == 1
 				and i.verdict == "Vacuous" and i.vacuous and i.status == 2
 				and j.verdict == "Proved" and j.vacuity_status == CheckedWitnessed and j.solutions.len() == 1
@@ -5385,7 +5578,7 @@ expect {
 					and r.status == 1
 					and r.vacuity_status == Incomplete
 					and r.solutions.len() == 1
-					and r.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_vacuity_check_capped", "caveat", "caveat")]
+					and r.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_values_tried", "info", "full"), ("solve_vacuity_check_capped", "caveat", "caveat")]
 			Err(_) => Bool.False
 		}
 		Err(_) => Bool.False
@@ -5430,15 +5623,15 @@ expect {
 				and r1.necessity_status == Redundant
 				and r1.solutions.len() == 1
 				and (r1.proof_steps.map_ok(|s| s > 0) ?? Bool.False)
-				and r1.notes.map(|n| (n.code, n.trust_level)) == [("solve_claim_folds_to_true", "full"), ("solve_redundant_given", "caveat")]
+				and r1.notes.map(|n| (n.code, n.trust_level)) == [("solve_claim_folds_to_true", "full"), ("solve_values_tried", "full"), ("solve_redundant_given", "caveat")]
 				and r2.verdict == "Proved"
 				and r2.certified
 				and r2.necessity_status == Necessary
-				and r2.notes.is_empty()
+				and r2.notes.map(|n| n.code) == ["solve_values_tried"]
 				and r3.verdict == "Proved"
 				and r3.necessity_status == BudgetSkipped
 				and r3.effort.conflicts >= 15
-				and r3.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_necessity_check_gave_up", "caveat", "caveat")]
+				and r3.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_values_tried", "info", "full"), ("solve_necessity_check_gave_up", "caveat", "caveat")]
 		_ => Bool.False
 	}
 }
@@ -5820,4 +6013,56 @@ expect {
 	bad_vals = Solve.values_of(vars, { a: Solve.Uint.from_u8(1), b: Solve.truth(Bool.True) }) == Err(Malformed)
 	inside_rejects = !Engine.inside(decls, [0]) and !Engine.inside(decls, [5, 1, 2]) and !Engine.inside(decls, [1, 0])
 	gen_ok and vals_ok and bad_vals and inside_rejects
+}
+
+# A gate built wrongly lets the solver prove a false claim. Here the formula
+# belongs to `x ^ y == x ^ y` and the claim says `x + y == x ^ y`.
+expect {
+	decls = [{ sort: Number(8), lo: 0, hi: 255 }, { sort: Number(8), lo: 0, hi: 255 }]
+	x = Var(0, 8)
+	y = Var(1, 8)
+	either = Arith(BitXor, x, y)
+	built = Engine.compile(decls, Compare(Eq, either, either))
+	match built {
+		Ok(right) => {
+			wrong = { ..right, term: Compare(Eq, Arith(PlusWrap, x, y), either) }
+			refused = |directly| match decide(wrong, Failing, [], [], 1_000, Off, directly) {
+				Err(Disagreement) => Bool.True
+				_ => Bool.False
+			}
+			kept = match decide(right, Failing, [], [], 1_000, Off, Bool.True) {
+				Ok(solved) => solved.answer == Nothing and solved.certified and solved.tried == { values: 256, met: 256 }
+				Err(_) => Bool.False
+			}
+			refused(Bool.False) and refused(Bool.True) and kept
+		}
+		Err(_) => Bool.False
+	}
+}
+
+# A claim of any size costs about the same to try, down to no values at all.
+expect {
+	decls = [{ sort: Number(8), lo: 0, hi: 255 }]
+	long = |count| All(List.repeat(Compare(Eq, Var(0, 8), Var(0, 8)), count))
+	tried = |count| match Engine.compile(decls, long(count)) {
+		Ok(compiled) => try_values(compiled)
+		Err(_) => Err(Disagreement)
+	}
+	tried(1_000) == Ok({ values: 66, met: 66 }) and tried(70_000) == Ok({ values: 0, met: 0 })
+}
+
+# Tried numbers stay inside every range, the widest and the narrowest included.
+expect {
+	inside = |lo, hi| {
+		decl = { sort: Number(64), lo, hi }
+		var $state = 1
+		var $good = Bool.True
+		for _ in List.repeat({}, 200) {
+			next = random_within(decl, $state)
+			$good = $good and next.value >= lo and next.value <= hi
+			$state = next.state
+		}
+		$good
+	}
+	inside(0, U64.highest) and inside(7, 7) and inside(3, 5) and inside(1, U64.highest)
 }

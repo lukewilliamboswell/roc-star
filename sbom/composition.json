@@ -766,6 +766,11 @@
       "reason": "Compares arithmetic and solver results with Z3."
     },
     {
+      "input": "task:second-checker",
+      "component": "",
+      "reason": "Checks solver proofs in CI with cake_lpr v1.0.0 (https://github.com/tanyongkiam/cake_lpr, commit 033aad53d1733bd4b8ca41cf6f1b5fb5d84f8de2, BSD-3-Clause), whose two source files the task fetches by SHA-256 and builds. Nothing from it ships."
+    },
+    {
       "input": "task:graph",
       "component": "",
       "reason": "Compares temporal search with a finite graph oracle."
