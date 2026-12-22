@@ -251,6 +251,41 @@ SourcePane := [].{
 		}
 	}
 
+	## Why a profile or a benchmark has no source, and what to do about it.
+	## Only a build without debug info is told to use `--debug`.
+	no_source : Decode.Slice -> Str
+	no_source = |data| {
+		no_debug = Decode.text(Decode.first(data, "run_meta"), "debug_info") == "0" or Decode.rows(data, "notes").any(|n| Decode.text(n, "message").starts_with("no debug info"))
+		missing = Decode.rows(data, "frames").fold(
+			[],
+			|names, r| {
+				name = Decode.text(r, "module")
+				if Decode.text(r, "kind") != "roc" or Decode.uint(r, "line") == 0 or name.is_empty() or names.contains(name) {
+					names
+				} else {
+					names.append(name)
+				}
+			},
+		)
+		if no_debug {
+			"No source is shown, because the program was built without debug info. Build it again with roc build --debug, then record again. The measurements here are valid without it."
+		} else if missing.is_empty() {
+			"No source is shown, because no recorded sample or allocation has a line of Roc source."
+		} else {
+			"No source is shown, because the source of ${Str.join_with(missing, ", ")} was not found when this was recorded. Record again with --source-dir=DIR, where DIR is the directory that holds it."
+		}
+	}
+
+	expect {
+		frame = |module_, line, kind| [("module", module_), ("line", line), ("kind", kind)]
+		says = |doc, words| SourcePane.no_source(doc).contains(words)
+		known = [("frames", [frame("Queue", "2", "roc"), frame("Queue", "9", "roc"), frame("List", "3", "builtin")])]
+		off = [("run_meta", [[("debug_info", "0")]]), ("frames", [frame("Queue", "0", "roc")])]
+		noted = [("notes", [[("message", "no debug info: rebuild with --debug for Roc function names and lines")]])]
+		says(off, "roc build --debug") and says(noted, "roc build --debug") and says(known, "the source of Queue was not found")
+			and !says(known, "--debug") and says([], "no recorded sample") and !says([], "--debug")
+	}
+
 	# -------------------------------------------------- which file is shown
 
 	## Recorded stacks: a document with its frames, and the series to read.
