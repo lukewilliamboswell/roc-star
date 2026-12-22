@@ -280,8 +280,8 @@ per-target SBOM sidecars and records them in a schema-3 aggregate manifest.
 For publication candidates it attests the manifest, all three archives and
 their SBOM sidecars. It has
 no publication authority. Release new inputs for changes to their sources,
-runtimes/toolchains, flags, targets, security fixes, or the macOS and Windows
-adapters compiled into the libFuzzer archive. The macOS coverage shim stays with `libhost.a`.
+runtimes/toolchains, flags, targets, security fixes, or the adapters
+compiled into the libFuzzer archive. The macOS coverage shim stays with `libhost.a`.
 
 `Publish link inputs` runs trusted controller code pinned to a reviewed full
 `roc-automation` commit. It dispatches the producer at the exact same-repository
@@ -382,9 +382,16 @@ The fully static build excludes `FuzzerInterceptors.cpp`. Its wrappers
 locate libc functions through `dlsym`, which is not usable in the static
 musl executable. The standard libFuzzer scheduler, mutators, corpus
 engine, crash handling, and minimization and merge steps remain unchanged.
-libFuzzer repeats a step by restarting the program through a shell with unquoted
-arguments, so `minimize` and `reduce-corpus` repeat the steps from
-`src/quality_runner.zig` instead, and work in a path with spaces.
+
+libFuzzer starts its workers (`-jobs`, `-fork`) and the steps of `-merge` and
+`-minimize_crash` by restarting the program through a shell with unquoted
+arguments. `src/fuzzer_command.cpp` takes the place of those functions on every
+target: it starts the program directly, so any path and target name works, and
+makes a merge fail when its worker stopped before the last input. The upstream
+source stays as published: the build renames its functions with a define.
+`minimize` and `reduce-corpus` do not use these loops; `src/quality_runner.zig`
+repeats the steps itself and checks each result.
+
 Roc's compare and switch instrumentation still supplies value feedback.
 
 The macOS target includes `FuzzerInterceptors.cpp`: its `dlsym` lookups
@@ -440,11 +447,6 @@ COFF import stubs (`advapi32.lib`, `bcrypt.lib`, `kernel32.lib`, `ntdll.lib`,
 MinGW-w64 `.def`/`.def.in` definitions via `zig dlltool`, archives `host.lib`
 (`src/main.zig`, `src/windows.c`, `src/sqlite/report_sqlite.c`), and writes
 `platform/targets/x64mingw/SHA256SUMS`.
-
-libFuzzer starts its own workers (`-jobs`, `-fork`, `-merge`) through
-`cmd.exe`, which cannot run a program without an `.exe` suffix or a path with a
-space. `src/windows_fuzzer_command.cpp` starts them directly. The upstream
-source stays as published: the build renames its functions with a define.
 
 Current compatibility boundaries:
 
