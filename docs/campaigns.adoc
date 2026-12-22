@@ -217,7 +217,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET explore [CORPUS] [OPTIONS]` |Run coverage-guided exploration independently (requires a `--fuzz` build; without one the search is blind, and a campaign that finds nothing is `inconclusive`).
 |`TARGET examples` |List declared example names, revisions, and input digests.
 |`TARGET show INPUT` |Display the decoded human-readable representative of a saved input.
-|`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace.
+|`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace. `INPUT` can be xref:#run-a-command-on-a-recorded-input[an input in a suite recording], also for `show`, `retain` and `minimize`.
 |`TARGET validate SOURCE... [--format=MODE] [--query-file=FILE.sql]` |Check recordings from SQLite databases or Quint ADR-015 `.itf.json` trace files against a trace target; see xref:traces.adoc#check-recorded-runs[Check recorded runs against a model]. A trace target refuses `run`, `explore`, `minimize`, `reduce-corpus` and raw libFuzzer mode with exit status 2.
 |`TARGET check --certify --health=PATH` |(Standalone `Model` explore or `Solve` target.) Run `check` or `run` with optional `--certify` (`ROC_STAR_SOLVE_CERTIFY=1`) and `--health=PATH` (`ROC_STAR_HEALTH_PATH`).
 |`TARGET measure INPUT` |Print one input's named allocation observations as JSON.
@@ -232,6 +232,52 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET serve RESULTS.sqlite [--port=N] [--no-open]` |Serve a saved SQLite suite report over `127.0.0.1` in a browser.
 |`TARGET raw [LIBFUZZER_ARG...]` |Pass flags directly to the embedded libFuzzer engine; see xref:internals.adoc#use-the-libfuzzer-interface[Use the libFuzzer interface].
 |===
+
+[#read-the-verdict]
+=== Verdict lines
+
+`check`, `run`, `replay` and `validate` print one line on standard output,
+`NAME: VERDICT`. The verdict is `passed`, `failed`, `inconclusive`, `error` or
+`skipped`; `validate` prints one line for each recording. Any verdict but
+`passed` is followed by the reason and, when the input is known, by the input as
+the target's `show` prints it:
+
+[source,text]
+----
+stack-push-pop: failed
+  pop did not undo push
+  input: { initial: [], pushed: 7 }
+----
+
+These lines hold no paths, times or numbers of attempts, so a script or a test can compare
+them exactly. Everything else goes to standard error, including the saved input
+and the commands to run next. With `--agent`, the report replaces both.
+
+[#run-a-command-on-a-recorded-input]
+=== Inputs in a suite recording
+
+`replay`, `show`, `minimize` and `retain` also read an input out of the database
+that `suite` wrote. The recording names the target, so a finding needs only its
+number:
+
+[source,sh]
+----
+TARGET replay results.sqlite --finding=1
+TARGET minimize results.sqlite --finding=1
+TARGET retain results.sqlite --finding=1 --name=empty-stack
+TARGET show results.sqlite --witness=4 --target=stack-push-pop
+----
+
+`replay` exits with `1` while the finding still fails, and with `0` once a
+rebuilt program passes it, so it is also the command that verifies a fix. It
+runs the minimized input and the one first found, under the budgets of the
+recording. When the program is the very one that made the recording and the
+input passes, the failure is unstable, not fixed: the verdict is `inconclusive`
+and the exit status `1`.
+
+The command saves the input under `.roc-star/inputs/`. `minimize` writes to a new
+file in `.roc-star/minimized/` unless you name an `OUTPUT`, and `retain` writes to
+`.roc-star/retained/` unless you pass `--output`. Each prints the path.
 
 === Campaign and reporting options
 

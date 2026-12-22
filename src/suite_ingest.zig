@@ -1012,10 +1012,7 @@ fn saveLineCosts(a: Allocator, d: db.Database, target: i64, probe_seq: i64, asse
 
 /// The reason one input failed, from its log lines and its trace.
 fn findingOf(a: Allocator, kind: []const u8, messages: Json, trace: Json) !reasons.Finding {
-    if (std.mem.eql(u8, kind, "trace_violation")) for (rows(get(trace, "rules"))) |rule| {
-        if (get(rule, "passed") != .bool or boolean(get(rule, "passed"))) continue;
-        return .{ .message = try reasons.traceRule(a, str(get(rule, "kind")) orelse "", str(get(rule, "a")) orelse "", str(get(rule, "b")) orelse "", int(get(rule, "expected")) orelse 0, int(get(rule, "observed_a")) orelse 0) };
-    };
+    if (std.mem.eql(u8, kind, "trace_violation")) if (try reasons.brokenTraceRule(a, trace)) |why| return .{ .message = why };
     const lines = try a.alloc([]const u8, rows(messages).len);
     for (rows(messages), lines) |message, *line| line.* = str(message) orelse "";
     return reasons.finding(a, kind, lines);
