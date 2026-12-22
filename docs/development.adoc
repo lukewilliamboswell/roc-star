@@ -383,7 +383,10 @@ before that dispatch when only candidate validation is authorized.
 The fully static build excludes `FuzzerInterceptors.cpp`. Its wrappers
 locate libc functions through `dlsym`, which is not usable in the static
 musl executable. The standard libFuzzer scheduler, mutators, corpus
-engine, crash handling, minimizer, and merge engine remain unchanged.
+engine, crash handling, and minimization and merge steps remain unchanged.
+libFuzzer repeats a step by restarting the program through a shell with unquoted
+arguments, so `minimize` and `reduce-corpus` repeat the steps from
+`src/quality_runner.zig` instead, and work in a path with spaces.
 Roc's compare and switch instrumentation still supplies value feedback.
 
 The macOS target includes `FuzzerInterceptors.cpp`: its `dlsym` lookups
