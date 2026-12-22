@@ -34,7 +34,6 @@ fn forClaims(comptime key: []const u8, comptime table: []const u8, comptime orde
 const run_metadata: Query = .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1" };
 /// How roc-star was built. A debug build distorts every measurement.
 const host: Query = .{ .key = "host", .statement = "SELECT value AS build FROM trace_meta WHERE key='host_build'", .requires_table = "trace_meta" };
-const navigation: Query = .{ .key = "navigation", .statement = "SELECT target_id,name,kind FROM targets ORDER BY seq_order" };
 
 const overview = [_]Query{
     run_metadata,
@@ -135,6 +134,7 @@ const fuzz = [_]Query{
     scoped("trace_events", "fuzz_trace_events", "scope_kind,example_id,seq"),
     scoped("trace_rules", "fuzz_trace_rules", "rule_id"),
     scoped("findings", "fuzz_findings", "finding_id"),
+    witnesses("SELECT witness_id FROM fuzz_findings WHERE target_id=?1 UNION SELECT minimized_witness_id FROM fuzz_findings WHERE target_id=?1"),
     scoped("frontier", "fuzz_worst_frontier", "metric,size_class_bytes"),
 };
 const model = [_]Query{
@@ -158,7 +158,21 @@ const solve = [_]Query{
     forClaims("blast_ops", "solve_blast_ops", "claim_id,clauses_added DESC,op_name,width_bits"),
     forClaims("eval_nodes", "solve_eval_nodes", "claim_id,solution_index,node_id"),
 };
+/// One row for each mutant with the summary of its check. A check without a
+/// recorded mutant still has one row.
+const mutants = [_]Query{
+    scoped_assurance,
+    .{
+        .key = "mutants",
+        .statement = "SELECT m.slot,m.name,m.outcome,m.kill_kind,m.primary_rule,m.phase,m.states_visited,m.steps_checked,m.duration_ms,m.witness_id,m.witness_text,m.error_message," ++
+            "s.baseline_ok,s.baseline_status,s.baseline_duration_ms,s.total_mutants,s.seconds_per_mutant FROM targets t LEFT JOIN mutant_summaries s ON s.target_id=t.target_id" ++
+            " LEFT JOIN mutant_results m ON m.target_id=t.target_id WHERE t.target_id=?1 ORDER BY m.slot",
+        .requires_table = "mutant_summaries",
+    },
+    witnesses("SELECT witness_id FROM mutant_results WHERE target_id=?1"),
+};
 const profile = [_]Query{
+    witnesses("SELECT witness_id FROM (SELECT witness_id FROM profile_inputs WHERE target_id=?1 ORDER BY input_id LIMIT 40)"),
     scoped("inputs", "profile_inputs", "input_id"),
     scoped("weights", "profile_weights", "series,stack_id"),
     scoped("lines", "profile_coverage_lines", "source_id,line"),
@@ -169,6 +183,7 @@ const profile = [_]Query{
 };
 
 const profile_probe = [_]Query{
+    witnesses("SELECT witness_id FROM (SELECT witness_id FROM profile_inputs WHERE target_id=?1 AND probe_seq=?2 ORDER BY input_id LIMIT 40)"),
     .{ .key = "inputs", .statement = "SELECT * FROM profile_inputs WHERE target_id=?1 AND probe_seq=?2 ORDER BY input_id" },
     .{ .key = "weights", .statement = "SELECT * FROM profile_weights WHERE target_id=?1 AND probe_seq=?2 ORDER BY series,stack_id" },
     .{ .key = "lines", .statement = "SELECT * FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2 ORDER BY source_id,line" },
@@ -229,10 +244,13 @@ const flame = [_]Query{
     .{ .key = "frames", .statement = flame_cte ++ " SELECT * FROM frames WHERE frame_id IN (SELECT j.value FROM w JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j) ORDER BY frame_id" },
 };
 
-const witness = [_]Query{.{
-    .key = "witness",
-    .statement = "SELECT witness_id,sha256,byte_len,shown_text,lower(hex(substr(raw_bytes,1,256))) AS hex_preview FROM witnesses WHERE witness_id=?1",
-}};
+const witness_select = "SELECT witness_id,sha256,byte_len,shown_text,lower(hex(substr(raw_bytes,1,256))) AS hex_preview FROM witnesses WHERE ";
+const witness = [_]Query{.{ .key = "witness", .statement = witness_select ++ "witness_id=?1" }};
+/// The inputs that a check is likely to show first come with it, so that they
+/// do not appear late. The page asks for any other one by its id.
+fn witnesses(comptime chosen: []const u8) Query {
+    return .{ .key = "witnesses", .statement = witness_select ++ "byte_len<=65536 AND witness_id IN (" ++ chosen ++ ") LIMIT 40" };
+}
 const source = [_]Query{.{ .key = "source", .statement = "SELECT * FROM source_files WHERE source_id=?1" }};
 const target = scoped("target", "targets", "target_id");
 /// The notes of one target and of the whole run, which limit it as well.
@@ -329,7 +347,6 @@ fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query
     if (detail) |from| {
         _ = try queryRows(database, &out, &j, run_metadata, .{}, 0);
         _ = try queryRows(database, &out, &j, host, .{}, 0);
-        _ = try queryRows(database, &out, &j, navigation, .{}, 0);
         _ = try queryRows(database, &out, &j, target, params, 1);
         _ = try queryRows(database, &out, &j, notes, params, 1);
         _ = try queryRows(database, &out, &j, related_links, params, 1);
@@ -389,6 +406,7 @@ fn userQuery(arena: std.mem.Allocator, database: db.Database, body: []const u8) 
 fn isDiscipline(kind: []const u8, discipline: []const u8) bool {
     if (eql(u8, discipline, "bench")) return eql(u8, kind, "bench_workload") or eql(u8, kind, "bench_scenario");
     if (eql(u8, discipline, "model")) return eql(u8, kind, "model_explore");
+    if (eql(u8, discipline, "mutants")) return eql(u8, kind, "model_mutants") or eql(u8, kind, "fuzz_mutants");
     return eql(u8, kind, discipline);
 }
 
@@ -468,7 +486,7 @@ fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: s
         if (serve.queryParam(arena, req.query, "probe")) |value| params.case_id = parseId(value) orelse return error.BadId;
         return .{ .body = try slice(arena, database, &profile_probe, params, 2, from) };
     }
-    const queries: []const Query = if (eql(u8, discipline, "bench")) &bench else if (eql(u8, discipline, "fuzz")) &fuzz else if (eql(u8, discipline, "model")) &model else if (eql(u8, discipline, "solve")) &solve else if (eql(u8, discipline, "profile")) &profile else return error.NotFound;
+    const queries: []const Query = if (eql(u8, discipline, "bench")) &bench else if (eql(u8, discipline, "fuzz")) &fuzz else if (eql(u8, discipline, "model")) &model else if (eql(u8, discipline, "solve")) &solve else if (eql(u8, discipline, "mutants")) &mutants else if (eql(u8, discipline, "profile")) &profile else return error.NotFound;
     return .{ .body = try slice(arena, database, queries, params, 1, from) };
 }
 
@@ -789,9 +807,8 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     const model_body = State.handle(&state, reply, "model/2", get);
     try std.testing.expectEqual(@as(u16, 200), model_body.status);
     const model_read = try std.json.parseFromSlice(std.json.Value, reply, model_body.body, .{});
-    const navigation_rows = model_read.value.object.get("navigation").?.array.items;
-    try std.testing.expectEqual(@as(usize, 6), navigation_rows.len);
-    try std.testing.expectEqualStrings("profile", navigation_rows[4].object.get("kind").?.string);
+    // The page reads the list of checks once, from the answer for the suite.
+    try std.testing.expect(model_read.value.object.get("navigation") == null);
     const model_claims = model_read.value.object.get("claims").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), model_claims.len);
     try std.testing.expectEqualStrings("sym_step", model_claims[0].object.get("name").?.string);
@@ -814,6 +831,15 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         }
     }
     try std.testing.expect(saw_mutant_link);
+
+    const mutants_resp = State.handle(&state, reply, "mutants/6", get);
+    try std.testing.expectEqual(@as(u16, 200), mutants_resp.status);
+    const mutants_read = try std.json.parseFromSlice(std.json.Value, reply, mutants_resp.body, .{});
+    const mutant_rows = mutants_read.value.object.get("mutants").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), mutant_rows.len);
+    try std.testing.expectEqual(@as(i64, 4), mutant_rows[0].object.get("total_mutants").?.integer);
+    try std.testing.expectEqual(@as(usize, 1), mutants_read.value.object.get("related_links").?.array.items.len);
+    try std.testing.expectEqual(@as(u16, 404), State.handle(&state, reply, "mutants/2", get).status);
 
     const solve_resp = State.handle(&state, reply, "solve/1", get);
     try std.testing.expectEqual(@as(u16, 200), solve_resp.status);
