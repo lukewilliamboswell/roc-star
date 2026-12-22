@@ -5,6 +5,7 @@
     (run-effect 1)
     (expect-text (test-id "witness-text") "ROC!\\x01\\x00\\x00\\x00\\x00\\x00")
     (expect-text (test-id "witness-size") "10 bytes. A byte that cannot be printed is written as \\x and two hex digits.")
+    (expect-text (test-id "witness-bytes") "10 bytes in hex, with the printable character below")
     (expect-absent (text "Copy text") :never-drawn)
     (click (text "Copy stored hex"))
     (expect-clipboard "524f4321010000000000")
