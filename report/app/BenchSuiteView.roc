@@ -912,17 +912,22 @@ BenchSuiteView := [].{
 			and BenchSuiteView.provenance([], "cpu_ns").contains("without waits") and BenchSuiteView.provenance([], "ns").contains("waits included")
 	}
 
-	## Another cost that grows faster than the plotted one and than linearly.
+	## Another cost that grows faster than the plotted one and than linearly. Only
+	## two fits can be compared. A plotted cost without a fit has an unknown
+	## growth, not none, unless every size cost nothing.
 	steeper : Decode.Slice, Str -> Str
 	steeper = |data, metric| {
-		steep = |r| Decode.number(r, "exponent") ?? 0
-		plotted = steep(BenchPlots.growth_for(data, metric))
-		worst = Decode.rows(data, "growth").keep_if(|r| Decode.uint(r, "points") >= 2 and Decode.text(r, "metric") != metric and steep(r) >= 1.35 and steep(r) > plotted + 0.05).fold(
+		exponent = |r| Decode.number(r, "exponent")
+		steep = Decode.rows(data, "growth").keep_if(|r| Decode.uint(r, "points") >= 2 and Decode.text(r, "metric") != metric and (exponent(r).map_ok(|n| n >= 1.35) ?? False))
+		over = match exponent(BenchPlots.growth_for(data, metric)) {
+			Ok(plotted) => steep.keep_if(|r| exponent(r).map_ok(|n| n > plotted + 0.05) ?? False)
+			Err(_) => if (BenchPlots.gaps(data, metric, Linear, []).all_zero) steep else []
+		}
+		worst = over.fold(
 			[],
-			|best, r| if best.is_empty() or steep(r) > steep(best) {
-				r
-			} else {
-				best
+			|best, r| match (exponent(r), exponent(best)) {
+				(Ok(n), Ok(most)) if n <= most => best
+				_ => r
 			},
 		)
 		if worst.is_empty() {
@@ -1628,6 +1633,26 @@ expect {
 	page = growth_page("full", [("max_growth_declared", "Linear"), ("max_growth_over", "0"), ("max_growth_judged", "0")])
 	told = page.drop_if(|(key, _)| key == "target").append(("target", [[("target_id", "1"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "caveat")]])).append(("notes", [[("note_id", "1"), ("target_id", "1"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The declared Linear limit was not judged against size: a --fuzz build distorts time.")]]))
 	BenchSuiteView.growth_line(told, "ns") == "Requested bytes growth is steeper than that of wall time: n^2.05 (quadratic)."
+}
+
+## A cost without a fit has no growth to compare with. One that is zero at every
+## size has none.
+expect {
+	page = growth_page("full", [])
+	without = |medians| page.map(
+		|(key, rows)| match key {
+			"growth" => (key, rows.keep_if(|r| Decode.text(r, "metric") != "ns"))
+			"metrics" => (key, medians.map_with_index(|m, i| [("case_id", i.to_str()), ("metric", "ns"), ("median", m)]))
+			_ => (key, rows)
+		},
+	).append(("cases", medians.map_with_index(|_, n| [("case_id", n.to_str()), ("x_value", (n + 1).to_str())])))
+	unfitted = page.map(|(key, rows)| if (key == "growth") (key, rows.map(|r| if (Decode.text(r, "metric") == "ns") r.drop_if(|(k, _)| k == "exponent") else r)) else (key, rows))
+	said = "Requested bytes growth is steeper than that of wall time: n^2.05 (quadratic)."
+	BenchSuiteView.steeper(page, "ns") == said
+		and BenchSuiteView.steeper(unfitted, "ns").is_empty()
+		and BenchSuiteView.steeper(without(["2", "9"]), "ns").is_empty()
+		and BenchSuiteView.steeper(without(["0", ""]), "ns").is_empty()
+		and BenchSuiteView.steeper(without(["0", "0"]), "ns") == said
 }
 
 ## The growth that is ruled out is said beside the plot and in the full

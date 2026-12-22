@@ -1,3 +1,4 @@
+import Once
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Chart
@@ -88,75 +89,65 @@ DrawFlame := [].{
 		}
 	}
 
-	Indexed : { doc : Profile.Model, stack_ids : Dict(U64, U64), samples : List(Decode.Row) }
+	Role : [Entry, Library, Other]
+
+	Sample : { stack : U64, series : Str, weight : U64, other : U64 }
+
+	## The recorded stacks once read: each a list of functions, root first.
+	Indexed : { fns : List(Flame.Fn), roles : List(DrawFlame.Role), stacks : List(List(U64)), samples : List(DrawFlame.Sample) }
 
 	indexed : Decode.Slice -> DrawFlame.Indexed
 	indexed = |data| {
 		frames = Decode.rows(data, "frames")
 		stack_rows = Decode.rows(data, "stacks")
-		frame_ids = Dict.from_list(frames.map_with_index(|r, i| (Decode.uint(r, "frame_id"), i)))
+		{ fns, of_frame } = Flame.functions(frames.map(DrawFlame.frame))
+		fn_ids = Dict.from_list(frames.map_with_index(|r, i| (Decode.uint(r, "frame_id"), of_frame.get(i) ?? 0)))
 		stack_ids = Dict.from_list(stack_rows.map_with_index(|r, i| (Decode.uint(r, "stack_id"), i)))
-		stacks = stack_rows.map(
-			|r| {
-				ids = (Scan.uints(Decode.text(r, "frame_ids_json").to_utf8(), 0).map_ok(|result| result.value)) ?? []
-				ids.fold(
-					[],
-					|xs, id| match frame_ids.get(id) {
-						Ok(index) => xs.append(index)
-						Err(_) => xs
-					},
-				)
-			},
-		)
-		{ doc: { ..Profile.empty, frames: frames.map(DrawFlame.frame), stacks }, stack_ids, samples: Decode.rows(data, "weights") }
+		{
+			fns,
+			roles: fns.map(
+				|f| match f.kind {
+					Platform if ["roc_star_run", "run_for_host!", "Target.run!"].contains(f.name) => Entry
+					Runtime => Library
+					_ => Other
+				},
+			),
+			stacks: stack_rows.map(|r| ((Scan.uints(Decode.text(r, "frame_ids_json").to_utf8(), 0).map_ok(|result| result.value)) ?? []).keep_oks(|id| fn_ids.get(id))),
+			samples: Decode.rows(data, "weights").keep_oks(
+				|r| stack_ids.get(Decode.uint(r, "stack_id")).map_ok(|stack| { stack, series: Decode.text(r, "series"), weight: Decode.uint(r, "weight"), other: Decode.uint(r, "diff_weight") }),
+			),
+		}
 	}
 
-	tree : DrawFlame.Indexed, Str, (Decode.Row -> U64), Flame.Options -> Flame.Tree
-	tree = |rows, series, weight_of, opts| {
-		weights = rows.samples.fold(
-			[],
-			|xs, r| {
-				key = Decode.text(r, "series")
-				if !key.is_empty() and key != series {
-					xs
-				} else {
-					match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
-						Ok(stack) => xs.append({ stack, weight: weight_of(r) })
-						Err(_) => xs
-					}
-				}
-			},
-		)
-		total = weights.fold(0.U64, |n, w| n + w.weight)
-		Flame.tree(rows.doc, { key: series, unit: "", interval_ns: 0, weights, total }, opts)
-	}
+	## The samples of one series. A comparison has no series.
+	of_series : DrawFlame.Indexed, Str -> List(DrawFlame.Sample)
+	of_series = |rows, series| rows.samples.keep_if(|s| s.series.is_empty() or s.series == series)
+
+	tree : DrawFlame.Indexed, Str, (DrawFlame.Sample -> U64), Flame.Options -> Flame.Tree
+	tree = |rows, series, weight_of, opts| Flame.tree_of(rows.fns, DrawFlame.of_series(rows, series).map(|s| { ids: rows.stacks.get(s.stack) ?? [], weight: weight_of(s) }), opts)
 
 	Diff : { left : Flame.Tree, right : Flame.Tree, dropped : U64, even : Bool, first : Str, last : Str }
 	Settings : { search : Str, fold : Bool, inverted : Bool, trim : Bool }
 
-	common_prefix : List(U64), List(U64) -> List(U64)
-	common_prefix = |a, b| {
+	common_length : List(U64), List(U64), U64 -> U64
+	common_length = |a, b, most| {
 		var $n = 0
-		while $n < a.len() and $n < b.len() and a.get($n) == b.get($n) {
+		while $n < most and $n < a.len() and $n < b.len() and a.get($n) == b.get($n) {
 			$n = $n + 1
 		}
-		a.take_first($n)
+		$n
 	}
 
 	## How many frames at the outer end of a stack belong to roc-star: down to
 	## the last of its entry points, and the runtime frames that lead from there
 	## to other code. At least one frame stays.
-	harness : List(Profile.Frame), List(U64) -> U64
-	harness = |frames, stack| {
-		at = |i| match stack.get(i) {
-			Ok(id) => frames.get(id) ?? DrawFlame.no_frame
-			Err(_) => DrawFlame.no_frame
-		}
+	harness : List(DrawFlame.Role), List(U64) -> U64
+	harness = |roles, stack| {
+		role = |i| roles.get(stack.get(i) ?? 0) ?? Other
 		var $end = 0.U64
 		var $i = 0.U64
 		while $i < stack.len() {
-			f = at($i)
-			if f.kind == Platform and ["roc_star_run", "run_for_host!", "Target.run!"].contains(f.name) {
+			if role($i) == Entry {
 				$end = $i + 1
 			}
 			$i = $i + 1
@@ -165,14 +156,11 @@ DrawFlame := [].{
 			return 0
 		}
 		var $after = $end
-		while $after < stack.len() and at($after).kind == Runtime {
+		while $after < stack.len() and role($after) == Library {
 			$after = $after + 1
 		}
 		(if ($after < stack.len()) $after else $end).min(stack.len() - 1)
 	}
-
-	no_frame : Profile.Frame
-	no_frame = { name: "?", mod_name: "", line: 0, kind: Unknown, inlined: False }
 
 	Trimmed : { rows : DrawFlame.Indexed, dropped : U64, even : Bool, first : Str, last : Str }
 
@@ -181,37 +169,34 @@ DrawFlame := [].{
 	## of them have in common but for one frame. No weight is lost.
 	trimmed_indexed : DrawFlame.Indexed, Bool, Str -> DrawFlame.Trimmed
 	trimmed_indexed = |rows, diff, series| {
-		shown = |r| diff or ["", series].contains(Decode.text(r, "series"))
-		is_used = |r| shown(r) and (Decode.uint(r, "weight") > 0 or (diff and Decode.uint(r, "diff_weight") > 0))
-		used = rows.samples.keep_if(is_used).keep_oks(
-			|r| match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
-				Ok(i) => rows.doc.stacks.get(i).map_err(|_| Missing)
-				Err(_) => Err(Missing)
+		shown = |s| (diff or s.series.is_empty() or s.series == series) and (s.weight > 0 or (diff and s.other > 0))
+		used = Set.from_list(rows.samples.keep_if(shown).map(|s| s.stack))
+		bare = rows.stacks.map(
+			|s| {
+				own = DrawFlame.harness(rows.roles, s)
+				{ own, rest: s.drop_first(own) }
 			},
 		)
-		bare = |s| s.drop_first(DrawFlame.harness(rows.doc.frames, s))
-		first_bare = bare(used.first() ?? [])
-		common = used.fold(first_bare, |held, s| DrawFlame.common_prefix(held, bare(s)))
-		prefix = common.take_first(common.len().max(1) - 1)
-		cut = |s| {
-			own = DrawFlame.harness(rows.doc.frames, s)
-			if s.drop_first(own).take_first(prefix.len()) == prefix {
-				own + prefix.len()
-			} else {
-				own
-			}
+		of_used = used.to_list().keep_oks(|i| bare.get(i))
+		outer = of_used.first().map_ok(|b| b.rest) ?? []
+		common = of_used.fold(outer.len(), |n, b| DrawFlame.common_length(outer, b.rest, n)).max(1) - 1
+		cut = |b| if DrawFlame.common_length(outer, b.rest, common) == common {
+			b.own + common
+		} else {
+			b.own
 		}
-		most = used.fold({ n: 0.U64, stack: [] }, |held, s| if (cut(s) > held.n) { n: cut(s), stack: s } else held)
-		if most.n == 0 {
+		most = of_used.fold(0.U64, |n, b| n.max(cut(b)))
+		if most == 0 {
 			return { rows, dropped: 0, even: True, first: "", last: "" }
 		}
-		name = |i| Fmt.pretty_fn((rows.doc.frames.get(most.stack.get(i) ?? 0) ?? DrawFlame.no_frame).name)
+		longest = used.to_list().find_first(|i| bare.get(i).map_ok(|b| cut(b) == most) ?? False) ?? 0
+		name = |i| Fmt.pretty_fn((rows.fns.get((rows.stacks.get(longest) ?? []).get(i) ?? 0) ?? { name: "?", mod_name: "", kind: Unknown }).name)
 		{
-			rows: { ..rows, doc: { ..rows.doc, stacks: rows.doc.stacks.map(|s| s.drop_first(cut(s))) } },
-			dropped: most.n,
-			even: used.all(|s| cut(s) == most.n),
+			rows: { ..rows, stacks: bare.map(|b| b.rest.drop_first(cut(b) - b.own)) },
+			dropped: most,
+			even: of_used.all(|b| cut(b) == most),
 			first: name(0),
-			last: name(most.n - 1),
+			last: name(most - 1),
 		}
 	}
 
@@ -236,8 +221,8 @@ DrawFlame := [].{
 	shares = |data, opts| {
 		rows = DrawFlame.indexed(data)
 		{
-			left: DrawFlame.tree(rows, "", |r| Decode.uint(r, "weight"), opts),
-			right: DrawFlame.tree(rows, "", |r| Decode.uint(r, "diff_weight"), opts),
+			left: DrawFlame.tree(rows, "", |s| s.weight, opts),
+			right: DrawFlame.tree(rows, "", |s| s.other, opts),
 			dropped: 0,
 			even: True,
 			first: "",
@@ -258,177 +243,184 @@ DrawFlame := [].{
 	workbench = |data, series, selection, diff| {
 		initial : DrawFlame.Settings
 		initial = { search: "", fold: False, inverted: False, trim: True }
-		Engine.state(
-			initial,
-			|cfg| {
-				opts = cfg.signal().map(|s| { fold: s.fold, inverted: s.inverted })
-				trim_on = cfg.signal().map(|s| s.trim)
-				trees = { data: data.lift(), series: series.lift(), opts, trim_on }.Engine.Signal.map(
-					|d| {
-						raw = DrawFlame.indexed(d.data)
-						# What it could trim is known when it is off too.
-						able = DrawFlame.trimmed_indexed(raw, diff, d.series)
-						trimmed = if d.trim_on and !d.opts.inverted {
-							able
-						} else {
-							{ ..able, rows: raw }
-						}
-						if diff {
-							{
-								left: DrawFlame.tree(trimmed.rows, "", |r| Decode.uint(r, "weight"), d.opts),
-								right: DrawFlame.tree(trimmed.rows, "", |r| Decode.uint(r, "diff_weight"), d.opts),
-								dropped: trimmed.dropped,
-								even: trimmed.even,
-								first: trimmed.first,
-								last: trimmed.last,
-							}
-						} else {
-							t = DrawFlame.tree(trimmed.rows, d.series, |r| Decode.uint(r, "weight"), d.opts)
-							{ left: t, right: t, dropped: trimmed.dropped, even: trimmed.even, first: trimmed.first, last: trimmed.last }
-						}
-					},
-				)
-				query = cfg.signal().map(|s| s.search)
-				zoom = trees.map2(
-					selection.signal(),
-					|d, id| {
-						node = U64.from_str(id.split_on("@").first() ?? "") ?? 0
-						if id.contains("@") and node < d.right.node_fn.len() and Flame.fn_key(Flame.fn_of(d.right, node)) == DrawFlame.focus_key(id) {
-							node
-						} else {
-							0
-						}
-					},
-				)
-				focused = data.lift().map2(
-					selection.signal(),
-					|doc, id| {
-						key = DrawFlame.focus_key(id)
-						frames = Decode.rows(doc, "frames")
-						frames.find_first(|r| Decode.text(r, "frame_id") == key).map_ok(DrawFlame.frame_key) ?? key
-					},
-				)
-				geometry = { trees, query, zoom, focused }.Engine.Signal.map(|d| DrawFlame.layout(d.trees, d.zoom, d.query, d.focused, diff))
-				breadcrumb = trees.map2(
-					zoom,
-					|d, node| Flame.path(d.right, node).map(
-						|i| {
-							f = Flame.fn_of(d.right, i)
-							{ id: node_key(i, f), label: Fmt.pretty_fn(f.name) }
-						},
-					),
-				)
-				label = if diff {
-					"Stack shares compared"
+		# A signal is worked out again for each reader. What is made from every
+		# stack is held, so it is made once a change.
+		Once.derive(
+			data.map(DrawFlame.indexed),
+			|held| Engine.state(
+				initial,
+				|cfg| {
+					opts = cfg.signal().map(|s| { fold: s.fold, inverted: s.inverted })
+					trim_on = cfg.signal().map(|s| s.trim)
+					Once.derive(
+						{ rows: held.lift().read(), series: series.lift().lift(), opts, trim_on }.Engine.Signal.map(|d| DrawFlame.built(d.rows, d.series, d.opts, d.trim_on, diff)),
+						|trees| DrawFlame.bench_page(trees, held.lift().lift(), data.lift().lift().lift(), series.lift().lift().lift(), cfg.lift(), selection, diff),
+					)
+				},
+			),
+		)
+	}
+
+	built : DrawFlame.Indexed, Str, Flame.Options, Bool, Bool -> DrawFlame.Diff
+	built = |raw, series, opts, trim_on, diff| {
+		# What it could trim is known when it is off too.
+		able = DrawFlame.trimmed_indexed(raw, diff, series)
+		rows = if (trim_on and !opts.inverted) able.rows else raw
+		right = DrawFlame.tree(rows, series, if (diff) |s| s.other else |s| s.weight, opts)
+		left = if (diff) DrawFlame.tree(rows, series, |s| s.weight, opts) else right
+		{ left, right, dropped: able.dropped, even: able.even, first: able.first, last: able.last }
+	}
+
+	bench_page : Once(ctx, DrawFlame.Diff), Once(ctx, DrawFlame.Indexed), Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, DrawFlame.Settings), Engine.Cell(st, Str), Bool -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	bench_page = |tree_once, held, data, series, cfg, selection, diff| {
+		trees = tree_once.read()
+		opts = cfg.signal().map(|s| { fold: s.fold, inverted: s.inverted })
+		query = cfg.signal().map(|s| s.search)
+		zoom = trees.map2(
+			selection.signal(),
+			|d, id| {
+				node = U64.from_str(id.split_on("@").first() ?? "") ?? 0
+				if id.contains("@") and node < d.right.node_fn.len() and Flame.fn_key(Flame.fn_of(d.right, node)) == DrawFlame.focus_key(id) {
+					node
 				} else {
-					"Stack shares"
+					0
 				}
+			},
+		)
+		focused = data.map2(
+			selection.signal(),
+			|doc, id| {
+				key = DrawFlame.focus_key(id)
+				frames = Decode.rows(doc, "frames")
+				frames.find_first(|r| Decode.text(r, "frame_id") == key).map_ok(DrawFlame.frame_key) ?? key
+			},
+		)
+		geometry = { trees, query, zoom, focused }.Engine.Signal.map(|d| DrawFlame.layout(d.trees, d.zoom, d.query, d.focused, diff))
+		breadcrumb = trees.map2(
+			zoom,
+			|d, node| Flame.path(d.right, node).map(
+				|i| {
+					f = Flame.fn_of(d.right, i)
+					{ id: node_key(i, f), label: Fmt.pretty_fn(f.name) }
+				},
+			),
+		)
+		label = if diff {
+			"Stack shares compared"
+		} else {
+			"Stack shares"
+		}
+		Html.div(
+			"suite-lenses",
+			[
 				Html.div(
-					"suite-lenses",
+					"toolbar",
 					[
-						Html.div(
-							"toolbar",
-							[
-								Html.text_input(Engine.const("Search stacks"), Search, query, [Engine.class("chart-search"), Engine.attr("placeholder", "Search functions")], cfg.set_value(|s, value| { ..s, search: value })),
-								DrawFlame.toggle("Collapse library frames", "chip", opts.map(|o| o.fold), Engine.const(False), cfg.update(|s| { ..s, fold: !s.fold })),
-								DrawFlame.toggle("Inverted", "chip", opts.map(|o| o.inverted), Engine.const(False), cfg.update(|s| { ..s, inverted: !s.inverted })),
-								# Upside down there is no outer end to trim, and some stacks have no
-								# harness. The choice is kept, and it does not look active while it
-								# does nothing.
-								DrawFlame.toggle("Trim outer harness", "chip", trees.map2(cfg.signal(), |d, s| s.trim and !s.inverted and d.dropped > 0), trees.map2(opts, |d, o| o.inverted or d.dropped == 0), cfg.update(|s| { ..s, trim: !s.trim })),
-								Html.p_s(
-									trees.map2(cfg.signal(), |d, s| DrawFlame.trim_words({ dropped: d.dropped, even: d.even, first: d.first, last: d.last }, { inverted: s.inverted, on: s.trim })),
-									[Engine.class("muted"), Engine.test_id("flame-trimmed")],
-								),
-								Html.p_s(
-									trees.map2(
-										query,
-										|d, text| if text.is_empty() {
-											""
-										} else {
-											"Matched ${Fmt.share(DrawFlame.matched(d.right, text))} of selected weight"
-										},
-									),
-									[Engine.class("muted")],
-								),
-							],
+						Html.text_input(Engine.const("Search stacks"), Search, query, [Engine.class("chart-search"), Engine.attr("placeholder", "Search functions")], cfg.set_value(|s, value| { ..s, search: value })),
+						DrawFlame.toggle("Collapse library frames", "chip", opts.map(|o| o.fold), Engine.const(False), cfg.update(|s| { ..s, fold: !s.fold })),
+						DrawFlame.toggle("Inverted", "chip", opts.map(|o| o.inverted), Engine.const(False), cfg.update(|s| { ..s, inverted: !s.inverted })),
+						# Upside down there is no outer end to trim, and some stacks have no
+						# harness. The choice is kept, and it does not look active while it
+						# does nothing.
+						DrawFlame.toggle("Trim outer harness", "chip", trees.map2(cfg.signal(), |d, s| s.trim and !s.inverted and d.dropped > 0), trees.map2(opts, |d, o| o.inverted or d.dropped == 0), cfg.update(|s| { ..s, trim: !s.trim })),
+						Html.p_s(
+							trees.map2(cfg.signal(), |d, s| DrawFlame.trim_words({ dropped: d.dropped, even: d.even, first: d.first, last: d.last }, { inverted: s.inverted, on: s.trim })),
+							[Engine.class("muted"), Engine.test_id("flame-trimmed")],
 						),
-						Engine.when(
-							zoom.map(|z| z > 0),
-							|| Html.div(
-								"toolbar suite-flame-crumbs",
-								[
-									Engine.each(
-										breadcrumb.map(|xs| Engine.Rows.distinct(xs, |row| row.id)),
-										|row| {
-											Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
-										},
-									),
-									Engine.when(
-										zoom.map(|z| z > 0),
-										|| Html.button("Back to the whole stack", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
-										|| Engine.text(""),
-									),
-								],
+						Html.p_s(
+							trees.map2(
+								query,
+								|d, text| if text.is_empty() {
+									""
+								} else {
+									"Matched ${Fmt.share(DrawFlame.matched(d.right, text))} of selected weight"
+								},
 							),
-							|| Engine.text(""),
+							[Engine.class("muted")],
 						),
-						Engine.when(
-							opts.map(|o| o.fold or !diff),
-							|| Html.div(
-								"",
-								[
-									if diff {
-										Engine.text("")
-									} else {
-										Html.p_s({ trees, zoom, series: series.lift(), opts }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series, d.opts.inverted)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")])
-									},
-									Engine.when(
-										opts.map(|o| o.fold),
-										|| Html.p_s(
-											{ data: data.lift(), series: series.lift() }.Engine.Signal.map(
-												|d| if diff {
-													DrawFlame.kept_weight
-												} else {
-													whole = DrawFlame.tree(DrawFlame.indexed(d.data), d.series, |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
-													"${DrawFlame.kept_weight} ${DrawFlame.attribution(whole, d.series)}"
-												},
-											),
-											[Engine.class("muted"), Engine.test_id("flame-attribution")],
-										),
-										|| Engine.text(""),
-									),
-								],
+					],
+				),
+				Engine.when(
+					zoom.map(|z| z > 0),
+					|| Html.div(
+						"toolbar suite-flame-crumbs",
+						[
+							Engine.each(
+								breadcrumb.map(|xs| Engine.Rows.distinct(xs, |row| row.id)),
+								|row| {
+									Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
+								},
 							),
-							|| Engine.text(""),
-						),
-						Html.div(
-							"flame-room",
-							[
-								Chart.view(
-									if diff {
-										"suite-flame-diff"
-									} else {
-										"bench-flame"
-									},
-									label,
-									geometry,
-									|id| [selection.set(id)],
-								),
-							],
-						),
-						Html.p(
+							Engine.when(
+								zoom.map(|z| z > 0),
+								|| Html.button("Back to the whole stack", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
+								|| Engine.text(""),
+							),
+						],
+					),
+					|| Engine.text(""),
+				),
+				Engine.when(
+					opts.map(|o| o.fold or !diff),
+					|| Html.div(
+						"",
+						[
 							if diff {
+								Engine.text("")
+							} else {
+								Html.p_s({ trees, zoom, series, opts }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series, d.opts.inverted)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")])
+							},
+							Engine.when(
+								opts.map(|o| o.fold),
+								|| Html.p_s(
+									{ held: held.read(), series }.Engine.Signal.map(
+										|d| if diff {
+											DrawFlame.kept_weight
+										} else {
+											whole = DrawFlame.tree(d.held, d.series, |s| s.weight, { fold: False, inverted: False })
+											"${DrawFlame.kept_weight} ${DrawFlame.attribution(whole, d.series)}"
+										},
+									),
+									[Engine.class("muted"), Engine.test_id("flame-attribution")],
+								),
+								|| Engine.text(""),
+							),
+						],
+					),
+					|| Engine.text(""),
+				),
+				Html.div(
+					"flame-room",
+					[
+						Chart.view(
+							if diff {
+								"suite-flame-diff"
+							} else {
+								"bench-flame"
+							},
+							label,
+							geometry,
+							|id| [selection.set(id)],
+						),
+					],
+				),
+				Html.p_s(
+					trees.map2(
+						zoom,
+						|d, z| {
+							shown = if diff {
 								"Width is the selected case's share; colour is the change from the compared case. Select a box to zoom in."
 							} else {
 								"Select a box to zoom in."
-							},
-							"muted",
-						),
-						Engine.when(Engine.const(!diff), || DrawFlame.ranking(trees, focused, selection), || Engine.text("")),
-					],
-				)
-			},
+							}
+							Str.join_with([shown, DrawFlame.too_narrow(d.right, z)].drop_if(Str.is_empty), " ")
+						},
+					),
+					[Engine.class("muted"), Engine.test_id("flame-narrow")],
+				),
+				Engine.when(Engine.const(!diff), || DrawFlame.ranking(tree_once, focused, selection), || Engine.text("")),
+			],
 		)
 	}
 
@@ -572,33 +564,47 @@ DrawFlame := [].{
 
 	## The same calls as a list, for a reader who cannot read or hit the boxes.
 	## Code without a name is one group, which opens to each exact address.
-	ranking : Signal(ctx, DrawFlame.Diff), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	ranking : Once(ctx, DrawFlame.Diff), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	ranking = |trees, focused, selection| {
-		rows = trees.map(|d| DrawFlame.ranked(d.right))
+		Once.derive(trees.read().map(|d| DrawFlame.ranked(d.right)), |rows| DrawFlame.ranking_of(trees.lift().read(), rows, focused.lift(), selection))
+	}
+
+	ranking_of : Signal(ctx, DrawFlame.Diff), Once(ctx, List(DrawFlame.Ranked)), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	ranking_of = |trees, ranks, focused, selection| {
+		rows = ranks.read()
 		with_name = rows.map(|rs| rs.drop_if(|r| r.address))
 		addresses = rows.map(|rs| rs.keep_if(|r| r.address))
 		Engine.when(
 			rows.map(|rs| !rs.is_empty()),
-			|| Engine.element(
-				"details",
-				[Engine.class("suite-flame-ranking"), Engine.test_id("flame-ranking")],
-				[
-					Engine.element("summary", [Engine.test_id("flame-ranking-count")], [Engine.text_s(with_name.map(|rs| "Functions by share (${rs.len().to_str()})"))]),
-					ranking_list(with_name, focused, selection),
-					Engine.when(
-						addresses.map(|rs| !rs.is_empty()),
-						|| Engine.element(
-							"details",
-							[Engine.test_id("flame-addresses")],
-							[
-								Engine.element("summary", [Engine.test_id("flame-addresses-total")], [Engine.text_s(trees.map2(addresses, |d, rs| DrawFlame.nameless(d.right, rs.len())))]),
-								ranking_list(addresses, focused, selection),
-							],
+			# A profile has hundreds of functions, more rows than the rest of the
+			# page, so each list is made when it is first opened.
+			|| Engine.state(
+				False,
+				|opened| Engine.element(
+					"details",
+					[Engine.class("suite-flame-ranking"), Engine.test_id("flame-ranking")],
+					[
+						Engine.element("summary", [Engine.test_id("flame-ranking-count"), Engine.on_click(opened.set_value(|_, _| True))], [Engine.text_s(with_name.lift().map(|rs| "Functions by share (${rs.len().to_str()})"))]),
+						Engine.when(opened.signal(), || ranking_list(with_name.lift(), focused.lift(), selection), || Engine.text("")),
+						Engine.when(
+							addresses.lift().map(|rs| !rs.is_empty()),
+							|| Engine.state(
+								False,
+								|unnamed| Engine.element(
+									"details",
+									[Engine.test_id("flame-addresses")],
+									[
+										Engine.element("summary", [Engine.test_id("flame-addresses-total"), Engine.on_click(unnamed.set_value(|_, _| True))], [Engine.text_s(trees.lift().lift().map2(addresses.lift().lift(), |d, rs| DrawFlame.nameless(d.right, rs.len())))]),
+										Engine.when(unnamed.signal(), || ranking_list(addresses.lift().lift(), focused.lift().lift(), selection), || Engine.text("")),
+									],
+								),
+							),
+							|| Engine.text(""),
 						),
-						|| Engine.text(""),
-					),
-				],
+					],
+				),
 			),
 			|| Engine.text(""),
 		)
@@ -633,6 +639,24 @@ DrawFlame := [].{
 	tint : Str, F64 -> Str
 	tint = |color, percent| "color-mix(in srgb, ${color} ${Fmt.fixed(percent.min(50), 0)}%, var(--surface, var(--panel)))"
 
+	## The narrowest box that is drawn, as a part of the width. It is 4 pixels
+	## in the usual column. A narrower one cannot be read or hit, and turned
+	## upside down a profile has thousands of them.
+	least_width : F64
+	least_width = 0.006
+
+	## How many calls are not drawn, and that none of the weight is lost.
+	too_narrow : Flame.Tree, U64 -> Str
+	too_narrow = |tree_, zoom| {
+		all = Flame.below(tree_, zoom) + Flame.path(tree_, zoom).drop_last(1).len()
+		drawn = Flame.layout(tree_, zoom, DrawFlame.least_width).len()
+		if tree_.grand_total == 0 or all <= drawn {
+			""
+		} else {
+			"${Fmt.plural(all - drawn, "call is", "calls are")} too narrow to draw, each below ${Fmt.share(DrawFlame.least_width)} of the width. The box each came from keeps its weight."
+		}
+	}
+
 	layout : DrawFlame.Diff, U64, Str, Str, Bool -> Chart.Layout
 	layout = |{ left, right, .. }, zoom, query, selected, diff| {
 		if right.grand_total == 0 or (diff and left.grand_total == 0) {
@@ -644,7 +668,7 @@ DrawFlame := [].{
 				},
 			)
 		}
-		rects = Flame.layout(right, zoom, 1 / 900)
+		rects = Flame.layout(right, zoom, DrawFlame.least_width)
 		count = rects.fold(1.U64, |h, r| h.max(r.depth + 1))
 		# Trees use the same stack order, including zero weights, so node
 		# indices denote the same path on both sides. Layout uses case B.
@@ -829,7 +853,7 @@ expect {
 		("stacks", [[("stack_id", "1"), ("frame_ids_json", "[1,2,2]")], [("stack_id", "2"), ("frame_ids_json", "[1,3]")]]),
 		("weights", [[("series", "cpu"), ("stack_id", "1"), ("weight", "30")], [("series", "cpu"), ("stack_id", "2"), ("weight", "10")]]),
 	]
-	tree_ = DrawFlame.tree(DrawFlame.indexed(data), "cpu", |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
+	tree_ = DrawFlame.tree(DrawFlame.indexed(data), "cpu", |s| s.weight, { fold: False, inverted: False })
 	rows = DrawFlame.ranked(tree_)
 	node = U64.from_str((rows.get(1).map_ok(|r| r.id) ?? "").split_on("@").first() ?? "") ?? 0
 	rows.map(|r| (r.label, r.share)) == [("main in Main", 1), ("walk in Main", 0.75), ("lambda at Main:9 in Main", 0.25)]
@@ -858,7 +882,7 @@ expect {
 		("stacks", [[("stack_id", "1"), ("frame_ids_json", "[1,2]")], [("stack_id", "2"), ("frame_ids_json", "[1,3,4]")], [("stack_id", "3"), ("frame_ids_json", "[5]")]]),
 		("weights", weights.map(|(stack, n)| [("stack_id", stack), ("weight", n)])),
 	]
-	built = |weights, fold| DrawFlame.tree(DrawFlame.indexed(page(weights)), "", |r| Decode.uint(r, "weight"), { fold, inverted: False })
+	built = |weights, fold| DrawFlame.tree(DrawFlame.indexed(page(weights)), "", |s| s.weight, { fold, inverted: False })
 	said = |weights, series| DrawFlame.attribution(built(weights, False), series)
 	folded = built([("1", "6"), ("2", "3"), ("3", "1")], True)
 	said([("1", "6")], "cpu") == "All of it, 6 samples, passed through named app functions."
@@ -881,8 +905,8 @@ expect {
 	]
 	of = |weights, series| {
 		trimmed = DrawFlame.trimmed_indexed(DrawFlame.indexed(data(weights)), False, series)
-		tree_ = DrawFlame.tree(trimmed.rows, series, |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
-		{ trimmed, total: tree_.grand_total, stacks: trimmed.rows.doc.stacks }
+		tree_ = DrawFlame.tree(trimmed.rows, series, |s| s.weight, { fold: False, inverted: False })
+		{ trimmed, total: tree_.grand_total, stacks: trimmed.rows.stacks }
 	}
 	said = |t, on, inverted| DrawFlame.trim_words({ dropped: t.dropped, even: t.even, first: t.first, last: t.last }, { on, inverted })
 	mixed = of([("cpu", "1", "60"), ("cpu", "2", "30"), ("cpu", "3", "9"), ("cpu", "4", "1"), ("allocs", "3", "2")], "cpu")

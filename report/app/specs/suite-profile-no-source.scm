@@ -6,7 +6,10 @@
     (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
     (run-effect 2)
     (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
+    ; The graph is made in a turn after the page, and the source after that.
     (run-effect 3)
+    (run-effect 4)
+    (run-effect 5)
     (expect-text (test-id "check-badge") "Measured")
     (click (text "Stacks & source"))
     (expect-text (test-id "no-source") "No source is shown, because the source of Queue was not found when this was recorded. Record again with --source-dir=DIR, where DIR is the directory that holds it.")

@@ -445,7 +445,11 @@ ChartFrame := [].{
 	## A point in ten thousandths of the picture, as the pointer reports them.
 	Spot : { id : Str, label : Str, x : U64, y : U64, x0 : U64, x1 : U64, y0 : U64, y1 : U64, boxed : Bool, above : Bool }
 
-	Drawn : { svg : Str, width : U64, height : U64, spots : List(ChartFrame.Spot), about : Str }
+	Drawn : { svg : Str, width : U64, height : U64, spots : List(ChartFrame.Spot), about : Str, beside : ChartFrame.Beside }
+
+	## What stands around the picture. It is kept with the drawing, so that a
+	## frame is worked out once and not again for each part of the page.
+	Beside : { selected : Str, keys : List(ChartFrame.Key), names : List((Str, Str)), aside : Str }
 
 	px : F64 -> Str
 	px = |v| if v.is_finite() {
@@ -514,7 +518,7 @@ ChartFrame := [].{
 	draw : ChartFrame.Frame, Str, U64 -> ChartFrame.Drawn
 	draw = |f, uid, width| {
 		if f.marks.is_empty() {
-			return { svg: "<p class=\"muted\">${Fmt.xml(f.empty)}</p>", width, height: 0, spots: [], about: f.empty }
+			return { svg: "<p class=\"muted\">${Fmt.xml(f.empty)}</p>", width, height: 0, spots: [], about: f.empty, beside: { selected: f.selected, keys: [], names: f.names, aside: f.aside } }
 		}
 		width_u = match f.room {
 			Fill => width.max(160)
@@ -789,7 +793,7 @@ ChartFrame := [].{
 				}
 			},
 		)
-		{ svg, width: width_u, height: height_u, spots, about: f.about }
+		{ svg, width: width_u, height: height_u, spots, about: f.about, beside: { selected: f.selected, keys: f.keys, names: f.names, aside: f.aside } }
 	}
 
 	# ------------------------------------------------------------ choosing a point
@@ -1137,7 +1141,7 @@ ChartFrame := [].{
 					spec.map2(width, |f, w| ChartFrame.draw(f, uid, w)),
 					|drawn| {
 						held = state.lift()
-						inner = spec.lift()
+						inner = drawn.map(|d| d.beside)
 						selected = inner.map(|f| f.selected)
 						has_points = drawn.map(|d| !d.spots.is_empty())
 						now = drawn.map2(
@@ -1249,15 +1253,7 @@ ChartFrame := [].{
 									],
 								),
 								Engine.when(has_points, || Html.p_s(words, [Engine.class("chart-readout"), Engine.attr("aria-hidden", "true")]), || Engine.text("")),
-								ChartFrame.legend(
-									inner.map(
-										|f| if f.marks.is_empty() {
-											[]
-										} else {
-											f.keys
-										},
-									),
-								),
+								ChartFrame.legend(inner.map(|f| f.keys)),
 								Engine.when(inner.map(|f| !f.aside.is_empty()), || Html.p_s(inner.map(|f| f.aside), [Engine.class("check-note"), Engine.test_id("chart-aside")]), || Engine.text("")),
 								Engine.when(
 									inner.map(|f| !f.names.is_empty()),

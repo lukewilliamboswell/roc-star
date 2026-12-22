@@ -6,7 +6,10 @@
     (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
     (run-effect 2)
     (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
+    ; The graph is made in a turn after the page, and the source after that.
     (run-effect 3)
+    (run-effect 4)
+    (run-effect 5)
     (click (text "Stacks & source"))
     (expect-attr (role button :name "Collapse library frames") "aria-pressed" "false")
     (expect-absent (test-id "flame-attribution"))
@@ -16,6 +19,9 @@
     (expect-attr (role button :name "Collapse library frames") "aria-pressed" "true")
     (expect-text (test-id "flame-attribution") "Unknown frames and stacks without app code remain in the total. 60 of 100 samples (60.0%) passed through named app functions, and 40 samples did not. For 40 samples the recording has code of unknown origin.")
     (expect-text (test-id "flame-readout") "Whole width: 100 samples. Callers are above callees.")
+    ; A closed list has no rows.
+    (expect-absent (role button :name "0x7ff0140.0%"))
+    (click (test-id "flame-addresses-total"))
     (click (role button :name "0x7ff0140.0%"))
     (expect-text (test-id "flame-readout") "0x7ff01: 40 samples, 40.0% of 100 samples.")
     (click (text "Back to the whole stack"))
