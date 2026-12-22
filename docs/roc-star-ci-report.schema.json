@@ -484,6 +484,10 @@
             "null"
           ]
         },
+        "coverage_counters": {
+          "type": "integer",
+          "minimum": 0
+        },
         "attempted": {
           "type": "integer",
           "minimum": 0

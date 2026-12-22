@@ -770,12 +770,47 @@ fn modified(path: []const u8) i128 {
 }
 
 /// Where Roc keeps downloaded packages: `$ROC_CACHE_DIR/packages`, else
-/// `$XDG_CACHE_HOME/roc/packages`, else `~/.cache/roc/packages`.
+/// `$XDG_CACHE_HOME/roc/packages`, else on Windows
+/// `%LOCALAPPDATA%\roc\packages`, else `~/.cache/roc/packages`. After the first
+/// this is the compiler's own order.
 fn packageCache(arena: std.mem.Allocator) ?[]const u8 {
-    if (std.c.getenv("ROC_CACHE_DIR")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), "packages" }) catch null;
-    if (std.c.getenv("XDG_CACHE_HOME")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), "roc", "packages" }) catch null;
-    if (std.c.getenv("HOME")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), ".cache", "roc", "packages" }) catch null;
+    return packageCacheIn(arena, native.windows, struct {
+        fn get(name: [*:0]const u8) ?[]const u8 {
+            return std.mem.span(std.c.getenv(name) orelse return null);
+        }
+    }.get);
+}
+
+fn packageCacheIn(arena: std.mem.Allocator, windows: bool, get: *const fn ([*:0]const u8) ?[]const u8) ?[]const u8 {
+    if (get("ROC_CACHE_DIR")) |d| return std.fs.path.join(arena, &.{ d, "packages" }) catch null;
+    if (get("XDG_CACHE_HOME")) |d| return std.fs.path.join(arena, &.{ d, "roc", "packages" }) catch null;
+    if (windows) if (get("LOCALAPPDATA")) |d| return std.fs.path.join(arena, &.{ d, "roc", "packages" }) catch null;
+    if (get("HOME")) |d| return std.fs.path.join(arena, &.{ d, ".cache", "roc", "packages" }) catch null;
     return null;
+}
+
+test "the package cache is where this system's compiler keeps it" {
+    const Env = struct {
+        var set: []const [2][]const u8 = &.{};
+        fn get(name: [*:0]const u8) ?[]const u8 {
+            for (set) |entry| if (std.mem.eql(u8, entry[0], std.mem.span(name))) return entry[1];
+            return null;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all: []const [2][]const u8 = &.{ .{ "ROC_CACHE_DIR", "given" }, .{ "XDG_CACHE_HOME", "xdg" }, .{ "LOCALAPPDATA", "local" }, .{ "HOME", "home" } };
+    const on_windows = [_][]const []const u8{ &.{ "given", "packages" }, &.{ "xdg", "roc", "packages" }, &.{ "local", "roc", "packages" }, &.{ "home", ".cache", "roc", "packages" } };
+    const elsewhere = [_][]const []const u8{ on_windows[0], on_windows[1], on_windows[3], on_windows[3] };
+    // Without the first variables, one after the other.
+    for (0..all.len) |i| {
+        Env.set = all[i..];
+        try std.testing.expectEqualStrings(try std.fs.path.join(arena, on_windows[i]), packageCacheIn(arena, true, &Env.get).?);
+        try std.testing.expectEqualStrings(try std.fs.path.join(arena, elsewhere[i]), packageCacheIn(arena, false, &Env.get).?);
+    }
+    Env.set = &.{};
+    try std.testing.expectEqual(@as(?[]const u8, null), packageCacheIn(arena, true, &Env.get));
 }
 
 /// What the debug info says about the modules' sources.

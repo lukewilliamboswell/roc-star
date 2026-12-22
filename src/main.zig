@@ -10,6 +10,7 @@ const verdicts = @import("verdict.zig");
 const recorded_commands = @import("recorded_commands.zig");
 const bookkeeping = @import("allocation_bookkeeping.zig");
 const goals = @import("goals.zig");
+const coverage = @import("coverage.zig");
 const alloc_profile = @import("perf/alloc_profile.zig");
 const profile_command = @import("perf/profile_command.zig");
 const bench_command = @import("perf/bench_command.zig");
@@ -18,7 +19,6 @@ const perf_budget = @import("perf/budget.zig");
 const agent = @import("perf/agent.zig");
 const suite = @import("suite_command.zig");
 const suite_wire = @import("suite_wire.zig");
-const perf_capture = @import("perf/capture.zig");
 const trace_validate = @import("trace_validate.zig");
 const crash_probe = @import("crash_probe.zig");
 var return_box: bookkeeping.ReturnBox = .{};
@@ -1157,7 +1157,7 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
             .name = &benchName,
             .kind = &suiteKind,
             .recorded = &isTrace,
-            .instrumented = perf_capture.sancov().counters.len > 0,
+            .instrumented = coverage.built() > 0,
             .mutant_count = &suiteMutantCount,
             .mutant_name = &suiteMutantName,
             .mutant_seconds = &suiteMutantSeconds,
@@ -1983,12 +1983,15 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     // Only a process that libFuzzer will drive reaches this point.
     loadGoals();
     quality.healthGoalInventory(goal_tracker.count);
+    coverage.register();
     registerGoalCoverage();
     if (friendly_run_active and argc.* >= 2) perf.startSearch(std.mem.span(argv.*[1]));
     return 0;
 }
 
 pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.c) c_int {
+    // Before anything calls into Roc, which sets counters.
+    if (coverage.probe.observe()) |read| quality.healthCoverage(coverage.built(), read);
     initHost();
     const input: []const u8 = if (size == 0) &.{} else data.?[0..size];
     current_input_ptr = data;
