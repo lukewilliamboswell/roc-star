@@ -47,6 +47,8 @@ const inflight = new Map();
 const requests = [];
 let quiet_since = Date.now();
 const finish = (id) => { inflight.delete(id); quiet_since = Date.now(); };
+// A page that is left takes its open requests with it.
+on("Page.frameNavigated", (m) => { if (!m.frame.parentId) { inflight.clear(); quiet_since = Date.now(); } });
 on("Network.requestWillBeSent", (m) => { inflight.set(m.requestId, m.request.url); requests.push(path_of(m.request.url)); quiet_since = Date.now(); });
 on("Network.loadingFinished", (m) => finish(m.requestId));
 on("Network.loadingFailed", (m) => { const url = inflight.get(m.requestId); finish(m.requestId); if (!m.canceled) fail(where, "request", `${path_of(url)} failed: ${m.errorText}`); });

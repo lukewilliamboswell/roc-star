@@ -350,7 +350,7 @@
       .suite-sign.limited::before { background: var(--warn); }
       .suite-sign > span { text-underline-offset: 6px; text-decoration: none 2px var(--accent); }
       .suite-sign:is(:hover, [aria-pressed=true]) > span { text-decoration-line: underline; }
-      .suite-report .suite-sign[aria-pressed=true] { color: var(--accent); font-weight: var(--strong); }
+      .suite-report .suite-sign[aria-pressed=true] { color: var(--accent); }
       .suite-check-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 12px 0; border-top: 1px solid var(--line); }
       .suite-report .suite-check-tools > :is(select, input) { min-height: 36px; }
       .suite-search { width: 230px; }
@@ -359,6 +359,8 @@
       /* One mark for each target. The shape tells the result apart without its colour. */
       .suite-strip { display: flex; align-items: center; gap: 18px; position: sticky; top: 0; z-index: 10; height: var(--pin); background: var(--panel); border-top: 2px solid var(--ink); border-bottom: 1px solid var(--control); }
       .suite-match-count { flex: none; font: var(--strong) var(--small)/1.4 var(--mono); }
+      /* Room for the longest count, so a filter does not move the marks. */
+      :is(.in-split, .in-full) .suite-match-count { min-width: 17ch; }
       .suite-marks { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(var(--marks), minmax(30px, 1fr)); gap: 2px; padding: 3px 1px; overflow-x: auto; scrollbar-width: thin; }
       .suite-mark { display: grid; grid-template-rows: 11px auto; align-items: end; gap: 5px; height: 42px; padding: 6px 4px 4px; border-radius: 3px; text-align: center; text-decoration: none; font: var(--small)/1.2 var(--mono); }
       .suite-report .suite-mark { color: var(--muted); }
@@ -397,7 +399,7 @@
       .suite-pane { container-type: inline-size; min-width: 0; padding: 12px 0 28px; scroll-margin-top: var(--pin); }
       .in-split .suite-pane { position: sticky; top: var(--pin); max-height: calc(100dvh - var(--pin)); overflow: hidden auto; padding: 12px 8px 28px 4px; scrollbar-width: thin; scrollbar-gutter: stable; }
       .in-full .suite-pane { max-width: 1132px; margin: auto; }
-      .suite-pane-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 14px; }
+      .suite-pane-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 14px; scroll-margin-top: 12px; }
       .suite-pane-number { margin-right: auto; color: var(--muted); font: var(--strong) var(--small) var(--mono); text-transform: uppercase; letter-spacing: .05em; }
       .in-page .suite-pane-number { flex: 1; text-align: center; }
       .suite-pager { display: flex; gap: 6px; }
