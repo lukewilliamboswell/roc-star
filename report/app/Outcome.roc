@@ -284,8 +284,9 @@ Outcome := [].{
 		}
 		extent = Outcome.extent_of(data, row)
 		reason = Outcome.reason_of(data, row)
+		kind = Outcome.kind_of(data, row)
 		Outcome.of({
-			kind: Outcome.kind_of(data, row),
+			kind,
 			status,
 			trust,
 			extent,
@@ -294,6 +295,8 @@ Outcome := [].{
 				Outcome.leading_limit(data, row)
 			} else if reason.is_empty() and status == "error" {
 				Outcome.stop_cause(Decode.text(row, "stopped_by"))
+			} else if reason.is_empty() and passed and trust == "full" {
+				Outcome.how_much(data, kind)
 			} else {
 				reason
 			},
@@ -416,6 +419,14 @@ Outcome := [].{
 		} else {
 			""
 		}
+	}
+
+	## What a measurement covered, where the page has its rows.
+	how_much : Decode.Slice, Str -> Str
+	how_much = |data, kind| {
+		(section, one, many) = if (kind == "profile") ("inputs", "saved input", "saved inputs") else ("cases", "case", "cases")
+		count = Decode.rows(data, section).count_if(|r| Decode.uint(r, "probe_seq") == 0)
+		if (count == 0 or !Outcome.measures(kind)) "" else "It measured ${Fmt.plural(count, one, many)}"
 	}
 
 	## Why a search without an answer ended, and what it had found by then. Two
@@ -1499,6 +1510,13 @@ expect {
 			"The search stopped at its limit on states after finding 4 states. Goal `nine` was not reached.",
 			"Goal `nine` was not reached, and the search did not cover every state.",
 		]
+}
+
+## A profile says what it measured, not that it did.
+expect {
+	row = [("target_id", "1"), ("kind", "profile"), ("status", "verified"), ("trust_level", "full")]
+	said = |inputs| Outcome.target([("inputs", inputs)], row)
+	said([[("input_id", "1")], [("input_id", "2")]]).sentence == "It measured 2 saved inputs." and said([]).badge == "Measured"
 }
 
 ## A profile that an input ended says so, once.
