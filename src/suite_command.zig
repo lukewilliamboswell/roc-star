@@ -229,7 +229,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\--timeout sets the total deadline per target.
             \\--certify requests DRUP proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
-            \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
+            \\--sentinel remeasures the smallest benchmark case of at least 100 clock ticks at the end of its sweep.
             \\--shrink-findings requests a short minimization of captured fuzz failures.
             \\--agent prints one compact Markdown repair report on stdout (also ROC_STAR_AGENT=1).
             \\

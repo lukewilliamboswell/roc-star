@@ -4606,12 +4606,41 @@ fn headlineRow(w: *const Workload) ?GrowthRow {
     return null;
 }
 
+/// Times the sentinel measures its case again, each in its own process.
+const sentinel_launches = 3;
+
+/// The shortest time the sentinel compares: one tick of the clock is then at
+/// most 1% of it.
+fn sentinelFloor() f64 {
+    return 100 * clock_tick_ns;
+}
+
+/// The change every re-measurement agrees on: the smallest, and none when one
+/// of them went the other way. Processes that run the same case differ by
+/// several percent on a machine whose speed did not change.
+fn agreedDrift(base: f64, medians: []const f64) f64 {
+    var least: f64 = std.math.inf(f64);
+    for (medians) |m| {
+        const drift = (m - base) / base;
+        if (@abs(drift) < @abs(least)) least = drift;
+        if ((drift > 0) != (medians[0] > base)) return 0;
+    }
+    return least;
+}
+
+test "the sentinel reports only a drift that every re-measurement shows" {
+    try std.testing.expectApproxEqAbs(0.06, agreedDrift(100, &.{ 120, 106, 111 }), 1e-9);
+    try std.testing.expectApproxEqAbs(-0.1, agreedDrift(100, &.{ 80, 90, 85 }), 1e-9);
+    try std.testing.expectEqual(0, agreedDrift(100, &.{ 120, 99, 111 }));
+    try std.testing.expectEqual(0, agreedDrift(100, &.{ 100, 120, 130 }));
+}
+
 fn runSentinel(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *Workload, options: *const Options, started: u64) void {
     if (w.cases.len < 2) return;
     var pick: ?*const Case = null;
     for (w.cases) |*c| {
         const size = c.size orelse continue;
-        if (c.runs == 0 or c.failed != null) continue;
+        if (c.runs == 0 or c.failed != null or c.summary[0].median < sentinelFloor()) continue;
         if (pick == null or size < pick.?.size.?) pick = c;
     }
     const base = pick orelse return;
@@ -4633,11 +4662,15 @@ fn runSentinel(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
     brief.max_time_s = 0.1;
     brief.cpu = false;
     brief.allocs = false;
-    runCase(arena, gpa, raw, w, &sentinel, &brief);
+    const blank = sentinel;
+    var medians: [sentinel_launches]f64 = undefined;
+    for (&medians) |*median| {
+        sentinel = blank;
+        runCase(arena, gpa, raw, w, &sentinel, &brief);
+        if (sentinel.failed != null or sentinel.runs < 3) break;
+        median.* = sentinel.summary[0].median;
+    } else w.sentinel_drift = agreedDrift(base.summary[0].median, &medians);
     emitSuiteCase(w, &sentinel, w.cases.len * 2) catch |err| fail("cannot record sentinel: {s}", .{@errorName(err)});
-    if (sentinel.failed == null and base.summary[0].median > 0 and sentinel.runs >= 3) {
-        w.sentinel_drift = (sentinel.summary[0].median - base.summary[0].median) / base.summary[0].median;
-    }
 }
 
 pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
