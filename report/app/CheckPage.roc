@@ -394,6 +394,7 @@ CheckPage := [].{
 			"finding" => ", failed"
 			"error" => ", did not finish"
 			"inconclusive" => ", no answer"
+			"nothing_to_check" => ", had nothing to check"
 			_ => ""
 		}
 		score = match l.peer_mutation_score_pct {

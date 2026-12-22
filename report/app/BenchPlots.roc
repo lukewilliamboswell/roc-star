@@ -116,9 +116,9 @@ BenchPlots := [].{
 	## A case that was stopped from outside did not fail. The words are those of
 	## the bench command, as in the host's own reason for the target.
 	not_judged : Str -> Bool
-	not_judged = |reason| ["timed out after ", "interrupted ", "not run: "].any(|start| reason.starts_with(start)) or reason.contains(" instances were not judged: ")
+	not_judged = |reason| ["timed out after ", "interrupted ", "not run: ", "stopped from outside: ", "ended without an answer: "].any(|start| reason.starts_with(start)) or reason.contains(" instances were not judged: ")
 
-	expect BenchPlots.not_judged("timed out after 5 s (--timeout)") and !BenchPlots.not_judged("in run: [roc crashed] it timed out after 5 s")
+	expect BenchPlots.not_judged("timed out after 5 s (--timeout)") and BenchPlots.not_judged("stopped from outside: measuring (killed)") and !BenchPlots.not_judged("in run: [roc crashed] it timed out after 5 s")
 
 	power : Str -> Try(F64, [Missing])
 	power = |name| match name {

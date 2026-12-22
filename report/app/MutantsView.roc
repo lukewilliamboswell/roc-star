@@ -27,7 +27,10 @@ MutantsView := [].{
 	baseline = |r| {
 		raw = Decode.text(r, "baseline_status")
 		match Decode.text(r, "baseline_ok") {
-			"1" => if raw == "Bounded" {
+			# It did not fail, because nothing was tried.
+			"1" => if raw == "nothing_to_check" {
+				{ text: "Not checked", tone: Caution }
+			} else if raw == "Bounded" {
 				{ text: "Passed in the part checked", tone: Caution }
 			} else {
 				{ text: "Passed", tone: Good }
@@ -45,6 +48,7 @@ MutantsView := [].{
 	expect MutantsView.baseline([]).text == "Not recorded"
 	expect MutantsView.baseline([("baseline_ok", "1"), ("baseline_status", "Holds")]).text == "Passed"
 	expect MutantsView.baseline([("baseline_ok", "0"), ("baseline_status", "Bounded")]).tone == Bad
+	expect MutantsView.baseline([("baseline_ok", "1"), ("baseline_status", "nothing_to_check")]).text == "Not checked"
 
 	facts : List(Decode.Row) -> List((Str, Str))
 	facts = |rows| {

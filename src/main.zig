@@ -1600,7 +1600,7 @@ var workloads: std.ArrayList(verdicts.Nothing) = .empty;
 
 fn addWorkload(name: []const u8, kind: bench_command.Kind) void {
     const a = std.heap.c_allocator;
-    const reason = std.fmt.allocPrint(a, "it is a bench {s}, not a property; measure it with `bench`", .{@tagName(kind)}) catch outOfMemory();
+    const reason = std.fmt.allocPrint(a, "This is a bench {s}, not a property; measure it with `bench`", .{@tagName(kind)}) catch outOfMemory();
     workloads.append(a, .{ .target = a.dupe(u8, name) catch outOfMemory(), .reason = reason }) catch outOfMemory();
 }
 
