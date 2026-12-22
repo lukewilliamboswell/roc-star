@@ -8,10 +8,12 @@ import Route
 ProbeView := [].{
 	Mode : [Bench, Profile]
 	Post : [Idle, Send(Str, Str)]
-	State : { data : Decode.Slice, refresh : U64, sizes : Str, serial : U64, post : ProbeView.Post, submitting : Bool, message : Str }
+	## `problem` is why the last refresh failed, `failures` how often in a row
+	## and `wait` the seconds until the next try.
+	State : { data : Decode.Slice, problem : Str, failures : U64, wait : U64, refresh : U64, sizes : Str, serial : U64, post : ProbeView.Post, submitting : Bool, message : Str }
 
 	blank : ProbeView.State
-	blank = { data: [], refresh: 0, sizes: "", serial: 0, post: Idle, submitting: False, message: "" }
+	blank = { data: [], problem: "", failures: 0, wait: 0, refresh: 0, sizes: "", serial: 0, post: Idle, submitting: False, message: "" }
 
 	bench : Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, Bool), ({} -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
@@ -55,10 +57,10 @@ ProbeView := [].{
 			Engine.keep_current(
 				query,
 				|r| if r.target == 0 { [] } else { [Api.get(r.token, "/api/probes?target=${r.target.to_str()}")] },
-				Engine.react_by(control, |held, _, answer| {
-					data = ProbeView.decoded(answer)
-					if held.refresh > 0 and ProbeView.changed(held.data, data) { refreshed({}) } else { [] }
-				}).also(state.on_result(|held, _, result| { ..held, data: ProbeView.decoded(result) })),
+				Engine.react_by(control, |held, _, answer| match ProbeView.decoded(answer) {
+					Ok(data) => if held.refresh > 0 and ProbeView.changed(held.data, data) { refreshed({}) } else { [] }
+					Err(_) => []
+				}).also(state.on_result(|held, _, result| ProbeView.answered(held, ProbeView.decoded(result)))),
 			),
 			Engine.keep_current(
 				post,
@@ -71,9 +73,8 @@ ProbeView := [].{
 					{ ..held, submitting: False, message, refresh: held.refresh + 1, post: Idle }
 				}),
 			),
-			Engine.when(control.map(|s| ProbeView.enabled(s.data)), || Engine.watch(Engine.const({}), |_| [Engine.interval(1000)], state.on_result(|held, _, _| {
-				if ProbeView.busy(held.data) or Decode.rows(held.data, "probes").any(ProbeView.pending) { { ..held, refresh: held.refresh + 1 } } else { held }
-			})), || Engine.text("")),
+			Engine.when(control.map(|s| ProbeView.enabled(s.data) or s.failures > 0), || Engine.watch(Engine.const({}), |_| [Engine.interval(1000)], state.on_result(|held, _, _| ProbeView.tick(held))), || Engine.text("")),
+			Engine.when(control.map(|s| s.failures > 0), || Html.p_s(control.map(ProbeView.trouble), [Engine.class("banner warn"), Engine.attr("role", "status"), Engine.test_id("probe-problem")]), || Engine.text("")),
 			Engine.when(control.map(|s| ProbeView.enabled(s.data) or !Decode.rows(s.data, "probes").is_empty()), || Html.section("Supplemental measurements", "suite-panel", [
 				Html.h3("Supplemental measurements", ""),
 				Engine.when(control.map(|s| ProbeView.enabled(s.data)), || ProbeView.form(mode, current, state), || Engine.text("")),
@@ -101,11 +102,35 @@ ProbeView := [].{
 		])
 	})
 
-	decoded : Try(Engine.Response, Engine.HttpFailure) -> Decode.Slice
+	decoded : Try(Engine.Response, Engine.HttpFailure) -> Try(Decode.Slice, Str)
 	decoded = |answer| match Api.answer(answer) {
-		Ok(body) => Decode.slice(body) ?? []
-		Err(_) => []
+		Ok(body) => Decode.slice(body)
+		Err(why) => Err(why)
 	}
+
+	## A failed refresh keeps the last good answer and is tried again, a
+	## little later each time.
+	answered : ProbeView.State, Try(Decode.Slice, Str) -> ProbeView.State
+	answered = |held, answer| match answer {
+		Ok(data) => { ..held, data, problem: "", failures: 0, wait: 0 }
+		Err(why) => {
+			failures = held.failures + 1
+			{ ..held, problem: why, failures, wait: if failures > 4 { 30 } else { U64.pow(2, failures) } }
+		}
+	}
+
+	## Once a second: count down to a retry, or ask again while work runs.
+	tick : ProbeView.State -> ProbeView.State
+	tick = |held| if held.wait > 1 {
+		{ ..held, wait: held.wait - 1 }
+	} else if held.wait == 1 or (held.failures == 0 and (ProbeView.busy(held.data) or Decode.rows(held.data, "probes").any(ProbeView.pending))) {
+		{ ..held, wait: 0, refresh: held.refresh + 1 }
+	} else {
+		held
+	}
+
+	trouble : ProbeView.State -> Str
+	trouble = |held| "${if held.data.is_empty() { "Could not load the measurements of this check" } else { "Could not refresh. The last answer is shown" }}. ${held.problem} ${if held.wait > 0 { "Trying again in ${held.wait.to_str()} s." } else { "Trying again now." }}"
 
 	send : ProbeView.State, Str, Str -> ProbeView.State
 	send = |state, url, body| { ..state, post: Send(url, body), serial: state.serial + 1, submitting: True, message: "Sending measurement request…" }
@@ -144,4 +169,14 @@ ProbeView := [].{
 			),
 		])
 	}
+}
+
+## A failed poll keeps what was known, says so, and asks again. It used to
+## empty the panel and stop.
+expect {
+	good = [("live", [[("enabled", "1"), ("busy", "1")]]), ("probes", [[("probe_id", "7"), ("status", "running")]])]
+	failed = ProbeView.answered({ ..ProbeView.blank, data: good }, Err("Could not reach the report server."))
+	waited = ProbeView.tick(ProbeView.tick(failed))
+	back = ProbeView.answered(waited, Ok(good))
+	failed.data == good and failed.wait == 2 and waited.refresh == 1 and waited.data == good and ProbeView.trouble(failed).contains("last answer is shown") and back.failures == 0 and back.problem.is_empty()
 }

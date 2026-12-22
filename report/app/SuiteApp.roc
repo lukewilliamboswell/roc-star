@@ -119,26 +119,22 @@ SuiteApp := [].{
 				} else {
 					SuiteApp.display(answer, kind, token, shortcut, cells, |document| {
 						target_header = document.map2(location, SuiteApp.current_target)
-						target_notes = document.map2(target_header, |d, row| Decode.rows(d, "notes").keep_if(|n| Decode.text(n, "target_id") == Decode.text(row, "target_id")))
-						# Pages on the shared layout list their notes themselves.
-						own_notes = ["bench", "profile"].contains(kind)
 						detail = match kind {
 							"suite" | "sql" => SuiteView.overview(document, location, cells.panel.state(), shortcut, |loc| SuiteApp.clear(cells, loc))
-							"bench" => Html.div("suite-lenses", [
-								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
+							"bench" => BenchSuiteView.view(
+								document, path, token, cells.active, cells.secondary, cells.focus, cells.tab,
 								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
-							])
+							)
 							"fuzz" => FuzzView.view(document, token, cells.active, cells.secondary, cells.tab)
 							"model" => ModelView.view(document, token, cells.active, cells.tab)
 							"solve" => SolveView.view(document, token, cells.active, cells.secondary, cells.tab)
 							"mutants" => MutantsView.view(document, target_header, token, cells.refresh.signal(), cells.active, cells.tab)
-							_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus)
+							_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus, cells.tab)
 						}
 						Html.div("suite-document", [
 							SuiteApp.not_sent(document.map(|d| Decode.missing(d, SuiteApp.sections(kind)))),
 							Engine.when(target_header.map(|r| !r.is_empty()), || CheckPage.header(document, target_header), || Engine.text("")),
 							detail,
-							if own_notes { SuiteApp.notes(target_notes, target_header) } else { Engine.text("") },
 						])
 					})
 				}
@@ -181,7 +177,7 @@ SuiteApp := [].{
 			"model" => check(["run", "rules", "traces", "frontier", "events", "edges", "claims"])
 			"fuzz" => check(["progress", "examples", "regions", "goals", "trace_events", "trace_rules", "findings", "frontier"])
 			"solve" => check(["claims", "variables", "blast_ops", "eval_nodes"])
-			_ => ["run_meta", "target", "notes"]
+			_ => ["run_meta", "target", "notes", "commands"]
 		}
 	}
 
@@ -497,27 +493,5 @@ SuiteApp := [].{
 		} else {
 			"${name} (${Outcome.kind_name(Decode.text(row, "kind"))})"
 		}
-	}
-
-	notes : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row) -> Elem(ctx)
-	notes = |entries, target| {
-		visible = entries.map2(target, |rows, row| !row.is_empty() and !rows.is_empty())
-		has_caveat = entries.map(|rows| rows.any(|note| {
-			sev = Decode.text(note, "severity")
-			!sev.is_empty() and sev != "info"
-		}))
-		Engine.when(visible, || Engine.element("details", [
-			Engine.class("suite-notes"),
-			Engine.attr_presence("open", has_caveat.map(|auto_open| if auto_open { Present("") } else { Absent })),
-			Engine.test_id("suite-target-notes"),
-		], [
-			Engine.element("summary", [], [Engine.text_s(entries.map(|rows| "Measurement and execution notes (${rows.len().to_str()})"))]),
-			Engine.each(entries.map(|xs| Engine.Rows.distinct(xs, |row| Decode.text(row, "note_id"))), |entry| Html.p_s(entry.field(|note| Decode.text(note, "message")), [
-				Engine.class_s(entry.field(|note| {
-					sev = Decode.text(note, "severity")
-					if sev.is_empty() or sev == "info" { "suite-note" } else { "suite-note banner warn" }
-				})),
-			])),
-		]), || Engine.text(""))
 	}
 }

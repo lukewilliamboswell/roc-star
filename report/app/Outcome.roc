@@ -246,6 +246,8 @@ Outcome := [].{
 			"No mutants are declared, so nothing was tested"
 		} else if line.starts_with("Baseline failed") {
 			"The original code did not pass its own check, so its mutants were not run"
+		} else if line.starts_with("bench: measuring ") {
+			""
 		} else if line == "Target exceeded its deadline" {
 			"it reached its time limit"
 		} else if line.contains(" mutants killed") {
@@ -297,6 +299,10 @@ Outcome := [].{
 			(Ok(c), _) => return Outcome.claim_reason(c, Decode.rows(data, "variables"))
 			(Err(_), Ok(c)) => return Outcome.claim_reason(c, [])
 			_ => {}
+		}
+		grown = Decode.rows(data, "growth").find_first(|r| Decode.text(r, "max_growth_over") == "1") ?? []
+		if !grown.is_empty() {
+			return "${Fmt.metric_label(Decode.text(grown, "metric"))} grows faster than its declared limit of ${Decode.text(grown, "max_growth_declared")}. Measured growth: ${Decode.text(grown, "class")}"
 		}
 		failed_rule = Decode.rows(data, "trace_rules").find_first(|r| Decode.text(r, "passed") == "0") ?? []
 		if !failed_rule.is_empty() {
@@ -797,3 +803,12 @@ expect Outcome.trace_rule([("rule_kind", "count"), ("arg_a", "open"), ("expected
 
 ## A temporary path is never a reason.
 expect Outcome.plain_line("Report: roc-star-suite-1357d1/5/report.json").is_empty()
+
+## A benchmark over its limit says what grew. Its own last line is only progress.
+expect {
+	row = [("target_id", "1"), ("kind", "bench_workload"), ("status", "finding"), ("trust_level", "full"), ("summary_line", "bench: measuring hungry (6 cases)")]
+	growth = [("metric", "ns"), ("class", "quadratic"), ("max_growth_declared", "Constant"), ("max_growth_judged", "1"), ("max_growth_over", "1")]
+	reading = Outcome.target([("growth", [growth])], row)
+	recorded = Outcome.target([("growth", [growth])], row.append(("failure_reason", "Wall time grows as n^2, above Constant")))
+	reading.sentence == "Wall time grows faster than its declared limit of Constant. Measured growth: quadratic." and !Outcome.target([], row).sentence.contains("measuring") and recorded.sentence == "Wall time grows as n^2, above Constant."
+}

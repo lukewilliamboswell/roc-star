@@ -239,12 +239,6 @@ FuzzView := [].{
 			]), || Engine.text("")),
 			Engine.when(pin.map(|id| !id.is_empty()), || FuzzView.saved(data, token, pin, "goal", Engine.const("")), || Engine.text("")),
 			Chart.view("fuzz-throughput", "Share of inputs the check kept", ticks.map(DrawFuzz.rejections), |_| []),
-			Html.div("suite-plot-legend", [
-				Html.p("Kept", "plot-key accepted"),
-				Html.p("Rejected by the check", "plot-key budget"),
-				Html.p("Did not decode", "plot-key worst"),
-				Engine.when(ticks.map(DrawFuzz.has_unclassified), || Html.p("Not recorded", "plot-key"), || Engine.text("")),
-			]),
 		])
 	}
 
@@ -264,11 +258,6 @@ FuzzView := [].{
 				Html.select(Engine.const("Cost"), chosen, metrics.map(|xs| Engine.Rows.distinct(xs, |v| v)), { key: |v| v, label: Fmt.metric_label }, [], metric.set_value(|s, ev| match ev { Chose(v) => v, NotOffered => s })),
 			]), || Engine.text("")),
 			Chart.view("fuzz-frontier", "Cost by input size", { points, chosen, picked }.Engine.Signal.map(|v| FuzzView.frontier_plot(v.points, v.chosen, v.picked)), |id| [witness.set(id)]),
-			Html.div("suite-plot-legend", [
-				Html.p("Typical input", "plot-key shape-circle typical"),
-				Html.p("Most costly input", "plot-key shape-hollow worst"),
-				Engine.when(points.map(|rs| rs.any(|r| !Decode.text(r, "budget_limit").is_empty())), || Html.p("Budget", "plot-key shape-triangle budget"), || Engine.text("")),
-			]),
 			Engine.when(omitted.map(|n| n > 0), || Html.p_s(omitted.map(|n| "${Fmt.plural(n, "size has", "sizes have")} no point, because the size or the cost is zero."), [Engine.class("check-note")]), || Engine.text("")),
 			Html.p("Select a point to see its input.", "check-note"),
 			FuzzView.saved(doc, token.lift(), picked, "frontier", chosen),
@@ -328,7 +317,6 @@ FuzzView := [].{
 			Engine.when(events.map(|es| !es.is_empty()), || Html.div("suite-lenses", [
 				Chart.view("fuzz-trace-swimlane", "Events by region, in order", events.map(DrawFuzz.trace_swimlane), |_| []),
 				Engine.when(events.map(|es| es.len() > DrawFuzz.lane_limit), || Html.p_s(events.map(|es| "The diagram shows the first ${DrawFuzz.lane_limit.to_str()} of ${Fmt.grouped(es.len())} events. The table has all of them."), [Engine.class("check-note"), Engine.test_id("fuzz-lane-cut")]), || Engine.text("")),
-				Html.div("suite-plot-legend", [Html.p("Region begins", "plot-key accepted"), Html.p("Region ends", "plot-key kind-builtin"), Html.p("Mark", "plot-key typical")]),
 			]), || Engine.text("")),
 			ReportTable.typed("Events", [
 				ReportTable.number("Step", |r| Decode.text(r, "seq")),
@@ -365,7 +353,9 @@ FuzzView := [].{
 				.concat(add_pt("worst_value", "witness_id", 4, "Most costly input"))
 				.concat(add_pt("budget_limit", "", 3, "Budget"))
 		})
-		Chart.layout_ext("fuzz-frontier", "Input size", Fmt.metric_label(m), Log10, Lines, points, selected_witness, Err(NoCeiling))
+		used = |series| points.any(|p| p.series == series)
+		keys = [Chart.key("Typical input", 0), Chart.key("Most costly input", 4), Chart.key("Budget", 3)]
+		{ ..Chart.layout_ext("fuzz-frontier", "Input size (bytes)", Fmt.metric_label(m), Log10, Lines, points, selected_witness, Err(NoCeiling)), keys: if used(3) { keys } else { keys.take_first(2) } }
 	}
 
 	frontier_witness : List(Decode.Row), Str -> Str
