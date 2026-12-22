@@ -31,16 +31,6 @@ fn forClaims(comptime key: []const u8, comptime table: []const u8, comptime orde
     return .{ .key = key, .statement = "SELECT detail.* FROM " ++ table ++ " AS detail JOIN solve_claims USING(claim_id) WHERE target_id=?1 ORDER BY " ++ order };
 }
 
-fn glyph(comptime key: []const u8, comptime select: []const u8, comptime order: []const u8) Query {
-    return .{
-        .key = key,
-        .statement = "WITH points AS (" ++ select ++ "), ordered AS (" ++
-            " SELECT *,row_number() OVER (PARTITION BY target_id ORDER BY " ++ order ++ ") AS pos," ++
-            " count(*) OVER (PARTITION BY target_id) AS total FROM points)" ++
-            " SELECT * FROM ordered WHERE pos=1 OR pos=total OR pos%max(1,(total+30)/31)=0 ORDER BY target_id,pos",
-    };
-}
-
 const run_metadata: Query = .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1" };
 /// How roc-star was built. A debug build distorts every measurement.
 const host: Query = .{ .key = "host", .statement = "SELECT value AS build FROM trace_meta WHERE key='host_build'", .requires_table = "trace_meta" };
@@ -56,12 +46,7 @@ const overview = [_]Query{
     .{ .key = "evidence_links", .statement = "SELECT min(link_id) AS link_id,from_target_id,to_target_id,link_kind,min(witness_id) AS witness_id,CASE WHEN count(*)>1 AND max(note) IS NULL THEN count(*)||' shared inputs' ELSE max(note) END AS note FROM evidence_links GROUP BY from_target_id,to_target_id,link_kind ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
     .{ .key = "bench_growth", .statement = "SELECT target_id,metric,class,exponent,points,max_growth_declared,max_growth_over FROM bench_growth_fits WHERE points>=2 AND exponent IS NOT NULL ORDER BY target_id,exponent DESC", .requires_table = "bench_growth_fits" },
-    glyph("bench_points", "SELECT b.target_id,b.case_id,b.case_index,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric WHERE b.probe_seq=0 AND b.in_fit=1", "case_index,case_id"),
-    glyph("fuzz_points", "SELECT target_id,tick_idx,elapsed_ms,accepted,goals_reached FROM fuzz_progress_ticks", "tick_idx"),
-    glyph("model_points", "SELECT target_id,depth,new_states FROM model_depth_frontier", "depth"),
-    glyph("profile_points", "SELECT target_id,input_id,byte_len,ns_median FROM profile_inputs WHERE probe_seq=0", "byte_len,input_id"),
     .{ .key = "profile_summary", .statement = "SELECT target_id,count(*) AS inputs,min(ns_median) AS ns_min,max(ns_median) AS ns_max FROM profile_inputs WHERE probe_seq=0 GROUP BY target_id ORDER BY target_id" },
-    glyph("solve_points", "SELECT target_id,claim_id,conflicts,conflict_budget FROM solve_claims", "claim_id"),
 };
 
 const scoped_assurance: Query = .{
@@ -131,6 +116,7 @@ fn sources(comptime where: []const u8) Query {
 }
 
 const bench = [_]Query{
+    related_links,
     scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
     forCases("params", "bench_case_params", "case_id,param_name"),
     forCases("metrics", "bench_case_metrics", "case_id,metric"),
@@ -177,6 +163,7 @@ const solve = [_]Query{
     forClaims("eval_nodes", "solve_eval_nodes", "claim_id,solution_index,node_id"),
 };
 const profile = [_]Query{
+    related_links,
     scoped("inputs", "profile_inputs", "input_id"),
     scoped("weights", "profile_weights", "series,stack_id"),
     scoped("lines", "profile_coverage_lines", "source_id,line"),
@@ -1008,8 +995,7 @@ test "the overview summarises every original profile input, and never a repeat" 
     for (overview) |query| try std.testing.expect(empty.object.get(query.key).? == .array);
     try std.testing.expectEqual(@as(usize, 0), rowsOf(empty, "profile_summary").len);
 
-    // More inputs than the chart draws, with the extremes where sampling
-    // skips them.
+    // The summary counts every input of the first run, and no repeat.
     try writer.exec(
         \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'p','profile','verified');
         \\INSERT INTO witnesses(witness_id,sha256,byte_len,raw_bytes) VALUES (1,'w',1,x'00');
@@ -1027,9 +1013,6 @@ test "the overview summarises every original profile input, and never a repeat" 
         try std.testing.expectEqual(query.column(0).integer, summary[0].object.get("inputs").?.integer);
         try std.testing.expectEqual(query.column(1).real, summary[0].object.get("ns_min").?.float);
         try std.testing.expectEqual(query.column(2).real, summary[0].object.get("ns_max").?.float);
-        const points = rowsOf(suite, "profile_points");
-        try std.testing.expect(points.len < 100);
-        for (points) |point| try std.testing.expectEqual(@as(i64, 100), point.object.get("total").?.integer);
         if (round == 0) try writer.exec(
             \\INSERT INTO profile_inputs(target_id,probe_seq,name,source_kind,witness_id,byte_len,accepted,ns_min,ns_median,ns_iqr,allocs,alloc_bytes,peak_live_bytes)
             \\VALUES (1,1,'i2','example',1,2,1,1,1,0,0,0,0),(1,1,'i3','example',1,3,1,1,99999,0,0,0,0);
