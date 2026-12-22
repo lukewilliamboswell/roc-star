@@ -474,6 +474,9 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 				return Err(StepFailed("suite did not keep independent baselines"))
 			}
 		}
+		if item.name == "qualitySuite" {
+			engine_workers!(executable, directory)?
+		}
 		if item.name == "starLoweringPolicy" {
 			lowering_policy_checks!(executable, directory)?
 		}
@@ -927,6 +930,36 @@ quality_step! = |roc, item, work, stated| {
 			return Err(StepFailed("baseline was not matched"))
 		}
 		ratchet!(executable, directory, wanted.outcome)?
+	}
+	Ok({})
+}
+
+## libFuzzer starts its own workers. Each keeps the selected target, writes its
+## own log, and is reported when it fails. On Windows this holds in any folder
+## and for a program built without an `.exe` suffix; elsewhere the engine hands
+## a shell the unquoted path.
+engine_workers! = |built, directory| {
+	(folder_name, names) = match Project.host_target!()? {
+		X64Mingw => ("workers' folder (é) & co", ["suite", "suite.exe"])
+		_ => ("workers", ["suite"])
+	}
+	for name in names {
+		folder = Path.join(Path.join(directory, "${name}-workers"), folder_name)
+		Path.create_all!(folder)?
+		program = Path.join(folder, name)
+		Path.copy!(Path.from_os_str(built.program), program)?
+		executable = Script.command(Path.to_os_str(program))
+		for (target, passes, says) in [("numbers", Bool.True, "Done 10 runs"), ("failures", Bool.False, "selected failure property")] {
+			output = executable.output!([OsStr.from_str("--target=${target}"), "raw", "-runs=10", "-jobs=2", "-workers=2"], folder)?
+			if (output.status == Exited(0)) != passes {
+				return Err(StepFailed("the engine misreported the workers of ${target} in ${Path.display(program)}\n${tail(output)}"))
+			}
+			for log in ["fuzz-0.log", "fuzz-1.log"] {
+				if !Str.from_utf8_lossy(Path.read_bytes!(Path.join(folder, log))?).contains(says) {
+					return Err(StepFailed("${log} of ${target} does not say `${says}`\n${tail(output)}"))
+				}
+			}
+		}
 	}
 	Ok({})
 }

@@ -26,6 +26,7 @@ on:
       - scripts/src/Project.roc
       - src/macos_compat/**
       - src/macos_fuzzer_ext_functions.cpp
+      - src/windows_fuzzer_command.cpp
   workflow_dispatch:
     inputs:
       release_candidate:
