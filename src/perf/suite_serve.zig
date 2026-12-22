@@ -16,7 +16,6 @@ const Query = struct {
 const eql = std.mem.eql;
 const gpa = std.heap.c_allocator;
 const profile_command = @import("profile_command.zig");
-extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 
 fn scoped(comptime key: []const u8, comptime table: []const u8, comptime order: []const u8) Query {
     return .{ .key = key, .statement = "SELECT * FROM " ++ table ++ " WHERE target_id=?1 ORDER BY " ++ order };
@@ -534,8 +533,7 @@ const State = struct {
             if (try stmt.step() != .row) return error.BadProbe;
             break :blk stmt.column(0).integer;
         };
-        var temp = (if (@import("builtin").os.tag == .windows) "roc-star-probe-XXXXXX" else "/tmp/roc-star-probe-XXXXXX").*;
-        const scratch = std.mem.span(mkdtemp(&temp) orelse return error.CannotCreateProbeDirectory);
+        const scratch = try @import("../suite_command.zig").scratchDir(arena, "roc-star-probe") orelse return error.CannotCreateProbeDirectory;
         errdefer std.Io.Dir.cwd().deleteTree(profile_command.io(), scratch) catch {};
         const stored_scratch = try gpa.dupe(u8, scratch);
         errdefer gpa.free(stored_scratch);

@@ -24,16 +24,18 @@ prove key states were visited, put the search in a `Star.suite` beside a fuzz
 target, scale up with `Model.walk_target` and `Model.apply_target`, and score
 the rules with `Model.check_mutants` or `Model.mutants_target`.
 
-Two runnable examples accompany this chapter: `examples/queue/main.roc`
-(with `Queue.roc` and `QueueModel.roc`) and `examples/indexModel/` (a
-compressed binary radix tree).
+The runnable example for this chapter is `examples/undoHistory/`, the undo and
+redo of a text editor. From its directory:
 
 [source,sh]
 ----
-roc test examples/queue/main.roc
-roc build --fuzz examples/indexModel/main.roc --output=index
-./index run .roc-star/corpus --time=60
+roc test main.roc
+roc build --fuzz main.roc
+./main run --time=10
 ----
+
+Some measurements below come from a larger model, of a compressed binary radix
+tree, which the repository keeps in `tests/model/indexModel/`.
 
 [#describe-the-machine]
 == Describe the machine
@@ -63,29 +65,31 @@ state does not implement `is_eq` or `to_hash`, build the machine with
 `Model.reference_machine`, which wraps each state in `Model.RefState` and
 compares and hashes only `ref` and `lifted` (never touching `sut.is_eq`).
 
-Here is the model from `examples/queue/QueueModel.roc`, which checks a two-list
-functional queue (`examples/queue/Queue.roc`) against a single `List(U8)`:
+Here is the model from `examples/undoHistory/main.roc`. It checks an editor's
+history, which keeps past and future texts in two lists
+(`examples/undoHistory/History.roc`), against a single list of every version
+and the number of the one on screen:
 
 [source,roc]
 ----
-State : { queue : Queue.T, items : List(U8) }
+Event : [Type(Str), Undo, Redo]
 
-Event : [Push(U8), Pop]
+State : { history : History.T, versions : List(Str), at : U64 }
 
 machine : Model.Machine(State, Event)
 machine = {
-    init: { queue: Queue.empty, items: [] },
-    enabled: |state| if (state.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
-    step: |state, event| match event {
-        Push(item) => { queue: Queue.push(state.queue, item), items: state.items.append(item) }
-        Pop => { queue: Queue.pop(state.queue).1, items: state.items.drop_first(1) }
+    init: { history: History.new(""), versions: [""], at: 0 },
+    enabled: |state| if (state.at < 3) [Type("a"), Type("b"), Undo, Redo] else [Undo, Redo],
+    step: |{ history, versions, at }, event| match event {
+        Type(text) => { history: History.edit(history, text), versions: versions.take_first(at + 1).append(text), at: at + 1 }
+        Undo => { history: History.undo(history), versions, at: if (at > 0) at - 1 else 0 }
+        Redo => { history: History.redo(history), versions, at: if (at + 1 < versions.len()) at + 1 else at }
     },
     rules: [
-        Model.step_always("a pop returns the oldest item", |{ before, event, after: _ }| event != Pop or Queue.pop(before.queue).0 == before.items.first().map_err(|_| Empty)),
-        Model.always("the queue holds its items in order", |state| state.queue.front.concat(Queue.turned(state.queue.back)) == state.items),
-        Model.sometimes("the queue holds three items", |state| state.items.len() == 3),
-        Model.step_sometimes("a pop turns the back list round", |{ before, event, after: _ }| event == Pop and before.queue.front.is_empty() and !before.queue.back.is_empty()),
-        Model.step_sometimes("a pop finds the queue empty", |{ before, event, after: _ }| event == Pop and before.items.is_empty()),
+        Model.always("the editor shows the right version", |state| Ok(state.history.text) == state.versions.get(state.at)),
+        Model.always("Undo is lit when there is an edit to undo", |state| History.can_undo(state.history) == (state.at > 0)),
+        Model.always("Redo is lit when there is an undo to take back", |state| History.can_redo(state.history) == (state.at + 1 < state.versions.len())),
+        Model.step_sometimes("typing after an undo", |{ before, event, after: _ }| History.can_redo(before.history) and event == Type("b")),
     ],
 }
 ----
@@ -123,9 +127,9 @@ for protocols that must keep making progress; see
 xref:modelling-advanced.adoc#can-always-recover[Recovery, liveness, and fairness].
 
 `enabled` controls the size of the small world that an exhaustive search
-explores. Capping the queue above at three items drawn from two values (`1` and
-`2`) keeps the state space tiny while still forcing `pop` to reverse the `back`
-list and drain to empty.
+explores. Capping the editor above at three edits of two texts (`a` and `b`)
+keeps the state space tiny, and still has room for a session that undoes an
+edit and then types something else.
 
 == Search every sequence under roc test
 
@@ -137,8 +141,14 @@ a rule. `Model.check` is pure, so it runs directly inside an `expect` under
 
 [source,roc]
 ----
-expect Model.check(machine, { depth: 20 }) == { verdict: Holds(Exhausted), states: 41, depth: 5 }
+expect match Model.check(machine, { depth: 20 }).verdict {
+    Holds(Exhausted) => Bool.True
+    broken => crash Str.inspect(broken)
+}
 ----
+
+A failing `expect` prints its source and no values. The `crash` is there so that
+`roc test` prints the verdict too, with the rule and the trace.
 
 [cols="1,3",options="header"]
 |===
@@ -176,12 +186,12 @@ is unreachable in this model. With `Bounded` or `Conditional`, it may still be r
 xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Deep states, liveness, and symbolic models].
 |===
 
-Break `pop` in `examples/queue/Queue.roc` so it forgets to reverse `back`, and
-the same `expect` in `examples/queue/main.roc` immediately reports:
+Break `edit` in `examples/undoHistory/History.roc` so that typing keeps the old
+redo list (`future: history.future`), and `roc test main.roc` prints:
 
 [source,text]
 ----
-Violated({ rule: "the queue holds its items in order", trace: [Push(1), Push(2), Pop] })
+Violated({ rule: "Redo is lit when there is an undo to take back", trace: [Type("a"), Undo, Type("a")] })
 ----
 
 Paste that trace into `Model.replay(machine, trace)` inside an `expect` to keep
@@ -206,8 +216,8 @@ uses the whole state value as its key (`key: itself`) and runs with
 `verify: NewStates`, checking state invariants once per distinct state with no
 custom-key caveat.
 
-Some state types cannot be hashed directly (such as `ReadyIndex` in
-`examples/indexModel/`), or you may intentionally project a state down to a
+Some state types cannot be hashed directly (such as the radix tree in
+`tests/model/indexModel/`), or you may intentionally project a state down to a
 canonical key. Pass a `key` function to `Model.explore` to choose what
 identifies a state:
 
@@ -233,7 +243,7 @@ a merged state. See xref:modelling-advanced.adoc#symmetry-reduction[Symmetry
 reduction] for the conditions on deliberate merging.
 
 Over six keys chosen to diverge at bits 0, 1, 62, and 63, the radix tree search
-in `examples/indexModel/` visits 729 distinct states, checks all 13,122 steps,
+in `tests/model/indexModel/` visits 729 distinct states, checks all 13,122 steps,
 and hits 11 of 11 goals.
 
 == Grade tests you already have
@@ -243,7 +253,7 @@ You do not need to rewrite existing test suites to benefit from a model.
 `enabled` whether each event belongs to the small world, checks every invariant
 along the path, and reports which goals the path reached.
 
-In `examples/indexModel/IndexModel.roc`, running the radix tree's existing
+In `tests/model/indexModel/IndexModel.roc`, running the radix tree's existing
 96-turn unit test through `Model.apply` passes every invariant and hits 10 of
 the 11 goals: the unit test never removes a missing key from a populated index.
 The model search reaches that case in two steps (`[Insert(0, 10), Remove(1)]`).
@@ -281,18 +291,18 @@ import star.Model
 import star.Star
 
 search_target = Model.explore_exact_target({
-    name: "queue-search",
+    name: "undo-search",
     machine,
     depth: 20,
     show_state: |state| Str.inspect(state),
     show_event: |event| Str.inspect(event),
-    state_fields: |state| [{ key: "items", value: Str.inspect(state.items) }],
-    paired_target_name: "queue-walk",
+    state_fields: |state| [{ key: "text", value: state.history.text }],
+    paired_target_name: "undo-walk",
 })
 
 target = Star.suite([
     search_target,
-    Model.walk_target({ name: "queue-walk", machine, examples: [] }),
+    Model.walk_target({ name: "undo-walk", machine, examples: [] }),
 ])
 ----
 
@@ -306,7 +316,7 @@ declared recordings and reports the result as a fuzz member with the note
 `trace_target`. It runs no campaign and no profile for that member, because a
 recording is the member's only input.
 
-Run `./queue-suite suite --only=model --db=model.sqlite` and inspect the
+Run `./undo-suite suite --only=model --db=model.sqlite` and inspect the
 evidence with `serve` or `v_model_diagnostics`; see
 xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
 
@@ -361,7 +371,7 @@ above fails within the first thousand inputs:
 ----
 
 How bytes decode into events matters as much as the oracle. Of 26 one-line bugs
-seeded one at a time into the radix tree in `examples/indexModel/`, one breaks
+seeded one at a time into the radix tree in `tests/model/indexModel/`, one breaks
 forks at bit 32. The six-key search misses it because none of those six keys
 diverge at bit 32, and a decoder that generates uniform random 64-bit keys also
 misses it in 60-second campaigns. `IndexPaths.shaped` instead derives each new
@@ -388,7 +398,7 @@ xref:observations.adoc#grade-goals[grades the campaign] against that inventory.
 
 In a wide state space, a campaign can pass every invariant while missing goals;
 roc-star then grades the campaign as `inconclusive` instead of `passed`. When
-`examples/indexModel/` decodes keys with `IndexPaths.uniform` (uniformly random
+`tests/model/indexModel/` decodes keys with `IndexPaths.uniform` (uniformly random
 64-bit keys), 60-second campaigns break no invariant while reaching only 28 to
 31 of 73 goals, never testing a fork at bit 39 or below:
 
@@ -430,8 +440,8 @@ Each mutant is explored with the same search `options`:
 report = Model.check_mutants(
     machine,
     [
-        { name: "pop skips reversing back", machine: broken_pop_machine },
-        { name: "push drops item when full", machine: dropping_push_machine },
+        { name: "typing keeps the redo list", machine: keeps_redo_machine },
+        { name: "undo forgets the text it left", machine: forgetful_undo_machine },
     ],
     { depth: 20, key: |state| state },
 )

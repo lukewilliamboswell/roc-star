@@ -116,25 +116,30 @@ target = Star.spec_suite({
 
 ## Try continuous model validation
 
-From the extracted release examples archive, run the
-[queue model and benchmark suite](examples/queue/main.roc) or the
-[midpoint proof and cross-check suite](examples/midpoint.roc):
+Unpack the examples archive and pick the example nearest to your problem. Its
+opening comment has the commands to run and a bug to try:
+
+| Example | What it shows |
+| --- | --- |
+| [csvExport](examples/csvExport/main.roc) | Fuzz your own code: every exported row must read back unchanged |
+| [undoHistory](examples/undoHistory/main.roc) | Model an editor's undo and redo, and try every sequence of actions |
+| [midpoint](examples/midpoint.roc) | Prove that a binary search cannot overflow, for every input |
+| [dedupeContacts](examples/dedupeContacts/main.roc) | Benchmark at growing sizes, and fail when the growth is too fast |
+| [filterExpression](examples/filterExpression/main.roc) | Search for the input that uses the most stack, within a budget |
+| [cartTrace](examples/cartTrace/main.roc) | Check a recorded run of an app against its rules |
+| [invoiceSuite](examples/invoiceSuite/main.roc) | Put a proof, a property and a benchmark in one report |
+
+For example, to check a model and then see a whole suite in the browser:
 
 ```sh
-# 1. Exhaustively check the small-world state machine in pure Roc
-roc test examples/queue/main.roc
+cd examples/undoHistory
+roc test main.roc
 
-# 2. Build the paired proof + derived cross-check suite and run everything
-roc build --fuzz examples/midpoint.roc --output=midpoint
-./midpoint suite --db=midpoint.sqlite --time=10
-
-# 3. Inspect verdicts, coverage depth, and witnesses in the browser
-./midpoint serve midpoint.sqlite
+cd ../invoiceSuite
+roc build --fuzz main.roc
+./main suite --db=invoice.sqlite --time=5
+./main serve invoice.sqlite
 ```
-
-For a single property without a suite, build [examples/jsonRoundTrip.roc](examples/jsonRoundTrip.roc)
-and run `./json-round-trip check` (saved examples and coverage goals) or
-`./json-round-trip run --time=60` (coverage-guided search).
 
 ## Choose a task
 
