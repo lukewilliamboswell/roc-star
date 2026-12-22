@@ -304,7 +304,8 @@ async function check_limits(server, target, all) {
   const notes = await server.sql(`SELECT code, message FROM notes WHERE severity<>'info' AND (target_id=${target.target_id}${measured ? " OR target_id IS NULL" : ""})`);
   // The note about the clock is in the words of the target, and the full text of
   // a limit that was not judged is among its notes.
-  const held = ({ code, message }) => (code === "no_pmu" ? said.includes("hardware counters were unavailable") && (target.kind !== "profile" || (said.includes("wall time") && !said.includes("growth"))) : code.startsWith("max_growth_") ? plain(all).includes(plain(message)) : said.includes(plain(message)));
+  const clock_note = (kind) => (kind === "profile" ? ["hardware counters were unavailable", "the time of an input is wall time, which includes waits"] : ["hardware counters were unavailable", "growth", "cpu time of the measured", "wall times"]);
+  const held = ({ code, message }) => (code === "no_pmu" ? clock_note(target.kind).every((words) => said.includes(words)) && !(target.kind === "profile" && said.includes("growth")) : code.startsWith("max_growth_") ? plain(all).includes(plain(message)) : said.includes(plain(message)));
   for (const { code, message } of notes) if (!reworded.includes(code) && !held({ code, message })) fail(at, "limit", `the recording says "${message}" and the page does not`);
   // Beside the result it is not said a second time.
   const beside = plain(await evaluate(`document.querySelector("[data-testid=check-sentence]")?.innerText ?? ""`));
