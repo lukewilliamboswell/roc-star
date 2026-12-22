@@ -31,6 +31,7 @@ idle_models! = |temporary| {
 	no_step = "No step was taken, so no rule was tested"
 	dead_guard = "An action can never happen: no state that the rules allow satisfies its guard"
 	unchecked = "Not checked: whether a run from `init` ever takes action 1 (Wrap)."
+	beyond_byte = "A state of the walk enables 257 events, and a byte can choose only the first 256 of them."
 	for (name, code, stdout, also) in [
 		("tested", 0, "tested: passed\n", ""),
 		("no-step", 1, "no-step: inconclusive\n  ${no_step}\n", ""),
@@ -52,18 +53,24 @@ idle_models! = |temporary| {
 		("k-proof-no-step", 1, "k-proof-no-step: inconclusive\n  ${no_step}\n", ""),
 		("k-proof-unreached-guard", 0, "k-proof-unreached-guard: passed\n", unchecked),
 		("k-proof-dead-guard", 1, "k-proof-dead-guard: failed\n  ${dead_guard}\n", ""),
+		("walk-256", 0, "walk-256: passed\n", ""),
+		("walk-257", 0, "walk-257: passed\n", "Limit: ${beyond_byte}"),
 	] {
 		output = binary.output!([OsStr.from_str("--target=${name}"), "check"], temporary)?
 		require!(name, output, code, [stdout], [also])?
 	}
-	for name in ["proof-tested", "k-proof-tested"] {
+	for name in ["proof-tested", "k-proof-tested", "walk-256"] {
 		full = binary.output!([OsStr.from_str("--target=${name}"), "check", "--agent"], temporary)?
 		require!("an agent's report of ${name}", full, 0, [], [])?
 		said = "${Str.from_utf8_lossy(full.stdout_bytes)}${Str.from_utf8_lossy(full.stderr_bytes)}"
-		if said.contains("Not checked: ") {
+		if said.contains("Not checked: ") or said.contains(" can choose only the first 256") {
 			return Err(CheckFailed("${name} has nothing left out, but says so:\n${said}"))
 		}
 	}
+	wide = binary.output!(["--target=walk-257", "check", "--agent"], temporary)?
+	require!("an agent's report of walk-257", wide, 0, [], ["walk_events_beyond_byte", beyond_byte])?
+	explored = binary.output!(["--target=walk-257", "run", "--runs=200"], temporary)?
+	require!("exploring walk-257", explored, 0, ["walk-257: passed\n"], ["Limit: ${beyond_byte}"])?
 	suite = binary.output!(["suite", "--db=idle.sqlite"], temporary)?
 	require!(
 		"the suite of idle models",
@@ -89,6 +96,7 @@ idle_models! = |temporary| {
 			"[inconclusive] model_mutants idle-baseline: baseline does not pass",
 			"can stop for good after Send, Ack",
 			unchecked,
+			beyond_byte,
 		],
 	)?
 	recorded = binary.output!(["report", "idle.sqlite", "--format=json"], temporary)?
@@ -101,6 +109,7 @@ idle_models! = |temporary| {
 			"\"code\": \"no_step_taken\"",
 			"\"code\": \"trigger_never_held\"",
 			"\"code\": \"action_reach_unchecked\"",
+			"\"code\": \"walk_events_beyond_byte\"",
 			"\"verdict\": \"Vacuous\"",
 			"\"verdict\": \"vacuous\"",
 			"\"verdict\": \"VacuousAction\"",

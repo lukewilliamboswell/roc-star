@@ -501,10 +501,10 @@ fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const 
 }
 
 /// What a target that passes leaves open: where a model can stop for good
-/// although no rule says whether it may, or the actions no run is known to
-/// take.
+/// although no rule says whether it may, the actions no run is known to take,
+/// or the events that no input of a walk can choose.
 fn notJudged(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
-    const stmt = try database.prepare("SELECT message FROM notes WHERE target_id=?1 AND code IN ('resting_state','action_reach_unchecked') LIMIT 1");
+    const stmt = try database.prepare("SELECT message FROM notes WHERE target_id=?1 AND code IN ('resting_state','action_reach_unchecked','walk_events_beyond_byte') LIMIT 1");
     defer stmt.finalize();
     try stmt.bindInt(1, target_id);
     return if (try stmt.step() == .row and stmt.column(0) == .text) try a.dupe(u8, stmt.column(0).text) else null;
