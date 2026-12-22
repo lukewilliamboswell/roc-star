@@ -104,8 +104,6 @@ find zig installation directory`. On Windows today:
 * `test-targets` runs once `scripts\build_windows.ps1` has built the host
   with the Zig on `PATH`; see
   xref:development.adoc#generate-platform-inputs[Generate platform inputs].
-  Six goal and suite fixtures fail their `quality` stage there; every other
-  case passes.
 * `check` passes its script, pin and policy checks and stops at
   `test-quality`, which compiles with Zig. Run the Roc tests that follow it
   from `blueprint shell`, as the Windows job in `ci.yml` lists them.

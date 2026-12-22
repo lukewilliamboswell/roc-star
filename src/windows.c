@@ -28,6 +28,14 @@ __declspec(allocate(".SCOVP$A")) const unsigned __int64 __start___sancov_pcs = 0
 __declspec(allocate(".SCOVP$Z")) const unsigned __int64 __stop___sancov_pcs = 0;
 __declspec(thread) size_t __sancov_lowest_stack;
 
+// The C runtime starts with text-mode output, which turns every LF into CR LF.
+// Output is the same bytes on every system, so that a target's name read from
+// --list-targets is one that --target accepts.
+__attribute__((constructor)) static void star_binary_output(void) {
+    (void)_setmode(1, _O_BINARY);
+    (void)_setmode(2, _O_BINARY);
+}
+
 // An application manifest that makes UTF-8 the process's ANSI code page. The
 // host is UTF-8 throughout, and libFuzzer opens files and lists corpora with
 // the ANSI calls: without this a path with a letter outside ASCII, such as a
