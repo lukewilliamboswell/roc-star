@@ -1,11 +1,9 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
-import pf.Model
-import pf.Solve
 import pf.Star
 
-# One failure of each kind that a suite recording offers commands for, under
+# One failure of each kind that a search or an example finds, under
 # names that a shell reads as something else. scripts/test_commands.roc runs
 # every command it offers, then the ones that verify a fix against this file built with `broken` false.
 broken = Bool.True
@@ -61,36 +59,6 @@ contract = Fuzz.target_with!({
 	examples: [Fuzz.example({ name: "low", revision: "1", make: || 1.U8 })],
 })
 
-Event : [Up, Add(U64), Note(Str)]
-
-counter : Model.Machine(U64, Event)
-counter = {
-	init: 0,
-	enabled: |n| if (n < 5) [Up, Add(2), Note("it's \"ok\"")] else [],
-	step: |n, event| match event {
-		Up => n + 1
-		Add(k) => n + k
-		Note(_) => n
-	},
-	rules: [Model.always("never reaches four", |n| !broken or n != 4)],
-}
-
-search = Model.explore_exact_target({
-	name: "counter; search",
-	machine: counter,
-	depth: 8,
-	show_state: Str.inspect,
-	show_event: Str.inspect,
-	paired_target_name: "",
-})
-
-claim = Solve.prove_target({
-	name: "say \"hi\"",
-	vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
-	claim: |v| if broken v.lo.lte(v.hi) else v.lo.lte(v.lo),
-	variable_names: ["lo", "hi"],
-})
-
 ## No input can show that this one is fixed: the target must run again.
 goal = Fuzz.target_with!({
 	name: "a goal",
@@ -105,4 +73,4 @@ goal = Fuzz.target_with!({
 	show: Str.inspect,
 }).with_goals(["reached"])
 
-target = Star.suite([crashing, costly, contract, search, claim, goal])
+target = Star.suite([crashing, costly, contract, goal])
