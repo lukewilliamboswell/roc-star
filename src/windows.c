@@ -279,14 +279,13 @@ HANDLE star_job_limited(
     limits.BasicLimitInformation.LimitFlags = flags;
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
         !AssignProcessToJobObject(job, child)) {
+        // The caller says why.
+        DWORD error = GetLastError();
         CloseHandle(job);
+        SetLastError(error);
         return NULL;
     }
     return job;
-}
-
-HANDLE star_job(HANDLE child) {
-    return star_job_limited(child, 0, 0);
 }
 
 // -2 means no bytes available yet, 0 means end of stream.

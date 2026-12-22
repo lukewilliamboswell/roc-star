@@ -12,6 +12,7 @@ const observation = @import("observation.zig");
 pub const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const memory_limit = @import("memory_limit.zig");
+const job_child = @import("job_child.zig");
 const exit_cause = @import("exit_cause.zig");
 pub const minimize = @import("minimize.zig");
 pub const supervision = @import("supervision.zig");
@@ -1743,18 +1744,18 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
     const enclosed_by_suite = suite_wire.active();
     if (wasInterrupted()) return interrupted_child;
     try supervision.beginSupervising();
-    var child = try std.process.spawn(io(), .{
+    const held = try job_child.spawn(io(), .{
         .argv = child_argv,
         .stdin = .ignore,
         .stdout = if (native.windows) .pipe else .{ .file = output },
         .stderr = if (native.windows) .pipe else .{ .file = output },
         .environ_map = environ_map,
         .pgid = if (native.windows or enclosed_by_suite) null else 0,
-    });
+    }, &job_child.whole);
+    var child = held.child;
     if (native.windows) {
         defer child.kill(io());
-        const job = native.star_job(child.id.?) orelse return error.CannotSuperviseChild;
-        defer _ = native.CloseHandle(job);
+        defer _ = native.CloseHandle(held.job.?);
         const started = monotonicMilliseconds();
         var asked: ?u64 = null;
         while (true) {

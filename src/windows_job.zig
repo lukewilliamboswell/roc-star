@@ -3,6 +3,7 @@
 //! the job so large reports cannot block the worker at process exit.
 const std = @import("std");
 const native = @import("native.zig");
+const job_child = @import("job_child.zig");
 const Allocator = std.mem.Allocator;
 const io = @import("perf/profile_command.zig").io;
 const Job = @This();
@@ -89,15 +90,16 @@ fn start(self: *Job, arena: Allocator, argv: []const []const u8, env: []const []
             try map.put(kv[0..eq], kv[eq + 1 ..]);
         }
     }
-    var child = try std.process.spawn(io(), .{
+    const held = try job_child.spawn(io(), .{
         .argv = argv,
         .stdin = if (data != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
         .environ_map = if (env.len == 0) null else &map,
-    });
+    }, &job_child.whole);
+    var child = held.child;
     errdefer child.kill(io());
-    const group = native.star_job(child.id.?) orelse return error.CannotSuperviseChild;
+    const group = held.job.?;
     errdefer _ = native.CloseHandle(group);
     if (data) |bytes| {
         try child.stdin.?.writeStreamingAll(io(), bytes);

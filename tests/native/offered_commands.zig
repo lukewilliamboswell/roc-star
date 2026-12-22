@@ -177,6 +177,7 @@ const growth_report = "report the benchmarks";
 const jobs = struct {
     extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn AssignProcessToJobObject(*anyopaque, *anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn ResumeThread(*anyopaque) callconv(.winapi) u32;
     extern "kernel32" fn TerminateJobObject(*anyopaque, u32) callconv(.winapi) c_int;
     extern "kernel32" fn CloseHandle(*anyopaque) callconv(.winapi) c_int;
 };
@@ -210,7 +211,7 @@ const session = struct {
 
     fn begin() !void {
         const script = try std.mem.replaceOwned(u8, arena, shell.loop, "MARK", mark);
-        child = try std.process.spawn(io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ shell.argv, &.{script} }), .environ_map = environ, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe, .pgid = if (windows) null else 0 });
+        child = try std.process.spawn(io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ shell.argv, &.{script} }), .environ_map = environ, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe, .pgid = if (windows) null else 0, .start_suspended = windows });
         group = try groupOf(&child.?);
     }
 
@@ -381,11 +382,14 @@ fn stop(group: Group) void {
     } else std.posix.kill(-group, .TERM) catch {};
 }
 
-/// The group that a child leads, which holds what it starts too.
+/// The group that a child leads, which holds what it starts too. On Windows
+/// the child was started suspended and runs from here on, since one that has
+/// ended can join no job.
 fn groupOf(child: *std.process.Child) !Group {
     if (!windows) return child.id.?;
     const group = jobs.CreateJobObjectW(null, null) orelse return error.CannotMakeJob;
     if (jobs.AssignProcessToJobObject(group, child.id.?) == 0) return error.CannotUseJob;
+    if (jobs.ResumeThread(child.thread_handle) == std.math.maxInt(u32)) return error.CannotResume;
     return group;
 }
 
@@ -399,7 +403,7 @@ fn endLate(group: Group, seconds: usize, done: *std.atomic.Value(bool)) void {
 
 /// Start a command that serves a page, load the page, and end it.
 fn serve(text: []const u8, where: []const u8, what: []const u8) !Ended {
-    var child = try std.process.spawn(io, .{ .argv = try inShell(text), .cwd = .{ .path = where }, .environ_map = environ, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .pgid = if (windows) null else 0 });
+    var child = try std.process.spawn(io, .{ .argv = try inShell(text), .cwd = .{ .path = where }, .environ_map = environ, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .pgid = if (windows) null else 0, .start_suspended = windows });
     const group = try groupOf(&child);
     // The pipe ends with the program, so a server that never says where it is
     // is ended after a minute.
