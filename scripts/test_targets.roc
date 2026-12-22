@@ -838,6 +838,11 @@ verdict_table = [
 	# A mutant that nothing tried has not survived.
 	{ program: Unrecorded, args: ["suite", "--target=faults", "--db=faults.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] fuzz_mutants faults: no example or saved input tried its mutants"], never: ["finding", "noticed", "killed"] },
 	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--target=unrecorded", "--db=nothing.sqlite"], exit: 0, says: ["NIL targets to check"], never: ["passed", "verified"] },
+	# A profile without an input had nothing to do. One whose inputs were all
+	# rejected, or whose campaign kept none, tried and shows nothing.
+	{ program: Unrecorded, args: ["--target=unrecorded", "profile"], exit: 0, says: ["NIL targets to check", "unrecorded: it has no example or saved input to profile"], never: ["passed", "verified"] },
+	{ program: Unrecorded, args: ["suite", "--only=profile", "--target=unrecorded", "--db=unprofiled.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] profile unrecorded: it has no example or saved input to profile"], never: ["verified", "inconclusive"] },
+	{ program: Suite, args: ["suite", "--only=profile", "--target=refuses", "--db=refuses.sqlite"], exit: 1, says: ["[inconclusive] profile refuses", "rejected every input"], never: ["NIL", "verified"] },
 	# An input that never ends is slow every time.
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "replay", "endless", "--timeout=1"], exit: 1, says: ["endless: failed", "used more processor time than the limit"], never: [": passed"] },

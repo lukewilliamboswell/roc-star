@@ -108,6 +108,7 @@ target = Star.suite([
 	Fuzz.from_bytes({ name: "shows-input", examples: [], test: shows_input }),
 	Fuzz.from_bytes({ name: "shows-number", examples: [], test: shows_number }),
 	Fuzz.from_bytes({ name: "borrowed-words", examples: [], test: borrowed_words }),
+	Fuzz.from_bytes({ name: "refuses", examples: [Fuzz.saved({ name: "one", revision: "1", bytes: [1] })], test: |_| 1 }),
 	Fuzz.from_bytes({ name: "large", examples: [], test: large }),
 	Fuzz.from_bytes({ name: "endless", examples: [], test: endless }),
 	Fuzz.target_with!({
