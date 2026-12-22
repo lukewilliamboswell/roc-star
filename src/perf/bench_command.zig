@@ -2976,6 +2976,9 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
             }
             try j.objectField("warmup_runs");
             try j.write(c.warmup_runs);
+            // When it was measured, from the start of the bench: the order.
+            try j.objectField("start_offset_ms");
+            try j.write(c.start_offset_ms);
             try j.objectField("wall_ns");
             try j.write(c.wall_ns);
             try j.objectField("cpu_runs");
@@ -4753,11 +4756,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     for (workloads.items) |*w| {
         const order = arena.alloc(usize, w.cases.len) catch fail("out of memory", .{});
         for (order, 0..) |*index, i| index.* = i;
-        if (suite_wire.active()) {
-            // A reproducible shuffle avoids confounding input size with time.
-            var random = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(0, w.name));
-            random.random().shuffle(usize, order);
-        }
+        // In ascending order, a machine that slows down over the run would
+        // read as growth. The order repeats from run to run.
+        var random = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(0, w.name));
+        random.random().shuffle(usize, order);
         for (order, 0..) |case_index, position| {
             const c = &w.cases[case_index];
             if (tty) {

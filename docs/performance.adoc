@@ -297,8 +297,10 @@ CPU sampling pass with the same time rule and an exact allocation profile of
 one run. Adjust limits with `--time`, `--min-time`, `--min-runs`, and
 `--max-runs`; run `TARGET bench --help` for the complete list.
 
-Cases run in ascending size order regardless of the order listed in `cases`,
-and duplicate cases are measured once. Sizes `0` and `1` are measured but
+Cases run in a shuffled order that repeats from run to run, so that a machine
+that slows down during the run does not look like growth. `start_offset_ms` in
+`bench.json` records when each case ran, and reports list cases by size.
+Duplicate cases are measured once. Sizes `0` and `1` are measured but
 excluded from the growth fit, which operates on the logarithm of size; the
 output notes when sizes were excluded or when too few sizes remain to fit. A
 workload with no cases is reported as not measured while the rest continue. A
