@@ -852,7 +852,7 @@ const usage =
     \\  --query=SQL         SQLite only: the same statement on the command line
     \\  --integrity-file=FILE  SQLite only: SELECT returning lost, ended, and optionally records
     \\  --integrity=SQL     SQLite only: the same statement on the command line
-    \\  --timeout=SECONDS   deadline for the target on each recording (default: 10)
+    \\  --timeout=SECONDS   processor time for each recording (default: 10)
     \\  --query-timeout=SECONDS  deadline for reading each database (default: 60)
     \\  --report-dir=DIR    absent or empty directory for the saved recordings, run.log and report.json
     \\                      (default: a new directory under .roc-star/reports/ in the current directory)
@@ -1105,10 +1105,10 @@ fn reasons(allocator: Allocator, checked: Checked, timeout_ms: u64, log_path: []
     }
     if (checked.undecided()) |why| {
         out.append(allocator, why) catch {};
-    } else for (checked.run.messages) |message| out.append(allocator, shorten(allocator, verdictLine(message) orelse message, log_path)) catch {};
+    } else if (!checked.run.timed_out) for (checked.run.messages) |message| out.append(allocator, shorten(allocator, verdictLine(message) orelse message, log_path)) catch {};
     if (out.items.len == 0) {
         out.append(allocator, if (checked.run.timed_out)
-            std.fmt.allocPrint(allocator, "the target did not finish within {d} s; --timeout=SECONDS raises the deadline", .{timeout_ms / 1000}) catch "timeout"
+            std.fmt.allocPrint(allocator, "the target used more than {d} s of processor time; --timeout=SECONDS allows it more", .{timeout_ms / 1000}) catch "timeout"
         else if (std.mem.eql(u8, checked.run.outcome, "rejected"))
             std.fmt.allocPrint(allocator, "the target refused the bytes as an input outside its domain ({s})", .{@tagName(checked.run.reject_reason)}) catch "rejected"
         else if (checked.run.signal) |signal|

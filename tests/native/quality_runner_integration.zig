@@ -35,7 +35,7 @@ const Suite = struct {
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
         try argv.append(self.allocator, try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}));
-        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
+        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
         if (result.term != .exited or result.term.exited != expected_exit) {
             std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
@@ -60,7 +60,8 @@ const Suite = struct {
         const word = for (words) |pair| {
             if (std.mem.eql(u8, pair[0], outcome)) break pair[1];
         } else "failed";
-        const line = try std.fmt.allocPrint(self.allocator, "{s}: {s}\n", .{ (try field(report, "target")).string, word });
+        const nothing = std.mem.eql(u8, outcome, "nothing_to_check");
+        const line = if (nothing) "NIL targets to check\n" else try std.fmt.allocPrint(self.allocator, "{s}: {s}\n", .{ (try field(report, "target")).string, word });
         if (std.mem.eql(u8, word, "passed")) return std.testing.expectEqualStrings(line, stdout);
         try std.testing.expectStringStartsWith(stdout, line);
         // A reason follows, and nothing that differs from run to run.
@@ -77,13 +78,127 @@ const Suite = struct {
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
         try argv.append(self.allocator, try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}));
-        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
+        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
         if (result.term != .exited or result.term.exited != expected_exit) {
             std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
         }
         for (arguments) |argument| if (std.mem.eql(u8, argument, "--agent")) return result.stdout;
         return result.stderr;
+    }
+
+    /// End a campaign from outside while its worker runs an input that does
+    /// not return. The worker, which has a process group of its own, must go
+    /// too, also when the campaign is killed and can do nothing itself.
+    fn leavesNoWorker(self: Suite, signal: std.c.SIG) !void {
+        const label = try std.fmt.allocPrint(self.allocator, "ended-{s}", .{@tagName(signal)});
+        const pid_path = try self.path(try std.fmt.allocPrint(self.allocator, "{s}.pid", .{label}));
+        var environ = try self.environ.clone(self.allocator);
+        try environ.put("ROCSTAR_FIXTURE_CASE", "explore-hang");
+        try environ.put("ROCSTAR_FIXTURE_PID", pid_path);
+        var campaign = try std.process.spawn(self.io, .{
+            .argv = &.{ self.fixture, "run", "--time=60", "--timeout=30", try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}) },
+            .cwd = .{ .path = self.root },
+            .environ_map = &environ,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const worker = for (0..1000) |_| {
+            pause();
+            const text = std.Io.Dir.cwd().readFileAlloc(self.io, pid_path, self.allocator, .limited(32)) catch continue;
+            if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.c.pid_t, text[0 .. text.len - 1], 10);
+        } else return error.WorkerDidNotStart;
+        try std.testing.expectEqual(0, std.c.kill(campaign.id.?, signal));
+        const ended = try campaign.wait(self.io);
+        try std.testing.expect(ended == .signal and ended.signal == signal);
+        for (0..500) |_| {
+            if (std.c.kill(worker, @fromBackingInt(@intCast(0))) != 0) return;
+            pause();
+        }
+        std.debug.print("{s} left the worker {d} running\n", .{ @tagName(signal), worker });
+        _ = std.c.kill(worker, .KILL);
+        return error.WorkerLeftRunning;
+    }
+
+    /// The memory shared with a worker is a file of some megabytes. By now
+    /// checks, campaigns and replays have passed, failed, timed out and been
+    /// ended from outside, and none of them may have left one.
+    fn leavesNoScratch(self: Suite) !void {
+        var root = try std.Io.Dir.cwd().openDir(self.io, self.root, .{ .iterate = true });
+        defer root.close(self.io);
+        var walker = try root.walk(self.allocator);
+        defer walker.deinit();
+        var left: usize = 0;
+        while (try walker.next(self.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".shared")) continue;
+            std.debug.print("scratch file left: {s}\n", .{entry.path});
+            left += 1;
+        }
+        try std.testing.expectEqual(0, left);
+    }
+
+    /// The input gets a small share of one processor here, so it takes far
+    /// longer on the clock than the limit. Only the work it does may count.
+    /// The other processors stay free for the rest of the machine.
+    fn judgesUnderLoad(self: Suite) !void {
+        const before = OneProcessor.take();
+        defer OneProcessor.release(before);
+        var stop = false;
+        var threads: [2]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, burn, .{&stop});
+        defer {
+            @atomicStore(bool, &stop, true, .release);
+            for (threads) |thread| thread.join();
+        }
+        try expectString(try self.run("loaded-slow", &.{ "explore", "--runs=5", "--timeout=1" }, "explore-slow", 0), "outcome", "passed");
+        const looped = try self.run("loaded-loop", &.{ "explore", "--time=60", "--timeout=1" }, "explore-loop", 1);
+        try expectString(looped, "outcome", "finding");
+        try expectString(try field(looped, "exploration"), "finding_kind", "timeout");
+    }
+
+    /// Holds this process, and those it starts, to one processor. macOS has
+    /// no such call, and the test runs there without the load.
+    const OneProcessor = struct {
+        const windows = builtin.os.tag == .windows;
+        const linux = builtin.os.tag == .linux;
+        const Set = if (linux) std.os.linux.cpu_set_t else usize;
+        extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+        extern "kernel32" fn GetProcessAffinityMask(*anyopaque, *usize, *usize) callconv(.winapi) c_int;
+        extern "kernel32" fn SetProcessAffinityMask(*anyopaque, usize) callconv(.winapi) c_int;
+
+        fn take() Set {
+            var before: Set = std.mem.zeroes(Set);
+            if (windows) {
+                var system: usize = 0;
+                std.debug.assert(GetProcessAffinityMask(GetCurrentProcess(), &before, &system) != 0);
+                release(before & (~before +% 1));
+            } else if (linux) {
+                std.debug.assert(std.os.linux.sched_getaffinity(0, @sizeOf(Set), &before) > 0);
+                var one = std.mem.zeroes(Set);
+                for (before, &one) |word, *only| if (word != 0) {
+                    only.* = word & (~word +% 1);
+                    break;
+                };
+                release(one);
+            }
+            return before;
+        }
+
+        fn release(set: Set) void {
+            if (windows) std.debug.assert(SetProcessAffinityMask(GetCurrentProcess(), set) != 0);
+            if (linux) std.os.linux.sched_setaffinity(0, &set) catch unreachable;
+        }
+    };
+
+    fn burn(stop: *const bool) void {
+        var turns: u64 = 0;
+        while (!@atomicLoad(bool, stop, .acquire)) turns +%= 1;
+        std.mem.doNotOptimizeAway(turns);
+    }
+
+    fn pause() void {
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
     }
 
     fn expectBaselineUnchanged(self: Suite, prior: []const u8) !void {
@@ -96,7 +211,7 @@ const Suite = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
-        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
+        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
         if (result.term != .exited or result.term.exited != expected_exit) {
             std.debug.print("arguments={any}; termination={any}; stdout={s}; stderr={s}\n", .{ arguments, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
@@ -409,6 +524,75 @@ pub fn main(init: std.process.Init) !void {
     }
     // What a blind campaign finds is still a finding.
     try expectString(try suite.run("unread-crash", &.{ "explore", "--runs=5" }, "unread-crash", 1), "outcome", "finding");
+    // A growth limit that the search could not judge is not a limit that holds.
+    _ = try suite.run("growth-judged", &.{ "run", "--runs=5", "--max-growth=allocs:1" }, "growth-judged", 0);
+    for ([_][2][]const u8{ .{ "growth-poor-fit", "too few sizes of input" }, .{ "growth-cut-short", "did not reach its end" } }) |case| {
+        for ([_][]const u8{ "run", "explore" }) |command| {
+            const label = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ case[0], command });
+            const unjudged = try suite.run(label, &.{ command, "--runs=5", "--max-growth=allocs:1" }, case[0], 1);
+            try expectString(unjudged, "outcome", "inconclusive");
+            try expectString(try field(unjudged, "exploration"), "status", "inconclusive");
+            try expectContains((try field(unjudged, "error_message")).string, "the growth limit on allocs was not judged");
+            try expectContains((try field(unjudged, "error_message")).string, case[1]);
+        }
+        const told = try suite.console(try std.fmt.allocPrint(allocator, "{s}-agent", .{case[0]}), &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, case[0], 1);
+        try expectContains(told, "verdict: inconclusive (exit 1): the growth limit on allocs was not judged");
+    }
+    // Many inputs break a growth limit together, so no replay is offered.
+    const grown = try suite.console("growth-exceeded", &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, "growth-exceeded", 1);
+    try expectContains(grown, "- reproduce: many inputs broke this limit together");
+    try std.testing.expect(std.mem.indexOf(u8, grown, "TARGET replay ") == null and std.mem.indexOf(u8, grown, "fixture.exe' replay ") == null);
+    // A campaign that ran out of memory names the input that was running, which
+    // is the cause only if it uses as much on its own.
+    const memory = try suite.console("explore-memory", &.{ "run", "--runs=5", "--memory-limit=64", "--agent" }, "explore-memory", 1);
+    try expectContains(memory, "### 1. exploration: oom");
+    try expectContains(memory, "--memory-limit=64 --agent");
+    const innocent = try suite.run("explore-memory-once", &.{ "run", "--runs=5", "--memory-limit=64" }, "explore-memory-once", 1);
+    try expectString(innocent, "outcome", "inconclusive");
+    try expectContains((try field(innocent, "error_message")).string, "did not do so on its own");
+    try std.testing.expect((try field(try field(innocent, "exploration"), "finding_kind")) == .null);
+    // What ended a run from outside is no finding against the program, and no
+    // pass either: the input that was running is only a lead.
+    for ([_][]const u8{ "check", "run" }) |command| {
+        const stopped = try suite.run(try std.fmt.allocPrint(allocator, "stopped-{s}", .{command}), &.{command}, "stopped", 1);
+        try expectString(stopped, "outcome", "inconclusive");
+        try expectContains((try field(stopped, "error_message")).string, "something outside stopped the run");
+        const first = (try field(stopped, "examples")).array.items[0];
+        try expectString(first, "outcome", "stopped");
+        try std.testing.expect((try field(first, "finding_kind")) == .null);
+        const broken = try suite.run(try std.fmt.allocPrint(allocator, "host-error-{s}", .{command}), &.{command}, "host-error", 2);
+        try expectString(broken, "outcome", "infrastructure_error");
+        try expectContains((try field(broken, "error_message")).string, "the host could not go on");
+    }
+    try expectString(try suite.run("stopped-replay", &.{ "replay", "run/example-0.bin" }, "stopped", 1), "outcome", "inconclusive");
+    for ([_][2][]const u8{ .{ "explore-stopped", "something outside stopped the run" }, .{ "explore-slow-corpus", "while the saved corpus was being read" } }) |case| {
+        const ended = try suite.run(case[0], &.{ "run", "--time=1", "--timeout=1" }, case[0], 1);
+        try expectString(ended, "outcome", "inconclusive");
+        try expectContains((try field(ended, "error_message")).string, case[1]);
+        const search = try field(ended, "exploration");
+        try expectString(search, "status", "inconclusive");
+        try std.testing.expect((try field(search, "finding_kind")) == .null);
+        try std.testing.expectEqualStrings("original entropy", try suite.read(try std.fmt.allocPrint(allocator, "{s}/original-input.bin", .{case[0]})));
+    }
+    const led = try suite.console("explore-stopped-agent", &.{ "explore", "--time=1", "--timeout=1", "--agent" }, "explore-stopped", 1);
+    try expectContains(led, "verdict: inconclusive (exit 1): something outside stopped the run");
+    try expectContains(led, "only a lead");
+    const no_search = try suite.run("explore-host-error", &.{ "run", "--time=1", "--timeout=1" }, "explore-host-error", 2);
+    try expectString(no_search, "outcome", "infrastructure_error");
+    try expectContains((try field(no_search, "error_message")).string, "the search could not go on");
+    // An input that waits and never ends was not slow, and a campaign that has
+    // no more time says how far the input got.
+    const blocked = try suite.run("explore-blocked", &.{ "run", "--runs=5", "--timeout=1" }, "explore-blocked", 1);
+    try expectString(blocked, "outcome", "inconclusive");
+    try expectContains((try field(blocked, "error_message")).string, "it waited for something");
+    try std.testing.expect((try field(try field(blocked, "exploration"), "finding_kind")) == .null);
+    try std.testing.expectEqualStrings("original entropy", try suite.read("explore-blocked/original-input.bin"));
+    try expectContains((try field(try suite.run("explore-cut-short", &.{ "run", "--time=1", "--timeout=1" }, "explore-blocked", 1), "error_message")).string, "the time ran out while one input had been running for");
+    try expectContains(try suite.console("explore-blocked-console", &.{ "run", "--time=1", "--timeout=1" }, "explore-blocked", 1), " --timeout=1");
+    const waited = try suite.run("blocked", &.{ "check", "--timeout=1" }, "blocked", 1);
+    try expectString(waited, "outcome", "inconclusive");
+    try expectContains((try field(waited, "error_message")).string, "it waited for something");
+    try suite.judgesUnderLoad();
     const crashed = try suite.run("explore-crash", &.{ "explore", "--runs=5" }, "explore-crash", 1);
     try expectString(crashed, "outcome", "finding");
     try std.testing.expect((try field(try field(crashed, "exploration"), "original_trace_input_matches")).bool);
@@ -555,6 +739,9 @@ pub fn main(init: std.process.Init) !void {
     try expectString(invalid_baseline, "baseline_status", "invalid");
     const empty = try suite.run("empty-accept", &.{"accept"}, "empty", 2);
     try expectString(empty, "error_message", "CannotAcceptEmptyExampleInventory");
+    const unrecorded = try suite.run("empty-check", &.{ "check", "--baseline=empty-baseline.json", "--max-growth=alloc-bytes:1.5" }, "empty", 0);
+    try expectString(unrecorded, "outcome", "nothing_to_check");
+    try expectString((try field(unrecorded, "nothing_to_check")).array.items[0], "target", "fixture_target");
     const listed = try std.process.run(allocator, init.io, .{ .argv = &.{ fixture, "examples" }, .cwd = .{ .path = root } });
     try std.testing.expect(listed.term == .exited and listed.term.exited == 0);
     try std.testing.expect(std.mem.indexOf(u8, listed.stdout, "first\trevision 1\tSHA-256") != null);
@@ -634,6 +821,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.c.symlink(source_path.ptr, alias_path.ptr) != 0) return error.CannotCreateAliasFixture;
         try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
     }
+    if (!is_windows) for ([_]std.c.SIG{ .INT, .TERM, .HUP, .KILL }) |signal| try suite.leavesNoWorker(signal);
+    try suite.leavesNoScratch();
     std.debug.print("quality runner integration: all checks passed\n", .{});
 }
 

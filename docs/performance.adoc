@@ -317,7 +317,9 @@ expensive `setup` does not cut the measurement short; a case dominated by
 long `setup` took per run. `bench` records each run individually, then takes a
 CPU sampling pass with the same time rule and an exact allocation profile of
 one run. When recording the stacks reaches `--timeout` or `--memory-limit`, that
-profile is missing, `bench` says so, and the case does not fail. Adjust limits with `--time`, `--min-time`, `--min-runs`, and
+profile is missing, `bench` says so, and the case does not fail. A suite also
+leaves out a profile whose stacks take more than its report of a target can hold,
+64 MiB; `TARGET bench` writes it whole. Adjust limits with `--time`, `--min-time`, `--min-runs`, and
 `--max-runs`; run `TARGET bench --help` for the complete list.
 
 Each round has its own shuffled order, which repeats from run to run, so that a
@@ -362,10 +364,12 @@ integer overflow, or a stack overflow) or runs out of memory, `bench` reports
 `FAILED` with the error message and whether it failed in `setup` or `run`,
 continues with the remaining cases and workloads, writes the report, and exits
 with status `1`. Inline `expect` statements do not fail a case because
-`roc build` omits them with or without `--debug`. A case that runs past
-`--timeout=SECONDS` (default: ten times the requested pass budget, at least
-five minutes) or exceeds `--memory-limit=MB` (default: half the machine's RAM)
-is killed and reported the same way, naming signals such as stack overflow.
+`roc build` omits them with or without `--debug`. A case that exceeds
+`--memory-limit=MB` (default: half the machine's RAM; `0` is no limit) is killed and reported the
+same way. A case that runs past `--timeout=SECONDS` on the clock (default: ten
+times the requested pass budget, at least five minutes) is stopped and reported
+as `NOT JUDGED`, since a busy machine can cause that too. The exit status is then
+also `1`, and a suite records the workload as `inconclusive`.
 Pass `--in-process` when attaching a debugger; a crash then ends the bench
 immediately after naming the failing case. `Ctrl-C` or `SIGTERM` stops the
 active case, skips the rest, and still writes a report for completed cases.
@@ -735,7 +739,9 @@ automatically enables maximizing `METRIC`. At the end of exploration, if at
 least 6 size classes yield a clean power-law fit (`r² >= 0.9`) whose exponent
 exceeds `EXPONENT` by more than `0.2` (slack for fixed per-call overhead),
 exploration fails with a `performance_budget` finding and exits non-zero,
-pointing to the witness and `summary.json`.
+pointing to the witness and `summary.json`. With fewer size classes or a poor
+fit the limit is not judged, and the campaign is `inconclusive` with exit
+status `1`: search for longer, or raise `--max-input-size`.
 
 Two companion commands help you measure and distill what the search finds:
 
