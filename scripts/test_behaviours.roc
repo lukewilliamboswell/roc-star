@@ -65,7 +65,7 @@ main! = |args| {
 			result = match options.share {
 				Ok(file) => {
 					found = check_rows!(rows, root, programs, temporary)?
-					Path.write_utf8!(Path.join(Path.parent(file)?, "${Path.display(Path.filename(file)?)}.result"), Json.to_str(found))?
+					Path.write_utf8!(file, Json.to_str(found))?
 					return Ok({})
 				}
 				Err(NoValue) => {
@@ -152,7 +152,8 @@ build! = |needed, root, programs, limit| {
 }
 
 ## Check the rows in `jobs` runs of this script, each with a share of them. A
-## run that leaves no result has checked nothing, and the whole fails.
+## run writes its result over its share. A share that is still a list of names
+## was not checked, and cannot be read as a result.
 check_beside! = |rows, programs, temporary, jobs| {
 	shares = Behaviours.shares(rows, jobs).map_with_index(|names, index| { names, file: Path.join(temporary, "share-${index.to_str()}.json") })
 	for share in shares {
@@ -171,7 +172,7 @@ check_beside! = |rows, programs, temporary, jobs| {
 	var $results = []
 	for share in shares {
 		result : Result
-		result = Json.parse(Path.read_utf8!(Path.join(temporary, "${Path.display(Path.filename(share.file)?)}.result"))?)?
+		result = Json.parse(Path.read_utf8!(share.file)?)?
 		$results = $results.append(result)
 	}
 	Ok(combine($results))
@@ -195,7 +196,8 @@ check_rows! = |rows, root, programs, temporary| {
 				$checked = $checked + 1
 				row_started = Monotonic.now!()
 				mismatches = check!(row, root, Path.join(programs, "${row.program}.exe"), directory)?
-				took = seconds(Monotonic.elapsed!(row_started))
+				elapsed = Monotonic.elapsed!(row_started)
+				took = if (Duration.to_millis(elapsed) > row.budget_ms) "${seconds(elapsed)}, over its ${seconds(Duration.millis(row.budget_ms))}" else seconds(elapsed)
 				match verdict(row, mismatches) {
 					Holds => Script.pass!("${name} (${took})")?
 					Known(defect) => Script.info!("KNOWN", "${name} (${took}): waits for ${defect}")?
