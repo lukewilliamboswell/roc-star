@@ -56,6 +56,8 @@ ReportApp := [Report].{
 			suite_active: Engine.cell(""),
 			suite_secondary: Engine.cell(""),
 			suite_focus: Engine.cell(""),
+			suite_tab: Engine.cell(""),
+			suite_menu: Engine.cell(""),
 			suite_panel: Engine.cell(SuiteView.initial),
 			suite_theme: Engine.cell("system"),
 			suite_welcome_dismissed: Engine.cell(False),
@@ -123,7 +125,7 @@ ReportApp := [Report].{
 
 	program : Engine.Program
 	program = Engine.program_store(
-		{ storage_keys: [], max_inflight: 32 },
+		{ storage_keys: [SuiteApp.theme_key], max_inflight: 32 },
 		|boot| {
 			cells = ReportApp.cell_set
 			location = Route.parse(boot.url)
@@ -132,6 +134,8 @@ ReportApp := [Report].{
 				.with_initial(cells.suite_location, location)
 				.with_initial(cells.suite_active, Route.selection(location, "case"))
 				.with_initial(cells.suite_secondary, Route.selection(location, "diff_case"))
+				.with_initial(cells.suite_tab, Route.selection(location, "tab"))
+				.with_initial(cells.suite_theme, SuiteApp.theme_of(Engine.boot_storage(boot, SuiteApp.theme_key) ?? ""))
 		},
 		|boot| if Route.is_suite(boot.url) {
 			cells = ReportApp.cell_set
@@ -142,6 +146,8 @@ ReportApp := [Report].{
 				active: cells.suite_active,
 				secondary: cells.suite_secondary,
 				focus: cells.suite_focus,
+				tab: cells.suite_tab,
+				menu: cells.suite_menu,
 				panel: cells.suite_panel,
 				theme: cells.suite_theme,
 				welcome_dismissed: cells.suite_welcome_dismissed,

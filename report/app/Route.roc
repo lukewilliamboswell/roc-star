@@ -66,10 +66,25 @@ Route := [].{
 		_ => 0
 	}
 
+	## The address of what is on screen, so that a reload or a copied link
+	## opens the same tab and the same item.
+	address : Route.Location, List((Str, Str)) -> Str
+	address = |loc, choices| {
+		kept = if Route.probe_id(loc) == 0 { choices } else { choices.prepend(("probe", Route.probe_id(loc).to_str())) }
+		shown = kept.drop_if(|(_, value)| value.is_empty() or !value.to_utf8().all(|b| (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '-' or b == '_'))
+		"${Route.link(loc.page, loc.token)}${Str.join_with(shown.map(|(key, value)| "&${key}=${value}"), "")}"
+	}
+
+	expect {
+		loc = Route.parse("#/profile/3?token=k&probe=9&tab=old")
+		url = Route.address(loc, [("case", "4"), ("tab", "search"), ("diff_case", "")])
+		url == "#/profile/3?token=k&probe=9&case=4&tab=search" and Route.selection(Route.parse(url), "tab") == "search"
+	}
+
 	api : Route.Location -> Str
 	api = |loc| match loc.page {
 		Mutants(_) => "/api/suite"
-		Modules => "/api/suite"
+		Modules | Sql => "/api/suite"
 		_ => {
 			id = Route.probe_id(loc)
 			path_ = "/api${Route.path(loc.page)}"
@@ -77,8 +92,13 @@ Route := [].{
 		}
 	}
 
+	## The single-target report has no page in its address.
 	is_suite : Str -> Bool
-	is_suite = |url| Route.parse(url).page != Unknown
+	is_suite = |url| {
+		loc = Route.parse(url)
+		fragment = (url.split_first("#").map_ok(|parts| parts.after)) ?? ""
+		loc.page != Unknown or fragment.starts_with("/")
+	}
 
 	target : Str, U64 -> Route.Page
 	target = |kind, id| match kind {
@@ -102,5 +122,7 @@ Route := [].{
 	expect Route.target("fuzz_mutants", 8) == Mutants(8)
 	expect Route.selection(Route.parse("#/bench/3?token=key&case=24&diff_case=1"), "case") == "24"
 	expect Route.selection(Route.parse("#/bench/3?token=key"), "diff_case") == ""
-	expect !Route.is_suite("http://localhost/#token=abc")
+	expect !Route.is_suite("http://localhost/#token=abc") and !Route.is_suite("http://localhost/")
+	# A mistyped page is answered by this report, not by the single-target one.
+	expect Route.is_suite("http://localhost/#/nowhere/3?token=abc")
 }
