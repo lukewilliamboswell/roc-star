@@ -1,0 +1,2349 @@
+{
+  "schema": 1,
+  "budget_s": 210,
+  "programs": [
+    {
+      "name": "battery",
+      "source": "tests/behaviours/battery.roc",
+      "options": [
+        "--fuzz"
+      ],
+      "budget_s": 63
+    },
+    {
+      "name": "recorded",
+      "source": "tests/behaviours/recorded.roc",
+      "options": [],
+      "budget_s": 8
+    }
+  ],
+  "rows": [
+    {
+      "id": "BUD-02",
+      "case": "within",
+      "promise": "An input that keeps `--max-METRIC=N` passes.",
+      "why": "A limit that is not applied lets every costly input pass.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=linear",
+        "run",
+        "corpus",
+        "--runs=2000",
+        "--max-allocs=50"
+      ],
+      "exit": 0,
+      "prints": [
+        "linear: passed"
+      ]
+    },
+    {
+      "id": "BUD-02",
+      "case": "over",
+      "promise": "An input over `--max-METRIC=N` fails the campaign, which names the metric.",
+      "why": "A limit that is not applied lets every costly input pass.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=square",
+        "run",
+        "corpus",
+        "--runs=20000",
+        "--max-allocs=6"
+      ],
+      "exit": 1,
+      "prints": [
+        "square: failed",
+        "allocs"
+      ],
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "BUD-03",
+      "case": "within",
+      "promise": "An input that keeps `--max-METRIC-per-byte=N` passes.",
+      "why": "The limit for each byte has a path of its own.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=linear",
+        "run",
+        "corpus",
+        "--runs=2000",
+        "--max-alloc-bytes-per-byte=100"
+      ],
+      "exit": 0,
+      "prints": [
+        "linear: passed"
+      ]
+    },
+    {
+      "id": "BUD-03",
+      "case": "over",
+      "promise": "An input over `--max-METRIC-per-byte=N` fails the campaign.",
+      "why": "The limit for each byte has a path of its own.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=square",
+        "run",
+        "corpus",
+        "--runs=20000",
+        "--max-alloc-bytes-per-byte=20"
+      ],
+      "exit": 1,
+      "prints": [
+        "square: failed",
+        "per byte"
+      ],
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "BUD-10",
+      "case": "within",
+      "promise": "`cost` exits with 0 when every input keeps the limit.",
+      "why": "Scripts read the exit code of `cost`.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "x",
+          "times": 300
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "cost",
+        "in",
+        "--max-allocs=50"
+      ],
+      "exit": 0,
+      "not_prints": [
+        "OVER"
+      ]
+    },
+    {
+      "id": "BUD-10",
+      "case": "over",
+      "promise": "`cost` marks an input over the limit and exits with 1.",
+      "why": "Scripts read the exit code of `cost`.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "x",
+          "times": 300
+        }
+      ],
+      "run": [
+        "--target=square",
+        "cost",
+        "in",
+        "--max-allocs=2"
+      ],
+      "exit": 1,
+      "prints": [
+        "OVER"
+      ]
+    },
+    {
+      "id": "BUD-11",
+      "promise": "`minimize --keep-cost` writes a smaller input that keeps the share of the cost.",
+      "why": "A smaller input that is cheap hides the cost it was kept for.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_s": 5,
+      "setup": [
+        {
+          "write": "in",
+          "text": "x",
+          "times": 300
+        }
+      ],
+      "run": [
+        "--target=square",
+        "minimize",
+        "in",
+        "out",
+        "--keep-cost=allocs:90",
+        "--time=2"
+      ],
+      "exit": 0,
+      "files": [
+        {
+          "file": "out",
+          "at_least": 270,
+          "at_most": 299
+        }
+      ]
+    },
+    {
+      "id": "BUD-06",
+      "promise": "Memory that grows with the size keeps `--max-growth=alloc-bytes:1`.",
+      "why": "A growth limit is the only check that a cost scales.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 2,
+      "run": [
+        "--target=linear",
+        "run",
+        "corpus",
+        "--runs=20000",
+        "--max-growth=alloc-bytes:1"
+      ],
+      "exit": 0,
+      "prints": [
+        "linear: passed"
+      ],
+      "files": [
+        {
+          "file": ".roc-star/worst/summary.json",
+          "contains": "alloc"
+        }
+      ],
+      "twin": "BUD-05"
+    },
+    {
+      "id": "BUD-05",
+      "promise": "Memory that grows with the square of the size breaks `--max-growth=alloc-bytes:1`.",
+      "why": "A growth limit is the only check that a cost scales.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 3,
+      "run": [
+        "--target=square",
+        "run",
+        "corpus",
+        "--runs=50000",
+        "--max-growth=alloc-bytes:1"
+      ],
+      "exit": 1,
+      "prints": [
+        "square: failed",
+        "grow"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "BUD-06"
+    },
+    {
+      "id": "BUD-07",
+      "promise": "Too few sizes of input leave `--max-growth` not judged, and the campaign inconclusive.",
+      "why": "A growth limit is the only check that a cost scales.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=linear",
+        "run",
+        "corpus",
+        "--runs=5",
+        "--max-input-size=4",
+        "--max-growth=alloc-bytes:1"
+      ],
+      "exit": 1,
+      "prints": [
+        "linear: inconclusive"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "known_defect": {
+        "waits_for": "0.12/host-verdicts",
+        "shows": "prints `passed`"
+      },
+      "twin": "BUD-06"
+    },
+    {
+      "id": "SUI-04",
+      "case": "within",
+      "promise": "A member that ends before `--timeout` keeps its result.",
+      "why": "What a stopped member did not check must not read as checked.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 2,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=fuzz",
+        "--target=keeps",
+        "--runs=2000",
+        "--timeout=60"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "verified"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "SUI-04",
+      "case": "over",
+      "promise": "A member over `--timeout` is an error, the others still run, and the suite exits with 2.",
+      "why": "What a stopped member did not check must not read as checked.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 5,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model,fuzz",
+        "--timeout=2"
+      ],
+      "exit": 2,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets WHERE name IN ('three steps','a search of days','fails at once') ORDER BY seq_order",
+          "is": [
+            "verified",
+            "error",
+            "finding"
+          ]
+        }
+      ],
+      "prints": [
+        "[error] model_explore a search of days"
+      ]
+    },
+    {
+      "id": "SUI-05",
+      "promise": "A worker that is killed is an error, and finished members stay recorded.",
+      "why": "What a stopped member did not check must not read as checked.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 5,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model,fuzz"
+      ],
+      "exit": 2,
+      "event": {
+        "after": "a search of days",
+        "do": "kill the worker"
+      },
+      "known_defect": {
+        "waits_for": "a fix in src/suite_command.zig: a model search that is killed is reported as a crash of the model",
+        "shows": "\"verified\", \"finding\", \"finding\""
+      },
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets WHERE name IN ('three steps','a search of days','fails at once') ORDER BY seq_order",
+          "is": [
+            "verified",
+            "error",
+            "finding"
+          ]
+        }
+      ],
+      "not_prints": [
+        "[verified] model_explore a search"
+      ],
+      "twin": "SUI-04 within"
+    },
+    {
+      "id": "SUI-06",
+      "promise": "Ctrl-C ends the suite with 130 and status `interrupted`, and finished members stay recorded.",
+      "why": "What a stopped member did not check must not read as checked.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 3,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model,fuzz"
+      ],
+      "exit": 130,
+      "event": {
+        "after": "a search of days",
+        "do": "interrupt"
+      },
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM run_meta",
+          "is": [
+            "interrupted"
+          ]
+        },
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets WHERE name='three steps'",
+          "is": [
+            "verified"
+          ]
+        },
+        {
+          "db": "r.sqlite",
+          "query": "SELECT count(*) FROM targets WHERE name<>'three steps' AND status='verified'",
+          "is": [
+            "0"
+          ]
+        }
+      ],
+      "not_prints": [
+        "[verified] model_explore a search"
+      ],
+      "not_on": {
+        "windows": "basic-cli cannot send Ctrl-C to one process of a console"
+      },
+      "twin": "SUI-04 within"
+    },
+    {
+      "id": "MOD-01",
+      "promise": "A finished search in which every rule holds is verified.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=three steps"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "verified"
+          ]
+        }
+      ],
+      "prints": [
+        "Exhausted"
+      ],
+      "twin": "MOD-03"
+    },
+    {
+      "id": "MOD-03",
+      "promise": "A search that a limit stopped is bounded, not verified.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=two of three steps"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "passed_bounded"
+          ]
+        }
+      ],
+      "prints": [
+        "Bounded",
+        "max_steps"
+      ],
+      "not_prints": [
+        "[verified]",
+        "Exhausted"
+      ],
+      "twin": "MOD-01"
+    },
+    {
+      "id": "MOD-05",
+      "case": "may stop",
+      "promise": "A machine that stops where `at_rest` allows it is verified.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=stops where it may"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "verified"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MOD-05",
+      "case": "may not stop",
+      "promise": "A machine that stops where `at_rest` forbids it is a deadlock.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=stops where it may not"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "finding"
+          ]
+        }
+      ],
+      "prints": [
+        "Deadlock",
+        "rests at nine"
+      ]
+    },
+    {
+      "id": "MOD-07",
+      "case": "arrives",
+      "promise": "`eventually` holds when every run gets there.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=arrives"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "verified"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MOD-07",
+      "case": "turns for ever",
+      "promise": "`eventually` fails when a run can go round for ever.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=turns forever"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "finding"
+          ]
+        }
+      ],
+      "prints": [
+        "ends at nine"
+      ]
+    },
+    {
+      "id": "MOD-08",
+      "case": "answered",
+      "promise": "`leads_to` holds when each trigger gets its response.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=answers"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "verified"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MOD-08",
+      "case": "never answered",
+      "promise": "`leads_to` fails when a trigger can wait for ever.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=never answers"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "finding"
+          ]
+        }
+      ],
+      "prints": [
+        "three leads to nine"
+      ]
+    },
+    {
+      "id": "MOD-08",
+      "case": "never asked",
+      "promise": "`leads_to` whose trigger occurs in no state does not pass.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=model",
+        "--target=nobody asks"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "inconclusive"
+          ]
+        }
+      ],
+      "prints": [
+        "seven leads to zero"
+      ],
+      "not_prints": [
+        "[verified]"
+      ]
+    },
+    {
+      "id": "SOL-04",
+      "case": "possible",
+      "promise": "A claim that holds under premises that can hold is proved.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=solve",
+        "--target=possible premise"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "verified"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "SOL-04",
+      "case": "impossible",
+      "promise": "A claim whose premises cannot hold is vacuous, not proved.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=solve",
+        "--target=impossible premise"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "finding"
+          ]
+        }
+      ],
+      "prints": [
+        "vacuous"
+      ],
+      "not_prints": [
+        "[verified]"
+      ]
+    },
+    {
+      "id": "SOL-05",
+      "case": "decided",
+      "promise": "A true claim that the solver decides within its budget is proved.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=solve",
+        "--target=sum commutes"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "verified"
+          ]
+        }
+      ],
+      "prints": [
+        "1/1 proved"
+      ]
+    },
+    {
+      "id": "SOL-05",
+      "case": "gave up",
+      "promise": "A claim that is not decided within its budget is inconclusive.",
+      "why": "A false \"proved\" is the worst answer this tool can give.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=solve",
+        "--target=product commutes"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "is": [
+            "inconclusive"
+          ]
+        }
+      ],
+      "prints": [
+        "not decided"
+      ],
+      "not_prints": [
+        "[verified]"
+      ]
+    },
+    {
+      "id": "GOL-05",
+      "promise": "An example that allocates what its baseline allows passes.",
+      "why": "A baseline that never fails, or that raises itself, hides every new allocation.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "--target=linear",
+            "accept"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "check"
+      ],
+      "exit": 0,
+      "prints": [
+        "linear: passed"
+      ],
+      "twin": "GOL-06"
+    },
+    {
+      "id": "GOL-06",
+      "promise": "An example that allocates more than its baseline fails.",
+      "why": "A baseline that never fails, or that raises itself, hides every new allocation.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "--target=linear",
+            "accept"
+          ],
+          "exit": 0
+        },
+        {
+          "edit": "linear_baseline.json",
+          "after": "\"requested_bytes\":",
+          "number": "1"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "check"
+      ],
+      "exit": 1,
+      "prints": [
+        "linear: failed"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "GOL-05"
+    },
+    {
+      "id": "GOL-07",
+      "case": "not asked",
+      "promise": "`accept` does not raise a ceiling unless asked, and leaves the file as it was.",
+      "why": "A baseline that never fails, or that raises itself, hides every new allocation.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "--target=linear",
+            "accept"
+          ],
+          "exit": 0
+        },
+        {
+          "edit": "linear_baseline.json",
+          "after": "\"requested_bytes\":",
+          "number": "1"
+        },
+        {
+          "copy": "linear_baseline.json",
+          "to": "before"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "accept"
+      ],
+      "exit": 1,
+      "files": [
+        {
+          "file": "linear_baseline.json",
+          "same_as": "before"
+        }
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "GOL-05"
+    },
+    {
+      "id": "GOL-07",
+      "case": "asked",
+      "promise": "`accept --allow-increase` writes the higher ceiling.",
+      "why": "A baseline that never fails, or that raises itself, hides every new allocation.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "--target=linear",
+            "accept"
+          ],
+          "exit": 0
+        },
+        {
+          "copy": "linear_baseline.json",
+          "to": "before"
+        },
+        {
+          "edit": "linear_baseline.json",
+          "after": "\"requested_bytes\":",
+          "number": "1"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "accept",
+        "--allow-increase"
+      ],
+      "exit": 0,
+      "files": [
+        {
+          "file": "linear_baseline.json",
+          "same_as": "before"
+        }
+      ]
+    },
+    {
+      "id": "GOL-13",
+      "case": "kept",
+      "promise": "An explored input that breaks a trace rule fails the campaign.",
+      "why": "A trace rule must judge what the campaign finds, not only the examples.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=marks",
+        "run",
+        "corpus",
+        "--runs=50000"
+      ],
+      "exit": 1,
+      "prints": [
+        "marks: failed",
+        "trace rule"
+      ],
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "GOL-13",
+      "case": "right order",
+      "promise": "An input that keeps the trace rule passes.",
+      "why": "A trace rule must judge what the campaign finds, not only the examples.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "\u0001"
+        }
+      ],
+      "run": [
+        "--target=marks",
+        "replay",
+        "in"
+      ],
+      "exit": 0,
+      "prints": [
+        "marks: passed"
+      ]
+    },
+    {
+      "id": "GOL-13",
+      "case": "rejected",
+      "promise": "A rejected input breaks no trace rule.",
+      "why": "What lies outside the domain says nothing about the program.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "corpus/in",
+          "text": "\u0003"
+        }
+      ],
+      "run": [
+        "--target=marks",
+        "explore",
+        "corpus",
+        "--runs=1",
+        "--max-input-size=1"
+      ],
+      "exit": 0,
+      "not_prints": [
+        "failed"
+      ],
+      "known_defect": {
+        "waits_for": "0.12/host-verdicts",
+        "shows": "prints `failed`"
+      }
+    },
+    {
+      "id": "MUT-01",
+      "promise": "A fuzz mutant that a check notices is killed.",
+      "why": "The score says how good the checks are, so a wrong kill is a false pass.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--target=mutant dies"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT killed_mutants FROM mutant_summaries",
+          "is": [
+            "1"
+          ]
+        }
+      ],
+      "twin": "MUT-05"
+    },
+    {
+      "id": "MUT-05",
+      "promise": "A fuzz mutant that no check notices survives and is a finding.",
+      "why": "The score says how good the checks are, so a wrong kill is a false pass.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 8,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--target=mutant lives",
+        "--runs=2000"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT survived_mutants FROM mutant_summaries",
+          "is": [
+            "1"
+          ]
+        }
+      ],
+      "prints": [
+        "[finding]",
+        "the mutant"
+      ],
+      "twin": "MUT-01"
+    },
+    {
+      "id": "MUT-06",
+      "promise": "A bug that the unchanged property has too does not kill the mutant.",
+      "why": "The score says how good the checks are, so a wrong kill is a false pass.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 4,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--target=mutant shares a bug",
+        "--runs=2000"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT count(*) FROM targets WHERE status='verified'",
+          "is": [
+            "0"
+          ]
+        }
+      ],
+      "not_prints": [
+        "[verified]"
+      ],
+      "known_defect": {
+        "waits_for": "the second wave of verdicts: a mutant is killed only by its own defect",
+        "shows": "prints `[verified]`"
+      },
+      "twin": "MUT-01"
+    },
+    {
+      "id": "TRA-01",
+      "promise": "A whole recording that follows the model is accepted.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "passes",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq"
+      ],
+      "exit": 0,
+      "prints": [
+        "1 accepted"
+      ],
+      "not_prints": [
+        "failed"
+      ],
+      "twin": "TRA-02"
+    },
+    {
+      "id": "TRA-02",
+      "promise": "A recording that breaks a rule is rejected, with the rule.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "fails",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        },
+        {
+          "sql": "run.sqlite",
+          "script": "UPDATE trace SET payload='ship' WHERE seq=1"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq"
+      ],
+      "exit": 1,
+      "prints": [
+        "1 rejected",
+        "nothing ships before it is paid"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "TRA-01"
+    },
+    {
+      "id": "TRA-03",
+      "case": "lost",
+      "promise": "A recording that lost a record is incomplete.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        },
+        {
+          "sql": "run.sqlite",
+          "script": "DELETE FROM trace WHERE seq=3"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq"
+      ],
+      "exit": 1,
+      "prints": [
+        "1 incomplete"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "TRA-01"
+    },
+    {
+      "id": "TRA-03",
+      "case": "not ended",
+      "promise": "A recording of a run that did not end is incomplete.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        },
+        {
+          "sql": "run.sqlite",
+          "script": "DELETE FROM trace WHERE name='run.end'"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq"
+      ],
+      "exit": 1,
+      "prints": [
+        "1 incomplete",
+        "did not end"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "TRA-01"
+    },
+    {
+      "id": "TRA-04",
+      "case": "not stated",
+      "promise": "A database that does not say whether it is whole is not checked.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        },
+        {
+          "sql": "run.sqlite",
+          "script": "DROP VIEW trace_integrity"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq"
+      ],
+      "exit": 2,
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "TRA-04",
+      "case": "supplied",
+      "promise": "`--integrity` supplies what such a database keeps elsewhere.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "passes",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        },
+        {
+          "sql": "run.sqlite",
+          "script": "DROP VIEW trace_integrity"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq",
+        "--integrity=SELECT max(seq) - count(*) AS lost, max(name = 'run.end') AS ended FROM trace"
+      ],
+      "exit": 0,
+      "prints": [
+        "1 accepted"
+      ],
+      "not_prints": [
+        "failed"
+      ]
+    },
+    {
+      "id": "TRA-04",
+      "case": "supplied, not ended",
+      "promise": "`--integrity` can say that the run did not end.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        },
+        {
+          "sql": "run.sqlite",
+          "script": "DROP VIEW trace_integrity; DELETE FROM trace WHERE name='run.end'"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq",
+        "--integrity=SELECT max(seq) - count(*) AS lost, max(name = 'run.end') AS ended FROM trace"
+      ],
+      "exit": 1,
+      "prints": [
+        "1 incomplete"
+      ],
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "TRA-05",
+      "case": "no file",
+      "promise": "A missing database is an error, not a pass.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_s": 1,
+      "run": [
+        "--target=orders",
+        "validate",
+        "none.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq"
+      ],
+      "exit": 2,
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "TRA-05",
+      "case": "no rows",
+      "promise": "A query without rows is an error, not a pass.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE seq>99 ORDER BY seq"
+      ],
+      "exit": 2,
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "TRA-06",
+      "promise": "A row that `decode` refuses makes the recording unreadable.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        },
+        {
+          "sql": "run.sqlite",
+          "script": "UPDATE trace SET payload='refund' WHERE seq=3"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app' ORDER BY seq"
+      ],
+      "exit": 1,
+      "prints": [
+        "1 unreadable",
+        "refund"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "TRA-01"
+    },
+    {
+      "id": "TRA-08",
+      "promise": "A query that does not fix the order of its rows is refused.",
+      "why": "A check of a recording that is not whole says nothing about the run.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "run.sqlite",
+          "file": "tests/behaviours/recording.sql"
+        }
+      ],
+      "run": [
+        "--target=orders",
+        "validate",
+        "run.sqlite",
+        "--query=SELECT seq, payload FROM trace WHERE scope='app'"
+      ],
+      "exit": 2,
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "TRA-10",
+      "case": "run",
+      "promise": "`run` refuses a target that checks recordings.",
+      "why": "A campaign over recordings would test nothing and pass.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_s": 1,
+      "run": [
+        "--target=orders",
+        "run"
+      ],
+      "exit": 2,
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "TRA-10",
+      "case": "explore",
+      "promise": "`explore` refuses a target that checks recordings.",
+      "why": "A campaign over recordings would test nothing and pass.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_s": 1,
+      "run": [
+        "--target=orders",
+        "explore"
+      ],
+      "exit": 2,
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "TRA-10",
+      "case": "raw",
+      "promise": "`raw` refuses a target that checks recordings.",
+      "why": "A campaign over recordings would test nothing and pass.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_s": 1,
+      "run": [
+        "--target=orders",
+        "raw"
+      ],
+      "exit": 2,
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "BEN-04",
+      "promise": "A case that crashes is FAILED, the later cases still run, and `bench` exits with 1.",
+      "why": "A case that was not measured must not read as measured.",
+      "verdict": "fails",
+      "program": "recorded",
+      "budget_s": 2,
+      "run": [
+        "--target=crashes at 32",
+        "bench",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 1,
+      "prints": [
+        "FAILED",
+        "too long"
+      ],
+      "files": [
+        {
+          "file": ".roc-star/bench/bench.json",
+          "contains": "size 64"
+        }
+      ],
+      "twin": "BEN-07 steady"
+    },
+    {
+      "id": "BEN-05",
+      "promise": "A case over `--timeout` is FAILED, and `bench` exits with 1.",
+      "why": "A case that was not measured must not read as measured.",
+      "verdict": "fails",
+      "program": "recorded",
+      "budget_s": 2,
+      "run": [
+        "--target=never ends at 16",
+        "bench",
+        "--time=0.1",
+        "--no-cpu",
+        "--timeout=1"
+      ],
+      "exit": 1,
+      "prints": [
+        "FAILED",
+        "deadline"
+      ],
+      "twin": "BEN-07 steady"
+    },
+    {
+      "id": "BEN-06",
+      "promise": "A crash under one seed fails the case.",
+      "why": "A case that was not measured must not read as measured.",
+      "verdict": "fails",
+      "program": "recorded",
+      "budget_s": 2,
+      "run": [
+        "--target=one seed crashes",
+        "bench",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 1,
+      "prints": [
+        "FAILED",
+        "seed two crashes"
+      ],
+      "known_defect": {
+        "waits_for": "0.12/host-measure",
+        "shows": "ended with Exited(0)"
+      },
+      "twin": "BEN-07 steady"
+    },
+    {
+      "id": "BEN-07",
+      "case": "steady",
+      "promise": "`--fail-on=super-linear` accepts linear growth.",
+      "why": "CI relies on this option for workloads without a declared limit.",
+      "verdict": "passes",
+      "program": "recorded",
+      "budget_s": 2,
+      "run": [
+        "--target=steady",
+        "bench",
+        "--time=0.1",
+        "--no-cpu",
+        "--fail-on=super-linear"
+      ],
+      "exit": 0
+    },
+    {
+      "id": "BEN-07",
+      "case": "steep",
+      "promise": "`--fail-on=super-linear` exits with 1 for quadratic growth.",
+      "why": "CI relies on this option for workloads without a declared limit.",
+      "verdict": "fails",
+      "program": "recorded",
+      "budget_s": 3,
+      "run": [
+        "--target=steep",
+        "bench",
+        "--time=0.1",
+        "--no-cpu",
+        "--fail-on=super-linear"
+      ],
+      "exit": 1,
+      "prints": [
+        "super-linear"
+      ]
+    },
+    {
+      "id": "BEN-03",
+      "promise": "A growth limit with too few sizes is reported as not judged.",
+      "why": "A case that was not measured must not read as measured.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 1,
+      "run": [
+        "--target=two sizes",
+        "bench",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 0,
+      "prints": [
+        "not judged"
+      ],
+      "twin": "BEN-07 steady"
+    },
+    {
+      "id": "BEN-14",
+      "promise": "`suite --sentinel` measures the smallest case again.",
+      "why": "Without it a machine that slows down looks like growth.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_s": 8,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--target=two sizes",
+        "--sentinel"
+      ],
+      "exit": 0,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT sum(is_sentinel)>0 FROM bench_cases",
+          "is": [
+            "1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FUZ-06",
+      "promise": "`replay` of an input that fails exits with 1.",
+      "why": "A saved input is the only evidence of a rare failure.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "abc"
+        }
+      ],
+      "run": [
+        "--target=fails",
+        "replay",
+        "in"
+      ],
+      "exit": 1,
+      "prints": [
+        "fails: failed",
+        "both have this bug"
+      ],
+      "twin": "FUZ-08"
+    },
+    {
+      "id": "FUZ-08",
+      "promise": "`replay` of an input that passes exits with 0.",
+      "why": "A saved input is the only evidence of a rare failure.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "abc"
+        }
+      ],
+      "run": [
+        "--target=keeps",
+        "replay",
+        "in"
+      ],
+      "exit": 0,
+      "prints": [
+        "keeps: passed"
+      ],
+      "twin": "FUZ-06"
+    },
+    {
+      "id": "FUZ-11",
+      "promise": "`minimize` of an input that does not fail exits with 1 and leaves an existing output alone.",
+      "why": "A saved input is the only evidence of a rare failure.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 3,
+      "setup": [
+        {
+          "write": "in",
+          "text": "abc"
+        },
+        {
+          "write": "out",
+          "text": "mine"
+        }
+      ],
+      "run": [
+        "--target=keeps",
+        "minimize",
+        "in",
+        "out",
+        "--time=2"
+      ],
+      "exit": 1,
+      "files": [
+        {
+          "file": "out",
+          "text": "mine"
+        }
+      ]
+    },
+    {
+      "id": "FUZ-13",
+      "promise": "`retain` copies the exact bytes and prints a `Fuzz.saved` value.",
+      "why": "A saved input is the only evidence of a rare failure.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "abc"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "retain",
+        "in",
+        "--name",
+        "kept",
+        "--output",
+        "."
+      ],
+      "exit": 0,
+      "prints": [
+        "Fuzz.saved"
+      ],
+      "files": [
+        {
+          "file": "kept.bin",
+          "text": "abc"
+        }
+      ]
+    },
+    {
+      "id": "FUZ-14",
+      "promise": "`retain` does not write over another saved input.",
+      "why": "A saved input is the only evidence of a rare failure.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "abc"
+        },
+        {
+          "write": "kept.bin",
+          "text": "mine"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "retain",
+        "in",
+        "--name",
+        "kept",
+        "--output",
+        "."
+      ],
+      "exit": 2,
+      "files": [
+        {
+          "file": "kept.bin",
+          "text": "mine"
+        }
+      ]
+    },
+    {
+      "id": "FUZ-05",
+      "promise": "A campaign that rejects every input is inconclusive.",
+      "why": "Nothing was tested.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=rejects",
+        "run",
+        "corpus",
+        "--runs=2000"
+      ],
+      "exit": 1,
+      "prints": [
+        "rejects: inconclusive"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "FUZ-01"
+    },
+    {
+      "id": "FUZ-01",
+      "promise": "A campaign whose inputs all pass is passed.",
+      "why": "The pass beside the campaigns that must not pass.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=keeps",
+        "run",
+        "corpus",
+        "--runs=2000",
+        "--timeout=5",
+        "--memory-limit=512"
+      ],
+      "exit": 0,
+      "prints": [
+        "keeps: passed"
+      ],
+      "twin": "FUZ-05"
+    },
+    {
+      "id": "FUZ-17",
+      "promise": "A campaign that is interrupted does not pass.",
+      "why": "Half a campaign is not a campaign.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 3,
+      "run": [
+        "--target=keeps",
+        "run",
+        "corpus",
+        "--time=60"
+      ],
+      "exit": 130,
+      "event": {
+        "after": "INFO",
+        "do": "interrupt"
+      },
+      "not_prints": [
+        "passed"
+      ],
+      "not_on": {
+        "windows": "basic-cli cannot send Ctrl-C to one process of a console"
+      },
+      "twin": "FUZ-01"
+    },
+    {
+      "id": "FUZ-18",
+      "promise": "An input far over `--timeout` fails the campaign, which keeps the input.",
+      "why": "A hang is a common bug, and the time limit is what finds it.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 5,
+      "run": [
+        "--target=slow",
+        "run",
+        "corpus",
+        "--timeout=1",
+        "--time=30"
+      ],
+      "exit": 1,
+      "prints": [
+        "slow: failed",
+        "deadline",
+        "input:"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "FUZ-01"
+    },
+    {
+      "id": "FUZ-19",
+      "promise": "An input over `--memory-limit` fails the campaign, which keeps the input.",
+      "why": "Without the limit the machine runs out of memory first.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 5,
+      "run": [
+        "--target=hungry",
+        "run",
+        "corpus",
+        "--memory-limit=512",
+        "--time=30"
+      ],
+      "exit": 1,
+      "prints": [
+        "hungry: failed",
+        "more memory than the limit",
+        "input:"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "FUZ-01"
+    },
+    {
+      "id": "FUZ-25",
+      "promise": "`check` of a trace target without recordings does not pass.",
+      "why": "Nothing was checked.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_s": 1,
+      "run": [
+        "--target=orders",
+        "check"
+      ],
+      "exit": 1,
+      "prints": [
+        "orders: inconclusive"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "TRA-01"
+    },
+    {
+      "id": "FUZ-27",
+      "promise": "`--report-dir` that holds something is refused, and stays as it is.",
+      "why": "A report may be the only evidence of an earlier run.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "report/mine",
+          "text": "1"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "check",
+        "--report-dir=report"
+      ],
+      "exit": 2,
+      "files": [
+        {
+          "file": "report/mine",
+          "text": "1"
+        }
+      ],
+      "not_prints": [
+        "passed"
+      ]
+    },
+    {
+      "id": "REC-02",
+      "promise": "`replay DB --finding=N` fails while the bug is there.",
+      "why": "It is the command that verifies a fix.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 2,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=r.sqlite",
+            "--only=fuzz",
+            "--target=fails",
+            "--runs=2000"
+          ],
+          "exit": 1
+        }
+      ],
+      "run": [
+        "replay",
+        "r.sqlite",
+        "--finding=1"
+      ],
+      "exit": 1,
+      "prints": [
+        "fails: failed"
+      ],
+      "not_prints": [
+        "passed"
+      ],
+      "twin": "REC-06 verified"
+    },
+    {
+      "id": "REC-03",
+      "promise": "`replay DB --finding=N` that passes in the same program is inconclusive, not fixed.",
+      "why": "An unstable failure must not read as a fix.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 2,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=r.sqlite",
+            "--only=fuzz",
+            "--target=fails",
+            "--runs=2000"
+          ],
+          "exit": 1
+        },
+        {
+          "sql": "r.sqlite",
+          "script": "UPDATE witnesses SET raw_bytes=x'01', byte_len=1, sha256='4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a' WHERE witness_id IN (SELECT witness_id FROM fuzz_findings UNION SELECT minimized_witness_id FROM fuzz_findings)"
+        }
+      ],
+      "run": [
+        "replay",
+        "r.sqlite",
+        "--finding=1"
+      ],
+      "exit": 1,
+      "prints": [
+        "fails: inconclusive"
+      ],
+      "not_prints": [
+        "fails: passed"
+      ],
+      "twin": "REC-02"
+    },
+    {
+      "id": "REC-06",
+      "case": "finding",
+      "promise": "`report` gives the status and exit code that the suite gave.",
+      "why": "Agents and scripts read the report, not the run.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 2,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=r.sqlite",
+            "--only=fuzz",
+            "--target=fails",
+            "--runs=2000"
+          ],
+          "exit": 1
+        }
+      ],
+      "run": [
+        "report",
+        "r.sqlite",
+        "--format=json"
+      ],
+      "exit": 0,
+      "prints": [
+        "\"exit_code\": 1",
+        "\"status\": \"finding"
+      ]
+    },
+    {
+      "id": "REC-06",
+      "case": "verified",
+      "promise": "`report` of a suite that passed has exit code 0.",
+      "why": "Agents and scripts read the report, not the run.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 2,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=r.sqlite",
+            "--target=three steps"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "report",
+        "r.sqlite",
+        "--format=json"
+      ],
+      "exit": 0,
+      "prints": [
+        "\"exit_code\": 0"
+      ],
+      "not_prints": [
+        "\"status\": \"finding"
+      ]
+    },
+    {
+      "id": "REC-08",
+      "promise": "A recording made by 0.11.0 opens and keeps its verdicts.",
+      "why": "Users keep recordings to compare with.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "old.sqlite",
+          "file": "tests/behaviours/recording-0.11.0.sql"
+        }
+      ],
+      "run": [
+        "report",
+        "old.sqlite",
+        "--format=json"
+      ],
+      "exit": 0,
+      "prints": [
+        "\"exit_code\": 1"
+      ],
+      "twin": "REC-06 verified"
+    },
+    {
+      "id": "DAS-06",
+      "promise": "The report server answers a request with its token and refuses one without.",
+      "why": "Any page in the browser can reach a local port.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_s": 3,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=r.sqlite",
+            "--target=three steps"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "serve",
+        "r.sqlite",
+        "--no-open",
+        "--port=0"
+      ],
+      "exit": 0,
+      "requests": [
+        {
+          "path": "/api/suite",
+          "token": "its own",
+          "status": 200
+        },
+        {
+          "path": "/api/suite",
+          "token": "none",
+          "status": 401
+        },
+        {
+          "path": "/api/suite",
+          "token": "wrong",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "id": "SUI-07",
+      "promise": "`suite --target` with an unknown name is refused.",
+      "why": "A typing error must not turn a check off.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--target=nobody"
+      ],
+      "exit": 2
+    },
+    {
+      "id": "SUI-09",
+      "promise": "`suite` does not write over an existing file.",
+      "why": "A recording may be the only evidence of an earlier run.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "r.sqlite",
+          "text": "mine"
+        }
+      ],
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--target=three steps"
+      ],
+      "exit": 2,
+      "files": [
+        {
+          "file": "r.sqlite",
+          "text": "mine"
+        }
+      ]
+    }
+  ],
+  "untested": [
+    {
+      "id": "FUZ-09",
+      "promise": "`replay --detailed` writes the logical trace."
+    },
+    {
+      "id": "FUZ-12",
+      "promise": "`minimize` in its time limit keeps the smallest failing input so far and says that the time ran out."
+    },
+    {
+      "id": "FUZ-20",
+      "promise": "Given a native crash or a stack overflow, the run fails, names the crash and keeps the input."
+    },
+    {
+      "id": "FUZ-21",
+      "promise": "Given a target that leaks, the run fails with the leak; `--no-detect-leaks` turns this off."
+    },
+    {
+      "id": "FUZ-22",
+      "promise": "The same `--seed` and `--runs` give the same campaign."
+    },
+    {
+      "id": "GOL-02",
+      "promise": "With `--allow-unreached-goals` the same run passes and says so."
+    },
+    {
+      "id": "GOL-04",
+      "promise": "Given an invalid goal list, the run exits 2."
+    },
+    {
+      "id": "GOL-08",
+      "promise": "Given an example whose input changed, `check` says baseline_changed and exits 1."
+    },
+    {
+      "id": "GOL-09",
+      "promise": "Given an unreadable baseline, exit 2, and the file is not touched."
+    },
+    {
+      "id": "GOL-12",
+      "promise": "`Star.expect_allocs_*`, `expect_no_leaks!`, `forbidden!` fail the run when broken."
+    },
+    {
+      "id": "GOL-16",
+      "promise": "`--require-crash-probes` on `run`/`explore` exits 2; `--crash-probes=fork|reexec` agree."
+    },
+    {
+      "id": "GOL-17",
+      "promise": "Given a crash probe that hangs, `--crash-probe-timeout-ms` ends it and the run fails."
+    },
+    {
+      "id": "BUD-04",
+      "promise": "A command-line budget replaces a declared one, and the report shows it."
+    },
+    {
+      "id": "BUD-08",
+      "promise": "Given an instruction budget on a machine without counters, the run says that it cannot judge it."
+    },
+    {
+      "id": "BUD-12",
+      "promise": "Rejected inputs are not judged against budgets."
+    },
+    {
+      "id": "BUD-13",
+      "promise": "Noisy metrics fail only when the minimum of five runs is over."
+    },
+    {
+      "id": "MOD-06",
+      "promise": "Given a state from which recovery is impossible, `always_reachable` fails."
+    },
+    {
+      "id": "MOD-09",
+      "promise": "Given an unsound `independent`, the search reports it and does not pass."
+    },
+    {
+      "id": "MOD-10",
+      "promise": "Given a key that merges different states, the search reports the collision."
+    },
+    {
+      "id": "MOD-16",
+      "promise": "`cross_check_*_target`: a symbolic model that differs from the concrete one fails."
+    },
+    {
+      "id": "MOD-18",
+      "promise": "An `at_rest` rule that no finished state tests is reported."
+    },
+    {
+      "id": "SOL-09",
+      "promise": "Given a proof that does not check, the claim is an error, not proved."
+    },
+    {
+      "id": "SOL-11",
+      "promise": "`cross_check_target` finds a formula that disagrees with the function."
+    },
+    {
+      "id": "SOL-12",
+      "promise": "Unneeded hypotheses are reported."
+    },
+    {
+      "id": "BEN-08",
+      "promise": "Interrupting `bench` writes a partial report that says so and does not exit 0."
+    },
+    {
+      "id": "BEN-11",
+      "promise": "Setup is not in the measured time or allocations."
+    },
+    {
+      "id": "BEN-12",
+      "promise": "Bench from a model machine, scenarios and seeded inputs give the cases described."
+    },
+    {
+      "id": "BEN-13",
+      "promise": "`--output` holds the report files; `--agent` prints the same verdict."
+    },
+    {
+      "id": "PRO-05",
+      "promise": "Given no inputs, `profile` is inconclusive in a suite and an error alone."
+    },
+    {
+      "id": "PRO-06",
+      "promise": "Standalone `profile`: `--iterations`, `--time`, `--interval-us`, `--output` work and write profile.json."
+    },
+    {
+      "id": "MUT-04",
+      "promise": "Given a mutant whose search is bounded or times out, it is not counted as killed or survived without saying so."
+    },
+    {
+      "id": "TRA-07",
+      "promise": "Given several recordings in one database, each has its own verdict and one bad one fails the run."
+    },
+    {
+      "id": "TRA-13",
+      "promise": "`--query-timeout` and size limits stop an endless query, exit 2."
+    },
+    {
+      "id": "TRA-14",
+      "promise": "The full run record is saved (`report.json`) and `--detailed` names missed goals."
+    },
+    {
+      "id": "SUI-08",
+      "promise": "A partial run does not read as a complete one."
+    },
+    {
+      "id": "SUI-12",
+      "promise": "Duplicate or empty target names are refused, exit 2."
+    },
+    {
+      "id": "SUI-13",
+      "promise": "Unwritable folder, full disk or unwritable log: exit 2 and a message that names the cause."
+    },
+    {
+      "id": "SUI-14",
+      "promise": "Options of a campaign (`--max-...`, `--seed`, `--runs`) reach the fuzz members."
+    },
+    {
+      "id": "REC-04",
+      "promise": "`--witness=N --target=NAME` takes any recorded input; a wrong number lists the choices, exit 2."
+    },
+    {
+      "id": "REC-07",
+      "promise": "`--agent` output of `run`, `check`, `cost`, `bench`, `profile`, `validate` has the same verdict as the plain one."
+    },
+    {
+      "id": "REC-09",
+      "promise": "A file that is no recording, or a damaged one, exits 2 with a message."
+    },
+    {
+      "id": "DAS-08",
+      "promise": "`serve` on a saved file does not change it."
+    },
+    {
+      "id": "DAS-09",
+      "promise": "`--port` in use exits 2; `--port=0` prints the port."
+    },
+    {
+      "id": "DAS-10",
+      "promise": "One slow or open connection does not block others; the server survives a hang-up."
+    },
+    {
+      "id": "CIU-05",
+      "promise": "Corpus reuse between runs keeps earlier inputs."
+    },
+    {
+      "id": "CIU-06",
+      "promise": "The report names version, build, revision and machine (provenance)."
+    }
+  ]
+}

@@ -681,6 +681,11 @@
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },
     {
+      "input": "task:test-behaviours",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
       "input": "task:run-target",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
