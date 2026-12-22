@@ -2760,7 +2760,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         report.original_input_sha256 = try allocator.dupe(u8, &std.fmt.bytesToHex(health.input_sha256, .lower));
         report.original_input_complete = health.input_sequence % 2 == 0 and health.input_captured == health.input_length;
     }
-    if (judged.kind) |kind| if (commandIs(kind, "oom")) {
+    if (judged.kind) |kind| if (commandIs(kind, "timeout") or commandIs(kind, "oom")) {
         const start = try logSize(log_path);
         var again: ?ChildEnd = null;
         var ended: ChildResult = .{};
@@ -3196,7 +3196,7 @@ fn emitSuiteDiagnosticNotes(allocator: Allocator, report: Report, diag: ReportDi
     if (commandIs(report.outcome, "inconclusive") and report.exploration.original_input_complete) if (report.exploration.termination) |ended| if (!ended.passed()) {
         // Not a finding: the recording keeps the input that was running.
         _ = emitSuiteWitness(allocator, report.exploration.original_input.?, null);
-        suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "campaign_stopped", .trust_level = "degraded", .message = "The campaign was stopped before it was judged. The input that was running is a lead, not a finding.", .details = .{ .input_sha256 = report.exploration.original_input_sha256 } });
+        suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "campaign_stopped", .trust_level = "degraded", .message = std.fmt.allocPrint(allocator, "The input that was running is kept as a lead, and is not a finding: {s}", .{report.error_message orelse stopped_reason}) catch stopped_reason, .details = .{ .input_sha256 = report.exploration.original_input_sha256 } });
     };
     if (diag.exploration.missing_feedback) |why| suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "no_coverage_feedback", .trust_level = "degraded", .message = why });
     for (diag.examples, 0..) |ex, idx| {

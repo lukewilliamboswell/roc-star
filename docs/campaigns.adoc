@@ -161,10 +161,16 @@ A run that is cut short is `inconclusive` too, and never a finding: a campaign
 whose time ends while it still reads the saved corpus, or one that another
 program or the system stops. Linux kills a process that uses up the machine's
 memory in this way. The report keeps the input that was running as a lead;
-`replay` it to see whether it fails on its own. A campaign that passes its memory limit is
-a finding only if the input fails again on its own under that limit, because
-libFuzzer blames the input that runs when it looks. A failure of roc-star itself,
-such as a full disk, has the outcome `infrastructure_error` and exit status `2`.
+`replay` it to see whether it fails on its own. A failure of
+roc-star itself, such as a full disk, has the outcome `infrastructure_error` and
+exit status `2`.
+
+An input that is too slow for `--timeout` during a campaign is run once more, on
+its own, with the same limit. It is a finding if it is too slow again. If it
+finishes, the machine may have been busy, so the campaign is `inconclusive` and
+says so, and offers the input to `replay`. A campaign that passes its memory
+limit is judged in the same way, because libFuzzer blames the input that runs
+when it looks.
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,

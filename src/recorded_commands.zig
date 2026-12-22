@@ -80,6 +80,17 @@ pub fn rows(arena: Allocator, database: db.Database, target_id: i64, context: Co
             try input.add(arena, target, .retain, "Keep this input as an example", &out);
         }
         try frontierRows(arena, database, target_id, target, &out);
+        // An input that a run kept though it proves nothing on its own.
+        if (try hasColumn(database, "worker_notes", "details_json")) {
+            const leads = try database.prepare("SELECT witness_id,substr(sha256,1,12) FROM worker_notes JOIN witnesses ON sha256=json_extract(details_json,'$.input_sha256') WHERE target_id=?1 AND code IN ('campaign_stopped','other_failure') ORDER BY note_id");
+            defer leads.finalize();
+            try leads.bindInt(1, target_id);
+            while (try leads.step() == .row) {
+                const input: Input = .{ .kind = .target, .id = target_id, .witness = leads.column(0).integer, .digest = try arena.dupe(u8, leads.column(1).text) };
+                try input.add(arena, target, .replay, "Replay the input kept as a lead", &out);
+                try input.add(arena, target, .show, "Show the input kept as a lead", &out);
+            }
+        }
         const examples = try database.prepare("SELECT example_id,witness_id," ++ digest_sql ++ "e.witness_id) FROM fuzz_examples e WHERE target_id=?1 ORDER BY example_id");
         defer examples.finalize();
         try examples.bindInt(1, target_id);
@@ -551,7 +562,10 @@ test "a recording offers only commands that can succeed" {
     try std.testing.expect(testing.find(parser, .minimize, .goal, 1, null) == null);
     try std.testing.expectEqualStrings("app suite '--target=it'\\''s \"a\" $parser' --only=fuzz", testing.find(parser, .rerun, .target, 1, null).?.text);
 
+    // An input that was slow once is no finding, and can still be replayed.
+    try database.exec("INSERT INTO worker_notes(target_id,severity,code,message,details_json) VALUES (2,'warning','campaign_stopped','','{\"input_sha256\":\"bbbbbbbbbbbbbbbbbbbb\"}')");
     const costs = try rows(arena, database, 2, context);
+    try std.testing.expectEqualStrings("app replay r.sqlite --witness=2 --target=costs", testing.find(costs, .replay, .target, 2, null).?.text);
     try std.testing.expectEqualStrings("app minimize r.sqlite --witness=1 --target=costs --keep-cost=allocs-per-byte:90", testing.find(costs, .minimize, .frontier, 1, "allocs-per-byte").?.text);
     try std.testing.expect(testing.find(costs, .minimize, .frontier, 1, "allocs") == null);
 

@@ -31,6 +31,18 @@ fn sleepSeconds(secs: u32) void {
     }
 }
 
+/// Too slow for any limit the first time, and quick from then on.
+fn slowOnce() !void {
+    const seen = std.c.fopen("slow-once.marker", "rb");
+    if (seen) |file| {
+        _ = std.c.fclose(file);
+        return;
+    }
+    const file = std.c.fopen("slow-once.marker", "wb") orelse return error.CannotMarkSlowInput;
+    _ = std.c.fclose(file);
+    sleepSeconds(20);
+}
+
 /// End this process as `kill -9` or `taskkill` would.
 fn stopFromOutside() noreturn {
     if (is_windows) std.c._exit(1);
@@ -124,6 +136,8 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         writeErr("[roc-star memory limit] used 99 MiB, over the limit of 64 MiB\n");
         std.c._exit(1);
     }
+    if (modeIs("explore-hang") and std.mem.eql(u8, input, "original entropy")) sleepSeconds(20);
+    if (modeIs("explore-slow-once") and std.mem.eql(u8, input, "original entropy")) try slowOnce();
     if (modeIs("stopped") and std.mem.eql(u8, input, "one")) stopFromOutside();
     if (modeIs("host-error") and std.mem.eql(u8, input, "one")) {
         writeErr("roc-star: the host could not go on\n");
@@ -279,6 +293,10 @@ pub fn main(init: std.process.Init) !void {
             if (is_windows) Sleep(100) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
             quality.healthFinish(true);
         };
+        if (modeIs("explore-slow-once")) {
+            quality.healthAttempt(input);
+            try slowOnce();
+        }
         if (modeIs("explore-hang")) {
             const pid_path = env("ROCSTAR_FIXTURE_PID");
             if (pid_path.len != 0) try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = pid_path, .data = try std.fmt.allocPrint(allocator, "{d}\n", .{getpid()}) });

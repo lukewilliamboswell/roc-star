@@ -506,6 +506,14 @@ pub fn main(init: std.process.Init) !void {
     const hung = try suite.run("explore-hang", &.{ "run", "--time=1", "--timeout=1" }, "explore-hang", 1);
     try expectString(hung, "outcome", "finding");
     try expectString(try field(hung, "exploration"), "finding_kind", "timeout");
+    // An input that is slow once and then passes is not one that never ends.
+    const slow = try suite.run("explore-slow-once", &.{ "run", "--time=1", "--timeout=1" }, "explore-slow-once", 1);
+    try expectString(slow, "outcome", "inconclusive");
+    try expectContains((try field(slow, "error_message")).string, "slow once and passed when it was repeated");
+    try std.testing.expect((try field(try field(slow, "exploration"), "finding_kind")) == .null);
+    try std.testing.expectEqualStrings("original entropy", try suite.read("explore-slow-once/original-input.bin"));
+    try std.Io.Dir.cwd().deleteFile(init.io, try suite.path("slow-once.marker"));
+    try expectContains(try suite.console("explore-slow-once-console", &.{ "run", "--time=1", "--timeout=1" }, "explore-slow-once", 1), " --timeout=1");
     const crashed = try suite.run("explore-crash", &.{ "explore", "--runs=5" }, "explore-crash", 1);
     try expectString(crashed, "outcome", "finding");
     try std.testing.expect((try field(try field(crashed, "exploration"), "original_trace_input_matches")).bool);
