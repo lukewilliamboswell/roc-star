@@ -23,9 +23,17 @@ counter = {
 decode : { meta : Dict(Str, Str), rows : List({ seq : U64 }) } -> Try(List([Up]), Str)
 decode = |{ meta: _, rows }| Model.map_rows(rows, |_| Ok(Up))
 
+## Its mutants have no example, so in a build without `--fuzz` nothing runs them.
+faults = Fuzz.mutants_target({
+	name: "faults",
+	baseline: Fuzz.from_bytes({ name: "without a fault", examples: [], test: accept }),
+	mutants: [{ name: "one", target: Fuzz.from_bytes({ name: "with a fault", examples: [], test: |_| 1 }) }],
+})
+
 target = Star.suite([
 	Fuzz.from_bytes({ name: "recorded", examples: [Fuzz.saved({ name: "one", revision: "1", bytes: [1] })], test: accept }),
 	Fuzz.from_bytes({ name: "unrecorded", examples: [], test: accept }),
+	faults,
 	Model.trace_target({
 		name: "recording",
 		machine: counter,
