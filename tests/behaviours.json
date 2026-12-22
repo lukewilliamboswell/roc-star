@@ -1546,6 +1546,50 @@
       "twin": "BEN-07 steady"
     },
     {
+      "id": "BEN-17",
+      "case": "over",
+      "promise": "A case fails `--memory-limit` for the most bytes that Roc held at once, however short the peak.",
+      "why": "A limit that is only sampled misses short peaks, and its result changes from run to run.",
+      "verdict": "fails",
+      "program": "recorded",
+      "run": [
+        "--target=brief peak",
+        "bench",
+        "--time=0.1",
+        "--no-cpu",
+        "--memory-limit=64"
+      ],
+      "exit": 1,
+      "prints": [
+        "FAILED",
+        "bytes at once for this case, its input included, over the limit of 67108864 bytes (--memory-limit)"
+      ],
+      "budget_ms": 700,
+      "twin": "BEN-17 within"
+    },
+    {
+      "id": "BEN-17",
+      "case": "within",
+      "promise": "A case that holds less than `--memory-limit` passes.",
+      "why": "A limit that is only sampled misses short peaks, and its result changes from run to run.",
+      "verdict": "passes",
+      "program": "recorded",
+      "run": [
+        "--target=brief peak",
+        "bench",
+        "--time=0.1",
+        "--no-cpu",
+        "--memory-limit=128"
+      ],
+      "exit": 0,
+      "not_prints": [
+        "FAILED",
+        "NOT JUDGED"
+      ],
+      "budget_ms": 700,
+      "twin": "BEN-17 over"
+    },
+    {
       "id": "BEN-05",
       "promise": "A case that `--timeout` stops is NOT JUDGED, and `bench` exits with 1.",
       "why": "A case that was not measured must not read as measured.",
