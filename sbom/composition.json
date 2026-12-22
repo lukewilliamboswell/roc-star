@@ -128,6 +128,90 @@
       "origin": "reviewed"
     },
     {
+      "id": "roc-signals",
+      "name": "roc-signals platform and browser runtime",
+      "version": "0.10.1",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-signals@0.10.1?download_url=https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/J6Dq7kXvGEmY7EeG4fTz5A2Zz5PNmZn2yk6qaTrqUtVY.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/J6Dq7kXvGEmY7EeG4fTz5A2Zz5PNmZn2yk6qaTrqUtVY.tar.zst",
+      "sha256": "52dc1e8a7b1e4d2d6138e9be978479901b89a087354063d3ef572c7c55311004",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-signals-engine",
+      "name": "roc-signals engine Roc package",
+      "version": "0.10.1",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-signals-engine@0.10.1?download_url=https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+      "sha256": "2ff8372745b93322f81f65229959073d6a6556b056b3f7614ee1264ed6d768f6",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-cbor",
+      "name": "roc-cbor Roc package",
+      "version": "0.6.3",
+      "producer": "Person: Heorhii Bulakh",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-cbor@0.6.3?download_url=https://github.com/lukewilliamboswell/roc-cbor/releases/download/0.6.3/J3xX4n61WoMZKK3tdWTnZBdKaVbi8SvXvmtC5i3qDAER.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-cbor/releases/download/0.6.3/J3xX4n61WoMZKK3tdWTnZBdKaVbi8SvXvmtC5i3qDAER.tar.zst",
+      "sha256": "4561a855add4d5f0f52c27d422674971e3bd4bf14d48796cbf9f8d3cf6f5d489",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-parser",
+      "name": "roc-parser Roc package",
+      "version": "6.0.0-rc.5",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-parser@6.0.0-rc.5?download_url=https://github.com/lukewilliamboswell/roc-parser/releases/download/6.0.0-rc.5/822J9njyNR1vgyX1KG4ck496dBx3AnLfvn2zHXn15Ksw.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-parser/releases/download/6.0.0-rc.5/822J9njyNR1vgyX1KG4ck496dBx3AnLfvn2zHXn15Ksw.tar.zst",
+      "sha256": "7ed3ffb964ad567ac1ec7e12a2a4378d1a8897f5d3e79cdf64eca063fd18863a",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-unicode",
+      "name": "roc-lang/unicode Roc package, with Unicode character data",
+      "version": "4.3.3",
+      "producer": "Organization: Roc contributors",
+      "license": "UPL-1.0 AND Unicode-3.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-unicode@4.3.3?download_url=https://github.com/roc-lang/unicode/releases/download/4.3.3/AJfFMmhvmbgn7THAF1E1sofC3dZaVWPFmVV7GH8Bc7k7.tar.zst",
+      "download": "https://github.com/roc-lang/unicode/releases/download/4.3.3/AJfFMmhvmbgn7THAF1E1sofC3dZaVWPFmVV7GH8Bc7k7.tar.zst",
+      "sha256": "e4bdde8dea6abe4952844c37b77cb01adc2df8d8e5f6f1b6d8b091329e27dcab",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-graph-layout",
+      "name": "roc-graph-layout Roc package",
+      "version": "0.5.0",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-graph-layout@0.5.0?download_url=https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.5.0/layout-GYNv1c9YMtJtqRVUBmERrZYvpVWWdydRWc3yjamdtW64.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.5.0/layout-GYNv1c9YMtJtqRVUBmERrZYvpVWWdydRWc3yjamdtW64.tar.zst",
+      "sha256": "977233475611e82fce19869a44991e9943343d9cdaa5cdf8faa36d03c00b395d",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
       "id": "roc",
       "name": "Roc compiler",
       "version": "0.1.0",
@@ -184,6 +268,48 @@
       "relation": "contains",
       "scope": "",
       "basis": "targets/*/libc++.a, libc++abi.a, libunwind.a and libcompiler_rt.a"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-signals",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled from Roc into the dashboard module app.wasm, and served as six .mjs files; targets/*/libhost.a and host.lib embed both"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-signals-engine",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-cbor",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-parser",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-unicode",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-graph-layout",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
     },
     {
       "from": "Subject",
