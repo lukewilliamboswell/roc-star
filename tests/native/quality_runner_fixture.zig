@@ -120,6 +120,10 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         const summary_path = try std.fs.path.join(allocator, &.{ worker_output_directory.?, "summary.md" });
         try std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), summary_path);
     }
+    if (modeIs("explore-memory") and std.mem.eql(u8, input, "original entropy")) {
+        writeErr("[roc-star memory limit] used 99 MiB, over the limit of 64 MiB\n");
+        std.c._exit(1);
+    }
     if (modeIs("stopped") and std.mem.eql(u8, input, "one")) stopFromOutside();
     if (modeIs("host-error") and std.mem.eql(u8, input, "one")) {
         writeErr("roc-star: the host could not go on\n");
@@ -252,6 +256,15 @@ pub fn main(init: std.process.Init) !void {
             for (args) |argument| if (std.mem.startsWith(u8, argument, "--goal-dir=")) quality.setGoalDirectory(argument[11..]);
             quality.healthGoalInventory(3);
             if (modeIs("goals-explore") or modeIs("goals-explore-crash")) quality.healthGoalsReached(&.{2}, "original entropy");
+        }
+        if (modeIs("growth-exceeded")) {
+            writeErr("[roc-star budget exceeded] growth of allocs: 2.00 (r2 0.99) claimed at most 1.00\n");
+            std.c._exit(77);
+        }
+        // The engine blames the input that runs when it looks at the memory.
+        if (modeIs("explore-memory") or modeIs("explore-memory-once")) {
+            writeErr("==1== ERROR: libFuzzer: out-of-memory (used: 99Mb; limit: 64Mb)\n");
+            std.c._exit(71);
         }
         if (modeIs("explore-stopped")) stopFromOutside();
         if (modeIs("explore-host-error")) {

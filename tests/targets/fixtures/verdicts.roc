@@ -53,7 +53,7 @@ large : List(U8) -> U8
 large = |bytes| {
 	if bytes.first() == Ok('M') {
 		held = List.repeat(bytes.len().to_u8_wrap(), 64 * 1024 * 1024)
-		return if (held.len() == bytes.len()) 1 else 0
+		return if (held.contains(0)) 1 else 0
 	}
 	0
 }

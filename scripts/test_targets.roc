@@ -632,6 +632,9 @@ verdict_step! = |verbose, roc, root, work| {
 	Path.write_bytes!(Path.join(directory, "steps"), List.repeat(0, 40))?
 	Path.write_bytes!(Path.join(directory, "large"), ['M'])?
 	Path.write_bytes!(Path.join(directory, "endless"), ['L'])?
+	Path.create_all!(Path.join(directory, "large-corpus"))?
+	Path.write_bytes!(Path.join(directory, "large-corpus/large"), ['M'])?
+	Path.write_utf8!(Path.join(directory, "words"), "\"good\"\nbad\n")?
 	suite = Script.sealed_command!(Path.to_os_str(binary), [])?
 	bench = Script.sealed_command!(Path.to_os_str(workload), [])?
 	var $wrong = []
@@ -676,6 +679,22 @@ verdict_table = [
 	{ program: Suite, args: ["--target=borrowed-words", "minimize", "many", "borrowed-words.min", "--time=2"], exit: 0, says: ["(1 of 40 bytes)"], never: ["another reason"] },
 	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--time=2", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
 	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--time=2", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)"], never: ["another reason"] },
+	# A memory limit holds for one input too, so an input that broke it can be
+	# replayed under it, and passes without it.
+	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=60", "--report-dir=large-run"], exit: 1, says: ["large: failed", "used more memory than the limit", "--memory-limit=60"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=60", "--agent"], exit: 1, says: ["(oom)"], never: ["verdict: passed"] },
+	{ program: Suite, args: ["--target=large", "replay", "large"], exit: 0, says: ["large: passed"], never: [] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=1"], exit: 2, says: ["--memory-limit cannot be kept"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "show", "large", "--memory-limit=60"], exit: 2, says: ["--memory-limit applies only to"], never: [] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--seed=1"], exit: 2, says: ["--seed applies only to run and explore"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "check", "--dictionary=words"], exit: 2, says: ["--dictionary applies only to run and explore"], never: [": passed"] },
+	# libFuzzer would read these as other values, or not at all.
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--memory-limit=2g"], exit: 2, says: ["--memory-limit needs a whole number"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--seed=4294967297"], exit: 2, says: ["--seed needs a whole number"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=4294967297"], exit: 2, says: ["--runs needs a whole number"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--dictionary=missing"], exit: 2, says: ["cannot read the dictionary missing"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--dictionary=words"], exit: 2, says: ["line 2 of the dictionary words"], never: [": passed"] },
+	{ program: Suite, args: ["suite", "--memory-limit=2g"], exit: 2, says: ["--memory-limit needs a whole number"], never: [] },
 	{ program: Suite, args: ["--target=borrowed-words", "replay", "many", "--agent"], exit: 1, says: ["roc_crash"], never: ["performance_budget", "oom", "timeout"] },
 ]
 

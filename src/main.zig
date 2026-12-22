@@ -4,6 +4,7 @@ const std = @import("std");
 const native = @import("native.zig");
 const abi = @import("roc_platform_abi.zig");
 const observation = @import("observation.zig");
+const memory_limit = @import("memory_limit.zig");
 const quality = @import("quality_runner.zig");
 const commands = @import("commands.zig");
 const verdicts = @import("verdict.zig");
@@ -1716,6 +1717,8 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
     pushArg(&count, original[0]);
 
     if (std.mem.eql(u8, command, "explore")) {
+        // The limit that libFuzzer has when none is given.
+        memory_limit.set(2048);
         var next: usize = 2;
         var has_bound = false;
         var has_max_len = false;
@@ -1739,6 +1742,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
                 has_max_len = true;
                 pushTranslatedArg(&count, &max_input_size_arg, "-max_len=", arg[17..]);
             } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
+                memory_limit.set(std.fmt.parseUnsigned(u32, arg[15..], 10) catch selectionError("--memory-limit needs a whole number of MiB"));
                 pushTranslatedArg(&count, &memory_limit_arg, "-rss_limit_mb=", arg[15..]);
             } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
                 pushTranslatedArg(&count, &timeout_arg, "-timeout=", arg[10..]);
@@ -2082,8 +2086,15 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     quality.healthObservationReady();
     const live_before = physical_live_allocs;
     const bytes_before = physical_live_bytes;
+    const requested_before = g_requested_bytes;
     const measured = runInput(input);
     const status = measured.status;
+    // libFuzzer looks at the memory once a second, when a later input may be
+    // running. Look now if this input could have passed the limit.
+    if (g_requested_bytes -% requested_before >= 1 << 20 and (memory_limit.exceeded() orelse false)) {
+        memory_limit.say();
+        finishRocFailure();
+    }
     if (leak_detection_enabled and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
         reportLeak(physical_live_allocs -| live_before);
     }
