@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 
 const listing = @embedFile("platform_declarations.txt");
 
-const Span = struct { first: u32, last: u32 };
+pub const Span = struct { first: u32, last: u32 };
 const Declarations = std.StringHashMapUnmanaged([]const Span);
 const Table = std.StringHashMapUnmanaged(Declarations);
 
@@ -209,7 +209,7 @@ fn enclosing(functions: []const Function, origins: []const ?Origin, index: u32) 
     return null;
 }
 
-fn bareName(name: []const u8) []const u8 {
+pub fn bareName(name: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
 }
 
@@ -241,7 +241,11 @@ fn hasDefault(line: []const u8) bool {
     return colon < value and std.mem.indexOfAny(u8, text[0..colon], " (") == null and text[0] != '#';
 }
 
-fn listModule(a: Allocator, out: *std.ArrayList(u8), module: []const u8, source: []const u8) !void {
+pub const Declared = std.StringArrayHashMapUnmanaged(std.ArrayList(Span));
+
+/// The functions `source` declares, by name without the type, with the lines
+/// each covers.
+pub fn declaredIn(a: Allocator, source: []const u8) !Declared {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, source, '\n');
     var outer: usize = std.math.maxInt(usize);
@@ -250,7 +254,7 @@ fn listModule(a: Allocator, out: *std.ArrayList(u8), module: []const u8, source:
         try lines.append(a, line);
         if (line.len > 0 and indentation(line) > 0) outer = @min(outer, indentation(line));
     }
-    var names: std.StringArrayHashMapUnmanaged(std.ArrayList(Span)) = .empty;
+    var names: Declared = .empty;
     for (lines.items, 0..) |line, start| {
         if (hasDefault(line)) {
             // The value of `field : Type ?? value` is a function of its own.
@@ -279,6 +283,25 @@ fn listModule(a: Allocator, out: *std.ArrayList(u8), module: []const u8, source:
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         try entry.value_ptr.append(a, .{ .first = @intCast(start + 1), .last = @intCast(last + 1) });
     }
+    return names;
+}
+
+/// Whether a function shown as `name` is declared in `declared` over `line`.
+pub fn declares(declared: *const Declared, name: []const u8, line: u32) bool {
+    const spans = declared.get(bareName(name)) orelse return false;
+    return covers(spans.items, line);
+}
+
+/// Whether source text declares a function of this name at all: closures and
+/// the methods the compiler writes are declared nowhere.
+pub fn isDeclarable(name: []const u8) bool {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, ":#~<> ") != null or isClosure(name)) return false;
+    for (derived) |d| if (std.mem.eql(u8, bareName(name), d)) return false;
+    return true;
+}
+
+fn listModule(a: Allocator, out: *std.ArrayList(u8), module: []const u8, source: []const u8) !void {
+    const names = try declaredIn(a, source);
     if (names.count() == 0) return;
     try out.appendSlice(a, module);
     for (names.keys(), names.values()) |name, spans| {

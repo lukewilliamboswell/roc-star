@@ -11,6 +11,7 @@ const counters = @import("perf/counters.zig");
 const environment = @import("suite_environment.zig");
 const quality = @import("quality_runner.zig");
 const agent = @import("perf/agent.zig");
+const reasons = @import("suite_reasons.zig");
 const trace = @import("suite_trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -473,6 +474,7 @@ fn superviseMember(a: Allocator, exe: []const u8, scratch: []const u8, member: M
         "UPDATE targets SET status=?1,duration_ms=?2,summary_line=coalesce(?3,summary_line,?1),trust_level=coalesce(trust_level,?4) WHERE target_id=?5",
         .{ @tagName(result.status), elapsed(target_start), result.summary, if (result.status == .@"error") "degraded" else if (result.status == .passed_bounded) "caveat" else "full", member.id },
     );
+    if (try reasons.target(a, database.*, member.id)) |why| try database.run("UPDATE targets SET failure_reason=?1 WHERE target_id=?2", .{ why, member.id });
     recording.end(.host, "member", span, .{ .status = @tagName(result.status), .reason = @tagName(result.reason), .@"error" = result.failure });
     try database.exec("COMMIT");
     return result.status;
@@ -1741,7 +1743,10 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     if (member.kind == .model_explore and !sink.saw_model_runs and crashed_or_aborted) {
         if (model_health_map) |m| {
             if (try synthesizeModelCrash(a, database, &sink.state, member.id, m.health)) |crash_summary| {
-                return .{ .status = .finding, .summary = crash_summary, .reason = .model_crash };
+                const crashed = "[roc crashed] ";
+                const said = stats.diagnostic orelse "";
+                const why = if (std.mem.startsWith(u8, said, crashed)) try std.fmt.allocPrint(a, "{s}: {s}", .{ crash_summary, said[crashed.len..] }) else crash_summary;
+                return .{ .status = .finding, .summary = why, .reason = .model_crash };
             }
         }
     }
