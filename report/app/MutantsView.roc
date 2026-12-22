@@ -138,6 +138,9 @@ MutantsView := [].{
 			row: data.map(|d| Decode.first(d, "target")),
 			token,
 			evidence_title: Engine.const("Which faults the target caught"),
+			has_figure: Engine.const(False),
+			caption: Engine.const(""),
+			figure: [],
 			evidence: [
 				Html.p("Each mutant is the same code with one deliberate fault. The target should fail with each fault that matters.", "check-note"),
 				CheckPage.facts(rows.map(MutantsView.facts)),

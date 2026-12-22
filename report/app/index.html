@@ -251,16 +251,43 @@
         .suite-fold .suite-table td:nth-child(n + 3) { grid-column: 1 / -1; }
       }
       .suite-report .check-jump { padding: 6px 0; color: var(--accent); }
+      html:has(.suite-report[data-suite-theme=light]) { color-scheme: light; }
+      html:has(.suite-report[data-suite-theme=dark]) { color-scheme: dark; }
+      html:has(.suite-report[data-suite-theme=system]) { color-scheme: light dark; }
       .check-section { scroll-margin-top: var(--pin); }
+      .check-section:focus { outline: none; }
       .bench-metrics > details { padding: 8px 0; border-bottom: 1px solid var(--line); }
       .bench-metrics small { display: block; padding-left: 16px; color: var(--muted); }
       .bench-metrics strong { float: right; }
-      .proof-bits { margin: 14px 0; }
+      /* The picture of the evidence, on a surface of its own. What stands on it
+         takes the colour of the page. */
+      .check-figure { min-width: 0; padding: 16px 18px; border-radius: 4px; background: var(--bg); --surface: var(--bg); }
+      .check-figure + .check-evidence:has(> :not(:empty)) { margin-top: 20px; }
+      .check-figure-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 16px; margin-bottom: 14px; }
+      .check-figure-head > h2 { margin: 0; overflow-wrap: anywhere; }
+      .check-caption { color: var(--c2); font: var(--strong) var(--small)/1.4 var(--mono); letter-spacing: .05em; text-transform: uppercase; }
+      /* The heading of the surface names the picture. */
+      .check-figure .check-evidence > .suite-chart > h3 { display: none; }
+      .check-figure .check-evidence > .suite-chart > .chart-scroll > .chart-stage { margin: auto; }
+      .proof-bits { container-type: inline-size; }
       .proof-bits p { margin: 0 0 6px; }
-      .proof-bits > div { display: flex; flex-wrap: wrap; gap: 4px; }
-      .proof-bits > div > div { display: grid; justify-items: center; min-width: 36px; padding: 4px 2px; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); font-family: var(--mono); }
-      .proof-bits > div > .on { color: var(--ink); background: var(--sel); border-color: var(--accent); }
-      .proof-bits small { font-size: var(--small); }
+      .proof-bits > div:first-of-type { display: grid; grid-template-columns: repeat(auto-fit, minmax(38px, 1fr)); gap: 3px; margin-bottom: 10px; }
+      .proof-bits > div:first-of-type > div { display: grid; justify-items: center; padding: 6px 2px 5px; border-bottom: 2px solid var(--line); background: var(--panel); color: var(--muted); font-family: var(--mono); }
+      .proof-bits > div:first-of-type > .on { color: var(--accent); border-color: var(--accent); }
+      .proof-bits small { font-size: var(--small); color: var(--muted); }
+      .proof-bits.refuted > div:first-of-type > .on { color: var(--bad); border-color: var(--bad); }
+      .proof-value > div:first-of-type > div { padding: 9px 2px 7px; font-size: 22px; }
+      .proof-value > div:first-of-type > .on { background: var(--accent); color: var(--panel); font-weight: var(--strong); }
+      .proof-value > div:first-of-type > .on small { color: inherit; }
+      .proof-value.refuted > div:first-of-type > .on { color: var(--panel); background: var(--bad); }
+      .proof-scale { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 20px; }
+      .proof-scale > p { margin: 0; }
+      .proof-false > p { margin: 0; font-size: var(--large); }
+      .proof-false strong { color: var(--bad); }
+      .proof-calls > div { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+      .proof-calls > div > span { width: 30px; height: 30px; border: 2px solid var(--c2); }
+      .proof-calls > div > .over { border-color: var(--bad); background: var(--bad); }
+      .proof-calls > p { margin: 0; }
       .suite-ticks { display: flex; flex-wrap: wrap; gap: 4px 18px; max-height: 220px; margin: 0 0 14px; padding: 8px 12px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
       .suite-ticks label { display: inline-flex; align-items: center; min-height: 28px; overflow-wrap: anywhere; }
       .suite-report :is(small, .muted, .suite-kind, .check-note) { color: var(--muted); }
@@ -323,7 +350,9 @@
       .suite-report .suite-idle { visibility: hidden; }
       .suite-document { max-width: calc(var(--wide) + 48px); margin: auto; padding: 0 24px 64px; }
       .in-modules .suite-document, .in-sql .suite-document { padding-top: 24px; }
-      .suite-checks, .check-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 36px; margin-top: 28px; }
+      .suite-checks, .check-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; margin-top: 22px; }
+      .suite-checks { gap: 36px; margin-top: 28px; }
+      .check-page > .check-section + *, .check-page > .check-section:first-child:not(:has(.check-evidence > :not(:empty))) + * { padding-top: 20px; border-top: 1px solid var(--line); }
       .check-section, .check-evidence, .check-detail, .suite-panel, .suite-table-section, .suite-chart { min-width: 0; }
       .suite-lenses, .check-evidence, .check-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
       .check-evidence > :empty, .check-detail > :empty, .suite-lenses > :empty { display: none; }
@@ -403,7 +432,7 @@
 
       /* The list, and the selected target beside it. */
       .in-split .suite-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.14fr); gap: clamp(22px, 3.3vw, 48px); align-items: start; }
-      .suite-target { display: grid; grid-template-columns: 36px minmax(0, 1fr) 150px 60px; gap: 8px; align-items: center; min-height: 58px; padding: 8px; border-bottom: 1px solid var(--line); text-decoration: none; scroll-margin: calc(var(--pin) + 8px) 0 8px; }
+      .suite-target { display: grid; grid-template-columns: 36px minmax(0, 1fr) 178px 56px; gap: 8px; align-items: center; min-height: 58px; padding: 8px; border-bottom: 1px solid var(--line); text-decoration: none; scroll-margin: calc(var(--pin) + 8px) 0 8px; }
       .suite-target:focus-visible { outline-offset: -3px; }
       .suite-target[href]:hover { background: var(--bg); }
       .suite-target[aria-current] { background: var(--sel); box-shadow: inset 3px 0 var(--accent); }
@@ -416,7 +445,7 @@
       .suite-target-identity { display: grid; min-width: 0; }
       .suite-target-identity .suite-kind { overflow-wrap: anywhere; }
       .suite-target-name { font-weight: var(--strong); overflow-wrap: anywhere; }
-      .suite-target .suite-badge { white-space: normal; }
+      .suite-target .suite-badge { white-space: nowrap; }
       .suite-duration { text-align: right; white-space: nowrap; }
       .suite-nothing { padding: 24px 0; }
       .suite-pane { container-type: inline-size; min-width: 0; padding: 12px 0 28px; scroll-margin-top: var(--pin); }
@@ -463,6 +492,19 @@
       .check-next-more:has(> :not(:empty)), .check-related { margin-top: 20px; }
       .check-facts { display: flex; flex-wrap: wrap; gap: 10px 32px; margin: 0; }
       .check-facts > div { max-width: 100%; }
+      /* Below the evidence each figure has a line of its own. */
+      .check-evidence .check-facts { display: block; border-bottom: 1px solid var(--line); }
+      .check-evidence .check-facts > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 2px 16px; padding: 9px 0; border-top: 1px solid var(--line); }
+      .check-evidence .check-facts dt { font-size: inherit; }
+      .check-evidence .check-facts dd { white-space: pre-wrap; }
+      .check-rows > :first-child > .check-facts { border-bottom: 0; }
+      .check-rows .check-facts:has(+ :is(.check-facts, .suite-witness-preview)) { border-bottom: 0; }
+      .check-rows .suite-witness-preview > div { width: 100%; }
+      .check-peers { margin: 0; padding: 0; list-style: none; }
+      .check-peers > li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 16px; min-height: 42px; padding: 6px 0; border-top: 1px solid var(--line); }
+      .check-peers a { color: var(--accent); text-decoration: none; }
+      .check-peers a::after { content: " →" / ""; }
+      .check-peers a:hover { text-decoration: underline; }
       .check-facts dt, .suite-details dt { color: var(--muted); font-size: var(--small); }
       .check-facts dd, .suite-details dd { margin: 0; overflow-wrap: anywhere; }
       .suite-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap: 10px; margin: 0; }
@@ -471,7 +513,7 @@
       .check-commands ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
       .suite-option { white-space: nowrap; }
       .check-facts + p { margin-top: 12px; }
-      .check-advice { max-width: 72ch; margin: 0 0 14px; }
+      .suite-report .check-advice { max-width: 72ch; margin: 0 0 16px; }
       .check-share { margin-top: 28px; }
       .check-share[open] > summary { margin-bottom: 10px; }
       .check-more-commands { margin-top: 12px; }
@@ -723,6 +765,23 @@
         });
       } finally {
         document.getElementById("boot-status")?.remove();
+      }
+      // The list goes away while one target fills the window. When it is back,
+      // so is the place in it.
+      const report = document.querySelector(".suite-main");
+      if (report) {
+        const shown = () => document.querySelector(".suite-target[aria-current]");
+        let [place, target, wide] = [0, null, report.classList.contains("in-full")];
+        addEventListener("scroll", () => { if (report.classList.contains("in-split")) place = scrollY; }, { passive: true });
+        new MutationObserver(() => {
+          const full = report.classList.contains("in-full");
+          if (wide && !full && report.classList.contains("in-split")) {
+            scrollTo({ top: place, behavior: "instant" });
+            if (target !== null && shown()?.getAttribute("href") !== target) shown()?.scrollIntoView({ block: "nearest" });
+          } else if (!full) target = shown()?.getAttribute("href") ?? null;
+          wide = full;
+        }).observe(report, { attributeFilter: ["class"] });
+        document.addEventListener("click", () => { if (!wide) target = shown()?.getAttribute("href") ?? target; }, true);
       }
       window.__reportTimings.mounted = performance.now() - t0;
     </script>

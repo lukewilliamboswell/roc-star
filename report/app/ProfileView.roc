@@ -60,11 +60,14 @@ ProfileView := [].{
 						kept,
 						row: target,
 						evidence_title: Engine.const("Where the time and memory went"),
+						has_figure: Engine.const(False),
+						caption: Engine.const(""),
+						figure: [],
 						evidence: [
 							CheckPage.failing(document, token, kept.ahead),
 							Engine.when(
 								has_inputs.map2(has_stacks, |some_inputs, some_stacks| !some_inputs and !some_stacks),
-								|| Engine.element("p", [Engine.test_id("profile-nothing")], [Engine.text_s(document.map(ProfileView.nothing))]),
+								|| Engine.element("p", [Engine.test_id("profile-nothing")], [Engine.text_s(document.map(|d| if (ProfileView.stopped_at_once(d)) "" else ProfileView.nothing(d)))]),
 								|| Engine.when(
 									has_inputs,
 									|| ProfileView.panes({ token, items, visible, selection, chosen, picked, document, input, offered, measuring, batch }, subject, source, focus),
@@ -74,7 +77,7 @@ ProfileView := [].{
 							),
 						],
 						subjects: Engine.const([]),
-						advice: Engine.const(""),
+						advice: document.map(ProfileView.advice),
 						next: [ProbeView.profile(measuring, token, target_id, probe_inputs.map2(picked, |ids, some| if (some.is_empty()) ids else []), probe.lift().lift())],
 						details: [
 							{
@@ -128,6 +131,35 @@ ProfileView := [].{
 			),
 		],
 	)
+
+	## A crash before the first cost. The limits of the page say that nothing
+	## was measured, so the evidence does not say it again.
+	stopped_at_once : Decode.Slice -> Bool
+	stopped_at_once = |d| {
+		row = Decode.first(d, "target")
+		Outcome.measured_nothing(d, row) and Decode.text(row, "failure_reason").starts_with("Not profiled: an input crashed")
+	}
+
+	## A profile that an input stopped cannot be measured until that is mended.
+	advice : Decode.Slice -> Str
+	advice = |d| if !ProfileView.stopped_at_once(d) {
+		""
+	} else {
+		name = Decode.text(Decode.first(d, "target"), "name")
+		failed = Decode.rows(d, "peers").find_first(|r| Outcome.kind_of(d, r) == "fuzz" and Outcome.target(d, r).is == Failed and Decode.text(r, "name") == name) ?? []
+		start = "Mend the crash first, because a profile must run each input to its end."
+		if failed.is_empty() {
+			start
+		} else {
+			"${start} The fuzz target of the same name, ${Outcome.numbered(failed)}, failed too."
+		}
+	}
+
+	expect {
+		target = |id, kind, status| [("target_id", id), ("name", "a"), ("kind", kind), ("status", status), ("failure_reason", "Not profiled: an input crashed with \"x\"")]
+		page = |peers| ProfileView.advice([("run_meta", [[("status", "ok")]]), ("target", [target("20", "profile", "error")]), ("inputs", []), ("peers", peers)])
+		page([target("11", "fuzz", "finding")]).ends_with("Target 11, failed too.") and page([target("11", "fuzz", "verified")]).ends_with("to its end.")
+	}
 
 	## Why there is nothing to show. The top of the page says what ended the
 	## profile.

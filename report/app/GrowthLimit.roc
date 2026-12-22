@@ -85,7 +85,8 @@ GrowthLimit := [].{
 		power = Decode.text(fit, "growth_ruled_out")
 		why = Decode.text(fit, "unsettled_reason")
 		if !GrowthLimit.never(data, Decode.text(fit, "target_id")).is_empty() {
-			"The ${limit} limit cannot be checked with these sizes."
+			# The top of the page has said it.
+			""
 		} else if !power.is_empty() {
 			"At these sizes, the measurements rule out growth of n^${power} or faster. They do not settle the ${limit} limit."
 		} else if GrowthLimit.was_fitted(fit) and !(GrowthLimit.instrumented(data) and GrowthLimit.is_time(Decode.text(fit, "metric"))) {
@@ -109,7 +110,13 @@ GrowthLimit := [].{
 			return ""
 		}
 		if !GrowthLimit.never(data, "").is_empty() {
-			return "Use the sizes that the result names."
+			message = Decode.text(GrowthLimit.never(data, ""), "message")
+			tried = message.split_first("Try [").map_ok(|p| "Try the sizes ${p.after.split_first("]").map_ok(|q| q.before) ?? ""}.") ?? ""
+			rule = match GrowthLimit.rules(data) {
+				Ok(r) => "A growth limit needs at least ${r.min_sizes.to_str()} sizes, the largest at least ${r.min_span.to_str()} times the smallest."
+				Err(_) => ""
+			}
+			return Str.join_with([tried, rule].drop_if(Str.is_empty), " ")
 		}
 		timed = GrowthLimit.is_time(Decode.text(fit, "metric"))
 		fuzzed = timed and GrowthLimit.instrumented(data)
@@ -228,7 +235,7 @@ expect {
 	data = base.append(("notes", [[("target_id", "7"), ("code", "max_growth_cannot_be_checked"), ("message", said)]]))
 	over = [("bench_limits", [[("target_id", "7"), ("max_growth_declared", "Linear"), ("max_growth_judged", "0"), ("max_growth_over", "0"), ("class", "linear"), ("points", "6")], [("target_id", "7"), ("max_growth_declared", "Linear"), ("max_growth_judged", "1"), ("max_growth_over", "1")]])]
 	GrowthLimit.short(data, "7") == "max_growth Linear cannot be checked. It has 2 sizes (1024, 4096)."
-		and GrowthLimit.beside_plot(data, Decode.first(data, "growth")) == "The Linear limit cannot be checked with these sizes."
-		and GrowthLimit.advice(data) == "Use the sizes that the result names."
+		and GrowthLimit.beside_plot(data, Decode.first(data, "growth")).is_empty()
+		and GrowthLimit.advice(data) == "Try the sizes 256, 512, 1024, 2048, 4096. A growth limit needs at least 4 sizes, the largest at least 4 times the smallest."
 		and GrowthLimit.short(over, "7").is_empty() and GrowthLimit.short(over.map(|(k, rows)| (k, rows.take_first(1))), "7") == "Linear limit unresolved. Measured growth: linear."
 }
