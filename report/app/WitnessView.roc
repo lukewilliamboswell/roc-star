@@ -155,6 +155,86 @@ WitnessView := [].{
 	is_control : U8 -> Bool
 	is_control = |b| (b < 32 and b != 10) or b == 127
 
+	digit : U8 -> U8
+	digit = |n| if n < 10 {
+		n.plus_wrap('0')
+	} else {
+		n.minus_wrap(10).plus_wrap('a')
+	}
+
+	## The most bytes to draw one by one.
+	most_cells = 32
+
+	Cell : { hex : Str, text : Str }
+
+	## The bytes of a short input that is no plain text: those of the value, or
+	## the saved ones where they are the value. None where a byte was lost.
+	cells : Decode.Row -> List(WitnessView.Cell)
+	cells = |r| {
+		look = WitnessView.shown(r)
+		told = Decode.text(r, "shown_text")
+		bytes = if look.bytes.is_empty() or told.contains("�") {
+			[]
+		} else if look.size.starts_with("Stored as") {
+			told.to_utf8()
+		} else if look.hex.count_utf8_bytes() == Decode.uint(r, "byte_len") * 2 {
+			WitnessView.hex_pairs(look.hex).map(WitnessView.byte_of)
+		} else {
+			[]
+		}
+		if bytes.len() > WitnessView.most_cells {
+			[]
+		} else {
+			bytes.map(
+				|b| {
+					hex: Str.from_utf8_lossy([WitnessView.digit(b // 16), WitnessView.digit(b % 16)]),
+					text: if b > 32 and b < 127 {
+						Str.from_utf8_lossy([b])
+					} else {
+						"·"
+					},
+				},
+			)
+		}
+	}
+
+	expect {
+		row = |bytes, hex, told| WitnessView.cells([("byte_len", bytes), ("hex_preview", hex), ("shown_text", told)])
+		row("34", "52465a01", "R\u(1)") == [{ hex: "52", text: "R" }, { hex: "01", text: "·" }]
+			and row("2", "ff41", "").map(|c| c.hex) == ["ff", "41"]
+			and row("34", "52465a01", "a\u(1)�").is_empty()
+			and row("9", "00ff", "").is_empty()
+			and row("3", "4c4554", "LET").is_empty()
+			and row("99", "52465a01", Str.repeat("\u(1)", 33)).is_empty()
+	}
+
+	## The text of the same bytes is above, so a screen reader need not visit
+	## every one.
+	byte_cells : Signal(ctx, List(WitnessView.Cell)) -> Elem(ctx)
+	byte_cells = |list| Engine.when(
+		list.map(|xs| !xs.is_empty()),
+		|| Html.div(
+			"proof-bits",
+			[
+				Html.p_s(list.map(|xs| "${Fmt.plural(xs.len(), "byte", "bytes")} in hex, with the printable character below"), [Engine.class("check-note"), Engine.test_id("witness-bytes")]),
+				Engine.element(
+					"div",
+					[Engine.attr("aria-hidden", "true")],
+					[
+						Engine.each(
+							list.map(Engine.Rows.by_position),
+							|cell| Html.div_attrs(
+								[Engine.class_s(cell.item().map(|c| if (c.text == "·") "" else "on"))],
+								[Html.span_s(cell.item().map(|c| c.hex), []), Engine.element("small", [], [Engine.text_s(cell.item().map(|c| c.text))])],
+							),
+						),
+					],
+				),
+			],
+		),
+		|| Engine.text(""),
+	)
+
 	## A text with its control characters written out, as in `escaped`.
 	visible : Str -> Str
 	visible = |text| Str.from_utf8_lossy(
@@ -162,12 +242,7 @@ WitnessView := [].{
 			|b| if b == '\\' {
 				['\\', '\\']
 			} else if WitnessView.is_control(b) {
-				digit = |n| if n < 10 {
-					n.plus_wrap('0')
-				} else {
-					n.minus_wrap(10).plus_wrap('a')
-				}
-				['\\', 'x', digit(b // 16), digit(b % 16)]
+				['\\', 'x', WitnessView.digit(b // 16), WitnessView.digit(b % 16)]
 			} else {
 				[b]
 			},
@@ -384,6 +459,7 @@ WitnessView := [].{
 						[Engine.element("strong", [], [Engine.text_s(look.map(|l| l.size))]), Engine.text_s(look.map(|l| if (l.note.is_empty()) "" else ". ${l.note}"))],
 					),
 					excerpt,
+					WitnessView.byte_cells(row.map(WitnessView.cells)),
 				],
 			),
 		)
