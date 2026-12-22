@@ -33,6 +33,8 @@ pub fn main(init: std.process.Init) !void {
         try expectInt(plain, "SELECT count(*) FROM profile_inputs JOIN fuzz_examples USING(witness_id) WHERE source_kind='example'", 1);
 
         try expectInt(plain, "SELECT count(*) FROM bench_cases", 3);
+        // Without hardware counters the growth is not that of the wall clock.
+        try expectInt(plain, "SELECT count(*) FROM notes WHERE code='no_pmu' AND message NOT LIKE '%growth of a benchmark is that of the CPU time of the measured thread%'", 0);
         try expectInt(plain, "SELECT count(DISTINCT case_id) FROM bench_run_samples WHERE ns>0", 3);
         try expectInt(plain, "SELECT count(DISTINCT case_id) FROM v_bench_case_summary WHERE metric='ns' AND median>0", 3);
     }
