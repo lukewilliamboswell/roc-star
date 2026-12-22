@@ -477,7 +477,7 @@ jobs:
           ./out/ci/list.exe run --time=1 --report-dir=out/ci/list_rep
           # Coverage feedback must work: this finds planted bugs and goal
           # witnesses in a fixed number of attempts, and reduces a corpus.
-          roc scripts/test_targets.roc --operation=seed --target=coverageGuided --target=qualityGoals --target=qualityLifetimes --target=qualitySuite
+          roc scripts/test_targets.roc --operation=seed --target=coverageGuided --target=engineBoundary --target=qualityGoals --target=qualityLifetimes --target=qualitySuite
           roc scripts/test_targets.roc --operation=serve
           # Every command that a recording offers, in Git Bash and PowerShell.
           roc scripts/test_commands.roc
