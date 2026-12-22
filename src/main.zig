@@ -1363,7 +1363,7 @@ fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void
         .inconclusive => "the search ended before it could decide",
         else => "the run ended without saying why",
     };
-    writeOut(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
+    verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
     if (verdict == .passed) return;
     writeErr("Next:\n  record the evidence and open it: ");
     writeErr(commands.line(a, &.{ executable_name, "suite", commands.targetOption(a, name), "--serve" }));
@@ -1499,7 +1499,7 @@ fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
         doc.emit();
         std.c._exit(code);
     }
-    if (is_campaign) writeOut(verdicts.format(a, name, .skipped, what, null) catch outOfMemory()) else {
+    if (is_campaign) verdicts.say(verdicts.format(a, name, .skipped, what, null) catch outOfMemory()) else {
         writeErr(std.fmt.allocPrint(a, "{s} refused {s}: {s}\n", .{ command, name, what }) catch outOfMemory());
     }
     writeErr("Measure it: ");

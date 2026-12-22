@@ -40,10 +40,32 @@ const Suite = struct {
             std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
         }
-        if (arguments.len == 0 or !std.mem.eql(u8, arguments[0], "measure")) try std.testing.expectEqualStrings("", result.stdout);
         const report_path = try std.fmt.allocPrint(self.allocator, "{s}/report.json", .{label});
         const report = try std.json.parseFromSlice(std.json.Value, self.allocator, try self.read(report_path), .{});
+        const measures = arguments.len > 0 and std.mem.eql(u8, arguments[0], "measure");
+        if (!measures) try self.expectVerdict(report.value, result.stdout);
         return report.value;
+    }
+
+    /// `check`, `run` and `replay` say on stdout the outcome that the report
+    /// holds, and no other command says anything there.
+    fn expectVerdict(self: Suite, report: std.json.Value, stdout: []const u8) !void {
+        const command_name = (try field(report, "command")).string;
+        const judges = for ([_][]const u8{ "check", "run", "replay" }) |one| {
+            if (std.mem.eql(u8, one, command_name)) break true;
+        } else false;
+        if (!judges) return std.testing.expectEqualStrings("", stdout);
+        const outcome = (try field(report, "outcome")).string;
+        const words = [_][2][]const u8{ .{ "passed", "passed" }, .{ "inconclusive", "inconclusive" }, .{ "infrastructure_error", "error" } };
+        const word = for (words) |pair| {
+            if (std.mem.eql(u8, pair[0], outcome)) break pair[1];
+        } else "failed";
+        const line = try std.fmt.allocPrint(self.allocator, "{s}: {s}\n", .{ (try field(report, "target")).string, word });
+        if (std.mem.eql(u8, word, "passed")) return std.testing.expectEqualStrings(line, stdout);
+        try std.testing.expectStringStartsWith(stdout, line);
+        // A reason follows, and nothing that differs from run to run.
+        try std.testing.expect(stdout.len > line.len + 3);
+        for ([_][]const u8{ self.root, ".roc-star", " ms", "roc-star:" }) |unstable| try std.testing.expect(std.mem.indexOf(u8, stdout, unstable) == null);
     }
 
     /// A campaign command's console output (stderr) or, with `--agent`, its
@@ -60,7 +82,8 @@ const Suite = struct {
             std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
         }
-        return if (result.stdout.len != 0) result.stdout else result.stderr;
+        for (arguments) |argument| if (std.mem.eql(u8, argument, "--agent")) return result.stdout;
+        return result.stderr;
     }
 
     fn expectBaselineUnchanged(self: Suite, prior: []const u8) !void {

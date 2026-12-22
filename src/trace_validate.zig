@@ -2151,7 +2151,7 @@ fn printVerdict(allocator: Allocator, checked: Checked, target_name: []const u8,
 }
 
 fn sayVerdict(allocator: Allocator, name: []const u8, verdict: verdicts.Verdict, why: []const u8) void {
-    writeFd(1, verdicts.format(allocator, name, verdict, why, null) catch return);
+    verdicts.say(verdicts.format(allocator, name, verdict, why, null) catch return);
 }
 
 /// A recording that is not whole decides nothing about the program.

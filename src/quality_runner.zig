@@ -1424,6 +1424,8 @@ const Failure = struct {
     shown: ?[]const u8 = null,
     /// Commands to run next, each with what it is for.
     next: []const [2][]const u8 = &.{},
+    /// Whether the report lists it in a section of its own already.
+    listed: bool = false,
 };
 
 fn levenshtein(a: []const u8, b: []const u8) usize {
@@ -2275,7 +2277,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
 /// Why the campaign did not pass, the input it did not pass on, and what to run.
 fn failureConsole(allocator: Allocator, failure: Failure, report_dir: []const u8, message: *std.ArrayList(u8)) !void {
     const line_limit = 1500;
-    if (failure.messages.len == 0) try message.print(allocator, "Why: {s}\n", .{failure.reason});
+    if (failure.messages.len == 0 and !failure.listed) try message.print(allocator, "Why: {s}\n", .{failure.reason});
     for (failure.messages) |line| {
         try message.appendSlice(allocator, agent.cut(line, line_limit));
         if (line.len > line_limit) try message.print(allocator, " ... ({d} more bytes in {s}/run.log)", .{ line.len - line_limit, report_dir });
@@ -2343,7 +2345,10 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
     const comparison = report.baseline_comparison;
     if (comparison.exceeded.len != 0) return .{ .reason = try std.fmt.allocPrint(allocator, "example {s} allocates more than the accepted baseline", .{comparison.exceeded[0].example}) };
     if (comparison.changed_examples.len != 0) return .{ .reason = try std.fmt.allocPrint(allocator, "example {s} has no accepted baseline for its present input", .{comparison.changed_examples[0].example}) };
-    if (report.goals.unreached.len != 0) return .{ .reason = try std.fmt.allocPrint(allocator, "never reached: {s}", .{joinNames(allocator, report.goals.unreached, 20)}) };
+    if (report.goals.unreached.len != 0) {
+        const longer = try allocator.dupe([2][]const u8, &.{.{ "search for longer", agentCommand(allocator, report.target, &.{ "run", "--time=300" }) }});
+        return .{ .reason = try std.fmt.allocPrint(allocator, "never reached: {s}", .{joinNames(allocator, report.goals.unreached, 20)}), .listed = true, .next = if (recorded_input) &.{} else longer };
+    }
     if (report.exploration.accepted == 0) return .{ .reason = "every input was rejected, so nothing was tested" };
     return .{ .reason = "the run ended without saying why" };
 }
@@ -2372,7 +2377,7 @@ fn printVerdict(allocator: Allocator, report: Report, failure: ?Failure) !void {
         if (commandIs(report.command, command)) break;
     } else return;
     const word: verdicts.Verdict = if (commandIs(report.outcome, "passed")) .passed else if (commandIs(report.outcome, "inconclusive")) .inconclusive else if (commandIs(report.outcome, "infrastructure_error")) .@"error" else .failed;
-    writeFd(1, try verdicts.format(allocator, report.target, word, if (failure) |f| f.reason else null, if (failure) |f| f.shown else null));
+    verdicts.say(try verdicts.format(allocator, report.target, word, if (failure) |f| f.reason else null, if (failure) |f| f.shown else null));
 }
 
 /// A goal name inside a Markdown table cell or list item.
@@ -2433,7 +2438,7 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     }
     var failure_section: std.ArrayList(u8) = .empty;
     if (diag.failure) |failure| {
-        try failure_section.print(allocator, "\n## Why\n\n{s}\n", .{try markdownText(allocator, failure.reason)});
+        if (!failure.listed) try failure_section.print(allocator, "\n## Why\n\n{s}\n", .{try markdownText(allocator, failure.reason)});
         for (failure.messages) |line| try failure_section.print(allocator, "\n    {s}\n", .{agent.cut(line, 1500)});
         if (failure.input_path) |input| try failure_section.print(allocator, "\nInput: `{s}`\n", .{input});
         if (failure.shown) |shown| {
@@ -2580,6 +2585,13 @@ fn emitSuiteDiagnosticNotes(allocator: Allocator, report: Report, diag: ReportDi
     }
 }
 
+/// Tell the supervisor of a suite why this target failed, on one line of its log.
+fn sayWorkerFailure(allocator: Allocator, reason: []const u8) void {
+    const line = std.fmt.allocPrint(allocator, "{s}{s}\n", .{ verdicts.worker_mark, reason }) catch return;
+    std.mem.replaceScalar(u8, line[0 .. line.len - 1], '\n', ' ');
+    writeFd(2, line);
+}
+
 fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
     return saveReportWith(allocator, report, report_dir, .{});
 }
@@ -2588,6 +2600,7 @@ fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, 
     var diag = evidence_diag;
     diag.failure = describeFailure(allocator, report, report_dir, !suite_wire.active()) catch null;
     if (suite_wire.active()) {
+        if (diag.failure) |failure| sayWorkerFailure(allocator, failure.reason);
         var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
         for (report.examples) |example| _ = preview.emit(allocator, example.input_path) catch null;
         for (report.goals.inventory) |goal| {
