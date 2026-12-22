@@ -1896,7 +1896,7 @@ fn runFuzzMutants(
     if (survived > 0) {
         return .{ .status = .finding, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} survived, first {s})", .{ killed, mutant_count, survived, first_survivor.? }) };
     }
-    if (not_tried == mutant_count) return .{ .status = .nothing_to_check, .summary = "no example or saved input tried its mutants; add an example, or build with `--fuzz` to search for one" };
+    if (not_tried == mutant_count) return .{ .status = .nothing_to_check, .summary = "No example or saved input tried its mutants; add an example, or build with `--fuzz` to search for one" };
     if (not_tried > 0) {
         return .{ .status = .inconclusive, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} not tried)", .{ killed, mutant_count, not_tried }) };
     }
@@ -3252,7 +3252,7 @@ fn standing(status: []const u8, stopped_by: ?[]const u8) Standing {
 /// Why a target that is `not_run` was not checked. A recording can end while
 /// a target runs, and a suite can still be writing it.
 fn notRunReason(status: []const u8, stopped_by: ?[]const u8, writer_gone: ?bool, summary: ?[]const u8) []const u8 {
-    if (hadNothing(status) and stopped_by == null) return summary orelse "it had nothing to check";
+    if (hadNothing(status) and stopped_by == null) return summary orelse "It had nothing to check";
     if (std.mem.eql(u8, status, "pending")) return "not started";
     if (std.mem.eql(u8, status, "running")) return if (writer_gone == false) "running now" else "started and not finished";
     if (stopped_by != null) return "interrupted";

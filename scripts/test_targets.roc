@@ -826,17 +826,17 @@ verdict_table = [
 	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--time=2", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
 	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--time=2", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)"], never: ["another reason"] },
 	# Without a recorded input nothing was checked, which is no pass.
-	{ program: Unrecorded, args: ["--target=unrecorded", "check"], exit: 0, says: ["NIL targets to check", "unrecorded: it declares no example"], never: ["passed", "verified", "inconclusive"] },
-	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["NIL targets to check", "recording: it declares no recording"], never: ["passed", "verified", "inconclusive"] },
-	{ program: Unrecorded, args: ["--target=sort", "check"], exit: 0, says: ["NIL targets to check", "sort: it is a bench workload"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=unrecorded", "check"], exit: 0, says: ["NIL targets to check", "unrecorded: This target declares no example"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["NIL targets to check", "recording: This target declares no recording"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=sort", "check"], exit: 0, says: ["NIL targets to check", "sort: This is a bench workload"], never: ["passed", "verified", "inconclusive"] },
 	{ program: Unrecorded, args: ["--target=unrecorded", "check", "--agent"], exit: 0, says: ["verdict: nothing_to_check (exit 0)"], never: ["passed", "verified", "trust: full"] },
 	{ program: Unrecorded, args: ["--target=absent", "check"], exit: 2, says: ["unknown fuzz target name"], never: ["NIL"] },
 	{ program: Unrecorded, args: ["--target=recorded", "check"], exit: 0, says: ["recorded: passed"], never: ["NIL"] },
 	{ program: Mixed, args: ["check"], exit: 0, says: ["json-round-trip: passed", "NIL to check: encode and parse numbers, "], never: ["NIL targets"] },
-	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--db=mixed.sqlite"], exit: 0, says: ["] fuzz recorded: 1 example only", "[not run] fuzz unrecorded: it declares no example", "[not run] fuzz recording: it declares no recording"], never: ["NIL targets"] },
+	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--db=mixed.sqlite"], exit: 0, says: ["] fuzz recorded: 1 example only", "[not run] fuzz unrecorded: This target declares no example", "[not run] fuzz recording: This target declares no recording"], never: ["NIL targets"] },
 	{ program: Unrecorded, args: ["report", "mixed.sqlite", "--agent"], exit: 0, says: ["4 target(s) (1 verified, 0 bounded, 0 improved, 0 finding, 0 inconclusive, 0 error, 3 not run)"], never: ["trust: full"] },
 	# A mutant that nothing tried has not survived.
-	{ program: Unrecorded, args: ["suite", "--target=faults", "--db=faults.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] fuzz_mutants faults: no example or saved input tried its mutants"], never: ["finding", "noticed", "killed"] },
+	{ program: Unrecorded, args: ["suite", "--target=faults", "--db=faults.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] fuzz_mutants faults: No example or saved input tried its mutants"], never: ["finding", "noticed", "killed"] },
 	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--target=unrecorded", "--db=nothing.sqlite"], exit: 0, says: ["NIL targets to check"], never: ["passed", "verified"] },
 	# An input that never ends is slow every time.
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },

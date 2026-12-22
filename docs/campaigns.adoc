@@ -285,7 +285,7 @@ and what would give each something to check:
 [source,text]
 ----
 NIL targets to check
-  stack: it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`
+  stack: This target declares no example and has no baseline; add an example to `examples`, or search for failures with `run`
 ----
 
 The exit status is `0`, because nothing failed, but it is not a pass. In

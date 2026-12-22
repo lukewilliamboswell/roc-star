@@ -379,8 +379,11 @@ FuzzView := [].{
 			}
 			"0" => if Decode.uint(g, "hit_inputs") > 0 {
 				{ text: "Reached only by a failing input", tone: Caution }
-			} else {
-				{ text: "Not reached", tone: Caution }
+			} else match Decode.text(g, "tried") {
+				"none" => { text: "Not checked", tone: Caution }
+				"going" => { text: "Not reached yet", tone: Neutral }
+				"stopped" => { text: "Not reached before the check stopped", tone: Caution }
+				_ => { text: "Not reached", tone: Caution }
 			}
 			_ => { text: "Not recorded", tone: Neutral }
 		}
@@ -388,13 +391,56 @@ FuzzView := [].{
 
 	expect FuzzView.goal_result([("name", "seven"), ("reached", "0"), ("hit_inputs", "3")]).text == "Reached only by a failing input"
 
+	## The goals, those not reached first, each with how much of the check ran.
+	## A goal that nothing tried has no result.
+	goal_rows : Decode.Slice -> List(Decode.Row)
+	goal_rows = |d| {
+		a = Decode.first(d, "assurance")
+		status = Outcome.status_of(d, Decode.first(d, "target"))
+		untried = Decode.uint(a, "fuzz_attempted") == 0 and Decode.rows(d, "examples").is_empty()
+		progress_ = match status {
+			"nothing_to_check" | "waiting" | "pending" => "none"
+			"going" => "going"
+			"running" | "not_run" | "error" => if untried {
+				"none"
+			} else {
+				"stopped"
+			}
+			_ => ""
+		}
+		goals = Decode.rows(d, "goals").map(|g| g.append(("tried", progress_)))
+		goals.keep_if(|g| Decode.text(g, "reached") != "1").concat(goals.keep_if(|g| Decode.text(g, "reached") == "1"))
+	}
+
+	expect {
+		page = |status, stopped, examples| [
+			("run_meta", [[("status", "verified")]]),
+			("target", [[("target_id", "1"), ("kind", "fuzz"), ("status", status), ("stopped_by", stopped)]]),
+			("examples", examples),
+			("goals", [[("name", "seven"), ("reached", "0"), ("hit_inputs", "0")]]),
+		]
+		said = |d| FuzzView.goal_rows(d).map(|g| (FuzzView.goal_result(g).text, FuzzView.goal_hits(g)))
+		one = [[("outcome", "passed")]]
+		said(page("nothing_to_check", "", [])) == [("Not checked", "—")]
+			and said(page("error", "interrupted", [])) == [("Not checked", "—")]
+			and said(page("error", "deadline", one)) == [("Not reached before the check stopped", "0")]
+			and said(page("verified", "", one)) == [("Not reached", "0")]
+	}
+
+	goal_hits : Decode.Row -> Str
+	goal_hits = |g| if Decode.text(g, "tried") == "none" {
+		"—"
+	} else {
+		Fmt.grouped(Decode.uint(g, "hit_inputs"))
+	}
+
 	goal_table : Signal(ctx, Decode.Slice) -> Elem(ctx)
 	goal_table = |data| ReportTable.typed(
 		Called("Goals"),
 		[
 			ReportTable.words("Goal", |g| Outcome.goal_name(Decode.text(g, "name"))),
 			ReportTable.result("Result", FuzzView.goal_result),
-			ReportTable.number("Inputs that reached it", |g| Fmt.grouped(Decode.uint(g, "hit_inputs"))),
+			ReportTable.number("Inputs that reached it", FuzzView.goal_hits),
 			ReportTable.remarks(
 				"First reached by",
 				|g| match Decode.text(g, "first_source") {
@@ -404,12 +450,7 @@ FuzzView := [].{
 				},
 			),
 		],
-		data.map(
-			|d| {
-				goals = Decode.rows(d, "goals")
-				goals.keep_if(|g| Decode.text(g, "reached") != "1").concat(goals.keep_if(|g| Decode.text(g, "reached") == "1"))
-			},
-		),
+		data.map(FuzzView.goal_rows),
 		"",
 	)
 

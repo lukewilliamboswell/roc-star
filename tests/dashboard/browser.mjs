@@ -276,6 +276,14 @@ async function check_limits(server, target) {
   if (measured && run.instrumented && !said.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
   const top = await evaluate(`document.querySelector("main")?.innerText ?? ""`);
   if ((target.status === "nothing_to_check") !== top.includes("NIL targets to check")) fail(at, "outcome", `the recorded status is ${target.status}, and the page says something else about having nothing to check`);
+  // Nothing ran, so no fact on the page may state a result.
+  if (target.status === "nothing_to_check") {
+    const result = top.match(/^(?:.*\t)?(Not reached|Reached|Passed|Failed|Kept|Broken|Caught|Not caught)(?:\t.*)?$/m)?.[1];
+    if (result) fail(at, "outcome", `nothing was checked, and the page states the result "${result}"`);
+  }
+  const kind = top.trim().split(" · ")[0];
+  const bar = plain(await evaluate(`document.querySelector(".suite-navigation")?.innerText ?? ""`));
+  if (!bar.includes(`(${kind})`)) fail(at, "outcome", `the page calls the check "${kind}", and the top bar does not`);
   if ((notes.length || target.trust_level !== "full" || (measured && run.instrumented)) && said.includes("lists nothing")) fail(at, "limit", "the page says that nothing was left out, and the recording holds a limit");
   if (target.trust_level === "caveat" && /does not (?:name|say why)/.test(said)) fail(at, "limit", "the page says that no reason is recorded, and there is one");
 }

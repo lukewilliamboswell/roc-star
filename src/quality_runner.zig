@@ -1348,8 +1348,8 @@ pub fn setRecordedInput(recorded: bool) void {
 }
 
 /// What gives a target with no recorded input something to check.
-const no_example = "it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`";
-const no_recording = "it declares no recording; add one to `examples`, or check a database with `validate`";
+const no_example = "This target declares no example and has no baseline; add an example to `examples`, or search for failures with `run`";
+const no_recording = "This target declares no recording; add one to `examples`, or check a database with `validate`";
 
 /// Whether this command ran no input, because none is recorded. That is no
 /// evidence, and it is not reported as a pass.
@@ -5951,7 +5951,7 @@ test "nothing to check is neither passed nor inconclusive in any output" {
     defer arena.deinit();
     const a = arena.allocator();
     var report = Report{ .target = "stack", .host_target = "h", .profile = "p", .command = "check", .baseline_path = "b" };
-    const targets = [_]verdicts.Nothing{ .{ .target = "stack", .reason = no_example }, .{ .target = "sort", .reason = "it is a bench workload" } };
+    const targets = [_]verdicts.Nothing{ .{ .target = "stack", .reason = no_example }, .{ .target = "sort", .reason = "This is a bench workload" } };
     try reportNothing(a, &report, &targets);
     try std.testing.expectEqual(verdicts.nothing_exit, outcomeExit(report.outcome));
     for ([_][]const u8{ try verdicts.formatNothing(a, &targets), try formatAgentReport(a, report, "dir", .{}), try json(a, report) }) |said| {

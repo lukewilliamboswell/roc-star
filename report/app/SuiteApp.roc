@@ -795,12 +795,13 @@ SuiteApp := [].{
 	navigation = |location, run, about, cells| {
 		token = location.map(|loc| loc.token)
 		meta = run.map(|doc| Decode.first(doc, "run_meta"))
-		entries = run.map(|doc| Decode.rows(doc, "targets"))
+		entries = run.map(SuiteApp.named_checks)
 		current = { run, about, loc: location }.Engine.Signal.map(
 			|v| {
-				listed = SuiteApp.current_target(v.run, v.loc)
+				named = |doc| SuiteApp.with_spoken_kind(doc, SuiteApp.current_target(doc, v.loc))
+				listed = named(v.run)
 				if listed.is_empty() {
-					SuiteApp.current_target(v.about, v.loc)
+					named(v.about)
 				} else {
 					listed
 				}
@@ -1079,13 +1080,38 @@ SuiteApp := [].{
 		Str.join_with([lb, rc].drop_if(Str.is_empty), " · ")
 	}
 
+	## The checks of the run in order, each with the kind its page shows.
+	named_checks : Decode.Slice -> List(Decode.Row)
+	named_checks = |doc| Decode.rows(doc, "targets").map(|row| SuiteApp.with_spoken_kind(doc, row))
+
+	## `kind` chooses the address. A trace check has that of a fuzz check, but is
+	## called a trace.
+	with_spoken_kind : Decode.Slice, Decode.Row -> Decode.Row
+	with_spoken_kind = |doc, row| if row.is_empty() {
+		row
+	} else {
+		row.append(("spoken_kind", Outcome.kind_of(doc, row)))
+	}
+
 	target_label : Decode.Row -> Str
 	target_label = |row| {
 		name = Decode.text(row, "name")
+		spoken = Decode.text(row, "spoken_kind")
+		kind = if spoken.is_empty() {
+			Decode.text(row, "kind")
+		} else {
+			spoken
+		}
 		if name.is_empty() {
 			""
 		} else {
-			"${name} (${Outcome.kind_name(Decode.text(row, "kind"))})"
+			"${name} (${Outcome.kind_name(kind)})"
 		}
+	}
+
+	expect {
+		row = [("target_id", "16"), ("kind", "fuzz"), ("name", "the lock")]
+		doc = [("targets", [row]), ("notes", [[("target_id", "16"), ("code", "trace_target")]])]
+		SuiteApp.named_checks(doc).map(SuiteApp.target_label) == ["the lock (Trace)"] and SuiteApp.target_label(row) == "the lock (Fuzz)"
 	}
 }
