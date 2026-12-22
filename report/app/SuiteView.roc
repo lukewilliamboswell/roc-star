@@ -49,6 +49,7 @@ SuiteView := [].{
 		{ id: Stopped, title: "Stopped early", one: "stopped early", many: "stopped early" },
 		{ id: Partial, title: "Evidence incomplete", one: "has incomplete evidence", many: "have incomplete evidence" },
 		{ id: Passed, title: "Passed", one: "passed", many: "passed" },
+		{ id: Measured, title: "Measured", one: "was measured", many: "were measured" },
 		{ id: Limited, title: "With limits", one: "had limits", many: "had limits" },
 		{ id: Running, title: "Running", one: "is running", many: "are running" },
 		{ id: Pending, title: "Pending", one: "has not started", many: "have not started" },
@@ -72,6 +73,7 @@ SuiteView := [].{
 		{ title: "With limits", of: [Limited] },
 		{ title: "Not recorded", of: [Unrecorded] },
 		{ title: "Passed", of: [Passed] },
+		{ title: "Measured", of: [Measured] },
 	]
 
 	attention = "Needs attention"
@@ -127,43 +129,51 @@ SuiteView := [].{
 		.map(|ids| counted.keep_if(|c| ids.contains(c.id)))
 		.find_first(|some| !some.is_empty()) ?? []
 
-	## The first line of the report. It says "passed" only when every check did.
+	open_count : List(SuiteView.Count) -> U64
+	open_count = |counted| counted.keep_if(|c| SuiteView.needs_attention.contains(c.id)).fold(0.U64, |n, c| n + c.count)
+
+	## The first line of the report. It says "passed" only when every target did.
 	headline : Decode.Slice, List(Decode.Row) -> Str
 	headline = |data, rows| {
-		lead = SuiteView.leading(SuiteView.tally(data, rows))
+		all = SuiteView.tally(data, rows)
+		lead = SuiteView.leading(all)
+		open = SuiteView.open_count(all)
 		if rows.is_empty() {
-			"No checks were recorded"
+			"No targets were recorded"
+		} else if open > 0 {
+			"${Fmt.plural(open, "target needs", "targets need")} attention"
 		} else if lead.is_empty() {
-			"Every check passed"
+			match all.map(|c| c.id) {
+				[Passed] => "Every target passed"
+				[Measured] => "Every target was measured"
+				_ => "Every target passed or was measured"
+			}
 		} else if lead.any(|c| c.id == Limited) {
-			"Nothing failed, but ${SuiteView.said(lead, "check")}"
+			"Nothing failed, but ${SuiteView.said(lead, "target")}"
 		} else {
-			SuiteView.said(lead, "check")
+			SuiteView.said(lead, "target")
 		}
 	}
 
-	## The results that the headline did not tell. With it, every check is
-	## counted once.
+	## Every result that there is, so that each target is counted once.
 	counts : Decode.Slice, List(Decode.Row) -> Str
 	counts = |data, rows| {
 		all = SuiteView.tally(data, rows)
-		lead = SuiteView.leading(all)
-		others = all.drop_if(|c| lead.is_empty() or lead.any(|l| l.id == c.id))
-		if others.is_empty() {
+		if all.len() < 2 {
 			""
 		} else {
-			"Of ${Fmt.plural(rows.len(), "check", "checks")}, ${SuiteView.said(others, "")}."
+			"Of ${Fmt.plural(rows.len(), "target", "targets")}, ${SuiteView.said(all, "")}."
 		}
 	}
 
 	## The headline where there is room for a few words, such as a browser tab.
 	short_headline : Decode.Slice, List(Decode.Row) -> Str
 	short_headline = |data, rows| {
-		open = SuiteView.tally(data, rows).keep_if(|c| SuiteView.needs_attention.contains(c.id)).fold(0.U64, |n, c| n + c.count)
+		open = SuiteView.open_count(SuiteView.tally(data, rows))
 		if open == 0 {
 			SuiteView.headline(data, rows)
 		} else {
-			"${Fmt.grouped(open)} of ${Fmt.plural(rows.len(), "check", "checks")} ${
+			"${Fmt.grouped(open)} of ${Fmt.plural(rows.len(), "target", "targets")} ${
 				if open == 1 {
 					"needs"
 				} else {
@@ -185,27 +195,28 @@ SuiteView := [].{
 			and found("Inconclusive") == 1
 			and found("Needs attention") == found("Failed") + found("Inconclusive") + found("Stopped early")
 			and ["Failed", "Inconclusive", "Stopped early", "Not run", "NIL targets to check", "Not recorded"].all(|word| SuiteView.visible(data, rows, "", word, "").all(|r| Outcome.target(data, r).badge == word))
-			and SuiteView.headline(data, rows) == "2 checks failed, 1 was inconclusive and 1 stopped early"
-			and SuiteView.counts(data, rows) == "Of 8 checks, 1 had limits, 1 was not run, 1 had nothing to check and 1 has no recorded result."
-			and SuiteView.short_headline(data, rows) == "4 of 8 checks need attention"
+			and SuiteView.headline(data, rows) == "4 targets need attention"
+			and SuiteView.counts(data, rows) == "Of 8 targets, 2 failed, 1 was inconclusive, 1 stopped early, 1 had limits, 1 was not run, 1 had nothing to check and 1 has no recorded result."
+			and SuiteView.short_headline(data, rows) == "4 of 8 targets need attention"
 	}
 
 	expect {
 		row = |id, status, trust| [("target_id", id), ("kind", "profile"), ("status", status), ("trust_level", trust)]
 		words = |rows| [SuiteView.headline([("targets", rows)], rows), SuiteView.counts([("targets", rows)], rows), SuiteView.short_headline([("targets", rows)], rows)]
-		words([row("1", "passed_bounded", "full")]) == ["Nothing failed, but 1 check had limits", "", "Nothing failed, but 1 check had limits"]
-			and words([row("1", "from_the_future", "full")]).first() == Ok("1 check has no recorded result")
-			and words([row("1", "verified", "full"), row("2", "verified", "full")]) == ["Every check passed", "", "Every check passed"]
-			and words([row("1", "finding", "full")]) == ["1 check failed", "", "1 of 1 check needs attention"]
-			and words([row("1", "finding", "full"), row("2", "verified", "full")]).get(1) == Ok("Of 2 checks, 1 passed.")
+		words([row("1", "passed_bounded", "full")]) == ["Nothing failed, but 1 target had limits", "", "Nothing failed, but 1 target had limits"]
+			and words([row("1", "from_the_future", "full")]).first() == Ok("1 target has no recorded result")
+			and words([row("1", "verified", "full"), row("2", "verified", "full")]) == ["Every target was measured", "", "Every target was measured"]
+			and words([row("1", "finding", "full")]) == ["1 target needs attention", "", "1 of 1 target needs attention"]
+			and words([row("1", "finding", "full"), row("2", "verified", "full")]).get(1) == Ok("Of 2 targets, 1 failed and 1 was measured.")
 	}
 
 	## The choices of the result filter: the work to do, then each result that
-	## the run has. The one that is chosen stays, also with nothing left in it.
+	## `rows` have. Those are the rows that the other filters leave. The one that
+	## is chosen stays, also with nothing left in it.
 	choices : Decode.Slice, List(Decode.Row), Str -> List(Str)
 	choices = |data, rows, chosen| {
 		counted = SuiteView.tally(data, rows)
-		open = counted.keep_if(|c| SuiteView.needs_attention.contains(c.id)).fold(0.U64, |n, c| n + c.count)
+		open = SuiteView.open_count(counted)
 		all = [{ key: SuiteView.attention, count: open }].concat(
 			SuiteView.groups.map(|g| { key: g.title, count: counted.find_first(|c| c.id == g.id).map_ok(|c| c.count) ?? 0 }),
 		)
@@ -231,12 +242,12 @@ SuiteView := [].{
 				Outcome.open_run
 			}
 			Stopped => if left {
-				"The run was stopped before every check ran."
+				"The run was stopped before every target ran."
 			} else {
 				"The run was stopped early."
 			}
 			Ended => if left {
-				"The run ended before every check ran."
+				"The run ended before every target ran."
 			} else if Decode.text(Decode.first(data, "run_meta"), "status") == "running" {
 				"The run ended before it was complete."
 			} else {
@@ -283,10 +294,10 @@ SuiteView := [].{
 			data = [("run_meta", [[("status", status)]]), ("targets", rows)]
 			(SuiteView.headline(data, rows), SuiteView.counts(data, rows), SuiteView.run_state(data, rows))
 		}
-		page("running", "running") == ("2 checks have no result", "", "The run did not finish, or is still going.")
-			and page("interrupted", "error") == ("1 check stopped early", "Of 2 checks, 1 was not run.", "The run was stopped before every check ran.")
-			and page("error", "running") == ("2 checks were not run", "", "The run ended before every check ran.")
-			and page("ok", "finding").2 == "The run ended before every check ran."
+		page("running", "running") == ("2 targets have no result", "", "The run did not finish, or is still going.")
+			and page("interrupted", "error") == ("1 target needs attention", "Of 2 targets, 1 stopped early and 1 was not run.", "The run was stopped before every target ran.")
+			and page("error", "running") == ("2 targets were not run", "", "The run ended before every target ran.")
+			and page("ok", "finding").2 == "The run ended before every target ran."
 	}
 	expect {
 		page = |gone| {
@@ -294,8 +305,8 @@ SuiteView := [].{
 			data = [("report_file", [[("writer_gone", gone)]]), ("run_meta", [[("status", "running")]]), ("targets", rows)]
 			(SuiteView.headline(data, rows), SuiteView.run_state(data, rows), rows.map(|r| Outcome.target(data, r).sentence))
 		}
-		page("0") == ("1 check is running and 1 has not started", "The run is still going. New results appear here.", ["This check is running now.", "This check has not started yet."])
-			and page("1") == ("2 checks were not run", "The run ended before every check ran.", ["The run ended before this check did, so it has no result.", "The run ended before this check did, so it has no result."])
+		page("0") == ("1 target is running and 1 has not started", "The run is still going. New results appear here.", ["This target is running now.", "This target has not started yet."])
+			and page("1") == ("2 targets were not run", "The run ended before every target ran.", ["The run ended before this target did, so it has no result.", "The run ended before this target did, so it has no result."])
 	}
 
 	## A control that keeps its room while it has nothing to do.
@@ -371,8 +382,8 @@ SuiteView := [].{
 			|| Html.div_attrs(
 				[Engine.class("suite-times"), Engine.test_id("suite-times")],
 				[
-					Html.h3("Slowest checks", ""),
-					Html.p_s(found.map(|f| "The ${Fmt.plural(f.count, "check", "checks")} took ${CheckPage.duration(f.total)} together."), [Engine.class("check-note")]),
+					Html.h3("Slowest targets", ""),
+					Html.p_s(found.map(|f| "The ${Fmt.plural(f.count, "target", "targets")} took ${CheckPage.duration(f.total)} together."), [Engine.class("check-note")]),
 					Engine.element(
 						"ol",
 						[],
@@ -522,7 +533,7 @@ SuiteView := [].{
 				Html.h2_s(
 					inventory.map(
 						|rows| if rows.len() > 1 {
-							"Limits across all ${Fmt.grouped(rows.len())} checks"
+							"Limits across all ${Fmt.grouped(rows.len())} targets"
 						} else {
 							"What was not checked"
 						},
@@ -691,7 +702,7 @@ SuiteView := [].{
 					|| Html.p_s(
 						debug_off.map(
 							|off| if off {
-								"No Roc module names were captured because debug symbols were off. Rebuild with --debug to map checks to modules."
+								"No Roc module names were captured because debug symbols were off. Rebuild with --debug to map targets to modules."
 							} else {
 								"This run has no recorded module associations."
 							},
@@ -765,7 +776,7 @@ SuiteView := [].{
 								Html.span_s(column.field(|(_, label)| label), [Engine.class("suite-matrix-kind"), Engine.attr("aria-hidden", "true")]),
 								Engine.when(
 									matching.map(|rows| rows.is_empty()),
-									|| Engine.element("span", [Engine.class("muted")], [Engine.element("span", [Engine.attr("aria-hidden", "true")], [Engine.text("–")]), Engine.element("span", [Engine.class("visually-hidden")], [Engine.text("No check recorded")])]),
+									|| Engine.element("span", [Engine.class("muted")], [Engine.element("span", [Engine.attr("aria-hidden", "true")], [Engine.text("–")]), Engine.element("span", [Engine.class("visually-hidden")], [Engine.text("No target recorded")])]),
 									|| Engine.text(""),
 								),
 								Engine.each(
@@ -802,7 +813,7 @@ SuiteView := [].{
 								|labels| if labels.is_empty() {
 									""
 								} else {
-									"No check recorded: ${Str.join_with(labels, ", ")}"
+									"No target recorded: ${Str.join_with(labels, ", ")}"
 								},
 							),
 						),
@@ -831,18 +842,98 @@ SuiteView := [].{
 		SuiteView.groups.keep_if(|g| g.title == wanted).map(|g| g.id)
 	}
 
+	## What the words of a search ask for. `Numbered` is "#07" or "Target 7". A
+	## number by itself may also be part of a name. A word of the result filter
+	## finds what that choice does, and part of a word finds all that has it.
+	asked : Str -> [All, Numbered(Str), Results(List(Outcome.Group)), Words({ text : Str, id : Str })]
+	asked = |query| {
+		text = Str.join_with(SuiteView.fold_case(query).split_on(" ").drop_if(Str.is_empty), " ")
+		digits = |s| if !s.is_empty() and s.to_utf8().all(|b| b >= '0' and b <= '9') {
+			U64.from_str(s).map_ok(|n| n.to_str()) ?? ""
+		} else {
+			""
+		}
+		label = ["#", "target ", "target #"].fold(
+			"",
+			|found, prefix| if text.starts_with(prefix) and !digits(text.drop_prefix(prefix)).is_empty() {
+				digits(text.drop_prefix(prefix))
+			} else {
+				found
+			},
+		)
+		word = [SuiteView.attention].concat(SuiteView.groups.map(|g| g.title)).find_first(|title| SuiteView.fold_case(title) == text)
+		if text.is_empty() {
+			All
+		} else if !label.is_empty() {
+			Numbered(label)
+		} else match word {
+			Ok(title) => Results(SuiteView.members(title))
+			Err(_) => Words({ text, id: digits(text) })
+		}
+	}
+
+	expect SuiteView.asked("  #07 ") == Numbered("7") and SuiteView.asked("Target  12") == Numbered("12") and SuiteView.asked("target practice") == Words({ text: "target practice", id: "" })
+	expect SuiteView.asked("PASSED") == Results([Passed]) and SuiteView.asked("200") == Words({ text: "200", id: "200" })
+
+	## Every word that finds a row: its name, module, kind and result, and the
+	## choices of both filters that hold it.
+	words_of : Decode.Slice, Decode.Row -> List(Str)
+	words_of = |data, row| {
+		kind = Outcome.kind_of(data, row)
+		reading = Outcome.target(data, row)
+		[Decode.text(row, "name"), Decode.text(row, "module_hint"), Outcome.kind_name(kind), reading.badge]
+			.concat(SuiteView.filters.drop_first(1).keep_if(|(prefix, _)| kind.starts_with(prefix)).map(|(_, label)| label))
+			.concat(SuiteView.groups.keep_if(|g| g.id == reading.is).map(|g| g.title))
+			.concat(
+				if SuiteView.needs_attention.contains(reading.is) {
+					[SuiteView.attention]
+				} else {
+					[]
+				},
+			)
+	}
+
 	visible : Decode.Slice, List(Decode.Row), Str, Str, Str -> List(Decode.Row)
 	visible = |data, rows, kind, outcome, query| {
-		needle = SuiteView.fold_case(query.trim())
+		wanted = SuiteView.asked(query)
 		rows.keep_if(
 			|r|
 				(kind.is_empty() or Outcome.kind_of(data, r).starts_with(kind))
 					and (outcome == SuiteView.every_result or SuiteView.members(outcome).contains(SuiteView.group_of(data, r)))
-					and (needle.is_empty()
-						or SuiteView.fold_case(Decode.text(r, "name")).contains(needle)
-						or SuiteView.fold_case(Decode.text(r, "module_hint")).contains(needle)
-						or SuiteView.fold_case(Outcome.target(data, r).badge).contains(needle)),
+					and (
+						match wanted {
+							All => True
+							Numbered(id) => Decode.text(r, "target_id") == id
+							Results(ids) => ids.contains(SuiteView.group_of(data, r))
+							Words({ text, id }) => Decode.text(r, "target_id") == id or SuiteView.words_of(data, r).any(|word| SuiteView.fold_case(word).contains(text))
+						}
+					),
 		)
+	}
+
+	## A word of the result filter finds the same targets in the search, and a
+	## count beside a choice is what that choice shows with the other filters.
+	expect {
+		row = |id, kind, status, name| [("target_id", id), ("kind", kind), ("status", status), ("trust_level", "full"), ("name", name)]
+		rows = [
+			row("1", "solve", "verified", "half"),
+			row("2", "profile", "verified", "half"),
+			row("3", "model_explore", "passed_bounded", "count to 7"),
+			row("4", "model_explore", "inconclusive", "count"),
+			row("5", "fuzz", "finding", "half"),
+			row("6", "fuzz", "nothing_to_check", "lock"),
+			row("7", "fuzz", "error", "crash"),
+		]
+		data = [("targets", rows), ("notes", [[("target_id", "6"), ("code", "trace_target")]]), ("assurance", [[("target_id", "1"), ("claim_count", "1"), ("evidence_summary", "1/1 proved")]])]
+		ids = |found| found.map(|r| Decode.text(r, "target_id"))
+		by = |kind, outcome, query| ids(SuiteView.visible(data, rows, kind, outcome, query))
+		every = SuiteView.every_result
+		scope = SuiteView.visible(data, rows, "trace_replay", every, "")
+		SuiteView.choices(data, rows, every).drop_first(1).map(SuiteView.choice).all(|word| by("", every, word) == by("", word, ""))
+			and by("", every, "Passed") == ["1"] and by("", every, "Proved") == ["1"] and by("", every, "measured") == ["2"]
+			and by("", every, "7") == ["3", "7"] and by("", every, "#07") == ["7"] and by("", every, "Target 07") == ["7"]
+			and by("", every, "traces") == ["6"] and by("", "Inconclusive", "count") == ["4"]
+			and SuiteView.choices(data, scope, "Failed") == ["All results", "Failed (0)", "No recording to replay (1)"]
 	}
 
 	command_line : Signal(ctx, Str) -> Elem(ctx)
@@ -882,12 +973,12 @@ SuiteView := [].{
 	way_back = |data, rows, s| if SuiteView.is_filtered(s) and !rows.is_empty() {
 		"Back to ${Fmt.plural(SuiteView.shown_rows(data, rows, s).len(), "match", "matches")}"
 	} else {
-		"All checks"
+		"All targets"
 	}
 
 	expect {
 		rows = ["count to six", "count four", "sort"].map_with_index(|name, i| [("target_id", i.to_str()), ("kind", "fuzz"), ("name", name)])
-		["count", "sort", ""].map(|query| SuiteView.way_back([], rows, { ..SuiteView.initial, query })) == ["Back to 2 matches", "Back to 1 match", "All checks"]
+		["count", "sort", ""].map(|query| SuiteView.way_back([], rows, { ..SuiteView.initial, query })) == ["Back to 2 matches", "Back to 1 match", "All targets"]
 	}
 
 	without_filters : SuiteView.Panel -> SuiteView.Panel
@@ -950,7 +1041,7 @@ SuiteView := [].{
 	rows_of = |data, part, token, ahead| Html.div(
 		"",
 		[
-			Engine.when(part.map(|p| !p.said.is_empty()), || Engine.element("p", [Engine.class("suite-shared"), Engine.test_id("suite-shared")], [CheckPage.rich(part.map(|p| "The next ${Fmt.plural(p.rows.len(), "check", "checks")}: ${Outcome.lower_first(p.said)}"))]), || Engine.text("")),
+			Engine.when(part.map(|p| !p.said.is_empty()), || Engine.element("p", [Engine.class("suite-shared"), Engine.test_id("suite-shared")], [CheckPage.rich(part.map(|p| "The next ${Fmt.plural(p.rows.len(), "target", "targets")}: ${Outcome.lower_first(p.said)}"))]), || Engine.text("")),
 			Engine.each(part.map(|p| Engine.Rows.distinct(p.rows, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift_row(), r.item(), token.lift_row(), ahead, part.lift_row().map(|p| p.said))),
 		],
 	)
@@ -991,7 +1082,7 @@ SuiteView := [].{
 					"nav",
 					[Engine.class("tabs suite-lens-tabs"), Engine.attr("aria-label", "Report views")],
 					[
-						SuiteView.overview_tab_link(Suite, "checks", active_tab, token, "Checks", go),
+						SuiteView.overview_tab_link(Suite, "checks", active_tab, token, "Targets", go),
 						SuiteView.overview_tab_link(Modules, "coverage", active_tab, token, "By module", go),
 						SuiteView.overview_tab_link(Sql, "sql", active_tab, token, "Query with SQL", go),
 					],
@@ -1068,7 +1159,7 @@ SuiteView := [].{
 											Html.select(
 												Engine.const("Filter by result"),
 												state.map(|s| s.outcome),
-												{ data, inventory, state }.Engine.Signal.map(|v| Engine.Rows.distinct(SuiteView.choices(v.data, v.inventory, v.state.outcome), SuiteView.choice)),
+												{ data, inventory, state }.Engine.Signal.map(|v| Engine.Rows.distinct(SuiteView.choices(v.data, SuiteView.visible(v.data, v.inventory, v.state.filter, SuiteView.every_result, v.state.query), v.state.outcome), SuiteView.choice)),
 												{ key: SuiteView.choice, label: |v| v },
 												[Engine.test_id("suite-outcome")],
 												panel.set_value(
@@ -1079,7 +1170,7 @@ SuiteView := [].{
 												),
 											),
 											Html.text_input(
-												Engine.const("Search checks by name, module or result"),
+												Engine.const("Search targets by name, module or result"),
 												"search",
 												state.map(|s| s.query),
 												[
@@ -1090,7 +1181,7 @@ SuiteView := [].{
 												panel.set_value(|s, query| { ..s, query }),
 											),
 											Html.span_s(
-												shown.map2(inventory, |rows, all| "${rows.len().to_str()} of ${Fmt.plural(all.len(), "check", "checks")} shown"),
+												shown.map2(inventory, |rows, all| "${rows.len().to_str()} of ${Fmt.plural(all.len(), "target", "targets")} shown"),
 												[
 													Engine.class("suite-match-count"),
 													Engine.test_id("suite-match-count"),
@@ -1115,7 +1206,7 @@ SuiteView := [].{
 								),
 								Engine.when(
 									shown.map2(inventory, |rows, all| rows.is_empty() and !all.is_empty()),
-									|| Html.div("toolbar", [Html.p("No checks match these filters.", "muted"), SuiteView.reset(panel)]),
+									|| Html.div("toolbar", [Html.p("No targets match these filters.", "muted"), SuiteView.reset(panel)]),
 									|| Engine.text(""),
 								),
 								Engine.when(
@@ -1147,7 +1238,7 @@ SuiteView := [].{
 																"suite-group-head",
 																[
 																	Engine.element("h2", [], [Engine.text_s(rows.map(|rs| "${g.title} (${rs.len().to_str()})"))]),
-																	Engine.element("span", [Engine.class("suite-kind")], [Engine.text("Check time")]),
+																	Engine.element("span", [Engine.class("suite-kind")], [Engine.text("Target time")]),
 																],
 															),
 															SuiteView.rows_of(data, data.map2(rows, |d, rs| SuiteView.split_shared(d, rs).apart), token, ahead),

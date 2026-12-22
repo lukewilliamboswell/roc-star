@@ -52,7 +52,7 @@ SqlView := [].{
 		[
 			{ label: "Suite overview", sql: SqlView.overview, note: "" },
 			{ label: "Evidence summary", sql: "SELECT target_id, name, status, trust_level, evidence_summary\nFROM v_assurance_summary ORDER BY seq_order", note: "" },
-			{ label: "Checks needing attention", sql: "SELECT q.target_id, ${SqlView.spoken_kind("q")},\n  q.target_name, q.status, ${reason}, q.repair_class, q.failure_mode\nFROM v_repair_queue AS q\nWHERE q.status IN ('finding', 'error', 'inconclusive')\nORDER BY q.priority, q.seq_order", note: "" },
+			{ label: "Targets needing attention", sql: "SELECT q.target_id, ${SqlView.spoken_kind("q")},\n  q.target_name, q.status, ${reason}, q.repair_class, q.failure_mode\nFROM v_repair_queue AS q\nWHERE q.status IN ('finding', 'error', 'inconclusive')\nORDER BY q.priority, q.seq_order", note: "" },
 			{ label: "Mutation scores", sql: "SELECT target_id, target_name, baseline_ok, total_mutants, killed_mutants, survived_mutants, mutation_score_pct\nFROM v_spec_mutation_score ORDER BY mutation_score_pct, target_id", note: "" },
 			runs_by_case,
 			{ label: "Bench case summary", sql: "SELECT target_id, case_id, label, x_value, runs, metric, median, iqr, ci_low, ci_high\nFROM v_bench_case_summary ORDER BY case_id, metric", note: "" },

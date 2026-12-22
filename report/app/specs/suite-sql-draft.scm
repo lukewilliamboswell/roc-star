@@ -20,7 +20,7 @@
     (click (test-id "suite-sql-restore"))
     (expect-value (test-id "suite-sql-text") "SELECT 42 AS unsaved_draft")
     (expect-visible (text "Edits haven’t run yet. The output below belongs to the last query."))
-    (click (text "Checks"))
+    (click (text "Targets"))
     (click (text "Query with SQL"))
     (expect-pending-effects 0)
     (expect-text (test-id "suite-sql-name") "Last result · Run times by case")

@@ -143,7 +143,7 @@ FuzzView := [].{
 	example_outcome : Decode.Row -> Outcome.Words
 	example_outcome = |e| match Decode.text(e, "outcome") {
 		"passed" => { text: "Passed", tone: Good }
-		"rejected" => { text: "Not used by the check", tone: Neutral }
+		"rejected" => { text: "Not used by the target", tone: Neutral }
 		"failed" => { text: "Failed", tone: Bad }
 		"trace_violation" => { text: "Broke a trace rule", tone: Bad }
 		"undecided" => { text: "Not decided", tone: Caution }
@@ -185,7 +185,7 @@ FuzzView := [].{
 			} else {
 				[("Random inputs tried", Fmt.grouped(attempted)), ("Kept", Fmt.grouped(Decode.uint(a, "fuzz_accepted")))]
 			},
-			some("property_rejected", "Rejected by the check"),
+			some("property_rejected", "Rejected by the target"),
 			some("decode_rejected", "Did not decode"),
 			if attempted == 0 and (!Decode.rows(data, "findings").is_empty() or Decode.uint(a, "fuzz_examples_total") == 0) {
 				# The page names the example that failed, or says that there is none.
@@ -451,7 +451,7 @@ FuzzView := [].{
 				"unplayed" => { text: "Not evaluated", tone: Caution }
 				"none" => { text: "Not checked", tone: Caution }
 				"going" => { text: "Not reached yet", tone: Neutral }
-				"stopped" => { text: "Not reached before the check stopped", tone: Caution }
+				"stopped" => { text: "Not reached before the target stopped", tone: Caution }
 				_ => { text: "Not reached", tone: Caution }
 			}
 			_ => { text: "Not recorded", tone: Neutral }
@@ -493,7 +493,7 @@ FuzzView := [].{
 		one = [[("outcome", "passed")]]
 		said(page("nothing_to_check", "", [])) == [("Not evaluated", "—")]
 			and said(page("error", "interrupted", [])) == [("Not checked", "—")]
-			and said(page("error", "deadline", one)) == [("Not reached before the check stopped", "0")]
+			and said(page("error", "deadline", one)) == [("Not reached before the target stopped", "0")]
 			and said(page("verified", "", one)) == [("Not reached", "0")]
 	}
 
@@ -592,7 +592,7 @@ FuzzView := [].{
 					|| Engine.text(""),
 				),
 				Engine.when(pin.map(|id| !id.is_empty()), || FuzzView.saved(data, token, pin, "goal", Engine.const(""), shell), || Engine.text("")),
-				Chart.view("fuzz-throughput", "Share of inputs the check kept", ticks.map(DrawFuzz.rejections), |_| []),
+				Chart.view("fuzz-throughput", "Share of inputs the target kept", ticks.map(DrawFuzz.rejections), |_| []),
 			],
 		)
 	}

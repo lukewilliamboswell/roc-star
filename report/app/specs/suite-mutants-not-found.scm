@@ -3,5 +3,5 @@
   (steps
     (stub-http "gone" :url "/api/mutants/99" :status 404 :body "{}")
     (run-effect 1)
-    (expect-visible (text "This report has no such check. It may be from another recording."))
+    (expect-visible (text "This report has no such target. It may be from another recording."))
   ))

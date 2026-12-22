@@ -135,7 +135,7 @@ DrawFuzz := [].{
 					marks: stack.out,
 					hit: {
 						id: "",
-						label: "${DrawFuzz.seconds(start)} to ${DrawFuzz.seconds(elapsed)} · ${Fmt.plural(attempts, "input", "inputs")} · ${fraction(acc)}% kept · ${fraction(prop)}% rejected by the check · ${fraction(dec)}% did not decode",
+						label: "${DrawFuzz.seconds(start)} to ${DrawFuzz.seconds(elapsed)} · ${Fmt.plural(attempts, "input", "inputs")} · ${fraction(acc)}% kept · ${fraction(prop)}% rejected by the target · ${fraction(dec)}% did not decode",
 						x: (x0 + x1) / 2,
 						y: 50,
 						reach: Within({ x0, x1, y0: 0, y1: 100 }),
@@ -154,7 +154,7 @@ DrawFuzz := [].{
 			hits: segments.map(|s| s.hit),
 			keys: [
 				("accepted", { label: "Kept", symbol: Fill, color: "var(--ok)" }),
-				("property_rejected", { label: "Rejected by the check", symbol: Fill, color: "var(--warnc)" }),
+				("property_rejected", { label: "Rejected by the target", symbol: Fill, color: "var(--warnc)" }),
 				("decode_rejected", { label: "Did not decode", symbol: Fill, color: "var(--bad)" }),
 			].keep_if(|(key, _)| Decode.uint(final, key) > 0).map(|(_, k)| k).concat(
 				if DrawFuzz.has_unclassified(ticks) {

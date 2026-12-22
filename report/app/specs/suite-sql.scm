@@ -4,7 +4,7 @@
     (stub-http "suite" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"status\":\"completed\"}],\"targets\":[{\"target_id\":1,\"name\":\"Parser\",\"kind\":\"fuzz\",\"status\":\"verified\",\"trust_level\":\"full\"}]}")
     (run-effect 1)
     (expect-visible (text "Evidence summary"))
-    (expect-visible (text "Checks needing attention"))
+    (expect-visible (text "Targets needing attention"))
     (expect-visible (text "Mutation scores"))
     (stub-http "sql query" :url "/api/sql" :status 200 :body "{\"columns\":[\"limit\"],\"rows\":[[\"18446744073709551615\"]],\"elapsed_ms\":1,\"truncated\":false}")
     (click (test-id "suite-sql-run"))
