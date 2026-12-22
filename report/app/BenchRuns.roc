@@ -422,6 +422,10 @@ BenchRuns := [].{
 		(0.U64).until(bins).map(|i| { lo: lo + i.to_f64() * width, hi: lo + (i + 1).to_f64() * width, count: counts.get(i) ?? 0 }).collect()
 	}
 
+	## Every power of ten from one run up, so a bar of one run can be read.
+	tens : F64 -> List((F64, Str))
+	tens = |most| [1.U64, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000].keep_if(|n| n.to_f64() <= most).map(|n| (n.to_f64(), Fmt.grouped(n)))
+
 	distribution : BenchRuns.Binned, Decode.Row -> Chart.Layout
 	distribution = |shown, timing| {
 		bins = shown.bins
@@ -468,7 +472,7 @@ BenchRuns := [].{
 			}.",
 			height: 190,
 			x: { ..ChartFrame.axis("Wall time", "ns", bins.map(|b| b.lo).concat(bins.map(|b| b.hi)).concat(middle)), log: shown.log },
-			y: { ..ChartFrame.axis("Runs", "", [up(1.05), under]), whole: True, log: tall, pad: False },
+			y: { ..ChartFrame.axis("Runs", "", [up(1.05), under]), whole: True, log: tall, pad: False, ticks: if (tall) At(BenchRuns.tens(room)) else Auto },
 			marks: filled.map(|b| Span({ x0: b.lo, x1: b.hi, y0: base, y1: b.count.to_f64() }, "var(--c0)", 0.7)).concat(quartiles).concat(interval).concat(middle.map(|m| RuleX(m, "Median", "var(--ink)"))),
 			hits: filled.map(
 				|b| {
@@ -526,7 +530,7 @@ expect {
 	})
 	all.hits.map(|h| h.label) == ["10 ns to 20 ns · 3,990 runs", "20 ns to 640 ns · 9 runs", "640 ns to 1.3 µs · 1 run"]
 		and all.x.log and all.y.log and smallest(all).all(|h| h >= 2)
-		and laid.svg.contains("Runs (log scale)")
+		and laid.svg.contains("Runs (log scale)") and [">1<", ">10<", ">100<", ">1,000<"].all(|n| laid.svg.contains(n))
 		and zoomed.hits.map(|h| h.label) == ["12 ns to 14 ns · 3,000 runs", "14 ns to 16 ns · 800 runs"]
 		and !zoomed.x.log and !zoomed.y.log
 		and BenchRuns.histogram_scope(whole, timing) == "All 4,000 runs by wall time"
