@@ -127,7 +127,7 @@ pub fn flag(buffer: []u8, b: Budget) []const u8 {
 /// The line the supervisor classifies as a `performance_budget` finding.
 pub fn describe(buffer: []u8, v: Violation) []const u8 {
     var flag_buffer: [96]u8 = undefined;
-    const runs: []const u8 = if (v.runs > 1) ", minimum of 5 runs" else "";
+    const runs: []const u8 = if (v.runs > 1) std.fmt.comptimePrint(", minimum of {d} runs", .{confirm_runs}) else "";
     if (v.budget.per_byte) {
         return std.fmt.bufPrint(buffer, "[roc-star budget exceeded] {s} per byte: measured {d:.1} ({d} over {d} bytes{s}{s}), budget {d} ({s}, {s})\n", .{
             metrics.metricFlag(v.budget.metric),                                                           v.measured,

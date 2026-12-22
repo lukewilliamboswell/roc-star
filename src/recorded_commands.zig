@@ -65,7 +65,7 @@ pub fn rows(arena: Allocator, database: db.Database, target_id: i64, context: Co
     defer found.finalize();
     try found.bindInt(1, target_id);
     if (try found.step() != .row) return &.{};
-    const target: Target = .{ .context = context, .name = try arena.dupe(u8, found.column(0).text), .recorded_runs = try exists(database, "SELECT 1 FROM notes WHERE target_id=?1 AND code='trace_target'", target_id) };
+    const target: Target = .{ .context = context, .name = try arena.dupe(u8, found.column(0).text), .recorded_runs = try isTrace(database, target_id) };
     const kind = try arena.dupe(u8, found.column(1).text);
 
     if (std.mem.eql(u8, kind, "fuzz")) {
@@ -468,6 +468,11 @@ fn freeOutput(arena: Allocator, io: std.Io, name: []const u8) ![]const u8 {
         _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| if (err == error.FileNotFound) return path else return err;
     }
     return refuse(arena, "too many results for this input in .roc-star/minimized; name an output file", .{});
+}
+
+/// Whether the target's input is a recording of a run (`Model.trace_target`).
+pub fn isTrace(database: db.Database, target_id: i64) !bool {
+    return exists(database, "SELECT 1 FROM notes WHERE target_id=?1 AND code='trace_target'", target_id);
 }
 
 fn exists(database: db.Database, sql: [:0]const u8, id: i64) !bool {

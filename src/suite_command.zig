@@ -110,7 +110,7 @@ const Options = struct {
     }
 };
 
-const Status = enum {
+pub const Status = enum {
     verified,
     passed_bounded,
     improved,
@@ -120,7 +120,7 @@ const Status = enum {
     /// Its worker had no recorded input to check. Nothing is known about it.
     nothing_to_check,
 
-    fn exitCode(status: Status) u8 {
+    pub fn exitCode(status: Status) u8 {
         return switch (status) {
             .verified, .passed_bounded, .improved => 0,
             .inconclusive, .finding => 1,
@@ -563,7 +563,7 @@ fn verdictExit(verdict: u8) ?u8 {
 
 /// What ended a member from outside, before it was judged. Such an end says
 /// nothing about the user's program. `targets.stopped_by` keeps it.
-const StopCause = enum { interrupted, deadline, signal, host };
+pub const StopCause = enum { interrupted, deadline, signal, host };
 
 const Result = struct {
     status: Status,
@@ -1303,7 +1303,7 @@ const MutantRow = struct {
     error_message: ?[]const u8 = null,
 };
 
-const MutationOutcome = enum { Killed, KilledByCrash, Survived, BoundedMiss, TimedOut, InvalidReduction, Inconclusive, NotTried, Error };
+pub const MutationOutcome = enum { Killed, KilledByCrash, Survived, BoundedMiss, TimedOut, InvalidReduction, Inconclusive, NotTried, Error };
 
 // A breadcrumb shows how far a worker got. Only a Roc failure diagnostic
 // and the matching exit status establish that the worker crashed in Roc.
@@ -3624,6 +3624,11 @@ fn hadNothing(status: []const u8) bool {
     return std.mem.eql(u8, status, @tagName(Status.nothing_to_check));
 }
 
+/// How to call a recording in which no target had anything to check.
+fn emptyOf(nothing: usize, unrecorded: usize) verdicts.Empty {
+    return if (nothing == unrecorded) .recordings else .targets;
+}
+
 fn renderModelStep(doc: *agent.Doc, step: ModelTraceStepRow) void {
     const ev = step.event_name orelse "<init>";
     doc.p("    [{d}] {s} ({s}) -> state={s}", .{
@@ -3931,6 +3936,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     var n_inconclusive: usize = 0;
     var n_error: usize = 0;
     var n_nothing: usize = 0;
+    var n_unrecorded: usize = 0;
     var exit_code: u8 = 0;
 
     var has_degraded = false;
@@ -3959,7 +3965,10 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         exit_code = @max(exit_code, if (t.stopped_by == null) targetExitCode(t.status) else 2);
         if (standing(t.status, t.stopped_by) == .not_run) {
             try not_run.append(a, t);
-            if (hadNothing(t.status) and t.stopped_by == null) n_nothing += 1;
+            if (hadNothing(t.status) and t.stopped_by == null) {
+                n_nothing += 1;
+                if (try recorded_commands.isTrace(database, t.target_id)) n_unrecorded += 1;
+            }
             continue;
         }
         if (std.mem.eql(u8, t.status, "verified")) n_verified += 1 else if (std.mem.eql(u8, t.status, "passed_bounded")) n_bounded += 1 else if (std.mem.eql(u8, t.status, "improved")) n_improved += 1 else if (std.mem.eql(u8, t.status, "finding")) n_finding += 1 else if (std.mem.eql(u8, t.status, "inconclusive")) n_inconclusive += 1 else if (std.mem.eql(u8, t.status, "error")) n_error += 1;
@@ -4082,7 +4091,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     const subject = opts.target orelse std.fs.path.basename(db_path);
     doc.p("# roc-star {s}: {s}\n", .{ opts.command, subject });
     doc.p("verdict: {s} (exit {d}): {d} target(s) ({d} verified, {d} bounded, {d} improved, {d} finding, {d} inconclusive, {d} error, {d} not run)\n", .{
-        if (nothing) "NIL targets to check" else meta.status,
+        if (nothing) emptyOf(n_nothing, n_unrecorded).text() else meta.status,
         exit_code,
         targets_list.items.len,
         n_verified,
@@ -4224,9 +4233,13 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         any_limit = true;
         doc.p("- {s}: {d} target(s) were not checked, and nothing is known about them\n", .{ unfinishedBecause(meta.status, writer_gone), not_run.items.len - n_nothing });
     }
-    if (n_nothing > 0) {
+    if (n_nothing > n_unrecorded) {
         any_limit = true;
-        doc.p("- {d} target(s) had nothing to check, and nothing is known about them\n", .{n_nothing});
+        doc.p("- {d} target(s) had nothing to check, and nothing is known about them\n", .{n_nothing - n_unrecorded});
+    }
+    if (n_unrecorded > 0) {
+        any_limit = true;
+        doc.p("- {d} target(s) had no recording to replay, and nothing is known about them\n", .{n_unrecorded});
     }
     for (global_notes.items) |gn| {
         if (!std.mem.eql(u8, gn.severity, "info") or std.mem.eql(u8, gn.code, "macos_pmu_kernel_scope") or std.mem.eql(u8, gn.code, "no_pmu")) {
@@ -4378,6 +4391,8 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
     const stmt = try database.prepare(sql);
     defer stmt.finalize();
     var checked = false;
+    var n_nothing: usize = 0;
+    var n_unrecorded: usize = 0;
     while (try stmt.step() == .row) {
         const name = (try colStr(a, stmt, 0)) orelse "";
         const kind = (try colStr(a, stmt, 1)) orelse "";
@@ -4385,7 +4400,10 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
         const trust = (try colStr(a, stmt, 3)) orelse "full";
         const evidence = (try colStr(a, stmt, 4)) orelse status;
         const stopped_by = try stoppedBy(a, database, caps, stmt.column(5).integer, status, evidence);
-        if (!hadNothing(status)) checked = true;
+        if (hadNothing(status)) {
+            n_nothing += 1;
+            if (try recorded_commands.isTrace(database, stmt.column(5).integer)) n_unrecorded += 1;
+        } else checked = true;
         if (standing(status, stopped_by) == .not_run) {
             try out.print(a, "  [not run] {s} {s}: {s}\n", .{ kind, name, notRunReason(status, stopped_by, null, try failureReason(a, database, stmt.column(5).integer)) });
             continue;
@@ -4401,7 +4419,7 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
         if (try notJudged(a, database, stmt.column(5).integer) orelse try limitNotJudged(a, database, stmt.column(5).integer)) |message| try out.print(a, "    {s}\n", .{message});
     }
     if (try growthLimits(a, database)) |line| try out.print(a, "{s}\n", .{line});
-    if (!checked and out.items.len > 0) return std.fmt.allocPrint(a, "NIL targets to check\n{s}", .{out.items});
+    if (!checked and out.items.len > 0) return std.fmt.allocPrint(a, "{s}\n{s}", .{ emptyOf(n_nothing, n_unrecorded).text(), out.items });
     return out.items;
 }
 
@@ -4526,6 +4544,36 @@ test "only a judged target passes, in every report and exit code" {
     try std.testing.expectEqual(0, views.column(3).integer);
 }
 
+test "a run without a recording to replay says so, and any other empty run has NIL targets" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testSuiteDbPath(dir, "empty.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec("UPDATE run_meta SET status='completed' WHERE id=1; " ++
+        "INSERT INTO targets(target_id,seq_order,name,kind,status,summary_line) VALUES (1,1,'orders','fuzz','nothing_to_check','it declares no recording'); " ++
+        "INSERT INTO notes(target_id,severity,code,message) VALUES (1,'info','trace_target','')");
+    const recording_words = "No recording to replay";
+    const nil_words = "NIL targets to check";
+    for (0..3) |step| {
+        // Beside another target without an input, and beside one that passed.
+        if (step == 1) try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status,summary_line) VALUES (2,2,'stack','fuzz','nothing_to_check','it declares no example')");
+        if (step == 2) try database.exec("UPDATE targets SET status='verified' WHERE target_id=2");
+        const report = try renderSuiteReport(a, database, path, "app", .{});
+        for ([_][]const u8{ try renderInteractiveFooter(a, database), report }) |said| {
+            try std.testing.expectEqual(step == 0, std.mem.indexOf(u8, said, recording_words) != null);
+            try std.testing.expectEqual(step == 1, std.mem.indexOf(u8, said, nil_words) != null);
+            try std.testing.expect(std.mem.indexOf(u8, said, "it declares no recording") != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, report, "- 1 target(s) had no recording to replay") != null);
+        try std.testing.expectEqual(step == 1, std.mem.indexOf(u8, report, "- 1 target(s) had nothing to check") != null);
+    }
+}
+
 test "a worker that Ctrl-C or another program ended is not a finding" {
     // The console of Windows can end a worker before the suite has heard of it.
     try std.testing.expect(endedByInterrupt(true, windows_interrupt, false));
@@ -4583,6 +4631,31 @@ test "an interrupted suite records what it did not finish" {
     _ = try query.step();
     try std.testing.expectEqualStrings("interrupted", query.column(0).text);
     try std.testing.expectEqual(0, query.column(1).integer);
+}
+
+test "a passing worker that could not be recorded was stopped by the host" {
+    const fixture = std.mem.span(std.c.getenv("ROC_STAR_SUITE_WORKER_FIXTURE") orelse return error.SkipZigTest);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const scratch = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const path = try testSuiteDbPath(dir, "full.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    // As a disk that is full when the claim arrives.
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'pass','solve','pending');" ++
+        "CREATE TRIGGER full BEFORE INSERT ON solve_claims BEGIN SELECT RAISE(FAIL,'disk is full'); END");
+    const host: Host = .{ .count = probeHostCount, .name = probeHostName, .kind = probeHostKind, .instrumented = false };
+    try std.testing.expectEqual(Status.@"error", try superviseMember(a, fixture, scratch, .{ .id = 1, .name = "pass", .kind = .solve }, &database, .{}, profile.nowNs(), host));
+    var query = try database.prepare("SELECT coalesce(stopped_by,''),coalesce(summary_line,''),(SELECT count(*) FROM v_repair_queue WHERE repair_class='code_defect') FROM targets");
+    defer query.finalize();
+    _ = try query.step();
+    try std.testing.expectEqualStrings("host", query.column(0).text);
+    try std.testing.expect(std.mem.startsWith(u8, query.column(1).text, "Could not record solve_claims"));
+    try std.testing.expectEqual(0, query.column(2).integer);
 }
 
 test "a failed target says why, and one that did not run never blames its rows" {
@@ -4825,29 +4898,29 @@ test "a supervised worker's stream is recorded in order and its member graded by
     var database = try db.Database.create(path);
     defer database.close();
 
-    const Case = struct { name: []const u8, status: Status, reason: Reason, timeout: ?u64 = null };
+    const Case = struct { name: []const u8, status: Status, reason: Reason, timeout: ?u64 = null, stopped_by: ?StopCause = null };
     const cases = [_]Case{
         .{ .name = "pass", .status = .verified, .reason = .verdict },
         .{ .name = "finding", .status = .finding, .reason = .verdict },
         // A worker that contradicts its verdict, repeats it or sends none broke
         // its protocol: the member is an error, never a pass or a finding.
         .{ .name = "passing-verdict-then-exit-3", .status = .@"error", .reason = .verdict_exit_mismatch },
-        .{ .name = "two-verdicts", .status = .@"error", .reason = .record_error },
+        .{ .name = "two-verdicts", .status = .@"error", .reason = .record_error, .stopped_by = .host },
         .{ .name = "no-verdict-exit-0", .status = .@"error", .reason = .no_verdict },
         .{ .name = "finding-verdict-then-exit-0", .status = .@"error", .reason = .verdict_exit_mismatch },
         // It named no failure, so another program may have ended it.
-        .{ .name = "no-verdict-exit-1", .status = .@"error", .reason = .exit_code },
+        .{ .name = "no-verdict-exit-1", .status = .@"error", .reason = .exit_code, .stopped_by = .signal },
         .{ .name = "truncated", .status = .@"error", .reason = .truncated_frame },
-        .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error },
-        .{ .name = "too-large", .status = .@"error", .reason = .host_error },
-        .{ .name = "unknown-claim", .status = .@"error", .reason = .record_error },
-        .{ .name = "missing-witness", .status = .@"error", .reason = .record_error },
-        .{ .name = "unsent-goal-witness", .status = .@"error", .reason = .record_error },
+        .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error, .stopped_by = .host },
+        .{ .name = "too-large", .status = .@"error", .reason = .host_error, .stopped_by = .host },
+        .{ .name = "unknown-claim", .status = .@"error", .reason = .record_error, .stopped_by = .host },
+        .{ .name = "missing-witness", .status = .@"error", .reason = .record_error, .stopped_by = .host },
+        .{ .name = "unsent-goal-witness", .status = .@"error", .reason = .record_error, .stopped_by = .host },
         .{ .name = "witness-then-example", .status = .verified, .reason = .verdict },
-        .{ .name = "bad-json", .status = .@"error", .reason = .record_error },
+        .{ .name = "bad-json", .status = .@"error", .reason = .record_error, .stopped_by = .host },
         .{ .name = "crash", .status = .@"error", .reason = .signaled },
-        .{ .name = "hang", .status = .@"error", .reason = .deadline, .timeout = 600 },
-        .{ .name = "flood", .status = .@"error", .reason = .deadline, .timeout = 600 },
+        .{ .name = "hang", .status = .@"error", .reason = .deadline, .timeout = 600, .stopped_by = .deadline },
+        .{ .name = "flood", .status = .@"error", .reason = .deadline, .timeout = 600, .stopped_by = .deadline },
     };
     const host: Host = .{ .count = probeHostCount, .name = probeHostName, .kind = probeHostKind, .instrumented = false };
     recording.start(database, .frames, .{ .app = "suite_worker_fixture" });
@@ -4866,7 +4939,7 @@ test "a supervised worker's stream is recorded in order and its member graded by
 
     // Every member's grade is on its `member` record, with the reason for it.
     var graded = try database.prepare(
-        \\SELECT t.name, e.payload ->> 'status', e.payload ->> 'reason', t.status
+        \\SELECT t.name, e.payload ->> 'status', e.payload ->> 'reason', t.status, t.stopped_by
         \\FROM targets t JOIN trace b ON b.target_id = t.target_id AND b.name = 'member' AND b.phase = 'begin'
         \\JOIN trace e ON e.span = b.seq AND e.phase = 'end' ORDER BY t.target_id
     );
@@ -4877,6 +4950,9 @@ test "a supervised worker's stream is recorded in order and its member graded by
         try std.testing.expectEqualStrings(@tagName(case.status), graded.column(1).text);
         try std.testing.expectEqualStrings(@tagName(case.reason), graded.column(2).text);
         try std.testing.expectEqualStrings(@tagName(case.status), graded.column(3).text);
+        // What the host could not record or read is never blamed on the program.
+        const cause = graded.column(4);
+        try std.testing.expectEqualStrings(if (case.stopped_by) |by| @tagName(by) else "", if (cause == .text) cause.text else "");
     }
     try std.testing.expectEqual(.done, try graded.step());
 

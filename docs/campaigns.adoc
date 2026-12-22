@@ -244,7 +244,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET show INPUT` |Display the decoded human-readable representative of a saved input.
 |`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace. `INPUT` can be xref:#run-a-command-on-a-recorded-input[an input in a suite recording], also for `show`, `retain` and `minimize`.
 |`TARGET validate SOURCE... [--format=MODE] [--query-file=FILE.sql]` |Check recordings from SQLite databases or Quint ADR-015 `.itf.json` trace files against a trace target; see xref:traces.adoc#check-recorded-runs[Check recorded runs against a model]. A trace target refuses `run`, `explore`, `minimize`, `reduce-corpus` and raw libFuzzer mode with exit status 2.
-|`TARGET check --certify --health=PATH` |(Standalone `Model` explore or `Solve` target.) Run `check` or `run` with optional `--certify` (`ROC_STAR_SOLVE_CERTIFY=1`) and `--health=PATH` (`ROC_STAR_HEALTH_PATH`).
+|`TARGET check --certify` |(Standalone `Model` explore or `Solve` target.) Run `check` or `run` with optional `--certify` (`ROC_STAR_SOLVE_CERTIFY=1`).
 |`TARGET measure INPUT` |Print one input's named allocation observations as JSON.
 |`TARGET retain INPUT --name NAME --output DIR` |Copy original witness bytes into `DIR` and print a `Fuzz.saved` source declaration.
 |`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing failure or cost witness within the campaign budget.
@@ -288,6 +288,8 @@ and what would give each something to check:
 NIL targets to check
   stack: it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`
 ----
+
+For a trace target alone the first line is `No recording to replay`.
 
 The exit status is `0`, because nothing failed, but it is not a pass. In
 `report.json` the `outcome` is `nothing_to_check`, so a script can tell the two

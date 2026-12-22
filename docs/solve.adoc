@@ -437,12 +437,11 @@ for certification status, premise checks, and SQLite views):
 
 A standalone `Solve.prove_target` (or `Model` explore target) executable also
 accepts `check` or `run` with optional `--certify` (equivalent to
-`ROC_STAR_SOLVE_CERTIFY=1`) and `--health=PATH` (equivalent to
-`ROC_STAR_HEALTH_PATH`):
+`ROC_STAR_SOLVE_CERTIFY=1`):
 
 [source,sh]
 ----
-./midpoint check --certify --health=/tmp/midpoint.health
+./midpoint check --certify
 ----
 
 To export any claim as a standalone dual-rail `QF_BV` SMT-LIB2 script (for
