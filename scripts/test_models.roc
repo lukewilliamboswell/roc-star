@@ -29,6 +29,8 @@ main! = |_args| {
 idle_models! = |temporary| {
 	binary = build!(temporary, "tests/targets/fixtures/idleModels.roc", "idle-models")?
 	no_step = "No step was taken, so no rule was tested"
+	dead_guard = "An action can never happen: no state that the rules allow satisfies its guard"
+	unchecked = "Not checked: whether a run from `init` ever takes action 1 (Wrap)."
 	for (name, code, stdout, also) in [
 		("tested", 0, "tested: passed\n", ""),
 		("no-step", 1, "no-step: inconclusive\n  ${no_step}\n", ""),
@@ -39,10 +41,28 @@ idle_models! = |temporary| {
 		("bmc-tested", 0, "bmc-tested: passed\n", "did not cover every state"),
 		("bmc-stops-early", 0, "bmc-stops-early: passed\n", "did not cover every state"),
 		("bmc-no-step", 1, "bmc-no-step: inconclusive\n  ${no_step}\n", ""),
-		("bmc-dead-guard", 1, "bmc-dead-guard: failed\n  An action can never happen: no state that the rules allow satisfies its guard\n", ""),
+		("bmc-dead-guard", 1, "bmc-dead-guard: failed\n  ${dead_guard}\n", ""),
+		("proof-tested", 0, "proof-tested: passed\n", ""),
+		("proof-no-action", 1, "proof-no-action: inconclusive\n  ${no_step}\n", ""),
+		("proof-no-step", 1, "proof-no-step: inconclusive\n  ${no_step}\n", ""),
+		("proof-unreached-guard", 0, "proof-unreached-guard: passed\n", unchecked),
+		("proof-dead-guard", 1, "proof-dead-guard: failed\n  ${dead_guard}\n", ""),
+		("k-proof-tested", 0, "k-proof-tested: passed\n", ""),
+		("k-proof-no-action", 1, "k-proof-no-action: inconclusive\n  ${no_step}\n", ""),
+		("k-proof-no-step", 1, "k-proof-no-step: inconclusive\n  ${no_step}\n", ""),
+		("k-proof-unreached-guard", 0, "k-proof-unreached-guard: passed\n", unchecked),
+		("k-proof-dead-guard", 1, "k-proof-dead-guard: failed\n  ${dead_guard}\n", ""),
 	] {
 		output = binary.output!([OsStr.from_str("--target=${name}"), "check"], temporary)?
 		require!(name, output, code, [stdout], [also])?
+	}
+	for name in ["proof-tested", "k-proof-tested"] {
+		full = binary.output!([OsStr.from_str("--target=${name}"), "check", "--agent"], temporary)?
+		require!("an agent's report of ${name}", full, 0, [], [])?
+		said = "${Str.from_utf8_lossy(full.stdout_bytes)}${Str.from_utf8_lossy(full.stderr_bytes)}"
+		if said.contains("Not checked: ") {
+			return Err(CheckFailed("${name} has nothing left out, but says so:\n${said}"))
+		}
 	}
 	suite = binary.output!(["suite", "--db=idle.sqlite"], temporary)?
 	require!(
@@ -60,9 +80,15 @@ idle_models! = |temporary| {
 			"[passed_bounded/caveat] model_explore bmc-stops-early:",
 			"[inconclusive] model_explore bmc-no-step:",
 			"[finding] model_explore bmc-dead-guard:",
+			"[verified] model_explore proof-tested:",
+			"[inconclusive] model_explore proof-no-action:",
+			"[inconclusive] model_explore proof-no-step:",
+			"[finding] model_explore proof-dead-guard:",
+			"[inconclusive] model_explore k-proof-no-step:",
 			"[inconclusive] model_mutants idle-mutant: 0/1 killed",
 			"[inconclusive] model_mutants idle-baseline: baseline does not pass",
 			"can stop for good after Send, Ack",
+			unchecked,
 		],
 	)?
 	recorded = binary.output!(["report", "idle.sqlite", "--format=json"], temporary)?
@@ -74,6 +100,7 @@ idle_models! = |temporary| {
 		[
 			"\"code\": \"no_step_taken\"",
 			"\"code\": \"trigger_never_held\"",
+			"\"code\": \"action_reach_unchecked\"",
 			"\"verdict\": \"Vacuous\"",
 			"\"verdict\": \"vacuous\"",
 			"\"verdict\": \"VacuousAction\"",

@@ -4069,6 +4069,30 @@ note! = |severity, code, message, details| Telemetry.row!(
 	],
 )
 
+note_no_step! : () => {}
+note_no_step! = || note!("caveat", "no_step_taken", "No action can happen in `init`, so no step was taken and nothing was tested. Check `init` and the guards.", [])
+
+## Say which actions a proof does not show to be possible. Induction looks at
+## every state the rules allow, so it does not know which of them a run visits.
+note_reach_unchecked! : List(U64), List(SymbolicModel.ActionVacuity(event)), (event -> Str) => {}
+note_reach_unchecked! = |indexes, samples, show_event| {
+	if indexes.is_empty() {
+		return {}
+	}
+	named = indexes.map(
+		|index| match samples.get(index) {
+			Ok({ event_sample: Sample(event), .. }) => "${index.to_str()} (${show_event(event)})"
+			_ => index.to_str()
+		},
+	)
+	note!(
+		"info",
+		"action_reach_unchecked",
+		"Not checked: whether a run from `init` ever takes action ${Str.join_with(named, ", ")}. It is not known to be possible in `init` itself. Declare a `step_sometimes` goal and pass `check_goals: CheckWithin(depth)` to look for such a run.",
+		[("actions", Telemetry.array(indexes.map(|index| index.to_str())))],
+	)
+}
+
 json_names : List(Str) -> Str
 json_names = |names| Telemetry.array(names.map(Telemetry.string))
 
@@ -6805,6 +6829,7 @@ run_prove_inductive_target! = |config, certify_override| {
 			}
 			(verdict, status, safety_held, extent, bounded_reason, max_depth, actions_checked, rule_verdict, blamed_rule) = match res.verdict {
 				Proved(r) => ("Proved", 0, Bool.True, Telemetry.string("Proved"), "null", "1", r.actions_checked, "held", None)
+				Vacuous(_) => ("Vacuous", 1, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", None)
 				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", "1", lowered.actions.len(), "unchecked", None)
 				BaseViolated(v) => ("BaseViolated", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
 				BaseCrashes(v) => ("BaseCrashes", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
@@ -6827,6 +6852,11 @@ run_prove_inductive_target! = |config, certify_override| {
 				Stuck(v) => ("Stuck", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
 				WeakProgressWitness(_) => ("WeakProgressWitness", 1, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", None)
 				GaveUp(_) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), "null", lowered.actions.len(), "unchecked", None)
+			}
+			match res.verdict {
+				Vacuous(_) => note_no_step!()
+				Proved({ reach_unchecked, .. }) => note_reach_unchecked!(reach_unchecked, res.action_vacuity, config.show_event)
+				_ => {}
 			}
 			report_symbolic_run!({
 				mode: "symbolic_inductive",
@@ -6888,7 +6918,7 @@ run_bmc_target! = |config, certify_override| {
 				GaveUp(v) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), v.depth.to_str(), "unchecked", None, "", [], [])
 			}
 			match res.verdict {
-				Vacuous(_) => note!("caveat", "no_step_taken", "No action can happen in `init`, so no step was taken and nothing was tested. Check `init` and the guards.", [])
+				Vacuous(_) => note_no_step!()
 				Holds({ longest_run: 0, .. }) => note!("caveat", "no_step_taken", "The depth limit is 0, so no step was taken and nothing was tested. Raise `depth`.", [])
 				Holds({ depth, longest_run, .. }) if longest_run < depth =>
 					note!(
@@ -6950,6 +6980,7 @@ run_prove_k_inductive_target! = |config, certify_override| {
 		Ok(res) => {
 			(verdict, status, safety_held, extent, bounded_reason, max_depth, k_bound, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
 				Proved(r) => ("Proved", 0, Bool.True, Telemetry.string("Proved"), "null", r.k.to_str(), r.k.to_str(), "held", None, "", [], [])
+				Vacuous(_) => ("Vacuous", 1, Bool.False, "null", "null", "0", "null", "unchecked", None, "", [], [])
 				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", config.max_k.to_str(), config.max_k.to_str(), "unchecked", None, "", [], [])
 				Violated(v) => ("Violated", 2, Bool.False, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				Deadlock(v) => ("Deadlock", 2, Bool.False, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
@@ -6959,6 +6990,11 @@ run_prove_k_inductive_target! = |config, certify_override| {
 				Stuck(v) => ("Stuck", 2, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				WeakProgressWitness(v) => ("WeakProgressWitness", 1, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
 				GaveUp(v) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), v.k.to_str(), v.k.to_str(), "unchecked", None, "", [], [])
+			}
+			match res.verdict {
+				Vacuous(_) => note_no_step!()
+				Proved({ reach_unchecked, .. }) => note_reach_unchecked!(reach_unchecked, res.action_vacuity, config.show_event)
+				_ => {}
 			}
 			report_symbolic_run!({
 				mode: "symbolic_k_inductive",

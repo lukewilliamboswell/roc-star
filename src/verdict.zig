@@ -73,8 +73,9 @@ pub const Evidence = struct {
     values: std.ArrayList(u8) = .empty,
     values_claim: i64 = -1,
     failed_claim: i64 = -1,
-    /// Where a model can stop for good although no rule says whether it may.
-    unjudged_stop: ?[]const u8 = null,
+    /// What a passing model leaves open: where it can stop for good although no
+    /// rule says whether it may, or the actions no run is known to take.
+    not_judged: ?[]const u8 = null,
 
     pub fn observe(self: *Evidence, tag: wire.Tag, payload: []const u8) void {
         self.read(tag, payload) catch {};
@@ -138,7 +139,7 @@ pub const Evidence = struct {
             },
             .worker_note => {
                 if (is(string(row, "severity"), "error")) self.because(2, .{ .text = string(row, "message") });
-                if (is(string(row, "code"), "resting_state")) self.unjudged_stop = string(row, "message");
+                if (is(string(row, "code"), "resting_state") or is(string(row, "code"), "action_reach_unchecked")) self.not_judged = string(row, "message");
             },
             else => unreachable,
         }
