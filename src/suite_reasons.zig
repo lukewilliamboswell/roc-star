@@ -272,13 +272,23 @@ pub fn benchCase(a: Allocator, label: []const u8, failed: []const u8) ![]const u
 
 /// `class` is the fitted growth of `metric` along `axis`.
 pub fn growth(a: Allocator, metric: []const u8, class: []const u8, axis: []const u8, limit: []const u8) ![]const u8 {
-    return try print(a, "`{s}` grows as {s} with {s}, over the declared {s} limit", .{ metric, className(class), axis, limit });
+    const subject = if (is(metric, "ns")) "Wall time" else if (is(metric, "instructions")) "The instruction count" else try print(a, "`{s}`", .{metric});
+    return try print(a, "{s} grows {s}, over the declared {s} limit", .{ subject, try growthWords(a, class, axis), limit });
 }
 
-/// `n^2.03 (quadratic)` is `quadratic`.
-fn className(class: []const u8) []const u8 {
-    const open = std.mem.lastIndexOfScalar(u8, class, '(') orelse return class;
-    return if (std.mem.endsWith(u8, class, ")")) class[open + 1 .. class.len - 1] else class;
+/// How a cost grows with `axis`: `n^2.03 (quadratic)` is `quadratically with
+/// size (n^2.03)`, and `n log n` is `as n log n with size`.
+fn growthWords(a: Allocator, class: []const u8, axis: []const u8) ![]const u8 {
+    const adverbs = .{ .{ "linear", "linearly" }, .{ "quadratic", "quadratically" }, .{ "cubic", "cubically" } };
+    const open = std.mem.indexOf(u8, class, " (");
+    const powered = open != null and std.mem.startsWith(u8, class, "n^") and std.mem.endsWith(u8, class, ")");
+    const shape = if (powered) class[open.? + 2 .. class.len - 1] else class;
+    inline for (adverbs) |pair| if (is(shape, pair[0])) {
+        return if (powered) try print(a, "{s} with {s} ({s})", .{ pair[1], axis, class[0..open.?] }) else try print(a, "{s} with {s}", .{ pair[1], axis });
+    };
+    if (is(shape, "exponential") or std.mem.startsWith(u8, shape, "exponential: ")) return try print(a, "exponentially with {s}{s}", .{ axis, if (shape.len > "exponential".len) try print(a, " ({s})", .{shape["exponential: ".len..]}) else "" });
+    if (std.mem.startsWith(u8, class, "faster than ") or std.mem.startsWith(u8, class, "between ")) return try print(a, "{s} with {s}", .{ class, axis });
+    return try print(a, "as {s} with {s}", .{ class, axis });
 }
 
 /// The first line without the mark that says where it came from, and an error
@@ -351,6 +361,13 @@ test "reasons hold no marks or error names" {
     try std.testing.expectEqualStrings("cannot read log", plain(a, "CannotReadLog"));
     try std.testing.expectEqualStrings("Target exceeded its deadline", plain(a, "Target exceeded its deadline"));
     try std.testing.expectEqualStrings("too large", plain(a, "[roc crashed] too large\n[roc-star bench] the case that failed"));
-    try std.testing.expectEqualStrings("quadratic", className("n^2.03 (quadratic)"));
-    try std.testing.expectEqualStrings("linear", className("linear"));
+    try std.testing.expectEqualStrings("Wall time grows quadratically with size (n^2.03), over the declared Linear limit", try growth(a, "ns", "n^2.03 (quadratic)", "size", "Linear"));
+    for ([_][2][]const u8{
+        .{ "linear", "linearly with size" },
+        .{ "n log n", "as n log n with size" },
+        .{ "n^1.42 (super-linear)", "as n^1.42 (super-linear) with size" },
+        .{ "between linear and n log n", "between linear and n log n with size" },
+        .{ "exponential: about 1.20x per unit of size", "exponentially with size (about 1.20x per unit of size)" },
+        .{ "faster than any fitted polynomial (at least n^6)", "faster than any fitted polynomial (at least n^6) with size" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try growthWords(a, case[0], "size"));
 }
