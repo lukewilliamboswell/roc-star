@@ -59,7 +59,10 @@
 ## A claim holds on some values when it evaluates to true without crashing.
 ## `find` looks for values where it holds. `prove` shows it holds everywhere,
 ## or returns values where it is false (`Refuted`) or where it crashes
-## (`Crashes`), so a proof is also a proof that nothing overflowed.
+## (`Crashes`). `Proved` covers what the term evaluates. The branch that an
+## `if_else` does not take may crash, and a value that a Roc function computes
+## but never uses is not in the term at all. Compiled Roc may crash on both,
+## so compare the two with `prove_and_check`.
 ##
 ## ## Sharing
 ##
@@ -109,8 +112,8 @@
 ##
 ## Every set of values this module returns has been run through a plain
 ## evaluator of terms before it is returned, so `Found`, `Refuted` and
-## `Crashes` never depend on the solver being right. `Proved` and `None` do:
-## they say the solver found nothing. `GaveUp` claims nothing. roc-star's own
+## `Crashes` never depend on the solver being right. `Proved` and `None` do,
+## unless they are certified: they say the solver found nothing. `GaveUp` claims nothing. roc-star's own
 ## tests compare the solver with brute-force enumeration at small widths: the
 ## answers, the order `find_near` promises, the answers under a budget, and
 ## shared terms against the same terms written out.
@@ -2420,8 +2423,10 @@ Solve := [].{
 	## into `claim(v, out)`. Fails with `Err(UnreferencedSymbolic)` if `claim`
 	## ignores `out`. Occurrence alone cannot show logical relevance. The
 	## `assignment` supplies one raw U64 per variable in declaration order.
-	## When `seed` is `Seeded(lower)`, lazily mints a starting
-	## `Fuzz.Example` witness from `given` and the bound claim.
+	## When `seed` is `Seeded(lower)`, the check always tries a witness of
+	## `given` and the bound claim, the ends of the declared ranges, and
+	## inputs on which a part that `symbolic` skips would crash. Without a
+	## seed it cannot build these inputs, and the proof carries a note.
 	prove_and_check : ProveAndCheckTarget(input, v) -> Target
 		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
 	prove_and_check = |config| {
