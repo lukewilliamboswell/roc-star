@@ -139,7 +139,7 @@ MutantsView := [].{
 			token,
 			evidence_title: Engine.const("Which faults the target caught"),
 			evidence: [
-				Html.p("Each mutant is the same code with one deliberate fault. A check that is good enough fails on every one of them.", "check-note"),
+				Html.p("Each mutant is the same code with one deliberate fault. The target should fail with each fault that matters.", "check-note"),
 				CheckPage.facts(rows.map(MutantsView.facts)),
 				Engine.when(
 					mutants.map(|ms| !ms.is_empty()),
@@ -218,7 +218,10 @@ MutantsView := [].{
 		} else if real.all(|m| Decode.text(m, "outcome") == "NotTried") {
 			"Add an example to each mutant, or build with --fuzz to search for inputs. Until then nothing shows whether this target can fail."
 		} else if outcome(["Survived"]) {
-			"For each fault that was not caught, add a rule, a goal or an expect that fails when the fault is present. If the fault changes nothing that matters, remove the mutant."
+			{
+				missed = real.keep_if(|m| Decode.text(m, "outcome") == "Survived").map(|m| "`${Decode.text(m, "name")}`")
+				"The target still passed with ${Str.join_with(missed, " and with ")}. What should that change have broken? Add a rule, a goal or an expect that fails when it is present. If it changes nothing that matters, remove the mutant."
+			}
 		} else if real.all(|m| Outcome.mutant(m).tone == Good) and MutantsView.baseline(rows.first() ?? []).tone == Good {
 			"Nothing. The target caught every deliberate fault."
 		} else {

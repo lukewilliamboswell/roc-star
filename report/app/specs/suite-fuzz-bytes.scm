@@ -6,7 +6,7 @@
     (expect-text (test-id "witness-text") "ROC!\\x01\\x00\\x00\\x00\\x00\\x00")
     (expect-text (test-id "witness-size") "10 bytes. A byte that cannot be printed is written as \\x and two hex digits.")
     (expect-absent (text "Copy text") :never-drawn)
-    (click (text "Copy hex"))
+    (click (text "Copy stored hex"))
     (expect-clipboard "524f4321010000000000")
     (expect-text (test-id "fuzz-finding-origin") "The declared example seed crashed before random testing began.")
     (expect-visible (text "Other commands (3)"))

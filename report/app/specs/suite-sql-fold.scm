@@ -1,0 +1,28 @@
+(test "The editor folds only over a query of the report that has run, and rows show as a table or a list"
+  (setup (initial-location "/#/sql?token=abcd"))
+  (steps
+    (stub-http "suite" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"status\":\"completed\",\"counter_backend\":\"none\"}],\"targets\":[{\"target_id\":2,\"name\":\"Parser\",\"kind\":\"bench_workload\",\"status\":\"verified\"},{\"target_id\":3,\"name\":\"Other\",\"kind\":\"bench_workload\",\"status\":\"verified\"}]}")
+    (run-effect 1)
+    (expect-visible (text "Choose a saved query, then press Run query."))
+    (expect-absent (role button :name "Edit SQL"))
+    ; The list of saved queries fills the editor and runs nothing.
+    (select-option (test-id "suite-sql-pick") "Suite overview")
+    (expect-pending-effects 0)
+    (stub-http "query" :url "/api/sql" :status 200 :body "{\"columns\":[\"target_id\",\"name\",\"status\",\"seq\"],\"rows\":[[2,\"Parser\",\"verified\",1]],\"elapsed_ms\":2,\"truncated\":false}")
+    (click (test-id "suite-sql-run"))
+    (run-effect 2)
+    (expect-attr (role button :name "Edit SQL") "aria-expanded" "false")
+    (expect-attr (role button :name "Table") "aria-pressed" "true")
+    (expect-attr (role button :name "List") "aria-pressed" "false")
+    (click (role button :name "List"))
+    (expect-attr (role button :name "Table") "aria-pressed" "false")
+    (expect-attr (role button :name "List") "aria-pressed" "true")
+    (click (role button :name "Edit SQL"))
+    (expect-attr (role button :name "Edit SQL") "aria-expanded" "true")
+    (fill (test-id "suite-sql-text") "SELECT 1")
+    (expect-absent (role button :name "Edit SQL"))
+    ; A saved query that has not run stays in sight, with the result it does not belong to.
+    (select-option (test-id "suite-sql-pick") "Proof solver usage")
+    (expect-absent (role button :name "Edit SQL"))
+    (expect-pending-effects 0)
+  ))

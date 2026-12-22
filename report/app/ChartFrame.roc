@@ -994,14 +994,16 @@ ChartFrame := [].{
 
 	## A chart that also selects a set of points by dragging across them. The
 	## ids go to `chosen`; a plain click picks one point.
-	brushed : Str, Str, Signal(ctx, ChartFrame.Frame), Engine.State(ctx, List(Str)), (Str -> List(Engine.Write(st))) -> Elem(ctx)
+	## `many` tells whether several points can be chosen. If not, a drag
+	## chooses the point it ends on, like a click.
+	brushed : Str, Str, Signal(ctx, ChartFrame.Frame), Signal(ctx, Bool), Engine.State(ctx, List(Str)), (Str -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	brushed = |uid, title, frame, chosen, pick| ChartFrame.mount(
+	brushed = |uid, title, frame, many, chosen, pick| ChartFrame.mount(
 		uid,
 		title,
 		frame,
 		|drawn, held, selected| {
-			region = drawn.map2(held.signal(), |d, h| (d, h))
+			region = { d: drawn, h: held.signal(), many: many.lift().lift() }.Engine.Signal.map(|r| (r.d, r.h, r.many))
 			choose = |d, cursor| {
 				id = ChartFrame.id_at(d, cursor)
 				if id.is_empty() {
@@ -1022,10 +1024,10 @@ ChartFrame := [].{
 				),
 				Html.on_pointer_move_paced(
 					held.set_value_by(
-						drawn,
-						|h, d, pointer| {
+						region,
+						|h, (d, _, several), pointer| {
 							next = match (h.drag, ChartFrame.position(pointer)) {
-								(From(a, _), Ok(p)) => From(a, p)
+								(From(a, _), Ok(p)) if several => From(a, p)
 								_ => h.drag
 							}
 							{ ..h, drag: next, cursor: ChartFrame.pointed(d, pointer) }
@@ -1035,8 +1037,8 @@ ChartFrame := [].{
 				Html.on_pointer_up(
 					Engine.handle_by(
 						region,
-						|(d, h), pointer| match (h.drag, ChartFrame.position(pointer)) {
-							(From(a, _), Ok(p)) => if far(a, p) {
+						|(d, h, several), pointer| match (h.drag, ChartFrame.position(pointer)) {
+							(From(a, _), Ok(p)) => if several and far(a, p) {
 								[]
 							} else {
 								choose(d, ChartFrame.pointed(d, pointer))
@@ -1046,8 +1048,8 @@ ChartFrame := [].{
 					).also(
 						chosen.lift().lift().set_value_by(
 							region,
-							|old, (d, h), pointer| match (h.drag, ChartFrame.position(pointer)) {
-								(From(a, _), Ok(p)) => if far(a, p) {
+							|old, (d, h, several), pointer| match (h.drag, ChartFrame.position(pointer)) {
+								(From(a, _), Ok(p)) => if several and far(a, p) {
 									ChartFrame.enclosed(d, a, p)
 								} else {
 									old
@@ -1063,7 +1065,7 @@ ChartFrame := [].{
 					held.set_value_by(drawn.map2(selected, |d, s| (d, s)), |h, (d, s), key| ChartFrame.moved(h, d, s, key)).also(
 						Engine.handle_by(
 							region,
-							|(d, h), key| if ChartFrame.choose_keys.contains(key.heard) {
+							|(d, h, _), key| if ChartFrame.choose_keys.contains(key.heard) {
 								choose(d, h.cursor)
 							} else {
 								[]

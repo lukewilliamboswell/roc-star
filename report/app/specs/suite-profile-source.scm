@@ -5,7 +5,9 @@
     (run-effect 1)
     (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
     (run-effect 3)
-    (expect-visible (text "What was not checked"))
+    (expect-visible (text "What to do next"))
+    ; Nothing was left out, so no section says that.
+    (expect-absent (text "What was not checked") :never-drawn)
     (click (text "Stacks & source"))
     (stub-http "source" :url "/api/source/4" :status 200 :body "{\"source\":[{\"source_id\":4,\"path\":\"Queue.roc\",\"module\":\"Queue\",\"mtime_mismatch\":1,\"mismatch_reason\":\"modified after the build\",\"content\":\"Queue := [].{\\n\\tpop = |q| q.append(1)\\n\\tspare = 3\\n}\"}]}")
     (run-effect 4)

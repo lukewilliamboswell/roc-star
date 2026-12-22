@@ -290,3 +290,16 @@ export function graph_nodes(svg) {
 export const audit_source = `(() => { ${graph_nodes}; return (${audit})(${JSON.stringify({ least_contrast, least_ring_contrast, least_target, least_chart_text, text_sizes })}); })()`;
 /** The names of the states drawn on the page. */
 export const drawn_states_source = `(() => { ${graph_nodes}; return [...document.querySelectorAll("svg")].flatMap(graph_nodes).map((node) => node.text); })()`;
+
+/** What does not fit in the column of the target: a part that sticks out of
+    it, or a chart that needs a scroll bar of its own. A table may scroll. */
+export const cut_off_source = `(() => {
+  const pane = document.querySelector("[data-testid=suite-pane]");
+  if (!pane) return ["the target, which is not shown,"];
+  const edge = pane.getBoundingClientRect().left + pane.clientWidth;
+  const name = (e) => e.tagName.toLowerCase() + (e.getAttribute("class") ? "." + e.getAttribute("class").trim().split(/\\s+/)[0] : "");
+  const scrolls = (e) => { for (let p = e.parentElement; p && p !== pane; p = p.parentElement) if (["auto", "scroll"].includes(getComputedStyle(p).overflowX)) return true; return false; };
+  const out = [...pane.querySelectorAll(":not(svg *)")].filter((e) => e.checkVisibility() && !e.closest(".visually-hidden") && e.getBoundingClientRect().right > edge + 1 && !scrolls(e));
+  const charts = [...pane.querySelectorAll(".chart-scroll")].filter((e) => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1);
+  return [...new Set([...out.slice(0, 1), ...charts].map(name))];
+})()`;

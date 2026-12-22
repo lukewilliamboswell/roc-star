@@ -93,13 +93,17 @@ CheckPage := [].{
 						CheckPage.related(links, props.token, props.kept.ahead),
 					],
 				),
-				Engine.element(
-					"section",
-					[Engine.class("check-section"), Engine.test_id("check-unchecked")],
-					[
-						Html.h2("What was not checked", ""),
-						CheckPage.gap_list(gaps),
-					],
+				Engine.when(
+					gaps.map(|xs| !xs.is_empty()),
+					|| Engine.element(
+						"section",
+						[Engine.class("check-section"), Engine.test_id("check-unchecked")],
+						[
+							Html.h2("What was not checked", ""),
+							CheckPage.gap_list(gaps),
+						],
+					),
+					|| Engine.text(""),
 				),
 				CheckPage.detail_section(props.data, details, props.kept.tab),
 				CheckPage.fresh(
@@ -113,7 +117,7 @@ CheckPage := [].{
 								id: "summary",
 								title: "What the summary holds",
 								copy: "Copy report summary",
-								note: "It has no access token, file path, input or source. Read the names before you share it.",
+								note: "It leaves out the access token, the saved input and the source code. Look for private details in the names and notes before you share it.",
 								text: props.data.map2(props.row, CheckPage.summary),
 							}),
 						],
@@ -202,16 +206,12 @@ CheckPage := [].{
 	}
 
 	gap_list : Signal(ctx, List(Str)) -> Elem(ctx)
-	gap_list = |gaps| Engine.when(
-		gaps.map(|xs| xs.is_empty()),
-		|| Html.p("The recording lists nothing that was left out.", ""),
-		|| Engine.element(
-			"ul",
-			[Engine.class("check-list")],
-			[
-				Engine.each(gaps.map(|xs| Engine.Rows.by_position(xs)), |gap| Engine.element("li", [], [CheckPage.rich(gap.item())])),
-			],
-		),
+	gap_list = |gaps| Engine.element(
+		"ul",
+		[Engine.class("check-list")],
+		[
+			Engine.each(gaps.map(|xs| Engine.Rows.by_position(xs)), |gap| Engine.element("li", [], [CheckPage.rich(gap.item())])),
+		],
 	)
 
 	## Sentences mark a name from the user's code with backticks.
@@ -353,6 +353,26 @@ CheckPage := [].{
 		)
 	}
 
+	## The related targets that failed, for the top of the evidence.
+	failing : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	failing = |data, token, ahead| Engine.each(
+		data.map(|d| Engine.Rows.distinct(Decode.related_links(d).keep_if(|l| ["finding", "error"].contains(l.peer_status)), |l| "${l.link_kind}:${l.peer_target_id.to_str()}")),
+		|entry| {
+			link = entry.item()
+			href = link.map2(token.lift_row(), |l, key| Route.link(Route.target(l.peer_kind, l.peer_target_id), key))
+			Engine.element(
+				"p",
+				[Engine.class("check-note"), Engine.test_id("check-failing")],
+				[
+					Engine.text_s(link.map(|l| if (l.peer_status == "finding") "A related target failed: " else "A related target stopped early: ")),
+					Engine.element("a", [Engine.attr_s("href", href), Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)]))], [Engine.text_s(link.map(|l| l.peer_name))]),
+					Engine.text_s(link.map(|l| ", the ${CheckPage.link_role(l)}.")),
+				],
+			)
+		},
+	)
+
 	related : Signal(ctx, List(Decode.RelatedLink)), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	related = |links, token, ahead| Engine.when(
@@ -396,41 +416,45 @@ CheckPage := [].{
 		|| Engine.text(""),
 	)
 
+	## What the other end of a link is to this target.
+	link_role : Decode.RelatedLink -> Str
+	link_role = |l| match l.link_kind {
+		"solve_to_fuzz" => if l.direction == "outgoing" {
+			"fuzz target that also tries the solver's examples"
+		} else {
+			"proof whose examples this target tries"
+		}
+		"model_to_fuzz" => if l.direction == "outgoing" {
+			"fuzz target that follows the same model"
+		} else {
+			"model this target follows"
+		}
+		"mutants_to_spec" => if l.direction == "incoming" {
+			"tests this target with deliberate faults"
+		} else {
+			"target these mutants test"
+		}
+		"symbolic_to_model" => if l.direction == "incoming" {
+			"proof about the same model"
+		} else {
+			"model this proof is about"
+		}
+		"fuzz_to_profile" => if l.direction == "outgoing" {
+			"profile of this target's inputs"
+		} else {
+			"fuzz target the inputs come from"
+		}
+		"fuzz_to_bench" => if l.direction == "outgoing" {
+			"benchmark of this target's inputs"
+		} else {
+			"fuzz target the inputs come from"
+		}
+		_ => Outcome.kind_name(l.peer_kind)
+	}
+
 	link_words : Decode.RelatedLink -> Str
 	link_words = |l| {
-		what = match l.link_kind {
-			"solve_to_fuzz" => if l.direction == "outgoing" {
-				"fuzz target that also tries the solver's examples"
-			} else {
-				"proof whose examples this target tries"
-			}
-			"model_to_fuzz" => if l.direction == "outgoing" {
-				"fuzz target that follows the same model"
-			} else {
-				"model this target follows"
-			}
-			"mutants_to_spec" => if l.direction == "incoming" {
-				"tests this target with deliberate faults"
-			} else {
-				"target these mutants test"
-			}
-			"symbolic_to_model" => if l.direction == "incoming" {
-				"proof about the same model"
-			} else {
-				"model this proof is about"
-			}
-			"fuzz_to_profile" => if l.direction == "outgoing" {
-				"profile of this target's inputs"
-			} else {
-				"fuzz target the inputs come from"
-			}
-			"fuzz_to_bench" => if l.direction == "outgoing" {
-				"benchmark of this target's inputs"
-			} else {
-				"fuzz target the inputs come from"
-			}
-			_ => Outcome.kind_name(l.peer_kind)
-		}
+		what = CheckPage.link_role(l)
 		state = match l.peer_status {
 			"finding" => ", failed"
 			"error" => ", stopped early"

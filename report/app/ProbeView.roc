@@ -2,6 +2,7 @@ import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Api
 import Decode
+import Fmt
 import Live
 import Route
 
@@ -18,11 +19,16 @@ ProbeView := [].{
 
 	bench : Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, Bool), ({} -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	bench = |token, id, is_scenario, refreshed| ProbeView.view(Bench, token, id, is_scenario, Engine.const([]), Engine.const(0), refreshed)
+	bench = |token, id, is_scenario, refreshed| Engine.state(
+		ProbeView.blank,
+		|state| ProbeView.view(Bench, state, token.lift(), id.lift(), is_scenario.lift(), Engine.const([]), Engine.const(0), refreshed),
+	)
 
-	profile : Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, List(U64)), Signal(ctx, U64) -> Elem(ctx)
+	## The state is the profile's own: the plot offers the same measurement
+	## beside the inputs that are chosen there.
+	profile : Engine.State(ctx, ProbeView.State), Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, List(U64)), Signal(ctx, U64) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	profile = |token, id, witnesses, selected| ProbeView.view(Profile, token, id, Engine.const(False), witnesses, selected, |_| [])
+	profile = |state, token, id, witnesses, selected| ProbeView.view(Profile, state, token, id, Engine.const(False), witnesses, selected, |_| [])
 
 	enabled : Decode.Slice -> Bool
 	enabled = |data| Decode.uint(Decode.first(data, "live"), "enabled") == 1
@@ -45,102 +51,100 @@ ProbeView := [].{
 		)
 	}
 
-	view : ProbeView.Mode, Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, Bool), Signal(ctx, List(U64)), Signal(ctx, U64), ({} -> List(Engine.Write(st))) -> Elem(ctx)
+	view : ProbeView.Mode, Engine.State(ctx, ProbeView.State), Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, Bool), Signal(ctx, List(U64)), Signal(ctx, U64), ({} -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |mode, token, target, is_scenario, witnesses, selected, refreshed| Engine.state(
-		ProbeView.blank,
-		|state| {
-			control = state.signal()
-			api_token = token.lift()
-			id = target.lift()
-			query = { token: api_token, target: id, revision: control.map(|s| s.refresh) }.Engine.Signal
-			post = { token: api_token, post: control.map(|s| s.post), serial: control.map(|s| s.serial) }.Engine.Signal
-			records = control.map(|s| Decode.rows(s.data, "probes"))
-			current = { id, witnesses: witnesses.lift(), is_scenario: is_scenario.lift() }.Engine.Signal
-			Html.div(
-				"",
-				[
-					Engine.keep_current(
-						query,
-						|r| if r.target == 0 {
-							[]
-						} else {
-							[Api.get(r.token, "/api/probes?target=${r.target.to_str()}")]
+	view = |mode, state, token, target, is_scenario, witnesses, selected, refreshed| {
+		control = state.signal()
+		api_token = token
+		id = target
+		query = { token: api_token, target: id, revision: control.map(|s| s.refresh) }.Engine.Signal
+		post = { token: api_token, post: control.map(|s| s.post), serial: control.map(|s| s.serial) }.Engine.Signal
+		records = control.map(|s| Decode.rows(s.data, "probes"))
+		current = { id, witnesses, is_scenario }.Engine.Signal
+		Html.div(
+			"",
+			[
+				Engine.keep_current(
+					query,
+					|r| if r.target == 0 {
+						[]
+					} else {
+						[Api.get(r.token, "/api/probes?target=${r.target.to_str()}")]
+					},
+					Engine.react_by(
+						control,
+						|held, _, answer| match ProbeView.decoded(answer) {
+							Ok(data) => if held.refresh > 0 and ProbeView.changed(held.data, data) {
+								refreshed({})
+							} else {
+								[]
+							}
+							Err(_) => []
 						},
-						Engine.react_by(
-							control,
-							|held, _, answer| match ProbeView.decoded(answer) {
-								Ok(data) => if held.refresh > 0 and ProbeView.changed(held.data, data) {
-									refreshed({})
-								} else {
-									[]
-								}
-								Err(_) => []
-							},
-						).also(state.on_result(|held, _, result| ProbeView.answered(held, ProbeView.decoded(result)))),
-					),
-					Engine.keep_current(
-						post,
-						|r| match r.post {
-							Idle => []
-							Send(url, body) => [Api.post_json(r.token, url, body)]
+					).also(state.on_result(|held, _, result| ProbeView.answered(held, ProbeView.decoded(result)))),
+				),
+				Engine.keep_current(
+					post,
+					|r| match r.post {
+						Idle => []
+						Send(url, body) => [Api.post_json(r.token, url, body)]
+					},
+					state.on_result(
+						|held, _, result| {
+							message = match Api.answer(result) {
+								Ok(_) => "Measurement request accepted."
+								Err(why) => why
+							}
+							{ ..held, submitting: False, message, refresh: held.refresh + 1, post: Idle }
 						},
-						state.on_result(
-							|held, _, result| {
-								message = match Api.answer(result) {
-									Ok(_) => "Measurement request accepted."
-									Err(why) => why
-								}
-								{ ..held, submitting: False, message, refresh: held.refresh + 1, post: Idle }
-							},
-						),
 					),
-					Engine.when(control.map(|s| ProbeView.enabled(s.data) or s.failures > 0), || Engine.watch(Engine.const({}), |_| [Engine.interval(1000)], state.on_result(|held, _, _| ProbeView.tick(held))), || Engine.text("")),
-					Engine.when(control.map(|s| s.failures > 0), || Html.p_s(control.map(ProbeView.trouble), [Engine.class("banner warn"), Engine.attr("role", "status"), Engine.test_id("probe-problem")]), || Engine.text("")),
-					Engine.when(
-						control.map(|s| ProbeView.enabled(s.data) or !Decode.rows(s.data, "probes").is_empty()),
-						|| Html.section(
-							"Supplemental measurements",
-							"suite-panel",
-							[
-								Html.h3("Supplemental measurements", ""),
-								Engine.when(control.map(|s| ProbeView.enabled(s.data)), || ProbeView.form(mode, current, state), || Engine.text("")),
-								Html.p_s(control.map(|s| s.message), [Engine.class("muted"), Engine.test_id("probe-message")]),
-								Engine.when(selected.lift().map(|probe| mode == Profile and probe > 0), || Engine.element("a", [Engine.attr_s("href", api_token.map2(id, |key, n| Route.link(Profile(n), key)))], [Engine.text("Show original profile")]), || Engine.text("")),
-								Engine.each(
-									records.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "probe_id"))),
-									|r| {
-										info = r.field(|row| row)
-										href = { token: api_token.lift_row(), row: info }.Engine.Signal.map(|entry| Route.profile_probe(Decode.uint(entry.row, "target_id"), Decode.uint(entry.row, "probe_id"), entry.token))
-										live = control.lift_row().map(|s| ProbeView.enabled(s.data))
-										Html.div(
-											"toolbar",
-											[
-												Html.span_s(info.map(|row| "Measurement ${Decode.text(row, "probe_id")} · ${Decode.text(row, "status")}"), [Engine.class("mono")]),
-												Html.span_s(info.map(|row| Decode.text(row, "summary")), [Engine.class("muted")]),
-												Engine.when(
-													info.map2(live, |row, attached| attached and ProbeView.pending(row)),
-													||
-														Html.button("Cancel", [], state.lift_row().update_by(info, |held, row| ProbeView.send(held, "/api/bench/cancel", "{\"id\":${Decode.uint(row, "probe_id").to_str()}}"))),
-													|| Engine.text(""),
-												),
-												Engine.when(
-													info.map2(selected.lift().lift_row(), |row, shown| mode == Profile and ["completed", "done", "verified", "passed", "succeeded"].contains(Decode.text(row, "status")) and Decode.uint(row, "probe_id") != shown),
-													|| Engine.element("a", [Engine.attr_s("href", href)], [Engine.text("Open profile")]),
-													|| Engine.text(""),
-												),
-											],
-										)
-									},
-								),
-							],
-						),
-						|| Engine.text(""),
+				),
+				Engine.when(control.map(|s| ProbeView.enabled(s.data) or s.failures > 0), || Engine.watch(Engine.const({}), |_| [Engine.interval(1000)], state.on_result(|held, _, _| ProbeView.tick(held))), || Engine.text("")),
+				Engine.when(control.map(|s| s.failures > 0), || Html.p_s(control.map(ProbeView.trouble), [Engine.class("banner warn"), Engine.attr("role", "status"), Engine.test_id("probe-problem")]), || Engine.text("")),
+				Engine.when(
+					control.map(|s| ProbeView.enabled(s.data) or !Decode.rows(s.data, "probes").is_empty()),
+					|| Html.section(
+						"Supplemental measurements",
+						"suite-panel",
+						[
+							Html.h3("Supplemental measurements", ""),
+							# Nothing to send here while inputs are chosen: that button is with them.
+							Engine.when(control.map2(current, |s, r| ProbeView.enabled(s.data) and (mode == Bench or !r.witnesses.is_empty())), || ProbeView.form(mode, current, state), || Engine.text("")),
+							Html.p_s(control.map(|s| s.message), [Engine.class("muted"), Engine.test_id("probe-message")]),
+							Engine.when(selected.map(|probe| mode == Profile and probe > 0), || Engine.element("a", [Engine.attr_s("href", api_token.map2(id, |key, n| Route.link(Profile(n), key)))], [Engine.text("Show original profile")]), || Engine.text("")),
+							Engine.each(
+								records.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "probe_id"))),
+								|r| {
+									info = r.field(|row| row)
+									href = { token: api_token.lift_row(), row: info }.Engine.Signal.map(|entry| Route.profile_probe(Decode.uint(entry.row, "target_id"), Decode.uint(entry.row, "probe_id"), entry.token))
+									live = control.lift_row().map(|s| ProbeView.enabled(s.data))
+									Html.div(
+										"toolbar",
+										[
+											Html.span_s(info.map(|row| "Measurement ${Decode.text(row, "probe_id")} · ${Decode.text(row, "status")}"), [Engine.class("mono")]),
+											Html.span_s(info.map(|row| Decode.text(row, "summary")), [Engine.class("muted")]),
+											Engine.when(
+												info.map2(live, |row, attached| attached and ProbeView.pending(row)),
+												||
+													Html.button("Cancel", [], state.lift_row().update_by(info, |held, row| ProbeView.send(held, "/api/bench/cancel", "{\"id\":${Decode.uint(row, "probe_id").to_str()}}"))),
+												|| Engine.text(""),
+											),
+											Engine.when(
+												info.map2(selected.lift_row(), |row, shown| mode == Profile and ["completed", "done", "verified", "passed", "succeeded"].contains(Decode.text(row, "status")) and Decode.uint(row, "probe_id") != shown),
+												|| Engine.element("a", [Engine.attr_s("href", href)], [Engine.text("Open profile")]),
+												|| Engine.text(""),
+											),
+										],
+									)
+								},
+							),
+						],
 					),
-				],
-			)
-		},
-	)
+					|| Engine.text(""),
+				),
+			],
+		)
+	}
 
 	decoded : Try(Engine.Response, Engine.HttpFailure) -> Try(Decode.Slice, Str)
 	decoded = |answer| match Api.answer(answer) {
@@ -196,10 +200,14 @@ ProbeView := [].{
 	send : ProbeView.State, Str, Str -> ProbeView.State
 	send = |state, url, body| { ..state, post: Send(url, body), serial: state.serial + 1, submitting: True, message: "Sending measurement request…" }
 
+	## The server takes no more inputs than this in one measurement.
+	most : U64
+	most = 64
+
 	form : ProbeView.Mode, Signal(ctx, { id : U64, witnesses : List(U64), is_scenario : Bool }), Engine.State(ctx, ProbeView.State) -> Elem(ctx)
 	form = |mode, current, state| {
 		signal = state.signal()
-		disabled = signal.map2(current, |s, r| s.submitting or ProbeView.busy(s.data) or (mode == Profile and r.witnesses.is_empty()))
+		disabled = signal.map2(current, |s, r| s.submitting or ProbeView.busy(s.data) or (mode == Profile and (r.witnesses.is_empty() or r.witnesses.len() > ProbeView.most)))
 		btn_label = current.map(
 			|r| if mode == Bench {
 				if r.is_scenario {
@@ -207,16 +215,10 @@ ProbeView := [].{
 				} else {
 					"Measure workload"
 				}
-			} else if r.witnesses.is_empty() {
-				"Re-profile selected inputs"
+			} else if r.witnesses.len() > ProbeView.most {
+				"Choose ${ProbeView.most.to_str()} inputs or fewer"
 			} else {
-				"Re-profile ${r.witnesses.len().to_str()} selected ${
-					if r.witnesses.len() == 1 {
-						"input"
-					} else {
-						"inputs"
-					}
-				}"
+				"Profile ${Fmt.plural(r.witnesses.len(), "selected input", "selected inputs")}"
 			},
 		)
 		Html.div(
