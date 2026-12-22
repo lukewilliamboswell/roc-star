@@ -80,6 +80,7 @@ SolveView := [].{
 				Engine.when(claims.map(|cs| cs.is_empty()), || Html.p("No claim was recorded.", ""), || SolveView.answer(claims, claim, vars, solutions, active, active_solution)),
 			],
 			subjects: Engine.const([]),
+			advice: Engine.const(""),
 			next: [
 				Engine.when(
 					claim.map(|c| !SolveView.advice(c).is_empty()),
@@ -93,7 +94,9 @@ SolveView := [].{
 					|| Engine.text(""),
 				),
 				CheckPage.snippet({
+					id: "roc",
 					title: "Keep this input as a test",
+					copy: "Copy test template",
 					note: "Replace your_claim with the Roc function that states the claim. It takes these values and returns a Bool. The test fails until the claim holds for them.",
 					text: claim.map2(vars, SolveView.test_snippet),
 				}),
@@ -315,7 +318,8 @@ SolveView := [].{
 				}"
 			},
 		)
-		"expect {\n${Str.join_with(lines, "\n")}\n    your_claim(${Str.join_with(names, ", ")})\n}"
+		about = "## Claim \"${Decode.text(claim, "name").replace_each("\n", " ")}\" is false for ${Str.join_with(vars.map(Outcome.assignment), ", ")}."
+		"${about}\nexpect {\n${Str.join_with(lines, "\n")}\n    your_claim(${Str.join_with(names, ", ")})\n}"
 	}
 
 	## Recorded names as Roc names, each used once.
@@ -356,7 +360,7 @@ SolveView := [].{
 			[("name", "hi"), ("sort", "number"), ("width_bits", "8"), ("range_lo", "-128"), ("value_u64", "200"), ("signed_i64", "-56")],
 			[("name", "ok"), ("sort", "flag"), ("value_u64", "1")],
 		]
-		SolveView.test_snippet([("verdict", "Crashes")], vars) == "expect {\n    lo = 1\n    hi = -56\n    ok = Bool.True\n    your_claim(lo, hi, ok)\n}"
+		SolveView.test_snippet([("name", "order holds"), ("verdict", "Crashes")], vars) == "## Claim \"order holds\" is false for lo = 1, hi = -56, ok = True.\nexpect {\n    lo = 1\n    hi = -56\n    ok = Bool.True\n    your_claim(lo, hi, ok)\n}"
 			and SolveView.test_snippet([("verdict", "Proved")], vars).is_empty()
 	}
 

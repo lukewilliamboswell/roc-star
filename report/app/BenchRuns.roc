@@ -22,7 +22,9 @@ BenchRuns := [].{
 	view : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	view = |data, metrics| {
-		rows = data.map(|d| Decode.rows(d, "runs"))
+		sent = data.map(|d| Decode.rows(d, "runs"))
+		slowest = data.map(|d| Decode.rows(d, "slowest"))
+		rows = data.map(BenchRuns.drawn)
 		all_bins = data.map(|d| Decode.rows(d, "histogram"))
 		timing = metrics.map(|rs| rs.find_first(|r| Decode.text(r, "metric") == "ns") ?? [])
 		Html.div(
@@ -37,8 +39,9 @@ BenchRuns := [].{
 							Html.div(
 								"suite-lenses",
 								[
-									Html.p("Point at a run, or move to it with the arrow keys, to follow it in every chart. The dashed line is the median.", "muted"),
-									Html.div("", BenchRuns.columns.map(|(key, label)| BenchRuns.strip(samples, key, label, cursor))),
+									Engine.element("h4", [Engine.test_id("bench-runs-shown")], [Engine.text_s({ sent: sent.lift(), slowest: slowest.lift(), timing: timing.lift() }.Engine.Signal.map(|v| BenchRuns.scope(v.sent, v.slowest, v.timing)))]),
+									Html.p("Point at a run, or move to it with the arrow keys, to follow it in every chart. The dashed line is the median of all runs.", "muted"),
+									Html.div("", BenchRuns.columns.map(|(key, label)| BenchRuns.strip(samples, metrics.lift(), key, label, cursor))),
 									Html.p_s(
 										samples.map2(
 											cursor.signal(),
@@ -71,45 +74,23 @@ BenchRuns := [].{
 					|| Html.div(
 						"",
 						[
+							Engine.element("h4", [Engine.test_id("bench-histogram-scope")], [Engine.text_s({ rows, all_bins, timing }.Engine.Signal.map(|r| BenchRuns.histogram_scope(r.rows, r.all_bins, r.timing)))]),
 							Chart.view("bench-run-histogram", "Wall-time distribution", { rows, all_bins, timing }.Engine.Signal.map(|r| BenchRuns.distribution(r.rows, r.all_bins, r.timing)), |_| []),
-							Html.p_s(
-								{ rows, all_bins, timing }.Engine.Signal.map(
-									|r| {
-										total = Decode.uint(r.timing, "n")
-										binned = r.all_bins.fold(0.U64, |count, bin| count + Decode.uint(bin, "count"))
-										source = if binned > 0 {
-											"Histogram of all ${Fmt.grouped(binned)} measured runs."
-										} else if total > r.rows.len() {
-											"Histogram of ${Fmt.grouped(r.rows.len())} displayed runs from ${Fmt.grouped(total)} runs."
-										} else {
-											"Histogram of ${Fmt.grouped(r.rows.len())} measured runs."
-										}
-										"${source}"
-									},
-								),
-								[Engine.class("muted")],
-							),
 						],
 					),
 					|| Engine.text(""),
 				),
-				Html.p_s(
-					rows.map2(
-						timing,
-						|rs, t| {
-							total = Decode.uint(t, "n")
-							if total > rs.len() and !rs.is_empty() {
-								stride = (total + rs.len() - 1) // rs.len()
-								"Showing every ${Fmt.ordinal(stride)} run: ${Fmt.grouped(rs.len())} of ${Fmt.grouped(total)} recorded runs."
-							} else {
-								""
-							}
-						},
+				Engine.when(
+					slowest.map(|xs| !xs.is_empty()),
+					|| ReportTable.named(
+						Titled("Slowest runs"),
+						[col("run_idx", "Run"), col("ns_fmt", "Wall time")],
+						slowest.map(|rs| rs.map(|r| r.append(("ns_fmt", Decode.number(r, "ns").map_ok(|n| BenchRuns.format_cell("ns", n)) ?? "—")))),
 					),
-					[Engine.class("muted")],
+					|| Engine.text(""),
 				),
 				ReportTable.named(
-					Titled("Runs in order"),
+					Titled("Runs in order, as drawn above"),
 					[col("run_idx", "Run"), col("ns_fmt", "Wall time"), col("insns_fmt", "Instructions"), col("cycles_fmt", "Cycles"), col("ipc_fmt", "IPC"), col("ghz_fmt", "GHz")],
 					rows.map(
 						|rs| rs.map(
@@ -133,10 +114,85 @@ BenchRuns := [].{
 		)
 	}
 
+	## The sampled runs, and the slowest of all runs between them: a fixed step
+	## from run to run can miss the one that matters.
+	drawn : Decode.Slice -> List(Decode.Row)
+	drawn = |d| {
+		sampled = Decode.rows(d, "runs")
+		seen = Set.from_list(sampled.map(|r| Decode.text(r, "run_idx")))
+		missed = Decode.rows(d, "slowest").drop_if(|r| seen.contains(Decode.text(r, "run_idx")))
+		if missed.is_empty() {
+			sampled
+		} else {
+			sampled.concat(missed).sort_with(
+				|a, b| {
+					(x, y) = (Decode.uint(a, "run_idx"), Decode.uint(b, "run_idx"))
+					if x < y {
+						Before
+					} else if x > y {
+						After
+					} else {
+						Same
+					}
+				},
+			)
+		}
+	}
+
+	## Which runs the charts and the table show.
+	scope : List(Decode.Row), List(Decode.Row), Decode.Row -> Str
+	scope = |sampled, slowest, timing| {
+		total = Decode.uint(timing, "n")
+		if total <= sampled.len() {
+			return "All ${Fmt.plural(sampled.len(), "run", "runs")} shown"
+		}
+		at = |i| Decode.uint(sampled.get(i) ?? [], "run_idx")
+		stride = at(1).max(at(0)) - at(0)
+		also = if slowest.is_empty() {
+			""
+		} else if slowest.len() == 1 {
+			" and the slowest"
+		} else {
+			" and the ${slowest.len().to_str()} slowest"
+		}
+		count = BenchRuns.drawn([("runs", sampled), ("slowest", slowest)]).len()
+		"Every ${Fmt.ordinal(stride)} run${also} shown · ${Fmt.grouped(count)} of ${Fmt.grouped(total)}"
+	}
+
+	histogram_scope : List(Decode.Row), List(Decode.Row), Decode.Row -> Str
+	histogram_scope = |rows, bins, timing| {
+		binned = bins.fold(0.U64, |count, bin| count + Decode.uint(bin, "count"))
+		total = Decode.uint(timing, "n")
+		if binned > 0 {
+			"All ${Fmt.plural(binned, "run", "runs")} by wall time"
+		} else if total > rows.len() {
+			"${Fmt.grouped(rows.len())} of ${Fmt.grouped(total)} runs by wall time"
+		} else {
+			"All ${Fmt.plural(rows.len(), "run", "runs")} by wall time"
+		}
+	}
+
+	## A slow run between two sampled ones is in the chart, and the heading
+	## says that the rest is a sample.
+	expect {
+		run = |i, ns| [("run_idx", i), ("ns", ns)]
+		sampled = [run("0", "5"), run("3", "5"), run("6", "5")]
+		slow = [run("4", "900"), run("6", "5")]
+		timing = [("n", "9"), ("median", "4")]
+		rows = BenchRuns.drawn([("runs", sampled), ("slowest", slow)])
+		frame = BenchRuns.strip_layout("ns", "Wall time (ns)", rows, timing, "")
+		rows.map(|r| Decode.text(r, "run_idx")) == ["0", "3", "4", "6"]
+			and frame.hits.any(|h| h.label.starts_with("Run 4 ") and h.y == 900)
+			and frame.about.contains("median 4 ns")
+			and BenchRuns.scope(sampled, slow, timing) == "Every 3rd run and the 2 slowest shown · 4 of 9"
+			and BenchRuns.scope(sampled, [], [("n", "3")]) == "All 3 runs shown"
+			and BenchRuns.histogram_scope(sampled, [[("count", "9")]], timing) == "All 9 runs by wall time"
+	}
+
 	## One measurement across the runs in order. The dashed line is the
 	## median, and the axis spans what was measured, so drift is visible.
-	strip_layout : Str, Str, List(Decode.Row), Str -> Chart.Layout
-	strip_layout = |key, label, rs, picked| {
+	strip_layout : Str, Str, List(Decode.Row), Decode.Row, Str -> Chart.Layout
+	strip_layout = |key, label, rs, summary, picked| {
 		points = rs.fold(
 			[],
 			|acc, r| match (Decode.number(r, "run_idx"), Decode.number(r, key)) {
@@ -148,7 +204,8 @@ BenchRuns := [].{
 			return ChartFrame.none("Not recorded.")
 		}
 		ys = points.map(|p| p.y)
-		middle = Stats.median(ys)
+		# The recorded median is that of every run, drawn or not.
+		middle = Decode.number(summary, "median") ?? Stats.median(ys)
 		name = Chart.unit_of(label)
 		unit = if key == "ns" {
 			"ns"
@@ -181,10 +238,10 @@ BenchRuns := [].{
 		}
 	}
 
-	strip : Signal(ctx, List(Decode.Row)), Str, Str, Engine.State(ctx, Str) -> Elem(ctx)
-	strip = |rows, key, label, cursor| Engine.when(
+	strip : Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Str, Str, Engine.State(ctx, Str) -> Elem(ctx)
+	strip = |rows, metrics, key, label, cursor| Engine.when(
 		rows.map(|rs| rs.any(|r| !Decode.text(r, key).is_empty())),
-		|| ChartFrame.linked("bench-run-${key}", Chart.unit_of(label).title, rows.map2(cursor.signal(), |rs, picked| BenchRuns.strip_layout(key, label, rs, picked)), cursor),
+		|| ChartFrame.linked("bench-run-${key}", Chart.unit_of(label).title, { rows, metrics, picked: cursor.signal() }.Engine.Signal.map(|v| BenchRuns.strip_layout(key, label, v.rows, v.metrics.find_first(|r| Decode.text(r, "metric") == key) ?? [], v.picked)), cursor),
 		|| Engine.text(""),
 	)
 

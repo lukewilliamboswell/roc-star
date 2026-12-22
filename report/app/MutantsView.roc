@@ -161,7 +161,8 @@ MutantsView := [].{
 				),
 			],
 			subjects: Engine.const([]),
-			next: [Html.p_s(rows.map(MutantsView.advice), [])],
+			advice: rows.map(MutantsView.advice),
+			next: [],
 			details: [
 				{
 					id: "inputs",

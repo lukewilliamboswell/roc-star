@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>roc-star report</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%232456c7' d='M8 1l2 5h5l-4 3 1.6 5.5L8 11.300l-4.600 3.200L5 9 1 6h5z'/%3E%3C/svg%3E">
     <style>
       :root {
         --bg: #fbfaf8; --panel: #ffffff; --ink: #1d1b19; --muted: #6b6560; --line: #e4e0db;
@@ -330,7 +331,8 @@
       .suite-run-heading p { margin: 6px 0 0; }
       .suite-check-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
       .suite-check-tools .suite-filters { margin-right: auto; }
-      .suite-search { width: 208px; }
+      .suite-check-tools select { max-width: 172px; }
+      .suite-search { width: 184px; }
       .suite-match-count { color: var(--muted); white-space: nowrap; }
       .suite-group + .suite-group { margin-top: 28px; }
       .suite-group h2 { margin-bottom: 4px; }
@@ -338,8 +340,8 @@
       .suite-target:hover { background: var(--bg); }
       .suite-target:hover .suite-target-name { text-decoration-color: currentColor; }
       .suite-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-      .suite-report .suite-shared { margin: 14px 0 8px; color: var(--muted); }
-      .suite-target-identity { display: grid; min-width: 0; }
+      .suite-report .suite-shared { max-width: none; margin: 14px 0 8px; color: var(--muted); }
+      .suite-target-identity { display: grid; align-content: start; min-width: 0; }
       .suite-target-identity .suite-kind { overflow-wrap: anywhere; }
       .suite-target-name { font-weight: var(--strong); overflow-wrap: anywhere; text-decoration: underline 1px color-mix(in srgb, var(--muted) 60%, transparent); text-underline-offset: 3px; }
       .suite-summary { min-width: 0; overflow-wrap: break-word; }
@@ -383,6 +385,20 @@
       .suite-details dd { white-space: pre-wrap; }
       .check-commands { position: relative; }
       .check-commands ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+      .suite-option { white-space: nowrap; }
+      .check-facts + p { margin-top: 12px; }
+      .check-advice { max-width: 72ch; margin: 0 0 14px; }
+      .check-share { margin-top: 28px; }
+      .check-share[open] > summary { margin-bottom: 10px; }
+      .check-more-commands { margin-top: 12px; }
+      .check-more-commands > ul { margin-top: 10px; }
+      .suite-witness-tools { gap: 8px; }
+      .suite-witness-tools > .toolbar { display: contents; }
+      .suite-flame-readout { margin: 0; min-height: 1.5em; overflow-wrap: anywhere; }
+      .suite-flame-ranking > .bench-case-list { max-height: 22rem; margin-top: 8px; overflow: auto; }
+      .suite-flame-ranking button > span:first-child { min-width: 0; overflow-wrap: anywhere; text-align: left; }
+      .bench-verdict { display: grid; gap: 4px; }
+      .bench-verdict > p { margin: 0; }
       .check-command-row { display: grid; grid-template-columns: 190px minmax(0, 1fr) auto; gap: 4px 16px; align-items: start; }
       .check-command-row > :is(span, button) { margin-top: 4px; }
       .check-section > .check-commands > .check-shell { position: absolute; right: 0; bottom: calc(100% + 6px); }
@@ -573,7 +589,7 @@
         .suite-check-tools { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
         .suite-report .suite-check-tools .suite-filters { display: none; }
         .suite-kind-pick { display: block; }
-        .suite-check-tools select { width: 100%; }
+        .suite-check-tools select { width: 100%; max-width: none; }
         .suite-check-tools .suite-search { grid-column: 1 / -1; width: 100%; }
         .suite-check-tools:has(.suite-idle) > :is(.suite-match-count, .suite-idle) { display: none; }
         .suite-check-tools > button { justify-self: end; }

@@ -291,7 +291,7 @@ BenchPlots := [].{
 			},
 		)
 		has_line = line.len() > 1 and Set.from_list(used.map(|c| c.x)).len() == used.len()
-		drawn = placed.map(|c| BenchPlots.case_mark(c, metric, at, high))
+		drawn = placed.map(|c| BenchPlots.case_mark(c, metric, mode, at, high))
 		signs = drawn.fold([], |out, d| out.concat(d.marks))
 		kinds = drawn.fold([], |out, d| out.concat(d.keys))
 		present = |key| if kinds.any(|k| k == key.label) {
@@ -317,9 +317,16 @@ BenchPlots := [].{
 			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${Fmt.compact(x0)} to ${Fmt.unit(y1, unit)} at ${Fmt.compact(x1)}."
 			_ => "${Fmt.plural(placed.len(), "case", "cases")}."
 		}
+		against = match BenchPlots.verdict(data, fit) {
+			_ if limit_marks.is_empty() => ""
+			NoLimit => ""
+			Within(name) => " The cost stays within the declared ${name} limit."
+			Exceeds(name) => " The cost is over the declared ${name} limit."
+			NotJudged(name) => " The ${name} line is only a reference: the limit was not evaluated."
+		}
 		{
 			..ChartFrame.blank,
-			about: "${summary}${
+			about: "${summary}${against}${
 				if omitted > 0 {
 					" ${Fmt.plural(omitted, "case", "cases")} of size zero cannot be shown on this scale."
 				} else {
@@ -365,7 +372,7 @@ BenchPlots := [].{
 			selected,
 			keys: (
 				if has_line {
-					[{ label: "Median of the fitted cases", symbol: Line, color: "var(--c0)" }]
+					[{ label: "Case medians", symbol: Line, color: "var(--c0)" }]
 				} else {
 					[]
 				}
@@ -393,7 +400,7 @@ BenchPlots := [].{
 					} else {
 						[
 							{
-								label: "Declared limit: ${declared}${if (judged) "" else ", not judged"}",
+								label: if (judged) "Declared limit: ${declared}" else "${declared} reference · not evaluated",
 								symbol: Dashed,
 								color: limit_color,
 							},
@@ -403,8 +410,8 @@ BenchPlots := [].{
 		}
 	}
 
-	case_mark : BenchPlots.Case, Str, (F64, F64 -> List((F64, F64))), F64 -> { marks : List(ChartFrame.Mark), hits : List(ChartFrame.Hit), keys : List(Str) }
-	case_mark = |c, metric, at, high| {
+	case_mark : BenchPlots.Case, Str, Chart.Scale, (F64, F64 -> List((F64, F64))), F64 -> { marks : List(ChartFrame.Mark), hits : List(ChartFrame.Hit), keys : List(Str) }
+	case_mark = |c, metric, mode, at, high| {
 		id = Decode.text(c.row, "case_id")
 		name = BenchPlots.case_label(c.row)
 		failed = Decode.text(c.row, "failed_reason")
@@ -448,14 +455,19 @@ BenchPlots := [].{
 						("Case", Dot, "var(--c0)")
 					}
 					ci = match (Decode.number(c.metric, "ci_low"), Decode.number(c.metric, "ci_high")) {
-						(Ok(lo), Ok(hi)) => "95% CI ${Fmt.metric_value(lo, metric)} to ${Fmt.metric_value(hi, metric)}"
+						# The interval is in the unit of the axis.
+						(Ok(lo), Ok(hi)) => if mode == NormalizedPerX and c.x > 0 {
+							"95% CI ${Fmt.metric_value(lo / c.x, metric)} to ${Fmt.metric_value(hi / c.x, metric)} per unit"
+						} else {
+							"95% CI ${Fmt.metric_value(lo, metric)} to ${Fmt.metric_value(hi, metric)}"
+						}
 						_ => ""
 					}
 					faults = Decode.uint(c.row, "minor_page_faults")
 					label = Str.join_with(
 						[
 							name,
-							"${Fmt.metric_label(metric)} ${Fmt.metric_value(cost, metric)}",
+							"${Fmt.metric_label(metric)} ${Fmt.metric_value(cost, metric)} per case",
 							if c.x > 0 {
 								"${Fmt.metric_value(cost / c.x, metric)} per unit"
 							} else {
@@ -976,7 +988,7 @@ expect {
 		)
 		(areas.len(), frame.keys.last().map_ok(|k| k.label) ?? "")
 	}
-	drawn("1") == (1, "Declared limit: Linear") and drawn("0") == (0, "Declared limit: Linear, not judged")
+	drawn("1") == (1, "Declared limit: Linear") and drawn("0") == (0, "Linear reference · not evaluated") and drawn("0") != drawn("1")
 }
 
 ## A failed case is drawn as the cross that the legend names.

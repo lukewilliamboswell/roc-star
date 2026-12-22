@@ -1019,11 +1019,30 @@ Outcome := [].{
 		}
 	}
 
+	## A profile that stopped before its first input. What the build does to
+	## figures says nothing where there are none.
+	measured_nothing : Decode.Slice, Decode.Row -> Bool
+	measured_nothing = |data, row| {
+		here = Decode.text(row, "kind") == "profile" and Decode.text(row, "status") == "error"
+		here and Decode.missing(data, ["inputs"]).is_empty() and Decode.rows(data, "inputs").is_empty() and Decode.rows(data, "weights").is_empty()
+	}
+
+	expect {
+		row = [("target_id", "19"), ("kind", "profile"), ("status", "error")]
+		page = |inputs| [("run_meta", [[("instrumented", "1")]]), ("inputs", inputs)]
+		distorted = |inputs| Outcome.limits(page(inputs), row).any(|l| l.weight == Distorted)
+		!distorted([]) and distorted([[("input_id", "1")]])
+	}
+
 	## Every limit of one check, the most important first.
 	limits : Decode.Slice, Decode.Row -> List(Outcome.Limit)
 	limits = |data, row| {
 		measured = if Outcome.measures(Decode.text(row, "kind")) {
-			Outcome.run_limits(data).concat(Outcome.machine_limits(row))
+			if Outcome.measured_nothing(data, row) {
+				[]
+			} else {
+				Outcome.run_limits(data).concat(Outcome.machine_limits(row))
+			}
 		} else {
 			[]
 		}

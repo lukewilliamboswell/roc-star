@@ -98,13 +98,136 @@ WitnessView := [].{
 		{ is_trace: True, summary: Str.join_with(parts, " · "), snapshot_mode, rows }
 	}
 
-	copy_text : Signal(ctx, Str) -> Elem(ctx)
-	copy_text = |text| Engine.state(
+	## The recorded bytes that the page holds, two hex digits each.
+	hex_pairs : Str -> List(Str)
+	hex_pairs = |hex| {
+		digits = hex.to_utf8()
+		var $pairs = []
+		var $at = 0.U64
+		while $at + 1 < digits.len() {
+			$pairs = $pairs.append(Str.from_utf8_lossy(digits.drop_first($at).take_first(2)))
+			$at = $at + 2
+		}
+		$pairs
+	}
+
+	byte_of : Str -> U8
+	byte_of = |pair| pair.to_utf8().fold(
+		0,
+		|n, d| n.times_wrap(16).plus_wrap(
+			if d >= 'a' {
+				d.minus_wrap('a').plus_wrap(10)
+			} else {
+				d.minus_wrap('0')
+			},
+		),
+	)
+
+	## Bytes as text with nothing hidden: a printable character stands for
+	## itself, any other byte is `\x` and two hex digits.
+	escaped : List(Str) -> Str
+	escaped = |pairs| Str.join_with(
+		pairs.map(
+			|pair| {
+				b = WitnessView.byte_of(pair)
+				if b == '\\' {
+					"\\\\"
+				} else if b >= 32 and b < 127 {
+					Str.from_utf8_lossy([b])
+				} else {
+					"\\x${pair}"
+				}
+			},
+		),
+		"",
+	)
+
+	expect WitnessView.escaped(WitnessView.hex_pairs("524f432101000000000a5c")) == "ROC!\\x01\\x00\\x00\\x00\\x00\\x0a\\\\"
+
+	## What the page says about one saved input. `text` can be copied and typed
+	## again without a loss, `bytes` cannot be mistaken for text.
+	Shown : { size : Str, note : Str, text : Str, bytes : Str, hex : Str }
+
+	## A text that a reader can copy by eye.
+	is_plain : Str -> Bool
+	is_plain = |text| text == text.trim() and !text.contains("�") and text.to_utf8().all(|b| b == 10 or (b >= 32 and b != 127))
+
+	shown : Decode.Row -> WitnessView.Shown
+	shown = |r| {
+		hex = Decode.text(r, "hex_preview")
+		pairs = WitnessView.hex_pairs(hex)
+		told = Decode.text(r, "shown_text")
+		count = Decode.uint(r, "byte_len")
+		cut_ = pairs.len() < count
+		# The text is that of the saved bytes themselves, not of a value that
+		# was made from them.
+		start = Str.from_utf8_lossy(
+			pairs.take_first(
+				if cut_ {
+					pairs.len().max(4) - 4
+				} else {
+					pairs.len()
+				},
+			).map(WitnessView.byte_of),
+		)
+		literal = if cut_ {
+			!start.is_empty() and told.starts_with(start)
+		} else {
+			told == start
+		}
+		size = Fmt.plural(count, "byte", "bytes")
+		if pairs.is_empty() and count > 0 {
+			{ size, note: "", text: told, bytes: "", hex }
+		} else if count == 0 {
+			{ size, note: "The input is empty.", text: "", bytes: "", hex }
+		} else if literal and WitnessView.is_plain(told) {
+			{ size, note: "", text: told, bytes: "", hex }
+		} else if literal or told.is_empty() {
+			{
+				size,
+				note: Str.join_with(
+					[
+						"A byte that cannot be printed is written as \\x and two hex digits.",
+						if cut_ {
+							"Only the first ${pairs.len().to_str()} bytes are shown. The raw input has all ${Fmt.grouped(count)}."
+						} else {
+							""
+						},
+					].drop_if(Str.is_empty),
+					" ",
+				),
+				text: "",
+				bytes: WitnessView.escaped(pairs),
+				hex,
+			}
+		} else {
+			{ size: "Stored as ${size}", note: "The text below is the value that the check made from them.", text: told, bytes: "", hex }
+		}
+	}
+
+	expect {
+		row = |bytes, hex, told| [("byte_len", bytes), ("hex_preview", hex), ("shown_text", told)]
+		control = WitnessView.shown(row("10", "524f4321010000000000", "ROC!\u(1)\u(0)\u(0)\u(0)\u(0)\u(0)"))
+		value = WitnessView.shown(row("20", "52465a01", "LET"))
+		control.size == "10 bytes" and control.text.is_empty() and control.bytes == "ROC!\\x01\\x00\\x00\\x00\\x00\\x00"
+			and value.size == "Stored as 20 bytes" and value.text == "LET"
+			and WitnessView.shown(row("3", "4c4554", "LET")) == { size: "3 bytes", note: "", text: "LET", bytes: "", hex: "4c4554" }
+			and WitnessView.shown(row("0", "", "")).note == "The input is empty."
+			# A break inside a text stays a text. One at the end would be lost.
+			and WitnessView.shown(row("3", "610a62", "a\nb")).text == "a\nb"
+			and WitnessView.shown(row("2", "610a", "a\n")).bytes == "a\\x0a"
+			# Text of more than one byte a character, whole and cut.
+			and WitnessView.shown(row("2", "c3a9", "é")).text == "é"
+			and WitnessView.shown(row("9", "00414243c3", "")).note.contains("first 5 bytes")
+	}
+
+	copy_text : Str, Signal(ctx, Str) -> Elem(ctx)
+	copy_text = |label, text| Engine.state(
 		{ box: Engine.outbox({}), notice: "" },
 		|copied| Html.div(
 			"toolbar",
 			[
-				Html.button("Copy text", [], copied.update_by(text.lift(), |s, t| { box: s.box.post(t), notice: "" })),
+				Html.button(label, [], copied.update_by(text.lift(), |s, t| { box: s.box.post(t), notice: "" })),
 				Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
 				Engine.on_post(
 					copied.signal().map(|s| s.box),
@@ -155,19 +278,33 @@ WitnessView := [].{
 			},
 		)
 		shown_sig = row.map(|r| Decode.text(r, "shown_text"))
-		has_text = shown_sig.map(|t| !t.is_empty())
+		look = row.map(WitnessView.shown)
+		has_text = look.map(|l| !l.text.is_empty())
 		parsed = shown_sig.map(WitnessView.parse_recording)
-		details = SliceUi.detail("Saved input", row, [ReportTable.column("size_fmt", "Size"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes in hex")])
+		is_trace = parsed.map(|p| p.is_trace)
+		details = SliceUi.detail("Saved input", row, [ReportTable.column("size_fmt", "Stored size"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes in hex")])
 		excerpt = Html.div(
 			"",
 			[
-				Html.pre_s(shown_sig, [Engine.class("suite-source suite-witness-text")]),
-				Engine.when(has_text, || WitnessView.copy_text(shown_sig), || Engine.text("")),
+				Engine.when(
+					look.map(|l| !(l.text.is_empty() and l.bytes.is_empty())),
+					|| Html.pre_s(
+						look.map(
+							|l| if l.text.is_empty() {
+								l.bytes
+							} else {
+								l.text
+							},
+						),
+						[Engine.class("suite-source suite-witness-text"), Engine.test_id("witness-text")],
+					),
+					|| Engine.text(""),
+				),
 			],
 		)
 		save = WitnessView.download(token, id)
 		trace_view = Engine.when(
-			parsed.map(|p| p.is_trace),
+			is_trace,
 			|| Html.div(
 				"suite-lenses",
 				[
@@ -192,29 +329,43 @@ WitnessView := [].{
 					),
 				],
 			),
-			|| Engine.when(
-				has_text,
-				|| excerpt,
-				|| Engine.text(""),
-			),
-		)
-		bytes_block = Engine.when(
-			has_text,
-			|| Engine.element(
-				"details",
-				[],
+			|| Html.div(
+				"",
 				[
-					Engine.element("summary", [], [Engine.text("Size, hash and raw bytes")]),
-					details,
-					save,
+					Engine.element(
+						"p",
+						[Engine.class("check-note"), Engine.test_id("witness-size")],
+						[Engine.element("strong", [], [Engine.text_s(look.map(|l| l.size))]), Engine.text_s(look.map(|l| if (l.note.is_empty()) "" else ". ${l.note}"))],
+					),
+					excerpt,
 				],
 			),
-			|| Html.div("", [details, save]),
+		)
+		copies = Html.div(
+			"toolbar suite-witness-tools",
+			[
+				Engine.when(has_text, || WitnessView.copy_text("Copy text", look.map(|l| l.text)), || Engine.text("")),
+				Engine.when(
+					row.map2(look, |r, l| !l.hex.is_empty() and l.hex.count_utf8_bytes() == Decode.uint(r, "byte_len") * 2),
+					|| WitnessView.copy_text("Copy hex", look.map(|l| l.hex)),
+					|| Engine.text(""),
+				),
+				save,
+			],
+		)
+		# Two inputs of one text differ in their bytes, so the hash stays near.
+		bytes_block = Engine.element(
+			"details",
+			[],
+			[
+				Engine.element("summary", [], [Engine.text("Size, hash and hex")]),
+				details,
+			],
 		)
 		if compact {
-			Html.div("suite-witness-preview", [trace_view, bytes_block])
+			Html.div("suite-witness-preview", [trace_view, copies, bytes_block])
 		} else {
-			Html.div("suite-panel", [trace_view, bytes_block])
+			Html.div("suite-panel suite-witness-preview", [trace_view, copies, bytes_block])
 		}
 	}
 

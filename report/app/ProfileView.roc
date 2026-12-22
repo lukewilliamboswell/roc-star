@@ -5,6 +5,7 @@ import ChartFrame
 import Decode
 import DrawFlame
 import Fmt
+import Outcome
 import CheckPage
 import ProbeView
 import ReportTable
@@ -45,6 +46,8 @@ ProfileView := [].{
 				)
 				target = document.map(|d| Decode.first(d, "target"))
 				functions = document.map(ProfileView.app_functions)
+				has_inputs = items.map(|rs| !rs.is_empty())
+				has_stacks = document.map(|d| !ProfileView.series_keys(d).is_empty())
 				CheckPage.body({
 					data: document,
 					token,
@@ -52,65 +55,19 @@ ProfileView := [].{
 					row: target,
 					evidence_title: Engine.const("Where the time and memory went"),
 					evidence: [
-						Engine.state(
-							{ of: "", name: "Inputs" },
-							|lens| {
-								shown = lens.signal().map2(
-									subject.lift(),
-									|l, id| if l.of == id {
-										l.name
-									} else {
-										"Inputs"
-									},
-								)
-								Html.div(
-									"suite-lenses",
-									[
-										Html.div(
-											"tabs",
-											ProfileView.tabs.map(
-												|label| Html.button(
-													label,
-													[
-														Engine.class_s(
-															shown.map(
-																|now| if now == label {
-																	"tab active"
-																} else {
-																	"tab"
-																},
-															),
-														),
-														Engine.attr_s(
-															"aria-pressed",
-															shown.map(
-																|now| if now == label {
-																	"true"
-																} else {
-																	"false"
-																},
-															),
-														),
-													],
-													lens.update_by(subject.lift(), |_, of| { of, name: label }),
-												),
-											),
-										),
-										Engine.switch(
-											shown,
-											ProfileView.tabs,
-											|pane| if pane == "Inputs" {
-												ProfileView.inputs({ token: token.lift(), items: items.lift(), visible: visible.lift(), selection: selection.lift(), chosen: chosen.lift(), picked: picked.lift(), document: document.lift(), input })
-											} else {
-												ProfileView.stacks(document.lift(), token.lift(), source.state(), focus)
-											},
-										),
-									],
-								)
-							},
+						Engine.when(
+							has_inputs.map2(has_stacks, |some_inputs, some_stacks| !some_inputs and !some_stacks),
+							|| Engine.element("p", [Engine.test_id("profile-nothing")], [Engine.text_s(document.map(ProfileView.nothing))]),
+							|| Engine.when(
+								has_inputs,
+								|| ProfileView.panes({ token, items, visible, selection, chosen, picked, document, input }, subject, source, focus),
+								# What was sampled before the profile stopped is still of use.
+								|| ProfileView.stacks(document, token, source.state(), focus),
+							),
 						),
 					],
 					subjects: Engine.const([]),
+					advice: Engine.const(""),
 					next: [ProbeView.profile(token, target.map(|r| Decode.uint(r, "target_id")), probe_inputs, probe.lift())],
 					details: [
 						{ id: "inputs", label: "Saved inputs table", hidden: items.map(|rs| rs.is_empty()), body: || ProfileView.input_table(items) },
@@ -120,6 +77,77 @@ ProfileView := [].{
 			},
 		)
 	}
+
+	## Why there is nothing to show. The top of the page says what ended the
+	## profile.
+	nothing : Decode.Slice -> Str
+	nothing = |d| match Outcome.status_of(d, Decode.first(d, "target")) {
+		"error" | "finding" => "Profiling stopped before any input was measured, so there are no costs and no stacks to show."
+		"going" | "waiting" | "pending" | "running" => "No input has been measured yet."
+		_ => "The recording holds no measurements of this profile."
+	}
+
+	expect ProfileView.nothing([("run_meta", [[("status", "ok")]]), ("target", [[("target_id", "1"), ("kind", "profile"), ("status", "error")]])]).starts_with("Profiling stopped")
+
+	panes : ProfileView.Inputs(ctx, st), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	panes = |p, subject, source, focus| Engine.state(
+		{ of: "", name: "Inputs" },
+		|lens| {
+			shown = lens.signal().map2(
+				subject.lift(),
+				|l, id| if l.of == id {
+					l.name
+				} else {
+					"Inputs"
+				},
+			)
+			Html.div(
+				"suite-lenses",
+				[
+					Html.div(
+						"tabs",
+						ProfileView.tabs.map(
+							|label| Html.button(
+								label,
+								[
+									Engine.class_s(
+										shown.map(
+											|now| if now == label {
+												"tab active"
+											} else {
+												"tab"
+											},
+										),
+									),
+									Engine.attr_s(
+										"aria-pressed",
+										shown.map(
+											|now| if now == label {
+												"true"
+											} else {
+												"false"
+											},
+										),
+									),
+								],
+								lens.update_by(subject.lift(), |_, of| { of, name: label }),
+							),
+						),
+					),
+					Engine.switch(
+						shown,
+						ProfileView.tabs,
+						|pane| if pane == "Inputs" {
+							ProfileView.inputs({ token: p.token.lift(), items: p.items.lift(), visible: p.visible.lift(), selection: p.selection.lift(), chosen: p.chosen.lift(), picked: p.picked.lift(), document: p.document.lift(), input: p.input })
+						} else {
+							ProfileView.stacks(p.document.lift(), p.token.lift(), source.state(), focus)
+						},
+					),
+				],
+			)
+		},
+	)
 
 	# ------------------------------------------------------------- the inputs
 
@@ -136,35 +164,49 @@ ProfileView := [].{
 
 	inputs : ProfileView.Inputs(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	inputs = |p| Html.div(
-		"bench-split-main",
-		[
-			ProfileView.cost_plot(p),
-			Html.div(
-				"suite-panel suite-profile-selected",
-				[
-					Engine.element(
-						"h3",
-						[],
-						[
-							Engine.text_s(
-								p.selection.map(
-									|r| if r.is_empty() {
-										"No input was recorded"
-									} else {
-										"Selected input: ${ProfileView.input_name(r)}"
-									},
-								),
-							),
-						],
+	inputs = |p| {
+		many = p.items.map(|rs| rs.len() > 1)
+		Html.div_attrs(
+			[
+				Engine.class_s(
+					many.map(
+						|yes| if yes {
+							"bench-split-main"
+						} else {
+							"suite-lenses"
+						},
 					),
-					Html.p_s(p.selection.map(ProfileView.input_summary), [Engine.class("check-note")]),
-					WitnessView.preview(p.document, p.token, p.selection.map(|r| Decode.text(r, "witness_id"))),
-					Engine.when(p.visible.map(|rs| rs.len() > 1), || SliceUi.pick(p.visible.map(|rs| rs.map(|r| r.append(("choice", ProfileView.input_name(r))))), "input_id", "choice", "Saved input", p.input), || Engine.text("")),
-				],
-			),
-		],
-	)
+				),
+			],
+			[
+				# One input has no distribution to draw and nothing to choose.
+				Engine.when(many, || ProfileView.cost_plot(p), || Engine.text("")),
+				Html.div(
+					"suite-panel suite-profile-selected",
+					[
+						Engine.element(
+							"h3",
+							[],
+							[
+								Engine.text_s(
+									p.selection.map(
+										|r| if r.is_empty() {
+											"No input was recorded"
+										} else {
+											ProfileView.input_name(r)
+										},
+									),
+								),
+							],
+						),
+						CheckPage.facts(p.selection.map(ProfileView.input_facts)),
+						WitnessView.preview(p.document, p.token, p.selection.map(|r| Decode.text(r, "witness_id"))),
+						Engine.when(p.visible.map(|rs| rs.len() > 1), || SliceUi.pick(p.visible.map(|rs| rs.map(|r| r.append(("choice", ProfileView.input_name(r))))), "input_id", "choice", "Saved input", p.input), || Engine.text("")),
+					],
+				),
+			],
+		)
+	}
 
 	cost_plot : ProfileView.Inputs(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
@@ -303,13 +345,28 @@ ProfileView := [].{
 		}
 	}
 
-	## A figure that was not recorded is left out.
-	input_summary : Decode.Row -> Str
-	input_summary = |row| {
-		unit = |key, kind, words| Decode.number(row, key).map_ok(|value| "${words}${Fmt.unit(value, kind)}") ?? ""
-		instructions = Decode.number(row, "insns_median").map_ok(|value| "${Fmt.compact(value)} instructions") ?? ""
-		Str.join_with([unit("byte_len", "bytes", ""), unit("ns_median", "ns", "median "), unit("ns_iqr", "ns", "middle half within "), instructions, unit("alloc_bytes", "bytes", "allocated ")].drop_if(Str.is_empty), " · ")
+	## A figure that was not recorded is left out. The cost per byte divides
+	## by the stored bytes, not by the length of the text that is shown.
+	input_facts : Decode.Row -> List((Str, Str))
+	input_facts = |row| {
+		value = |key, kind| Decode.number(row, key).map_ok(|n| Fmt.unit(n, kind)) ?? ""
+		bytes = Decode.uint(row, "byte_len")
+		per_byte = match Decode.number(row, "ns_median") {
+			Ok(ns) if bytes > 0 => "${Fmt.unit(ns, "ns")} ÷ ${Fmt.plural(bytes, "stored byte", "stored bytes")} = ${Fmt.unit(ns / bytes.to_f64(), "ns")}"
+			_ => ""
+		}
+		[
+			("Median time", value("ns_median", "ns")),
+			("Middle half of the runs", "within ${value("ns_iqr", "ns")}"),
+			("Time per byte", per_byte),
+			("Instructions", Decode.number(row, "insns_median").map_ok(Fmt.compact) ?? ""),
+			("Allocated", value("alloc_bytes", "bytes")),
+			("Peak live bytes", value("peak_live_bytes", "bytes")),
+		].map(|(label, text)| (label, if (text == "within ") "" else text)).drop_if(|(_, text)| text.is_empty())
 	}
+
+	expect ProfileView.input_facts([("byte_len", "20"), ("ns_median", "538")]) == [("Median time", "538 ns"), ("Time per byte", "538 ns ÷ 20 stored bytes = 26.9 ns")]
+	expect ProfileView.input_facts([("byte_len", "0"), ("ns_median", "90")]) == [("Median time", "90 ns")]
 
 	input_table : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 	input_table = |items| ReportTable.named(
@@ -317,7 +374,7 @@ ProfileView := [].{
 		[
 			ProfileView.col("short", "Input"),
 			ProfileView.col("origin_fmt", "Origin"),
-			ProfileView.col("bytes_fmt", "Size"),
+			ProfileView.col("bytes_fmt", "Stored size"),
 			ProfileView.col("ns_fmt", "Median time"),
 			ProfileView.col("insns_fmt", "Instructions"),
 			ProfileView.col("alloc_fmt", "Allocated"),
@@ -405,7 +462,7 @@ ProfileView := [].{
 				out.append(Chart.key(s.label, s.series))
 			},
 		)
-		frame = Chart.layout_ext("profile-inputs", "Input size (bytes)", y_label, scale, Dots, points, selected_id, Err(NoCeiling))
+		frame = Chart.layout_ext("profile-inputs", "Stored input size (bytes)", y_label, scale, Dots, points, selected_id, Err(NoCeiling))
 		if frame.marks.is_empty() {
 			frame
 		} else {
@@ -440,12 +497,12 @@ ProfileView := [].{
 									Html.div(
 										"bench-section-head",
 										[
-											Html.h3("Which calls the cost was in", ""),
+											Html.h3("Cost by call stack", ""),
 											Html.select(
 												Engine.const("Profile series"),
 												displayed,
 												offered.map(|xs| Engine.Rows.distinct(xs, |s| s)),
-												{ key: |s| s, label: Fmt.metric_label },
+												{ key: |s| s, label: ProfileView.series_label },
 												[],
 												series.set_value(
 													|held, change| match change {
@@ -456,6 +513,7 @@ ProfileView := [].{
 											),
 										],
 									),
+									Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")]),
 									DrawFlame.bench_graph(document.lift(), displayed, focus),
 								],
 							)
@@ -497,6 +555,98 @@ ProfileView := [].{
 			}
 		},
 	)
+
+	## The build is the same for both CPU series. One leaves out the samples
+	## that landed inside the fuzzing instrumentation.
+	series_label : Str -> Str
+	series_label = |key| match key {
+		"cpu" => "CPU, all samples"
+		"cpu_uninstrumented" => "CPU, instrumentation left out"
+		_ => Fmt.metric_label(key)
+	}
+
+	## How complete the stacks of one series are. A share that was measured
+	## for other samples is named as theirs.
+	coverage : Decode.Slice, Str -> Str
+	coverage = |data, series| {
+		told = Decode.rows(data, "notes").map(|n| Decode.text(n, "message"))
+		between = |before, after| told.keep_oks(
+			|text| match text.split_first(before) {
+				Ok({ before: "", after: rest }) => rest.split_first(after).map_ok(|p| p.before).map_err(|_| Missing)
+				_ => Err(Missing)
+			},
+		).first().map_err(|_| Missing)
+		bounds = "Function shares are lower bounds."
+		if series.starts_with("cpu") {
+			rate = between("cpu: ", "% of stacks rooted") ?? (between("Only ", "% of the CPU samples") ?? "")
+			said = if rate.is_empty() {
+				"How many CPU samples have a whole stack was not recorded."
+			} else {
+				whole = (F64.from_str(rate) ?? 0) >= 98
+				"${rate}% of ${
+					if series == "cpu" {
+						"CPU samples"
+					} else {
+						"all CPU samples"
+					}
+				} reached the Roc entry point.${
+					if whole {
+						""
+					} else {
+						" ${bounds}"
+					}
+				}"
+			}
+			if series == "cpu" {
+				said
+			} else {
+				"The build had fuzzing instrumentation, and this series leaves out the samples inside it. ${said}${
+					if rate.is_empty() {
+						""
+					} else {
+						" The rate for this series alone was not recorded."
+					}
+				}"
+			}
+		} else {
+			unit = if series.contains("bytes") {
+				" The rate by bytes was not recorded."
+			} else {
+				""
+			}
+			match between("Only ", "% of the allocations") {
+				Ok(rate) => "${rate}% of allocation calls reached the Roc entry point. ${bounds}${unit}"
+				Err(_) => match between("allocations: ", " stacks did not reach") {
+					Ok(count) => "${count} allocation ${
+						if count == "1" {
+							"stack"
+						} else {
+							"stacks"
+						}
+					} did not reach the Roc entry point. ${bounds}"
+					Err(_) => if told.any(|text| text.starts_with("allocations: ")) {
+						"The recording notes no incomplete allocation stack."
+					} else {
+						"How many allocations have a whole stack was not recorded."
+					}
+				}
+			}
+		}
+	}
+
+	## No series borrows the rate of another one.
+	expect {
+		note = |text| [("target_id", "21"), ("message", text)]
+		data = [("notes", [note("cpu: 62.2% of stacks rooted at the Roc entry point roc_star_run; 62.2% of unwinds"), note("Only 62% of the CPU samples have a stack"), note("Only 50% of the allocations have a stack")])]
+		said = |series| ProfileView.coverage(data, series)
+		said("cpu") == "62.2% of CPU samples reached the Roc entry point. Function shares are lower bounds."
+			and said("cpu_uninstrumented").ends_with("The rate for this series alone was not recorded.")
+			and said("allocs") == "50% of allocation calls reached the Roc entry point. Function shares are lower bounds."
+			and said("alloc_bytes").ends_with("The rate by bytes was not recorded.")
+			and ProfileView.coverage([], "cpu").contains("not recorded")
+			and ProfileView.coverage([("notes", [note("allocations: 2 stacks did not reach the host boundary")])], "allocs").starts_with("2 allocation stacks")
+			and !ProfileView.coverage([("notes", [note("cpu: 99.9% of stacks rooted at x")])], "cpu").contains("lower bounds")
+	}
 
 	## Samples from the run without coverage counters show the real cost, so
 	## they come first.

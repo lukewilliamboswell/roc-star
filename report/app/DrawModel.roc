@@ -5,35 +5,34 @@ import Fmt
 
 DrawModel := [].{
 
-	## The steps checked at each distance from the start, by where they led.
+	## The states first found at each distance from the start.
 	frontier : List(Decode.Row), Decode.Row -> Chart.Layout
 	frontier = |depth, run| {
 		if depth.is_empty() {
 			return ChartFrame.none("No state counts were recorded.")
 		}
-		series = [("new_states", "var(--c0)"), ("revisited_transitions", "var(--muted)"), ("self_loops", "var(--warnc)")]
 		columns = depth.map(
 			|row| {
 				at = Decode.number(row, "depth") ?? 0
-				stack = series.fold(
-					{ y: 0.F64, out: [] },
-					|held, (key, color)| {
-						n = Decode.uint(row, key).to_f64()
-						if n == 0 {
-							held
-						} else {
-							{ y: held.y + n, out: held.out.append(Column({ x: at, from: held.y, to: held.y + n, step: 1, color })) }
-						}
-					},
-				)
+				found = Decode.uint(row, "new_states")
 				deadlocks = Decode.uint(row, "deadlocks")
+				place = if at == 0 {
+					"At the start"
+				} else {
+					"${Fmt.plural(Decode.uint(row, "depth"), "step", "steps")} from the start"
+				}
 				{
 					at,
-					top: stack.y,
-					marks: stack.out,
+					top: found.to_f64(),
 					hit: {
 						id: "",
-						label: "${Decode.text(row, "depth")} from the start · ${Fmt.plural(Decode.uint(row, "new_states"), "new state", "new states")} · ${Fmt.grouped(Decode.uint(row, "revisited_transitions"))} led to a state seen before · ${Fmt.grouped(Decode.uint(row, "self_loops"))} changed nothing${
+						label: "${place} · ${
+							if at == 0 {
+								Fmt.plural(found, "start state", "start states")
+							} else {
+								Fmt.plural(found, "new state", "new states")
+							}
+						}${
 							if deadlocks > 0 {
 								" · ${Fmt.plural(deadlocks, "state", "states")} with no further events"
 							} else {
@@ -41,7 +40,7 @@ DrawModel := [].{
 							}
 						}",
 						x: at,
-						y: stack.y,
+						y: found.to_f64(),
 						reach: Above,
 					},
 				}
@@ -53,23 +52,30 @@ DrawModel := [].{
 			"Bounded" => [RuleX(end + 0.55, "Search stopped here", "var(--warnc)")]
 			_ => []
 		}
+		starts = depth.keep_if(|r| Decode.uint(r, "depth") == 0).fold(0.U64, |n, r| n + Decode.uint(r, "new_states"))
 		{
 			..ChartFrame.blank,
-			about: "${Fmt.plural(depth.fold(0.U64, |n, r| n + Decode.uint(r, "new_states")), "state", "states")} found, by the number of steps from the start.",
+			about: "${Fmt.plural(depth.fold(0.U64, |n, r| n + Decode.uint(r, "new_states")), "state", "states")} by the number of steps from the start${
+				if starts > 0 {
+					", ${Fmt.plural(starts, "start state", "start states")} included"
+				} else {
+					""
+				}
+			}. A state counts once, at its shortest distance.",
 			x: { ..ChartFrame.axis("Steps from the start", "", [columns.fold(end, |least, c| least.min(c.at)) - 0.6, end + 0.6]), whole: True, pad: False },
-			y: ChartFrame.counts("Steps checked", columns.map(|c| c.top)),
-			marks: horizon.concat(columns.fold([], |out, c| out.concat(c.marks))),
+			y: ChartFrame.counts("New states", columns.map(|c| c.top)),
+			marks: horizon.concat(columns.keep_if(|c| c.top > 0).map(|c| Column({ x: c.at, from: 0, to: c.top, step: 1, color: if (c.at == 0) "var(--muted)" else "var(--c0)" }))),
 			hits: columns.map(|c| c.hit),
 			keys: [
-				("new_states", { label: "New states", symbol: Fill, color: "var(--c0)" }),
-				("revisited_transitions", { label: "Seen before", symbol: Fill, color: "var(--muted)" }),
-				("self_loops", { label: "No change", symbol: Fill, color: "var(--warnc)" }),
-			].keep_if(|(key, _)| depth.any(|row| Decode.uint(row, key) > 0)).map(|(_, k)| k),
+				{ label: "Start state", symbol: Fill, color: "var(--muted)" },
+				{ label: "New states", symbol: Fill, color: "var(--c0)" },
+			].keep_if(|k| columns.any(|c| c.top > 0 and (c.at == 0) == (k.label == "Start state"))),
 		}
 	}
 }
 
+## A step back to a state seen before, or to the same one, finds no state.
 expect {
-	frame = DrawModel.frontier([[("depth", "0"), ("new_states", "1")], [("depth", "1"), ("new_states", "3"), ("self_loops", "2")]], [("extent", "Exhausted")])
-	frame.hits.map(|h| h.y) == [1, 5] and frame.keys.map(|k| k.label) == ["New states", "No change"]
+	frame = DrawModel.frontier([[("depth", "0"), ("new_states", "1")], [("depth", "1"), ("new_states", "3"), ("self_loops", "2"), ("revisited_transitions", "4")]], [("extent", "Exhausted")])
+	frame.hits.map(|h| h.y) == [1, 3] and frame.keys.map(|k| k.label) == ["Start state", "New states"] and frame.hits.map(|h| h.label) == ["At the start · 1 start state", "1 step from the start · 3 new states"]
 }

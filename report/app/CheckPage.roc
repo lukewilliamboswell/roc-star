@@ -30,6 +30,9 @@ CheckPage := [].{
 		## Whose commands to offer. The commands of the whole target always follow.
 		subjects : Signal(ctx, List(CheckPage.Subject)),
 
+		## What to do before running anything, or empty.
+		advice : Signal(ctx, Str),
+
 		## Anything to do next besides running a command.
 		next : List(Elem(ctx)),
 		details : List(CheckPage.Detail(ctx)),
@@ -84,6 +87,7 @@ CheckPage := [].{
 					[Engine.class("check-section"), Engine.test_id("check-next")],
 					[
 						Html.h2("What to do next", ""),
+						Engine.when(props.advice.map(|text| !text.is_empty()), || Engine.element("p", [Engine.class("check-advice"), Engine.test_id("check-advice")], [CheckPage.rich(props.advice)]), || Engine.text("")),
 						CheckPage.fresh(props.data, || CheckPage.command_list(commands, props.kept.shell, "Commands")),
 						CheckPage.fresh(props.data, || Html.div("check-next-more", props.next)),
 						CheckPage.related(links, props.token, props.kept.ahead),
@@ -98,6 +102,23 @@ CheckPage := [].{
 					],
 				),
 				CheckPage.detail_section(props.data, details, props.kept.tab),
+				Engine.element(
+					"details",
+					[Engine.class("check-share"), Engine.test_id("check-share")],
+					[
+						Engine.element("summary", [], [Engine.text("Summary for a bug report")]),
+						CheckPage.fresh(
+							props.data,
+							|| CheckPage.snippet({
+								id: "summary",
+								title: "What the summary holds",
+								copy: "Copy report summary",
+								note: "It has no access token, file path, input or source. Read the names before you share it.",
+								text: props.data.map2(props.row, CheckPage.summary),
+							}),
+						),
+					],
+				),
 			],
 		)
 	}
@@ -392,8 +413,8 @@ CheckPage := [].{
 		}
 		state = match l.peer_status {
 			"finding" => ", failed"
-			"error" => ", did not finish"
-			"inconclusive" => ", no answer"
+			"error" => ", stopped early"
+			"inconclusive" => ", inconclusive"
 			"nothing_to_check" => ", had nothing to check"
 			_ => ""
 		}
@@ -501,50 +522,18 @@ CheckPage := [].{
 						),
 						|| Engine.text(""),
 					),
-					Engine.element(
-						"ul",
-						[Html.aria_label(title)],
-						[
-							Engine.each(
-								shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "command_id"))),
-								|entry| {
-									r = entry.item()
-									Engine.element(
-										"li",
-										[Engine.class("check-command-row")],
-										[
-											Html.span_s(r.map(|c| Decode.text(c, "label")), []),
-											Html.pre_s(r.map(|c| Decode.text(c, "text")), [Engine.class("suite-source check-command-text")]),
-											Html.button_s(
-												r.map2(
-													held.lift_row(),
-													|c, s| if s.copied == Decode.text(c, "command_id") {
-														"Copied"
-													} else {
-														"Copy"
-													},
-												),
-												[
-													Engine.test_id("check-copy-command"),
-													Engine.attr_s(
-														"aria-label",
-														r.map2(
-															held.lift_row(),
-															|c, s| if s.copied == Decode.text(c, "command_id") {
-																"Copied: ${Decode.text(c, "label")}"
-															} else {
-																"Copy command: ${Decode.text(c, "label")}"
-															},
-														),
-													),
-												],
-												state.lift_row().update_by(r, |s, c| { ..s, box: s.box.post((Decode.text(c, "command_id"), Decode.text(c, "text"))), copied: "" }),
-											),
-										],
-									)
-								},
-							),
-						],
+					CheckPage.command_rows(title, shown.map(|rs| rs.take_first(1)), state),
+					Engine.when(
+						shown.map(|rs| rs.len() > 1),
+						|| Engine.element(
+							"details",
+							[Engine.class("check-more-commands")],
+							[
+								Engine.element("summary", [], [Engine.text_s(shown.map(|rs| "Other commands (${(rs.len() - 1).to_str()})"))]),
+								CheckPage.command_rows("Other commands", shown.map(|rs| rs.drop_first(1)), state),
+							],
+						),
+						|| Engine.text(""),
 					),
 					Engine.when(all.map(|rs| rs.is_empty()), || Html.p("This recording has no command for this check.", "muted"), || Engine.text("")),
 					Html.p_s(
@@ -564,9 +553,83 @@ CheckPage := [].{
 		},
 	)
 
+	Copying : { box : Engine.Outbox((Str, Str)), copied : Str, blocked : Bool }
+
+	command_rows : Str, Signal(ctx, List(Decode.Row)), Engine.State(ctx, CheckPage.Copying) -> Elem(ctx)
+	command_rows = |title, rows, state_| {
+		state = state_
+		held = state.signal()
+		Engine.element(
+			"ul",
+			[Html.aria_label(title)],
+			[
+				Engine.each(
+					rows.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "command_id"))),
+					|entry| {
+						r = entry.item()
+						Engine.element(
+							"li",
+							[Engine.class("check-command-row")],
+							[
+								Html.span_s(r.map(|c| Decode.text(c, "label")), []),
+								Engine.element("pre", [Engine.class("suite-source check-command-text")], [CheckPage.wrapped(r.map(|c| Decode.text(c, "text")))]),
+								Html.button_s(
+									r.map2(
+										held.lift_row(),
+										|c, s| if s.copied == Decode.text(c, "command_id") {
+											"Copied"
+										} else {
+											"Copy"
+										},
+									),
+									[
+										Engine.test_id("check-copy-command"),
+										Engine.attr_s(
+											"aria-label",
+											r.map2(
+												held.lift_row(),
+												|c, s| if s.copied == Decode.text(c, "command_id") {
+													"Copied: ${Decode.text(c, "label")}"
+												} else {
+													"Copy command: ${Decode.text(c, "label")}"
+												},
+											),
+										),
+									],
+									state.lift_row().update_by(r, |s, c| { ..s, box: s.box.post((Decode.text(c, "command_id"), Decode.text(c, "text"))), copied: "" }),
+								),
+							],
+						)
+					},
+				),
+			],
+		)
+	}
+
+	## A command with each option name in one piece: a browser breaks a line
+	## after a hyphen. The text itself is as the server sent it.
+	command_parts : Str -> List({ text : Str, look : Str })
+	command_parts = |text| {
+		pieces = text.split_on("--")
+		first = pieces.first() ?? ""
+		pieces.drop_first(1).fold(
+			[{ text: first, look: "" }],
+			|out, piece| {
+				bytes = piece.to_utf8()
+				size = bytes.find_first_index(|b| !((b >= 'a' and b <= 'z') or b == '-')) ?? bytes.len()
+				out.append({ text: "--${Str.from_utf8_lossy(bytes.take_first(size))}", look: "suite-option" }).append({ text: Str.from_utf8_lossy(bytes.drop_first(size)), look: "" })
+			},
+		).drop_if(|p| p.text.is_empty())
+	}
+
+	expect CheckPage.command_parts("& 'C:\\é\\c.exe' suite '--target=a' --only=fuzz") == [{ text: "& 'C:\\é\\c.exe' suite '", look: "" }, { text: "--target", look: "suite-option" }, { text: "=a' ", look: "" }, { text: "--only", look: "suite-option" }, { text: "=fuzz", look: "" }]
+
+	wrapped : Signal(ctx, Str) -> Elem(ctx)
+	wrapped = |text| Engine.each(text.map(|t| Engine.Rows.by_position(CheckPage.command_parts(t))), |part| Html.span_s(part.item().map(|p| p.text), [Engine.class_s(part.item().map(|p| p.look))]))
+
 	## Text to paste into a Roc file. `text` must compile once the reader has
 	## filled in the one name that `note` tells them about.
-	snippet : { title : Str, note : Str, text : Signal(ctx, Str) } -> Elem(ctx)
+	snippet : { id : Str, title : Str, copy : Str, note : Str, text : Signal(ctx, Str) } -> Elem(ctx)
 	snippet = |props| Engine.when(
 		props.text.map(|t| !t.is_empty()),
 		|| Engine.state(
@@ -594,11 +657,11 @@ CheckPage := [].{
 							"check-command-head",
 							[
 								Html.h3(props.title, ""),
-								Html.button("Copy", [Engine.class("small"), Engine.test_id("check-copy-roc"), Html.aria_label("Copy Roc code: ${props.title}")], state.update_by(text, |s, t| { box: s.box.post(t), notice: "" })),
+								Html.button(props.copy, [Engine.class("small"), Engine.test_id("check-copy-${props.id}"), Html.aria_label("${props.copy}: ${props.title}")], state.update_by(text, |s, t| { box: s.box.post(t), notice: "" })),
 							],
 						),
 						Html.p(props.note, "check-note"),
-						Html.pre_s(text, [Engine.class("suite-source check-command-text"), Engine.test_id("check-roc")]),
+						Html.pre_s(text, [Engine.class("suite-source check-command-text"), Engine.test_id("check-${props.id}")]),
 						Html.p_s(state.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
 					],
 				)
@@ -606,6 +669,47 @@ CheckPage := [].{
 		),
 		|| Engine.text(""),
 	)
+
+	## What a bug report needs, without what a reader may not want to send. A
+	## limit that could hold a path is left out.
+	summary : Decode.Slice, Decode.Row -> Str
+	summary = |data, row| {
+		meta = Decode.first(data, "run_meta")
+		link = Route.link(Route.target(Decode.text(row, "kind"), Decode.uint(row, "target_id")), "")
+		line = |label, text| if text.is_empty() {
+			[]
+		} else {
+			["${label}: ${text}"]
+		}
+		gaps = Outcome.limits(data, row).map(|l| l.text).drop_if(|text| text.contains("/") or text.contains("\\"))
+		Str.join_with(
+			[
+				line("Check", Decode.text(row, "name")),
+				line("Kind", Outcome.kind_name(Outcome.kind_of(data, row))),
+				line("Result", Outcome.target(data, row).badge),
+				line("Page", (link.split_first("?").map_ok(|p| p.before)) ?? link),
+				line("roc-star", Decode.text(meta, "platform_release")),
+				line("Revision", Decode.text(meta, "git_rev")),
+				line("System", Str.join_with([Decode.text(meta, "os"), Decode.text(meta, "arch")].drop_if(Str.is_empty), " ")),
+				if gaps.is_empty() {
+					[]
+				} else {
+					["Not checked:"].concat(gaps.map(|gap| "- ${gap}"))
+				},
+			].join(),
+			"\n",
+		)
+	}
+
+	expect {
+		data = [
+			("run_meta", [[("status", "ok"), ("os", "windows"), ("command", "C:\\me\\check.exe suite"), ("executable", "C:\\me\\check.exe")]]),
+			("notes", [[("note_id", "1"), ("target_id", "2"), ("severity", "caveat"), ("code", "stacks_incomplete"), ("message", "Read C:\\me\\secret.roc")]]),
+			("findings", [[("target_id", "2"), ("message", "bad input 77"), ("finding_kind", "roc_crash")]]),
+		]
+		text = CheckPage.summary(data, [("target_id", "2"), ("name", "parser"), ("kind", "fuzz"), ("status", "finding")])
+		text.starts_with("Check: parser\nKind: ") and text.contains("Result: Failed\nPage: ") and !text.contains("me\\") and !text.contains("token") and !text.contains("77")
+	}
 
 	## A short row of figures with plain labels.
 	facts : Signal(ctx, List((Str, Str))) -> Elem(ctx)

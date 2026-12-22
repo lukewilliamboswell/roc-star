@@ -12,6 +12,7 @@ import Outcome
 import ReportTable
 import SliceUi
 import SourcePane
+import Stats
 
 BenchSuiteView := [].{
 	col = ReportTable.column
@@ -211,7 +212,7 @@ BenchSuiteView := [].{
 										Html.div(
 											"suite-panel",
 											[
-												Html.div("bench-section-head", [Html.h3("Which calls the cost was in", ""), series_control]),
+												Html.div("bench-section-head", [Html.h3("Cost by call stack", ""), series_control]),
 												Html.p_s(case_.map(BenchSuiteView.stack_note), [Engine.class("check-note"), Engine.test_id("bench-stacks")]),
 												BenchSuiteView.flame_graph(path, key, all_cases, case_, scenario, series, compare, focus),
 											],
@@ -245,7 +246,13 @@ BenchSuiteView := [].{
 												Html.div(
 													"bench-section-head",
 													[
-														Html.p_s(d.map2(metric, BenchSuiteView.growth_line), [Engine.test_id("bench-fit")]),
+														Html.div(
+															"bench-verdict",
+															[
+																Html.p_s(d.map2(metric, BenchSuiteView.growth_line), [Engine.test_id("bench-fit")]),
+																Engine.when(d.map2(metric, |doc, name| !BenchSuiteView.limit_line(doc, name).is_empty()), || Engine.element("p", [Engine.test_id("bench-limit")], [CheckPage.rich(d.map2(metric, BenchSuiteView.limit_line))]), || Engine.text("")),
+															],
+														),
 														Html.div(
 															"toolbar",
 															[
@@ -274,6 +281,7 @@ BenchSuiteView := [].{
 														),
 													],
 												),
+												Html.p_s(d.map2(metric, BenchSuiteView.provenance), [Engine.class("check-note"), Engine.test_id("bench-provenance")]),
 												Html.p_s(
 													own.map(
 														|s| if s.scale == NormalizedPerX {
@@ -308,11 +316,12 @@ BenchSuiteView := [].{
 													[],
 													[
 														Engine.text_s(
-															axes.map(
-																|groups| if groups.len() == 2 {
+															axes.map2(
+																metric,
+																|groups, name| if groups.len() == 2 {
 																	"Each case, by ${groups.first() ?? ""} and ${groups.last() ?? ""}"
 																} else {
-																	"Median of each case"
+																	"Median ${BenchSuiteView.in_sentence(name)} per case"
 																},
 															),
 														),
@@ -347,6 +356,7 @@ BenchSuiteView := [].{
 			),
 			evidence: [analysis],
 			subjects: Engine.const([]),
+			advice: data.map(BenchSuiteView.advice),
 			next: [probe],
 			details: [
 				{ id: "case", label: "Every figure for the selected case", hidden: case_metrics.map(|rs| rs.is_empty()), body: || BenchSuiteView.measurements(case_metrics) },
@@ -726,7 +736,17 @@ BenchSuiteView := [].{
 		why = Decode.text(fit, "unsettled_reason")
 		top = Outcome.target(data, Decode.first(data, "target")).sentence
 		told = |name| top.contains("declared ${name} limit") or top.contains("declared limit of ${name}")
-		growth = "${friendly(metric)} growth: ${class}"
+		instrumented = Decode.text(Decode.first(data, "run_meta"), "instrumented") == "1" and metric.ends_with("ns")
+		growth = if instrumented and class != "unsettled" {
+			"In this instrumented run, ${BenchSuiteView.in_sentence(metric)} looks ${class}"
+		} else {
+			"${friendly(metric)} growth: ${class}"
+		}
+		because = if why.is_empty() {
+			"."
+		} else {
+			": ${why}."
+		}
 		own = match BenchPlots.verdict(data, fit) {
 			_ if class.is_empty() => ""
 			Exceeds(name) if told(name) => ""
@@ -736,22 +756,114 @@ BenchSuiteView := [].{
 			} else {
 				"${growth}."
 			}
-			Within(name) => "${growth}, within the declared limit of ${name}."
-			Exceeds(name) => "${growth}, over the declared limit of ${name}."
-			NotJudged(name) => "${growth}. It was not judged against the declared limit of ${name}${
-				if why.is_empty() {
-					""
-				} else {
-					": ${why}"
-				}
-			}."
-			NoLimit => if why.is_empty() {
-				"${growth}."
-			} else {
-				"${growth}: ${why}."
-			}
+			NoLimit | NotJudged(_) => "${growth}${because}"
+			_ => "${growth}."
 		}
 		Str.join_with([own, BenchSuiteView.steeper(data, metric)].drop_if(Str.is_empty), " ")
+	}
+
+	## A label inside a sentence. "CPU time" keeps its capitals.
+	in_sentence : Str -> Str
+	in_sentence = |metric| {
+		label = friendly(metric)
+		if label.starts_with("CPU") {
+			label
+		} else {
+			Outcome.lower_first(label)
+		}
+	}
+
+	expect BenchSuiteView.in_sentence("cpu_ns") == "CPU time" and BenchSuiteView.in_sentence("alloc_bytes") == "requested bytes"
+
+	## What the plotted cost says about the declared limit, apart from the
+	## shape of its growth: a shape that was measured is not a verdict.
+	limit_line : Decode.Slice, Str -> Str
+	limit_line = |data, metric| match BenchPlots.verdict(data, BenchPlots.growth_for(data, metric)) {
+		NoLimit => ""
+		Within(name) => "It is within the declared ${name} limit."
+		Exceeds(name) => "It is over the declared ${name} limit."
+		NotJudged(name) => Str.join_with(["The ${name} limit was not evaluated.", BenchSuiteView.advice(data)].drop_if(Str.is_empty), " ")
+	}
+
+	## What makes the next run able to judge the declared limit.
+	advice : Decode.Slice -> Str
+	advice = |data| {
+		unjudged = Decode.rows(data, "growth").any(
+			|fit| match BenchPlots.verdict(data, fit) {
+				NotJudged(_) => True
+				_ => False
+			},
+		)
+		if !unjudged {
+			return ""
+		}
+		sizes = Set.from_list(
+			Decode.rows(data, "cases").keep_if(|r| !BenchPlots.is_repeat(r) and Decode.text(r, "failed_reason").is_empty()).keep_oks(
+				|r| match Decode.number(r, "x_value") {
+					Ok(x) if x > 1 => Ok(x)
+					_ => Err(Missing)
+				},
+			),
+		).to_list()
+		(low, high) = (Stats.min(sizes), Stats.max(sizes))
+		more = if sizes.is_empty() or (sizes.len() > 2 and high >= 4 * low) {
+			""
+		} else if sizes.len() == 2 and high >= 4 * low {
+			middle = F64.pow(low * high, 0.5).round_to_u64_try() ?? 0
+			"add a third size, for example ${Fmt.grouped(middle)}"
+		} else {
+			"measure at least three sizes, the largest four times the smallest or more"
+		}
+		build = if Decode.text(Decode.first(data, "run_meta"), "instrumented") == "1" {
+			"build without `--fuzz`"
+		} else {
+			""
+		}
+		steps = [more, build].drop_if(Str.is_empty)
+		if steps.is_empty() {
+			""
+		} else {
+			"To judge the growth, ${Str.join_with(steps, ", and ")}."
+		}
+	}
+
+	expect {
+		page = |instrumented, sizes, over| [
+			("run_meta", [[("headline_metric", "ns"), ("instrumented", instrumented)]]),
+			("cases", sizes.map(|x| [("case_id", x), ("x_value", x)])),
+			("growth", [[("metric", "ns"), ("class", "quadratic"), ("max_growth_declared", "Linear")].concat(over)]),
+		]
+		said = |instrumented, sizes, over| BenchSuiteView.limit_line(page(instrumented, sizes, over), "ns")
+		said("1", ["1024", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, add a third size, for example ${Fmt.grouped(2048)}, and build without `--fuzz`."
+			and said("1", ["1024", "2048", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, build without `--fuzz`."
+			and said("0", ["1024"], []).contains("at least three sizes")
+			and said("0", ["1024", "2048", "4096"], []) == "The Linear limit was not evaluated."
+			# A valid failure keeps its verdict and has no such advice.
+			and said("0", ["1024", "2048", "4096"], [("max_growth_judged", "1"), ("max_growth_over", "1")]) == "It is over the declared Linear limit."
+			and BenchSuiteView.advice(page("1", ["1", "2"], [("max_growth_judged", "1"), ("max_growth_over", "1")])).is_empty()
+	}
+
+	## Where the figures of the selected cost come from, and what can change
+	## them. A limit of one source is not said about another.
+	provenance : Decode.Slice, Str -> Str
+	provenance = |data, metric| {
+		inflated = if Decode.text(Decode.first(data, "run_meta"), "instrumented") == "1" {
+			" Fuzzing instrumentation makes it higher than normal."
+		} else {
+			""
+		}
+		match metric {
+			"cpu_ns" => "Processor time of the measured thread. Caches and the clock speed can change it.${inflated}"
+			"ns" => "Elapsed time by the monotonic clock. Other programs can make it longer.${inflated}"
+			"instructions" | "cycles" | "ipc" | "effective_ghz" => "Read from the hardware counters.${inflated}"
+			"allocs" | "alloc_bytes" | "requested_bytes" | "realloc_moved_bytes" | "moved_bytes" | "peak_live_bytes" | "short_lived_allocs" => "Counted by the allocator, not timed."
+			_ => ""
+		}
+	}
+
+	expect {
+		data = [("run_meta", [[("instrumented", "1")]])]
+		BenchSuiteView.provenance(data, "cpu_ns").contains("instrumentation") and !BenchSuiteView.provenance(data, "alloc_bytes").contains("instrumentation") and !BenchSuiteView.provenance([], "ns").contains("instrumentation")
 	}
 
 	## Another cost that grows faster than the plotted one and than linearly.
@@ -1385,14 +1497,24 @@ expect {
 	failed = page.drop_if(|(key, _)| key == "target").append(("target", [[("target_id", "1"), ("kind", "bench_workload"), ("status", "finding"), ("failure_reason", "Wall time grows quadratically with size (n^1.91), over the declared Linear limit")]]))
 	line = BenchSuiteView.growth_line(failed, "ns")
 	line == "Requested bytes growth is steeper: n^2.05 (quadratic)."
-		and BenchSuiteView.growth_line(page, "ns").starts_with("Wall time growth: n^1.91 (quadratic), over the declared limit of Linear.")
+		and BenchSuiteView.growth_line(page, "ns").starts_with("Wall time growth: n^1.91 (quadratic).")
+		and BenchSuiteView.limit_line(page, "ns") == "It is over the declared Linear limit."
 		and BenchSuiteView.growth_line(failed, "alloc_bytes") == "Requested bytes growth: n^2.05 (quadratic)."
 		and BenchSuiteView.over_limit(page) == "ns"
 }
 
 expect {
 	page = growth_page("full", [("max_growth_declared", "Linear"), ("max_growth_over", "0"), ("max_growth_judged", "0")])
-	BenchSuiteView.growth_line(page, "ns").contains("not judged against the declared limit of Linear") and !BenchSuiteView.growth_line(page, "alloc_bytes").contains("limit")
+	fuzzed = page.map(
+		|(key, rows)| if key == "run_meta" {
+			(key, rows.map(|r| r.append(("instrumented", "1"))))
+		} else {
+			(key, rows)
+		},
+	)
+	BenchSuiteView.limit_line(page, "ns").starts_with("The Linear limit was not evaluated.") and BenchSuiteView.limit_line(page, "alloc_bytes").is_empty()
+		and BenchSuiteView.growth_line(fuzzed, "ns").starts_with("In this instrumented run, wall time looks n^1.91 (quadratic).")
+		and BenchSuiteView.growth_line(fuzzed, "alloc_bytes").starts_with("Requested bytes growth: ")
 }
 
 ## A limit that was not judged leaves the measured growth to say, once.

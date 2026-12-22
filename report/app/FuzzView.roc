@@ -23,6 +23,8 @@ FuzzView := [].{
 			evidence_title: data.map(
 				|d| if !Decode.rows(d, "findings").is_empty() {
 					"The failing input"
+				} else if FuzzView.is_trace_target(d) and Decode.rows(d, "examples").is_empty() {
+					"What a recording would decide"
 				} else if FuzzView.is_trace_target(d) {
 					"What was replayed"
 				} else {
@@ -59,6 +61,7 @@ FuzzView := [].{
 					[{ kind: "finding", id: Decode.text(f, "finding_id") }]
 				},
 			),
+			advice: data.map(FuzzView.advice),
 			next: [],
 			details: [
 				{ id: "progress", label: "Progress", hidden: data.map(|d| Decode.rows(d, "progress").is_empty()), body: || FuzzView.progress(data, token, witness, kept.shell) },
@@ -105,6 +108,27 @@ FuzzView := [].{
 			],
 			kept,
 		})
+	}
+
+	## A trace without a recording needs one before it can say anything.
+	advice : Decode.Slice -> Str
+	advice = |d| {
+		row = Decode.first(d, "target")
+		if Outcome.status_of(d, row) != "nothing_to_check" or !FuzzView.is_trace_target(d) {
+			return ""
+		}
+		name = Decode.text(row, "name")
+		quoted = if name.contains("'") {
+			"NAME"
+		} else {
+			"'${name}'"
+		}
+		"Add a recording to the examples of this target. Or check a recorded database with this executable and `validate DATABASE.sqlite --target=${quoted} --query-file=QUERY.sql`."
+	}
+
+	expect {
+		page = |status| [("target", [[("target_id", "1"), ("name", "the lock"), ("kind", "fuzz"), ("status", status)]]), ("notes", [[("target_id", "1"), ("code", "trace_target")]])]
+		FuzzView.advice(page("nothing_to_check")).contains("`validate DATABASE.sqlite --target='the lock' --query-file=QUERY.sql`") and FuzzView.advice(page("finding")).is_empty()
 	}
 
 	is_trace_target : Decode.Slice -> Bool
@@ -163,7 +187,12 @@ FuzzView := [].{
 			},
 			some("property_rejected", "Rejected by the check"),
 			some("decode_rejected", "Did not decode"),
-			count("fuzz_examples_total", "Declared examples"),
+			if attempted == 0 and (!Decode.rows(data, "findings").is_empty() or Decode.uint(a, "fuzz_examples_total") == 0) {
+				# The page names the example that failed, or says that there is none.
+				[]
+			} else {
+				count("fuzz_examples_total", "Declared examples")
+			},
 		].join()
 	}
 
@@ -188,6 +217,11 @@ FuzzView := [].{
 				|| Engine.text(""),
 			),
 			CheckPage.facts(finding.map(FuzzView.comparison)),
+			Engine.when(
+				data.map2(finding, |d, f| !FuzzView.origin(d, f).is_empty()),
+				|| Engine.element("p", [Engine.test_id("fuzz-finding-origin")], [CheckPage.rich(data.map2(finding, FuzzView.origin))]),
+				|| Engine.text(""),
+			),
 			CheckPage.fresh(
 				data,
 				|| Engine.state(
@@ -293,6 +327,39 @@ FuzzView := [].{
 		],
 	)
 
+	## Which declared example failed. A failure without one says nothing: only
+	## an example's own record names it.
+	origin : Decode.Slice, Decode.Row -> Str
+	origin = |data, f| {
+		witness = Decode.text(f, "witness_id")
+		match Decode.rows(data, "examples").find_first(|e| !witness.is_empty() and Decode.text(e, "witness_id") == witness and ["failed", "trace_violation"].contains(Decode.text(e, "outcome"))) {
+			Err(_) => ""
+			Ok(e) => {
+				verb = if Decode.text(f, "finding_kind") == "roc_crash" {
+					"crashed"
+				} else {
+					"failed"
+				}
+				before = if Decode.uint(Decode.first(data, "assurance"), "fuzz_attempted") == 0 {
+					" before random testing began"
+				} else {
+					""
+				}
+				"The declared example `${Decode.text(e, "name")}` ${verb}${before}."
+			}
+		}
+	}
+
+	expect {
+		example = |outcome| [("name", "seed"), ("witness_id", "3"), ("outcome", outcome)]
+		page = |outcome, tried_| [("examples", [example(outcome)]), ("assurance", [[("fuzz_attempted", tried_)]])]
+		crash_ = [("witness_id", "3"), ("finding_kind", "roc_crash")]
+		FuzzView.origin(page("failed", "0"), crash_) == "The declared example `seed` crashed before random testing began."
+			and FuzzView.origin(page("failed", "9"), [("witness_id", "3"), ("finding_kind", "budget")]) == "The declared example `seed` failed."
+			and FuzzView.origin(page("passed", "0"), crash_).is_empty()
+			and FuzzView.origin(page("failed", "0"), [("witness_id", "4")]).is_empty()
+	}
+
 	no_input : Decode.Row -> Str
 	no_input = |f| if Decode.text(f, "input_captured") == "0" {
 		"The input that failed was too large to save, or the process ended before it could be saved."
@@ -342,11 +409,12 @@ FuzzView := [].{
 		budget = if metric.is_empty() {
 			[]
 		} else {
-			[("Measured", Fmt.metric_label(metric)), ("Budget", value("budget_limit")), ("Used", value("budget_value"))]
+			[(Fmt.metric_label(metric), value("budget_value")), ("Budget", value("budget_limit"))]
 		}
 		contract.concat(budget)
 	}
 
+	expect FuzzView.comparison([("budget_metric", "allocs"), ("budget_limit", "1"), ("budget_value", "15")]) == [(Fmt.metric_label("allocs"), "15"), ("Budget", "1")]
 	expect FuzzView.comparison([("contract_expected", "division by zero"), ("contract_actual", "")]) == [("Expected crash", "division by zero"), ("What happened", "It did not crash")]
 	expect FuzzView.comparison([("finding_kind", "roc_crash"), ("message", "bang")]).is_empty()
 
@@ -380,6 +448,7 @@ FuzzView := [].{
 			"0" => if Decode.uint(g, "hit_inputs") > 0 {
 				{ text: "Reached only by a failing input", tone: Caution }
 			} else match Decode.text(g, "tried") {
+				"unplayed" => { text: "Not evaluated", tone: Caution }
 				"none" => { text: "Not checked", tone: Caution }
 				"going" => { text: "Not reached yet", tone: Neutral }
 				"stopped" => { text: "Not reached before the check stopped", tone: Caution }
@@ -399,7 +468,8 @@ FuzzView := [].{
 		status = Outcome.status_of(d, Decode.first(d, "target"))
 		untried = Decode.uint(a, "fuzz_attempted") == 0 and Decode.rows(d, "examples").is_empty()
 		progress_ = match status {
-			"nothing_to_check" | "waiting" | "pending" => "none"
+			"nothing_to_check" => "unplayed"
+			"waiting" | "pending" => "none"
 			"going" => "going"
 			"running" | "not_run" | "error" => if untried {
 				"none"
@@ -421,14 +491,14 @@ FuzzView := [].{
 		]
 		said = |d| FuzzView.goal_rows(d).map(|g| (FuzzView.goal_result(g).text, FuzzView.goal_hits(g)))
 		one = [[("outcome", "passed")]]
-		said(page("nothing_to_check", "", [])) == [("Not checked", "—")]
+		said(page("nothing_to_check", "", [])) == [("Not evaluated", "—")]
 			and said(page("error", "interrupted", [])) == [("Not checked", "—")]
 			and said(page("error", "deadline", one)) == [("Not reached before the check stopped", "0")]
 			and said(page("verified", "", one)) == [("Not reached", "0")]
 	}
 
 	goal_hits : Decode.Row -> Str
-	goal_hits = |g| if Decode.text(g, "tried") == "none" {
+	goal_hits = |g| if ["none", "unplayed"].contains(Decode.text(g, "tried")) {
 		"—"
 	} else {
 		Fmt.grouped(Decode.uint(g, "hit_inputs"))
