@@ -46,7 +46,11 @@ linear = raw("linear", [1, 2, 3, 4], |bytes| if (copies(bytes, 1) == 0) Fuzz.rej
 square = raw("square", [1, 2, 3, 4], |bytes| if (copies(bytes, bytes.len()) == 1) Fuzz.reject else Fuzz.keep)
 
 ## Any input of two bytes or more runs for minutes, or asks for 700 MB.
-slow = raw("slow", [1], |bytes| if (bytes.len() > 1 and spin(100_000_000_000) == 0) Fuzz.reject else Fuzz.keep)
+slow = raw("slow", [1], never_ends_when_explored)
+
+## Both numbers depend on the input. With fixed ones the compiler can know the
+## answer and drop the loop.
+never_ends_when_explored = |bytes| if (bytes.len() > 1 and spin(100_000_000_000 + bytes.len()) == bytes.len()) Fuzz.reject else Fuzz.keep
 
 hungry = raw("hungry", [1], |bytes| if (bytes.len() > 1 and List.repeat(1.U8, 700_000_000).len() == 0) Fuzz.reject else Fuzz.keep)
 
@@ -232,6 +236,12 @@ target = Star.suite([
 		},
 	),
 	mutants("mutant lives", keeps, |_| Fuzz.keep),
+	Fuzz.mutants_target({
+		name: "mutant hangs",
+		baseline: keeps,
+		mutants: [{ name: "the mutant", target: raw("hangs when explored", [1], never_ends_when_explored) }],
+		seconds_per_mutant: 1,
+	}),
 	mutants("mutant shares a bug", raw("broken baseline", [1], fails_when_explored), fails_when_explored),
 	proof("product commutes", |(a, b)| a.times_wrap(b).eq(b.times_wrap(a)), 5),
 	proof("sum commutes", |(a, b)| a.plus_wrap(b).eq(b.plus_wrap(a)), 100_000),
