@@ -440,7 +440,7 @@ FuzzView := [].{
 		[
 			ReportTable.words("Goal", |g| Outcome.goal_name(Decode.text(g, "name"))),
 			ReportTable.result("Result", FuzzView.goal_result),
-			ReportTable.number("Inputs that reached it", FuzzView.goal_hits),
+			ReportTable.quietly(ReportTable.number("Inputs that reached it", FuzzView.goal_hits)),
 			ReportTable.remarks(
 				"First reached by",
 				|g| match Decode.text(g, "first_source") {
