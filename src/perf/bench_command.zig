@@ -643,7 +643,8 @@ const CeilingVerdict = struct {
     /// The axis it is over along, and the growth there.
     axis: []const u8 = "",
     growth: ?stats.Growth = null,
-    /// Why it could not be judged, or a tighter ceiling the growth allows.
+    /// The verdict in words: the growth, a tighter ceiling it allows, or why
+    /// the ceiling could not be judged. Empty only without a ceiling.
     note: []const u8 = "",
     /// Launches of the sweep that were judged, when a time was over in the
     /// first, and how many of them were over. 0 when it was not repeated.
@@ -2604,9 +2605,7 @@ fn ceilingWords(arena: std.mem.Allocator, w: *const Workload) []const u8 {
         const g = w.ceiling.growth.?;
         return std.fmt.allocPrint(arena, "OVER: {s} grow {s} against {s}{s}", .{ headlineName(), growPhrase(arena, g, null) catch "?", w.ceiling.axis, launchWords(arena, w) }) catch "OVER";
     }
-    if (!w.ceiling.judged) return w.ceiling.note;
-    if (w.ceiling.note.len > 0) return w.ceiling.note;
-    return "within";
+    return w.ceiling.note;
 }
 
 const SelfPair = struct { name: []const u8, w: u64 };
@@ -4529,9 +4528,16 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
     };
     if (!w.ceiling.judged) {
         w.ceiling.note = try std.fmt.allocPrint(arena, "max_growth {s} is not judged: {s}", .{ c.words(arena), if (unjudged.items.len > 0) unjudged.items else "no axis to fit" });
-    } else if (!w.ceiling.over) if (tighter) |s| if (s != .exponential) {
+    } else if (w.ceiling.over) {
+        w.ceiling.note = try std.fmt.allocPrint(arena, "over max_growth {s}: {s} grow {s} against {s}{s}", .{ c.words(arena), headlineName(), try growPhrase(arena, w.ceiling.growth.?, null), w.ceiling.axis, launchWords(arena, w) });
+    } else if (tighter != null and tighter.? != .exponential) {
+        const s = tighter.?;
         w.ceiling.note = try std.fmt.allocPrint(arena, "within max_growth {s}, and it grows no faster than {s}: max_growth could be {s}", .{ c.words(arena), s.roc(), s.roc() });
-    };
+    } else {
+        var kept: std.ArrayList(u8) = .empty;
+        for (w.axes.items) |a| try kept.print(arena, "{s}{s} against {s}", .{ if (kept.items.len == 0) "" else ", and ", try growPhrase(arena, a.fit.?, null), a.name });
+        w.ceiling.note = try std.fmt.allocPrint(arena, "within max_growth {s}: {s} grow {s}", .{ c.words(arena), headlineName(), kept.items });
+    }
     if (w.ceiling.over) {
         const g = w.ceiling.growth.?;
         // Along the fit axis the ceiling finding replaces the growth
@@ -5357,7 +5363,7 @@ test "a time is judged on neither a --fuzz build nor a suite's last second" {
     const noise: [sizes.len]f64 = @splat(0.03);
     const fit = stats.fitWithNoise(&sizes, &costs, &noise).?;
     for ([_]struct { fuzz: bool, confirm: bool, deadline_ns: u64, over: bool, says: []const u8 }{
-        .{ .fuzz = false, .confirm = false, .deadline_ns = std.math.maxInt(u64), .over = true, .says = "" },
+        .{ .fuzz = false, .confirm = false, .deadline_ns = std.math.maxInt(u64), .over = true, .says = "over max_growth Linear: ns grow as quadratic against size" },
         .{ .fuzz = true, .confirm = false, .deadline_ns = std.math.maxInt(u64), .over = false, .says = "a --fuzz build distorts time" },
         .{ .fuzz = false, .confirm = true, .deadline_ns = 0, .over = false, .says = "over the limit in 1 of 1 launch, but no time was left to confirm it" },
     }) |case| {
@@ -5370,4 +5376,31 @@ test "a time is judged on neither a --fuzz build nor a suite's last second" {
         try std.testing.expectEqual(case.over, w.ceiling.judged);
         try std.testing.expect(std.mem.indexOf(u8, w.ceiling.note, case.says) != null);
     }
+}
+
+test "the verdict on a growth limit is in words in every state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const available = counters.available;
+    defer counters.available = available;
+    counters.available = true;
+    const sizes = [_]f64{ 1000, 2000, 4000, 8000 };
+    const noise: [sizes.len]f64 = @splat(0.001);
+    for ([_]struct { f64, Shape, []const u8 }{
+        .{ 1, .linear, "within max_growth Linear: instructions grow as linear against size" },
+        .{ 1, .quadratic, "within max_growth Quadratic, and it grows no faster than Linear: max_growth could be Linear" },
+        .{ 2, .linear, "over max_growth Linear: instructions grow as quadratic against size" },
+    }) |case| {
+        const power, const shape, const expected = case;
+        var costs: [sizes.len]f64 = undefined;
+        for (&costs, sizes) |*cost, n| cost.* = 100 * std.math.pow(f64, n, power);
+        var w: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = shape }, .measure = .case } };
+        try w.axes.append(arena, .{ .name = "size", .source = "case", .fit = stats.fitWithNoise(&sizes, &costs, &noise).? });
+        try judgeCeiling(arena, &w);
+        try std.testing.expectEqualStrings(expected, w.ceiling.note);
+    }
+    var none: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case } };
+    try judgeCeiling(arena, &none);
+    try std.testing.expectEqualStrings("max_growth Linear is not judged: no axis to fit", none.ceiling.note);
 }

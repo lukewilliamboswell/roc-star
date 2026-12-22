@@ -26,6 +26,8 @@ main! = |_args| {
 			Script.command(Path.to_os_str(echo)).run!([])?
 			broken = Path.join(temporary, "broken.exe")
 			fixed = Path.join(temporary, "fixed.exe")
+			plain = Path.join(temporary, "plain.exe")
+			roc.run!(["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(plain)}")])?
 			roc.run!(["build", "--fuzz", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(broken)}")])?
 			source = Path.read_utf8!(fixture)?
 			Path.write_utf8!(copy, source.replace_each("broken = Bool.True", "broken = Bool.False"))?
@@ -34,7 +36,7 @@ main! = |_args| {
 			built?
 			runner = Path.join(temporary, "offered-commands.exe")
 			zig.run!(["build-exe", "-target", OsStr.from_str(target), "--dep", "recorded_commands", "-Mroot=tests/native/offered_commands.zig", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c", "-Isrc/sqlite", "-Mrecorded_commands=src/recorded_commands.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(runner)}")])?
-			Script.command(Path.to_os_str(runner)).run!([Path.to_os_str(broken), Path.to_os_str(fixed), roc.program, Path.to_os_str(fixture)])
+			Script.command(Path.to_os_str(runner)).run!([Path.to_os_str(broken), Path.to_os_str(fixed), roc.program, Path.to_os_str(fixture), Path.to_os_str(plain)])
 		},
 	)?
 	Script.pass!("Every offered command ran unchanged.")

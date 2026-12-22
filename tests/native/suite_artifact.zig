@@ -124,7 +124,7 @@ fn checkReasons(db: Database) !void {
         .{ "allocation budget exceeded", "fuzz", "`alloc-bytes` is %, over its budget of 100" },
         .{ "marks out of order", "fuzz", "Trace rule: `open` must come before `close`" },
         .{ "property crashes", "profile", "Not profiled: an input crashed with \"expected an odd length, got 2\"" },
-        .{ "growth over its limit", "bench_workload", "`%` grows as % with size, over the declared Linear limit" },
+        .{ "growth over its limit", "bench_workload", "`%` grows as % with size, over the declared Linear limit%" },
         .{ "largest size crashes", "bench_workload", "Case `size 1000` failed: too large" },
     }) |case| {
         const stmt = try prepare(db, "SELECT failure_reason,failure_reason LIKE ?3 FROM targets WHERE name=?1 AND kind=?2");
