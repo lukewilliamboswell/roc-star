@@ -8,6 +8,8 @@ const is_windows = builtin.os.tag == .windows;
 extern "c" fn _getpid() c_int;
 extern "c" fn _write(c_int, [*]const u8, c_uint) c_int;
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+extern "kernel32" fn GetConsoleProcessList([*]u32, u32) callconv(.winapi) u32;
+extern "kernel32" fn GenerateConsoleCtrlEvent(u32, u32) callconv(.winapi) c_int;
 extern fn star_fast_crash() void;
 
 fn getpid() c_int {
@@ -45,6 +47,16 @@ fn stopFromOutside() noreturn {
     if (is_windows) std.c._exit(1);
     _ = std.c.raise(.KILL);
     unreachable;
+}
+
+/// Ask the supervisor to stop, as Ctrl-C does. On Windows that reaches every
+/// process of the console, and the test gives the supervisor one of its own.
+fn interruptSupervisor() void {
+    if (is_windows) {
+        var others: [4]u32 = undefined;
+        if (GetConsoleProcessList(&others, others.len) != 2 or GenerateConsoleCtrlEvent(1, 0) == 0) return writeErr("no console of its own to interrupt\n");
+    } else _ = std.c.kill(std.c.getppid(), .INT);
+    sleepSeconds(60);
 }
 
 var call_count: usize = 0;
@@ -128,10 +140,6 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
     if (modeIs("report-write-failure")) {
         const summary_path = try std.fs.path.join(allocator, &.{ worker_output_directory.?, "summary.md" });
         try std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), summary_path);
-    }
-    if (modeIs("explore-memory") and std.mem.eql(u8, input, "original entropy")) {
-        writeErr("[roc-star memory limit] used 99 MiB, over the limit of 64 MiB\n");
-        std.c._exit(1);
     }
     quality.time_limit.begin();
     defer quality.time_limit.end();
@@ -276,12 +284,12 @@ pub fn main(init: std.process.Init) !void {
             writeErr("[roc-star budget exceeded] growth of allocs: 2.00 (r2 0.99) claimed at most 1.00\n");
             std.c._exit(77);
         }
-        // The engine blames the input that runs when it looks at the memory.
-        if (modeIs("explore-memory") or modeIs("explore-memory-once")) {
-            writeErr("==1== ERROR: libFuzzer: out-of-memory (used: 99Mb; limit: 64Mb)\n");
-            std.c._exit(71);
+        if (modeIs("explore-memory") or modeIs("explore-memory-unclear")) {
+            writeErr(if (modeIs("explore-memory")) "[roc-star memory limit] one input held 99 MiB, over the limit of 64 MiB\n" else "[roc-star memory unclear] process 99 MiB, input 3 MiB, limit 64 MiB\n");
+            std.c._exit(77);
         }
         if (modeIs("explore-stopped")) stopFromOutside();
+        if (modeIs("explore-interrupted")) interruptSupervisor();
         if (modeIs("explore-host-error")) {
             writeErr("roc-star: the search could not go on\n");
             std.c._exit(2);

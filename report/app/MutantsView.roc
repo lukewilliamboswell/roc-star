@@ -61,7 +61,7 @@ MutantsView := [].{
 		n = |names| real.keep_if(|m| names.contains(Decode.text(m, "outcome"))).len()
 		total = Decode.uint(r, "total_mutants").max(real.len())
 		caught = n(["Killed", "KilledByCrash"])
-		not_run = total - (real.len() - n([""])).min(total)
+		not_run = total - (real.len() - n(["", "NotTried"])).min(total)
 		some = |count, label| if count == 0 {
 			[]
 		} else {
@@ -111,6 +111,7 @@ MutantsView := [].{
 			reason
 		} else if message.is_empty() or message.starts_with("Report: ") {
 			match Decode.text(m, "outcome") {
+				"NotTried" => "No example or saved input tried this fault"
 				"Survived" => "The check passed with this fault"
 				"TimedOut" => "The check did not finish with this fault"
 				"Error" => "The check could not run with this fault"
@@ -295,6 +296,8 @@ MutantsView := [].{
 			"Make the check pass without a fault first. The mutants run only after that."
 		} else if real.is_empty() {
 			"Declare mutants for this check, then run it again. Until then nothing shows whether it can fail."
+		} else if real.all(|m| Decode.text(m, "outcome") == "NotTried") {
+			"Add an example to each mutant, or build with --fuzz to search for inputs. Until then nothing shows whether this check can fail."
 		} else if outcome(["Survived"]) {
 			"For each fault that was not caught, add a rule, a goal or an expect that fails when the fault is present. If the fault changes nothing that matters, remove the mutant."
 		} else if real.all(|m| Outcome.mutant(m).tone == Good) and MutantsView.baseline(rows.first() ?? []).tone == Good {
@@ -307,6 +310,11 @@ MutantsView := [].{
 	expect {
 		m = |outcome| [("slot", "1"), ("outcome", outcome), ("baseline_ok", "1"), ("baseline_status", "Holds")]
 		MutantsView.advice([m("Killed")]).starts_with("Nothing.") and !MutantsView.advice([m("Killed"), m("TimedOut")]).starts_with("Nothing.") and MutantsView.advice([]).is_empty()
+	}
+
+	expect {
+		m = |outcome| [("slot", "1"), ("outcome", outcome), ("baseline_ok", "1"), ("baseline_status", "nothing_to_check"), ("total_mutants", "1")]
+		MutantsView.facts([m("NotTried")]).contains(("Caught", "None were run")) and MutantsView.advice([m("NotTried")]).starts_with("Add an example")
 	}
 
 	figure : Decode.Row, Str -> Str

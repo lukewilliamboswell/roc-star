@@ -76,7 +76,6 @@ var translated_argv: [max_args][*:0]u8 = undefined;
 var runs_arg: [128]u8 = undefined;
 var time_arg: [128]u8 = undefined;
 var max_input_size_arg: [128]u8 = undefined;
-var memory_limit_arg: [128]u8 = undefined;
 var timeout_arg: [128]u8 = undefined;
 var dictionary_arg: [2048]u8 = undefined;
 var seed_arg: [128]u8 = undefined;
@@ -304,6 +303,7 @@ pub export fn roc_alloc(length: usize, alignment: usize) callconv(.c) *anyopaque
     }
     checkedAdd(&physical_live_allocs, 1);
     checkedAdd(&physical_live_bytes, length);
+    memory_limit.grew(physical_live_bytes);
     if (!internal) {
         checkedAdd(&g_fresh_alloc_count, 1);
         checkedAdd(&g_alloc_count, 1);
@@ -343,6 +343,7 @@ pub export fn roc_realloc(ptr: *anyopaque, new_length: usize, alignment: usize) 
     if (physical_live_allocs == 0 or physical_live_bytes < old_length) invalidMetric(error.InvalidAllocation);
     physical_live_bytes -= old_length;
     checkedAdd(&physical_live_bytes, new_length);
+    memory_limit.grew(physical_live_bytes);
     if (!internal) {
         checkedAdd(&g_alloc_count, 1);
         checkedAdd(&g_realloc_count, 1);
@@ -561,6 +562,11 @@ fn crashProbeHostError(msg: []const u8) noreturn {
     std.c._exit(2);
 }
 
+fn crashProbeHeld() noreturn {
+    endAfterLimit();
+    unreachable;
+}
+
 /// Star.crash_probe_enter! (hosted): Str, Str => U8.
 fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 {
     var tag_buf: [crash_probe.max_tag_bytes]u8 = undefined;
@@ -596,6 +602,7 @@ fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 
             .on_goal_matched = &crashProbeGoalMatched,
             .on_fail_input = &crashProbeFailInput,
             .on_host_error = &crashProbeHostError,
+            .on_held = &crashProbeHeld,
         },
     );
 }
@@ -912,7 +919,7 @@ fn finishRocFailure() noreturn {
 
 /// End a process whose input used up its time or was given up. The thread that
 /// watches calls this while the input still runs.
-fn endAfterTimeLimit() void {
+fn endAfterLimit() void {
     if (!standalone_worker) if (sanitizer_death_callback) |callback| {
         // libFuzzer writes the input down.
         callback();
@@ -1090,6 +1097,8 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
 /// that a rejected input breaks no trace rule.
 fn runInput(input: []const u8) perf.Measured {
     // Every command times the same work: this call, with what the host does in it.
+    memory_limit.begin(physical_live_bytes);
+    defer memory_limit.end();
     time_limit.begin();
     defer time_limit.end();
     const measured: perf.Measured = if (perf.enabled)
@@ -1394,6 +1403,8 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
                 certify = true;
             } else if (std.mem.startsWith(u8, arg, "--health=")) {
                 if (arg.len > 9) health_path = arg[9..];
+            } else if (suite_worker and std.mem.startsWith(u8, arg, "--time-limit=")) {
+                time_limit.set(std.fmt.parseUnsigned(u64, arg[13..], 10) catch selectionError("invalid time limit"));
             } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
                 return;
             } else if (!std.mem.startsWith(u8, arg, "-")) {
@@ -1419,7 +1430,9 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
         standalone_evidence = .{ .arena = arena.allocator() };
         suite_wire.observer = &observeStandalone;
     }
+    time_limit.begin();
     const status = abi.roc_star_run(heldTarget(), selected_target, if (certify) makeInput(&.{1}) else makeInput(&.{}));
+    time_limit.end();
     finishVerification(status);
 }
 
@@ -1792,6 +1805,19 @@ fn pushTimeLimit(count: *usize, seconds: []const u8) void {
     pushTranslatedArg(count, &timeout_arg, "-timeout=", std.fmt.bufPrint(&buffer, "{d}", .{beyond}) catch unreachable);
 }
 
+/// The limit in MiB that libFuzzer has when none is given.
+const default_memory_limit = "2048";
+
+/// Hold each input to `megabytes`, and turn off libFuzzer's own limit.
+fn pushMemoryLimit(count: *usize, megabytes: []const u8) void {
+    setMemoryLimit(megabytes);
+    pushArg(count, mutableLiteral("-rss_limit_mb=0"));
+}
+
+fn setMemoryLimit(megabytes: []const u8) void {
+    memory_limit.set(std.fmt.parseUnsigned(u32, megabytes, 10) catch selectionError("--memory-limit needs a whole number of MiB"));
+}
+
 fn pushCommonFuzzArgs(count: *usize, directory: []const u8) void {
     std.Io.Threaded.global_single_threaded.allocator = std.heap.c_allocator;
     std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), directory) catch {
@@ -1825,8 +1851,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
     pushArg(&count, original[0]);
 
     if (std.mem.eql(u8, command, "explore")) {
-        // The limit that libFuzzer has when none is given.
-        memory_limit.set(2048);
+        pushMemoryLimit(&count, default_memory_limit);
         var next: usize = 2;
         var has_bound = false;
         var has_max_len = false;
@@ -1850,8 +1875,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
                 has_max_len = true;
                 pushTranslatedArg(&count, &max_input_size_arg, "-max_len=", arg[17..]);
             } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
-                memory_limit.set(std.fmt.parseUnsigned(u32, arg[15..], 10) catch selectionError("--memory-limit needs a whole number of MiB"));
-                pushTranslatedArg(&count, &memory_limit_arg, "-rss_limit_mb=", arg[15..]);
+                setMemoryLimit(arg[15..]);
             } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
                 pushTimeLimit(&count, arg[10..]);
             } else if (std.mem.startsWith(u8, arg, "--dictionary=")) {
@@ -1896,17 +1920,24 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
 
     // Every process the engine starts from here on is one of its own. It gets
     // the engine's limit as it was changed here, and the host's in this name.
-    const inherited = if (getenv(engine_worker_variable) != null) getenv(engine_limit_variable) else null;
+    const is_worker = getenv(engine_worker_variable) != null;
+    const inherited = if (is_worker) getenv(engine_limit_variable) else null;
+    const inherited_memory = if (is_worker) getenv(engine_memory_variable) else null;
     if (setenv(engine_worker_variable, "1", 1) != 0) selectionError("cannot pass the native mode to workers");
     if (std.mem.eql(u8, command, "raw")) {
+        var memory: [*:0]const u8 = inherited_memory orelse default_memory_limit;
         var index: usize = 2;
         while (index < original_count) : (index += 1) {
             const arg = std.mem.span(original[index]);
-            if (inherited == null and std.mem.startsWith(u8, arg, "-timeout=")) {
+            if (std.mem.startsWith(u8, arg, "-rss_limit_mb=")) {
+                if (inherited_memory == null) memory = original[index] + 14;
+            } else if (inherited == null and std.mem.startsWith(u8, arg, "-timeout=")) {
                 pushTimeLimit(&count, arg[9..]);
                 if (setenv(engine_limit_variable, original[index] + 9, 1) != 0) selectionError("cannot pass the time limit to workers");
             } else pushArg(&count, original[index]);
         }
+        pushMemoryLimit(&count, std.mem.span(memory));
+        if (setenv(engine_memory_variable, memory, 1) != 0) selectionError("cannot pass the memory limit to workers");
         if (inherited) |seconds| time_limit.set((std.fmt.parseUnsigned(u64, std.mem.span(seconds), 10) catch 0) * 1000);
         setTranslatedArgs(argc, argv_ptr, count);
         return;
@@ -1919,6 +1950,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
 
 const engine_worker_variable = "ROC_STAR_ENGINE_WORKER";
 const engine_limit_variable = "ROC_STAR_ENGINE_TIMEOUT";
+const engine_memory_variable = "ROC_STAR_ENGINE_MEMORY";
 
 /// libFuzzer starts its workers with the arguments it was given, in which
 /// `raw` is no longer there and a corpus directory may come first. Put `raw`
@@ -2142,7 +2174,8 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     if (native.windows) native.star_utf8_argv(argc, argv);
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
     const serves_suite = argc.* > 1 and std.mem.eql(u8, std.mem.span(argv.*[1]), "__suite_live");
-    time_limit.finish = &endAfterTimeLimit;
+    time_limit.finish = &endAfterLimit;
+    memory_limit.finish = &endAfterLimit;
     supervision.endWithSupervisor(if (serves_suite) &@import("perf/serve.zig").requestStop else null);
     recogniseEngineWorker(argc, argv);
     agent.configure(argc, argv);
@@ -2219,15 +2252,8 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     quality.healthObservationReady();
     const live_before = physical_live_allocs;
     const bytes_before = physical_live_bytes;
-    const requested_before = g_requested_bytes;
     const measured = runInput(input);
     const status = measured.status;
-    // libFuzzer looks at the memory once a second, when a later input may be
-    // running. Look now if this input could have passed the limit.
-    if (g_requested_bytes -% requested_before >= 1 << 20 and (memory_limit.exceeded() orelse false)) {
-        memory_limit.say();
-        finishRocFailure();
-    }
     if (leak_detection_enabled and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
         reportLeak(physical_live_allocs -| live_before);
     }

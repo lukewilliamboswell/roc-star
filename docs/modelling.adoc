@@ -463,8 +463,9 @@ expect report.all_killed
 ----
 
 In a `Star.suite`, `Model.mutants_target` runs the baseline first and executes
-each mutant in an isolated subprocess (default `seconds_per_mutant: 5`),
-subject to the earlier of that limit and the suite deadline. A recorded Roc
+each mutant in an isolated subprocess. `seconds_per_mutant` (default `5`) is
+processor time, so a busy machine does not cut a mutant short. The suite deadline
+is time on the clock and ends a mutant too. A recorded Roc
 crash counts as `KilledByCrash`. Inspect `mutant_results.outcome` for
 `InvalidReduction`, `TimedOut` and `Error` rows, which never earn kills.
 An unexpected signal or incomplete telemetry is a worker error. A snapshot
