@@ -476,7 +476,8 @@ FuzzView := [].{
 			} else {
 				"stopped"
 			}
-			_ => ""
+			# Nothing evaluated the goal, as in the saved query for goals.
+			_ => if (untried) "unplayed" else ""
 		}
 		goals = Decode.rows(d, "goals").map(|g| g.append(("tried", progress_)))
 		goals.keep_if(|g| Decode.text(g, "reached") != "1").concat(goals.keep_if(|g| Decode.text(g, "reached") == "1"))
@@ -495,6 +496,7 @@ FuzzView := [].{
 			and said(page("error", "interrupted", [])) == [("Not checked", "—")]
 			and said(page("error", "deadline", one)) == [("Not reached before the target stopped", "0")]
 			and said(page("verified", "", one)) == [("Not reached", "0")]
+			and said(page("verified", "", [])) == [("Not evaluated", "—")]
 	}
 
 	goal_hits : Decode.Row -> Str

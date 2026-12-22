@@ -1488,7 +1488,8 @@ expect {
 	BenchSuiteView.growth_line(told, "ns") == "Wall time growth: n^1.91 (quadratic). Requested bytes growth is steeper: n^2.05 (quadratic)."
 }
 
-## The growth that is ruled out is said once, and is no pass.
+## The growth that is ruled out is said beside the plot and in the full
+## diagnostic, and is no pass.
 expect {
 	bound = "growth of n^1.3 or more is ruled out at these sizes"
 	why = "between linear and n log n, and ${bound}, so the measured sizes do not settle it"
@@ -1496,7 +1497,7 @@ expect {
 	target = [("target_id", "1"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "caveat")]
 	told = page.drop_if(|(key, _)| key == "target").append(("target", [target])).append(("notes", [[("note_id", "1"), ("target_id", "1"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The declared Linear limit was not judged against size: ${why}.")]]))
 	top = Outcome.target(told, target)
-	top.tone != Good and top.sentence.contains(bound) and !BenchSuiteView.growth_line(told, "ns").contains("ruled out")
+	top.tone != Good and top.sentence.starts_with("Linear limit unresolved.") and Outcome.unchecked(told, target).any(|text| text.contains(bound)) and !BenchSuiteView.growth_line(told, "ns").contains("ruled out")
 		and BenchSuiteView.limit_line(page, "ns").contains("rule out growth of n^1.3 or faster")
 }
 
