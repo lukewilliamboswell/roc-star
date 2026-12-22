@@ -91,7 +91,7 @@ Fmt := [].{
 			} else if x >= 1024 {
 				"${Fmt.fixed(x / 1024, 1)} KiB"
 			} else {
-				"${Fmt.fixed(x, 0)} B"
+				"${Fmt.small(x)} B"
 			}
 		} else if u == "ns" {
 			if x >= 1000000000 {
@@ -101,11 +101,33 @@ Fmt := [].{
 			} else if x >= 1000 {
 				"${Fmt.fixed(x / 1000, 1)} µs"
 			} else {
-				"${Fmt.fixed(x, 0)} ns"
+				"${Fmt.small(x)} ns"
 			}
 		} else {
 			Fmt.fixed(x, if (Fmt.is_whole(x) or x.abs() >= 100) 0 else 2)
 		}
+
+	## A value below a thousand: whole when it is, else with enough places to
+	## show its first three digits, so `0.0042` never reads as `0`.
+	small : F64 -> Str
+	small = |x| {
+		a = x.abs()
+		if Fmt.is_whole(x) or a >= 100 {
+			Fmt.fixed(x, 0)
+		} else if a >= 10 {
+			Fmt.trimmed(x, 1)
+		} else if a >= 1 {
+			Fmt.trimmed(x, 2)
+		} else {
+			var $places = 3.U64
+			var $scaled = a
+			while $scaled < 0.1 and $places < 12 {
+				$scaled = $scaled * 10
+				$places = $places + 1
+			}
+			Fmt.trimmed(x, $places)
+		}
+	}
 
 	is_whole : F64 -> Bool
 	is_whole = |x| match x.round_to_i64_try() {
@@ -130,7 +152,11 @@ Fmt := [].{
 		} else if a >= 999.5 {
 			scaled(x / 1000, "k")
 		} else {
-			Fmt.fixed(x, if (Fmt.is_whole(x) or a >= 100) 0 else if (a < 10) 2 else 1)
+			if a < 1 {
+				Fmt.small(x)
+			} else {
+				Fmt.fixed(x, if (Fmt.is_whole(x) or a >= 100) 0 else if (a < 10) 2 else 1)
+			}
 		}
 	}
 
@@ -149,7 +175,7 @@ Fmt := [].{
 	## The unit a per-input field is measured in, from its name.
 	field_unit : Str -> Str
 	field_unit = |key|
-		if key == "ns" or key.ends_with("_ns") {
+		if key == "ns" or key == "ns_median" or key.ends_with("_ns") {
 			"ns"
 		} else if key.ends_with("bytes") or key == "size" {
 			"bytes"
@@ -261,7 +287,9 @@ expect [Fmt.fixed(2, 20), Fmt.fixed(-0.0001, 2)] == ["2.00000000000000000000", "
 expect Fmt.fixed(50000000000000000, 3) == "50,000,000,000,000,000.000"
 expect [Fmt.trimmed(2.5, 3), Fmt.trimmed(200, 2), Fmt.trimmed(0.125, 3)] == ["2.5", "200", "0.125"]
 expect Fmt.unit(2048, "bytes") == "2.0 KiB"
+expect Fmt.compact(0.0031) == "0.0031"
 expect Fmt.unit(1500000, "ns") == "1.50 ms"
+expect [Fmt.unit(0.0042, "ns"), Fmt.unit(2.5, "ns"), Fmt.unit(42.34, "ns"), Fmt.unit(500, "ns"), Fmt.unit(0, "bytes")] == ["0.0042 ns", "2.5 ns", "42.3 ns", "500 ns", "0 B"]
 expect [Fmt.compact(295902485), Fmt.compact(35533.5), Fmt.compact(7838), Fmt.compact(942), Fmt.compact(0.25), Fmt.compact(999999)] == ["296M", "35.5k", "7.84k", "942", "0.25", "1.00M"]
 expect Fmt.metric_value(35533574, "ns") == "35.53 ms"
 expect Fmt.share(0.9978) == "99.8%"
