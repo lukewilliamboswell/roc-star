@@ -1,0 +1,33 @@
+(test "The name of a check is shown before its answer, and the next check is loaded ahead"
+  (setup (initial-location "/#/solve/1?token=abcd"))
+  (steps
+    ; Only the list of checks has arrived.
+    (stub-http "suite" :url "/api/suite" :status 200 :body "{\"report_file\":[{\"name\":\"night.sqlite\"}],\"run_meta\":[{\"status\":\"ok\"}],\"targets\":[{\"target_id\":1,\"seq_order\":1,\"name\":\"first\",\"kind\":\"solve\",\"status\":\"verified\",\"trust_level\":\"full\"},{\"target_id\":2,\"seq_order\":2,\"name\":\"second\",\"kind\":\"solve\",\"status\":\"finding\",\"trust_level\":\"full\"},{\"target_id\":3,\"seq_order\":3,\"name\":\"third\",\"kind\":\"solve\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"assurance\":[],\"notes\":[],\"evidence_links\":[]}")
+    (run-effect 2)
+    (expect-text (test-id "suite-target-title") "first")
+    (expect-visible (test-id "suite-waiting"))
+    (stub-http "one" :url "/api/solve/1" :status 200 :body "{\"run_meta\":[{\"status\":\"ok\"}],\"target\":[{\"target_id\":1,\"seq_order\":1,\"name\":\"first\",\"kind\":\"solve\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"notes\":[],\"related_links\":[],\"commands\":[],\"assurance\":[],\"claims\":[{\"claim_id\":1,\"name\":\"claim of first\",\"outcome\":\"proved\",\"query_kind\":\"prove\"},{\"claim_id\":11,\"name\":\"side claim of first\",\"query_kind\":\"prove\",\"outcome\":\"proved\"}]}")
+    (run-effect 1)
+    (expect-absent (test-id "suite-waiting"))
+    (expect-visible (text "side claim of first"))
+    (expect-document-title "first: answered · night.sqlite · roc-star")
+    (expect-request 1 :method "GET" :url "/api/solve/2")
+    ; The next check has not arrived. Its name shows, and nothing of the first.
+    (navigate "/#/solve/2?token=abcd")
+    (expect-text (test-id "suite-target-title") "second")
+    (expect-visible (test-id "suite-waiting"))
+    (expect-absent (text "side claim of first"))
+    (stub-http "two" :url "/api/solve/2" :status 200 :body "{\"run_meta\":[{\"status\":\"ok\"}],\"target\":[{\"target_id\":2,\"seq_order\":2,\"name\":\"second\",\"kind\":\"solve\",\"status\":\"finding\",\"trust_level\":\"full\"}],\"notes\":[],\"related_links\":[],\"commands\":[],\"assurance\":[],\"claims\":[{\"claim_id\":2,\"name\":\"claim of second\",\"outcome\":\"proved\",\"query_kind\":\"prove\"},{\"claim_id\":12,\"name\":\"side claim of second\",\"query_kind\":\"prove\",\"outcome\":\"proved\"}]}")
+    (run-effect 3)
+    (expect-absent (test-id "suite-waiting"))
+    (expect-visible (text "side claim of second"))
+    (expect-request 1 :method "GET" :url "/api/solve/3")
+    (stub-http "three" :url "/api/solve/3" :status 200 :body "{\"run_meta\":[{\"status\":\"ok\"}],\"target\":[{\"target_id\":3,\"seq_order\":3,\"name\":\"third\",\"kind\":\"solve\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"notes\":[],\"related_links\":[],\"commands\":[],\"assurance\":[],\"claims\":[{\"claim_id\":3,\"name\":\"claim of third\",\"outcome\":\"proved\",\"query_kind\":\"prove\"},{\"claim_id\":13,\"name\":\"side claim of third\",\"query_kind\":\"prove\",\"outcome\":\"proved\"}]}")
+    (run-effect 4)
+    ; It is here already, so nothing waits.
+    (navigate "/#/solve/3?token=abcd")
+    (expect-text (test-id "suite-target-title") "third")
+    (expect-absent (test-id "suite-waiting"))
+    (expect-absent (text "side claim of second"))
+    (expect-pending-effects 0)
+  ))

@@ -257,13 +257,16 @@
       .suite-crumb, .suite-top-controls { display: flex; align-items: center; gap: 8px; min-width: 0; }
       .suite-crumb > .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .suite-crumb a { white-space: nowrap; }
+      .suite-navigation > .suite-crumb { flex: 1 1 0; }
       .suite-top-controls { flex: none; }
       .suite-current-target { overflow-wrap: anywhere; }
       .suite-report .suite-navigation .tab { min-height: 0; padding: 4px; border: 0; }
       .suite-navigation a:hover { color: var(--accent); }
       .suite-pager { flex: none; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-      .suite-pager a, .suite-pager [aria-hidden] { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 6px; text-decoration: none; }
-      .suite-pager a:hover { background: var(--sel); }
+      .suite-pager span { text-align: center; }
+      .suite-pager a[aria-disabled] { opacity: .4; }
+      .suite-pager a { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 6px; text-decoration: none; }
+      .suite-pager a[href]:hover { background: var(--sel); }
       .suite-nav-menu { position: relative; min-width: 0; }
       .suite-report .suite-navigation button {
         overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); background: none; border-color: transparent; padding: 4px 8px;
@@ -284,6 +287,17 @@
 
       /* A page is a column of sections, set apart by space alone. */
       .suite-main:focus { outline: none; }
+      /* A short view has no scroll bar and a long one does. Neither may move the text. */
+      html:has(.suite-report) { scrollbar-gutter: stable; }
+      /* The answer is late: keep the room of a full view, and say so after a moment. */
+      .suite-waiting { min-height: 100vh; padding-top: 28px; }
+      .suite-waiting p { opacity: 0; animation: suite-late 0s 300ms forwards; }
+      @keyframes suite-late { to { opacity: 1; } }
+      .suite-report .suite-idle { visibility: hidden; }
+      /* While a run goes on, results fill the room that is kept for them. */
+      .suite-report .suite-run-heading.suite-live p:empty { display: block; min-height: 1.5em; }
+      .suite-live .suite-target { min-height: 64px; }
+      .suite-live-head { display: flex; align-items: baseline; justify-content: space-between; }
       .suite-document { max-width: 1180px; margin: auto; padding: 24px 24px 64px; }
       .suite-checks, .check-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 36px; margin-top: 28px; }
       .check-section, .check-evidence, .check-detail, .suite-panel, .suite-table-section, .suite-chart { min-width: 0; }
@@ -292,7 +306,7 @@
       .suite-report .tabs { margin: 0; }
       .suite-report .tab { min-height: 36px; padding: 6px 12px; color: var(--muted); background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; text-decoration: none; }
       .suite-report .tab:is(:hover, .active) { color: var(--ink); }
-      .suite-report .tab.active { border-bottom-color: var(--accent); font-weight: var(--strong); }
+      .suite-report .tab.active { border-bottom-color: var(--accent); font-weight: inherit; }
       .suite-report .suite-lens-tabs { margin-top: 20px; }
       .check-details .tabs { margin-bottom: 16px; }
 
@@ -386,7 +400,7 @@
       .suite-report :is(.bench-segment, .suite-filters) { display: inline-flex; flex-wrap: wrap; gap: 2px; width: fit-content; }
       .suite-report :is(.bench-segment, .suite-filters) button { min-height: 28px; padding: 2px 8px; background: none; border-color: transparent; color: var(--muted); }
       .suite-report :is(.bench-segment, .suite-filters) button:hover { color: var(--ink); }
-      .suite-report :is(.bench-segment, .suite-filters) button:is(.active, [aria-pressed=true]) { color: var(--ink); background: var(--sel); font-weight: var(--strong); }
+      .suite-report :is(.bench-segment, .suite-filters) button:is(.active, [aria-pressed=true]) { color: var(--ink); background: var(--sel); border-color: color-mix(in srgb, var(--muted) 45%, var(--panel)); }
 
       /* Benchmarks and profiles. */
       .suite-benchmark { gap: 20px; }
@@ -455,6 +469,7 @@
       .chart-frame { position: relative; min-width: 0; }
       :is(.bench-growth, .cost-chart, .scaling, .suite-input-cost) .chart-frame > h3 { display: none; }
       .chart-scroll { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
+      .chart-scroll.unmeasured { overflow: hidden; visibility: hidden; }
       .chart-scroll.tall { max-height: min(70vh, 560px); overflow-y: auto; }
       .chart-stage { position: relative; touch-action: pan-x pan-y; user-select: none; }
       .chart-stage[tabindex] { cursor: pointer; }
@@ -527,7 +542,9 @@
       }
       @media (max-width: 560px) {
         .suite-document { padding: 18px 12px 48px; }
-        .suite-navigation { flex-wrap: wrap; position: relative; padding: 8px 12px; }
+        .suite-navigation { position: relative; padding: 8px 12px; }
+        .suite-navigation > .suite-crumb:has(.suite-pager) { flex-wrap: wrap; }
+        .suite-crumb > .suite-target-menu { flex: 1 1 100%; }
         .suite-nav-menu { position: static; }
         .suite-nav-popover { top: calc(100% + 4px); left: 12px; right: 12px; width: auto; max-width: none; }
       }

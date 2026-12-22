@@ -127,6 +127,7 @@ SuiteView := [].{
 	run_state = |data, rows| {
 		left = rows.any(|r| Outcome.status_of(data, r) == "not_run")
 		match Outcome.run_of(data) {
+			Going => "The run is still going. New results appear here."
 			Open => if Decode.text(Decode.first(data, "run_meta"), "status").is_empty() {
 				""
 			} else {
@@ -139,6 +140,8 @@ SuiteView := [].{
 			}
 			Ended => if left {
 				"The run ended before every check ran."
+			} else if Decode.text(Decode.first(data, "run_meta"), "status") == "running" {
+				"The run ended before it was complete."
 			} else {
 				""
 			}
@@ -183,8 +186,8 @@ SuiteView := [].{
 		facts.contains(("roc-star", "Not recorded"))
 	}
 
-	## A recording cannot say that a run is still going, and a run that is over
-	## has no check that is still running.
+	## Without `writer_gone` nobody can say that a run is still going. A run
+	## that is over has no check that is still running.
 	expect {
 		page = |status, first| {
 			rows = [[("target_id", "1"), ("kind", "fuzz"), ("status", first)], [("target_id", "2"), ("kind", "profile"), ("status", "pending")]]
@@ -196,6 +199,27 @@ SuiteView := [].{
 			and page("error", "running") == ("2 checks were not run", "", "The run ended before every check ran.")
 			and page("ok", "finding").2 == "The run ended before every check ran."
 	}
+	expect {
+		page = |gone| {
+			rows = [[("target_id", "1"), ("kind", "fuzz"), ("status", "running")], [("target_id", "2"), ("kind", "profile"), ("status", "pending")]]
+			data = [("report_file", [[("writer_gone", gone)]]), ("run_meta", [[("status", "running")]]), ("targets", rows)]
+			(SuiteView.headline(data, rows), SuiteView.run_state(data, rows), rows.map(|r| Outcome.target(data, r).sentence))
+		}
+		page("0") == ("2 checks have no result", "The run is still going. New results appear here.", ["This check is running now.", "This check has not started yet."])
+			and page("1") == ("2 checks were not run", "The run ended before every check ran.", ["The run ended before this check did, so it has no result.", "The run ended before this check did, so it has no result."])
+	}
+
+	## A control that keeps its room while it has nothing to do.
+	shown_when : Signal(ctx, Bool) -> Engine.Attr(ctx)
+	shown_when = |useful| Engine.class_s(
+		useful.map(
+			|yes| if yes {
+				""
+			} else {
+				"suite-idle"
+			},
+		),
+	)
 
 	row_time : Decode.Row -> Str
 	row_time = |row| {
@@ -241,13 +265,21 @@ SuiteView := [].{
 		"<p class=\"check-note\">Time taken by each check, in the order they ran · ${CheckPage.duration(total)} in total</p><svg class=\"suite-svg\" viewBox=\"0 0 776 10\" preserveAspectRatio=\"none\" role=\"group\" aria-label=\"Time taken by each check\">${Str.join_with(drawn.parts, "")}</svg>"
 	}
 
-	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str) -> Elem(ctx)
-	check_row = |data, item, token| {
+	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	check_row = |data, item, token, ahead| {
+		href = item.map2(token, SuiteView.target_href)
 		reading = data.map2(item, Outcome.target)
 		limit = data.map2(item, Outcome.limit_beside_failure)
 		Engine.element(
 			"a",
-			[Engine.attr_s("href", item.map2(token, SuiteView.target_href)), Engine.class("suite-target"), Engine.test_id("suite-target")],
+			[
+				Engine.attr_s("href", href),
+				Engine.class("suite-target"),
+				Engine.test_id("suite-target"),
+				Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)])),
+				Engine.on("focus", Engine.handle_by(href, |to, _| [ahead.set(to)])),
+			],
 			[
 				Html.div(
 					"suite-target-identity",
@@ -554,10 +586,12 @@ SuiteView := [].{
 		],
 	)
 
-	Panel : { tab : Str, filter : Str, outcome : Str, query : Str }
+	## `held` keeps the order of the run after a run that the reader watched, so
+	## that no row moves until they ask for it.
+	Panel : { filter : Str, outcome : Str, query : Str, held : Bool }
 
 	initial : SuiteView.Panel
-	initial = { tab: "checks", filter: "", outcome: "All results", query: "" }
+	initial = { filter: "", outcome: "All results", query: "", held: False }
 
 	overview_tab : Route.Page -> Str
 	overview_tab = |page| match page {
@@ -608,29 +642,41 @@ SuiteView := [].{
 		)
 	}
 
-	overview : Signal(ctx, Decode.Slice), Signal(ctx, Route.Location), Engine.State(ctx, SuiteView.Panel), Str, (Route.Location -> List(Engine.Write(st))) -> Elem(ctx)
+	overview : Signal(ctx, Decode.Slice), Signal(ctx, Route.Location), Engine.State(ctx, SuiteView.Panel), Engine.Cell(st, Str), Str, (Route.Location -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	overview = |data, location, panel, shortcut, go| {
+	overview = |data, location, panel, ahead, shortcut, go| {
 		inventory = data.map(|d| Decode.rows(d, "targets"))
 		token = location.map(|loc| loc.token)
 		active_tab = location.map(|loc| SuiteView.overview_tab(loc.page))
 		state = panel.signal()
+		open = data.map(|d| Outcome.run_of(d) == Going)
+		in_order = open.map2(state, |going, s| going or s.held)
 		shown = { data, inventory, state }.Engine.Signal.map(|v| SuiteView.visible(v.data, v.inventory, v.state.filter, v.state.outcome, v.state.query))
 		Html.div(
 			"",
 			[
 				Engine.element(
 					"header",
-					[Engine.class("suite-run-heading")],
+					[
+						Engine.class_s(
+							in_order.map(
+								|live| if live {
+									"suite-run-heading suite-live"
+								} else {
+									"suite-run-heading"
+								},
+							),
+						),
+					],
 					[
 						Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(data.map2(inventory, SuiteView.headline))]),
 						Html.p_s(data.map2(inventory, SuiteView.run_state), [Engine.test_id("suite-run-state")]),
-						Engine.when(active_tab.map(|t| t == "checks"), || Html.p_s(data.map2(inventory, SuiteView.counts), [Engine.test_id("suite-counts")]), || Engine.text("")),
+						Html.p_s(data.map2(inventory, SuiteView.counts), [Engine.test_id("suite-counts")]),
 					],
 				),
 				Engine.element(
 					"nav",
-					[Engine.class("tabs suite-lens-tabs"), Engine.attr("aria-label", "Report pages")],
+					[Engine.class("tabs suite-lens-tabs"), Engine.attr("aria-label", "Report views")],
 					[
 						SuiteView.overview_tab_link(Suite, "checks", active_tab, token, "Checks", go),
 						SuiteView.overview_tab_link(Modules, "coverage", active_tab, token, "By module", go),
@@ -717,46 +763,61 @@ SuiteView := [].{
 													Engine.class("suite-match-count"),
 													Engine.test_id("suite-match-count"),
 													Engine.attr("role", "status"),
+													Engine.attr_s("style", inventory.map(|all| "min-width:${(all.len().to_str().count_utf8_bytes() * 2 + 4).to_str()}ch")),
 												],
 											),
-											Engine.when(
-												state.map(|s| s != SuiteView.initial),
-												|| Html.button(
-													"Reset filters",
-													[
-														Engine.test_id("suite-reset"),
-													],
-													panel.update(|_| SuiteView.initial),
-												),
-												|| Engine.text(""),
+											# Always there, so that the controls beside it stay in place.
+											Html.button(
+												"Reset filters",
+												[
+													Engine.test_id("suite-reset"),
+													SuiteView.shown_when(state.map(|s| { ..s, held: False } != SuiteView.initial)),
+												],
+												panel.update(|s| { ..SuiteView.initial, held: s.held }),
 											),
 										],
 									),
 									|| Engine.text(""),
 								),
 								Engine.when(shown.map2(inventory, |rows, all| rows.is_empty() and !all.is_empty()), || Html.p("No checks match these filters.", "muted"), || Engine.text("")),
-								Html.div(
-									"",
-									SuiteView.groups.map(
-										|g| {
-											rows = data.map2(shown, |d, all| all.keep_if(|row| SuiteView.group_of(d, row) == g.id))
-											Engine.when(
-												rows.map(|rs| !rs.is_empty()),
-												|| Html.div(
-													"suite-group",
-													[
-														Engine.element("h2", [], [Engine.text_s(rows.map(|rs| "${g.title} (${rs.len().to_str()})"))]),
-														Html.div(
-															"",
-															[
-																Engine.each(rows.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift_row(), r.field(|row| row), token.lift_row())),
-															],
-														),
-													],
-												),
-												|| Engine.text(""),
-											)
-										},
+								Engine.when(
+									in_order,
+									|| Html.div(
+										"suite-group suite-live",
+										[
+											Html.div(
+												"suite-live-head",
+												[
+													Html.h2("In the order of the run", ""),
+													Html.button("Group by result", [Engine.test_id("suite-group"), SuiteView.shown_when(open.map(|going| !going))], panel.update(|s| { ..s, held: False })),
+												],
+											),
+											Html.div("", [Engine.each(shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift_row(), r.field(|row| row), token.lift_row(), ahead))]),
+										],
+									),
+									|| Html.div(
+										"",
+										SuiteView.groups.map(
+											|g| {
+												rows = data.map2(shown, |d, all| all.keep_if(|row| SuiteView.group_of(d, row) == g.id))
+												Engine.when(
+													rows.map(|rs| !rs.is_empty()),
+													|| Html.div(
+														"suite-group",
+														[
+															Engine.element("h2", [], [Engine.text_s(rows.map(|rs| "${g.title} (${rs.len().to_str()})"))]),
+															Html.div(
+																"",
+																[
+																	Engine.each(rows.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift_row(), r.field(|row| row), token.lift_row(), ahead)),
+																],
+															),
+														],
+													),
+													|| Engine.text(""),
+												)
+											},
+										),
 									),
 								),
 								SuiteView.not_checked(data, inventory, token),

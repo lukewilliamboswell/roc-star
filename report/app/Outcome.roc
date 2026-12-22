@@ -15,8 +15,9 @@ Outcome := [].{
 	Group : [Attention, Unfinished, NotRun, Limited, Passed, Unrecorded]
 
 	## Whether the run can still add results. A recording marked as running may
-	## belong to a run that was killed, so `Open` claims neither.
-	Run : [Ended, Stopped, Open]
+	## belong to a run that was killed. When the server cannot tell, `Open`
+	## claims neither.
+	Run : [Ended, Stopped, Going, Open]
 
 	## How much a limit matters, the most first. `Scope` is what a check of its
 	## kind never covers, and does not weaken the result.
@@ -48,6 +49,8 @@ Outcome := [].{
 		match r.status {
 			"pending" => { badge: "No result", tone: Neutral, sentence: "This check has not started. ${Outcome.open_run}" }
 			"running" => { badge: "No result", tone: Neutral, sentence: "This check has not finished. ${Outcome.open_run}" }
+			"waiting" => { badge: "No result yet", tone: Neutral, sentence: "This check has not started yet." }
+			"going" => { badge: "No result yet", tone: Neutral, sentence: "This check is running now." }
 			"not_run" => { badge: "Not run", tone: Caution, sentence: "The run ended before this check did, so it has no result." }
 			"finding" => say("Failed", Bad, "This check failed. The recording does not say why")
 			"error" => {
@@ -130,7 +133,7 @@ Outcome := [].{
 	## much as a failed one, whatever its colour.
 	group : { status : Str, reading : Outcome.Reading } -> Outcome.Group
 	group = |r| match r.status {
-		"pending" | "running" => Unfinished
+		"pending" | "running" | "waiting" | "going" => Unfinished
 		"not_run" => NotRun
 		"finding" | "error" | "inconclusive" => Attention
 		_ => if r.reading.badge == "Evidence incomplete" {
@@ -184,11 +187,17 @@ Outcome := [].{
 		}
 	}
 
-	## The one place that says whether a run is over. A recording that can say
-	## for certain that its run is still going needs a change only here.
+	## The one place that says whether a run is over. `writer_gone` is 1 when
+	## the run never finished and its process is gone, 0 when that process
+	## still runs, and empty when the server cannot tell.
 	run_of : Decode.Slice -> Outcome.Run
 	run_of = |data| match Decode.text(Decode.first(data, "run_meta"), "status") {
-		"" | "running" => Open
+		"" => Open
+		"running" => match Decode.text(Decode.first(data, "report_file"), "writer_gone") {
+			"0" => Going
+			"1" => Ended
+			_ => Open
+		}
 		"interrupted" => Stopped
 		_ => Ended
 	}
@@ -200,10 +209,17 @@ Outcome := [].{
 	status_of : Decode.Slice, Decode.Row -> Str
 	status_of = |data, row| {
 		recorded = Decode.text(row, "status")
-		if ["pending", "running"].contains(recorded) and Outcome.run_of(data) != Open {
-			"not_run"
-		} else {
-			recorded
+		if !["pending", "running"].contains(recorded) {
+			return recorded
+		}
+		match Outcome.run_of(data) {
+			Open => recorded
+			Going => if recorded == "running" {
+				"going"
+			} else {
+				"waiting"
+			}
+			_ => "not_run"
 		}
 	}
 
@@ -993,6 +1009,7 @@ Outcome := [].{
 	own_limits = |data, row| {
 		match Outcome.status_of(data, row) {
 			"not_run" => return [Outcome.sentence_limit(Incomplete, "The whole check. The run ended before it did.")]
+			"waiting" | "going" => return [Outcome.sentence_limit(Incomplete, "Whatever has no result yet. The run is still going.")]
 			"pending" | "running" => return [Outcome.sentence_limit(Incomplete, "Whatever has no result yet. ${Outcome.open_run}")]
 			_ => {}
 		}

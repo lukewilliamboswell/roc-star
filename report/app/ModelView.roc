@@ -34,19 +34,22 @@ ModelView := [].{
 				},
 			),
 			evidence: [
-				Engine.when(failures.map(|xs| !xs.is_empty()), || ModelView.trace_panel(options, chosen, trace, run, active), || Engine.text("")),
+				Engine.when(failures.map(|xs| !xs.is_empty()), || CheckPage.fresh(data, || ModelView.trace_panel(options, chosen, trace, run, active)), || Engine.text("")),
 				Engine.when(data.map(|d| Decode.missing(d, ["rules"]).is_empty() and Decode.rows(d, "rules").is_empty()), || Html.p("No rule or goal was recorded for this check.", "check-note"), || Engine.text("")),
 				Engine.when(
 					rules.map(|rs| !rs.is_empty()),
-					|| ReportTable.typed(
-						Titled("Rules and goals"),
-						[
-							ReportTable.words("Name", |r| Decode.text(r, "name")),
-							ReportTable.words("What it says", |r| Outcome.rule_kind(Decode.text(r, "rule_kind"))),
-							ReportTable.result("Result", |r| Outcome.rule_verdict({ verdict: Decode.text(r, "verdict"), extent: Decode.text(r, "extent") })),
-						],
-						rules,
-						"",
+					|| CheckPage.fresh(
+						data,
+						|| ReportTable.typed(
+							Titled("Rules and goals"),
+							[
+								ReportTable.words("Name", |r| Decode.text(r, "name")),
+								ReportTable.words("What it says", |r| Outcome.rule_kind(Decode.text(r, "rule_kind"))),
+								ReportTable.result("Result", |r| Outcome.rule_verdict({ verdict: Decode.text(r, "verdict"), extent: Decode.text(r, "extent") })),
+							],
+							rules,
+							"",
+						),
 					),
 					|| Engine.text(""),
 				),

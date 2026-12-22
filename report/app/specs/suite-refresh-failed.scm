@@ -11,7 +11,7 @@
     (run-effect 2)
     (expect-visible (text "lookup cost"))
     (expect-visible (test-id "suite-stale"))
-    (expect-visible (text "This page could not be refreshed, so it shows the last answer. The recording is locked."))
+    (expect-visible (text "The report could not be refreshed, so this is the last answer. The recording is locked."))
     (tick-interval 2000)
     (stub-http "back" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"status\":\"passed\"}],\"targets\":[{\"target_id\":1,\"seq_order\":1,\"name\":\"lookup cost, finished\",\"kind\":\"profile\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"assurance\":[],\"notes\":[],\"evidence_links\":[]}")
     (run-effect 3)
