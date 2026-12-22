@@ -84,6 +84,9 @@ config = [
 	Task("test-dashboard", [Use("browser"), Run(["roc-stable", "scripts/test_dashboard.roc"])]),
 	# Targets: check, build and run the cases in tests/targets.json.
 	Task("test-targets", [Use("dev"), Run(["roc-stable", "scripts/test_targets.roc"])]),
+	# Type the commands that the examples, the READMEs and the getting-started
+	# guide give, and try the bug that each example names.
+	Task("test-examples", [Use("dev"), Run(["roc-stable", "scripts/test_examples.roc"])]),
 	Task("run-target", [Use("dev"), Run(["roc-stable", "scripts/run_target.roc"])]),
 	# The steps of a release, which .github/workflows/release.yml runs in order.
 	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build_bundle.roc"])]),
