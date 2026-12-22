@@ -96,7 +96,22 @@ const WorkerWire = struct {
     diagnostics: ?std.json.Value = null,
     goals_declared: u64 = 0,
     goals_reached: []const []const u8 = &.{},
+    trace: ?TraceFacts = null,
 };
+
+/// What a trace target says of how it accepted a recording: Roc telemetry
+/// tag 30, one JSON object from platform/Model.roc.
+pub const TraceFacts = struct {
+    /// The start state came from the recording and not from the machine.
+    from_snapshot: bool = false,
+};
+
+/// Of the one input this worker checks.
+var trace_facts: ?TraceFacts = null;
+
+pub fn traceFacts(bytes: []const u8) void {
+    trace_facts = (std.json.parseFromSlice(TraceFacts, std.heap.c_allocator, bytes, .{}) catch |err| failError(err)).value;
+}
 
 const PreparationWire = struct { format: []const u8, examples: []const Example, goals: []const []const u8 = &.{} };
 
@@ -1875,6 +1890,7 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
         .diagnostics = diagnostic,
         .goals_declared = result.goals_declared,
         .goals_reached = result.goals_reached,
+        .trace = trace_facts,
     };
     const encoded = json(allocator, wire) catch |err| failError(err);
     atomicWrite(allocator, output, encoded) catch |err| failError(err);
@@ -2082,6 +2098,8 @@ pub const SavedInputRun = struct {
     /// The failure lines the worker wrote, or its last lines when none is
     /// marked as one.
     messages: []const []const u8 = &.{},
+    /// How a trace target accepted the recording, when it said.
+    trace: ?TraceFacts = null,
     log_offset: u64 = 0,
     log_length: u64 = 0,
 
@@ -2130,6 +2148,7 @@ pub fn runSavedInput(allocator: Allocator, executable: []const u8, input_path: [
     }).value;
     run.reject_reason = wire.reject_reason;
     run.goals_declared = wire.goals_declared;
+    run.trace = wire.trace;
     // As in `runExample`: only a kept input reaches a goal.
     run.goals_reached = if (wire.accepted) wire.goals_reached else &.{};
     run.outcome = if (!wire.accepted) "rejected" else if (!wire.metric_valid) "invalid_metrics" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "incomplete_observations" else "passed";
