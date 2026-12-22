@@ -666,8 +666,10 @@ const AxisGrowth = struct {
     /// Whether the declared `max_growth` was judged here, and exceeded.
     judged: bool = false,
     over: bool = false,
-    /// Why it was not judged.
+    /// Why it was not judged, and the exponent from which growth is ruled out
+    /// all the same.
     unjudged: []const u8 = "",
+    ruled_out: ?f64 = null,
 };
 
 const CeilingVerdict = struct {
@@ -681,6 +683,9 @@ const CeilingVerdict = struct {
     /// The axis it is over along, and the growth there.
     axis: []const u8 = "",
     growth: ?stats.Growth = null,
+    /// When it was not judged: growth of n to this power or more is ruled out
+    /// along every axis that was not.
+    ruled_out: ?f64 = null,
     /// The verdict in words: the growth, a tighter ceiling it allows, or why
     /// the ceiling could not be judged. Empty only without a ceiling.
     note: []const u8 = "",
@@ -3431,12 +3436,14 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
                 try j.write(a.judged);
                 try j.objectField("over");
                 try j.write(a.over);
+                try j.objectField("growth_ruled_out");
+                try j.write(a.ruled_out);
                 try j.endObject();
             }
             try j.endArray();
             try j.objectField("max_growth");
             if (w.plan.max_growth) |c| {
-                try j.write(.{ .declared = c.words(arena), .over = w.ceiling.over, .judged = w.ceiling.judged, .axis = w.ceiling.axis, .note = w.ceiling.note });
+                try j.write(.{ .declared = c.words(arena), .over = w.ceiling.over, .judged = w.ceiling.judged, .axis = w.ceiling.axis, .growth_ruled_out = w.ceiling.ruled_out, .note = w.ceiling.note });
             } else try j.write(null);
             if (w.instances > 1) {
                 try j.objectField("instances");
@@ -4051,9 +4058,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         doc.p("{s}: no {s}super-linear growth found{s}{s}; the findings below say where the time and the bytes go\n", .{ growth_label, if (over_count > 0) "other " else "", fittedWords(arena, workloads), waste_words });
     } else doc.p("{s}: no {s}super-linear growth found{s}\n", .{ growth_label, if (over_count > 0) "other " else "", fittedWords(arena, workloads) });
     if (declared > 0) {
-        var kept: usize = 0;
-        for (workloads) |*w| kept += @intFromBool(w.plan.max_growth != null and w.ceiling.judged and !w.ceiling.over);
-        doc.p("max_growth: of {d} declared limit{s}, {d} kept, {d} exceeded, {d} NOT JUDGED\n", .{ declared, if (declared == 1) "" else "s", kept, over_count, declared - kept - over_count });
+        doc.p("{s}\n", .{limitWords(arena, workloads)});
         for (workloads) |*w| if (w.plan.max_growth != null and !w.ceiling.judged) doc.p("- not judged: {s}: {s}\n", .{ w.name, w.ceiling.note });
     }
     if (ctx.super_linear) doc.p("{s}", .{superLinearLines(arena, workloads)});
@@ -4895,26 +4900,40 @@ fn tighterCeiling(g: stats.Growth, c: Ceiling) ?Shape {
 const AxisVerdict = union(enum) {
     within,
     over,
-    /// Why neither is beyond doubt.
-    unjudged: []const u8,
+    /// Why neither is beyond doubt, and the exponent from which growth is
+    /// ruled out.
+    unjudged: struct { why: []const u8, ruled_out: ?f64 = null },
 };
+
+/// Said of a limit when no growth is.
+const nothing_ruled_out = "no growth is ruled out";
 
 /// Whether the headline cost keeps limit `c` along axis `a`. Everything that
 /// can fail a program for its growth asks this.
 fn judgeAxis(arena: std.mem.Allocator, w: *const Workload, a: *const AxisGrowth, c: Ceiling) !AxisVerdict {
-    const g = a.fit orelse return .{ .unjudged = a.reason };
-    if (g.step_to > 0 or g.low == .irregular) return .{ .unjudged = try shapeWords(arena, g) };
+    const open = struct {
+        fn open(gpa: std.mem.Allocator, why: []const u8) !AxisVerdict {
+            return .{ .unjudged = .{ .why = try std.fmt.allocPrint(gpa, "{s}; {s}", .{ why, nothing_ruled_out }) } };
+        }
+    }.open;
+    const g = a.fit orelse return open(arena, a.reason);
+    if (g.step_to > 0 or g.low == .irregular) return open(arena, try shapeWords(arena, g));
     // The spread of the headline runs settles no shape. A time has its own
     // error, between rounds, in the fit.
     if (a.times == null and std.mem.eql(u8, a.name, w.axis)) if (headlineRow(w)) |row| {
-        if (row.unsettled()) return .{ .unjudged = growthLine(arena, row) };
+        if (row.unsettled()) return open(arena, growthLine(arena, row));
     };
-    if (a.times != null and session.instrumented) return .{ .unjudged = "a --fuzz build distorts time; build without --fuzz" };
+    if (a.times != null and session.instrumented) return open(arena, "a --fuzz build distorts time; build without --fuzz");
+    const ruled_out = growth_limit.ruledOut(g);
+    const fits = if (ruled_out) |power|
+        try std.fmt.allocPrint(arena, "{s}, and growth of n^{d:.1} or more is ruled out at these sizes", .{ try shapeWords(arena, g), power })
+    else
+        try std.fmt.allocPrint(arena, "{s}, and {s}", .{ try shapeWords(arena, g), nothing_ruled_out });
     return switch (growth_limit.judge(g, c, a.times)) {
         .within => .within,
         .over => .over,
-        .few_sizes => .{ .unjudged = try std.fmt.allocPrint(arena, "{s}, but {d} sizes are too few to judge a time over its limit: add at least {d}", .{ try shapeWords(arena, g), g.points, growth_limit.time_sizes - g.points }) },
-        .unsettled => .{ .unjudged = try std.fmt.allocPrint(arena, "{s}, so the measured sizes do not settle it; {s}", .{ try shapeWords(arena, g), if (a.times == null) "more sizes or a wider range may" else "more sizes, a wider range or a quieter machine may, and so may a system with hardware counters, where instructions are judged and not time" }) },
+        .few_sizes => .{ .unjudged = .{ .ruled_out = ruled_out, .why = try std.fmt.allocPrint(arena, "{s}, but {d} sizes are too few to judge a time over its limit: add at least {d}", .{ fits, g.points, growth_limit.time_sizes - g.points }) } },
+        .unsettled => .{ .unjudged = .{ .ruled_out = ruled_out, .why = try std.fmt.allocPrint(arena, "{s}, so the measured sizes do not settle it; {s}", .{ fits, if (a.times == null) "more sizes or a wider range may" else "more sizes, a wider range or a quieter machine may, and so may a system with hardware counters, where instructions are judged and not time" }) } },
     };
 }
 
@@ -4939,7 +4958,7 @@ fn judgeSuperLinear(arena: std.mem.Allocator, w: *Workload) !void {
     for (w.axes.items) |*a| switch (try judgeAxis(arena, w, a, c)) {
         .within => {},
         .over => w.super_linear.over = try std.fmt.allocPrint(arena, "{s} grow {s} against {s}", .{ judgedName(), try growPhrase(arena, a.fit.?, null), a.name }),
-        .unjudged => |why| w.super_linear.unjudged = try std.fmt.allocPrint(arena, "{s}: {s}", .{ a.name, why }),
+        .unjudged => |open| w.super_linear.unjudged = try std.fmt.allocPrint(arena, "{s}: {s}", .{ a.name, open.why }),
     };
 }
 
@@ -4960,10 +4979,13 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
     const c = w.plan.max_growth orelse return;
     var unjudged: std.ArrayList(u8) = .empty;
     var tighter: ?Shape = null;
+    var bounded = true;
     for (w.axes.items) |*a| {
         const verdict = try judgeAxis(arena, w, a, c);
         if (verdict == .unjudged) {
-            a.unjudged = verdict.unjudged;
+            a.unjudged = verdict.unjudged.why;
+            a.ruled_out = verdict.unjudged.ruled_out;
+            if (a.ruled_out) |power| w.ceiling.ruled_out = @max(power, w.ceiling.ruled_out orelse 0) else bounded = false;
             try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         }
@@ -4984,6 +5006,7 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
     // One axis over its limit settles the question. Keeping the limit takes
     // every axis.
     w.ceiling.judged = w.ceiling.over or (w.axes.items.len > 0 and unjudged.items.len == 0);
+    if (w.ceiling.judged or !bounded) w.ceiling.ruled_out = null;
     // Growth within the declared ceiling is what the author expects: not a
     // finding of its own.
     if (w.ceiling.judged and !w.ceiling.over) for (w.ranked.items) |*f| {
@@ -4993,7 +5016,7 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
         const sizeless = w.axes.items.len == 0 and w.plan.measure == .case;
         w.ceiling.never = sizeless and !w.sizes_replaced;
         for (w.axes.items) |a| w.ceiling.never = w.ceiling.never or a.never;
-        const why = if (unjudged.items.len > 0) unjudged.items else if (sizeless) try sizesMissing(arena, w.cases) else "`measure` gave no size";
+        const why = if (unjudged.items.len > 0) unjudged.items else try std.fmt.allocPrint(arena, "{s}; {s}", .{ if (sizeless) try sizesMissing(arena, w.cases) else "`measure` gave no size", nothing_ruled_out });
         w.ceiling.note = try std.fmt.allocPrint(arena, "max_growth {s} {s}: {s}", .{ c.words(arena), if (w.ceiling.never) "cannot be judged on these cases" else "is not judged", why });
     } else if (w.ceiling.over) {
         w.ceiling.note = try std.fmt.allocPrint(arena, "over max_growth {s}: {s} grow {s} against {s}", .{ c.words(arena), judgedName(), try growPhrase(arena, w.ceiling.growth.?, null), w.ceiling.axis });
@@ -5026,6 +5049,13 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
             .ceiling = true,
         });
     }
+}
+
+/// How the declared limits ended, in one line. Empty without one.
+fn limitWords(arena: std.mem.Allocator, workloads: []const Workload) []const u8 {
+    var tally: growth_limit.Tally = .{};
+    for (workloads) |*w| if (w.plan.max_growth != null) tally.add(w.ceiling.judged, w.ceiling.over, w.ceiling.ruled_out);
+    return if (tally.declared == 0) "" else tally.words(arena) catch "";
 }
 
 /// Whether a limit that the cases rule out from the start fails the bench. One
@@ -5383,6 +5413,8 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     if (broken > 0) out.p("{d} case{s} FAILED and left out of the growth fits; see the FAILED rows above\n", .{ broken, if (broken == 1) "" else "s" });
     if (failed > broken) out.p("{d} case{s} NOT JUDGED and left out of the growth fits; see the NOT JUDGED rows above\n", .{ failed - broken, if (failed - broken == 1) "" else "s" });
     for (workloads.items) |*w| if (w.ceiling.over) out.p("{s}: OVER its max_growth {s}: {s} grow {s} against {s}{s}\n", .{ w.name, w.plan.max_growth.?.words(arena), judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, if (o.fail_on.max_growth) "; exit 1" else "" });
+    const limits = limitWords(arena, workloads.items);
+    if (limits.len > 0) out.p("{s}\n", .{limits});
     for (workloads.items) |*w| if (w.ceiling.never) out.p("\nWARNING: {s}: {s}\n", .{ w.name, w.ceiling.note });
     if (o.fail_on.super_linear) out.p("{s}", .{superLinearLines(arena, workloads.items)});
     writeFd(1, out.buf.items);
@@ -5787,6 +5819,43 @@ test "--fail-on=super-linear fails a time only by the rule of a declared limit" 
     }
 }
 
+test "a limit that is not judged says what is ruled out, and is not kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const previous_session = session;
+    const available = counters.available;
+    defer {
+        session = previous_session;
+        counters.available = available;
+    }
+    counters.available = false;
+    var sess: profile_command.Session = undefined;
+    sess.instrumented = false;
+    session = &sess;
+    const sizes = [_]f64{ 256, 512, 1024, 2048, 4096, 8192 };
+    const noise: [sizes.len]f64 = @splat(0.04);
+    var costs: [sizes.len]f64 = undefined;
+    for (&costs, sizes) |*cost, n| cost.* = 100 * std.math.pow(f64, n, 1.05);
+    const near: AxisGrowth = .{ .name = "size", .source = "case", .fit = stats.fitWithNoise(&sizes, &costs, &noise).?, .times = .{ .sizes = &sizes, .costs = &costs } };
+    var w: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case } };
+    try w.axes.append(arena, near);
+    try judgeCeiling(arena, &w);
+    try std.testing.expect(!w.ceiling.judged and !w.ceiling.over);
+    try std.testing.expectApproxEqAbs(1.3, w.ceiling.ruled_out.?, 1e-9);
+    try std.testing.expect(std.mem.startsWith(u8, w.ceiling.note, "max_growth Linear is not judged: size: between linear and n log n, and growth of n^1.3 or more is ruled out at these sizes, so"));
+    try std.testing.expectEqualStrings("max_growth: of 1 declared limit, 0 kept, 0 exceeded, 1 NOT JUDGED, of which 1 with growth of n^1.3 or more ruled out", limitWords(arena, &.{w}));
+
+    // Nothing is ruled out for the workload when one of its axes is open.
+    var two: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = w.plan };
+    try two.axes.append(arena, near);
+    try two.axes.append(arena, .{ .name = "width", .source = "case", .reason = "too few cases along it" });
+    try judgeCeiling(arena, &two);
+    try std.testing.expectEqual(null, two.ceiling.ruled_out);
+    try std.testing.expect(two.axes.items[0].ruled_out != null);
+    try std.testing.expect(std.mem.endsWith(u8, two.ceiling.note, "; width: too few cases along it; no growth is ruled out"));
+}
+
 test "a time is not judged on a --fuzz build" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -5843,7 +5912,7 @@ test "the verdict on a growth limit is in words in every state" {
     }
     var none: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case } };
     try judgeCeiling(arena, &none);
-    try std.testing.expectEqualStrings("max_growth Linear cannot be judged on these cases: it has no cases", none.ceiling.note);
+    try std.testing.expectEqualStrings("max_growth Linear cannot be judged on these cases: it has no cases; no growth is ruled out", none.ceiling.note);
 }
 
 test "a limit that cannot be judged says which of the reasons it is" {
@@ -5890,7 +5959,8 @@ test "a limit that cannot be judged says which of the reasons it is" {
         try axisGrowths(arena, &w);
         try judgeCeiling(arena, &w);
         try std.testing.expect(!w.ceiling.judged);
-        try std.testing.expectEqualStrings(expected, w.ceiling.note);
+        try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, "; no growth is ruled out" }), w.ceiling.note);
+        try std.testing.expectEqual(null, w.ceiling.ruled_out);
         try std.testing.expectEqual(std.mem.indexOf(u8, expected, "cannot") != null, w.ceiling.never);
     }
 }

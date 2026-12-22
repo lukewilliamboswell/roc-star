@@ -3170,6 +3170,9 @@ test "a recording that is not whole is never accepted, whatever the target makes
     const told = Checked{ .recording = recording, .path = "r/0001-run.recording", .integrity = lost, .run = .{ .outcome = "failed", .finding_kind = "roc_crash", .messages = &.{"[roc crashed] recording incomplete: lost 3 of 679 records"} } };
     try testing.expectEqualStrings("incomplete", told.verdict());
     try testing.expectEqualStrings("target verdict", told.note());
+    // A crash that is no verdict is named as the crash that it is.
+    const crashed = Checked{ .recording = recording, .path = "r/0001-run.recording", .integrity = whole_recording, .run = .{ .outcome = "failed", .finding_kind = "roc_crash", .messages = &.{"[roc crashed] Integer addition overflowed"} } };
+    try testing.expectEqualStrings("roc_crash", crashed.note());
     try testing.expect(!told.accepted() and !told.unguarded());
     const told_why = reasons(allocator, told, 10_000, "run.log");
     try testing.expectEqual(@as(usize, 1), told_why.len);

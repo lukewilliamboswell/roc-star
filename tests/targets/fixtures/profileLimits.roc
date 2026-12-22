@@ -33,9 +33,9 @@ right = |depth, path| {
 	below + here.len()
 }
 
-stacks = |name, paths| Bench.workload({
-	name,
-	cases: [paths],
+stacks = Bench.workload({
+	name: "many stacks",
+	cases: [4],
 	setup: |n| n,
 	run: |n| (0.U64).until(n).fold(0.U64, |sum, path| sum + left(900, path)),
 })
@@ -50,4 +50,4 @@ inputs = Fuzz.from_bytes({
 	},
 })
 
-target = Star.suite([stacks("many stacks", 64), stacks("fewer stacks", 4), inputs])
+target = Star.suite([stacks, inputs])

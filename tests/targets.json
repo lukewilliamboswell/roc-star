@@ -775,5 +775,87 @@
         "goals": "reached"
       }
     }
+  ],
+  "elsewhere": [
+    {
+      "name": "csvExport",
+      "because": "`test-examples` types its documented commands into a shell, on every pull request."
+    },
+    {
+      "name": "undoHistory",
+      "because": "`test-examples` types its documented commands into a shell, on every pull request."
+    },
+    {
+      "name": "midpoint",
+      "because": "`test-examples` types its documented commands into a shell, on every pull request."
+    },
+    {
+      "name": "dedupeContacts",
+      "because": "`test-examples` types its documented commands into a shell, on every pull request."
+    },
+    {
+      "name": "filterExpression",
+      "because": "`test-examples` types its documented commands into a shell, on every pull request."
+    },
+    {
+      "name": "cartTrace",
+      "because": "`test-examples` types its documented commands into a shell, on every pull request."
+    },
+    {
+      "name": "invoiceSuite",
+      "because": "`test-examples` types its documented commands into a shell, on every pull request."
+    },
+    {
+      "name": "floatMinMax",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "jsonRoundTrip",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "listConcatLength",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "parserRobustness",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "stack",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "stringSplitRoundTrip",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "dictIterRoundTrip",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "lateDropThroughFunctionValue",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "collectionSuite",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "numberSuite",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "midpointPair",
+      "because": "The claim and the pair are those of `examples/midpoint.roc`. fuzz.yml searches it every day."
+    },
+    {
+      "name": "benchJson",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    },
+    {
+      "name": "benchText",
+      "because": "It checks Roc's builtins more than roc-star. fuzz.yml searches it every day."
+    }
   ]
 }
