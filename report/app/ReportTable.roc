@@ -181,14 +181,29 @@ ReportTable := [].{
 	dynamic : Signal(ctx, List(Str)), Signal(ctx, List(List(a))), Str, (a -> ReportTable.Cell) -> Elem(ctx)
 		where [a.is_eq : a, a -> Bool]
 	dynamic = |headings, items, empty, render| {
+		shown = ReportTable.dynamic_cells(headings, items, render)
+		ReportTable.grid(shown.headings, shown.rows, empty, |cell| cell)
+	}
+
+	## The same table, for a caller that keeps its page.
+	held_dynamic : ReportTable.Held(ctx, s), Signal(ctx, List(Str)), Signal(ctx, List(List(a))), Str, (a -> ReportTable.Cell) -> Elem(ctx)
+		where [a.is_eq : a, a -> Bool, s.is_eq : s, s -> Bool]
+	held_dynamic = |held, headings, items, empty, render| {
+		shown = ReportTable.dynamic_cells(headings, items, render)
+		ReportTable.held_grid(held, shown.headings, shown.rows, empty, |cell| cell)
+	}
+
+	dynamic_cells : Signal(ctx, List(Str)), Signal(ctx, List(List(a))), (a -> ReportTable.Cell) -> { headings : Signal(ctx, List({ label : Str, class : Str })), rows : Signal(ctx, List(List({ text : Str, class : Str, href : Str }))) }
+		where [a.is_eq : a, a -> Bool]
+	dynamic_cells = |headings, items, render| {
 		shown = items.map(
 			|rs| {
 				cells = rs.map(|r| r.map(render))
 				{ cells, numeric: ReportTable.quantity_columns(cells) }
 			},
 		)
-		ReportTable.grid(
-			headings.map2(
+		{
+			headings: headings.map2(
 				shown,
 				|hs, t| hs.map_with_index(
 					|label, i| {
@@ -201,7 +216,7 @@ ReportTable := [].{
 					},
 				),
 			),
-			shown.map(
+			rows: shown.map(
 				|t| t.cells.map(
 					|r| r.map_with_index(
 						|c, i| {
@@ -218,117 +233,135 @@ ReportTable := [].{
 					),
 				),
 			),
-			empty,
-			|cell| cell,
-		)
+		}
 	}
 
-	## Keep the controls outside wide tables. Page indices may become stale
-	## when a live report changes, so clamp before computing row offsets.
+	## What a table remembers, and where. A caller that keeps it in a state that
+	## outlives the page brings the reader back to the same rows and cell. `name`
+	## is the name that a cell with a link takes the focus under, or empty.
+	Held(ctx, s) : {
+		state : Engine.State(ctx, s),
+		page : s -> U64,
+		turn : s, U64 -> s,
+		opened : s, ReportTable.Place -> s,
+		name : ReportTable.Place -> Str,
+	}
+
+	## A cell of all the rows, not of those on one page.
+	Place : { row : U64, column : U64 }
+
+	page_rows = 30
+
 	grid : Signal(ctx, List({ label : Str, class : Str })), Signal(ctx, List(List(a))), Str, (a -> { text : Str, class : Str, href : Str }) -> Elem(ctx)
 		where [a.is_eq : a, a -> Bool]
 	grid = |headings, items, empty, render| Engine.state(
 		0.U64,
-		|page| {
-			all = items.lift()
-			window = { rows: all, at: page.signal(), names: headings.lift().map(|hs| hs.map(|h| h.label)) }.Engine.Signal.map(
-				|v| {
-					(rs, i) = (v.rows, v.at)
-					last = if rs.is_empty() {
-						0
-					} else {
-						(rs.len() - 1) // 30
-					}
-					valid = i.min(last)
-					start = valid * 30
-					# Each cell knows its column, for a table that is shown as lists.
-					display = rs.sublist({ start, len: 30 }).map(|cells| cells.map_with_index(|content, n| { content, name: v.names.get(n) ?? "" }))
-					{ display, index: valid, last, start, count: rs.len() }
-				},
-			)
-			at_first = window.map(|w| w.index == 0)
-			at_last = window.map(|w| w.index == w.last)
-			Html.div(
-				"",
-				[
-					Engine.when(
-						window.map(|w| w.last > 0),
-						|| Html.div(
-							"toolbar",
-							[
-								Html.action_button(Engine.const("First"), at_first, [], page.update(|_| 0)),
-								Html.action_button(Engine.const("Previous"), at_first, [], page.update_by(window, |_, w| w.index.max(1) - 1)),
-								Html.p_s(window.map(|w| "Rows ${(w.start + 1).to_str()}–${(w.start + w.display.len()).to_str()} of ${w.count.to_str()}"), [Engine.class("muted"), Engine.attr("role", "status")]),
-								Html.action_button(Engine.const("Next"), at_last, [], page.update_by(window, |_, w| (w.index + 1).min(w.last))),
-								Html.action_button(Engine.const("Last"), at_last, [], page.update_by(window, |_, w| w.last)),
-							],
-						),
-						|| Engine.text(""),
-					),
-					Html.div(
-						"suite-table-wrap",
+		|page| ReportTable.held_grid({ state: page, page: |at| at, turn: |_, to| to, opened: |at, _| at, name: |_| "" }, headings.lift(), items.lift(), empty, render),
+	)
+
+	## Keep the controls outside wide tables. Page indices may become stale
+	## when a live report changes, so clamp before computing row offsets.
+	held_grid : ReportTable.Held(ctx, s), Signal(ctx, List({ label : Str, class : Str })), Signal(ctx, List(List(a))), Str, (a -> { text : Str, class : Str, href : Str }) -> Elem(ctx)
+		where [a.is_eq : a, a -> Bool, s.is_eq : s, s -> Bool]
+	held_grid = |held, headings, items, empty, render| {
+		state = held.state
+		window = { rows: items, at: state.signal().map(held.page), names: headings.map(|hs| hs.map(|h| h.label)) }.Engine.Signal.map(
+			|v| {
+				(rs, i) = (v.rows, v.at)
+				last = if rs.is_empty() {
+					0
+				} else {
+					(rs.len() - 1) // ReportTable.page_rows
+				}
+				valid = i.min(last)
+				start = valid * ReportTable.page_rows
+				# Each cell knows its column, for a table that is shown as lists.
+				display = rs.sublist({ start, len: ReportTable.page_rows }).map(|cells| cells.map_with_index(|content, n| { content, name: v.names.get(n) ?? "" }))
+				{ display, index: valid, last, start, count: rs.len() }
+			},
+		)
+		at_first = window.map(|w| w.index == 0)
+		at_last = window.map(|w| w.index == w.last)
+		Html.div(
+			"",
+			[
+				Engine.when(
+					window.map(|w| w.last > 0),
+					|| Html.div(
+						"toolbar",
 						[
-							Engine.element(
-								"table",
-								[Engine.class("suite-table")],
-								[
-									Engine.element(
-										"thead",
-										[],
-										[
-											Engine.element(
+							Html.action_button(Engine.const("First"), at_first, [], state.update(|s| (held.turn)(s, 0))),
+							Html.action_button(Engine.const("Previous"), at_first, [], state.update_by(window, |s, w| (held.turn)(s, w.index.max(1) - 1))),
+							Html.p_s(window.map(|w| "Rows ${(w.start + 1).to_str()}–${(w.start + w.display.len()).to_str()} of ${w.count.to_str()}"), [Engine.class("muted"), Engine.attr("role", "status")]),
+							Html.action_button(Engine.const("Next"), at_last, [], state.update_by(window, |s, w| (held.turn)(s, (w.index + 1).min(w.last)))),
+							Html.action_button(Engine.const("Last"), at_last, [], state.update_by(window, |s, w| (held.turn)(s, w.last))),
+						],
+					),
+					|| Engine.text(""),
+				),
+				Html.div(
+					"suite-table-wrap",
+					[
+						Engine.element(
+							"table",
+							[Engine.class("suite-table")],
+							[
+								Engine.element(
+									"thead",
+									[],
+									[
+										Engine.element(
+											"tr",
+											[],
+											[
+												Engine.each(
+													headings.map(|hs| Engine.Rows.distinct(hs.map_with_index(|h, i| { label: h.label, class: h.class, id: i.to_str() }), |h| h.id)),
+													|h| Engine.element("th", [Engine.attr("scope", "col"), Engine.class_s(h.field(|v| v.class))], [Engine.text_s(h.field(|v| v.label))]),
+												),
+											],
+										),
+									],
+								),
+								Engine.element(
+									"tbody",
+									[],
+									[
+										Engine.each(
+											window.map(|w| Engine.Rows.distinct(w.display.map_with_index(|cells, i| { cells, row: w.start + i, id: i.to_str() }), |e| e.id)),
+											|entry| Engine.element(
 												"tr",
 												[],
 												[
 													Engine.each(
-														headings.lift().map(|hs| Engine.Rows.distinct(hs.map_with_index(|h, i| { label: h.label, class: h.class, id: i.to_str() }), |h| h.id)),
-														|h| Engine.element("th", [Engine.attr("scope", "col"), Engine.class_s(h.field(|v| v.class))], [Engine.text_s(h.field(|v| v.label))]),
+														entry.field(|e| Engine.Rows.distinct(e.cells.map_with_index(|c, i| { content: render(c.content), name: c.name, place: { row: e.row, column: i }, id: i.to_str() }), |cell| cell.id)),
+														|cell| Engine.element(
+															"td",
+															[
+																Engine.class_s(cell.field(|c| c.content.class)),
+																Engine.attr_s("data-column", cell.field(|c| c.name)),
+															],
+															[
+																Engine.when(
+																	cell.field(|c| c.content.href.is_empty()),
+																	|| Engine.text_s(cell.field(|c| c.content.text)),
+																	|| Engine.element("a", [Engine.attr_s("href", cell.field(|c| c.content.href)), Engine.ref_s(cell.field(|c| (held.name)(c.place))), Engine.test_id_s(cell.field(|c| (held.name)(c.place))), Engine.on("click", state.lift_row().lift_row().update_by(cell.field(|c| c.place), |s, place| (held.opened)(s, place)))], [Engine.text_s(cell.field(|c| c.content.text))]),
+																),
+															],
+														),
 													),
 												],
 											),
-										],
-									),
-									Engine.element(
-										"tbody",
-										[],
-										[
-											Engine.each(
-												window.map(|w| Engine.Rows.distinct(w.display.map_with_index(|cells, i| { cells, id: i.to_str() }), |e| e.id)),
-												|entry| Engine.element(
-													"tr",
-													[],
-													[
-														Engine.each(
-															entry.field(|e| Engine.Rows.distinct(e.cells.map_with_index(|c, i| { content: render(c.content), name: c.name, id: i.to_str() }), |cell| cell.id)),
-															|cell| Engine.element(
-																"td",
-																[
-																	Engine.class_s(cell.field(|c| c.content.class)),
-																	Engine.attr_s("data-column", cell.field(|c| c.name)),
-																],
-																[
-																	Engine.when(
-																		cell.field(|c| c.content.href.is_empty()),
-																		|| Engine.text_s(cell.field(|c| c.content.text)),
-																		|| Engine.element("a", [Engine.attr_s("href", cell.field(|c| c.content.href))], [Engine.text_s(cell.field(|c| c.content.text))]),
-																	),
-																],
-															),
-														),
-													],
-												),
-											),
-										],
-									),
-								],
-							),
-						],
-					),
-					Engine.when(all.map(|rs| rs.is_empty()), || Html.p(empty, "muted"), || Engine.text("")),
-				],
-			)
-		},
-	)
+										),
+									],
+								),
+							],
+						),
+					],
+				),
+				Engine.when(items.map(|rs| rs.is_empty()), || Html.p(empty, "muted"), || Engine.text("")),
+			],
+		)
+	}
 
 	## Columns whose cells are ready to show. A column of numbers is found
 	## from its contents.
