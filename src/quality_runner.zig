@@ -4227,11 +4227,11 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         }
         if (explorationPlateau(report, diag.exploration)) {
             doc.p("- coverage plateau: no new edges/features after {d} ms of {d} ms elapsed; increasing `--time=300` is unlikely to help — shape the generator, mint seeds with `Solve.mint_examples`, or add targeted `Fuzz.example` cases\n", .{ diag.exploration.last_new_edge_ms orelse 0, diag.exploration.elapsed_ms });
-        } else if (!report.goals.required) {
-            doc.raw("- not required here: they do not change the outcome\n");
-            doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
         } else {
-            doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
+            if (!report.goals.required) doc.raw("- not required here: they do not change the outcome\n");
+            if (recorded_input) {
+                doc.raw("- to reach them: check a recording of a run that reaches each one\n");
+            } else doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
         }
     }
     if (commandIs(report.outcome, "inconclusive") and exploring and (report.exploration.accepted == 0 or high_reject)) {
@@ -4285,7 +4285,8 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         } else doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
         limits += 1;
     }
-    if (commandIs(report.baseline_status, "unbaselined") and !commandIs(report.outcome, nothing_to_check)) {
+    // Without an example there is nothing to accept.
+    if (commandIs(report.baseline_status, "unbaselined") and report.examples.len != 0) {
         doc.p("- no allocation baseline for this host and profile, so allocation changes are not compared; `{s}` records one\n", .{acceptCommand(allocator, target, false, true)});
         limits += 1;
     }
