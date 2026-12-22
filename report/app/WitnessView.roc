@@ -1,4 +1,4 @@
-import pf.Engine exposing [Elem, Signal, File]
+import pf.Engine exposing [Elem, File, Signal]
 import pf.Html
 import pf.Clipboard
 import Api
@@ -19,7 +19,11 @@ WitnessView := [].{
 	format_bigint_value = |raw| {
 		obj = Decode.object_text(raw)
 		big = Decode.text(obj, "#bigint")
-		if !big.is_empty() { big } else { raw }
+		if !big.is_empty() {
+			big
+		} else {
+			raw
+		}
 	}
 
 	format_state_json : Str -> Str
@@ -47,138 +51,237 @@ WitnessView := [].{
 		loop_idx = Decode.text(meta, "itf_loop")
 		sync_mode = Decode.text(meta, "sync_mode")
 		snapshot_mode = sync_mode == "snapshot"
-		rows = lines.drop_first(1).map(|line| {
-			obj = Decode.object_text(line)
-			seq = Decode.text(obj, "seq")
-			state_raw = Decode.text(obj, "state")
-			state_fmt = if state_raw.is_empty() {
-				Decode.text(obj, "payload")
-			} else {
-				WitnessView.format_state_json(state_raw)
-			}
-			ev_raw = Decode.text(obj, "event")
-			kind_raw = Decode.text(obj, "kind")
-			ev_fmt = if !ev_raw.is_empty() {
-				ev_raw
-			} else if !kind_raw.is_empty() {
-				kind_raw
-			} else {
-				"—"
-			}
-			in_loop = Decode.text(obj, "in_loop") == "1"
-			note = if in_loop { "Repeats" } else { "" }
-			[("seq", seq), ("event", ev_fmt), ("state", state_fmt), ("note", note)]
-		})
+		rows = lines.drop_first(1).map(
+			|line| {
+				obj = Decode.object_text(line)
+				seq = Decode.text(obj, "seq")
+				state_raw = Decode.text(obj, "state")
+				state_fmt = if state_raw.is_empty() {
+					Decode.text(obj, "payload")
+				} else {
+					WitnessView.format_state_json(state_raw)
+				}
+				ev_raw = Decode.text(obj, "event")
+				kind_raw = Decode.text(obj, "kind")
+				ev_fmt = if !ev_raw.is_empty() {
+					ev_raw
+				} else if !kind_raw.is_empty() {
+					kind_raw
+				} else {
+					"—"
+				}
+				in_loop = Decode.text(obj, "in_loop") == "1"
+				note = if in_loop {
+					"Repeats"
+				} else {
+					""
+				}
+				[("seq", seq), ("event", ev_fmt), ("state", state_fmt), ("note", note)]
+			},
+		)
 		parts = [
 			Fmt.plural(rows.len(), "state", "states"),
-			if loop_idx.is_empty() { "" } else { "the last states repeat from state ${loop_idx}" },
-			if snapshot_mode { "compared as whole states" } else { "" },
+			if loop_idx.is_empty() {
+				""
+			} else {
+				"the last states repeat from state ${loop_idx}"
+			},
+			if snapshot_mode {
+				"compared as whole states"
+			} else {
+				""
+			},
 		].drop_if(Str.is_empty)
 		{ is_trace: True, summary: Str.join_with(parts, " · "), snapshot_mode, rows }
 	}
 
 	copy_text : Signal(ctx, Str) -> Elem(ctx)
-	copy_text = |text| Engine.state({ box: Engine.outbox({}), notice: "" }, |copied| Html.div("toolbar", [
-		Html.button("Copy text", [], copied.update_by(text.lift(), |s, t| { box: s.box.post(t), notice: "" })),
-		Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
-		Engine.on_post(copied.signal().map(|s| s.box), |t| [Clipboard.text(t)], copied.on_result(|s, _, res| {
-			{ ..s, notice: if res.is_ok() { "Copied." } else { "The browser blocked the copy. Select the text to copy it." } }
-		})),
-	]))
+	copy_text = |text| Engine.state(
+		{ box: Engine.outbox({}), notice: "" },
+		|copied| Html.div(
+			"toolbar",
+			[
+				Html.button("Copy text", [], copied.update_by(text.lift(), |s, t| { box: s.box.post(t), notice: "" })),
+				Html.span_s(copied.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
+				Engine.on_post(
+					copied.signal().map(|s| s.box),
+					|t| [Clipboard.text(t)],
+					copied.on_result(
+						|s, _, res| {
+							{
+								..s,
+								notice: if res.is_ok() {
+									"Copied."
+								} else {
+									"The browser blocked the copy. Select the text to copy it."
+								},
+							}
+						},
+					),
+				),
+			],
+		),
+	)
 
 	render : Signal(ctx, Str), Signal(ctx, Str), Bool -> Elem(ctx)
 	render = |token, id, compact| Engine.when(
 		id.map(|n| !n.is_empty()),
-		|| Engine.remount_on(id, || {
-			url = id.map(|n| "/api/witness/${n}")
-			Api.slice(token, url, |data| {
-				row = data.map(|d| {
-					r = Decode.first(d, "witness")
-					size_txt = match Decode.number(r, "byte_len") { Ok(n) => Fmt.unit(n, "bytes"), Err(_) => Decode.text(r, "byte_len") }
-					r.append(("size_fmt", size_txt))
-				})
-				shown_sig = row.map(|r| Decode.text(r, "shown_text"))
-				has_text = shown_sig.map(|t| !t.is_empty())
-				parsed = shown_sig.map(WitnessView.parse_recording)
-				details = SliceUi.detail("Saved input", row, [ReportTable.column("size_fmt", "Size"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes in hex")])
-				excerpt = Html.div("", [
-					Html.pre_s(shown_sig, [Engine.class("suite-source suite-witness-text")]),
-					Engine.when(has_text, || WitnessView.copy_text(shown_sig), || Engine.text("")),
-				])
-				save = WitnessView.download(token.lift(), id.lift())
-				trace_view = Engine.when(
-					parsed.map(|p| p.is_trace),
-					|| Html.div("suite-lenses", [
-						Html.p_s(parsed.map(|p| p.summary), [Engine.class("muted")]),
-						ReportTable.named(
-							"Recorded states",
+		|| Engine.remount_on(
+			id,
+			|| {
+				url = id.map(|n| "/api/witness/${n}")
+				Api.slice(
+					token,
+					url,
+					|data| {
+						row = data.map(
+							|d| {
+								r = Decode.first(d, "witness")
+								size_txt = match Decode.number(r, "byte_len") {
+									Ok(n) => Fmt.unit(n, "bytes")
+									Err(_) => Decode.text(r, "byte_len")
+								}
+								r.append(("size_fmt", size_txt))
+							},
+						)
+						shown_sig = row.map(|r| Decode.text(r, "shown_text"))
+						has_text = shown_sig.map(|t| !t.is_empty())
+						parsed = shown_sig.map(WitnessView.parse_recording)
+						details = SliceUi.detail("Saved input", row, [ReportTable.column("size_fmt", "Size"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes in hex")])
+						excerpt = Html.div(
+							"",
 							[
-								ReportTable.column("seq", "Step"),
-								ReportTable.column("event", "Event"),
-								ReportTable.column("state", "State"),
-								ReportTable.column("note", "Remarks"),
+								Html.pre_s(shown_sig, [Engine.class("suite-source suite-witness-text")]),
+								Engine.when(has_text, || WitnessView.copy_text(shown_sig), || Engine.text("")),
 							],
-							parsed.map(|p| p.rows),
-						),
-						Engine.element("details", [], [
-							Engine.element("summary", [], [Engine.text("The recording as text")]),
-							excerpt,
-						]),
-					]),
-					|| Engine.when(
-						has_text,
-						|| excerpt,
-						|| Engine.text(""),
-					),
+						)
+						save = WitnessView.download(token.lift(), id.lift())
+						trace_view = Engine.when(
+							parsed.map(|p| p.is_trace),
+							|| Html.div(
+								"suite-lenses",
+								[
+									Html.p_s(parsed.map(|p| p.summary), [Engine.class("muted")]),
+									ReportTable.named(
+										"Recorded states",
+										[
+											ReportTable.column("seq", "Step"),
+											ReportTable.column("event", "Event"),
+											ReportTable.column("state", "State"),
+											ReportTable.column("note", "Remarks"),
+										],
+										parsed.map(|p| p.rows),
+									),
+									Engine.element(
+										"details",
+										[],
+										[
+											Engine.element("summary", [], [Engine.text("The recording as text")]),
+											excerpt,
+										],
+									),
+								],
+							),
+							|| Engine.when(
+								has_text,
+								|| excerpt,
+								|| Engine.text(""),
+							),
+						)
+						bytes_block = Engine.when(
+							has_text,
+							|| Engine.element(
+								"details",
+								[],
+								[
+									Engine.element("summary", [], [Engine.text("Size, hash and raw bytes")]),
+									details,
+									save,
+								],
+							),
+							|| Html.div("", [details, save]),
+						)
+						if compact {
+							Html.div("suite-witness-preview", [trace_view, bytes_block])
+						} else {
+							Html.div("suite-panel", [trace_view, bytes_block])
+						}
+					},
 				)
-				bytes_block = Engine.when(
-					has_text,
-					|| Engine.element("details", [], [
-						Engine.element("summary", [], [Engine.text("Size, hash and raw bytes")]),
-						details,
-						save,
-					]),
-					|| Html.div("", [details, save]),
-				)
-				if compact {
-					Html.div("suite-witness-preview", [trace_view, bytes_block])
-				} else {
-					Html.div("suite-panel", [trace_view, bytes_block])
-				}
-			})
-		}),
+			},
+		),
 		|| Engine.text(""),
 	)
 
 	Download : [Waiting, Failed, Ready(File)]
 
 	download : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-	download = |token, id| Engine.state({ serial: 0.U64, result: Waiting, saves: Engine.outbox({}) }, |state| {
-		control = state.signal()
-		request = { serial: control.map(|r| r.serial), token: token.lift(), id: id.lift() }.Engine.Signal
-		Html.div("toolbar", [
-			Engine.keep_current(request, |r| if r.serial == 0 {
-				[]
-			} else {
-				[Engine.fetch({ url: "/api/witness/${r.id}/raw", headers: [(Live.token_header, r.token)] })]
-			}, state.on_result(|held, _, answer| {
-				result = match answer {
-					Ok(r) => if r.status == 200 { Ready(r.body) } else { Failed }
-					Err(_) => Failed
-				}
-				{ ..held, result }
-			})),
-			Engine.on_post(control.map(|r| r.saves), |(file, file_name)| [Engine.command(File.download(file, { name: Named(file_name) }))], Engine.ignore({})),
-			Engine.switch(control.map(|r| match r.result { Waiting => "prepare", Failed => "retry", Ready(_) => "save" }), ["prepare", "retry", "save"], |mode|
-				if mode == "save" {
-					Html.button("Save the raw input", [], state.update_by(id.lift(), |r, witness| match r.result {
-						Ready(file) => { ..r, saves: r.saves.post((file, "witness-${witness}.bin")) }
-						_ => r
-					}))
-				} else {
-					Html.button(if mode == "retry" { "Try the download again" } else { "Download the raw input" }, [], state.update(|r| { ..r, serial: r.serial + 1 }))
-				},
-			),
-		])
-	})
+	download = |token, id| Engine.state(
+		{ serial: 0.U64, result: Waiting, saves: Engine.outbox({}) },
+		|state| {
+			control = state.signal()
+			request = { serial: control.map(|r| r.serial), token: token.lift(), id: id.lift() }.Engine.Signal
+			Html.div(
+				"toolbar",
+				[
+					Engine.keep_current(
+						request,
+						|r| if r.serial == 0 {
+							[]
+						} else {
+							[Engine.fetch({ url: "/api/witness/${r.id}/raw", headers: [(Live.token_header, r.token)] })]
+						},
+						state.on_result(
+							|held, _, answer| {
+								result = match answer {
+									Ok(r) => if r.status == 200 {
+										Ready(r.body)
+									} else {
+										Failed
+									}
+									Err(_) => Failed
+								}
+								{ ..held, result }
+							},
+						),
+					),
+					Engine.on_post(control.map(|r| r.saves), |(file, file_name)| [Engine.command(File.download(file, { name: Named(file_name) }))], Engine.ignore({})),
+					Engine.switch(
+						control.map(
+							|r| match r.result {
+								Waiting => "prepare"
+								Failed => "retry"
+								Ready(_) => "save"
+							},
+						),
+						["prepare", "retry", "save"],
+						|mode|
+							if mode == "save" {
+								Html.button(
+									"Save the raw input",
+									[],
+									state.update_by(
+										id.lift(),
+										|r, witness| match r.result {
+											Ready(file) => { ..r, saves: r.saves.post((file, "witness-${witness}.bin")) }
+											_ => r
+										},
+									),
+								)
+							} else {
+								Html.button(
+									if mode == "retry" {
+										"Try the download again"
+									} else {
+										"Download the raw input"
+									},
+									[],
+									state.update(|r| { ..r, serial: r.serial + 1 }),
+								)
+							},
+					),
+				],
+			)
+		},
+	)
 }

@@ -46,10 +46,22 @@ Stats := [].{
 
 	median : List(F64) -> F64
 	median = |xs| {
-		sorted = xs.sort_with(|a, b| if a < b { Before } else if a > b { After } else { Same })
+		sorted = xs.sort_with(
+			|a, b| if a < b {
+				Before
+			} else if a > b {
+				After
+			} else {
+				Same
+			},
+		)
 		mid = sorted.len() // 2
 		upper = sorted.get(mid) ?? 0
-		if sorted.len() % 2 == 1 or mid == 0 { upper } else { ((sorted.get(mid - 1) ?? upper) + upper) / 2 }
+		if sorted.len() % 2 == 1 or mid == 0 {
+			upper
+		} else {
+			((sorted.get(mid - 1) ?? upper) + upper) / 2
+		}
 	}
 
 	min : List(F64) -> F64

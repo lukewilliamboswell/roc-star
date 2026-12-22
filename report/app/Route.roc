@@ -7,10 +7,13 @@ Route := [].{
 	parse = |url| {
 		fragment = (url.split_first("#").map_ok(|parts| parts.after)) ?? ""
 		parts = fragment.split_first("?") ?? { before: fragment, after: "" }
-		query = parts.after.split_on("&").fold([], |acc, item| match item.split_first("=") {
-			Ok({ before, after }) => acc.append((before, after))
-			Err(_) => acc
-		})
+		query = parts.after.split_on("&").fold(
+			[],
+			|acc, item| match item.split_first("=") {
+				Ok({ before, after }) => acc.append((before, after))
+				Err(_) => acc
+			},
+		)
 		page = match parts.before.split_on("/") {
 			["", "suite"] => Suite
 			["", "modules"] => Modules
@@ -70,7 +73,11 @@ Route := [].{
 	## opens the same tab and the same item.
 	address : Route.Location, List((Str, Str)) -> Str
 	address = |loc, choices| {
-		kept = if Route.probe_id(loc) == 0 { choices } else { choices.prepend(("probe", Route.probe_id(loc).to_str())) }
+		kept = if Route.probe_id(loc) == 0 {
+			choices
+		} else {
+			choices.prepend(("probe", Route.probe_id(loc).to_str()))
+		}
 		shown = kept.drop_if(|(_, value)| value.is_empty() or !value.to_utf8().all(|b| (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '-' or b == '_'))
 		"${Route.link(loc.page, loc.token)}${Str.join_with(shown.map(|(key, value)| "&${key}=${value}"), "")}"
 	}
@@ -88,7 +95,11 @@ Route := [].{
 		_ => {
 			id = Route.probe_id(loc)
 			path_ = "/api${Route.path(loc.page)}"
-			if id == 0 { path_ } else { "${path_}?probe=${id.to_str()}" }
+			if id == 0 {
+				path_
+			} else {
+				"${path_}?probe=${id.to_str()}"
+			}
 		}
 	}
 
