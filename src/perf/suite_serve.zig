@@ -81,7 +81,7 @@ const related_links: Query = .{
     \\       CASE
     \\           WHEN peer.kind IN ('model_mutants','fuzz_mutants') THEN coalesce(
     \\               ms.mutation_score_pct,
-    \\               CASE WHEN coalesce(ms.total_mutants,0)>0 THEN ROUND(100.0*ms.killed_mutants/ms.total_mutants,2) END
+    \\               CASE WHEN ms.baseline_ok=1 AND ms.total_mutants>0 THEN ROUND(100.0*ms.killed_mutants/ms.total_mutants,2) END
     \\           )
     \\           ELSE NULL
     \\       END AS peer_mutation_score_pct

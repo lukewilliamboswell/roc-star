@@ -1063,6 +1063,45 @@ test "v2 schema views query cleanly over mutant, solve, model, fuzz, and bench d
     try std.testing.expectEqual(.done, try queue.step());
 }
 
+test "views never read missing or partial evidence as success" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/partial.sqlite", .{root}, 0);
+    defer std.testing.allocator.free(path);
+    const d = try Database.create(path);
+    defer d.close();
+    try d.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\ (1,1,'listing','solve','verified'),(2,2,'half','solve','finding'),(3,3,'partial fuzz','fuzz','passed_bounded'),
+        \\ (4,4,'no baseline','model_mutants','error'),(5,5,'some lost','model_mutants','error'),(6,6,'never ran','model_mutants','error'),
+        \\ (7,7,'conditional','model_explore','inconclusive'),(8,8,'bench','bench_workload','verified');
+        \\INSERT INTO solve_claims(target_id,name,query_kind,verdict,conflict_budget,diagnostic_json) VALUES
+        \\ (1,'all','enumerate','Listed',10,'{"exhausted":true}'),(1,'some','enumerate','Listed',10,'{"exhausted":false}'),
+        \\ (2,'a','prove','Proved',10,NULL),(2,'b','prove','Refuted',10,NULL);
+        \\INSERT INTO evidence_links(from_target_id,to_target_id,link_kind) VALUES (2,3,'solve_to_fuzz');
+        \\INSERT INTO mutant_summaries(target_id,mode,baseline_ok,total_mutants,killed_mutants,errored_mutants,mutation_score_pct) VALUES
+        \\ (4,'model_mutants',0,3,0,0,NULL),(5,'model_mutants',1,2,1,1,50.0);
+        \\INSERT INTO model_runs(target_id,mode,verdict,extent) VALUES (7,'bfs_search','Unreached','Conditional');
+        \\INSERT INTO model_rules(target_id,name,rule_kind,verdict) VALUES (7,'safe','always','conditional'),(7,'goal','sometimes','unreached_bounded'),(7,'met','sometimes','reached');
+        \\INSERT INTO bench_cases(case_id,target_id,case_index,label,probe_seq,runs,warmup_runs,wall_ns,cpu_runs,cpu_wall_ns,start_offset_ms) VALUES (1,8,0,'n',0,1,0,5,0,0,0),(2,8,0,'n',1,1,0,9,0,0,0);
+        \\INSERT INTO bench_run_samples(case_id,run_idx,ns) VALUES (1,0,5.0),(2,0,9.0);
+    );
+    for ([_][2][:0]const u8{
+        .{ "SELECT group_concat(evidence_summary,'|') FROM (SELECT * FROM v_assurance_summary WHERE target_id IN (1,2,4,5) ORDER BY target_id)", "1/2 passed · enumeration limit reached|1/2 proved · 1 refuted · uncertified · paired fuzz passed_bounded|baseline does not pass, no mutant tried|1/2 killed (50%) · 1 errored" },
+        .{ "SELECT group_concat(coalesce(baseline_ok,'-') || ':' || coalesce(mutation_score_pct,'-') || ':' || errored_mutants,' ') FROM (SELECT * FROM v_spec_mutation_score ORDER BY target_id)", "0:-:0 1:50.0:1 -:-:0" },
+        .{ "SELECT unreached_rules_json || undecided_rules_json FROM v_model_diagnostics", "[\"goal\"][\"safe\",\"goal\"]" },
+        .{ "SELECT repair_class FROM v_repair_queue WHERE target_id=7", "search_or_generator_blind_spot" },
+        .{ "SELECT group_concat(CAST(ns AS INTEGER) || '') FROM v_bench_run_health", "5" },
+    }) |case| {
+        const stmt = try d.prepare(case[0]);
+        defer stmt.finalize();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqualStrings(case[1], stmt.column(0).text);
+    }
+}
+
 test "v_repair_queue fixes dead solve branch and classifies new formal-methods defects" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
