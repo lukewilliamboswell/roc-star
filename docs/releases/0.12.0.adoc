@@ -43,6 +43,8 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
   `-fork`, `-merge`) work with an `.exe` program and in folders with a space.
 * Targets whose names hold characters that Windows does not allow in a file
   name can be checked.
+* A command no longer stops now and then with `CannotSuperviseChild` when a
+  process that it started ends at once.
 * Measuring again from `serve` and `suite --serve` works every time, and the
   profiler finds the sources of downloaded packages.
 

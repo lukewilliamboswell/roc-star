@@ -32,8 +32,6 @@ const win32 = if (windows) struct {
     extern fn star_pread(c_int, [*]u8, usize, i64) isize;
     extern fn star_same_file([*:0]const u8, [*:0]const u8) c_int;
     extern fn star_replace([*:0]const u8, [*:0]const u8) c_int;
-    extern fn star_job(*anyopaque) ?*anyopaque;
-    extern fn star_job_limited(*anyopaque, u64, u32) ?*anyopaque;
     extern fn star_read_pipe(*anyopaque, [*]u8, c_uint) c_int;
     extern fn star_memory() u64;
     extern fn star_interrupt(*const fn () callconv(.c) void) void;
@@ -62,8 +60,6 @@ pub const star_attach = win32.star_attach;
 pub const star_pread = win32.star_pread;
 pub const star_same_file = win32.star_same_file;
 pub const star_replace = win32.star_replace;
-pub const star_job = win32.star_job;
-pub const star_job_limited = win32.star_job_limited;
 pub const star_read_pipe = win32.star_read_pipe;
 pub const star_memory = win32.star_memory;
 pub const star_interrupt = win32.star_interrupt;

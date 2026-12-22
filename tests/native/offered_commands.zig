@@ -7,10 +7,11 @@
 //! and each must have been seen.
 //!
 //! Argument `sites`: only compare that list with the source. Otherwise `shells`,
-//! or the name of one shell, and then the programs that scripts/test_commands.roc
-//! builds: offeredCommands.roc with its bugs and without them, onlyBenchmarks.roc
-//! the same, everyOffer.roc, and `roc`. With `shells`, each shell has a process
-//! of its own, and they run at the same time.
+//! and then the programs that scripts/test_commands.roc builds:
+//! offeredCommands.roc with its bugs and without them, offeredModels.roc and
+//! onlyBenchmarks.roc the same, everyOffer.roc, and `roc`. It makes the
+//! recordings, and starts itself again for each shell, both at the same time, and once
+//! more for the fixed programs.
 const std = @import("std");
 const builtin = @import("builtin");
 const recorded = @import("recorded_commands");
@@ -34,28 +35,56 @@ var shortened: usize = 0;
 var recordings: std.EnumArray(Recording, [:0]const u8) = undefined;
 var programs: std.EnumArray(Program, []const u8) = undefined;
 
-const Program = enum { bugs, benchmarks, offers };
+/// In the order of the arguments: those with bugs come twice, then without.
+const Program = enum { bugs, models, benchmarks, offers };
 
 /// The suites to record. Together they hold every kind of row.
-const Recording = enum { bugs, benchmarks, costs, growth, goals, crash, stopped, profile, mutants, runs };
+const Recording = enum { bugs, models, benchmarks, costs, growth, goals, allowed, crash, stopped, profile, mutants, runs };
 const suites = std.EnumArray(Recording, struct { Program, []const []const u8 }).init(.{
-    .bugs = .{ .bugs, &.{ "--only=model,solve,fuzz", "--runs=5000", "--shrink-findings" } },
+    .bugs = .{ .bugs, &.{ "--only=fuzz", "--runs=5000", "--shrink-findings" } },
+    .models = .{ .models, &.{} },
     .benchmarks = .{ .benchmarks, &.{} },
     .costs = .{ .offers, &.{ "--only=fuzz", "--target=square", "--runs=500", "--max-input-size=2", "--maximize=allocs" } },
     .growth = .{ .offers, &.{ "--only=fuzz", "--target=square", "--runs=50000", "--max-growth=alloc-bytes:1" } },
     .goals = .{ .offers, &.{ "--only=fuzz", "--target=goals", "--runs=500" } },
+    .allowed = .{ .offers, &.{ "--only=fuzz", "--target=goals", "--runs=500", "--allow-unreached-goals" } },
     .crash = .{ .offers, &.{ "--only=fuzz", "--target=fails", "--runs=2000" } },
-    .stopped = .{ .offers, &.{ "--only=fuzz", "--target=keeps", "--runs=2000", "--memory-limit=@memory" } },
+    .stopped = .{ .offers, &.{ "--only=fuzz", "--target=holds", "--runs=200", "--memory-limit=@memory" } },
     .profile = .{ .offers, &.{ "--only=profile", "--target=linear" } },
     .mutants = .{ .offers, &.{ "--only=fuzz", "--target=a mutant" } },
     .runs = .{ .offers, &.{ "--only=fuzz", "--target=broken orders" } },
 });
 
-const Shell = struct { kind: commands.Shell, argv: []const []const u8 };
+/// `argv` runs the script after it. `loop` is a script that runs each command
+/// that it reads: a line with the directory, then one with the command.
+const Shell = struct { kind: commands.Shell, argv: []const []const u8, loop: []const u8 };
+/// What a loop writes to both outputs after each command.
+const mark = "[the command ended] ";
+const sh_loop =
+    \\while IFS= read -r folder && IFS= read -r text; do
+    \\  (cd "$folder" && eval "$text") </dev/null
+    \\  code=$?
+    \\  printf 'MARK%s\n' $code
+    \\  printf 'MARK%s\n' $code >&2
+    \\done
+;
+/// `LASTEXITCODE` stays empty where PowerShell itself refuses the command.
+const powershell_loop =
+    \\$commands = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))
+    \\while ($null -ne ($folder = $commands.ReadLine())) {
+    \\  $text = $commands.ReadLine()
+    \\  Set-Location -LiteralPath $folder
+    \\  $global:LASTEXITCODE = $null
+    \\  try { & ([ScriptBlock]::Create($text)); $code = $LASTEXITCODE } catch { [Console]::Error.WriteLine($_); $code = 255 }
+    \\  if ($null -eq $code) { $code = 255 }
+    \\  [Console]::Out.Write("MARK$code`n")
+    \\  [Console]::Error.Write("MARK$code`n")
+    \\}
+;
 const shells: []const Shell = if (windows) &.{
-    .{ .kind = .sh, .argv = &.{ "C:\\Program Files\\Git\\bin\\bash.exe", "-c" } },
-    .{ .kind = .powershell, .argv = &.{ "powershell.exe", "-NoProfile", "-Command" } },
-} else &.{.{ .kind = .sh, .argv = &.{ "sh", "-c" } }};
+    .{ .kind = .sh, .argv = &.{ "C:\\Program Files\\Git\\bin\\bash.exe", "-c" }, .loop = sh_loop },
+    .{ .kind = .powershell, .argv = &.{ "powershell.exe", "-NoProfile", "-Command" }, .loop = powershell_loop },
+} else &.{.{ .kind = .sh, .argv = &.{ "sh", "-c" }, .loop = sh_loop }};
 
 /// What was shown: by which scenario, in which output, after which words.
 const Shown = struct { scenario: []const u8, mode: Mode, label: []const u8, text: []const u8 };
@@ -100,7 +129,7 @@ const accepted: []const []const u8 = &.{ "--target=linear", "accept" };
 const scenarios = [_]Scenario{
     .{ .name = "run a trace target", .arguments = &.{ "--target=orders", "run" }, .exit = 2, .exits = &.{ .{ "check the recordings a query makes from a database", 1 }, .{ "check one recording", 1 } } },
     .{ .name = "check a trace target", .arguments = &.{ "--target=orders", "check" }, .exit = 0, .exits = &.{ .{ "To check the recordings a query makes from a database", 1 }, .{ "check the recordings a query makes from a database", 1 } } },
-    .{ .name = "check a model", .program = .bugs, .arguments = &.{ "--target=counter; search", "check" }, .exit = 1 },
+    .{ .name = "check a model", .program = .models, .arguments = &.{ "--target=counter; search", "check" }, .exit = 1 },
     .{ .name = "replay with a benchmark", .arguments = &.{ "--target=steep", "replay", "in" }, .exit = 2 },
     .{ .name = "replay without a property", .program = .benchmarks, .arguments = &.{ "replay", "in" }, .exit = 2, .modes = &.{.console}, .exits = &.{.{ "roc-star: nothing was checked: this suite has no property targets; run it with", 1 }} },
     .{ .name = "check a benchmark", .arguments = &.{ "--target=steep", "check" }, .exit = 0 },
@@ -108,7 +137,7 @@ const scenarios = [_]Scenario{
     .{ .name = "run without an example", .arguments = &.{ "--target=keeps", "run", "--runs=500" }, .exit = 0 },
     .{ .name = "check an example", .arguments = &.{ "--target=linear", "check" }, .exit = 0 },
     .{ .name = "check a recording", .arguments = &.{ "--target=saved orders", "check" }, .exit = 0, .exits = &.{.{ "check runs only the declared recordings", 1 }} },
-    .{ .name = "stop at the memory of the process", .arguments = &.{ "--target=keeps", "run", "--runs=500", "--memory-limit=@memory" }, .exit = 1, .exits = &.{.{ "re-run", 1 }} },
+    .{ .name = "stop at the memory of the process", .arguments = &.{ "--target=holds", "run", "--runs=200", "--memory-limit=@memory" }, .exit = 1, .exits = &.{.{ "re-run", 1 }} },
     .{ .name = "check a bad example", .arguments = &.{ "--target=bad example", "check" }, .exit = 1, .exits = &.{ .{ "replay it", 1 }, .{ "reproduce", 1 }, .{ "re-run", 1 } } },
     .{ .name = "check a costly example", .arguments = &.{ "--target=linear", "check", "--max-allocs=0" }, .exit = 1, .exits = &.{ .{ "replay it", 1 }, .{ "reproduce", 1 }, .{ "re-run", 1 } } },
     .{ .name = "miss a goal", .arguments = &.{ "--target=goals", "run", "--runs=500" }, .exit = 1, .exits = &.{ .{ "search for longer", 1 }, .{ "to reach them: explore longer", 1 }, .{ "re-run", 1 } } },
@@ -124,7 +153,7 @@ const scenarios = [_]Scenario{
     .{ .name = "change an example", .arguments = &.{ "--target=linear", "check" }, .first = accepted, .edit = .{ "\"revision\":\"", "2" }, .exit = 1 },
     .{ .name = "improve on the baseline", .arguments = &.{ "--target=linear", "check" }, .first = accepted, .edit = .{ "\"requested_bytes\":", "99999" }, .exit = 0 },
     .{ .name = "replay an undecodable input", .arguments = &.{ "--target=linear", "replay", "in" }, .files = &.{.{ "in", "RFZ\x01\x02\x03\x04\x05\x06" }}, .exit = 1, .exits = &.{.{ "re-run", 1 }} },
-    .{ .name = "minimize a failure", .arguments = &.{ "--target=two reasons", "minimize", "in", "out", "--time=2" }, .files = &.{.{ "in", "abcdefghijkl" }}, .exit = 0, .exits = &.{ .{ "replay it", 1 }, .{ "replay the other", 1 }, .{ "reproduce", 1 } } },
+    .{ .name = "minimize a failure", .arguments = &.{ "--target=two reasons", "minimize", "in", "out", "--time=1" }, .files = &.{.{ "in", "abcdefghijkl" }}, .exit = 0, .exits = &.{ .{ "replay it", 1 }, .{ "replay the other", 1 }, .{ "reproduce", 1 } } },
     .{ .name = "validate a broken run", .arguments = &.{ "--target=orders", "validate", "DB", "--query=" ++ query }, .exit = 1, .exits = &.{ .{ "repeat without the database", 1 }, .{ "reproduce without the database", 1 }, .{ "re-run", 1 } } },
     .{ .name = "name no target", .arguments = &.{ "suite", "--target=no such target", "--db=none.sqlite" }, .exit = 2, .anywhere = true },
     .{ .name = "compare two recordings", .arguments = &.{ "report", "@crash", "--against=@crash" }, .exit = 0, .anywhere = true },
@@ -135,10 +164,12 @@ const scenarios = [_]Scenario{
     .{ .name = "profile a workload", .program = .benchmarks, .arguments = &.{ "bench", "slow sum", "--time=0.05", "--cpu-time=0.1", "--sizes=256", "--source-dir=@source" }, .exit = 0, .exits = &.{.{ "re-run every workload", 1 }} },
     .{ .name = "find a crash in a suite", .arguments = &.{ "suite", "--target=fails", "--only=fuzz", "--runs=2000", "--db=r.sqlite" }, .exit = 1, .anywhere = true, .exits = &.{ .{ "fails", 1 }, .{ "verify_fix", 1 }, .{ "re-run suite (agent)", 1 } } },
     .{ .name = sites.failures_report, .program = .bugs, .arguments = &.{ "report", "@bugs" }, .modes = &.{.agent}, .exit = 0, .anywhere = true, .exits = &.{ .{ "verify_fix", 1 }, .{ "re-run suite (agent)", 1 } } },
+    .{ .name = models_report, .program = .models, .arguments = &.{ "report", "@models" }, .modes = &.{.agent}, .exit = 0, .anywhere = true, .exits = &.{ .{ "verify_fix", 1 }, .{ "re-run suite (agent)", 1 } } },
     .{ .name = growth_report, .program = .benchmarks, .arguments = &.{ "report", "@benchmarks" }, .modes = &.{.agent}, .exit = 0, .anywhere = true, .exits = &.{ .{ "verify_fix", 1 }, .{ "re-run suite (agent)", 1 } } },
     .{ .name = sites.lead_report, .arguments = &.{ "report", "@stopped" }, .modes = &.{.agent}, .exit = 0, .anywhere = true, .exits = &.{ .{ "verify_fix --only=", 1 }, .{ "re-run suite (agent)", 1 } } },
     .{ .name = "report a growth", .arguments = &.{ "report", "@growth" }, .modes = &.{.agent}, .exit = 0, .anywhere = true, .exits = &.{ .{ "verify_fix", 1 }, .{ "re-run suite (agent)", 1 } } },
 };
+const models_report = "report the models";
 const growth_report = "report the benchmarks";
 
 // Windows ends a program together with everything that it started only when
@@ -146,6 +177,7 @@ const growth_report = "report the benchmarks";
 const jobs = struct {
     extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn AssignProcessToJobObject(*anyopaque, *anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn ResumeThread(*anyopaque) callconv(.winapi) u32;
     extern "kernel32" fn TerminateJobObject(*anyopaque, u32) callconv(.winapi) c_int;
     extern "kernel32" fn CloseHandle(*anyopaque) callconv(.winapi) c_int;
 };
@@ -169,6 +201,75 @@ fn run(where: []const u8, argv: []const []const u8) !Ended {
         else => 255,
     }, .stdout = result.stdout, .stderr = result.stderr };
 }
+
+/// One shell that runs the commands one after another, since starting
+/// PowerShell takes longer than most of them. Each command has its own exit
+/// code, output and directory.
+const session = struct {
+    var child: ?std.process.Child = null;
+    var group: Group = undefined;
+
+    fn begin() !void {
+        const script = try std.mem.replaceOwned(u8, arena, shell.loop, "MARK", mark);
+        child = try std.process.spawn(io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ shell.argv, &.{script} }), .environ_map = environ, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe, .pgid = if (windows) null else 0, .start_suspended = windows });
+        group = try groupOf(&child.?);
+    }
+
+    /// End the shell after its last command.
+    fn end() !void {
+        if (child) |*running| {
+            running.stdin.?.close(io);
+            running.stdin = null;
+            _ = try running.wait(io);
+            child = null;
+        }
+    }
+
+    fn command(where: []const u8, text: []const u8) !Ended {
+        if (std.mem.indexOfScalar(u8, text, '\n') != null) return error.CommandOfTwoLines;
+        if (child == null) try begin();
+        try child.?.stdin.?.writeStreamingAll(io, try std.fmt.allocPrint(arena, "{s}\n{s}\n", .{ where, text }));
+        var done: std.atomic.Value(bool) = .init(false);
+        const watch = try std.Thread.spawn(.{}, endLate, .{ group, 180, &done });
+        var errors: []const u8 = undefined;
+        const reader = try std.Thread.spawn(.{}, readErrors, .{&errors});
+        const output = untilMark(child.?.stdout.?);
+        reader.join();
+        done.store(true, .release);
+        watch.join();
+        const at = std.mem.lastIndexOf(u8, output, mark) orelse {
+            // It was ended for taking too long, or the command ended the shell.
+            stop(group);
+            _ = try child.?.wait(io);
+            child = null;
+            return .{ .code = 255, .stdout = output, .stderr = errors };
+        };
+        return .{
+            .code = std.fmt.parseInt(u8, std.mem.trim(u8, output[at + mark.len ..], "\r\n"), 10) catch 255,
+            .stdout = output[0..at],
+            .stderr = errors[0 .. std.mem.lastIndexOf(u8, errors, mark) orelse errors.len],
+        };
+    }
+
+    fn readErrors(out: *[]const u8) void {
+        out.* = untilMark(child.?.stderr.?);
+    }
+
+    /// What comes up to the line that ends a command, or all if the shell ends.
+    fn untilMark(file: std.Io.File) []const u8 {
+        var said: std.ArrayList(u8) = .empty;
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const count = file.readStreaming(io, &.{&chunk}) catch break;
+            if (count == 0) break;
+            said.appendSlice(std.heap.page_allocator, chunk[0..count]) catch break;
+            if (chunk[count - 1] != '\n') continue;
+            const line = said.items[(std.mem.lastIndexOf(u8, said.items, mark) orelse continue)..];
+            if (std.mem.indexOfScalar(u8, line, '\n').? == line.len - 1) break;
+        }
+        return said.items;
+    }
+};
 
 /// `text` as a person runs it in `shell`. PowerShell ends with the exit code
 /// of its script, not of the last program.
@@ -215,12 +316,12 @@ fn ready(offered: []const u8, where: []const u8) ![]const u8 {
         const start = std.mem.indexOf(u8, text, word) orelse continue;
         if (start + word.len != text.len and text[start + word.len] != ' ') continue;
         const search = !std.mem.eql(u8, word, " minimize") and !std.mem.eql(u8, word, " profile");
-        if (!limited) try more.appendSlice(arena, if (search) (if (contains(text, "--max-growth=")) " --runs=50000" else " --runs=2000") else " --time=1");
+        if (!limited) try more.appendSlice(arena, if (search) (if (contains(text, "--max-growth=")) " --runs=50000" else " --runs=2000") else if (std.mem.eql(u8, word, " profile")) " --iterations=20" else " --time=1");
         break;
     }
     // One target stands for a whole suite.
     if (contains(text, " suite") and !contains(text, "--target=") and !contains(text, "--only=") and !contains(text, "--help")) {
-        try more.appendSlice(arena, if (contains(text, "the bugs")) " --only=model" else if (contains(text, "the offers")) " --target=fails" else " --target='a crash'");
+        try more.appendSlice(arena, if (contains(text, "the bugs")) " --target='two words' --only=fuzz" else if (contains(text, "the models")) " --only=model" else if (contains(text, "the offers")) " --target=fails --only=fuzz" else " --target='a crash'");
     }
     if (serves(text)) try more.appendSlice(arena, " --no-open --port=0");
     if (more.items.len == 0) return text;
@@ -267,7 +368,7 @@ fn runOffered(offered: []const u8, where: []const u8, expected: u8, what: []cons
     ran += 1;
     const text = try ready(offered, where);
     if (serves(text)) return serve(text, where, what);
-    const ended = try run(where, try inShell(text));
+    const ended = try session.command(where, text);
     check(ended.code == expected, what, text, ended);
     return ended;
 }
@@ -281,26 +382,34 @@ fn stop(group: Group) void {
     } else std.posix.kill(-group, .TERM) catch {};
 }
 
-fn endLate(group: Group, done: *std.atomic.Value(bool)) void {
-    for (0..600) |_| {
+/// The group that a child leads, which holds what it starts too. On Windows
+/// the child was started suspended and runs from here on, since one that has
+/// ended can join no job.
+fn groupOf(child: *std.process.Child) !Group {
+    if (!windows) return child.id.?;
+    const group = jobs.CreateJobObjectW(null, null) orelse return error.CannotMakeJob;
+    if (jobs.AssignProcessToJobObject(group, child.id.?) == 0) return error.CannotUseJob;
+    if (jobs.ResumeThread(child.thread_handle) == std.math.maxInt(u32)) return error.CannotResume;
+    return group;
+}
+
+fn endLate(group: Group, seconds: usize, done: *std.atomic.Value(bool)) void {
+    for (0..seconds * 200) |_| {
         if (done.load(.acquire)) return;
-        io.sleep(.fromMilliseconds(100), .awake) catch return;
+        io.sleep(.fromMilliseconds(5), .awake) catch return;
     }
     stop(group);
 }
 
 /// Start a command that serves a page, load the page, and end it.
 fn serve(text: []const u8, where: []const u8, what: []const u8) !Ended {
-    var child = try std.process.spawn(io, .{ .argv = try inShell(text), .cwd = .{ .path = where }, .environ_map = environ, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .pgid = if (windows) null else 0 });
-    const group: Group = if (windows) jobs.CreateJobObjectW(null, null) orelse return error.CannotMakeJob else child.id.?;
-    if (windows) {
-        if (jobs.AssignProcessToJobObject(group, child.id.?) == 0) return error.CannotUseJob;
-    }
+    var child = try std.process.spawn(io, .{ .argv = try inShell(text), .cwd = .{ .path = where }, .environ_map = environ, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .pgid = if (windows) null else 0, .start_suspended = windows });
+    const group = try groupOf(&child);
     // The pipe ends with the program, so a server that never says where it is
     // is ended after a minute.
     var said: std.ArrayList(u8) = .empty;
     var done: std.atomic.Value(bool) = .init(false);
-    const watch = try std.Thread.spawn(.{}, endLate, .{ group, &done });
+    const watch = try std.Thread.spawn(.{}, endLate, .{ group, 60, &done });
     var chunk: [4096]u8 = undefined;
     const page = while (true) {
         const count = child.stdout.?.readStreaming(io, &.{&chunk}) catch break null;
@@ -368,7 +477,7 @@ fn harvestReports(where: []const u8, out: *std.ArrayList(Harvested)) !void {
 }
 
 /// An argument with what stands for its `@NAME`: a recording, the folder of
-/// the sources, or a memory limit that the program keeps only at its start.
+/// the sources, or a memory limit that a campaign keeps only at its start.
 fn argumentOf(argument: []const u8) ![]const u8 {
     const start = std.mem.indexOfScalar(u8, argument, '@') orelse return argument;
     const name = argument[start + 1 ..];
@@ -381,23 +490,22 @@ fn argumentOf(argument: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ argument[0..start], value });
 }
 
-/// The least memory limit, in steps of 2 MiB, that a replay can keep. A
-/// search needs more, so it ends without a verdict on the input that runs.
+/// A memory limit just over what a campaign holds before its first input, as
+/// it says itself. An input of `holds` takes the process over it.
 fn leastMemory() !u32 {
     const State = struct {
         var found: ?u32 = null;
     };
     if (State.found) |known| return known;
-    const where = try emptyDirectory();
-    try write(where, "in", "a");
-    var limit: u32 = 2;
-    while (limit < 512) : (limit += 2) {
-        const ended = try run(where, &.{ programs.get(.offers), "--target=keeps", "replay", "in", try std.fmt.allocPrint(arena, "--memory-limit={d}", .{limit}) });
-        if (ended.code == 0) break;
-    }
+    const refused = try run(try emptyDirectory(), &.{ programs.get(.offers), "--target=holds", "run", "--runs=1", "--memory-limit=1" });
+    // A replay would refuse that limit, so none is offered.
+    check(refused.code == 1 and !contains(refused.stdout, "replay") and !contains(refused.stderr, "replay"), "a limit too low to start with blames no input", "--memory-limit=1", refused);
+    const words = "to start: it held ";
+    const start = (std.mem.indexOf(u8, refused.stdout, words) orelse return error.CampaignDoesNotSayWhatItHeld) + words.len;
+    const end = std.mem.indexOfNonePos(u8, refused.stdout, start, "0123456789").?;
     // Some room for what differs from one start to the next.
-    State.found = limit + 2;
-    return limit + 2;
+    State.found = try std.fmt.parseInt(u32, refused.stdout[start..end], 10) + 4;
+    return State.found.?;
 }
 
 fn play(scenario: Scenario, mode: Mode, verify: ?*std.ArrayList([]const u8)) !void {
@@ -423,7 +531,7 @@ fn play(scenario: Scenario, mode: Mode, verify: ?*std.ArrayList([]const u8)) !vo
     }
     if (mode == .agent) try argv.append(arena, "--agent");
     const text = commands.text(arena, shell.kind, argv.items);
-    const ended = try run(where, try inShell(text));
+    const ended = try session.command(where, text);
     check(ended.code == scenario.exit, scenario.name, text, ended);
     var offered: std.ArrayList(Harvested) = .empty;
     try harvest(ended.stdout, program, &offered);
@@ -439,6 +547,12 @@ fn play(scenario: Scenario, mode: Mode, verify: ?*std.ArrayList([]const u8)) !vo
         const expected = for (scenario.exits) |exit| {
             if (std.mem.startsWith(u8, exit[0], one.label) and contains(one.text, std.mem.trimStart(u8, exit[0][one.label.len..], " "))) break exit[1];
         } else 0;
+        // The scenario ran this very command, and what came since is not
+        // expected to change how it ends.
+        if (std.mem.eql(u8, one.text, text) and expected == ended.code) {
+            ran += 1;
+            continue;
+        }
         _ = try runOffered(one.text, if (scenario.anywhere) try emptyDirectory() else where, expected, try std.fmt.allocPrint(arena, "{s}, {t}: {s}", .{ scenario.name, mode, one.label }));
     }
 }
@@ -496,18 +610,67 @@ fn runRows(recording: Recording) !void {
     }
 }
 
-/// Check every shell of this host at once, each in a process of its own.
-fn eachShell(args: []const [:0]const u8) !void {
+const Made = struct { recording: Recording, ended: Ended };
+
+fn record(recording: Recording) !Made {
+    const program, const wanted = suites.get(recording);
+    const path = recordings.get(recording);
+    const arguments = try arena.alloc([]const u8, wanted.len);
+    for (wanted, arguments) |argument, *copy| copy.* = try argumentOf(argument);
+    return .{ .recording = recording, .ended = try run(root, try std.mem.concat(arena, []const u8, &.{ &.{ programs.get(program), "suite", try std.fmt.allocPrint(arena, "--db={s}", .{path}) }, arguments })) };
+}
+
+fn recordAlone(recording: Recording, out: *(anyerror!Made)) void {
+    out.* = record(recording);
+}
+
+/// Make the recordings that every shell reads. The benchmarks take as long as
+/// all others together, so they run beside them.
+fn recordAll() !void {
+    var made: std.ArrayList(Made) = .empty;
+    var slow: anyerror!Made = undefined;
+    const beside = try std.Thread.spawn(.{}, recordAlone, .{ .benchmarks, &slow });
+    for (std.enums.values(Recording)) |recording| if (recording != .benchmarks) try made.append(arena, try record(recording));
+    beside.join();
+    try made.append(arena, try slow);
+    // Under each failed target is the reason, which names what broke.
+    var reasons: std.ArrayList(u8) = .empty;
+    for (made.items) |one| {
+        const passes = switch (one.recording) {
+            .costs, .allowed, .profile, .mutants => true,
+            else => false,
+        };
+        check(one.ended.code == @intFromBool(!passes), "a suite to record", @tagName(one.recording), one.ended);
+        // A growth limit is short enough to be on the target's own line.
+        if (one.recording == .benchmarks) check(contains(one.ended.stdout, "over the declared Linear limit"), "the suite says why a target failed", "slow sum", one.ended);
+        var printed = std.mem.splitScalar(u8, one.ended.stdout, '\n');
+        while (printed.next()) |line| if (std.mem.startsWith(u8, line, "    ")) try reasons.print(arena, "{s}\n", .{line});
+    }
+    for ([_][]const u8{ "the text is too long", "budget of 3", "adding past the end", "never reaches four", "say \"hi\"" }) |cause| {
+        check(contains(reasons.items, cause), "the suite says why a target failed", cause, .{ .code = 1, .stdout = reasons.items, .stderr = "" });
+    }
+}
+
+/// Start this program again for every shell of this host, all at once.
+fn eachShell(args: []const [:0]const u8, comptime mode: []const u8) !void {
     var children: [shells.len]std.process.Child = undefined;
     for (shells, &children) |one, *child| {
         const argv = try arena.alloc([]const u8, args.len);
         for (args, argv) |argument, *copy| copy.* = argument;
-        argv[1] = @tagName(one.kind);
+        argv[1] = try std.fmt.allocPrint(arena, mode ++ "{t}", .{one.kind});
         child.* = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore });
     }
-    var good = true;
-    for (&children) |*child| good = (try child.wait(io)).success() and good;
-    if (!good) std.process.exit(1);
+    for (&children) |*child| if (!(try child.wait(io)).success()) {
+        failures += 1;
+    };
+}
+
+/// Copy the programs to a folder that needs quoting. The recordings name them,
+/// and so do the commands that a report offers.
+fn placePrograms(args: []const [:0]const u8, places: []const usize) !void {
+    for (std.enums.values(Program)[0..places.len], places) |program, index| {
+        try std.Io.Dir.cwd().copyFile(args[index], std.Io.Dir.cwd(), programs.get(program), io, .{ .permissions = .executable_file });
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -522,57 +685,65 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     if (args.len == 2 and std.mem.eql(u8, args[1], "sites")) return;
-    if (args.len != 8) return error.ExpectedShellsAndPrograms;
-    if (std.mem.eql(u8, args[1], "shells")) return eachShell(args);
-    shell = for (shells) |one| {
-        if (std.mem.eql(u8, args[1], @tagName(one.kind))) break one;
-    } else return error.UnknownShell;
+    if (args.len != 10) return error.ExpectedShellsAndPrograms;
     var map = try init.environ_map.clone(arena);
     // Each command below says itself whether it is for an agent.
     _ = map.swapRemove("ROC_STAR_AGENT");
     // An offered `roc build` finds the compiler under test.
-    const roc = args[7];
+    const roc = args[9];
     if (std.fs.path.dirname(roc)) |folder| try map.put("PATH", try std.fmt.allocPrint(arena, "{s}{c}{s}", .{ folder, std.fs.path.delimiter, map.get("PATH") orelse "" }));
     environ = &map;
 
     const cwd = std.Io.Dir.cwd();
-    const here = try std.process.currentPathAlloc(io, arena);
-    root = try std.fs.path.join(arena, &.{ here, ".tmp", try std.fmt.allocPrint(arena, "offered-commands-{t}", .{shell.kind}) });
-    cwd.deleteTree(io, root) catch {};
-    // The programs and the recordings are in a folder that needs quoting.
-    const folder = try std.fs.path.join(arena, &.{ root, "it's a $folder" });
-    try cwd.createDirPath(io, folder);
-    const extension = if (windows) ".exe" else "";
-    for ([_]Program{ .bugs, .benchmarks, .offers }, [_]usize{ 2, 4, 6 }) |program, index| {
-        const path = try std.fs.path.join(arena, &.{ folder, try std.fmt.allocPrint(arena, "the {t}{s}", .{ program, extension }) });
-        try cwd.copyFile(args[index], cwd, path, io, .{ .permissions = .executable_file });
-        programs.set(program, path);
-    }
-    var bugs: Ended = undefined;
+    const shared = try std.fs.path.join(arena, &.{ try std.process.currentPathAlloc(io, arena), ".tmp", "offered-commands" });
+    const folder = try std.fs.path.join(arena, &.{ shared, "it's a $folder" });
     for (std.enums.values(Recording)) |recording| {
-        const path = try std.fs.path.joinZ(arena, &.{ folder, try std.fmt.allocPrint(arena, "a recording of {t}.sqlite", .{recording}) });
-        recordings.set(recording, path);
-        const program, const wanted = suites.get(recording);
-        const arguments = try arena.alloc([]const u8, wanted.len);
-        for (wanted, arguments) |argument, *copy| copy.* = try argumentOf(argument);
-        const made = try run(root, try std.mem.concat(arena, []const u8, &.{ &.{ programs.get(program), "suite", try std.fmt.allocPrint(arena, "--db={s}", .{path}) }, arguments }));
-        check(made.code == @intFromBool(recording != .costs and recording != .profile and recording != .mutants), "a suite to record", path, made);
-        // A growth limit is short enough to be on the target's own line.
-        if (recording == .benchmarks) check(contains(made.stdout, "over the declared Linear limit"), "the suite says why a target failed", "slow sum", made);
-        if (recording == .bugs) bugs = made;
+        recordings.set(recording, try std.fs.path.joinZ(arena, &.{ folder, try std.fmt.allocPrint(arena, "a recording of {t}.sqlite", .{recording}) }));
     }
-    // Under each failed target is the reason, which names what broke.
-    var reasons: std.ArrayList(u8) = .empty;
-    var printed = std.mem.splitScalar(u8, bugs.stdout, '\n');
-    while (printed.next()) |line| if (std.mem.startsWith(u8, line, "    ")) try reasons.print(arena, "{s}\n", .{line});
-    for ([_][]const u8{ "the text is too long", "budget of 3", "adding past the end", "never reaches four", "say \"hi\"" }) |cause| {
-        check(contains(reasons.items, cause), "the suite says why a target failed", cause, bugs);
+    for (std.enums.values(Program)) |program| {
+        programs.set(program, try std.fs.path.join(arena, &.{ folder, try std.fmt.allocPrint(arena, "the {t}{s}", .{ program, if (windows) ".exe" else "" }) }));
+    }
+    if (std.mem.eql(u8, args[1], "shells")) {
+        root = shared;
+        cwd.deleteTree(io, root) catch {};
+        try cwd.createDirPath(io, folder);
+        try placePrograms(args, &.{ 2, 4, 6, 8 });
+        try recordAll();
+        try eachShell(args, "");
+        if (failures != 0) std.process.exit(1);
+        // The programs without their bugs take the place of the others, and
+        // the commands that verify a fix then pass.
+        try placePrograms(args, &.{ 3, 5, 7 });
+        try eachShell(args, "fixed-");
+        if (failures != 0) std.process.exit(1);
+        return cwd.deleteTree(io, root);
+    }
+    const fixed = std.mem.startsWith(u8, args[1], "fixed-");
+    shell = for (shells) |one| {
+        if (std.mem.eql(u8, args[1][if (fixed) "fixed-".len else 0..], @tagName(one.kind))) break one;
+    } else return error.UnknownShell;
+    root = try std.fs.path.join(arena, &.{ shared, args[1] });
+    try cwd.createDirPath(io, root);
+    const to_verify = try std.fmt.allocPrint(arena, "{s}/verify-{t}", .{ shared, shell.kind });
+    if (fixed) {
+        var lines = std.mem.tokenizeScalar(u8, try cwd.readFileAlloc(io, to_verify, arena, .limited(1 << 20)), '\n');
+        while (lines.next()) |text| {
+            const ended = try runOffered(text, try emptyDirectory(), 0, "verify_fix on the fixed program");
+            check(!contains(ended.stdout, "failed"), "verify_fix says that it passed", text, ended);
+        }
+        try session.end();
+        if (ran < 8) {
+            failures += 1;
+            std.debug.print("FAILED: only {d} verify_fix commands were offered\n", .{ran});
+        }
+        if (failures != 0) std.process.exit(1);
+        return std.debug.print("{t}: {d} verify_fix commands failed before the fix and passed after it\n", .{ shell.kind, ran });
     }
     for (std.enums.values(Recording)) |recording| try runRows(recording);
 
     var verify: std.ArrayList([]const u8) = .empty;
     for (scenarios) |scenario| for (scenario.modes) |mode| {
-        const keep = std.mem.eql(u8, scenario.name, sites.failures_report) or std.mem.eql(u8, scenario.name, growth_report);
+        const keep = std.mem.eql(u8, scenario.name, sites.failures_report) or std.mem.eql(u8, scenario.name, models_report) or std.mem.eql(u8, scenario.name, growth_report);
         try play(scenario, mode, if (keep) &verify else null);
     };
     for (suite_advice.all) |one| if (one.arguments.len > 0) {
@@ -589,25 +760,12 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (shell.kind == .sh) try snippet(programs.get(.bugs), recordings.get(.bugs), roc, "tests/targets/fixtures/offeredCommands.roc");
+    if (shell.kind == .sh) try snippet(programs.get(.models), recordings.get(.models), roc, "tests/targets/fixtures/offeredModels.roc");
 
-    // The programs without their bugs take the place of the others, and the
-    // same commands then pass.
-    try cwd.copyFile(args[3], cwd, programs.get(.bugs), io, .{ .permissions = .executable_file });
-    try cwd.copyFile(args[5], cwd, programs.get(.benchmarks), io, .{ .permissions = .executable_file });
-    var verified: usize = 0;
-    for (verify.items) |text| {
-        verified += 1;
-        const ended = try runOffered(text, try emptyDirectory(), 0, "verify_fix on the fixed program");
-        check(!contains(ended.stdout, "failed"), "verify_fix says that it passed", text, ended);
-    }
-    if (verified < 8) {
-        failures += 1;
-        std.debug.print("FAILED: only {d} verify_fix commands were offered\n", .{verified});
-    }
+    try session.end();
     if (failures != 0) std.process.exit(1);
-    std.debug.print("{t}: {d} offered commands ran, {d} of them with a short limit added; {d} verify_fix commands failed before the fix and passed after it\n", .{ shell.kind, ran, shortened, verified });
-    cwd.deleteTree(io, root) catch {};
+    try cwd.writeFile(io, .{ .sub_path = to_verify, .data = try std.mem.join(arena, "\n", verify.items) });
+    std.debug.print("{t}: {d} offered commands ran, {d} of them with a short limit added\n", .{ shell.kind, ran, shortened });
 }
 
 /// The agent report's Roc test compiles once its one placeholder is filled
@@ -622,7 +780,7 @@ fn snippet(program: []const u8, path: []const u8, roc: []const u8, source: []con
     const filled = try std.mem.replaceOwned(u8, arena, line, "your_machine", "counter");
     const cwd = std.Io.Dir.cwd();
     const text = try cwd.readFileAlloc(io, source, arena, .limited(1 << 20));
-    const copy = try std.fmt.allocPrint(arena, "{s}/offeredCommandsSnippet.roc", .{std.fs.path.dirname(source).?});
+    const copy = try std.fmt.allocPrint(arena, "{s}/offeredModelsSnippet.roc", .{std.fs.path.dirname(source).?});
     const whole = try std.fs.path.resolve(arena, &.{ try std.process.currentPathAlloc(io, arena), copy });
     defer cwd.deleteFile(io, copy) catch {};
     for ([_][]const u8{ "broken = Bool.True", "broken = Bool.False" }, [_]bool{ true, false }) |setting, broken| {
