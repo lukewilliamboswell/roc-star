@@ -2,6 +2,7 @@ import cli.Env
 import cli.Path
 import Archive
 import AutomationIO
+import ExampleDocs
 import Files
 import Integrity
 import RocSource
@@ -92,7 +93,24 @@ ReleaseExamples := [].{
 		suites = TargetSuites.load!(Path.join(root, "tests/targets.json"))?.keep_if(|suite| cases.any(|item| item.name == suite.name))
 		archived : ArchivedInventory
 		archived = { schema: inventory.schema, cases, suites, skips: notes.keep_if(|note| cases.any(|item| item.name == note.name)) }
-		names = AutomationIO.tracked!(root, ["examples"])?.concat(["tests/targets.json"])
+		tracked = AutomationIO.tracked!(root, ["examples"])?
+		names = tracked.concat(["tests/targets.json"])
+		# A published application that nothing tests is not packaged.
+		examples = ExampleDocs.load!(root)?
+		var $apps_found = []
+		for name in tracked.keep_if(|item| Script.ends_with(item, ".roc")) {
+			source = Path.read_utf8!(Path.join(root, name))?
+			if ExampleDocs.is_app(source)? {
+				$apps_found = $apps_found.append(name)
+				for example in examples.keep_if(|item| item.path == name) {
+					match ExampleDocs.problems(example, source) {
+						[] => {}
+						problems => return Err(ExampleCommentDisagrees(name, problems))
+					}
+				}
+			}
+		}
+		ExampleDocs.complete(examples, $apps_found, cases.map(|item| item.path))?
 		Env.with_temp_dir!(
 			|temporary| {
 				archive_root = "roc-star-examples-${manifest.version}"
@@ -150,7 +168,20 @@ ReleaseExamples := [].{
 							shared_campaign_case(selector, suffix, corpus, target, fuzz_skip),
 						])
 					}
-					$apps = $apps.append({ path: item.path, build_args: ["--fuzz"], cases: $checks })
+					example = examples.keep_if(|entry| entry.path == item.path).first()?
+					# What the comment tells a reader to run, with the output it prints.
+					var $number : U64
+					var $number = 0
+					for command in example.commands {
+						$number = $number + 1
+						match (ExampleDocs.archived_args(command), command.stdout) {
+							(Ok(args), Ok(stdout)) => {
+								$checks = $checks.append({ name: "documented-${$number.to_str()}", args, stdin: "", stdout, stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) })
+							}
+							_ => {}
+						}
+					}
+					$apps = $apps.append({ path: item.path, build_args: ExampleDocs.build_args(example), cases: $checks })
 				}
 				suite : SharedSuite
 				suite = { schema_version: 1, release: manifest.version, dependencies: [manifest.platform_url], apps: $apps }

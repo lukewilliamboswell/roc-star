@@ -10,11 +10,12 @@ benchmark and a SQLite report.
 Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
 on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or Windows x64.
 Run `roc version` and check that it prints `Roc compiler version 0.1.0`.
-Run the commands below from the directory that contains `quality/`.
+Make a directory for the target, `quality/stack/`, and run the commands below from
+it. They are the same in a POSIX shell and in PowerShell.
 
 == Slice out the sub-system
 
-Create `quality/stack/Stack.roc`:
+Create `Stack.roc`:
 
 [source,roc]
 ----
@@ -46,7 +47,7 @@ initial stack, give it two small `Fuzz.example` seeds (`empty` and
 `single-zero`), and mark a required goal with `Star.mark!` so passing requires
 at least one kept non-empty stack.
 
-Create `quality/stack/main.roc`:
+Create `main.roc`:
 
 [source,roc]
 ----
@@ -128,14 +129,14 @@ Build a self-contained executable with coverage instrumentation enabled:
 
 [source,sh]
 ----
-roc build --fuzz quality/stack/main.roc --output=stack-target
+roc build --fuzz main.roc
 ----
 
 Run the default bounded campaign:
 
 [source,sh]
 ----
-./stack-target run --report-dir=.roc-star/first-run
+./main run --report-dir=.roc-star/first-run
 ----
 
 First, `run` checks both declared seeds (`[]` and `[0]`). Both happen to pass
@@ -159,30 +160,29 @@ with `show` rather than opening the binary file as text:
 
 [source,sh]
 ----
-./stack-target show .roc-star/first-run/original-input.bin
+./main show .roc-star/first-run/original-input.bin
 ----
 
 Reproduce the failure in a fresh process:
 
 [source,sh]
 ----
-./stack-target replay .roc-star/first-run/original-input.bin
+./main replay .roc-star/first-run/original-input.bin
 ----
 
 Ask roc-star to shrink the witness into a smaller reproducing input:
 
 [source,sh]
 ----
-./stack-target minimize \
-  .roc-star/first-run/original-input.bin .roc-star/minimized-crash
-./stack-target show .roc-star/minimized-crash
-./stack-target replay .roc-star/minimized-crash
+./main minimize .roc-star/first-run/original-input.bin .roc-star/minimized-crash
+./main show .roc-star/minimized-crash
+./main replay .roc-star/minimized-crash
 ----
 
 Minimization matters most on larger structured inputs, where shrinking strips
 unrelated bytes down to the smallest reproducing trigger.
 
-Now fix `push` in `quality/stack/Stack.roc` so both operations use the front of
+Now fix `push` in `Stack.roc` so both operations use the front of
 the list:
 
 [source,roc]
@@ -196,19 +196,17 @@ campaign:
 
 [source,sh]
 ----
-roc build --fuzz quality/stack/main.roc --output=stack-target
-./stack-target replay .roc-star/minimized-crash
-./stack-target run
+roc build --fuzz main.roc
+./main replay .roc-star/minimized-crash
+./main run
 ----
 
 Retain the witness as a source-tracked regression artifact and add the printed
-`Fuzz.saved` entry to `examples` in `quality/stack/main.roc`:
+`Fuzz.saved` entry to `examples` in `main.roc`:
 
 [source,sh]
 ----
-./stack-target retain .roc-star/minimized-crash \
-  --name previous-crash \
-  --output=quality/regressions
+./main retain .roc-star/minimized-crash --name=previous-crash --output=regressions
 ----
 
 Rebuild so the executable includes the retained example, then verify all
@@ -216,12 +214,12 @@ declared examples deterministically with `check`:
 
 [source,sh]
 ----
-roc build --fuzz quality/stack/main.roc --output=stack-target
-./stack-target check
+roc build --fuzz main.roc
+./main check
 ----
 
 You can also add a plain `expect` for the minimized stack directly in
-`quality/stack/Stack.roc` (using the value `show` printed if it picked a
+`Stack.roc` (using the value `show` printed if it picked a
 different element):
 
 [source,roc]
@@ -241,7 +239,7 @@ Run it with `roc test`:
 
 [source,sh]
 ----
-roc test quality/stack/Stack.roc
+roc test Stack.roc
 ----
 
 A clean bounded run means the oracle held for every case explored within that
@@ -267,7 +265,7 @@ Once your first correctness oracle is in place, you can grow the same file
 iteratively. Suppose you also want to verify that draining a stack of `n` items
 with `Stack.pop` scales linearly rather than copying the list on every step.
 
-Update `quality/stack/main.roc` to combine the fuzz target and a
+Update `main.roc` to combine the fuzz target and a
 `Bench.workload` inside `Star.suite`:
 
 [source,roc]
@@ -338,21 +336,20 @@ target = Star.suite([push_pop_target, drain_workload])
 ----
 
 Build with `--debug` (exploration disabled), run the suite into SQLite, and
-inspect validation depth directly:
+read the report:
 
 [source,sh]
 ----
-roc build --debug quality/stack/main.roc --output=stack-target
-./stack-target suite --db=stack.sqlite
-sqlite3 -readonly stack.sqlite \
-  "SELECT name, status, trust_level, fuzz_goals_reached, fuzz_goals_total, evidence_summary FROM v_assurance_summary;"
+roc build --debug main.roc
+./main suite --db=stack.sqlite
+./main report stack.sqlite
 ----
 
-On a `--debug` build, `stack-push-pop` reports `trust_level` as `caveat`
-(because exploration is disabled and only the declared examples ran, with
-`fuzz_goals_reached = 1` of `1` and `2 examples only · goals 1/1` in
-`evidence_summary` alongside the retained witness count), while the benchmark
-target `stack-drain` stays `full`. See
+On a `--debug` build, `stack-push-pop` is `verified/caveat`, because exploration
+is disabled and only the declared examples ran: its line says
+`2 examples only · goals 1/1`. `stack-drain` is verified too, with a caveat on a
+machine that has no hardware counters. `report` prints the same evidence as one
+Markdown page. See
 xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report]
 for dual `--fuzz` and `--debug` builds, the browser UI, and all SQLite views.
 

@@ -511,6 +511,7 @@ blueprint run test-targets -- --operation build --verbose
 blueprint run test-targets -- --operation seed
 blueprint run test-targets -- --operation fuzz --max-total-time 2
 blueprint run test-targets -- --operation serve
+blueprint run test-examples -- --example csvExport
 ----
 
 `blueprint run check` needs no native inputs: it formats, tests the scripts,
@@ -606,15 +607,18 @@ comparisons, and the API audit. Another job regenerates the
 host bindings and compares them with the committed file. One builder
 cross-compiles all three hosts around the locked inputs and assembles a
 single bundle. Linux and macOS runners download that bundle and run every
-case against it. Windows CI builds from source and runs native tests, Roc
-tests and representative targets. One job rebuilds the dashboard and compares
+case against it, then try the bug that each example names. Windows CI builds from source and runs native tests, Roc
+tests, representative targets and the same bugs. One job rebuilds the dashboard and compares
 the embedded files. Another runs `test-dashboard` against the bundle on Linux
 and Windows, and on macOS without the browser, and uploads the screenshots and
 findings. `CI required` aggregates these jobs.
 `release.yml`:: Do these exact bytes work? On a pull request it is a dry run
 under the version `0.0.1-dryrun`: it builds the bundle, the examples archive,
 the SBOM, the documentation archive and the release notes, and tests the
-archive against the bundle on Linux and macOS. `Release required` aggregates it.
+archive against the bundle on Linux, macOS and Windows. There `test-examples`
+types the commands of the archived examples, both READMEs and the
+getting-started guide into a shell, in a folder whose name has a space.
+`Release required` aggregates it.
 `nightly.yml`:: Does the latest release still work with today's compiler? It
 runs daily; see xref:development.adoc#release-bundle[Release bundle].
 `fuzz.yml`:: Can a longer search find a failing input? Once a day
@@ -675,7 +679,9 @@ Keep them few. Each one solves a problem a Roc developer would recognize and
 teaches one thing. Its opening comment says what it shows, gives commands that
 work from its own directory on every platform, names a one-line bug to try with
 the output that bug produces, and says what to change to adapt it. Every
-example is a case in `tests/targets.json`. A test, a benchmark or a malformed
+example is a case in `tests/targets.json`, and `tests/examples.json` records its
+commands, what they print, and the bug. `test-examples` types those commands
+and tries that bug, so change the comment and the record together. A test, a benchmark or a malformed
 input belongs under `tests/`: properties of Roc's builtins in
 `tests/targets/properties/`, workloads in `tests/targets/bench/`, and larger
 models, solver targets and recordings in `tests/model/`, `tests/solve/` and
@@ -890,9 +896,11 @@ the bindings check and by compilation.
 
 The examples ZIP has one root named
 `roc-star-examples-VERSION`, containing `README.md`, `spec.json`, and `examples/`.
-The specification derives from the published examples in `tests/targets.json`.
-Each app requests `build_args: ["--fuzz"]` and records replay and one-second
-seeded smoke cases. Cases keep exact stdout and exit expectations while
+The specification derives from `tests/targets.json` and `tests/examples.json`.
+Packaging fails when an application under `examples/` is missing from either, or
+when its opening comment and its record disagree. Each app has the build options
+that its comment gives, replay and one-second seeded smoke cases, and a case for
+every documented command whose output is exact. Cases keep exact stdout and exit expectations while
 `stderr_match: "ignore"` allows libFuzzer statistics to vary; raw stderr remains
 available for diagnosis. Seeds and local harness metadata live under
 `examples/.roc-star/`. The local driver also accepts flat archives.

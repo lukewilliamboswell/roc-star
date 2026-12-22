@@ -26,8 +26,8 @@ app [target] { star: platform "../../platform/main.roc" }
 # that is over the budget:
 #
 #     filter-box: failed
-#       stack-bytes is over its budget of 65536
-#       input: "((((((((((((((((((((((((((((((((((((((((((((((((((((((((( ...
+#       `stack-bytes` is over its budget of 65536
+#       input: "((((((((((((((((((((((((((((((((((((("
 #
 # To guard your own code, replace `test`, and choose a budget. `MaxAllocs` and
 # `MaxPeakLiveBytes`, for example, limit memory in the same way.
