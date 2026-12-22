@@ -796,7 +796,28 @@ FindDetailedResult(v) : {
 }
 
 solve_prove_detailed_with : Solve.Vars(v), (v -> Solve.Claim), Solve.DetailedOptions -> Try(ProveDetailedResult(v), Solve.Problem)
-solve_prove_detailed_with = |vars, claim, opts| Solve.prove_detailed_with(vars, claim, opts)
+solve_prove_detailed_with = |vars, claim, opts| {
+	# The guards of a step have their own query for whether they can hold, so
+	# the search for values that satisfy the premises is off here.
+	res = Solve.prove_detailed_with(vars, claim, { budget: opts.budget, certify: opts.certify, check_premises: Bool.False })?
+	outcome = match res.outcome {
+		Proved => Proved
+		Refuted(v) => Refuted(v)
+		Crashes(v) => Crashes(v)
+		GaveUp(spent) => GaveUp(spent)
+		Vacuous(_) | Incomplete(_) => return Err(Malformed)
+	}
+	Ok({
+		outcome,
+		effort: res.effort,
+		bits: res.bits,
+		vars: res.vars,
+		clauses: res.clauses,
+		definitions: res.definitions,
+		certified: res.certified,
+		proof_steps: res.proof_steps,
+	})
+}
 
 solve_find_detailed_with : Solve.Vars(v), (v -> Solve.Claim), Solve.DetailedOptions -> Try(FindDetailedResult(v), Solve.Problem)
 solve_find_detailed_with = |vars, claim, opts| Solve.find_detailed_with(vars, claim, opts)

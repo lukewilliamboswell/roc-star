@@ -207,6 +207,7 @@ SmtValidate := [].{
 					Compare(Eq, Arith(PlusWrap, Arith(BitAnd, x, y), Arith(BitXor, x, y)), Arith(BitOr, x, y)),
 					Compare(Eq, Shift(Left, x, w + 3), Shift(Left, x, 3)),
 					Compare(Eq, Shift(Right, x, w + 1), Shift(Right, x, 1)),
+					Compare(Eq, Shift(RightSigned, x, w + 1), Shift(RightSigned, x, 1)),
 					Implies(Not(Compare(Eq, x, Const(0, w))), Compare(Lte, Arith(BitAnd, x, Arith(Minus, x, Const(1, w))), x)),
 				]),
 				budget: 200_000,

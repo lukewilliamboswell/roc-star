@@ -100,6 +100,7 @@ main! = |raw_args| {
 					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
 					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
+					solve_verdicts_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/solveVerdicts.roc")?, work)?
 				}
 			}
 			Ok({})
@@ -542,6 +543,64 @@ suite_report_step! = |verbose, roc, fixture, findings_fixture, work| {
 	)?
 	run_quiet!(verbose, Script.command(Path.to_os_str(verifier)), [Path.to_os_str(plain_db), Path.to_os_str(instrumented_db), Path.to_os_str(findings_db)], 0)?
 	Script.pass!("Suite reporting passed against both fixture builds and the suite of findings.")
+}
+
+## What a suite prints for proofs, in pairs: one that must pass beside one that
+## must not. A line is matched up to the colon, so counts may change. The
+## recording is read back, because it must say the same.
+solve_verdicts_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "solve-verdicts")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "verdicts")
+	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	suite! = |name, options, wanted, recorded| {
+		database = Path.join(directory, name)
+		args = ["suite", "--timeout=60", OsStr.from_str("--db=${Path.display(database)}")].concat(options)
+		output = Script.command(Path.to_os_str(binary)).output!(args, directory)?
+		printed = Str.from_utf8_lossy(output.stdout_bytes.concat(output.stderr_bytes))
+		missing = wanted.keep_if(|line| !printed.contains(line))
+		if output.status != Exited(1) or !missing.is_empty() {
+			return Err(StepFailed("suite of proofs did not print ${Str.inspect(missing)}\n${tail(output)}"))
+		}
+		report = Script.command(Path.to_os_str(binary)).output!(["report", Path.to_os_str(database), "--format=json"], directory)?
+		text = Str.from_utf8_lossy(report.stdout_bytes)
+		unrecorded = recorded.keep_if(|part| !text.contains(part))
+		if unrecorded.is_empty() {
+			Ok({})
+		} else {
+			Err(StepFailed("the recording of proofs does not hold ${Str.inspect(unrecorded)}"))
+		}
+	}
+	proofs = [
+		"[verified] solve premise holds for some:",
+		"[finding] solve premise never holds:",
+		"[verified] solve premise holds, written with not:",
+		"[finding] solve premise never holds, written with not:",
+		"[inconclusive] solve side of an or is always true:",
+		"was not broken, but its assumptions could not all be checked",
+		"[verified] solve compared with itself:",
+		"[verified] solve skips an addition that overflows:",
+		"[verified] solve every factor of 12:",
+	]
+	notes = ["\"Vacuous\"", "\"Incomplete\"", "solve_claim_folds_to_true", "solve_skipped_crash", "solve_vacuity_unsupported"]
+	suite!("plain.sqlite", ["--only=solve"], proofs, notes)?
+	suite!("certified.sqlite", ["--only=solve", "--certify"], proofs, notes)?
+	# A proof covers what the term evaluates. The compiled function also
+	# crashes on what the term skips, so these must be found every time.
+	suite!(
+		"compiled.sqlite",
+		["--only=fuzz"],
+		[
+			"[finding] fuzz gap-check:",
+			"Integer subtraction overflowed",
+			"[verified/caveat] fuzz gap-fixed-check:",
+			"[finding] fuzz sum-bound-first-check:",
+			"Integer addition overflowed",
+			"[verified/caveat] fuzz sum-when-needed-check:",
+		],
+		["Integer subtraction overflowed", "Integer addition overflowed"],
+	)?
+	Script.pass!("A suite of proofs ended as each claim deserves.")
 }
 
 ## One `suite --serve` process measures a workload twice. Each run completes,
