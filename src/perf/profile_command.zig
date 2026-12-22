@@ -184,6 +184,7 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
         } else if (std.mem.eql(u8, arg, "--no-open")) {
             options.open_browser = false;
         } else if (std.mem.eql(u8, arg, "--timer=itimer")) {
+            if (native.windows) fail("Windows requires --timer=ticker", .{});
             options.timer = .itimer;
         } else if (std.mem.eql(u8, arg, "--timer=ticker")) {
             options.timer = .ticker;
@@ -197,7 +198,7 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
                 \\  --time=SECONDS        length of the CPU sampling pass (default 5)
                 \\  --iterations=N        or this many passes over the inputs
                 \\  --interval-us=N       sampling interval (default 250)
-                \\  --timer=ticker|itimer what drives the sampling signal (default ticker)
+                \\  --timer=ticker|itimer what drives the sampling signal (default ticker; Windows has no itimer)
                 \\  --unwind=auto|frame-pointers|tables  how stacks are walked (default auto)
                 \\  --memory-limit=MB     stop when the profile's process holds more, 0 for no limit (default none)
                 \\  --output=DIR          where profile.json and the reports go (default .roc-star/profile)
@@ -934,7 +935,7 @@ fn endWithoutInput(arena: std.mem.Allocator, options: *const Options) noreturn {
     }
     if (given) fail("no inputs: the target declares no examples, and the given paths have no files", .{});
     const nothing = [_]verdicts.Nothing{.{ .target = host.target_name, .reason = no_input }};
-    const text = verdicts.formatNothing(arena, &nothing) catch fail("out of memory", .{});
+    const text = verdicts.formatNothing(arena, .targets, &nothing) catch fail("out of memory", .{});
     if (agent.enabled) {
         var doc = agent.Doc.init(arena);
         doc.p("# roc-star profile: {s}\nverdict: nothing_to_check (exit {d}): {s}", .{ host.target_name, verdicts.nothing_exit, text });

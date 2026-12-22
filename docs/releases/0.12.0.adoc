@@ -1,7 +1,7 @@
 = roc-star 0.12.0
 
-Fuzzing on Windows now follows coverage. Up to 0.11.0 it tried random inputs
-without feedback and could still report `passed`, so run your Windows fuzz
+Fuzzing on Windows now follows coverage. Up to 0.11.0 it searched without
+coverage feedback and could still report `passed`, so run your Windows fuzz
 campaigns again. On every system, failures now say what went wrong, copied
 commands run as they are, and `passed` is claimed only with evidence.
 
@@ -36,6 +36,9 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
 
 * Coverage feedback reaches the fuzzer. A campaign without it, on any system,
   ends `inconclusive` instead of `passed`.
+* A campaign runs fewer inputs per second than in 0.11.0, because it now follows
+  coverage: about half as many in a small program, and about a quarter in one
+  with many targets. It can find bugs that 0.11.0 missed.
 * `minimize`, `reduce-corpus` and the fuzzer's own workers (`raw -jobs`,
   `-fork`, `-merge`) work with an `.exe` program and in folders with a space.
 * Targets whose names hold characters that Windows does not allow in a file
@@ -56,6 +59,15 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
 * `suite --memory-limit=MB` also holds profiles and benchmarks to the limit.
   A profile that is too large or passes a limit is left out, with the reason,
   and the times and counts of its benchmark stay.
+
+=== Compare two recordings
+
+* `TARGET report new.sqlite --against=old.sqlite` lists what a suite no longer
+  checks: targets, examples, goals, rules, claims and mutants that are gone,
+  limits that were loosened, with both values, and smaller bounds. Slower
+  times, another machine and chance are never a loss.
+* It only informs, unless `--fail-on=loss` makes CI fail. Recordings of 0.10 and
+  0.11 can be compared too.
 
 === Dashboard
 
@@ -98,9 +110,15 @@ roc-star then prints.
   and a suite is `inconclusive`, because the limit can never be checked. The
   message suggests sizes. Declare five, since a limit on time takes five to
   fail.
+* Do not rely on `--seed` to repeat a campaign: two campaigns with the same seed
+  can save different inputs, and the manual no longer says otherwise. Keep the
+  input that a failure saves, and `replay` it.
 * `bench --memory-limit` now counts the bytes that Roc holds, at each allocation,
   and no longer samples the memory of the process. A case with a short peak over
   the limit fails now.
+* A standalone `Model` or `Solve` target no longer takes `--health=PATH`, a bare
+  path or `ROC_STAR_HEALTH_PATH`. They never wrote anything that a user could
+  read, and most paths were refused. Remove them from scripts.
 * Recordings from 0.11.0 open in this release. Details they do not hold are
   shown as not recorded.
 

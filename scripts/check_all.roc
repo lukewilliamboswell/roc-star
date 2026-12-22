@@ -11,6 +11,7 @@ import src/Files
 
 main! = |_args| {
 	stable = Script.roc_stable!()?
+	check_promises!(stable)?
 	roc = Script.roc!()?
 	check_tooling!(stable)?
 	(Script.roc_stable!()?).run!(["scripts/test_quality.roc"])?
@@ -18,6 +19,13 @@ main! = |_args| {
 	check_fuzz_targets!()?
 	check_worktree!()?
 	Script.pass!("Repository checks completed successfully.")
+}
+
+## This is first, and compiles nothing: it takes seconds, and no other
+## failure can hide it.
+check_promises! = |stable| {
+	Script.info!("CHECK", "Looking for what users rely on and no behaviour test names")?
+	stable.run!(["scripts/check_promises.roc"])
 }
 
 check_tooling! = |stable| {

@@ -622,6 +622,65 @@ Commands that already emit structured data (`show`, `measure`, `examples`)
 ignore `--agent`. For benchmark diffing with `bench --agent`, see
 xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate].
 
+[#compare-two-recordings]
+== See what a suite no longer checks
+
+A suite stays green when a target is deleted, a goal is removed or a budget is
+raised. Compare its recording with an earlier one to see that:
+
+[source,sh]
+----
+TARGET report new.sqlite --against=old.sqlite
+----
+
+[source,markdown]
+----
+# roc-star report: new.sqlite against old.sqlite
+verdict: checks less: 3 losses (exit 0)
+compared: 11 targets in both recordings
+
+## Checks less
+- `stack-drain` (bench_workload): the target is gone
+- `stack-push-pop` (fuzz): goal `pop an empty stack` is gone
+- `stack-push-pop` (fuzz): the limit `--max-allocs` is 50, was 6
+
+## Changed
+- `stack-model` (model_explore): the number of states is 212, was 340
+
+## Next commands
+- read what NEW found: `./stack-target report new.sqlite`
+----
+
+An empty section is left out. The others mean:
+
+[cols="1,3",options="header"]
+|===
+|Section |What it lists
+|`Checks less` |What is gone: a target, example, goal, rule, claim, mutant, benchmark case or allocation baseline. A limit that is higher, gone or no longer judged. A search with a smaller bound, a proof about fewer values or without its certificate, a verdict that decides less.
+|`Left out of NEW` |Targets that the newer run did not check, because of `--only` or `--target` or because it ended early. They are neither lost nor passed.
+|`Renamed` |Targets with another name and exactly the same contents.
+|`Newly checked` |The opposite of `Checks less`.
+|`Changed` |Differences that are neither more nor less. When both searches of a model visited every state, a smaller number means that the model or the code is another one.
+|`Not compared` |Differences that prove nothing, with the reason: another machine or other counters, chance in two runs of the same build, or a fact that one recording does not hold.
+|===
+
+Times are not compared, and neither are profiles. When a target fails in the
+newer recording, only what it declares is compared, because a failure ends the
+rest early. A limit inside a property, such as
+`Star.expect_allocs_at_most!`, is not recorded, so a change of it is not seen.
+Neither is a change of what a rule or a property says under the same name.
+
+The comparison informs, and exits with 0. To make CI fail, keep the recording of
+your main branch and add `--fail-on=loss`. The exit status is then 1 for each
+loss, for a target that was left out, and for one that may have been renamed but
+is not certain to be. When the change is intended, use the new recording as the
+earlier one from then on.
+
+`--target=NAME` compares one target, and `--format=json` prints the same facts
+for a script, each with a `code`, `old`, `new` and `text`. Recordings of 0.10 and
+later can be compared. Those before 0.12 do not hold the budgets of
+`Target.with_budget` or the ranges of a proof, and the output says so.
+
 == Audit public-API coverage traceability
 
 Use `scripts/audit_coverage.roc` to verify that coverage files (`*.txt` under

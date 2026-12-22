@@ -470,6 +470,14 @@ async function check_measurements() {
     for (let turn = 1; turn <= 2; turn++) {
       if (!await until(`!!${button} && !${button}.disabled`, 30000)) { fail(where, "measurement", `the button is still disabled before measurement ${turn}`); break; }
       const before = (await server.api(`probes?target=${target.target_id}`)).probes.length;
+      const several = kind === "profile" && turn === 2;
+      if (several) {
+        await evaluate("[...document.querySelectorAll('[role=tab]')].find((e) => /Saved inputs/.test(e.textContent))?.click()");
+        await settle();
+        for (const index of [0, 1]) { await evaluate(`document.querySelectorAll("[data-testid=profile-ticks] input")[${index}].click()`); await settle(); }
+        const offer = await evaluate(`${button}?.textContent`);
+        if (offer !== "Profile 2 selected inputs") fail(where, "measurement", `with two inputs ticked the button says "${offer}"`);
+      }
       await evaluate(`${button}.click()`);
       let row = null;
       const end = Date.now() + 120000;
@@ -484,6 +492,7 @@ async function check_measurements() {
       const expected = kind === "profile" ? "verified" : target.status;
       if (!row) fail(where, "measurement", `measurement ${turn} never started`);
       else if (row.status !== expected) fail(where, "measurement", `measurement ${turn} ended as ${row.status}${row.summary ? ` (${row.summary})` : ""}, not ${expected}`);
+      else if (several && (await server.sql(`SELECT count(DISTINCT witness_id) AS inputs FROM profile_inputs WHERE target_id=${target.target_id} AND probe_seq=${row.probe_id}`))[0].inputs !== 2) fail(where, "measurement", "two inputs were ticked, and the server did not measure two");
       else if (!await until(`document.body.innerText.includes("Measurement ${row.probe_id} · ")`, 5000)) fail(where, "measurement", `the page does not list measurement ${turn}`);
       await settle();
     }

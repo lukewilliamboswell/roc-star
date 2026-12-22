@@ -72,7 +72,7 @@
           "run": "roc test midpoint.roc"
         },
         {
-          "run": "roc build --fuzz midpoint.roc"
+          "run": "roc build --fuzz --debug midpoint.roc"
         },
         {
           "run": "./midpoint suite --time=10 --db=midpoint.sqlite",
@@ -105,7 +105,7 @@
         },
         {
           "run": "./main bench --list",
-          "stdout": "remove duplicate contacts  (workload, 5 cases; sweeps size; max_growth NLogN)\n  size 500\n  size 1000\n  size 2000\n  size 4000\n  size 8000\n"
+          "stdout": "remove duplicate contacts  (workload, 7 cases; sweeps size; max_growth NLogN)\n  size 250\n  size 500\n  size 1000\n  size 2000\n  size 4000\n  size 8000\n  size 16000\n"
         },
         {
           "run": "./main bench",
@@ -159,9 +159,7 @@
         },
         {
           "run": "./main show .roc-star/worst/stack-bytes",
-          "prints": [
-            "(((("
-          ]
+          "nested": 16
         }
       ],
       "bug": {
@@ -219,7 +217,7 @@
       "path": "examples/invoiceSuite/main.roc",
       "commands": [
         {
-          "run": "roc build --fuzz main.roc"
+          "run": "roc build --fuzz --debug main.roc"
         },
         {
           "run": "./main suite --db=invoice.sqlite --time=5",
@@ -244,7 +242,7 @@
         ],
         "still_passes": [
           "roc test Invoice.roc",
-          "roc build --fuzz main.roc"
+          "roc build --fuzz --debug main.roc"
         ],
         "caught_by": "./main suite --db=bug.sqlite --time=5",
         "exit_code": 2,

@@ -11,6 +11,12 @@ pub const Shell = enum { sh, powershell };
 /// The shells that a recording made on this host offers its commands in.
 pub const host_shells: []const Shell = if (builtin.os.tag == .windows) &.{ .sh, .powershell } else &.{.sh};
 
+/// The commands of a target. A word that is not here is refused.
+pub const target_commands = [_][]const u8{
+    "run",      "check",         "accept",  "explore", "examples", "show",  "replay", "validate", "measure", "retain",
+    "minimize", "reduce-corpus", "profile", "cost",    "bench",    "suite", "report", "serve",    "raw",     "help",
+};
+
 /// `argv` as one line for `shell_`. The first argument is the program.
 pub fn text(arena: Allocator, shell_: Shell, argv: []const []const u8) []const u8 {
     return render(arena, shell_, argv, builtin.os.tag == .windows) catch "(out of memory)";

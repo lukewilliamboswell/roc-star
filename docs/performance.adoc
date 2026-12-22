@@ -825,9 +825,10 @@ roc build --debug main.roc
 ./main profile worst-min.bin
 ----
 
-The commands work in `examples/filterExpression/`, where the worst input is a
-row of brackets. To hunt for slow input, use `--maximize=instructions
---per-byte` where hardware counters are available, or `--maximize=ns`.
+The commands work in `examples/filterExpression/`, where the worst input has
+brackets inside each other, as deep as the parser goes. To hunt for slow input,
+use `--maximize=instructions --per-byte` where hardware counters are available,
+or `--maximize=ns`.
 
 Once `show` and `profile` reveal the shape, fix the bug and lock in the fix
 permanently: add a `Bench.workload` with a `max_growth` (as in
