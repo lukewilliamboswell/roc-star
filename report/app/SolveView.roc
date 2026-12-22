@@ -10,9 +10,9 @@ import ReportTable
 import SliceUi
 
 SolveView := [].{
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, active, active_solution, tab| {
+	view = |data, token, active, active_solution, kept| {
 		claims = data.map(|d| SolveView.prioritize(Decode.rows(d, "claims")))
 		claim = SliceUi.selected(claims, "claim_id", active)
 		all_vars = SliceUi.selected_rows(data, claim, "variables", "claim_id")
@@ -63,7 +63,7 @@ SolveView := [].{
 				Engine.when(
 					claims.map(|cs| cs.len() > 1),
 					|| ReportTable.typed(
-						"All claims",
+						Titled("All claims"),
 						[
 							ReportTable.words("Claim", |c| Decode.text(c, "name")),
 							ReportTable.words("Asked", |c| SolveView.asked(Decode.text(c, "query_kind"))),
@@ -101,7 +101,7 @@ SolveView := [].{
 					label: "How the claim works out",
 					hidden: nodes.map(|ns| ns.is_empty()),
 					body: || Html.div(
-						"suite-proof-result",
+						"",
 						[
 							Html.p("Each line is one part of the claim with its value for the input above.", "check-note"),
 							Html.unsafe_html("div", [], nodes.map(SolveView.tree)),
@@ -113,7 +113,7 @@ SolveView := [].{
 					label: "Bits",
 					hidden: vars.map(|rs| rs.all(|r| Decode.text(r, "sort") == "flag")),
 					body: || Html.div(
-						"suite-proof-result",
+						"",
 						[
 							Html.p_s(vars.map(SolveView.bit_legend_text), [Engine.class("check-note")]),
 							Engine.each(
@@ -121,7 +121,7 @@ SolveView := [].{
 								|entry| Html.div(
 									"suite-bit-row",
 									[
-										Html.p_s(entry.field(|r| "${Decode.text(r, "name")}, ${Decode.text(r, "width_bits")} bits"), [Engine.class("mono suite-variable")]),
+										Html.p_s(entry.field(|r| "${Decode.text(r, "name")}, ${Decode.text(r, "width_bits")} bits"), [Engine.class("mono")]),
 										Html.unsafe_html("div", [], entry.field(SolveView.bit_tape)),
 									],
 								),
@@ -129,10 +129,9 @@ SolveView := [].{
 						],
 					),
 				},
-				{ id: "conditions", label: "Conditions", hidden: claim.map(|c| SolveView.conditions(c).is_empty()), body: || CheckPage.facts(claim.map(SolveView.conditions)) },
 				{ id: "solver", label: "Solver work", hidden: Engine.const(False), body: || SolveView.effort(claims, claim, ops, active) },
 			],
-			tab,
+			kept,
 		})
 	}
 
@@ -148,12 +147,12 @@ SolveView := [].{
 	answer : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	answer = |claims, claim, vars, solutions, active, active_solution| Html.div(
-		"solve-answer",
+		"suite-lenses",
 		[
 			Engine.when(claims.map(|cs| cs.len() > 1), || SliceUi.pick(claims, "claim_id", "choice", "Show claim", active), || Engine.text("")),
-			# With one claim and an input, the top of the page has said this.
+			# With one claim the top of the page has said this.
 			Engine.when(
-				claims.map2(vars, |cs, vs| cs.len() > 1 or vs.is_empty()),
+				claims.map(|cs| cs.len() > 1),
 				|| Html.div(
 					"check-result",
 					[
@@ -202,27 +201,31 @@ SolveView := [].{
 					[
 						Engine.when(claim.map(|c| Decode.text(c, "verdict") == "Proved"), || Html.p("An input that meets the claim's conditions. It shows that the proof is about something.", "check-note"), || Engine.text("")),
 						ReportTable.typed(
-							"Values",
+							Called("Values"),
 							[
 								ReportTable.code("Name", |v| Decode.text(v, "name")),
 								ReportTable.code("Value", SolveView.value),
-								ReportTable.code(
-									"In hex",
-									|v| if Decode.text(v, "sort") == "flag" {
-										""
-									} else {
-										SolveView.hex(Decode.uint(v, "value_u64"), Decode.uint(v, "width_bits").min(64))
-									},
+								ReportTable.quietly(
+									ReportTable.code(
+										"In hex",
+										|v| if Decode.text(v, "sort") == "flag" {
+											""
+										} else {
+											SolveView.hex(Decode.uint(v, "value_u64"), Decode.uint(v, "width_bits").min(64))
+										},
+									),
 								),
-								ReportTable.code(
-									"Allowed range",
-									|v| if Decode.text(v, "range_lo").is_empty() or Decode.text(v, "sort") == "flag" {
-										""
-									} else {
-										"${Decode.text(v, "range_lo")} to ${Decode.text(v, "range_hi")}"
-									},
+								ReportTable.quietly(
+									ReportTable.code(
+										"Allowed range",
+										|v| if Decode.text(v, "range_lo").is_empty() or Decode.text(v, "sort") == "flag" {
+											""
+										} else {
+											"${Decode.text(v, "range_lo")} to ${Decode.text(v, "range_hi")}"
+										},
+									),
 								),
-								ReportTable.words(
+								ReportTable.remarks(
 									"Remarks",
 									|v| {
 										tag = Decode.text(v, "boundary_tag")
@@ -252,8 +255,20 @@ SolveView := [].{
 				),
 				|| Engine.text(""),
 			),
+			CheckPage.facts(claims.map2(claim, SolveView.behind)),
 		],
 	)
+
+	## What was asked, and what the answer rests on.
+	behind : List(Decode.Row), Decode.Row -> List((Str, Str))
+	behind = |claims, c| {
+		question = if claims.len() > 1 {
+			""
+		} else {
+			SolveView.asked(Decode.text(c, "query_kind"))
+		}
+		[("Question", question), ("Proof checked independently", SolveView.proof_check(c))].concat(SolveView.conditions(c)).drop_if(|(_, text)| text.is_empty())
+	}
 
 	value : Decode.Row -> Str
 	value = |v| match Outcome.assignment(v).split_first(" = ") {
@@ -384,11 +399,11 @@ SolveView := [].{
 			"No. Run with --certify to check it"
 		}
 	} else {
-		"There is no proof to check"
+		""
 	}
 
 	## A request to check proofs says nothing about a claim that has no proof.
-	expect SolveView.proof_check([("verdict", "Refuted"), ("certify_requested", "1")]) == "There is no proof to check"
+	expect SolveView.proof_check([("verdict", "Refuted"), ("certify_requested", "1")]).is_empty()
 
 	effort : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
@@ -411,7 +426,6 @@ SolveView := [].{
 									Err(_) => ""
 								},
 							),
-							("Proof checked independently", SolveView.proof_check(c)),
 							("Size of the formula, in clauses", count("clauses")),
 							("Input bits", count("input_bits")),
 							("Solver variables", count("solver_variables")),

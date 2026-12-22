@@ -109,7 +109,7 @@ BenchRuns := [].{
 					[Engine.class("muted")],
 				),
 				ReportTable.named(
-					"Runs in order",
+					Titled("Runs in order"),
 					[col("run_idx", "Run"), col("ns_fmt", "Wall time"), col("insns_fmt", "Instructions"), col("cycles_fmt", "Cycles"), col("ipc_fmt", "IPC"), col("ghz_fmt", "GHz")],
 					rows.map(
 						|rs| rs.map(

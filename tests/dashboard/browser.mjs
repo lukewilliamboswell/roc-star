@@ -246,6 +246,13 @@ async function check_facts(server, target, { first, all, badges, states }) {
 
 const measured_kinds = ["bench_workload", "bench_scenario", "profile"];
 
+/** The overview has no list of linked checks, so both ends name the other. */
+async function check_links(server, target) {
+  const linked = await server.sql(`SELECT DISTINCT p.target_id, p.name, p.kind FROM evidence_links l JOIN targets p ON p.target_id = CASE WHEN l.from_target_id=${target.target_id} THEN l.to_target_id ELSE l.from_target_id END WHERE ${target.target_id} IN (l.from_target_id, l.to_target_id)`);
+  const hrefs = await evaluate(`${shown("[data-testid=check-next] a[href]")}.map((a) => a.getAttribute("href").split("?")[0])`);
+  for (const peer of linked) if (!hrefs.includes(`#/${route_of[peer.kind]}/${peer.target_id}`)) fail(`${target.kind} "${target.name}"`, "link", `the recording links it to ${peer.kind} "${peer.name}" and the page does not`);
+}
+
 /** A page names every limit its recording holds, and never denies one. */
 async function check_limits(server, target) {
   const at = `${target.kind} "${target.name}"`;
@@ -299,6 +306,7 @@ async function visit_target(server, target) {
   if (reviewed.includes(target.kind === "profile" ? `profile of ${target.name}` : target.name)) await screenshots(target.kind === "profile" ? `profile ${target.name}` : target.name);
   const first = await body_text();
   await check_limits(server, target);
+  await check_links(server, target);
   let all = "", badges = "";
   const labels = await evaluate(`${shown(tabs)}.map((e) => e.textContent.trim())`);
   const clipboard = [];

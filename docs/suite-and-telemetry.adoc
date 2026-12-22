@@ -265,21 +265,27 @@ results.
 
 Open the browser report with `TARGET serve results.sqlite`:
 
-* The overview says how many checks need attention, when the run was recorded,
-  and with which command and version of roc-star. Each check has its result and
-  the reason for it. *What was not checked* lists in one place what the run left
-  out, such as states beyond a search limit or a premise nobody checked.
+* The overview says how many checks need attention, then lists each check with
+  its result and the reason for it. *What was not checked* lists in one place
+  what the run left out, such as states beyond a search limit or a premise
+  nobody checked, and links the checks that share a limit. *About this run* has
+  the time, the command, the version of roc-star and the time each check took.
 * In *Checks*, search for a check or module, and filter by kind and result. The
   headline still describes the entire run. *Reset filters* shows every check
   again. *By module* shows which kinds of check each module has.
 * Open a check to read its page from the top: the result in one sentence, the
-  evidence, what to do next, what was not checked, then details. The arrows
-  beside its name step through the run in the order the checks ran.
+  evidence, what to do next, what was not checked, then details. When a limit
+  could change or distort the result, such as an instrumented build, it is named
+  beside the result. The arrows beside the check's name step through the run in
+  the order the checks ran.
+* On a benchmark's page, choose a case from the list or the chart. The chart
+  opens on the cost that went over its declared limit, if one did.
 * On a state machine's page, *Transitions* draws the states and the events
   between them for up to 60 states and 180 transitions. The table lists every
   transition at any size.
 * *What to do next* has the commands for this recording. Choose *PowerShell* or
-  *Bash* when both are offered. For a broken rule or a refuted claim it can also
+  *Bash* when both are offered; the browser remembers the choice. It also links
+  the checks of the same thing. For a broken rule or a refuted claim it can also
   offer a Roc `expect`. Replace `your_machine` or `your_claim` with the name in
   your code, and the test fails until the fault is fixed.
 * The address keeps the open tab, so you can bookmark or reload it. It also
@@ -309,6 +315,13 @@ checked*.
 
 |No answer, Did not finish
 |The check gave no result. It is not a pass.
+
+|Not run
+|The run was over before this check had a result. It is not a pass.
+
+|No result
+|The recording is still marked as running. The run did not finish, or is still
+going.
 
 |Not recorded
 |The recording does not hold this fact. Older recordings lack some of them.

@@ -12,9 +12,9 @@ import ReportTable
 import SliceUi
 
 ModelView := [].{
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, active, tab| {
+	view = |data, token, active, kept| {
 		run = data.map(|d| Decode.first(d, "run"))
 		row = data.map(|d| Decode.first(d, "target"))
 		options = data.map(|d| ModelView.trace_options(Decode.rows(d, "traces"), Decode.rows(d, "rules")))
@@ -39,7 +39,7 @@ ModelView := [].{
 				Engine.when(
 					rules.map(|rs| !rs.is_empty()),
 					|| ReportTable.typed(
-						"Rules and goals",
+						Titled("Rules and goals"),
 						[
 							ReportTable.words("Name", |r| Decode.text(r, "name")),
 							ReportTable.words("What it says", |r| Outcome.rule_kind(Decode.text(r, "rule_kind"))),
@@ -66,7 +66,7 @@ ModelView := [].{
 				{ id: "solver", label: "Solver", hidden: data.map(|d| Decode.rows(d, "claims").is_empty()), body: || ModelView.solver_detail(data) },
 				{ id: "fuzz", label: "Fuzzing this model", hidden: data.map(|d| Decode.rows(d, "companion").is_empty()), body: || ModelView.companion(data) },
 			],
-			tab,
+			kept,
 		})
 	}
 
@@ -312,7 +312,7 @@ ModelView := [].{
 			"goal_witness" => "The shortest path found to this goal takes ${count}."
 			"crash_trace" => "${count} lead to the crash. The states before it were lost with the process, apart from the last one."
 			"lasso_stem" | "lasso_cycle" => "The marked steps can repeat forever, so what must happen never does."
-			_ => "The shortest path found to the failure takes ${count}."
+			_ => "This is the shortest path found to the failure."
 		}
 	}
 
@@ -729,7 +729,7 @@ ModelView := [].{
 									],
 								),
 								ReportTable.typed(
-									"Moves between states",
+									Titled("Moves between states"),
 									[
 										ReportTable.code("From", |r| Decode.text(r, "from_label")),
 										ReportTable.code("Event", |r| Decode.text(r, "event_name")),
@@ -744,14 +744,14 @@ ModelView := [].{
 						|| Engine.text(""),
 					),
 					ReportTable.typed(
-						"Events",
+						Titled("Events"),
 						[
 							ReportTable.code("Event", |r| Decode.text(r, "event_name")),
 							ReportTable.number("States where it was possible", |r| ModelView.figure(r, "times_enabled")),
 							ReportTable.number("Times taken", |r| ModelView.figure(r, "times_taken")),
 							ReportTable.number("Times it changed nothing", |r| ModelView.figure(r, "self_loops")),
-							ReportTable.words("Broke", |r| Str.join_with(Decode.list_text(Decode.text(r, "rules_violated_json")), ", ")),
-							ReportTable.words("Reached", |r| Str.join_with(Decode.list_text(Decode.text(r, "rules_reached_json")), ", ")),
+							ReportTable.remarks("Broke", |r| Str.join_with(Decode.list_text(Decode.text(r, "rules_violated_json")), ", ")),
+							ReportTable.remarks("Reached", |r| Str.join_with(Decode.list_text(Decode.text(r, "rules_reached_json")), ", ")),
 						],
 						doc.map(|d| Decode.rows(d, "events")),
 						"No event was recorded.",
@@ -769,7 +769,7 @@ ModelView := [].{
 
 	solver_detail : Signal(ctx, Decode.Slice) -> Elem(ctx)
 	solver_detail = |data| ReportTable.typed(
-		"Questions given to the solver",
+		Called("Questions given to the solver"),
 		[
 			ReportTable.words("Question", |c| Decode.text(c, "name")),
 			ReportTable.result("Answer", Outcome.claim_words),
@@ -816,7 +816,7 @@ ModelView := [].{
 				),
 			),
 			ReportTable.typed(
-				"Goals while fuzzing",
+				Titled("Goals while fuzzing"),
 				[
 					ReportTable.words("Goal", |r| Decode.text(r, "name")),
 					ReportTable.result(
@@ -833,7 +833,7 @@ ModelView := [].{
 				"No goal was recorded.",
 			),
 			ReportTable.typed(
-				"Path lengths",
+				Titled("Path lengths"),
 				[
 					ReportTable.number("From", |r| ModelView.figure(r, "minimum")),
 					ReportTable.number("To", |r| ModelView.figure(r, "maximum")),

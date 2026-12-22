@@ -129,9 +129,9 @@ MutantsView := [].{
 		_ => ""
 	}
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, row, token, revision, active, tab| Engine.when(
+	view = |data, row, token, revision, active, kept| Engine.when(
 		row.map(|r| r.is_empty()),
 		|| Html.div(
 			"suite-problem",
@@ -208,12 +208,12 @@ MutantsView := [].{
 												Engine.when(
 													mutants.map(|ms| !ms.is_empty()),
 													|| ReportTable.typed(
-														"Mutants",
+														Called("Mutants"),
 														[
 															ReportTable.words("Fault", |m| Decode.text(m, "name")),
 															ReportTable.result("Result", Outcome.mutant),
-															ReportTable.words("How", MutantsView.how),
-															ReportTable.code("Input or path", |m| Fmt.clip(Decode.text(m, "witness_text").replace_each("\n", " "), 60)),
+															ReportTable.remarks("How", MutantsView.how),
+															ReportTable.quietly(ReportTable.code("Input or path", |m| Fmt.clip(Decode.text(m, "witness_text").replace_each("\n", " "), 60))),
 														],
 														mutants,
 														"",
@@ -257,7 +257,7 @@ MutantsView := [].{
 									label: "Work per mutant",
 									hidden: mutants.map(|ms| ms.is_empty()),
 									body: || ReportTable.typed(
-										"Work per mutant",
+										Called("Work per mutant"),
 										[
 											ReportTable.words("Fault", |m| Decode.text(m, "name")),
 											ReportTable.words("Ended while", |m| MutantsView.phase(Decode.text(m, "phase"))),
@@ -276,7 +276,7 @@ MutantsView := [].{
 									),
 								},
 							],
-							tab,
+							kept,
 						}),
 					],
 				)

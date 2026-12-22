@@ -7,77 +7,133 @@ import Outcome
 ## line, a column of numbers lines up on the right, and a table that is wider
 ## than the page scrolls inside its own box.
 ReportTable := [].{
-	Column : { key : Str, label : Str }
+	Column : { key : Str, label : Str, gap : ReportTable.Gap }
 
 	column : Str, Str -> ReportTable.Column
-	column = |key, label| { key, label }
+	column = |key, label| { key, label, gap: Say }
+
+	## A column whose empty cells mean that there is nothing to say.
+	quiet : Str, Str -> ReportTable.Column
+	quiet = |key, label| { key, label, gap: Quiet }
 
 	Cell : { text : Str, placeholder : Bool }
 
 	## `Words` wraps, `Code` is monospaced, `Number` lines up on the right and
 	## `Result` is a recorded outcome with its tone.
 	Look : [Words, Code, Number, Result]
-	Field : { label : Str, look : ReportTable.Look, read : Decode.Row -> Outcome.Words }
+	Field : { label : Str, look : ReportTable.Look, gap : ReportTable.Gap, read : Decode.Row -> Outcome.Words }
 
 	words : Str, (Decode.Row -> Str) -> ReportTable.Field
-	words = |label, read| { label, look: Words, read: |r| { text: read(r), tone: Neutral } }
+	words = |label, read| { label, look: Words, gap: Say, read: |r| { text: read(r), tone: Neutral } }
 
 	code : Str, (Decode.Row -> Str) -> ReportTable.Field
-	code = |label, read| { label, look: Code, read: |r| { text: read(r), tone: Neutral } }
+	code = |label, read| { label, look: Code, gap: Say, read: |r| { text: read(r), tone: Neutral } }
 
 	number : Str, (Decode.Row -> Str) -> ReportTable.Field
-	number = |label, read| { label, look: Number, read: |r| { text: read(r), tone: Neutral } }
+	number = |label, read| { label, look: Number, gap: Say, read: |r| { text: read(r), tone: Neutral } }
 
 	result : Str, (Decode.Row -> Outcome.Words) -> ReportTable.Field
-	result = |label, read| { label, look: Result, read }
+	result = |label, read| { label, look: Result, gap: Say, read }
 
-	typed : Str, List(ReportTable.Field), Signal(ctx, List(Decode.Row)), Str -> Elem(ctx)
-	typed = |title, fields, items, empty| Html.section(
-		title,
-		"suite-table-section",
-		[
-			Html.h3(title, ""),
-			ReportTable.grid(
-				Engine.const(
-					fields.map(
-						|f| {
-							label: f.label,
-							class: if f.look == Number {
-								"num"
-							} else {
-								""
-							},
-						},
-					),
-				),
-				items.map(
-					|rs| rs.map(
-						|r| fields.map(
+	## `Titled` shows a heading, for a section that holds several blocks.
+	## `Called` only names the table for a screen reader, where the text above
+	## it says what it is.
+	Title : [Titled(Str), Called(Str)]
+
+	## A column that is empty in every row is left out. `Say` names it below
+	## the table, because the reader expects a value there. `Quiet` does not,
+	## because an empty cell means there is nothing to say.
+	Gap : [Say, Quiet]
+
+	quietly : ReportTable.Field -> ReportTable.Field
+	quietly = |field| { ..field, gap: Quiet }
+
+	remarks : Str, (Decode.Row -> Str) -> ReportTable.Field
+	remarks = |label, read| ReportTable.quietly(ReportTable.words(label, read))
+
+	typed : ReportTable.Title, List(ReportTable.Field), Signal(ctx, List(Decode.Row)), Str -> Elem(ctx)
+	typed = |title, fields, items, empty| {
+		(name, heading) = match title {
+			Titled(text) => (text, Html.h3(text, ""))
+			Called(text) => (text, Engine.text(""))
+		}
+		drawn = items.map(|rs| ReportTable.drawn_columns(fields, rs))
+		Html.section(
+			name,
+			"suite-table-section",
+			[
+				heading,
+				ReportTable.grid(
+					drawn.map(
+						|d| d.fields.map(
 							|f| {
-								cell = (f.read)(r)
-								blank = cell.text.is_empty()
-								tone = if f.look == Result and !blank {
-									" suite-result ${Outcome.tone_class(cell.tone)}"
+								label: f.label,
+								class: if f.look == Number {
+									"num"
 								} else {
 									""
-								}
-								{
-									text: if blank {
-										"—"
-									} else {
-										cell.text
-									},
-									class: "${ReportTable.look_class(f.look)}${tone}",
-								}
+								},
 							},
 						),
 					),
+					drawn.map(
+						|d| d.rows.map(
+							|cells| cells.map(
+								|cell| {
+									blank = cell.words.text.is_empty()
+									tone = if cell.look == Result and !blank {
+										" suite-result ${Outcome.tone_class(cell.words.tone)}"
+									} else {
+										""
+									}
+									{
+										text: if blank {
+											"—"
+										} else {
+											cell.words.text
+										},
+										class: "${ReportTable.look_class(cell.look)}${tone}",
+									}
+								},
+							),
+						),
+					),
+					empty,
+					|cell| cell,
 				),
-				empty,
-				|cell| cell,
-			),
-		],
-	)
+				Html.p_s(drawn.map(|d| ReportTable.gap_note(d.gaps)), [Engine.class("check-note")]),
+			],
+		)
+	}
+
+	Filled : { fields : List({ label : Str, look : ReportTable.Look }), rows : List(List({ look : ReportTable.Look, words : Outcome.Words })), gaps : List(Str) }
+
+	drawn_columns : List(ReportTable.Field), List(Decode.Row) -> ReportTable.Filled
+	drawn_columns = |fields, rows| {
+		cells = rows.map(|r| fields.map(|f| { look: f.look, words: (f.read)(r) }))
+		empty_at = |i| !rows.is_empty() and cells.all(|r| r.get(i).map_ok(|c| ["", "—"].contains(c.words.text)) ?? True)
+		empties = fields.map_with_index(|_, i| empty_at(i))
+		keep = |xs| xs.map_with_index(|x, i| (x, i)).drop_if(|(_, i)| empties.get(i) ?? False).map(|(x, _)| x)
+		{
+			fields: keep(fields.map(|f| { label: f.label, look: f.look })),
+			rows: cells.map(keep),
+			gaps: fields.map_with_index(|f, i| (f, i)).keep_if(|(f, i)| f.gap == Say and (empties.get(i) ?? False)).map(|(f, _)| f.label),
+		}
+	}
+
+	gap_note : List(Str) -> Str
+	gap_note = |labels| if labels.is_empty() {
+		""
+	} else {
+		"Not recorded: ${Str.join_with(labels, ", ")}."
+	}
+
+	## Four empty columns of counters once took two thirds of a table.
+	expect {
+		fields = [ReportTable.words("Run", |r| Decode.text(r, "run")), ReportTable.number("Cycles", |r| Decode.text(r, "cycles")), ReportTable.remarks("Remarks", |_| "")]
+		drawn = ReportTable.drawn_columns(fields, [[("run", "1")], [("run", "2")]])
+		drawn.fields.map(|f| f.label) == ["Run"] and drawn.rows.map(|r| r.len()) == [1, 1] and ReportTable.gap_note(drawn.gaps) == "Not recorded: Cycles." and ReportTable.drawn_columns(fields, []).fields.len() == 3
+	}
 
 	look_class : ReportTable.Look -> Str
 	look_class = |look| match look {
@@ -92,14 +148,7 @@ ReportTable := [].{
 		Engine.const(headings),
 		items,
 		"Nothing was recorded.",
-		|value| {
-			text: if value.is_empty() {
-				"—"
-			} else {
-				value
-			},
-			placeholder: False,
-		},
+		ReportTable.plain_cell,
 	)
 
 	## Text that reads as one quantity: "1,234", "-3", "4.50 ms", "<1%".
@@ -271,15 +320,40 @@ ReportTable := [].{
 		},
 	)
 
-	named : Str, List(ReportTable.Column), Signal(ctx, List(Decode.Row)) -> Elem(ctx)
-	named = |title, columns, items| Html.section(
-		title,
-		"suite-panel",
-		[
-			Html.h3(title, ""),
-			ReportTable.view(columns.map(|c| c.label), items.map(|rs| rs.map(|r| columns.map(|c| Decode.text(r, c.key))))),
-		],
-	)
+	## Columns whose cells are ready to show. A column of numbers is found
+	## from its contents.
+	named : ReportTable.Title, List(ReportTable.Column), Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	named = |title, columns, items| {
+		(name, heading) = match title {
+			Titled(text) => (text, Html.h3(text, ""))
+			Called(text) => (text, Engine.text(""))
+		}
+		drawn = items.map(|rs| ReportTable.drawn_columns(columns.map(|c| { ..ReportTable.words(c.label, |r| Decode.text(r, c.key)), gap: c.gap }), rs))
+		Html.section(
+			name,
+			"suite-table-section",
+			[
+				heading,
+				ReportTable.dynamic(
+					drawn.map(|d| d.fields.map(|f| f.label)),
+					drawn.map(|d| d.rows.map(|r| r.map(|c| c.words.text))),
+					"Nothing was recorded.",
+					ReportTable.plain_cell,
+				),
+				Html.p_s(drawn.map(|d| ReportTable.gap_note(d.gaps)), [Engine.class("check-note")]),
+			],
+		)
+	}
+
+	plain_cell : Str -> ReportTable.Cell
+	plain_cell = |value| {
+		text: if value.is_empty() {
+			"—"
+		} else {
+			value
+		},
+		placeholder: False,
+	}
 
 	expect ["1,234", "-3", "4.50 ms", "<1%", "12%", "0"].all(ReportTable.is_quantity)
 	expect ["", "—", "Main.sort", "3 of the 4 cases", "a1"].all(|text| !ReportTable.is_quantity(text))
