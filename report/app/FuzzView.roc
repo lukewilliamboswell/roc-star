@@ -615,7 +615,6 @@ FuzzView := [].{
 			)
 			points = rows.map2(chosen, |rs, m| rs.keep_if(|r| Decode.text(r, "metric") == m))
 			picked = points.map2(witness.signal(), FuzzView.frontier_witness)
-			omitted = points.map(|rs| rs.keep_if(|r| (Decode.number(r, "size_class_bytes") ?? 0) <= 0 or (Decode.number(r, "worst_value") ?? 0) <= 0).len())
 			Html.div(
 				"suite-lenses",
 				[
@@ -643,7 +642,6 @@ FuzzView := [].{
 						|| Engine.text(""),
 					),
 					Chart.view("fuzz-frontier", "Cost by input size", { points, chosen, picked }.Engine.Signal.map(|v| FuzzView.frontier_plot(v.points, v.chosen, v.picked)), |id| [witness.set(id)]),
-					Engine.when(omitted.map(|n| n > 0), || Html.p_s(omitted.map(|n| "${Fmt.plural(n, "size has", "sizes have")} no point, because the size or the cost is zero."), [Engine.class("check-note")]), || Engine.text("")),
 					Html.p("Select a point to see its input.", "check-note"),
 					FuzzView.saved(doc, token.lift(), picked, "frontier", chosen, shell),
 				],

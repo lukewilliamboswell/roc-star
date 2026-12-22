@@ -506,6 +506,12 @@ SolveView := [].{
 				}
 			},
 		)
+		moved = claims.keep_if(|r| ["clauses", "conflicts"].any(|key| Decode.number(r, key) == Ok(0)) and coords.any(|c| c.id == Decode.text(r, "claim_id"))).len()
+		aside = if moved == 0 {
+			""
+		} else {
+			"${moved.to_str()} of ${Fmt.plural(coords.len(), "claim", "claims")} took zero clauses or conflicts. This scale cannot show zero, so the points are at 1."
+		}
 		budget_val = Decode.number(claims.find_first(|r| Decode.text(r, "claim_id") == selected_id) ?? [], "conflict_budget") ?? 0
 		ceiling = if budget_val > 0 {
 			Ok({ y: budget_val, label: "Limit (${Fmt.compact(budget_val)})" })
@@ -513,7 +519,7 @@ SolveView := [].{
 			Err(NoCeiling)
 		}
 		keys = [("Proved", 1), ("Solution, or none exists", 0), ("Failed", 4), ("No full answer", 3), ("Not recorded", 2)].keep_if(|(_, series)| coords.any(|c| c.series == series)).map(|(label, series)| Chart.key(label, series))
-		{ ..Chart.layout_ext("solve-portfolio", "Clauses", "Conflicts", Log10, Dots, coords, selected_id, ceiling), keys }
+		{ ..Chart.layout_ext("solve-portfolio", "Clauses", "Conflicts", Log10, Dots, coords, selected_id, ceiling), keys, aside }
 	}
 
 	operator : Decode.Row, Decode.Row -> Str
@@ -818,6 +824,13 @@ SolveView := [].{
 
 	## A missing measurement is not a recorded zero.
 	expect SolveView.portfolio([[("claim_id", "1"), ("verdict", "Proved")]], "1").hits.is_empty()
+
+	## A claim that needed no conflict keeps its point, which is not at zero.
+	expect {
+		claim = |id, conflicts| [("claim_id", id), ("verdict", "Proved"), ("clauses", "9"), ("conflicts", conflicts)]
+		said = |claims| SolveView.portfolio(claims, "1").aside
+		said([claim("1", "0"), claim("2", "7"), claim("3", "")]) == "1 of 2 claims took zero clauses or conflicts. This scale cannot show zero, so the points are at 1." and said([claim("2", "7")]).is_empty()
+	}
 
 	expect SolveView.hex(0, 32) == "0x00000000"
 	expect SolveView.hex(18446744073709551615, 64) == "0xffffffffffffffff"

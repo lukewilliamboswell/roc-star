@@ -12,7 +12,7 @@
     (expect-text (test-id "flame-addresses-total") "1 address without a name, in 40.0% of the total")
     (click (role button :name "Collapse library frames"))
     (expect-attr (role button :name "Collapse library frames") "aria-pressed" "true")
-    (expect-text (test-id "flame-attribution") "Unknown frames and stacks without app code remain in the total. 60 samples of 100 samples (60.0%) passed through named app functions, and 40 samples did not. For 40 samples the recording has code of unknown origin.")
+    (expect-text (test-id "flame-attribution") "Unknown frames and stacks without app code remain in the total. 60 of 100 samples (60.0%) passed through named app functions, and 40 samples did not. For 40 samples the recording has code of unknown origin.")
     (expect-text (test-id "flame-readout") "Whole width: 100 samples.")
     (click (role button :name "0x7ff0140.0%"))
     (expect-text (test-id "flame-readout") "0x7ff01: 40 samples, 40.0% of 100 samples.")
