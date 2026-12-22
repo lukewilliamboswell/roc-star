@@ -269,8 +269,33 @@ SuiteView := [].{
 			("Recorded", SuiteView.stamp(Decode.recorded(meta, "started_at_utc"))),
 			("roc-star", Decode.recorded(meta, "platform_release")),
 			("Roc", Decode.recorded(meta, "roc_version")),
+			("Revision", SuiteView.revision(meta)),
 		]
 	}
+
+	## The commit of the program that ran, and whether it had changes.
+	revision : Decode.Row -> Str
+	revision = |r| {
+		branch = Decode.text(r, "git_branch")
+		rev = Str.from_utf8_lossy(Decode.text(r, "git_rev").to_utf8().take_first(12))
+		dirty = if Decode.text(r, "git_dirty") == "1" {
+			" (modified)"
+		} else {
+			""
+		}
+		rev_part = if rev.is_empty() {
+			""
+		} else {
+			" @ ${rev}"
+		}
+		if branch.is_empty() and rev.is_empty() {
+			"Not recorded"
+		} else {
+			"${branch}${rev_part}${dirty}"
+		}
+	}
+
+	expect SuiteView.revision([]) == "Not recorded" and SuiteView.revision([("git_branch", "main"), ("git_rev", "abcdef0123456789"), ("git_dirty", "1")]) == "main @ abcdef012345 (modified)"
 
 	## "2026-07-01T09:10:11.123Z" as "2026-07-01 09:10 UTC".
 	stamp : Str -> Str
