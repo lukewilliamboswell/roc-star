@@ -1165,7 +1165,61 @@ engine_merge! = |built, directory| {
 	if broken.status == Exited(0) {
 		return Err(StepFailed("a merge whose worker failed looked successful\n${tail(broken)}"))
 	}
+	if (Project.host_target!()? == X64Mingw) Ok({}) else engine_interrupt!(executable, folder)
+}
+
+## Ctrl-C reaches the engine and its worker at once. The engine must stop and
+## report a failure. It must not take the worker's end for a crash of the input:
+## a merge would leave that input out, and `-cleanse_crash` would write a result
+## that nothing checked.
+engine_interrupt! = |executable, folder| {
+	for name in ["first", "second"] {
+		Path.create_all!(Path.join(folder, name))?
+	}
+	Path.write_bytes!(Path.join(folder, "first/old"), "xx".to_utf8())?
+	Path.write_bytes!(Path.join(folder, "second/new"), "ROCx".to_utf8())?
+	Path.write_bytes!(Path.join(folder, "second/slow"), List.repeat('s', 6000))?
+	merged = interrupted!(executable, folder, ["raw", "first", "second", "-merge=1", "-merge_control_file=merged"], "merged", "STARTED 2 ")?
+	kept = Path.list!(Path.join(folder, "first"))?
+	if merged.status == Exited(0) or kept.len() != 1 {
+		return Err(StepFailed("an interrupted merge looked successful or changed its first folder\n${tail(merged)}"))
+	}
+	if Path.read_utf8!(Path.join(folder, "merged"))?.contains("STARTED 2 ") {
+		return Err(StepFailed("an interrupted merge recorded the input it was reading as one that crashes"))
+	}
+	# Every byte after the first four can be replaced, two workers at most for
+	# each, so the signal arrives long before the end.
+	Path.write_bytes!(Path.join(folder, "crashing"), "ROC!".to_utf8().concat(List.repeat('x', 4000)))?
+	cleansed = interrupted!(executable, folder, ["raw", "-cleanse_crash=1", "-exact_artifact_path=cleansed", "crashing"], "cleansed", "ROC! ")?
+	if cleansed.status == Exited(0) or Path.exists!(Path.join(folder, "cleansed"))? {
+		return Err(StepFailed("an interrupted -cleanse_crash looked successful or left a result\n${tail(cleansed)}"))
+	}
 	Ok({})
+}
+
+## Start the engine, and once `watched` contains `text` interrupt the process
+## group that holds it and its workers, as a terminal does.
+interrupted! = |executable, folder, args, watched, text| {
+	child = executable.cmd(args.map(OsStr.from_str)).cwd(folder).stdout(Capture).stderr(Capture).manage_tree(Bool.True).spawn!().map_err(|err| StepFailed("the engine did not start: ${Str.inspect(err)}"))?
+	path = Path.join(folder, watched)
+	started = Monotonic.now!()
+	var $reached = Bool.False
+	while !$reached {
+		$reached = Path.exists!(path)? and Str.from_utf8_lossy(Path.read_bytes!(path)?).contains(text)
+		if !$reached {
+			match child.poll!().map_err(|err| StepFailed("the engine was lost: ${Str.inspect(err)}"))? {
+				Finished(output) => return Err(StepFailed("the engine ended before it could be interrupted\n${tail(output)}"))
+				Running => {}
+			}
+			if started.elapsed!().is_gt(Duration.seconds(120)) {
+				child.kill!().map_err(|err| StepFailed("the engine could not be stopped: ${Str.inspect(err)}"))?
+				return Err(StepFailed("`${watched}` did not come to hold `${text}`"))
+			}
+			Sleep.millis!(20)?
+		}
+	}
+	Cmd.call!("kill", ["-INT", "--", OsStr.from_str("-${child.pid().to_str()}")])?
+	child.wait!().map_err(|err| StepFailed("the interrupted engine did not end: ${Str.inspect(err)}"))
 }
 
 ## Coverage feedback finds the planted bug from an empty corpus within a fixed
