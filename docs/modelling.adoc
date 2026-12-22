@@ -353,7 +353,9 @@ target to reach longer paths and full-width values:
 `Model.walk_target`:: Each byte of fuzzer input chooses among the events
 `enabled` returns for the current state, so every input forms a valid path and
 none are rejected. The event alphabet stays the one `enabled` lists, while path
-lengths grow far beyond what breadth-first search can exhaust.
+lengths grow far beyond what breadth-first search can exhaust. A byte can choose
+only the first 256 events of a state. If a state enables more, the result says
+so with the caveat `walk_events_beyond_byte`: use `apply_target` for that model.
 `Model.apply_target`:: A `decode` function turns raw fuzzer bytes directly into
 a `List(event)`, applied as given (like `Model.apply`). Because `enabled` is
 not enumerated, events can draw from full-width domains such as 64-bit keys.
