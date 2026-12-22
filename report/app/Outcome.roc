@@ -205,10 +205,19 @@ Outcome := [].{
 	open_run = "The run did not finish, or is still going."
 
 	## The recorded status. A check without a result in a run that is over was
-	## not run.
+	## not run, and nor was one that the reader interrupted: the view
+	## `v_not_run` has the same rule. Whatever else stopped a check from
+	## outside, it did not finish, so it cannot count as passed.
 	status_of : Decode.Slice, Decode.Row -> Str
 	status_of = |data, row| {
 		recorded = Decode.text(row, "status")
+		cause = Decode.text(row, "stopped_by")
+		if cause == "interrupted" {
+			return "not_run"
+		}
+		if !cause.is_empty() and ["verified", "improved", "passed_bounded"].contains(recorded) {
+			return "error"
+		}
 		if !["pending", "running"].contains(recorded) {
 			return recorded
 		}
@@ -245,10 +254,21 @@ Outcome := [].{
 			# These two extents have a sentence that already names the limit.
 			reason: if reason.is_empty() and passed and ["caveat", "degraded"].contains(trust) and !["ExamplesOnly", "NoneKept"].contains(extent) {
 				Outcome.leading_limit(data, row)
+			} else if reason.is_empty() and status == "error" {
+				Outcome.stop_cause(Decode.text(row, "stopped_by"))
 			} else {
 				reason
 			},
 		})
+	}
+
+	## What ended a check from outside, when nothing says more.
+	stop_cause : Str -> Str
+	stop_cause = |raw| match raw {
+		"deadline" => "it reached its time limit"
+		"signal" => "its process was ended from outside"
+		"host" => "roc-star could not run it or save its result"
+		_ => ""
 	}
 
 	extent_of : Decode.Slice, Decode.Row -> Str
@@ -1217,6 +1237,16 @@ expect Outcome.target([("assurance", [[("target_id", "4"), ("fuzz_attempted", "9
 expect {
 	row = [("target_id", "1"), ("kind", "model_explore"), ("status", "error"), ("summary_line", "Target exceeded its deadline")]
 	Outcome.unchecked([], row) == ["Whatever this check had left to do when it stopped."] and Outcome.target([], row).sentence == "This check did not finish: it reached its time limit."
+}
+
+## What stopped a check from outside is never a pass, whatever else was saved.
+expect {
+	read = |status, cause| Outcome.target([("run_meta", [[("status", "findings")]])], [("target_id", "1"), ("kind", "solve"), ("status", status), ("trust_level", "full"), ("stopped_by", cause)])
+	["verified", "improved", "passed_bounded", "error"].all(
+		|status| read(status, "interrupted").badge == "Not run" and ["deadline", "signal", "host", "brand_new"].all(|cause| read(status, cause).badge == "Did not finish"),
+	)
+		and read("error", "deadline").sentence == "This check did not finish: it reached its time limit."
+		and read("finding", "signal").badge == "Failed"
 }
 
 ## Every status a host records, for a check whose evidence is not complete.
