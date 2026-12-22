@@ -56,7 +56,7 @@ RunningMaximum := [].{
 
 	## Are the two ways of stating the rule the same rule, for every list of
 	## `count` items?
-	same_rule : U64, U64 -> Try([Proved, Refuted(List(Solve.Uint)), Crashes(List(Solve.Uint))], Solve.Problem)
+	same_rule : U64, U64 -> Try(Solve.Verdict(List(Solve.Uint)), Solve.Problem)
 	same_rule = |count, window| Solve.prove(free_variables(count), |list| in_order_claim(list, window).iff(pairwise_claim(list, window)))
 
 	## A list in order near the proposed numbers.
