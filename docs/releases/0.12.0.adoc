@@ -56,6 +56,10 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
 * `replay`, `show`, `minimize` and `retain` read an input straight from a
   recording, for example `TARGET replay results.sqlite --finding=1`. `replay`
   exits with `0` only when the failure is gone, so it also verifies a fix.
+* The command that verifies a fix runs under the limits that the recorded run
+  was judged by, such as `--max-growth` and `--memory-limit`.
+* Reports no longer offer a command that the target refuses, such as `run` for a
+  trace target, or `accept` for a target without examples.
 * `suite --memory-limit=MB` also holds profiles and benchmarks to the limit.
   A profile that is too large or passes a limit is left out, with the reason,
   and the times and counts of its benchmark stay.
