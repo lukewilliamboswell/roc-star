@@ -28,7 +28,7 @@ import src/SuiteServer
 import src/TargetSuites
 import src/WeaverCli
 
-Operation : [All, Build, Check, Fuzz, Seed, Serve, Test]
+Operation : [All, Bench, Build, Check, Fuzz, Seed, Serve, Test]
 
 RawCase : { expected_failure : Bool, name : Str, path : Str, seed_hex : Str, skip_fuzz : Bool, skip_seed : Bool }
 
@@ -83,6 +83,9 @@ main! = |raw_args| {
 				run_quiet!(settings.verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
 				return measure_twice_step!(binary, work)
 			}
+			if cli_options.operation == Bench {
+				return bench_seed_crash_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchSeedCrash.roc"), work)
+			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
 			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
 				fixture_root = match cli_options.platform_url {
@@ -100,6 +103,7 @@ main! = |raw_args| {
 					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
 					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
+					bench_seed_crash_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchSeedCrash.roc")?, work)?
 				}
 			}
 			Ok({})
@@ -112,7 +116,7 @@ cli_parser = Cli.assert_valid(
 		{
 			suite_root: Opt.single({ short: "", long: "suite-root", help: "Root containing examples and tests/targets.json. [default: .]", type: "path", parser: CliValues.path, default: Value(Path.utf8(".")) }),
 			max_total_time: Opt.u64({ short: "", long: "max-total-time", help: "Seconds allocated to each fuzz target. [default: 5]", default: Value(5) }),
-			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
+			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, bench, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
 			path_prefixes: Opt.str_list({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/; repeat for several. A prefix that no target has is an error." }),
@@ -140,6 +144,7 @@ operation_from_str = |value|
 		"fuzz" => Ok(Fuzz)
 		"seed" => Ok(Seed)
 		"serve" => Ok(Serve)
+		"bench" => Ok(Bench)
 		"test" => Ok(Test)
 		other => Err(UnknownOperation(other))
 	}
@@ -277,6 +282,7 @@ stages_for = |operation|
 		Build => [Build]
 		Seed => [Build, Seed, Measure, Quality]
 		Fuzz => [Build, Fuzz]
+		Bench => []
 		Serve => []
 		All => [Check, Test, Build, Seed, Measure, Quality, Fuzz]
 	}
@@ -610,6 +616,33 @@ bench_step! = |verbose, roc, fixture, work| {
 		return Err(StepFailed("a short bench sweep failed\n${tail(measured)}"))
 	}
 	Script.pass!("A standalone workload ran without arguments and measured a short sweep.")
+}
+
+## One seed of three crashes at every size. `bench`, its report for an agent,
+## bench.json and the suite all fail and name the seed and its message.
+bench_seed_crash_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "bench-seed-crash")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "workload")
+	run_quiet!(verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	program = Script.command(Path.to_os_str(binary))
+	short = ["--time=0.05", "--min-time=0.02", "--no-cpu"]
+	for { arguments, wanted } in [
+		{ arguments: ["bench"].concat(short), wanted: "1 of 3 instances failed: seed 2: in run: [roc crashed] seed two always crashes" },
+		{ arguments: ["bench", "--agent"].concat(short), wanted: "verdict: FAIL (exit 1)" },
+		{ arguments: ["suite", "--only=bench", "--db=crash.sqlite", "--agent"], wanted: "seed two always crashes" },
+	] {
+		output = program.output!(arguments, directory)?
+		if output.status != Exited(1) or !Str.from_utf8_lossy(output.stdout_bytes).contains(wanted) {
+			return Err(StepFailed("${Str.join_with(arguments.map(OsStr.display), " ")} did not fail for the crashed seed\n${tail(output)}"))
+		}
+	}
+	report : { workloads : List({ cases : List({ failed : Str }) }) }
+	report = Json.parse(Path.read_utf8!(Path.join(directory, ".roc-star/bench/bench.json"))?)?
+	if !report.workloads.all(|workload| workload.cases.all(|c| c.failed.contains("seed 2"))) {
+		return Err(StepFailed("bench.json does not name the crashed seed: ${Str.inspect(report)}"))
+	}
+	Script.pass!("A benchmark with one crashed seed failed everywhere it is reported.")
 }
 
 ## Verify --policy, ROC_STAR_POLICY, suite worker inheritance, raw passthrough, and invalid policy errors.
