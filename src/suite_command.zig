@@ -1378,11 +1378,80 @@ fn fuzzOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
     return .Error;
 }
 
-/// An input that a search found has not run without the mutant, and may be as
-/// slow there. The examples and the saved inputs have.
-fn exploredOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
-    const outcome = fuzzOutcome(stats, cap);
-    return if (outcome == .Killed and std.mem.eql(u8, cap.fuzz_finding_kind orelse "", "timeout")) .Inconclusive else outcome;
+/// What the property without a mutant does with the input that a mutant failed
+/// on. Only an input that passes there shows that the mutant was noticed.
+const Original = struct {
+    a: Allocator,
+    io: std.Io,
+    exe: []const u8,
+    selector: []const u8,
+    /// Where its files go, as a prefix.
+    scratch: []const u8,
+    started: u64,
+    timeout: ?u64,
+    /// The inputs that passed there before the first mutant ran.
+    passed: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    /// How it fails on an input that a mutant failed on, the first time.
+    failure: ?[]const u8 = null,
+
+    fn addPassed(self: *Original, directory: []const u8) !void {
+        for (try exampleFiles(self.a, self.io, directory)) |path| {
+            const raw = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(quality.max_input_len)) catch continue;
+            try self.passed.put(self.a, hash(raw), {});
+        }
+    }
+
+    /// Null when the mutant that failed is killed by one of `paths`, or why it
+    /// stays undecided.
+    fn objection(self: *Original, mutant: []const u8, slot: u64, outcome: MutationOutcome, cap: *const MutantCapture, paths: []const []const u8) !?[]const u8 {
+        var unknown: std.ArrayList([]const u8) = .empty;
+        for (paths) |path| {
+            const raw = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(quality.max_input_len)) catch return "The input that the mutant failed on was not kept, so it was not tried without the mutant";
+            if (!self.passed.contains(hash(raw))) try unknown.append(self.a, path);
+        }
+        if (paths.len == 0) return "The input that the mutant failed on was not kept, so it was not tried without the mutant";
+        if (unknown.items.len == 0) return null;
+        // It may be as slow without the mutant, and would take as long again.
+        if (ranOutOfTime(outcome, cap)) return "It ran out of time on an input that was not tried without the mutant";
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(self.a, &.{ self.exe, "__suite_worker", "replay" });
+        try argv.appendSlice(self.a, unknown.items);
+        try argv.appendSlice(self.a, &.{ self.selector, "--mutant=0", try std.fmt.allocPrint(self.a, "--report-dir={s}-{d}-original", .{ self.scratch, slot }) });
+        var without = MutantCapture{ .a = self.a };
+        const log = try std.fmt.allocPrintSentinel(self.a, "{s}-{d}-original.log", .{ self.scratch, slot }, 0);
+        const stats = try spawnStreamWorker(self.a, self.io, argv.items, log, self.started, self.timeout, true, &without, MutantCapture.onFrame);
+        const said = stats.stopped orelse stats.diagnostic orelse without.fuzz_error_message orelse without.fuzz_finding_kind orelse without.last_error_note;
+        switch (fuzzOutcome(stats, &without)) {
+            .Survived => {
+                for (unknown.items) |path| if (std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(quality.max_input_len))) |raw| try self.passed.put(self.a, hash(raw), {}) else |_| {};
+                return null;
+            },
+            .Killed, .KilledByCrash => {
+                const how = std.mem.trimEnd(u8, said orelse "", "\r\n");
+                if (self.failure == null) self.failure = try std.fmt.allocPrint(self.a, "The original fails on an input that `{s}` failed on{s}{s}", .{ mutant, if (how.len == 0) "" else ": ", how });
+                return try std.fmt.allocPrint(self.a, "The original fails on this input too{s}{s}", .{ if (how.len == 0) "" else ": ", how });
+            },
+            else => |other| return try std.fmt.allocPrint(self.a, "The original did not pass on this input: {s}", .{said orelse @tagName(other)}),
+        }
+    }
+};
+
+fn ranOutOfTime(outcome: MutationOutcome, cap: *const MutantCapture) bool {
+    return outcome == .Killed and std.mem.eql(u8, cap.fuzz_finding_kind orelse "", "timeout");
+}
+
+/// The examples that a worker wrote to its report directory, those before the
+/// one it ended on and that one.
+fn exampleFiles(a: Allocator, io: std.Io, directory: []const u8) ![]const []const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    var dir = std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true }) catch return paths.items;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, "example-") or !std.mem.endsWith(u8, entry.name, ".bin")) continue;
+        try paths.append(a, try std.fs.path.join(a, &.{ directory, entry.name }));
+    }
+    return paths.items;
 }
 
 /// The worker holds itself to its processor time (`--time-limit`). The suite
@@ -1666,6 +1735,8 @@ fn runFuzzMutants(
     }
 
     const seeds = try collectMutantSeeds(a, io, scratch, base_dir, paired_name);
+    var original: Original = .{ .a = a, .io = io, .exe = exe, .selector = selector, .scratch = try std.fmt.allocPrint(a, "{s}/mutant-{d}", .{ scratch, member.id }), .started = started, .timeout = options.timeout };
+    try original.addPassed(base_dir);
     var rows: std.ArrayList(MutantRow) = .empty;
     var killed: u64 = 0;
     var survived: u64 = 0;
@@ -1725,6 +1796,14 @@ fn runFuzzMutants(
                 row.witness_bytes = cap.witnesses.get(sha);
                 row.witness_text = cap.shown_texts.get(sha);
             }
+            if (try original.objection(mname, slot, check_outcome, &cap, try exampleFiles(a, io, check_dir))) |why| {
+                row.outcome = @tagName(MutationOutcome.Inconclusive);
+                row.error_message = why;
+                inconclusive += 1;
+                row.duration_ms = elapsed(mstart);
+                try rows.append(a, row);
+                continue :mutants;
+            }
             if (crash_kill) crashed += 1;
             killed += 1;
         }
@@ -1779,6 +1858,14 @@ fn runFuzzMutants(
                             row.witness_sha256 = try std.fmt.allocPrint(a, "{s}", .{&std.fmt.bytesToHex(&hash(raw), .lower)});
                         } else |_| {}
                     }
+                    if (try original.objection(mname, slot, r_outcome, &r_cap, &.{seed_path})) |why| {
+                        row.outcome = @tagName(MutationOutcome.Inconclusive);
+                        row.error_message = why;
+                        inconclusive += 1;
+                        row.duration_ms = elapsed(mstart);
+                        try rows.append(a, row);
+                        continue :mutants;
+                    }
                     if (crash_kill) crashed += 1;
                     killed += 1;
                     break;
@@ -1814,7 +1901,7 @@ fn runFuzzMutants(
                 };
                 const e_stats = try spawnStreamWorker(a, io, &e_argv, e_log, started, options.timeout, true, &e_cap, MutantCapture.onFrame);
                 row.steps_checked = e_cap.fuzz_attempted;
-                const e_outcome = exploredOutcome(e_stats, &e_cap);
+                const e_outcome = fuzzOutcome(e_stats, &e_cap);
                 if (e_outcome != .Survived and e_outcome != .KilledByCrash and e_outcome != .Killed) {
                     row.outcome = @tagName(e_outcome);
                     row.error_message = e_stats.stopped orelse e_stats.diagnostic orelse e_cap.fuzz_error_message orelse e_cap.last_error_note orelse @tagName(e_outcome);
@@ -1833,6 +1920,19 @@ fn runFuzzMutants(
                         row.witness_sha256 = sha;
                         row.witness_bytes = e_cap.witnesses.get(sha);
                         row.witness_text = e_cap.shown_texts.get(sha);
+                    }
+                    const found: []const []const u8 = if (row.witness_bytes) |raw| found: {
+                        const path = try std.fmt.allocPrint(a, "{s}/mutant-{d}-{d}-found.bin", .{ scratch, member.id, slot });
+                        try quality.atomicWrite(a, path, raw);
+                        break :found &.{path};
+                    } else &.{};
+                    if (try original.objection(mname, slot, e_outcome, &e_cap, found)) |why| {
+                        row.outcome = @tagName(MutationOutcome.Inconclusive);
+                        row.error_message = why;
+                        inconclusive += 1;
+                        row.duration_ms = elapsed(mstart);
+                        try rows.append(a, row);
+                        continue :mutants;
                     }
                     if (crash_kill) crashed += 1;
                     killed += 1;
@@ -1914,6 +2014,10 @@ fn runFuzzMutants(
         const msg = "Mutant target declared zero mutants.";
         try state.record(database, member.id, .worker_note, try std.json.Stringify.valueAlloc(a, .{ .severity = "caveat", .code = "empty_mutant_inventory", .trust_level = "caveat", .message = msg }, .{}));
         return .{ .status = .inconclusive, .summary = msg };
+    }
+    if (original.failure) |message| {
+        try state.record(database, member.id, .worker_note, try std.json.Stringify.valueAlloc(a, .{ .severity = "error", .code = reasons.original_fails, .trust_level = "full", .message = message }, .{}));
+        return .{ .status = .finding, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed (the original fails too)", .{ killed, mutant_count }) };
     }
     if (errored > 0) {
         return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({s})", .{ killed, mutant_count, try missing(a, rows.items, errored) }), .stopped_by = mutantStop(rows.items, errored) };
@@ -2036,7 +2140,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
         };
         // An inconclusive trace target says why in its report, whose line
         // is the member's summary already.
-        const summary = if (member.recorded and verdict == 1) null else stats.diagnostic;
+        const summary = if (member.recorded and verdict == 1) null else if (member.kind == .profile and verdict == 6) profile.no_input else stats.diagnostic;
         return .{ .status = switch (verdict) {
             0 => .verified,
             1 => .inconclusive,
@@ -4836,9 +4940,9 @@ test "mutant classifier requires coherent telemetry and prioritizes infrastructu
     cap.fuzz_finding_kind = "timeout";
     try std.testing.expectEqual(MutationOutcome.Killed, fuzzOutcome(finding, &cap));
     // A search may have found an input that is slow without the mutant too.
-    try std.testing.expectEqual(MutationOutcome.Inconclusive, exploredOutcome(finding, &cap));
+    try std.testing.expect(ranOutOfTime(fuzzOutcome(finding, &cap), &cap));
     cap.fuzz_finding_kind = "assertion";
-    try std.testing.expectEqual(MutationOutcome.Killed, exploredOutcome(finding, &cap));
+    try std.testing.expect(!ranOutOfTime(fuzzOutcome(finding, &cap), &cap));
     // The clock of the suite is no evidence, nor is a check without an example.
     try std.testing.expectEqual(MutationOutcome.TimedOut, fuzzOutcome(.{ .status_bits = exit1, .timed_out = true }, &cap));
     const silent = MutantCapture{ .a = std.testing.allocator };

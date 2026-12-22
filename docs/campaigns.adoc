@@ -403,7 +403,7 @@ for the report format, and
 xref:observations.adoc#allocation-ratchets[Hold allocations under a baseline]
 for `--baseline`, `--profile`, and `--allow-increase`.
 
-`minimize` looks for the smallest input that fails for the same reason as the
+`minimize` looks for a smaller input that fails for the same reason as the
 one you give it. Two failures have the same reason when they are of the same
 kind and break the same thing: the same metric over its budget, the same trace
 rule, or the same check of a helper such as `Model.walk_target` or
@@ -415,10 +415,20 @@ different words looks like two. When a smaller input fails for what looks like
 another reason, `minimize` prints both messages and keeps that input beside the
 result as `OUTPUT.other`.
 
+It removes blocks of bytes, lowers a length together with the data it counts,
+removes two blocks at once, and removes up to four bytes while another byte takes
+any value. When it has tried every such change of the input it holds, and some
+random ones, it stops and says `no smaller input in a complete pass`. For an input
+of more than twelve bytes it tries only a part of these changes and says so. An
+input that needs another kind of change can still have a smaller form. When
+`--time` or `--runs` ends the search first, or an input got no verdict,
+`minimize` says that instead, and a longer search may find more. `Ctrl-C` ends it
+with exit status `130` and keeps what it found.
+
 `minimize` and `reduce-corpus` accept `--time`, `--runs`, `--timeout`, and
 `--report-dir`. They default to a 60-second budget and require a positive
 `--time`; unbounded exploration remains available with `run --time=0` or
-`explore --time=0`. A successful `minimize` writes the best witness found,
+`explore --time=0`. A successful `minimize` writes the shortest failing input it found,
 including the unchanged original if no smaller input reproduces it; a failed
 minimization preserves any existing output file. `reduce-corpus` requires an
 absent or empty output directory that does not overlap the input directory.

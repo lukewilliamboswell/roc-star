@@ -1072,7 +1072,7 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
     const measured = runInput(input);
     const status = measured.status;
     if (quality.workerLeakDetection() and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
-        reportLeak(physical_live_allocs -| live_before);
+        reportLeak(physical_live_allocs -| live_before, physical_live_bytes -| bytes_before);
     }
     if (status == 0) perf.enforce(input, measured.costs);
     quality.healthFinishStatus(status);
@@ -1929,7 +1929,9 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
         var index: usize = 2;
         while (index < original_count) : (index += 1) {
             const arg = std.mem.span(original[index]);
-            if (std.mem.startsWith(u8, arg, "-rss_limit_mb=")) {
+            if (std.mem.startsWith(u8, arg, quality.minimize.argument)) {
+                quality.minimize.assign(arg[quality.minimize.argument.len..]) catch selectionError("cannot open the shared state of a search");
+            } else if (std.mem.startsWith(u8, arg, "-rss_limit_mb=")) {
                 if (inherited_memory == null) memory = original[index] + 14;
             } else if (inherited == null and std.mem.startsWith(u8, arg, "-timeout=")) {
                 pushTimeLimit(&count, arg[9..]);
@@ -2240,8 +2242,17 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     if (coverage.probe.observe()) |read| quality.healthCoverage(coverage.built(), read);
     initHost();
     const input: []const u8 = if (size == 0) &.{} else data.?[0..size];
-    current_input_ptr = data;
-    current_input_len = size;
+    if (quality.minimize.work(input, &judgeCandidate)) return 0;
+    return testInput(input);
+}
+
+fn judgeCandidate(input: []const u8) void {
+    _ = testInput(input);
+}
+
+fn testInput(input: []const u8) c_int {
+    current_input_ptr = input.ptr;
+    current_input_len = input.len;
     // A completed iteration must free everything it allocated, including the
     // input list built below. Sampling the balance here rather than inside the
     // target keeps this honest for every target, pure ones included, without
@@ -2255,7 +2266,7 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     const measured = runInput(input);
     const status = measured.status;
     if (leak_detection_enabled and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
-        reportLeak(physical_live_allocs -| live_before);
+        reportLeak(physical_live_allocs -| live_before, physical_live_bytes -| bytes_before);
     }
     quality.healthFinishStatus(status);
     if (!engine.complete() or (status == 0 and engine.region_count == 0)) {
@@ -2283,14 +2294,19 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     return if (status == 0) 0 else -1;
 }
 
-fn reportLeak(leaked: u64) void {
-    var buffer: [128]u8 = undefined;
-    const message = std.fmt.bufPrint(
-        &buffer,
-        "[roc-star leak] {d} allocation(s) from this input were never freed\n",
-        .{leaked},
-    ) catch "[roc-star leak] allocations from this input were never freed\n";
-    writeErr(message);
+/// An input can leave as many allocations as before, and larger ones.
+fn leakMessage(buffer: *[160]u8, allocations: u64, bytes: u64) []const u8 {
+    return (if (allocations == 0)
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} more byte(s) stayed allocated after this input, in as many allocations as before it\n", .{bytes})
+    else if (bytes == 0)
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} allocation(s) from this input were never freed\n", .{allocations})
+    else
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} allocation(s) with {d} byte(s) from this input were never freed\n", .{ allocations, bytes })) catch unreachable;
+}
+
+fn reportLeak(allocations: u64, bytes: u64) void {
+    var buffer: [160]u8 = undefined;
+    writeErr(leakMessage(&buffer, allocations, bytes));
     finishRocFailure();
 }
 
