@@ -93,6 +93,10 @@ config = [
 	# Run commands on small programs with a known answer, and check what each
 	# promise in tests/behaviours.json says a user sees.
 	Task("test-behaviours", [Use("dev"), Run(["roc-stable", "scripts/test_behaviours.roc"])]),
+	# Run one command of each shape that a recording offers, in each shell.
+	Task("test-commands", [Use("dev"), Run(["roc-stable", "scripts/test_commands.roc"])]),
+	# Models and recordings that test nothing must say so.
+	Task("test-models", [Use("dev"), Run(["roc-stable", "scripts/test_models.roc"])]),
 	Task("run-target", [Use("dev"), Run(["roc-stable", "scripts/run_target.roc"])]),
 	# The steps of a release, which .github/workflows/release.yml runs in order.
 	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build_bundle.roc"])]),
