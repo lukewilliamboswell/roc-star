@@ -187,6 +187,7 @@ Fmt := [].{
 	metric_label : Str -> Str
 	metric_label = |key| match key {
 		"ns" | "ns_median" => "Wall time"
+		"cpu_ns" => "CPU time"
 		"instructions" | "insns_median" => "Instructions"
 		"instructions-per-byte" | "instructions_per_byte" => "Instructions per byte"
 		"cycles" => "CPU cycles"

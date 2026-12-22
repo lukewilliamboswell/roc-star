@@ -628,6 +628,24 @@ BenchPlots := [].{
 		}
 	}
 
+	## The cases that have a profile of this series. Recording the stacks can
+	## reach a limit, and then a case has its costs and no profile. A function
+	## without a share there was not measured; it did not cost nothing.
+	profiled : Decode.Slice, Str -> Set(Str)
+	profiled = |data, series| Set.from_list(Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series).map(|r| Decode.text(r, "case_id")))
+
+	## The labels of the cases that ran and lack that profile, when others
+	## have one.
+	unprofiled : Decode.Slice, Str -> List(Str)
+	unprofiled = |data, series| {
+		seen = BenchPlots.profiled(data, series)
+		if seen.is_empty() {
+			[]
+		} else {
+			Decode.rows(data, "cases").keep_if(|r| !BenchPlots.is_repeat(r) and Decode.text(r, "failed_reason").is_empty() and !seen.contains(Decode.text(r, "case_id"))).map(|r| Decode.text(r, "label"))
+		}
+	}
+
 	function_rows : Decode.Slice, Str -> List(Decode.Row)
 	function_rows = |data, series| {
 		known = Decode.rows(data, "functions").keep_if(|r| Decode.text(r, "series") == series)
@@ -642,7 +660,13 @@ BenchPlots := [].{
 				best
 			},
 		)
-		big_id = Decode.text(biggest, "case_id")
+		has_profile = BenchPlots.profiled(data, series)
+		complete = has_profile.is_empty() or has_profile.contains(Decode.text(biggest, "case_id"))
+		big_id = if complete {
+			Decode.text(biggest, "case_id")
+		} else {
+			""
+		}
 		measured = Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series)
 		shares = Dict.from_list(measured.keep_if(|r| Decode.text(r, "case_id") == big_id).map(|r| (Decode.text(r, "frame_id"), Decode.text(r, "share"))))
 		measured_ids = Set.from_list(measured.map(|r| Decode.text(r, "frame_id")))
@@ -651,8 +675,31 @@ BenchPlots := [].{
 				id = Decode.text(r, "frame_id")
 				measured_ids.contains(id) and !estimates.contains(id)
 			},
-		).map(|r| r.append(("share_largest", shares.get(Decode.text(r, "frame_id")) ?? "0")).append(("series", series)))
-		known.concat(other).sort_with(|a, b| number_order(Decode.number(b, "share_largest") ?? 0, Decode.number(a, "share_largest") ?? 0))
+		).map(
+			|r| r.append((
+				"share_largest",
+				shares.get(Decode.text(r, "frame_id")) ?? if complete {
+					"0"
+				} else {
+					""
+				},
+			)).append(("series", series)),
+		)
+		# Without a profile of the largest case nobody knows a share there.
+		stated = if complete {
+			known
+		} else {
+			known.map(
+				|r| r.map(
+					|(key, value)| if key == "share_largest" {
+						(key, "")
+					} else {
+						(key, value)
+					},
+				),
+			)
+		}
+		stated.concat(other).sort_with(|a, b| number_order(Decode.number(b, "share_largest") ?? 0, Decode.number(a, "share_largest") ?? 0))
 	}
 
 	## Each function's inclusive share at every size. One size alone is drawn
@@ -661,7 +708,8 @@ BenchPlots := [].{
 	contribution = |data, series, active, focus, allowed| {
 		every = BenchPlots.function_rows(data, series)
 		fns = every.take_first(6)
-		cases = Decode.rows(data, "cases").keep_if(|r| !BenchPlots.is_repeat(r) and (allowed.is_empty() or allowed.contains(Decode.text(r, "case_id")))).sort_with(|a, b| number_order(case_size(a), case_size(b)))
+		has_profile = BenchPlots.profiled(data, series)
+		cases = Decode.rows(data, "cases").keep_if(|r| !BenchPlots.is_repeat(r) and has_profile.contains(Decode.text(r, "case_id")) and (allowed.is_empty() or allowed.contains(Decode.text(r, "case_id")))).sort_with(|a, b| number_order(case_size(a), case_size(b)))
 		by_trace = Dict.from_list(Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series).map(|r| ((Decode.text(r, "case_id"), Decode.text(r, "frame_id")), Decode.number(r, "share") ?? 0)))
 		if fns.is_empty() or cases.is_empty() or by_trace.len() == 0 {
 			return ChartFrame.none("No function shares by case were recorded for this series.")
@@ -811,6 +859,20 @@ expect {
 			},
 		),
 	)
+}
+
+## A case without a profile is left out of the shares, never drawn as zero.
+expect {
+	data = [
+		("cases", [sized("1", "10", "0", "1"), sized("2", "20", "0", "1"), sized("3", "40", "0", "1")]),
+		("frames", [[("frame_id", "7"), ("name", "work")]]),
+		("functions", [[("frame_id", "7"), ("name", "work"), ("series", "cpu"), ("share_largest", "0")]]),
+		("function_cases", [[("case_id", "1"), ("frame_id", "7"), ("series", "cpu"), ("share", "0.5")], [("case_id", "2"), ("frame_id", "7"), ("series", "cpu"), ("share", "0.6")]]),
+	]
+	frame = BenchPlots.contribution(data, "cpu", "", "", [])
+	BenchPlots.unprofiled(data, "cpu") == ["size 40"]
+		and frame.hits.len() == 2 and !frame.hits.any(|h| h.y == 0)
+		and BenchPlots.function_rows(data, "cpu").map(|r| Decode.text(r, "share_largest")) == [""]
 }
 
 ## The scale of a named shape does not go with the exponent of the free fit.

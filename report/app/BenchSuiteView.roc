@@ -455,6 +455,8 @@ BenchSuiteView := [].{
 		"Hardware counter"
 	} else if metric == "ipc" or metric == "effective_ghz" {
 		"Hardware counter + wall clock"
+	} else if metric == "cpu_ns" {
+		"CPU time of the thread (sensitive to caches and clock speed)"
 	} else if metric == "ns" {
 		"Wall clock (load-sensitive)"
 	} else {
@@ -506,14 +508,14 @@ BenchSuiteView := [].{
 				[
 					(
 						if Decode.text(run, "instrumented") == "1" {
-							"Fuzz instrumentation changes instruction counts and wall time. Allocation counters still report directly observed events."
+							"Fuzz instrumentation changes instruction counts and times. Allocation counters still report directly observed events."
 						} else {
 							""
 						}
 					),
 					(
 						if Decode.text(run, "counter_backend") == "none" {
-							"Hardware counters unavailable. Wall time and exact allocation metrics remain available."
+							"Hardware counters unavailable. Times and exact allocation metrics remain available."
 						} else {
 							""
 						}
@@ -963,6 +965,7 @@ BenchSuiteView := [].{
 							_ => []
 						},
 					),
+					BenchSuiteView.missing_profile(data, series_key),
 					Html.p("A function's share includes everything it called, so the lines add up to more than 100%. The table says how each function's own share of the cost grows with the size.", "muted"),
 					SliceUi.pick_with(choices, "frame_id", "choice", "Function", current, focus),
 					ReportTable.named(
@@ -978,6 +981,17 @@ BenchSuiteView := [].{
 					),
 				],
 			),
+		)
+	}
+
+	## Names the cases without a profile. The limits say why.
+	missing_profile : Signal(ctx, Decode.Slice), Signal(ctx, Str) -> Elem(ctx)
+	missing_profile = |data, series_key| {
+		names = data.map2(series_key, BenchPlots.unprofiled)
+		Engine.when(
+			names.map(|ns| !ns.is_empty()),
+			|| Html.p_s(names.map(|ns| "There is no profile at ${Str.join_with(ns, ", ")}, so no share is known there."), [Engine.test_id("missing-profile")]),
+			|| Engine.text(""),
 		)
 	}
 
@@ -1012,6 +1026,11 @@ BenchSuiteView := [].{
 			[
 				BenchSuiteView.allocation_bars("Allocation traffic and working set", metrics),
 				Html.p_s(metrics.map(BenchSuiteView.churn), [Engine.class("muted")]),
+				Engine.when(
+					sites.map2(metrics, |found, costs| found.is_empty() and (BenchSuiteView.median_of(costs, "allocs") ?? 0) > 0),
+					|| Html.p("This case allocated, but no allocation profile of it was recorded. Where it allocated is not known.", ""),
+					|| Engine.text(""),
+				),
 				SliceUi.pick_with(choices, "frame_id", "choice", "Allocation site", current, focus),
 				ReportTable.named(
 					Titled("Allocation sites for selected case"),
