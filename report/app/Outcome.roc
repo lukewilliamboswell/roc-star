@@ -216,6 +216,10 @@ Outcome := [].{
 	## A trace target is recorded as a fuzz target with a note.
 	kind_of : Decode.Slice, Decode.Row -> Str
 	kind_of = |data, row| {
+		known = Decode.text(row, "reading_kind")
+		if !known.is_empty() {
+			return known
+		}
 		id = Decode.text(row, "target_id")
 		is_trace = Decode.rows(data, "notes").any(|n| Decode.text(n, "code") == "trace_target" and (Decode.text(n, "target_id") == id or Decode.text(n, "target_id").is_empty()))
 		if is_trace and Decode.text(row, "kind") == "fuzz" {
@@ -270,9 +274,47 @@ Outcome := [].{
 		}
 	}
 
+	## The answer for the whole run, with the reading of each target in its row.
+	## `target` and `kind_of` find it there and do not work it out again.
+	prepared : Decode.Slice -> Decode.Slice
+	prepared = |data| data.map(
+		|(key, rows)| if key != "targets" {
+			(key, rows)
+		} else {
+			(
+				key,
+				rows.map(
+					|row| {
+						r = Outcome.read(data, row)
+						is = Outcome.groups_known.find_first(|(_, group)| group == r.is).map_ok(|(name, _)| name) ?? ""
+						[
+							("reading_kind", Outcome.kind_of(data, row)),
+							("reading_is", is),
+							("reading_tone", Outcome.tone_class(r.tone)),
+							("reading_badge", r.badge),
+							("reading_sentence", r.sentence),
+						].concat(row)
+					},
+				),
+			)
+		},
+	)
+
+	groups_known : List((Str, Outcome.Group))
+	groups_known = [("failed", Failed), ("inconclusive", Inconclusive), ("stopped", Stopped), ("partial", Partial), ("running", Running), ("pending", Pending), ("no_result", NoResult), ("not_run", NotRun), ("no_recording", NoRecording), ("nil", Nil), ("limited", Limited), ("passed", Passed), ("measured", Measured), ("unrecorded", Unrecorded)]
+
 	## The reading for one row of `targets`, on the overview or its own page.
 	target : Decode.Slice, Decode.Row -> Outcome.Reading
-	target = |data, row| {
+	target = |data, row| match Outcome.groups_known.find_first(|(name, _)| name == Decode.text(row, "reading_is")) {
+		Ok((_, is)) => {
+			tone = [Good, Caution, Bad].find_first(|t| Outcome.tone_class(t) == Decode.text(row, "reading_tone")) ?? Neutral
+			{ is, badge: Decode.text(row, "reading_badge"), tone, sentence: Decode.text(row, "reading_sentence") }
+		}
+		Err(_) => Outcome.read(data, row)
+	}
+
+	read : Decode.Slice, Decode.Row -> Outcome.Reading
+	read = |data, row| {
 		status = Outcome.status_of(data, row)
 		recorded = Decode.text(row, "trust_level")
 		passed = ["verified", "improved"].contains(status)
@@ -1511,6 +1553,20 @@ expect {
 			"Goal `nine` was not reached, and the search did not cover every state.",
 		]
 }
+
+## A row that carries its reading says the same as one that does not.
+expect ["verified", "finding", "error", "inconclusive", "pending", "running", "nothing_to_check", "passed_bounded", "from_the_future"].all(
+	|status| ["solve", "model_explore", "fuzz", "profile"].all(
+		|kind| ["full", "caveat", "degraded", ""].all(
+			|trust| {
+				row = [("target_id", "1"), ("kind", kind), ("status", status), ("trust_level", trust)]
+				data = [("run_meta", [[("status", "ok")]]), ("targets", [row]), ("notes", [[("code", "trace_target"), ("target_id", "1")]])]
+				held = Decode.first(Outcome.prepared(data), "targets")
+				Outcome.target([], held) == Outcome.target(data, row) and Outcome.kind_of([], held) == Outcome.kind_of(data, row)
+			},
+		),
+	),
+)
 
 ## A profile says what it measured, not that it did.
 expect {
