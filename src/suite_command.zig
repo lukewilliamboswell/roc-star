@@ -15,6 +15,7 @@ const agent = @import("perf/agent.zig");
 const growth_limit = @import("perf/growth_limit.zig");
 const commands = @import("commands.zig");
 const recorded_commands = @import("recorded_commands.zig");
+const suite_compare = @import("suite_compare.zig");
 const verdicts = @import("verdict.zig");
 const reasons = @import("suite_reasons.zig");
 const exit_cause = @import("exit_cause.zig");
@@ -79,6 +80,8 @@ pub const Host = struct {
     mutant_name: ?*const fn (Allocator, u64, u64) []const u8 = null,
     mutant_seconds: ?*const fn (u64) u64 = null,
     paired_target: ?*const fn (Allocator, u64) []const u8 = null,
+    /// The budgets that a property declares, as the options that set them.
+    budgets: ?*const fn (Allocator, u64) []const []const u8 = null,
 };
 
 const Probe = struct { seq: i64, sizes: ?[]const u8 = null, witnesses: []const i64 = &.{} };
@@ -429,6 +432,9 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         if (writer_lock != null) @as(?i64, 1) else null,
     });
     try environment.save(a, io, database);
+    const declared = try a.alloc([2][]const u8, names.len);
+    for (declared, names, kinds) |*pair, name, kind| pair.* = .{ name, @tagName(kind) };
+    try database.run("UPDATE run_meta SET declared_targets_json=?1 WHERE id=1", .{try std.json.Stringify.valueAlloc(a, declared, .{})});
     if (!counters.available) {
         try database.run("INSERT INTO notes(severity,code,message) VALUES ('caveat','no_pmu','Hardware counters were unavailable. Timing uses the monotonic wall clock.')", .{});
     } else if (mac_counter) {
@@ -436,7 +442,8 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     }
     try database.exec("BEGIN");
     for (members.items) |member| {
-        try database.run("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (?1,?1,?2,?3,'pending')", .{ member.id, member.name, @tagName(member.kind) });
+        const budgets = if (member.kind != .fuzz) null else if (host.budgets) |read| try std.json.Stringify.valueAlloc(a, read(a, member.host_index), .{}) else null;
+        try database.run("INSERT INTO targets(target_id,seq_order,name,kind,status,budgets_json) VALUES (?1,?1,?2,?3,'pending',?4)", .{ member.id, member.name, @tagName(member.kind), budgets });
     }
     try database.exec("COMMIT");
 
@@ -637,7 +644,7 @@ fn recordedText(a: Allocator, database: db.Database, sql: [:0]const u8) !?[]cons
 
 /// Why a recorded target failed, in the words of its recording; null when it
 /// passed. A recording of an earlier release gets the words of this one.
-fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
+pub fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
     if (try recorded_commands.hasColumn(database, "targets", "failure_reason")) {
         const known = try database.prepare("SELECT failure_reason FROM targets WHERE target_id=?1");
         defer known.finalize();
@@ -2350,6 +2357,9 @@ const SavedReportCliOptions = struct {
     path: ?[:0]const u8 = null,
     format: ReportFormat = .md,
     target: ?[]const u8 = null,
+    against: ?[]const u8 = null,
+    fail_on: bool = false,
+    fail_on_loss: bool = false,
     help: bool = false,
 };
 
@@ -2372,6 +2382,13 @@ fn parseReport(argc: usize, argv: [*][*:0]u8) !SavedReportCliOptions {
         } else if (optionValue(arg, "--db=")) |value| {
             if (value.len == 0 or result.path != null) return error.EmptyDatabasePath;
             result.path = value;
+        } else if (optionValue(arg, "--against=")) |value| {
+            if (value.len == 0 or result.against != null) return error.EmptyDatabasePath;
+            result.against = value;
+        } else if (optionValue(arg, "--fail-on=")) |value| {
+            result.fail_on_loss = std.mem.eql(u8, value, "loss");
+            if (!result.fail_on_loss and !std.mem.eql(u8, value, "none")) return error.InvalidFailOn;
+            result.fail_on = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownReportOption;
         } else {
@@ -2380,6 +2397,7 @@ fn parseReport(argc: usize, argv: [*][*:0]u8) !SavedReportCliOptions {
         }
     }
     if (!result.help and result.path == null) return error.ExpectedDatabasePath;
+    if (result.fail_on and result.against == null) return error.FailOnWithoutAgainst;
     return result;
 }
 
@@ -2389,11 +2407,17 @@ pub fn reportSaved(argc: usize, argv: [*][*:0]u8) noreturn {
     if (opts.help) {
         profile.print(
             \\TARGET report RESULTS.sqlite [--agent] [--format=json|md] [--target=NAME]
+            \\TARGET report NEW.sqlite --against=OLD.sqlite [--fail-on=none|loss] [--format=json|md] [--target=NAME]
             \\
             \\Render a saved suite SQLite database (roc-star-db/1 or roc-star-db/2) for an agent or script.
             \\--agent outputs compact Markdown (default; also ROC_STAR_AGENT=1).
             \\--format=json emits structured JSON instead of Markdown.
             \\--target=NAME narrows the report to one suite target.
+            \\
+            \\--against=OLD lists what NEW no longer checks, or checks less, than the
+            \\earlier recording OLD, and what it checks in addition.
+            \\--fail-on=loss exits 1 if NEW checks less, or did not check a target that
+            \\OLD checked. By default (none) the comparison only informs, and exits 0.
             \\
         , .{});
         std.c._exit(0);
@@ -2403,6 +2427,21 @@ pub fn reportSaved(argc: usize, argv: [*][*:0]u8) noreturn {
     const a = arena_state.allocator();
     var ro = db.Database.openReadOnly(opts.path.?) catch |err| failCmd("report", exe, err);
     defer ro.close();
+    if (opts.against) |path| {
+        const earlier = a.dupeSentinel(u8, path, 0) catch |err| failCmd("report", exe, err);
+        var old = db.Database.openReadOnly(earlier) catch |err| {
+            writeAllFd(2, "roc-star report: cannot open the recording that --against names\n");
+            failCmd("report", exe, err);
+        };
+        defer old.close();
+        const result = suite_compare.compare(a, ro, opts.path.?, old, path, exe, .{
+            .json = opts.format == .json,
+            .target = opts.target,
+            .fail_on_loss = opts.fail_on_loss,
+        }) catch |err| failCmd("report", exe, err);
+        writeAllFd(1, result.text);
+        std.c._exit(result.exit);
+    }
     const text = renderSuiteReport(a, ro, opts.path.?, exe, .{
         .command = "report",
         .format = opts.format,
@@ -2437,7 +2476,7 @@ const SchemaCaps = struct {
     solve_has_diagnostic: bool = false,
 };
 
-fn detectSchema(database: db.Database) !SchemaCaps {
+pub fn detectSchema(database: db.Database) !SchemaCaps {
     var caps: SchemaCaps = .{ .targets_have_stopped_by = try recorded_commands.hasColumn(database, "targets", "stopped_by") };
     {
         const stmt = try database.prepare(
@@ -2499,7 +2538,7 @@ fn colStr(a: Allocator, stmt: db.Statement, idx: usize) !?[]const u8 {
     };
 }
 
-fn colStrAny(a: Allocator, stmt: db.Statement, idx: usize) !?[]const u8 {
+pub fn colStrAny(a: Allocator, stmt: db.Statement, idx: usize) !?[]const u8 {
     return switch (stmt.column(idx)) {
         .text => |s| try a.dupe(u8, s),
         .integer => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
@@ -3355,7 +3394,7 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
 
 /// What ended a target from outside. A recording of 0.11 or earlier says it
 /// only in the words of its summary.
-fn stoppedBy(a: Allocator, database: db.Database, caps: SchemaCaps, target_id: i64, status: []const u8, summary: ?[]const u8) !?[]const u8 {
+pub fn stoppedBy(a: Allocator, database: db.Database, caps: SchemaCaps, target_id: i64, status: []const u8, summary: ?[]const u8) !?[]const u8 {
     if (caps.targets_have_stopped_by) {
         const query = try database.prepare("SELECT stopped_by FROM targets WHERE target_id=?1");
         defer query.finalize();
