@@ -5,6 +5,7 @@ import CheckPage
 import Decode
 import Draw
 import DrawModel
+import DrawStateGraph
 import Fmt
 import Outcome
 import ReportTable
@@ -423,13 +424,7 @@ ModelView := [].{
 		picked = names.map2(event.signal(), |ns, name| if ns.contains(name) { name } else { "" })
 		Html.div("suite-lenses", [
 			Engine.when(edges.map(|rs| !rs.is_empty()), || Html.div("suite-lenses", [
-				Chart.view("model-graph", "How events move between states", edges.map(ModelView.graph), |_| []),
-				Html.div("suite-plot-legend", [
-					Html.p("Start", "plot-key typical"),
-					Html.p("No further events", "plot-key accepted"),
-					Html.p("Cannot get out", "plot-key budget"),
-					Html.p("On the failing path", "plot-key worst"),
-				]),
+				Chart.view("model-graph", "How events move between states", edges.map(DrawStateGraph.graph), |_| []),
 				Html.div("toolbar", [
 					Html.span_s(Engine.const("Event"), [Engine.class("muted")]),
 					Html.select(Engine.const("Event"), picked, names.map(|xs| Engine.Rows.distinct(xs, |v| v)), { key: |v| v, label: |v| if v.is_empty() { "All events" } else { v } }, [], event.set_value(|s, choice| match choice { Chose(v) => v, NotOffered => s })),
@@ -491,89 +486,4 @@ ModelView := [].{
 			ReportTable.number("Paths", |r| ModelView.figure(r, "count")),
 		], data.map(|d| Decode.rows(d, "companion_histogram")), "No path length was recorded."),
 	])
-
-	graph : List(Decode.Row) -> Chart.Layout
-	graph = |edges| {
-		nodes = edges.fold([], |xs, edge| {
-			from = {
-				id: Decode.text(edge, "from_state_id"),
-				title: Decode.text(edge, "from_label"),
-				depth: Decode.uint(edge, "from_depth"),
-				is_init: Decode.text(edge, "from_is_init") == "1" or Decode.text(edge, "is_init") == "1" or Decode.uint(edge, "from_depth") == 0,
-				is_rest: Decode.text(edge, "from_is_at_rest") == "1",
-				is_stranded: Decode.text(edge, "from_is_stranded_scc") == "1",
-			}
-			to = {
-				id: Decode.text(edge, "to_state_id"),
-				title: Decode.text(edge, "to_label"),
-				depth: Decode.uint(edge, "to_depth"),
-				is_init: Decode.text(edge, "to_is_init") == "1" or Decode.uint(edge, "to_depth") == 0,
-				is_rest: Decode.text(edge, "to_is_at_rest") == "1" or Decode.text(edge, "is_at_rest") == "1",
-				is_stranded: Decode.text(edge, "to_is_stranded_scc") == "1" or Decode.text(edge, "is_stranded_scc") == "1",
-			}
-			w_from = if xs.any(|n| n.id == from.id) { xs } else { xs.append(from) }
-			if w_from.any(|n| n.id == to.id) { w_from } else { w_from.append(to) }
-		})
-		if nodes.is_empty() { return { svg: "<p class=\"muted\">No abstract state transitions were recorded.</p>", hits: [] } }
-		if nodes.len() > 40 { return { svg: "<p class=\"muted\">The transition graph has ${nodes.len().to_str()} states and is hidden to keep the diagram readable. Filter the transition table below or query model_abstract_edges in SQL.</p>", hits: [] } }
-		max_depth = nodes.fold(1.U64, |m, n| m.max(n.depth)).min(40)
-		svg_h = 280.U64
-		pos = |id| {
-			n = nodes.find_first(|node| node.id == id) ?? { id, title: id, depth: 0, is_init: False, is_rest: False, is_stranded: False }
-			layer = nodes.keep_if(|node| node.depth == n.depth)
-			index = layer.fold({ ordinal: 0.U64, seen: False }, |m, node| if m.seen { m } else if node.id == id { { ..m, seen: True } } else { { ..m, ordinal: m.ordinal + 1 } }).ordinal
-			{ x: 56 + n.depth.min(max_depth) * 488 // max_depth, y: 26 + (index + 1) * 228 // (layer.len() + 1) }
-		}
-		arcs = edges.map(|edge| {
-			from_id = Decode.text(edge, "from_state_id")
-			to_id = Decode.text(edge, "to_state_id")
-			a = pos(from_id)
-			b = pos(to_id)
-			event_name = Decode.text(edge, "event_name")
-			on_ce = Decode.text(edge, "on_counterexample") == "1"
-			stroke = if on_ce { "var(--bad)" } else { "var(--muted)" }
-			sw = if on_ce { "2" } else { "1.2" }
-			marker_end = if on_ce { "url(#model-arr-ce)" } else { "url(#model-arr)" }
-			(shape, mx, my) = if from_id == to_id {
-				lx = a.x.to_f64()
-				ly = a.y.to_f64()
-				("<path d=\"M ${Draw.px(lx - 10)} ${Draw.px(ly - 11)} C ${Draw.px(lx - 18)} ${Draw.px(ly - 34)} ${Draw.px(lx + 18)} ${Draw.px(ly - 34)} ${Draw.px(lx + 10)} ${Draw.px(ly - 11)}\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"${sw}\" marker-end=\"${marker_end}\"/>", a.x, a.y.max(24) - 24)
-			} else if a.x >= b.x {
-				cx = (a.x + b.x) // 2
-				cy = ((a.y + b.y) // 2 + 28).min(266)
-				("<path d=\"M ${a.x.to_str()} ${a.y.to_str()} Q ${cx.to_str()} ${cy.to_str()} ${b.x.to_str()} ${b.y.to_str()}\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"${sw}\" stroke-dasharray=\"4 2\" marker-end=\"${marker_end}\"/>", cx, (a.y + b.y + cy * 2) // 4)
-			} else {
-				("<line x1=\"${a.x.to_str()}\" y1=\"${a.y.to_str()}\" x2=\"${b.x.to_str()}\" y2=\"${b.y.to_str()}\" stroke=\"${stroke}\" stroke-width=\"${sw}\" marker-end=\"${marker_end}\"/>", (a.x + b.x) // 2, (a.y + b.y) // 2)
-			}
-			{
-				shape,
-				hit: {
-					x: mx * 10000 // 600, y: my * 10000 // svg_h, half_x: 240, half_y: 260, id: event_name,
-					label: "${Decode.text(edge, "from_label")} → ${Decode.text(edge, "to_label")} via ${event_name} (${Decode.text(edge, "transition_count")}×)",
-				},
-			}
-		})
-		node_elems = nodes.map(|n| {
-			p = pos(n.id)
-			lbl = Fmt.clip(n.title, 12)
-			w = (lbl.to_utf8().len() * 6 + 14).max(34).min(88)
-			rx = p.x.to_f64() - w.to_f64() / 2
-			ry = p.y.to_f64() - 11
-			(fill, stroke) = if n.is_stranded {
-				("var(--warn-bg)", "var(--warnc)")
-			} else if n.is_rest {
-				("var(--ok-bg)", "var(--ok)")
-			} else if n.is_init {
-				("var(--info-bg)", "var(--c0)")
-			} else {
-				("var(--panel)", "var(--line)")
-			}
-			"<g><rect x=\"${Draw.px(rx)}\" y=\"${Draw.px(ry)}\" width=\"${w.to_str()}\" height=\"22\" rx=\"6\" fill=\"${fill}\" stroke=\"${stroke}\" stroke-width=\"1.4\"/><text x=\"${p.x.to_str()}\" y=\"${(p.y + 4).to_str()}\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--ink)\">${Fmt.xml(lbl)}</text><title>${Fmt.xml(n.title)}</title></g>"
-		})
-		defs = "<defs><marker id=\"model-arr\" viewBox=\"0 0 10 10\" refX=\"18\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"var(--muted)\"/></marker><marker id=\"model-arr-ce\" viewBox=\"0 0 10 10\" refX=\"18\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"var(--bad)\"/></marker></defs>"
-		{
-			svg: "<svg class=\"suite-svg\" viewBox=\"0 0 600 ${svg_h.to_str()}\" role=\"img\" aria-label=\"State-transition graph\">${defs}${Str.join_with(arcs.map(|a| a.shape), "")}${Str.join_with(node_elems, "")}</svg>",
-			hits: arcs.map(|a| a.hit),
-		}
-	}
 }

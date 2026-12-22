@@ -278,6 +278,9 @@ Open the browser report with `TARGET serve results.sqlite`:
 * Open a check to read its page from the top: the result in one sentence, the
   evidence, what to do next, what was not checked, then details. The arrows
   beside its name step through the run in the order the checks ran.
+* On a state machine's page, *Transitions* draws the states and the events
+  between them for up to 60 states and 180 transitions. The table lists every
+  transition at any size.
 * *What to do next* has the commands for this recording. Choose *PowerShell* or
   *Bash* when both are offered. For a broken rule or a refuted claim it can also
   offer a Roc `expect`. Replace `your_machine` or `your_claim` with the name in

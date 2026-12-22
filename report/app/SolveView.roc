@@ -227,12 +227,6 @@ SolveView := [].{
 		})),
 		Engine.when(claims.map(|cs| cs.len() > 1), || Html.div("", [
 			Chart.view("solve-portfolio", "All claims by size and work", claims.map2(claim, |cs, c| SolveView.portfolio(cs, Decode.text(c, "claim_id"))), |id| [active.set(id)]),
-			Html.div("suite-plot-legend", [
-				Html.p("Proved", "plot-key shape-square"),
-				Html.p("Solution, or none exists", "plot-key shape-circle typical"),
-				Html.p("Failed", "plot-key shape-hollow worst"),
-				Html.p("No full answer", "plot-key shape-triangle budget"),
-			]),
 		]), || Engine.text("")),
 		Engine.when(ops.map(|rs| !rs.is_empty()), || Html.div("", [
 			Html.h3("Which operations make the formula large", ""),
@@ -275,7 +269,8 @@ SolveView := [].{
 		} else {
 			Err(NoCeiling)
 		}
-		Chart.layout_ext("solve-portfolio", "Clauses", "Conflicts (log scale)", Log10, Dots, coords, selected_id, ceiling)
+		keys = [("Proved", 1), ("Solution, or none exists", 0), ("Failed", 4), ("No full answer", 3), ("Not recorded", 2)].keep_if(|(_, series)| coords.any(|c| c.series == series)).map(|(label, series)| Chart.key(label, series))
+		{ ..Chart.layout_ext("solve-portfolio", "Clauses", "Conflicts", Log10, Dots, coords, selected_id, ceiling), keys }
 	}
 
 	operator : Decode.Row, Decode.Row -> Str
@@ -286,7 +281,7 @@ SolveView := [].{
 		share = count.to_f64() / clauses.to_f64()
 		uses_txt = if uses > 0 { " · ×${Fmt.grouped(uses)}" } else { "" }
 		text = "${SolveView.op_words(Decode.text(op, "op_name"))} (${Decode.text(op, "width_bits")}-bit${uses_txt}) · ${Fmt.grouped(count)} clauses (${Fmt.share(share)})"
-		"<svg class=\"suite-svg\" viewBox=\"0 0 600 36\" role=\"img\" aria-label=\"${Fmt.xml(text)}\"><text x=\"0\" y=\"13\" font-size=\"11\" fill=\"var(--ink)\">${Fmt.xml(text)}</text><rect x=\"0\" y=\"20\" width=\"600\" height=\"10\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"0\" y=\"20\" width=\"${Draw.px(share.min(1) * 600)}\" height=\"10\" rx=\"3\" fill=\"var(--c0)\"/></svg>"
+		"<div class=\"chart-bullet\"><span class=\"chart-bullet-name\">${Fmt.xml(text)}</span><span class=\"chart-bullet-track\" aria-hidden=\"true\"><i style=\"width:${Fmt.fixed(share.min(1) * 100, 1)}%\"></i></span></div>"
 	}
 
 	budget : Decode.Row -> Str
@@ -297,7 +292,7 @@ SolveView := [].{
 		ratio = actual.to_f64() / limit.to_f64()
 		fill = if ratio >= 1 { "var(--bad)" } else if ratio >= 0.75 { "var(--warnc)" } else { "var(--c0)" }
 		caption = "${Fmt.grouped(actual)} of ${Fmt.grouped(limit)} conflicts allowed"
-		"<svg viewBox=\"0 0 400 46\" class=\"suite-meter\" role=\"img\" aria-label=\"${caption}\"><text x=\"0\" y=\"12\" font-size=\"11\" fill=\"var(--ink)\">${caption}</text><rect x=\"0\" y=\"19\" width=\"400\" height=\"12\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"0\" y=\"19\" width=\"${Fmt.fixed(ratio.min(1) * 400, 1)}\" height=\"12\" rx=\"3\" fill=\"${fill}\"/></svg>"
+		"<div class=\"chart-bullet\"><span class=\"chart-bullet-name\">${caption}</span><span class=\"chart-bullet-track\" aria-hidden=\"true\"><i style=\"width:${Fmt.fixed(ratio.min(1) * 100, 1)}%;background:${fill}\"></i></span></div>"
 	}
 
 	hex : U64, U64 -> Str

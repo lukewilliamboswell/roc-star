@@ -7,6 +7,7 @@ import Profile
 import Bench
 import BenchView
 import Flame
+import ChartFrame
 import Draw
 import Fmt
 import Stats
@@ -983,7 +984,7 @@ ReportApp := [Report].{
 						[
 							Html.p_s(s.map(|x| x.sentence), [Engine.class("fit-sentence"), Engine.test_id("fit-sentence")]),
 							Html.p_s(s.map(|x| x.host_sentence), [Engine.class("muted")]),
-							Html.unsafe_html("div", [Engine.class("scatter-host")], s.map(|x| x.svg)),
+							ChartFrame.view("input-cost", "Cost against input size", s.map(|x| x.frame), ReportApp.picked),
 						],
 					),
 					Html.div(
@@ -1005,7 +1006,48 @@ ReportApp := [Report].{
 		)
 	}
 
-	Scaling : { metric : Str, sentence : Str, host_sentence : Str, svg : Str, slowest : List({ name : Str, text : Str }) }
+	## Cost against size on log-log axes, one dot per input, with the fitted
+	## line `y = exp(c)·x^k`. Selecting a dot opens its input.
+	scatter : List(Profile.Input), Try((F64, F64), _), Str -> ChartFrame.Frame
+	scatter = |inputs, fit, metric| {
+		name = Fmt.metric_label(metric)
+		if metric == "size" {
+			return ChartFrame.none("Choose a cost to plot it against size.")
+		}
+		pts = inputs.keep_oks(|x| Profile.metric(x, metric).map_ok(|y| { x: x.size.to_f64(), y, name: x.name })).keep_if(|p| p.x > 0 and p.y > 0)
+		if pts.is_empty() {
+			return ChartFrame.none("No input has a positive size and a cost in ${name}.")
+		}
+		(xs, ys) = (pts.map(|p| p.x), pts.map(|p| p.y))
+		ends = match fit {
+			Ok((k, c)) if Stats.max(xs) > Stats.min(xs) => [Stats.min(xs), Stats.max(xs)].map(|x| (x, Stats.exp(c + k * Stats.ln(x))))
+			_ => []
+		}
+		{
+			..ChartFrame.blank,
+			about: "${name} of ${Fmt.plural(pts.len(), "input", "inputs")} against size, on logarithmic scales.",
+			height: 280,
+			x: { ..ChartFrame.axis("Input size", "bytes", xs), log: True },
+			y: { ..ChartFrame.axis(name, Fmt.field_unit(metric), ys.concat(ends.map(|(_, y)| y))), log: True },
+			marks: pts.map(|p| Sign(p.x, p.y, Dot, "var(--c0)")).concat(
+				if ends.is_empty() {
+					[]
+				} else {
+					[Poly(ends, ChartFrame.dashed("var(--ink)", 1.5))]
+				},
+			),
+			hits: pts.map(|p| { id: p.name, label: "${Fmt.short_name(p.name)} · ${Fmt.unit(p.x, "bytes")} · ${Fmt.metric_value(p.y, metric)}", x: p.x, y: p.y, reach: Near }),
+			keys: [{ label: "Input", symbol: Dot, color: "var(--c0)" }].concat(
+				if ends.is_empty() {
+					[]
+				} else {
+					[{ label: "Fitted growth", symbol: Dashed, color: "var(--ink)" }]
+				},
+			),
+		}
+	}
+
+	Scaling : { metric : Str, sentence : Str, host_sentence : Str, frame : ChartFrame.Frame, slowest : List({ name : Str, text : Str }) }
 
 	scaling_of : Profile.Model, Str -> ReportApp.Scaling
 	scaling_of = |m, metric| {
@@ -1019,18 +1061,14 @@ ReportApp := [Report].{
 			Ok(f) => "The target's own fit: exponent ${Fmt.fixed(f.exponent, 2)}, R² ${Fmt.fixed(f.r2, 2)}."
 			Err(_) => ""
 		}
-		line = match fit {
-			Ok(f) => Fitted(f.exponent, f.intercept)
-			Err(_) => NoFit
-		}
-		svg = if (metric == "size") "" else Draw.scatter(pts.map(|p| { x: p.x, y: p.y, mark: False }), line, 640, 300, "size", metric)
+		frame = ReportApp.scatter(m.inputs, fit.map_ok(|f| (f.exponent, f.intercept)), metric)
 		slowest =
 			m.inputs
 			.keep_oks(|x| Profile.metric(x, metric).map_ok(|v| { name: x.name, v }))
 			.sort_with(|a, b| if (a.v > b.v) Before else if (a.v < b.v) After else Same)
 			.take_first(10)
 			.map(|x| { name: x.name, text: Fmt.unit(x.v, Fmt.field_unit(metric)) })
-		{ metric, sentence, host_sentence, svg, slowest }
+		{ metric, sentence, host_sentence, frame, slowest }
 	}
 
 	# ------------------------------------------------------------ coverage
@@ -1885,16 +1923,7 @@ ReportApp := [Report].{
 							"cost-chart",
 							[
 								Html.p_s(chart.map(|c| c.sentence), [Engine.class("fit-sentence"), Engine.test_id("cost-sentence")]),
-								Html.unsafe_html("div", [Engine.class("cost-host")], chart.map(|c| c.svg)),
-								Html.div(
-									"chart-legend",
-									[
-										Html.span_s(Engine.const("● median, │ fastest to slowest run"), [Engine.class("key-case")]),
-										Html.span_s(Engine.const("╌ fitted cost, ┈ its fixed part"), [Engine.class("key-fit")]),
-										Html.span_s(Engine.const("⋯ n and n² from the smallest case"), [Engine.class("key-ref")]),
-										Engine.each(chart.map(|c| Engine.Rows.distinct(c.legend, |l| l.cls)), |row| Html.span_s(row.field(|l| "— ${l.name}"), [Engine.class_s(row.field(|l| "key-fn ${l.cls}"))])),
-									],
-								),
+								ChartFrame.view("bench-cost", "Cost against size", chart.map(|c| c.frame), |_| []),
 							],
 						),
 						Html.div(
@@ -1945,7 +1974,7 @@ ReportApp := [Report].{
 										Engine.attr_s("title", r.map(|x| if (x.caller) "${x.name}: its cost is mostly ${x.callee}'s" else x.name)),
 									],
 									[
-										Html.span_s(r.map(|x| x.name), [Engine.class_s(r.map(|x| "td name kind-${Profile.kind_name(x.kind)}"))]),
+										Html.span_s(r.map(|x| x.name), [Engine.test_id_s(r.map(|x| "function-${x.name}")), Engine.class_s(r.map(|x| "td name kind-${Profile.kind_name(x.kind)}"))]),
 										Html.span_s(r.map(|x| x.location), [Engine.class("td mono opt")]),
 										Html.div_attrs(
 											[Engine.class("td sharecell")],
