@@ -641,8 +641,10 @@ refuses a table that breaks one of these rules:
   within the table's `budget_s`. The budget limits what the table may grow to;
   a slow machine does not fail a row.
 
-End a campaign with `--runs` or with its finding, not with `--time`, wherever the
-promise is not about time. No row runs twice. `setup` prepares files,
+A row must give the same answer on a machine four times slower. End a campaign
+with `--runs` or with its finding, not with `--time`. For a limit, use work that
+never ends, or a limit several times away from what the work needs on both
+sides. No row runs twice. `setup` prepares files,
 recordings and baselines, and `event` kills a worker or interrupts the program
 once it has printed a text.
 

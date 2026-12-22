@@ -66,6 +66,18 @@ one_bad_seed = Bench.workload({
 ## Two sizes are too few to judge a growth limit.
 two_sizes = Bench.workload({ name: "two sizes", cases: [1000, 2000], setup: |size| size, run: |size| spin(size * 100), max_growth: Linear })
 
+## Two functions call each other in an order that the bits of `path` give, and
+## each allocates at every level, so nearly every allocation has a call stack of
+## its own. The run holds little memory; a recording of its stacks holds much more.
+left : U64, U64 -> U64
+left = |depth, path| List.repeat(path, 4).len() + (if (depth == 0) 0 else below(depth - 1, path))
+
+right : U64, U64 -> U64
+right = |depth, path| List.repeat(path, 5).len() + (if (depth == 0) 1 else below(depth - 1, path))
+
+below : U64, U64 -> U64
+below = |depth, path| if (path % 2 == 0) left(depth, path // 2) else right(depth, path // 2)
+
 sizes = [64, 128, 256, 512, 1024, 2048]
 
 workload = |name, cases, run| Bench.workload({ name, cases, setup: |size| size, run })
@@ -112,5 +124,6 @@ target = Star.suite([
 	),
 	one_bad_seed,
 	two_sizes,
+	workload("many stacks", [64], |size| (0.U64).until(size).fold(0.U64, |sum, path| sum + left(900, path))),
 	workload("never ends at 16", [8, 16], |size| if (size == 16) spin(100_000_000_000) else spin(1000)),
 ])
