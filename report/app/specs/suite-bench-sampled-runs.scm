@@ -1,0 +1,16 @@
+(test "A slow run between two sampled runs is shown, and the heading says how many runs are"
+  (setup (initial-location "/#/bench/4?token=abcd"))
+  (steps
+    (stub-http "page" :url "/api/bench/4" :status 200 :body "{\"run_meta\":[{\"status\":\"findings\",\"os\":\"windows\",\"arch\":\"x86_64\",\"headline_metric\":\"ns\",\"instrumented\":1}],\"target\":[{\"target_id\":4,\"name\":\"count marks\",\"kind\":\"bench_workload\",\"status\":\"verified\",\"trust_level\":\"caveat\"}],\"cases\":[{\"case_id\":1,\"label\":\"size 1024\",\"x_value\":1024,\"in_fit\":1,\"runs\":9,\"probe_seq\":0},{\"case_id\":2,\"label\":\"size 4096\",\"x_value\":4096,\"in_fit\":1,\"runs\":9,\"probe_seq\":0}],\"metrics\":[{\"case_id\":1,\"metric\":\"ns\",\"n\":9,\"median\":100,\"ci_low\":90,\"ci_high\":110},{\"case_id\":2,\"metric\":\"ns\",\"n\":9,\"median\":200,\"ci_low\":180,\"ci_high\":220}],\"growth\":[{\"metric\":\"ns\",\"class\":\"unsettled\",\"points\":0,\"unsettled_reason\":\"too few cases\",\"max_growth_declared\":\"Linear\",\"max_growth_judged\":0,\"max_growth_over\":0}],\"notes\":[],\"commands\":[]}")
+    (run-effect 1)
+    (expect-visible (text "Case medians"))
+    (expect-visible (text "Linear reference · not evaluated"))
+    (expect-text (test-id "bench-limit") "The Linear limit was not evaluated. To judge the growth, add a third size, for example 2,048, and build without --fuzz.")
+    (expect-text (test-id "bench-provenance") "Elapsed time by the monotonic clock. Other programs can make it longer. Fuzzing instrumentation makes it higher than normal.")
+    (click (text "Measurement health"))
+    (stub-http "runs" :url "/api/bench/4/runs?case=2" :status 200 :body "{\"runs\":[{\"run_idx\":0,\"ns\":100},{\"run_idx\":3,\"ns\":100},{\"run_idx\":6,\"ns\":100}],\"slowest\":[{\"run_idx\":4,\"ns\":900}],\"histogram\":[{\"bin\":0,\"lo\":100,\"hi\":900,\"count\":9}]}")
+    (run-effect 4)
+    (expect-text (test-id "bench-runs-shown") "Every 3rd run and the slowest shown · 4 of 9")
+    (expect-text (test-id "bench-histogram-scope") "All 9 runs by wall time")
+    (expect-visible (text "Slowest runs"))
+  ))

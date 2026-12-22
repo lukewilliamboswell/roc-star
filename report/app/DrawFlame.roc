@@ -366,11 +366,16 @@ DrawFlame := [].{
 									),
 									Engine.when(
 										zoom.map(|z| z > 0),
-										|| Html.button("Reset zoom", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
+										|| Html.button("Back to the whole stack", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
 										|| Engine.text(""),
 									),
 								],
 							),
+							|| Engine.text(""),
+						),
+						Engine.when(
+							Engine.const(!diff),
+							|| Html.p_s({ trees, zoom, series: series.lift() }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")]),
 							|| Engine.text(""),
 						),
 						Chart.view(
@@ -391,9 +396,140 @@ DrawFlame := [].{
 							},
 							"muted",
 						),
+						Engine.when(Engine.const(!diff), || DrawFlame.ranking(trees, focused, selection), || Engine.text("")),
 					],
 				)
 			},
+		)
+	}
+
+	amount : U64, Str -> Str
+	amount = |n, series| if series.starts_with("cpu") {
+		Fmt.plural(n, "sample", "samples")
+	} else if series.contains("bytes") {
+		Fmt.unit(n.to_f64(), "bytes")
+	} else {
+		Fmt.plural(n, "allocation call", "allocation calls")
+	}
+
+	## The whole name of the selected call, who called it, and what its share
+	## is a share of. Boxes on a phone are too narrow for a name.
+	readout : Flame.Tree, U64, Str -> Str
+	readout = |tree_, node, series| {
+		all = DrawFlame.amount(tree_.grand_total, series)
+		if tree_.grand_total == 0 {
+			""
+		} else if node == 0 or node >= tree_.node_fn.len() {
+			"Whole width: ${all}."
+		} else {
+			f = Flame.fn_of(tree_, node)
+			up = tree_.parent.get(node) ?? 0
+			caller = if up == 0 {
+				""
+			} else {
+				", under ${Fmt.pretty_fn(Flame.fn_of(tree_, up).name)}"
+			}
+			n = tree_.total.get(node) ?? 0
+			"${DrawFlame.named(f)}${caller}: ${DrawFlame.amount(n, series)}, ${Fmt.share(n.to_f64() / tree_.grand_total.to_f64())} of ${all}."
+		}
+	}
+
+	named : Flame.Fn -> Str
+	named = |f| Str.join_with([Fmt.pretty_fn(f.name), f.mod_name].drop_if(Str.is_empty), " in ")
+
+	Ranked : { id : Str, key : Str, label : Str, share : F64 }
+
+	## Every function with the weight of the stacks it is in, each stack once.
+	## `id` is its largest box.
+	ranked : Flame.Tree -> List(DrawFlame.Ranked)
+	ranked = |tree_| {
+		if tree_.grand_total == 0 {
+			return []
+		}
+		var $sums = Dict.empty()
+		var $node = 1.U64
+		while $node < tree_.node_fn.len() {
+			own = tree_.node_fn.get($node) ?? 0
+			var $up = tree_.parent.get($node) ?? 0
+			while $up > 0 and (tree_.node_fn.get($up) ?? 0) != own {
+				$up = tree_.parent.get($up) ?? 0
+			}
+			if $up == 0 {
+				n = tree_.total.get($node) ?? 0
+				held = $sums.get(own) ?? { sum: 0.U64, best: 0.U64, node: $node }
+				$sums = $sums.insert(
+					own,
+					{
+						sum: held.sum + n,
+						best: held.best.max(n),
+						node: if n > held.best {
+							$node
+						} else {
+							held.node
+						},
+					},
+				)
+			}
+			$node = $node + 1
+		}
+		$sums.to_list().map(
+			|(_, r)| {
+				f = Flame.fn_of(tree_, r.node)
+				{ id: node_key(r.node, f), key: Flame.fn_key(f), label: DrawFlame.named(f), share: r.sum.to_f64() / tree_.grand_total.to_f64() }
+			},
+		).sort_with(
+			|a, b| if a.share > b.share {
+				Before
+			} else if a.share < b.share {
+				After
+			} else {
+				Same
+			},
+		)
+	}
+
+	## The same calls as a list, for a reader who cannot read or hit the boxes.
+	ranking : Signal(ctx, DrawFlame.Diff), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	ranking = |trees, focused, selection| {
+		rows = trees.map(|d| DrawFlame.ranked(d.right))
+		Engine.when(
+			rows.map(|rs| !rs.is_empty()),
+			|| Engine.element(
+				"details",
+				[Engine.class("suite-flame-ranking"), Engine.test_id("flame-ranking")],
+				[
+					Engine.element("summary", [], [Engine.text_s(rows.map(|rs| "Functions by share (${rs.len().to_str()})"))]),
+					Html.div(
+						"bench-case-list",
+						[
+							Engine.each(
+								rows.map(|rs| Engine.Rows.distinct(rs, |r| r.key)),
+								|row| Engine.element(
+									"button",
+									[
+										Engine.attr("type", "button"),
+										Engine.attr_s(
+											"aria-pressed",
+											row.field(|r| r.key).map2(
+												focused.lift_row(),
+												|key, now| if key == now {
+													"true"
+												} else {
+													"false"
+												},
+											),
+										),
+										Engine.on_click(Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)])),
+									],
+									[Html.span_s(row.field(|r| r.label), []), Html.span_s(row.field(|r| Fmt.share(r.share)), [Engine.class("mono")])],
+								),
+							),
+						],
+					),
+				],
+			),
+			|| Engine.text(""),
 		)
 	}
 
@@ -600,6 +736,23 @@ expect {
 	l = DrawFlame.layout(diff, 0, "", "", True)
 	scan = l.hits.find_first(|h| h.label.starts_with("scan ·"))
 	scan.map_ok(|h| h.reach) == Ok(Within({ x0: 0, x1: 0.9, y0: -1, y1: -2 })) and scan.map_ok(|h| h.label.contains("+80")) == Ok(True) and DrawFlame.matched(diff.right, "scan") == 0.9
+}
+
+## A function that calls itself counts once a stack, and the readout gives the
+## whole name with what the share divides by.
+expect {
+	frame = |id, name| [("frame_id", id), ("name", name), ("module", "Main"), ("kind", "roc")]
+	data = [
+		("frames", [frame("1", "main"), frame("2", "walk"), frame("3", "Main:9#ab")]),
+		("stacks", [[("stack_id", "1"), ("frame_ids_json", "[1,2,2]")], [("stack_id", "2"), ("frame_ids_json", "[1,3]")]]),
+		("weights", [[("series", "cpu"), ("stack_id", "1"), ("weight", "30")], [("series", "cpu"), ("stack_id", "2"), ("weight", "10")]]),
+	]
+	tree_ = DrawFlame.tree(DrawFlame.indexed(data), "cpu", |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
+	rows = DrawFlame.ranked(tree_)
+	node = U64.from_str((rows.get(1).map_ok(|r| r.id) ?? "").split_on("@").first() ?? "") ?? 0
+	rows.map(|r| (r.label, r.share)) == [("main in Main", 1), ("walk in Main", 0.75), ("lambda at Main:9 in Main", 0.25)]
+		and DrawFlame.readout(tree_, node, "cpu") == "walk in Main, under main: 30 samples, ${Fmt.share(0.75)} of 40 samples."
+		and DrawFlame.readout(tree_, 0, "allocs") == "Whole width: 40 allocation calls."
 }
 
 ## Two functions with one name stay apart, and a box of the flame graph picks

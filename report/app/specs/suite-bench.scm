@@ -7,7 +7,7 @@
     (expect-visible (test-id "bench-case-select"))
     (expect-visible (text "Cost per unit by parameter"))
     (click (text "Where time goes"))
-    (expect-visible (text "Which calls the cost was in"))
+    (expect-visible (text "Cost by call stack"))
     (expect-visible (text "What each line cost"))
     (expect-visible (text "Share of work by function across sizes"))
     (expect-visible (text "draw"))

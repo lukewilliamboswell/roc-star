@@ -41,7 +41,7 @@ ModelView := [].{
 					|| CheckPage.fresh(
 						data,
 						|| ReportTable.typed(
-							Titled("Rules and goals"),
+							Titled("Rules and goals for the whole search"),
 							[
 								ReportTable.words("Name", |r| Decode.text(r, "name")),
 								ReportTable.words("What it says", |r| Outcome.rule_kind(Decode.text(r, "rule_kind"))),
@@ -55,9 +55,12 @@ ModelView := [].{
 				),
 			],
 			subjects: Engine.const([]),
+			advice: data.map(ModelView.advice),
 			next: [
 				CheckPage.snippet({
+					id: "roc",
 					title: "Keep this path as a test",
+					copy: "Copy test template",
 					note: "Replace your_machine with the machine this check explores, and put the test in the same file. It fails until the rule holds along this path.",
 					text: data.map2(chosen, ModelView.replay_snippet),
 				}),
@@ -71,6 +74,27 @@ ModelView := [].{
 			],
 			kept,
 		})
+	}
+
+	## A search that stopped at a limit gives the same answer until its limit
+	## or the model changes.
+	advice : Decode.Slice -> Str
+	advice = |data| {
+		row = Decode.first(data, "target")
+		if Outcome.stopped_at(data, row).is_empty() {
+			return ""
+		}
+		option = match Decode.text(Decode.assurance_for(data, Decode.text(row, "target_id")), "bounded_reason") {
+			"max_steps" => "`depth`"
+			"max_states" => "`max_states`"
+			_ => return ""
+		}
+		"Raise ${option} in the options of this model, or make the model smaller. The same options stop the search at the same place."
+	}
+
+	expect {
+		page = |reason, status| [("target", [[("target_id", "6"), ("kind", "model_explore"), ("status", status)]]), ("assurance", [[("target_id", "6"), ("model_extent", "Bounded"), ("bounded_reason", reason)]])]
+		ModelView.advice(page("max_states", "inconclusive")).starts_with("Raise `max_states`") and ModelView.advice(page("max_steps", "inconclusive")).starts_with("Raise `depth`") and ModelView.advice(page("max_states", "finding")).is_empty()
 	}
 
 	## Broken rules first, then rules without a full answer.
@@ -459,9 +483,9 @@ ModelView := [].{
 												Engine.text_s(
 													position.map(
 														|pos| if pos.index == 0 {
-															"At the start"
+															"State at the start"
 														} else {
-															"After step ${pos.index.to_str()} of ${pos.last.to_str()}"
+															"State after step ${pos.index.to_str()} of ${pos.last.to_str()}"
 														},
 													),
 												),
@@ -587,9 +611,20 @@ ModelView := [].{
 		"suite-lenses",
 		[
 			CheckPage.facts(data.map(ModelView.search_facts)),
-			Engine.when(data.map(|d| !Decode.rows(d, "frontier").is_empty()), || Chart.view("model-frontier", "States found at each distance from the start", data.map2(run, |d, r| DrawModel.frontier(Decode.rows(d, "frontier"), r)), |_| []), || Engine.text("")),
+			Engine.when(data.map(|d| !Decode.rows(d, "frontier").is_empty()), || Chart.view("model-frontier", "New states at each distance from the start", data.map2(run, |d, r| DrawModel.frontier(Decode.rows(d, "frontier"), r)), |_| []), || Engine.text("")),
 		],
 	)
+
+	## Steps of one kind at every distance, or empty where none is recorded.
+	summed : Decode.Slice, Str -> Str
+	summed = |data, key| {
+		total = Decode.rows(data, "frontier").fold(0.U64, |n, r| n + Decode.uint(r, key))
+		if total == 0 {
+			""
+		} else {
+			Fmt.grouped(total)
+		}
+	}
 
 	search_facts : Decode.Slice -> List((Str, Str))
 	search_facts = |data| {
@@ -619,6 +654,8 @@ ModelView := [].{
 			),
 			("Different states found", n("total_states")),
 			("Steps checked", n("total_steps")),
+			("Led to a state seen before", ModelView.summed(data, "revisited_transitions")),
+			("Changed nothing", ModelView.summed(data, "self_loops")),
 			(
 				"Furthest from the start",
 				if Decode.text(run, "mode").ends_with("inductive") {

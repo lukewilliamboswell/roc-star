@@ -6,7 +6,7 @@
     (expect-text (test-id "check-badge") "Failed")
     (expect-text (test-id "check-sentence") "midpoint-stays-between crashes or overflows for lo = 1, hi = 4294967295.")
     (expect-visible (text "4294967295"))
-    (expect-text (test-id "check-roc") "expect {\n    lo = 1\n    hi = 4294967295\n    your_claim(lo, hi)\n}")
+    (expect-text (test-id "check-roc") "## Claim \"midpoint-stays-between\" is false for lo = 1, hi = 4294967295.\nexpect {\n    lo = 1\n    hi = 4294967295\n    your_claim(lo, hi)\n}")
     (click (role tab :name "Solver work"))
     (expect-visible (text "Input bits"))
     (expect-current-location "/#/solve/1?token=abcd&tab=solver")

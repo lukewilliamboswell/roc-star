@@ -8,6 +8,6 @@
     (expect-text (test-id "check-sentence") "Rule reaches nine can be put off forever.")
     (expect-text (test-id "model-loop") "Then back to step 3, again and again")
     (click (test-id "model-loop"))
-    (expect-text (test-id "model-state-title") "After step 3 of 5")
+    (expect-text (test-id "model-state-title") "State after step 3 of 5")
     (expect-absent (test-id "check-roc") :never-drawn)
   ))
