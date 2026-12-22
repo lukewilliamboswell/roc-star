@@ -125,5 +125,6 @@ target = Star.suite([
 	one_bad_seed,
 	two_sizes,
 	workload("many stacks", [64], |size| (0.U64).until(size).fold(0.U64, |sum, path| sum + left(900, path))),
+	Bench.workload({ name: "costly setup", cases: [1000], setup: |size| List.repeat(size, 100).map(|n| List.repeat(n, size)), run: |lists| lists.len() }),
 	workload("never ends at 16", [8, 16], |size| if (size == 16) spin(100_000_000_000) else spin(1000)),
 ])

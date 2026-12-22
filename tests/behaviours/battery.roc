@@ -89,6 +89,72 @@ fails_when_explored = |bytes| if bytes.len() > 1 {
 
 fails = raw("fails", [1], fails_when_explored)
 
+## Reaches one of its two goals.
+goals = Fuzz.target_with!({
+	name: "goals",
+	examples: [Fuzz.example({ name: "seed", revision: "1", make: || [1] })],
+	generator: Fuzz.raw_bytes,
+	test!: |_| {
+		Star.mark!("reached")
+		Fuzz.keep
+	},
+	show: Str.inspect,
+}).with_goals(["reached", "out of reach"])
+
+## Its example lies outside its own domain.
+bad_example = raw("bad example", [9], |bytes| if (bytes.first() == Ok(9)) Fuzz.reject else Fuzz.keep)
+
+## Allows two allocations, and needs one for each byte.
+declared = raw("declared limit", [1], |bytes| if (copies(bytes, bytes.len()) == 1) Fuzz.reject else Fuzz.keep).with_budget([MaxAllocs(2)])
+
+## Allocates only for the inputs that it rejects.
+costly_rejects = raw("costly rejects", [1], |bytes| if (bytes.len() > 1 and copies(bytes, 50) > 0) Fuzz.reject else Fuzz.keep)
+
+## The first byte picks a contract: from `a` on, one that holds and then the
+## ways to break one.
+contracts! : List(U8) => Fuzz.Outcome
+contracts! = |bytes| {
+	match bytes.first() ?? 'a' {
+		'b' => Star.expect_crash_matching!("another message", "expected", || crash "something else")
+		'c' => Star.expect_crash_matching!("no crash", "expected", || bytes.len())
+		'd' => Star.expect_crash_matching!("never ends", "expected", || crash "expected ${spin(100_000_000_000 + bytes.len()).to_str()}")
+		'e' => {
+			_ = Star.expect_allocs_at_most!(0, || List.append(bytes, 1))
+		}
+		'f' => {
+			_ = Star.expect_allocs_at_least!(1, || bytes.len())
+		}
+		_ => {
+			Star.expect_crash_matching!("the message", "expected", || crash "the expected message")
+			_ = Star.expect_allocs_at_most!(1, || List.append(bytes, 1))
+			Star.expect_no_leaks!(|| List.append(bytes, 1))
+		}
+	}
+	Fuzz.keep
+}
+
+contracts = Fuzz.target_with!({ name: "contracts", examples: [], generator: Fuzz.raw_bytes, test!: contracts!, show: Str.inspect })
+
+## Fails for one word of eight bytes. The test compares only a product of all
+## of them, so no part of a guess is nearer than another: a search finds the
+## word when it is given it, and not otherwise.
+secret = no_examples(
+	"secret",
+	|bytes| {
+		var $rest = bytes
+		while $rest.len() >= 8 {
+			if mixed($rest.take_first(8)) == mixed("k7#Qz!w4".to_utf8()) {
+				crash "the word was found"
+			}
+			$rest = $rest.drop_first(1)
+		}
+		Fuzz.keep
+	},
+)
+
+mixed : List(U8) -> U64
+mixed = |bytes| bytes.fold(14695981039346656037, |sum, byte| sum.bitwise_xor(byte.to_u64()).times_wrap(1099511628211))
+
 mutants = |name, baseline, test| Fuzz.mutants_target({
 	name,
 	baseline,
@@ -125,6 +191,8 @@ counter = |name, after, turn, depth, rules| Model.explore_target({
 
 stay = |n| n
 
+back_to_zero = Model.always_reachable("can get back to zero", |n| n == 0)
+
 below_four = Model.always("below four", |n| n < 4)
 
 rests_at_three = Model.at_rest("rests at three", |n| n == 3)
@@ -150,6 +218,12 @@ target = Star.suite([
 	rejects,
 	keeps,
 	fails,
+	goals,
+	bad_example,
+	declared,
+	costly_rejects,
+	contracts,
+	secret,
 	mutants(
 		"mutant dies",
 		keeps,
@@ -161,6 +235,7 @@ target = Star.suite([
 	mutants("mutant shares a bug", raw("broken baseline", [1], fails_when_explored), fails_when_explored),
 	proof("product commutes", |(a, b)| a.times_wrap(b).eq(b.times_wrap(a)), 5),
 	proof("sum commutes", |(a, b)| a.plus_wrap(b).eq(b.plus_wrap(a)), 100_000),
+	Solve.prove_target({ name: "not certified", vars: Solve.u16, claim: |a| a.plus_wrap(a).eq(a.times_wrap(2)), variable_names: ["a"], budget: 100_000, certify: Off }),
 	proof("impossible premise", |(a, b)| a.lt(5).both(a.gt(10)).implies(b.eq(7)), 100_000),
 	proof("possible premise", |(a, _)| a.lt(5).implies(a.lt(6)), 100_000),
 	counter("three steps", [], stay, 9, [below_four]),
@@ -171,5 +246,7 @@ target = Star.suite([
 	counter("arrives", [], stay, 9, [ends_at_three]),
 	counter("never answers", [Turn], stay, 9, [three_leads_to_nine]),
 	counter("answers", [], stay, 9, [one_leads_to_three]),
+	counter("strands", [], stay, 9, [back_to_zero]),
+	counter("returns", [Turn], |_| 0, 9, [back_to_zero]),
 	counter("nobody asks", [], stay, 9, [seven_leads_to_zero]),
 ])
