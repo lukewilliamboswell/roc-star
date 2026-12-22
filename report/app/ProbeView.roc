@@ -181,7 +181,7 @@ ProbeView := [].{
 	trouble : ProbeView.State -> Str
 	trouble = |held| "${
 		if held.data.is_empty() {
-			"Could not load the measurements of this check"
+			"Could not load the measurements of this target"
 		} else {
 			"Could not refresh. The last answer is shown"
 		}

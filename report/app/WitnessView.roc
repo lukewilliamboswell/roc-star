@@ -223,7 +223,7 @@ WitnessView := [].{
 				hex,
 			}
 		} else {
-			value = "The text below is the value that the check made from them."
+			value = "The text below is the value that the target made from them."
 			(control, lost) = (told.to_utf8().any(WitnessView.is_control), told.contains("�"))
 			if control or lost {
 				# A copy of this text would be another input.
