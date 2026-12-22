@@ -695,8 +695,8 @@ host bindings and compares them with the committed file. One builder
 cross-compiles all three hosts around the locked inputs and assembles a
 single bundle. Linux and macOS runners download that bundle and run every
 case against it, then try the bug that each example names. With the hosts from
-the bundle in the working tree they also run `test-behaviours`, `test-commands`
-and `test-models`. Windows CI builds from source and runs native tests, Roc
+the bundle in the working tree they also run `test-behaviours`, `test-commands`,
+`test-models` and `test-leaks`. Windows CI builds from source and runs native tests, Roc
 tests, representative targets and the same bugs. One job rebuilds the dashboard and compares
 the embedded files. Another runs `test-dashboard` against the bundle on Linux
 and Windows, and on macOS without the browser, and uploads the screenshots and

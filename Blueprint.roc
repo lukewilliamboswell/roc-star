@@ -97,6 +97,8 @@ config = [
 	Task("test-commands", [Use("dev"), Run(["roc-stable", "scripts/test_commands.roc"])]),
 	# Models and recordings that test nothing must say so.
 	Task("test-models", [Use("dev"), Run(["roc-stable", "scripts/test_models.roc"])]),
+	# Link the host with an application that leaks on purpose.
+	Task("test-leaks", [Use("dev"), Run(["roc-stable", "scripts/test_leaks.roc"])]),
 	Task("run-target", [Use("dev"), Run(["roc-stable", "scripts/run_target.roc"])]),
 	# The steps of a release, which .github/workflows/release.yml runs in order.
 	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build_bundle.roc"])]),
