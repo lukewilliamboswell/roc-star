@@ -10,6 +10,8 @@ const fuzz_regions = @import("fuzz_regions.zig");
 const observation = @import("observation.zig");
 /// Public so the native fixture can switch on agent output as a target does.
 pub const agent = @import("perf/agent.zig");
+const commands = @import("commands.zig");
+const verdicts = @import("verdict.zig");
 const Allocator = std.mem.Allocator;
 
 pub const worker_format = "roc-star-worker/1";
@@ -924,6 +926,21 @@ pub fn setSelectorNeeded(needed: bool) void {
     selector_needed = needed;
 }
 
+/// A command that took its input from a suite recording (recorded_commands.zig).
+pub const FromRecording = struct {
+    /// The arguments given, which repeat the command.
+    invocation: []const []const u8,
+    /// A finding's input before it was made smaller. `replay` runs it too.
+    original: ?[]const u8 = null,
+    /// Why a replay that passes is no evidence that the finding is fixed.
+    doubt: ?[]const u8 = null,
+};
+var from_recording: ?FromRecording = null;
+
+pub fn setFromRecording(source: FromRecording) void {
+    from_recording = source;
+}
+
 /// Whether the target's input is a recording of a run (`Model.trace_target`).
 /// Its declared recordings are then all that `check` and a suite run.
 var recorded_input = false;
@@ -1393,6 +1410,20 @@ const ExplorationDiagnostics = struct {
 const ReportDiagnostics = struct {
     examples: []const ExampleDiagnostics = &.{},
     exploration: ExplorationDiagnostics = .{},
+    failure: ?Failure = null,
+};
+
+/// Why a campaign did not pass, for the console, `summary.md` and stdout.
+const Failure = struct {
+    /// One plain sentence.
+    reason: []const u8,
+    /// The failure lines of the log, as they were printed.
+    messages: []const []const u8 = &.{},
+    input_path: ?[]const u8 = null,
+    /// The target's `show` of the input.
+    shown: ?[]const u8 = null,
+    /// Commands to run next, each with what it is for.
+    next: []const [2][]const u8 = &.{},
 };
 
 fn levenshtein(a: []const u8, b: []const u8) usize {
@@ -2204,7 +2235,6 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
     try message.print(allocator, "{s}: {s}; baseline {s}; examples {d}; exploration {s} (attempted {d}, accepted {d}, rejected {d})", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
     if (report.goals.declared != 0) try message.print(allocator, "; {s} {d} of {d} goals", .{ if (commandIs(report.goals.status, "not_graded")) "this input reached" else "reached", report.goals.reached, report.goals.declared });
     try message.append(allocator, '\n');
-    if (recorded_input and report.examples.len == 0 and commandIs(report.outcome, "inconclusive")) try message.print(allocator, "Inconclusive: {s}\n", .{no_recording_message});
     for (diag.examples) |ex| {
         if (ex.shown_mismatch) |drift| {
             if (drift.show_failed) {
@@ -2231,18 +2261,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
         try message.print(allocator, "  {s}\n", .{goal});
     }
     try baselineConsole(allocator, report, &message);
-    // One replayed input that failed is told why here: its report holds the
-    // kind of failure and the log holds the words, which for a recording
-    // (`Model.trace_target`) are the whole verdict.
-    if (commandIs(report.command, "replay") and report.examples.len == 1 and !commandIs(report.examples[0].outcome, "passed")) {
-        const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
-        const line_limit = 1500;
-        for (logFacts(allocator, log_path, report.examples[0].log).messages) |line| {
-            try message.appendSlice(allocator, agent.cut(line, line_limit));
-            if (line.len > line_limit) try message.print(allocator, " ... ({d} more bytes in {s})", .{ line.len - line_limit, log_path });
-            try message.append(allocator, '\n');
-        }
-    }
+    if (diag.failure) |failure| try failureConsole(allocator, failure, report_dir, &message);
     // One replayed input is no campaign, so it is told what it reached.
     if (commandIs(report.goals.status, "not_graded") and report.examples.len == 1) {
         const reached = report.examples[0].goals_reached orelse &.{};
@@ -2251,6 +2270,109 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
     }
     try message.print(allocator, "Report: {s}/report.json\n", .{report_dir});
     writeFd(2, message.items);
+}
+
+/// Why the campaign did not pass, the input it did not pass on, and what to run.
+fn failureConsole(allocator: Allocator, failure: Failure, report_dir: []const u8, message: *std.ArrayList(u8)) !void {
+    const line_limit = 1500;
+    if (failure.messages.len == 0) try message.print(allocator, "Why: {s}\n", .{failure.reason});
+    for (failure.messages) |line| {
+        try message.appendSlice(allocator, agent.cut(line, line_limit));
+        if (line.len > line_limit) try message.print(allocator, " ... ({d} more bytes in {s}/run.log)", .{ line.len - line_limit, report_dir });
+        try message.append(allocator, '\n');
+    }
+    if (failure.shown) |shown| {
+        const limit = 2000;
+        try message.print(allocator, "Input: {s}", .{agent.cut(shown, limit)});
+        if (shown.len > limit) try message.print(allocator, " ... ({d} more bytes)", .{shown.len - limit});
+        try message.append(allocator, '\n');
+    }
+    if (failure.input_path) |path| try message.print(allocator, "Input file: {s}\n", .{path});
+    if (failure.next.len != 0) try message.appendSlice(allocator, "Next:\n");
+    for (failure.next) |next| try message.print(allocator, "  {s}: {s}\n", .{ next[0], next[1] });
+}
+
+/// A name for a file made from the input at `path` that no other input has.
+fn inputName(allocator: Allocator, path: []const u8) []const u8 {
+    const digest = hash(allocator, readFile(allocator, path, max_recording_len) catch path) catch return "input";
+    return digest[0..12];
+}
+
+fn minimizedPath(allocator: Allocator, path: []const u8) []const u8 {
+    return std.fmt.allocPrint(allocator, ".roc-star/minimized/{s}.bin", .{inputName(allocator, path)}) catch ".roc-star/minimized/input.bin";
+}
+
+fn retainedName(allocator: Allocator, path: []const u8) []const u8 {
+    return std.fmt.allocPrint(allocator, "--name=input-{s}", .{inputName(allocator, path)}) catch "--name=input";
+}
+
+/// Whether the minimizer can keep a failure of this kind: it runs the input
+/// in one process and keeps what ends that process.
+pub fn canMinimize(kind: []const u8) bool {
+    if (recorded_input) return false;
+    for ([_][]const u8{ "roc_crash", "assertion", "performance_budget", "leak", "trace_violation", "invalid_observation", "native_crash", "unknown" }) |known| if (commandIs(kind, known)) return true;
+    return false;
+}
+
+/// What `report` failed on, or null when it passed. Rendering the input starts
+/// the target once more, so it is asked for only where it is shown.
+fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8, render: bool) !?Failure {
+    if (commandIs(report.outcome, "passed")) return null;
+    const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
+    const single_input = commandIs(report.command, "replay") or commandIs(report.command, "measure");
+    for (report.examples) |example| {
+        if (commandIs(example.outcome, "passed")) continue;
+        const messages = logFacts(allocator, log_path, example.log).messages;
+        const reason = try verdicts.reason(allocator, example.finding_kind, messages);
+        return try failureOn(allocator, report, .{
+            .reason = if (single_input) reason else try std.fmt.allocPrint(allocator, "example {s}: {s}", .{ example.name, reason }),
+            .messages = messages,
+            .input_path = if (single_input) example.name else example.input_path,
+        }, example.finding_kind orelse "rejected", !single_input, render);
+    }
+    if (commandIs(report.exploration.status, "finding")) {
+        const facts = logFacts(allocator, log_path, report.exploration.log orelse .{});
+        const kind = report.exploration.finding_kind orelse "unknown";
+        const complete = if (report.exploration.original_input_complete) report.exploration.original_input else null;
+        return try failureOn(allocator, report, .{ .reason = try verdicts.reason(allocator, kind, facts.messages), .messages = facts.messages, .input_path = facts.witness orelse complete }, kind, true, render);
+    }
+    if (report.error_message) |message| {
+        const said = if (commandIs(report.outcome, "infrastructure_error")) logFacts(allocator, log_path, report.preparation.log orelse .{}).messages else &.{};
+        return .{ .reason = if (said.len != 0) try verdicts.reason(allocator, "infrastructure_error", said) else message, .messages = said };
+    }
+    const comparison = report.baseline_comparison;
+    if (comparison.exceeded.len != 0) return .{ .reason = try std.fmt.allocPrint(allocator, "example {s} allocates more than the accepted baseline", .{comparison.exceeded[0].example}) };
+    if (comparison.changed_examples.len != 0) return .{ .reason = try std.fmt.allocPrint(allocator, "example {s} has no accepted baseline for its present input", .{comparison.changed_examples[0].example}) };
+    if (report.goals.unreached.len != 0) return .{ .reason = try std.fmt.allocPrint(allocator, "never reached: {s}", .{joinNames(allocator, report.goals.unreached, 20)}) };
+    if (report.exploration.accepted == 0) return .{ .reason = "every input was rejected, so nothing was tested" };
+    return .{ .reason = "the run ended without saying why" };
+}
+
+fn hasBytes(path: []const u8) bool {
+    return (std.Io.Dir.cwd().statFile(io(), path, .{}) catch return false).size > 0;
+}
+
+fn failureOn(allocator: Allocator, report: Report, failure: Failure, kind: []const u8, replayable: bool, render: bool) !Failure {
+    var result = failure;
+    const path = failure.input_path orelse return result;
+    if (render) result.shown = renderShown(allocator, path);
+    var next: std.ArrayList([2][]const u8) = .empty;
+    const budgets = budgetArguments(allocator);
+    const alone = !commandIs(kind, "oom") and !std.mem.startsWith(u8, if (failure.messages.len == 0) "" else failure.messages[0], "[roc-star budget exceeded] growth");
+    if (replayable and alone) try next.append(allocator, .{ "replay it", agentCommand(allocator, report.target, concat(allocator, &.{ "replay", path }, budgets)) });
+    if (alone and canMinimize(kind) and hasBytes(path)) try next.append(allocator, .{ "find a smaller input", agentCommand(allocator, report.target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, budgets)) });
+    if (!commandIs(kind, "rejected")) try next.append(allocator, .{ "keep it as an example", agentCommand(allocator, report.target, &.{ "retain", path, retainedName(allocator, path), "--output=.roc-star/retained" }) });
+    result.next = next.items;
+    return result;
+}
+
+/// The verdict on stdout of the commands that give one (verdict.zig).
+fn printVerdict(allocator: Allocator, report: Report, failure: ?Failure) !void {
+    for ([_][]const u8{ "check", "run", "replay" }) |command| {
+        if (commandIs(report.command, command)) break;
+    } else return;
+    const word: verdicts.Verdict = if (commandIs(report.outcome, "passed")) .passed else if (commandIs(report.outcome, "inconclusive")) .inconclusive else if (commandIs(report.outcome, "infrastructure_error")) .@"error" else .failed;
+    writeFd(1, try verdicts.format(allocator, report.target, word, if (failure) |f| f.reason else null, if (failure) |f| f.shown else null));
 }
 
 /// A goal name inside a Markdown table cell or list item.
@@ -2309,7 +2431,19 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
             }
         }
     }
-    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}{s}{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, diag_section.items, baseline_section, try goalSummary(allocator, report.goals) });
+    var failure_section: std.ArrayList(u8) = .empty;
+    if (diag.failure) |failure| {
+        try failure_section.print(allocator, "\n## Why\n\n{s}\n", .{try markdownText(allocator, failure.reason)});
+        for (failure.messages) |line| try failure_section.print(allocator, "\n    {s}\n", .{agent.cut(line, 1500)});
+        if (failure.input_path) |input| try failure_section.print(allocator, "\nInput: `{s}`\n", .{input});
+        if (failure.shown) |shown| {
+            var doc = agent.Doc.init(allocator);
+            doc.block("    ", shown, 40, 500);
+            try failure_section.print(allocator, "\n{s}", .{doc.buf.items});
+        }
+        for (failure.next) |next| try failure_section.print(allocator, "\n{c}{s}:\n\n    {s}\n", .{ std.ascii.toUpper(next[0][0]), next[0][1..], next[1] });
+    }
+    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n{s}\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}{s}{s}", .{ report.target, report.outcome, report.baseline_status, failure_section.items, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, diag_section.items, baseline_section, try goalSummary(allocator, report.goals) });
     try atomicWrite(allocator, summary_path, summary);
 }
 
@@ -2450,7 +2584,9 @@ fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !voi
     return saveReportWith(allocator, report, report_dir, .{});
 }
 
-fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
+fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, evidence_diag: ReportDiagnostics) !void {
+    var diag = evidence_diag;
+    diag.failure = describeFailure(allocator, report, report_dir, !suite_wire.active()) catch null;
     if (suite_wire.active()) {
         var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
         for (report.examples) |example| _ = preview.emit(allocator, example.input_path) catch null;
@@ -2491,7 +2627,9 @@ fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, 
 
 fn printConsole(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
     if (agent.enabled) return printAgentReport(allocator, report, report_dir, diag);
-    return printResult(allocator, report, report_dir, diag);
+    try printResult(allocator, report, report_dir, diag);
+    // A suite worker's stdout is its telemetry.
+    if (!suite_wire.active()) try printVerdict(allocator, report, diag.failure);
 }
 
 // ---------------------------------------------------------------------------
@@ -2597,13 +2735,13 @@ fn baselineConsole(allocator: Allocator, report: Report, message: *std.ArrayList
     }
 }
 
-/// `EXE [--target=NAME] PART...`, every part one shell word.
+/// `EXE [--target=NAME] PART...` for the shell this was started from.
 pub fn agentCommand(allocator: Allocator, target: []const u8, parts: []const []const u8) []const u8 {
-    var text: std.ArrayList(u8) = .empty;
-    text.appendSlice(allocator, agent.shellWord(allocator, display_executable)) catch {};
-    if (selector_needed) text.print(allocator, " {s}", .{agent.targetWord(allocator, target)}) catch {};
-    for (parts) |part| text.print(allocator, " {s}", .{agent.shellWord(allocator, part)}) catch {};
-    return text.items;
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(allocator, display_executable) catch {};
+    if (selector_needed) argv.append(allocator, commands.targetOption(allocator, target)) catch {};
+    argv.appendSlice(allocator, parts) catch {};
+    return commands.line(allocator, argv.items);
 }
 
 /// This invocation again, in agent mode.
@@ -2658,11 +2796,12 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     if (got <= 0) return .{};
     const text = bytes[0..@intCast(got)];
     const markers = [_][]const u8{
-        "[roc crashed]",                  "[roc expect failed]",
-        "[roc-star budget exceeded]",     "[roc-star leak]",
-        "[roc-star trace violation]",     "[roc-star invalid observation]",
-        "[roc-star observation failure]", "roc-star: ",
-        "ERROR: libFuzzer",               "ALARM: working on the last Unit",
+        "[roc crashed]",                   "[roc expect failed]",
+        "[roc-star budget exceeded]",      "[roc-star leak]",
+        "[roc-star trace violation]",      "[roc-star invalid observation]",
+        "[roc-star observation failure]",  "[roc-star crash probe]",
+        "roc-star: ",                      "ERROR: libFuzzer",
+        "ALARM: working on the last Unit",
     };
     var messages: std.ArrayList([]const u8) = .empty;
     var witness: ?[]const u8 = null;
@@ -2767,7 +2906,7 @@ fn agentWorstCases(doc: *agent.Doc, allocator: Allocator, target: []const u8, pa
         if (input.len != 0) {
             doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", input, agent.flag })});
             const keep = std.fmt.allocPrint(allocator, "--keep-cost={s}{s}:90", .{ metric, if (per_byte) "-per-byte" else "" }) catch "--keep-cost=instructions:90";
-            doc.p("- shrink it keeping the cost: `{s}`\n", .{agentCommand(allocator, target, &.{ "minimize", input, ".roc-star/minimized-worst", keep, agent.flag })});
+            doc.p("- shrink it keeping the cost: `{s}`\n", .{agentCommand(allocator, target, &.{ "minimize", input, minimizedPath(allocator, input), keep, agent.flag })});
         }
     }
     doc.p("- search summary: `{s}`\n", .{path});
@@ -2972,8 +3111,8 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         const changed = report.baseline_comparison.changed_examples;
         doc.p(": {d} example{s} need{s} acceptance: the accepted ceilings describe another input or other regions", .{ changed.len, if (changed.len == 1) "" else "s", if (changed.len == 1) "s" else "" });
     } else if (commandIs(report.outcome, "inconclusive")) {
-        if (recorded_input and report.examples.len == 0) {
-            doc.p(": {s}", .{no_recording_message});
+        if (report.error_message) |message| {
+            doc.p(": {s}", .{message});
         } else if (exploring and report.exploration.accepted == 0) {
             doc.raw(": exploration kept no input, so nothing was tested");
         } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
@@ -3040,7 +3179,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         doc.raw("\n");
         agentMessages(&doc, logFacts(allocator, log_path, example.log));
         if (is_decode) {
-            doc.p("- binary decode failed ({s}) before running the property; re-encode or regenerate the saved witness (`{s}`)\n", .{ @tagName(ex_diag.reject_reason), agentCommand(allocator, target, &.{ "retain", example.input_path, "--name=regression", "--output=.roc-star/retained" }) });
+            doc.p("- binary decode failed ({s}) before running the property; re-encode or regenerate the saved witness (`{s}`)\n", .{ @tagName(ex_diag.reject_reason), agentCommand(allocator, target, &.{ "retain", example.input_path, retainedName(allocator, example.input_path), "--output=.roc-star/retained" }) });
         } else if (commandIs(example.outcome, "rejected")) {
             doc.raw("- the target rejected the input (`Fuzz.reject` or a nonzero outcome): an example must be kept\n");
         }
@@ -3108,12 +3247,12 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
             if (facts.witness == null and !report.exploration.original_input_complete) doc.raw("- the saved input may be incomplete: the worker died while it was being recorded\n");
             const budgets = budgetArguments(allocator);
             doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", path }, concat(allocator, budgets, &.{agent.flag})))});
-            doc.p("- minimize: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "minimize", path, ".roc-star/minimized" }, concat(allocator, budgets, &.{agent.flag})))});
+            if (canMinimize(kind)) doc.p("- minimize: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, concat(allocator, budgets, &.{agent.flag})))});
             if (commandIs(kind, "performance_budget")) {
                 doc.p("- measure its costs: `{s}`\n", .{agentCommand(allocator, target, &.{ "cost", path, agent.flag })});
                 doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", path, agent.flag })});
             }
-            doc.p("- keep it as an example after the fix: `{s}` (prints a `Fuzz.saved` declaration)\n", .{agentCommand(allocator, target, &.{ "retain", path, "--name=regression", "--output=.roc-star/retained" })});
+            doc.p("- keep it as an example after the fix: `{s}` (prints a `Fuzz.saved` declaration)\n", .{agentCommand(allocator, target, &.{ "retain", path, retainedName(allocator, path), "--output=.roc-star/retained" })});
         } else doc.raw("- witness: not saved\n");
     }
     if (report.exploration.worst_case_summary) |summary| number = agentWorstCases(&doc, allocator, target, summary, number);
@@ -3196,9 +3335,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
     if (limits == 0) doc.raw("none\n");
 
     doc.section("Next commands");
-    doc.raw("- rebuild after a change: `roc build --fuzz APP.roc --output=");
-    doc.raw(agent.shellWord(allocator, display_executable));
-    doc.raw("`\n");
+    doc.command("rebuild after a change, to a new file", commands.rebuild(allocator, true, "APP.roc", display_executable));
     if (commandIs(report.baseline_status, "improved")) {
         const improved = report.baseline_comparison.improved;
         doc.p("- tighten the allocation baseline to {d} lower {s}: `{s}`\n", .{ improved.len, plural(improved.len, "value", "values"), acceptCommand(allocator, target, false, true) });
@@ -3455,9 +3592,21 @@ test "shrink rounds count only retained size reductions" {
 fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const u8, options: Options, adapter: Adapter) !u8 {
     if (options.arguments.len != 1) return error.ExpectedOneInput;
     const report_dir = try createReportDirectory(allocator, options.report_dir);
+    const input = options.arguments[0];
+    const original = if (from_recording) |source| source.original else null;
+    if (!commandIs(options.command, "replay") or original == null) return runInput(allocator, executable, target, options, adapter, input, report_dir, true);
+    // The smaller input may fail for another reason than the one found, so a
+    // finding is gone only when both pass.
+    const smaller = try runInput(allocator, executable, target, options, adapter, input, report_dir, false);
+    if (smaller != 0) return smaller;
+    return runInput(allocator, executable, target, options, adapter, original.?, try createReportDirectory(allocator, try std.fs.path.join(allocator, &.{ report_dir, "original" })), true);
+}
+
+/// Run one saved input. A pass is reported only when it is the `last` one.
+fn runInput(allocator: Allocator, executable: []const u8, target: []const u8, options: Options, adapter: Adapter, input: []const u8, report_dir: []const u8, last: bool) !u8 {
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
-    const bytes = try readFile(allocator, options.arguments[0], max_recording_len);
-    const example = Example{ .name = options.arguments[0], .revision = "replay", .bytes = bytes };
+    const bytes = try readFile(allocator, input, max_recording_len);
+    const example = Example{ .name = input, .revision = "replay", .bytes = bytes };
     if (commandIs(options.command, "show")) {
         const input_path = try std.fs.path.join(allocator, &.{ report_dir, "input.bin" });
         const shown_path = try std.fs.path.join(allocator, &.{ report_dir, "shown.txt" });
@@ -3483,6 +3632,8 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
         try atomicWrite(allocator, trace_path, try json(allocator, diagnostic));
     };
     const passed = commandIs(result.outcome, "passed");
+    if (passed and !last) return 0;
+    const doubt: ?[]const u8 = if (passed and commandIs(options.command, "replay")) (if (from_recording) |source| source.doubt else null) else null;
     const reports = try allocator.alloc(ExampleReport, 1);
     reports[0] = result;
     const example_diags = try allocator.alloc(ExampleDiagnostics, 1);
@@ -3492,7 +3643,8 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
         .host_target = hostTarget(),
         .profile = options.profile,
         .command = options.command,
-        .outcome = if (passed) "passed" else "finding",
+        .outcome = if (doubt != null) "inconclusive" else if (passed) "passed" else "finding",
+        .error_message = doubt,
         .baseline_path = try baselinePath(allocator, target, options.baseline),
         .examples = reports,
         .provenance = options.provenance,
@@ -3505,7 +3657,7 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
         },
     };
     try saveReportWith(allocator, report, report_dir, .{ .examples = example_diags });
-    return if (passed) 0 else 1;
+    return if (passed and doubt == null) 0 else 1;
 }
 
 fn retain(allocator: Allocator, argc: usize, argv: [*][*:0]u8, executable: []const u8) !u8 {
@@ -3750,11 +3902,12 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
                         return 1;
                     }
                 }
+                finding.replaced = if (std.Io.Dir.cwd().statFile(io(), output, .{})) |_| true else |_| false;
                 try atomicWrite(allocator, output, partial);
                 if (agent.enabled) {
                     finding.reduced_len = partial.len;
                     printFindingRun(allocator, finding);
-                } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimization stopped at the deadline; kept the smallest witness found so far ({d} of {d} bytes) in {s}; replay it to confirm\n", .{ partial.len, original.len, output }));
+                } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimization stopped at the deadline; kept the smallest witness found so far ({d} of {d} bytes) in {s}{s}\nNext:\n  replay it to confirm: {s}\n", .{ partial.len, original.len, output, if (finding.replaced) ", which replaced an earlier file" else "", agentCommand(allocator, current_target, concat(allocator, &.{ "replay", output }, budgetArguments(allocator))) }));
                 return 0;
             }
         } else |_| {};
@@ -3781,9 +3934,20 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     }
     // libFuzzer may succeed without writing a smaller witness. The command's
     // output contract still holds, with the exact original storage witness.
+    const replaced = if (std.Io.Dir.cwd().statFile(io(), output, .{})) |_| true else |_| false;
     try atomicWrite(allocator, output, candidate);
     finding.reduced_len = candidate.len;
-    if (agent.enabled) printFindingRun(allocator, finding);
+    finding.replaced = replaced;
+    if (agent.enabled) printFindingRun(allocator, finding) else {
+        writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: {s} ({d} of {d} bytes) in {s}{s}\nNext:\n  replay it: {s}\n", .{
+            if (candidate.len < original.len) "smaller failing input" else "no smaller failing input; a copy",
+            candidate.len,
+            original.len,
+            output,
+            if (replaced) ", which replaced an earlier file" else "",
+            agentCommand(allocator, current_target, concat(allocator, &.{ "replay", output }, budgetArguments(allocator))),
+        }));
+    }
     return 0;
 }
 
@@ -3796,6 +3960,8 @@ const FindingRun = struct {
     original_len: usize,
     /// The size of the witness written, when one was.
     reduced_len: ?usize = null,
+    /// Whether that replaced a file that was there.
+    replaced: bool = false,
     timed_out: bool = false,
     exit: u8 = 0,
     error_message: ?[]const u8 = null,
@@ -3841,6 +4007,7 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
             doc.block("", facts.messages[facts.messages.len - 1], 1, 1500);
         } else doc.raw("- message: not in the minimizer's log; the replay below prints it\n");
         agentInput(&doc, allocator, "witness", run.output);
+        if (run.replaced) doc.raw("- it replaced an earlier file of that name\n");
         doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", run.output }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
     } else if (run.exit != 0) {
         doc.raw("### 1. no result\n");
@@ -3885,7 +4052,7 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     {
         const args = allocator.alloc([]const u8, argc -| 1) catch |err| failError(err);
         for (args, 1..) |*arg, i| arg.* = std.mem.span(argv[i]);
-        invocation = args;
+        invocation = if (from_recording) |source| source.invocation else args;
     }
     if (commandIs(command, "retain")) std.c._exit(retain(allocator, argc, argv, executable) catch |err| failError(err));
     if (commandIs(command, "examples")) {
