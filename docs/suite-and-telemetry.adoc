@@ -234,7 +234,7 @@ Common `suite` options:
 `--only=solve,model` or `--only=bench`.
 `--target=NAME`:: Run only one named target from the suite.
 `--time=SECONDS`:: Set the duration of each fuzz campaign.
-`--timeout=SECONDS`:: Bound each target's execution time.
+`--timeout=SECONDS`:: Bound the time on the clock that each target may take.
 `--certify`:: Force independent Binary LRAT proof checking for every `Solve` and
 symbolic `Model` claim in the suite, including proofs above the default
 `certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
@@ -358,7 +358,8 @@ vacuity/necessity/Binary LRAT counts, model extent/reduction/dead-event counts,
 `summary_line`.
 
 |`v_not_run`
-|Targets that were not checked because the run ended first: `target_name`,
+|Targets that were not checked, because the run ended first or because they had
+no recorded input: `target_name`,
 `kind`, `status`, and `stopped_by`. `v_repair_queue` leaves them out.
 
 |`v_suite_overview`
@@ -442,6 +443,10 @@ contract, and `budget_metric`, `budget_limit` and `budget_value` for a budget.
 your program: `interrupted` (Ctrl-C), `deadline` (`--timeout`), `signal` (another
 program killed the worker) or `host` (roc-star could not run or record it).
 
+`targets.status` is `nothing_to_check` for a target without a recorded input,
+such as a property without examples in a build without `--fuzz`. The suite lists
+it as not run, with the reason, and never among the passed.
+
 While a suite runs, `run_meta.status` is `running`. If the suite was killed, it
 stays `running`: such a recording is not complete, whatever its targets say.
 
@@ -514,9 +519,10 @@ when the command itself fails. Every report uses the same sections:
 * `## Findings`, ordered by priority (`repair_class`, failure mode, saved
   witness or diagnostic detail, and a `verify_fix` command that fails until the
   finding is fixed);
-* `## Not run`, for a suite that ended early: the targets that it did not check
-  (`not_run` in JSON). A report of such a run never has exit code 0, and that of
-  an interrupted run has 130;
+* `## Not run`: the targets that the suite did not check (`not_run` in JSON), each
+  with the reason. The report of a suite that ended early never has exit code 0,
+  and that of an interrupted one has 130. A target with nothing to check does not
+  change the exit code;
 * `## Limits`, one line for each factor limiting what the result proves; and
 * `## Next commands` (plus `## Passed` for suites).
 

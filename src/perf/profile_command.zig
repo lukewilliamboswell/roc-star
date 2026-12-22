@@ -31,6 +31,8 @@ const model = @import("model.zig");
 const report = @import("report.zig");
 const unwind = @import("unwind.zig");
 const suite_wire = @import("../suite_wire.zig");
+const memory_limit = @import("../memory_limit.zig");
+const verdicts = @import("../verdict.zig");
 const bench_stats = @import("bench_stats.zig");
 const serve = @import("profile_serve.zig");
 const agent = @import("agent.zig");
@@ -76,6 +78,7 @@ pub const Options = struct {
     timer: sampler.Mode = .ticker,
     unwind: UnwindChoice = .auto,
     source_dirs: std.ArrayList([]const u8) = .empty,
+    memory_limit_mb: u32 = 0,
     serve: bool = false,
     port: ?u16 = null,
     open_browser: bool = true,
@@ -200,6 +203,8 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
         } else if (std.mem.startsWith(u8, arg, "--interval-us=")) {
             options.interval_us = std.fmt.parseInt(u32, arg[14..], 10) catch fail("invalid --interval-us: {s}", .{arg[14..]});
             if (options.interval_us == 0) fail("--interval-us must be positive", .{});
+        } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
+            options.memory_limit_mb = std.fmt.parseInt(u32, arg[15..], 10) catch fail("invalid --memory-limit: {s} (megabytes)", .{arg[15..]});
         } else if (std.mem.startsWith(u8, arg, "--source-dir=")) {
             try options.source_dirs.append(allocator, arg[13..]);
         } else if (std.mem.startsWith(u8, arg, "--unwind=")) {
@@ -226,6 +231,7 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
                 \\  --interval-us=N       sampling interval (default 250)
                 \\  --timer=ticker|itimer what drives the sampling signal (default ticker)
                 \\  --unwind=auto|frame-pointers|tables  how stacks are walked (default auto)
+                \\  --memory-limit=MB     stop when the profile's process holds more, 0 for no limit (default none)
                 \\  --output=DIR          where profile.json and the reports go (default .roc-star/profile)
                 \\  --source-dir=DIR      also look for the app's .roc files here
                 \\  --serve [--port=N] [--no-open]  keep serving the report to profile inputs again
@@ -971,6 +977,55 @@ fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]co
     return items.items;
 }
 
+extern "c" fn pthread_sigmask(how: c_int, set: ?*const std.c.sigset_t, old: ?*std.c.sigset_t) c_int;
+
+/// Whether the memory of this process has been judged, by the thread that
+/// watches it or at the end of the profile.
+var memory_judged: std.atomic.Value(bool) = .init(false);
+
+/// Hold this process to the limit from now on, also in an input that never
+/// returns.
+fn watchMemory(megabytes: u32) void {
+    if (megabytes == 0) return;
+    memory_limit.set(megabytes);
+    if (memory_limit.exceeded() == null) fail("--memory-limit cannot be kept: this system does not say how much memory a process holds", .{});
+    const thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, struct {
+        fn poll(limit: u32) void {
+            // The sampling signal is for the thread that runs the target.
+            if (!native.windows) {
+                var every: std.c.sigset_t = undefined;
+                _ = std.c.sigfillset(&every);
+                _ = pthread_sigmask(std.c.SIG.BLOCK, &every, null);
+            }
+            while (!memory_judged.load(.acquire)) {
+                if (native.windows) native.Sleep(20) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+                if (memory_limit.exceeded() orelse false) endOverLimit(limit);
+            }
+        }
+    }.poll, .{megabytes}) catch fail("--memory-limit cannot be kept: no thread to watch the memory", .{});
+    thread.detach();
+}
+
+/// The peak decides, so a short excess that the thread missed counts too.
+fn settleMemory(megabytes: u32) void {
+    if (megabytes == 0) return;
+    if (memory_limit.exceeded() orelse true) endOverLimit(megabytes);
+    // The thread has begun to say that the limit is passed.
+    if (memory_judged.swap(true, .acq_rel)) while (true) std.Thread.yield() catch {};
+}
+
+/// One process runs every input and holds roc-star's recording too, so the
+/// excess belongs to no input: the profile is inconclusive.
+fn endOverLimit(megabytes: u32) void {
+    if (memory_judged.swap(true, .acq_rel)) return;
+    const why = "Not profiled: the inputs and roc-star's recording of them together held more than the limit of {d} MiB (--memory-limit)";
+    if (!suite_wire.active()) fail(why, .{megabytes});
+    var buffer: [256]u8 = undefined;
+    writeFd(2, std.fmt.bufPrint(&buffer, verdicts.worker_mark ++ why ++ "\n", .{megabytes}) catch "");
+    suite_wire.emit(.verdict, @as(u8, 1));
+    std.c._exit(1);
+}
+
 pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     host = adapter;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -988,6 +1043,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     var source: []const u8 = "";
     const workload = loadWorkload(arena, &options, &source);
     const s = openSession(arena, &options);
+    watchMemory(options.memory_limit_mb);
     const result = profile(s, arena, workload, .{
         .time_s = options.time_s,
         .iterations = options.iterations,
@@ -996,6 +1052,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         .source = source,
     });
     const json = result.json;
+    settleMemory(options.memory_limit_mb);
     if (suite_wire.active()) {
         for (workload) |item| suite_wire.emitWitness(item.bytes, show(arena, item.bytes));
         suite_wire.emitRaw(.profile_report, json);

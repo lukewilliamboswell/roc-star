@@ -242,6 +242,8 @@ var had_keep_cost: bool = false;
 /// `--max-growth=METRIC:EXPONENT`: a complexity claim, judged at the end of
 /// a worst-case search from the fit over the worst input of each size class.
 var growth_claims: [metric_count]?f64 = @splat(null);
+/// Told, at the end of a search, the metrics whose claim it could not judge.
+pub var report_growth: ?*const fn (unjudged: []const u8) void = null;
 /// How far the fitted exponent must exceed the claim, and how good the fit
 /// must be, before a claim fails: fixed per-call overhead bends a log-log
 /// fit, so a small excess is not evidence.
@@ -415,11 +417,23 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
             if (parseOption(arg)) forward(arg);
         };
     }
+    if (found and !judgesGrowth(argc.*, argv.*)) for (growth_claims) |claim| if (claim != null) {
+        fatal("--max-growth is judged over the inputs of a search, so it works only with run, explore and suite", .{});
+    };
     if (per_byte_all) {
         const n = spec_count;
         for (specs[0..n]) |s| if (!s.per_byte) addSpec(.{ .metric = s.metric, .per_byte = true });
     }
     refresh();
+}
+
+/// Whether this command searches for costly inputs, or belongs to a suite,
+/// which reports a claim that it could not judge.
+fn judgesGrowth(argc: c_int, argv: [*][*:0]u8) bool {
+    if (argc < 2 or std.c.getenv("ROC_STAR_SUITE_REPORTER") != null) return true;
+    const command = std.mem.span(argv[1]);
+    return std.mem.startsWith(u8, command, "-") or std.mem.startsWith(u8, command, "__") or
+        std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "explore");
 }
 
 /// Recompute what is measured after budgets change (declared budgets arrive
@@ -1065,6 +1079,20 @@ const SummaryJson = struct {
     entries: []const SummaryEntry,
 };
 
+fn reportGrowth(unjudged: [metric_count]?f64) void {
+    const report = report_growth orelse return;
+    var buffer: [160]u8 = undefined;
+    var used: usize = 0;
+    inline for (@typeInfo(Metric).@"enum".field_names) |field| {
+        const m = @field(Metric, field);
+        if (unjudged[@backingInt(m)] != null) {
+            const text = std.fmt.bufPrint(buffer[used..], "{s}{s}", .{ if (used == 0) "" else ", ", metricFlag(m) }) catch "";
+            used += text.len;
+        }
+    }
+    report(buffer[0..used]);
+}
+
 fn summaryAtExit() callconv(.c) void {
     if (!searching) return;
     flushWitnesses();
@@ -1078,6 +1106,8 @@ fn summaryAtExit() callconv(.c) void {
     progress("[roc-star worst] summary after {d} kept inputs in {d:.1} s (cost feedback {s}):\n", .{ execs, elapsed, if (feedback) "on" else "off" });
     const values = gpa.alloc(f64, reservoir_len) catch return;
     const sizes = gpa.alloc(f64, reservoir_len) catch return;
+    var unjudged = growth_claims;
+    defer reportGrowth(unjudged);
     for (specs[0..spec_count], 0..) |s, i| {
         const st = &states[i];
         if (st.best < 0) continue;
@@ -1117,6 +1147,7 @@ fn summaryAtExit() callconv(.c) void {
             }
             progress("    growth claim size^{d:.2}: {s}\n", .{ c, if (holds) |h| (if (h) "holds" else "FAILS") else "not judged (too few size classes or a poor fit)" });
         }
+        if (holds != null) unjudged[@backingInt(s.metric)] = null;
         var points: std.ArrayList(SizePoint) = .empty;
         if (!s.per_byte or suite_frontier) for (st.class_cost, st.class_len, st.class_seen, 0..) |c, l, seen, class| {
             if (!seen or (!suite_frontier and c == 0)) continue;

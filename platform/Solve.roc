@@ -3389,23 +3389,31 @@ cross_check_target_with = |config| {
 		test!: |input| {
 			values = assignment(input)
 			if !Engine.inside(frozen.decls, values) {
+				Telemetry.failed_check!("Solve.cross_check_target: domain")
 				crash "Solve.cross_check_target: assignment outside the declared domain on ${show(input)}"
 			}
 			match eval_given(frozen, values) {
 				Ok(Bool.False) => Fuzz.reject
-				Err(problem) => crash "Solve.cross_check_target: precondition crashed (${Str.inspect(problem)}) on ${show(input)}"
+				Err(problem) => {
+					Telemetry.failed_check!("Solve.cross_check_target: precondition")
+					crash "Solve.cross_check_target: precondition crashed (${Str.inspect(problem)}) on ${show(input)}"
+				}
 				Ok(Bool.True) => {
 					Star.mark!("precondition satisfied")
 					actual = concrete(input)
 					match eval_output(frozen, values, read) {
 						Ok(expected) => {
 							if expected != actual {
+								Telemetry.failed_check!("Solve.cross_check_target: result")
 								crash "Solve.cross_check_target: symbolic (${show_out(expected)}) disagreed with compiled code (${show_out(actual)}) on ${show(input)}"
 							}
 							Star.mark!("symbolic and concrete agreed")
 							Fuzz.keep
 						}
-						Err(problem) => crash "Solve.cross_check_target: symbolic term crashed (${Str.inspect(problem)}) while compiled code returned ${show_out(actual)} on ${show(input)}"
+						Err(problem) => {
+							Telemetry.failed_check!("Solve.cross_check_target: symbolic crash")
+							crash "Solve.cross_check_target: symbolic term crashed (${Str.inspect(problem)}) while compiled code returned ${show_out(actual)} on ${show(input)}"
+						}
 					}
 				}
 			}

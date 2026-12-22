@@ -403,6 +403,15 @@
       "skip_fuzz": false
     },
     {
+      "name": "engineBoundary",
+      "path": "tests/targets/fixtures/engineBoundary.roc",
+      "seed_hex": "00",
+      "libfuzzer_seed": 2268,
+      "expected_failure": false,
+      "skip_seed": false,
+      "skip_fuzz": true
+    },
+    {
       "name": "fuzzDecodeValidation",
       "path": "tests/targets/fixtures/fuzzDecodeValidation.roc",
       "seed_hex": "0102030405060708",
@@ -467,6 +476,12 @@
     }
   ],
   "skips": [
+    {
+      "name": "engineBoundary",
+      "operation": "fuzz",
+      "reason": "Its inputs crash, hang on a probe and overflow the stack on purpose. The quality step runs each one and checks how it ends. The link is to the guide, since no issue will turn this back on.",
+      "issue": "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/target-design.adoc"
+    },
     {
       "name": "modelTraceRule",
       "operation": "fuzz",
