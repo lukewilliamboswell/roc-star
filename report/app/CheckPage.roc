@@ -84,7 +84,7 @@ CheckPage := [].{
 				),
 				Engine.element(
 					"section",
-					[Engine.class("check-section"), Engine.test_id("check-next")],
+					[Engine.class("check-section"), Engine.test_id("check-next"), Engine.ref("check-next")],
 					[
 						Html.h2("What to do next", ""),
 						Engine.when(props.advice.map(|text| !text.is_empty()), || Engine.element("p", [Engine.class("check-advice"), Engine.test_id("check-advice")], [CheckPage.rich(props.advice)]), || Engine.text("")),
@@ -159,6 +159,16 @@ CheckPage := [].{
 					[Engine.text_s(row.map(|r| Decode.text(r, "name")))],
 				),
 				Engine.element("p", [Engine.class("check-sentence"), Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
+				Engine.state(
+					0.U64,
+					|jumps| Html.div(
+						"narrow-only",
+						[
+							Html.button("What to do next", [Engine.class("suite-quiet check-jump")], jumps.update(|n| n + 1)),
+							Engine.watch_changes(jumps.signal(), |n| if (n == 0) [] else [Engine.command(Engine.scroll_into_view("check-next", { block: Start, behavior: Instant }))], Engine.ignore({})),
+						],
+					),
+				),
 				Engine.when(limit.map(|text| !text.is_empty()), || Engine.element("p", [Engine.class("check-limit"), Engine.test_id("check-limit")], [CheckPage.rich(limit)]), || Engine.text("")),
 			],
 		)

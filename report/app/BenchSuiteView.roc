@@ -384,7 +384,57 @@ BenchSuiteView := [].{
 	}
 
 	measurements : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
-	measurements = |rows| ReportTable.named(
+	measurements = |rows| {
+		ready = rows.map(BenchSuiteView.with_words)
+		Html.div(
+			"",
+			[
+				Html.div("wide-only", [BenchSuiteView.measurement_table(ready)]),
+				# On a phone the table is twice as wide as the screen.
+				Html.div(
+					"narrow-only bench-metrics",
+					[
+						Engine.each(
+							ready.map(Engine.Rows.by_position),
+							|entry| {
+								row = entry.item()
+								Engine.element(
+									"details",
+									[],
+									[
+										Engine.element(
+											"summary",
+											[],
+											[
+												Engine.text_s(row.map(|r| Decode.text(r, "metric_label"))),
+												Engine.element("strong", [Engine.class("mono")], [Engine.text_s(row.map(|r| Decode.text(r, "median_fmt")))]),
+												Engine.element("small", [], [Engine.text_s(row.map(BenchSuiteView.interval))]),
+											],
+										),
+										CheckPage.facts(
+											row.map(
+												|r| [("Measurement", "accuracy"), ("25th percentile", "q1_fmt"), ("75th percentile", "q3_fmt"), ("Median absolute deviation", "mad_fmt")].map(|(label, key)| (label, Decode.text(r, key))),
+											),
+										),
+									],
+								)
+							},
+						),
+					],
+				),
+			],
+		)
+	}
+
+	interval : Decode.Row -> Str
+	interval = |r| if BenchPlots.is_exact(Decode.text(r, "metric")) {
+		"Exact"
+	} else {
+		"95% interval ${Decode.text(r, "ci_low_fmt")} to ${Decode.text(r, "ci_high_fmt")}"
+	}
+
+	measurement_table : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	measurement_table = |rows| ReportTable.named(
 		Called("Selected case measurements"),
 		[
 			BenchSuiteView.col("metric_label", "Metric"),
@@ -396,25 +446,26 @@ BenchSuiteView := [].{
 			BenchSuiteView.col("ci_low_fmt", "95% CI low"),
 			BenchSuiteView.col("ci_high_fmt", "95% CI high"),
 		],
-		rows.map(
-			|rs| rs.map(
-				|r| {
-					m = Decode.text(r, "metric")
-					fmt = |k| BenchSuiteView.format_measure(Decode.number(r, k).map_err(|_| Missing), m)
-					bound = |k| if (BenchPlots.is_exact(m)) "not applicable" else fmt(k)
-					r.concat([
-						("metric_label", friendly(m)),
-						("accuracy", BenchSuiteView.accuracy(m)),
-						("median_fmt", fmt("median")),
-						("q1_fmt", fmt("q1")),
-						("q3_fmt", fmt("q3")),
-						("mad_fmt", fmt("mad")),
-						("ci_low_fmt", bound("ci_low")),
-						("ci_high_fmt", bound("ci_high")),
-					])
-				},
-			),
-		),
+		rows,
+	)
+
+	with_words : List(Decode.Row) -> List(Decode.Row)
+	with_words = |rs| rs.map(
+		|r| {
+			m = Decode.text(r, "metric")
+			fmt = |k| BenchSuiteView.format_measure(Decode.number(r, k).map_err(|_| Missing), m)
+			bound = |k| if (BenchPlots.is_exact(m)) "not applicable" else fmt(k)
+			r.concat([
+				("metric_label", friendly(m)),
+				("accuracy", BenchSuiteView.accuracy(m)),
+				("median_fmt", fmt("median")),
+				("q1_fmt", fmt("q1")),
+				("q3_fmt", fmt("q3")),
+				("mad_fmt", fmt("mad")),
+				("ci_low_fmt", bound("ci_low")),
+				("ci_high_fmt", bound("ci_high")),
+			])
+		},
 	)
 
 	accuracy : Str -> Str
