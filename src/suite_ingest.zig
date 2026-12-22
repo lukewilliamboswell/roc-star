@@ -972,13 +972,16 @@ fn noteIncompleteStacks(a: Allocator, d: db.Database, target: i64, cpu: Json, al
 
 /// Charge every stack to the line of the application nearest its leaf, once.
 /// Time in a builtin or the platform is time that line's call took. A series
-/// that was not recorded stays NULL.
+/// that was not recorded stays NULL. So does a line without a cost when a stack
+/// that may have stopped short reached no line: its cost could belong to any.
 fn saveLineCosts(a: Allocator, d: db.Database, target: i64, probe_seq: i64, assets: Assets, report: Json) !void {
     const frames = rows(get(report, "frames"));
     const stacks = rows(get(report, "stacks"));
-    inline for (.{ "cpu", "alloc_bytes" }, .{ "cpu_samples", "alloc_bytes" }) |series, column| {
+    inline for (.{ "cpu", "alloc_bytes" }, .{ "cpu_samples", "alloc_bytes" }, .{ "cpu", "alloc" }) |series, column, share| {
         const profile = get(get(report, "profiles"), series);
         if (profile == .object) {
+            const whole = (number(get(get(report, "complete"), share)) orelse 0) >= 1;
+            var all_placed = true;
             var costs: std.AutoArrayHashMapUnmanaged([2]i64, i64) = .empty;
             for (rows(get(profile, "weights"))) |pair| {
                 const values = rows(pair);
@@ -996,13 +999,13 @@ fn saveLineCosts(a: Allocator, d: db.Database, target: i64, probe_seq: i64, asse
                     const cost = try costs.getOrPutValue(a, .{ source, line }, 0);
                     cost.value_ptr.* += int(values[1]) orelse 0;
                     break;
-                }
+                } else all_placed = false;
             }
             for (costs.keys(), costs.values()) |place, cost| try d.run(
                 "INSERT INTO profile_coverage_lines(target_id,probe_seq,source_id,line," ++ column ++ ") VALUES (?1,?2,?3,?4,?5) ON CONFLICT(target_id,probe_seq,source_id,line) DO UPDATE SET " ++ column ++ "=excluded." ++ column,
                 .{ target, probe_seq, place[0], place[1], cost },
             );
-            try d.run("UPDATE profile_coverage_lines SET " ++ column ++ "=coalesce(" ++ column ++ ",0) WHERE target_id=?1 AND probe_seq=?2", .{ target, probe_seq });
+            if (whole or all_placed) try d.run("UPDATE profile_coverage_lines SET " ++ column ++ "=coalesce(" ++ column ++ ",0) WHERE target_id=?1 AND probe_seq=?2", .{ target, probe_seq });
         }
     }
 }
@@ -1156,7 +1159,9 @@ test "a line is charged once per stack, and a series that was not recorded stays
     try state.record(&database, 2, .profile_report, report ++ ",\"alloc_bytes\":{\"weights\":[[0,64]]}}}");
     // The recursive `walk` counts its stack once; a stack without code of the
     // application counts nowhere; a file that was not found passes the cost up.
-    try testQuery(database, "SELECT group_concat(line || ':' || coalesce(hits,'-') || ':' || cpu_samples || ':' || coalesce(alloc_bytes,'-'),' ') FROM (SELECT * FROM profile_coverage_lines WHERE target_id=1 ORDER BY line)", "3:2:3:- 5:-:7:- 8:0:0:-");
+    // Line 8 has no known cost: half the CPU stacks stop short, and one of them
+    // reached no line, so its samples may belong here.
+    try testQuery(database, "SELECT group_concat(line || ':' || coalesce(hits,'-') || ':' || coalesce(cpu_samples,'-') || ':' || coalesce(alloc_bytes,'-'),' ') FROM (SELECT * FROM profile_coverage_lines WHERE target_id=1 ORDER BY line)", "3:2:3:- 5:-:7:- 8:0:-:-");
     try testQuery(database, "SELECT group_concat(line || ':' || alloc_bytes,' ') FROM (SELECT * FROM profile_coverage_lines WHERE target_id=2 ORDER BY line)", "3:0 5:64 8:0");
     try testQuery(database, "SELECT trust_level FROM targets WHERE target_id=1", "caveat");
 
