@@ -267,6 +267,9 @@ ProfileView := [].{
 		is_hash = file.count_utf8_bytes() >= 32 and file.to_utf8().all(|b| (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f'))
 		short = if is_hash {
 			"corpus ${Str.from_utf8_lossy(file.to_utf8().take_first(8))}"
+		} else if name.replace_each("\\", "/").contains("/worst-witnesses/") {
+			# A costly input that a fuzz check saved, under a temporary folder.
+			"worst case ${file.drop_suffix(".bin")}"
 		} else {
 			name
 		}
@@ -542,3 +545,5 @@ expect {
 
 expect ProfileView.series_shown(["cpu", "cpu_uninstrumented"], "") == "cpu_uninstrumented"
 expect ProfileView.series_shown(["alloc_bytes"], "cpu") == "alloc_bytes"
+
+expect ProfileView.input_name([("name", "roc-star-suite-bd49cd/4\\worst-witnesses\\12.bin")]) == "worst case 12"

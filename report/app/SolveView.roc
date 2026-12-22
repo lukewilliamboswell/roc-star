@@ -281,7 +281,7 @@ SolveView := [].{
 		share = count.to_f64() / clauses.to_f64()
 		uses_txt = if uses > 0 { " · ×${Fmt.grouped(uses)}" } else { "" }
 		text = "${SolveView.op_words(Decode.text(op, "op_name"))} (${Decode.text(op, "width_bits")}-bit${uses_txt}) · ${Fmt.grouped(count)} clauses (${Fmt.share(share)})"
-		"<svg class=\"suite-svg\" viewBox=\"0 0 600 36\" role=\"img\" aria-label=\"${Fmt.xml(text)}\"><text x=\"0\" y=\"13\" font-size=\"11\" fill=\"var(--ink)\">${Fmt.xml(text)}</text><rect x=\"0\" y=\"20\" width=\"600\" height=\"10\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"0\" y=\"20\" width=\"${Draw.px(share.min(1) * 600)}\" height=\"10\" rx=\"3\" fill=\"var(--c0)\"/></svg>"
+		"<div class=\"chart-bullet\"><span class=\"chart-bullet-name\">${Fmt.xml(text)}</span><span class=\"chart-bullet-track\" aria-hidden=\"true\"><i style=\"width:${Fmt.fixed(share.min(1) * 100, 1)}%\"></i></span></div>"
 	}
 
 	budget : Decode.Row -> Str
@@ -292,7 +292,7 @@ SolveView := [].{
 		ratio = actual.to_f64() / limit.to_f64()
 		fill = if ratio >= 1 { "var(--bad)" } else if ratio >= 0.75 { "var(--warnc)" } else { "var(--c0)" }
 		caption = "${Fmt.grouped(actual)} of ${Fmt.grouped(limit)} conflicts allowed"
-		"<svg viewBox=\"0 0 400 46\" class=\"suite-meter\" role=\"img\" aria-label=\"${caption}\"><text x=\"0\" y=\"12\" font-size=\"11\" fill=\"var(--ink)\">${caption}</text><rect x=\"0\" y=\"19\" width=\"400\" height=\"12\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"0\" y=\"19\" width=\"${Fmt.fixed(ratio.min(1) * 400, 1)}\" height=\"12\" rx=\"3\" fill=\"${fill}\"/></svg>"
+		"<div class=\"chart-bullet\"><span class=\"chart-bullet-name\">${caption}</span><span class=\"chart-bullet-track\" aria-hidden=\"true\"><i style=\"width:${Fmt.fixed(ratio.min(1) * 100, 1)}%;background:${fill}\"></i></span></div>"
 	}
 
 	hex : U64, U64 -> Str

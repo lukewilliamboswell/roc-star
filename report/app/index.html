@@ -465,7 +465,7 @@
       .chart-search, .check-section input { font: inherit; font-size: 13px; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; min-width: 0; }
       .check-section select { font: inherit; font-size: 13px; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; max-width: 100%; text-overflow: ellipsis; }
       .check-section .toolbar select { min-width: 0; }
-      .chart-bullet { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: baseline; }
+      .chart-bullet { max-width: 680px; padding: 6px 0; grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: baseline; }
       .chart-bullet-name { font-family: var(--mono); overflow-wrap: anywhere; }
       .chart-bullet-name small { color: var(--muted); font-family: system-ui, sans-serif; }
       .chart-bullet-track { grid-column: 1 / -1; position: relative; height: 8px; border-radius: 4px; background: var(--sel); }
@@ -513,8 +513,7 @@
       .suite-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap: 10px; margin: 6px 0; }
       .suite-details dt { font-size: 12px; color: var(--muted); }
       .suite-details dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; font-variant-numeric: tabular-nums; }
-      .suite-meter { max-width: 400px; width: 100%; }
-      .suite-meter text, .suite-tape text { font-family: var(--mono); font-size: 10px; }
+      .suite-tape text { font-family: var(--mono); font-size: 10px; }
       .suite-tape { display: block; width: min(100%, 833px); max-height: 34px; }
       .suite-bit-row + .suite-bit-row { margin-top: 8px; border-top: 1px solid var(--line); }
       .suite-variable { margin-bottom: 2px; }
