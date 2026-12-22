@@ -1395,9 +1395,56 @@ fn windowsWorker(arena: std.mem.Allocator, gpa: std.mem.Allocator) !noreturn {
         .cpu_time_s = req.cpu_time_s,
         .interval_us = req.interval_us,
     }, req.what);
-    writeFd(1, std.mem.sliceAsBytes(encodeCase(gpa, &raw, &c)));
+    sendCase(1, gpa, &raw, &c);
     std.c._exit(0);
 }
+
+/// Write what the process of a case measured: when its work was done, at once,
+/// and then the rest.
+fn sendCase(fd: c_int, gpa: std.mem.Allocator, raw: *const capture.RawStacks, c: *const Case) void {
+    writeFd(fd, std.mem.asBytes(&nowNs()));
+    writeFd(fd, std.mem.sliceAsBytes(encodeCase(gpa, raw, c)));
+}
+
+/// The time at the start of what `sendCase` wrote, when that has arrived.
+fn doneAt(received: []const u8) ?u64 {
+    return if (received.len < 8) null else std.mem.readInt(u64, received[0..8], .native);
+}
+
+/// How long one case may take, from the start of its process to the end of its
+/// work. The times of the case decide, not when this process looks: a case that
+/// was done in time is not late for being noticed late, and one that was not is
+/// late although it is over by then.
+const Deadline = struct {
+    started_ns: u64,
+    limit_ns: u64,
+
+    /// How long after the limit the word of a case that was done in time may
+    /// take to arrive.
+    const notice_ns = 100 * std.time.ns_per_ms;
+
+    fn of(started_ns: u64, o: *const Options) Deadline {
+        return .{ .started_ns = started_ns, .limit_ns = secondsNs(caseTimeout(o)) };
+    }
+
+    /// `done_ns` is when its work was done, null until the case says so.
+    fn state(d: Deadline, now_ns: u64, done_ns: ?u64) enum { open, met, late } {
+        if (done_ns) |done| return if (done -| d.started_ns <= d.limit_ns) .met else .late;
+        return if (now_ns -| d.started_ns <= d.limit_ns +| notice_ns) .open else .late;
+    }
+
+    /// How long to wait for the case before looking again: not past a time
+    /// that decides.
+    fn waitMs(d: Deadline, now_ns: u64) u31 {
+        const used = now_ns -| d.started_ns;
+        const end = if (used < d.limit_ns) d.limit_ns else d.limit_ns +| notice_ns;
+        return @intCast(std.math.clamp((end -| used) / std.time.ns_per_ms, 1, 100));
+    }
+
+    fn words(arena: std.mem.Allocator, o: *const Options) []const u8 {
+        return std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)}) catch "timed out";
+    }
+};
 
 fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options, what: Pass) !void {
     var job: WindowsJob = .{ .memory_limit = memoryLimit(o), .out_cap = 512 << 20 };
@@ -1415,28 +1462,32 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
         .interval_us = o.interval_us,
         .what = what,
     });
-    job.deadline_ns = job.started_ns +| secondsNs(caseTimeout(o));
+    const deadline = Deadline.of(job.started_ns, o);
+    var late = false;
     while (job.running()) {
         if (@atomicLoad(bool, &interrupted, .acquire)) job.cancel();
         job.poll(gpa);
+        // One that was cancelled, or failed by itself, says so instead.
+        late = deadline.state(nowNs(), doneAt(job.out.items)) == .late and (late or job.running() or job.succeeded());
+        if (late) job.kill(gpa);
         if (job.running()) native.Sleep(2);
     }
     writeFd(2, job.messages.items);
-    if (!job.succeeded()) {
+    if (late or !job.succeeded()) {
         var buf: [128]u8 = undefined;
-        c.limited = job.timed_out or job.over_limit;
-        c.unfinished = job.timed_out;
-        if (job.timed_out) {
-            c.failed = try std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)});
+        c.limited = late or job.over_limit;
+        c.unfinished = late;
+        if (late) {
+            c.failed = Deadline.words(arena, o);
         } else if (job.over_limit) {
             c.failed = failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
         } else settleEnd(arena, c, if (job.status) |code| .{ .exit = code } else null, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
         return;
     }
-    if (job.out.items.len % 8 != 0) return error.Truncated;
+    if (job.out.items.len < 8 or job.out.items.len % 8 != 0) return error.Truncated;
     const words = try arena.alloc(u64, job.out.items.len / 8);
     @memcpy(std.mem.sliceAsBytes(words), job.out.items);
-    try decodeCase(arena, gpa, raw, c, words);
+    try decodeCase(arena, gpa, raw, c, words[1..]);
 }
 
 /// Run one pass of a case in a child process; a crash marks the case failed.
@@ -1460,6 +1511,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
     var data: [2]c_int = undefined;
     var err: [2]c_int = undefined;
     if (std.c.pipe(&data) != 0 or std.c.pipe(&err) != 0) fail("cannot create a pipe for the case's process", .{});
+    const started = nowNs();
     const pid = fork();
     if (pid < 0) fail("cannot start a process for {s}", .{current_case.?});
     if (pid == 0) {
@@ -1475,8 +1527,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         // The counters must count this process, not the parent.
         counters.afterFork();
         runPass(gpa, raw, w, c, o, what);
-        const words = encodeCase(gpa, raw, c);
-        writeFd(data[1], std.mem.sliceAsBytes(words));
+        sendCase(data[1], gpa, raw, c);
         std.c._exit(0);
     }
     _ = close(data[1]);
@@ -1488,17 +1539,17 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
     var chunk: [65536]u8 = undefined;
     // The child is watched while it runs: a case that runs past the
     // timeout, or whose memory passes the limit, is killed and reported.
-    const started = nowNs();
-    const timeout_ns = secondsNs(caseTimeout(o));
+    const deadline = Deadline.of(started, o);
     const limit_bytes = memoryLimit(o);
     var stopped: ?[]const u8 = null;
+    var late = false;
     while (open > 0) {
         if (stopped == null) {
             if (@atomicLoad(bool, &interrupted, .acquire)) {
                 stopped = "interrupted while it ran";
-            } else if (nowNs() - started >= timeout_ns) {
-                stopped = std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)}) catch "timed out";
-                c.unfinished = true;
+            } else if (deadline.state(nowNs(), doneAt(received.items)) == .late) {
+                stopped = Deadline.words(arena, o);
+                late = true;
             } else if (residentBytes(pid)) |rss| if (rss > limit_bytes) {
                 stopped = std.fmt.allocPrint(arena, "exceeded the memory limit: {s} resident against {s} (--memory-limit)", .{ agent.fmtBytes(arena, @floatFromInt(rss)), agent.fmtBytes(arena, @floatFromInt(limit_bytes)) }) catch "exceeded the memory limit";
             };
@@ -1507,7 +1558,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
                 _ = std.c.kill(pid, .KILL);
             }
         }
-        if (std.c.poll(&fds, fds.len, 100) <= 0) continue;
+        if (std.c.poll(&fds, fds.len, deadline.waitMs(nowNs())) <= 0) continue;
         for (&fds, 0..) |*f, i| {
             if (f.fd < 0 or f.revents == 0) continue;
             const n = std.c.read(f.fd, &chunk, chunk.len);
@@ -1533,8 +1584,19 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
     while (std.c.waitpid(pid, &status, 0) < 0) {}
     const st: u32 = @bitCast(status);
     const exited_ok = std.c.W.IFEXITED(st) and std.c.W.EXITSTATUS(st) == 0;
-    if (exited_ok and received.items.len % 8 == 0) {
-        const words = std.mem.bytesAsSlice(u64, received.items);
+    // It may have ended before it was looked at.
+    if (doneAt(received.items)) |done| if (stopped == null and deadline.state(done, done) == .late) {
+        stopped = Deadline.words(arena, o);
+        late = true;
+    };
+    if (late) {
+        c.failed = stopped;
+        c.limited = true;
+        c.unfinished = true;
+        return;
+    }
+    if (exited_ok and received.items.len >= 8 and received.items.len % 8 == 0) {
+        const words = std.mem.bytesAsSlice(u64, received.items[8..]);
         const aligned = arena.alloc(u64, words.len) catch fail("out of memory", .{});
         for (words, 0..) |v, i| aligned[i] = v;
         if (decodeCase(arena, gpa, raw, c, aligned)) |_| return else |e| {
@@ -5969,4 +6031,29 @@ test "a limit that cannot be judged says which of the reasons it is" {
         try std.testing.expectEqual(null, w.ceiling.ruled_out);
         try std.testing.expectEqual(std.mem.indexOf(u8, expected, "cannot") != null, w.ceiling.never);
     }
+}
+
+test "the times of a case decide whether it met its deadline, not when it was looked at" {
+    const ms = std.time.ns_per_ms;
+    const d: Deadline = .{ .started_ns = 5000 * ms, .limit_ns = 10 * ms };
+    const State = @TypeOf(d.state(0, null));
+    for ([_]struct { now: u64, done: ?u64, state: State }{
+        .{ .now = 5009, .done = null, .state = .open },
+        // Done in time, and the word of it can still be on its way.
+        .{ .now = 5060, .done = null, .state = .open },
+        .{ .now = 5111, .done = null, .state = .late },
+        .{ .now = 5009, .done = 5008, .state = .met },
+        .{ .now = 5090, .done = 5010, .state = .met },
+        .{ .now = 9000, .done = 5010, .state = .met },
+        // Over before anybody looked, and late all the same.
+        .{ .now = 5012, .done = 5011, .state = .late },
+        .{ .now = 9000, .done = 5011, .state = .late },
+    }) |case| try std.testing.expectEqual(case.state, d.state(case.now * ms, if (case.done) |at| at * ms else null));
+
+    // A wait ends when the time does, and is never empty.
+    for ([_][2]u64{ .{ 5000, 10 }, .{ 5008, 2 }, .{ 5010, 100 }, .{ 5095, 15 }, .{ 6000, 1 } }) |case|
+        try std.testing.expectEqual(case[1], d.waitMs(case[0] * ms));
+    const long: Deadline = .{ .started_ns = 0, .limit_ns = std.math.maxInt(u64) };
+    try std.testing.expectEqual(100, long.waitMs(5));
+    try std.testing.expectEqual(State.open, long.state(5, null));
 }
