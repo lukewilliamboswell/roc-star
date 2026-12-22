@@ -1300,12 +1300,7 @@ test "a child that something else stopped is no finding" {
     try std.testing.expectEqual(null, ChildEnd.of(.{ .exit_code = 2 }, .{}).finding());
 }
 
-fn monotonicMilliseconds() u64 {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var now: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &now) != 0) fail("could not read monotonic clock");
-    return @as(u64, @intCast(now.sec)) * 1000 + @as(u64, @intCast(now.nsec)) / 1_000_000;
-}
+const monotonicMilliseconds = native.nowMs;
 
 var target_argument: ?[]const u8 = null;
 var performance_arguments: []const []const u8 = &.{};

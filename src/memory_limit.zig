@@ -225,15 +225,18 @@ const MemoryCounters = extern struct {
     working_set: usize,
     others: [6]usize,
 };
-extern "kernel32" fn K32GetProcessMemoryInfo(*anyopaque, *MemoryCounters, u32) callconv(.winapi) c_int;
-extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+// Only Windows has these: see `win32` in native.zig.
+const win32 = if (native.windows) struct {
+    extern "kernel32" fn K32GetProcessMemoryInfo(*anyopaque, *MemoryCounters, u32) callconv(.winapi) c_int;
+    extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+} else struct {};
 
 /// The most memory that this process has had resident.
 fn peakBytes() ?u64 {
     if (native.windows) {
         var counters: MemoryCounters = undefined;
         counters.size = @sizeOf(MemoryCounters);
-        return if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, counters.size) != 0) counters.peak_working_set else null;
+        return if (win32.K32GetProcessMemoryInfo(win32.GetCurrentProcess(), &counters, counters.size) != 0) counters.peak_working_set else null;
     }
     // On Linux `getrusage` starts from the peak of the process that started
     // this one, so ask the system about this program alone.

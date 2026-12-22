@@ -32,6 +32,7 @@ test {
     _ = @import("exit_cause.zig");
     _ = @import("minimize.zig");
     _ = @import("crash_probe.zig");
+    _ = @import("native.zig");
     if (!@import("native.zig").windows) _ = @import("c_malloc.zig");
     _ = @import("coverage.zig");
     _ = @import("windows_job.zig");
