@@ -41,7 +41,7 @@ pub const Frame = struct {
 pub const max_frames_per_pc = 64;
 
 pub const Function = struct { name: []const u8, module: []const u8, decl_line: u32, low_pc: usize, high_pc: usize, kind: Kind = .roc };
-pub const LineRow = struct { pc: usize, module: []const u8, line: u32 };
+pub const LineRow = struct { pc: usize, module: []const u8, line: u32, kind: Kind = .roc };
 
 const none: u32 = std.math.maxInt(u32);
 
@@ -56,6 +56,7 @@ pub const Symbolizer = struct {
     /// Slid copies of the tables returned by `functions` / `lineRows`.
     functions_slid: []const Function,
     rows_slid: []const LineRow,
+    declared: []const Function,
     /// Names generated at resolve time for addresses nothing knows ("0x...").
     hex_names: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
 
@@ -103,8 +104,10 @@ pub const Symbolizer = struct {
             if (r.end_sequence) continue;
             // Keep only the last row at an address; it is the one that applies.
             if (i + 1 < dwarf.rows.len and dwarf.rows[i + 1].addr == r.addr and !dwarf.rows[i + 1].end_sequence) continue;
-            rows.appendAssumeCapacity(.{ .pc = @as(usize, @intCast(r.addr)) +% slide, .module = r.module, .line = r.line });
+            rows.appendAssumeCapacity(.{ .pc = @as(usize, @intCast(r.addr)) +% slide, .module = r.module, .line = r.line, .kind = dwarf.kindAt(r.module, r.line, dwarf.nodeAt(r.addr)) });
         }
+        const declared = try a.alloc(Function, dwarf.funcs.len);
+        for (dwarf.funcs, declared, 0..) |f, *out, i| out.* = .{ .name = f.display, .module = f.module, .decl_line = f.decl_line, .low_pc = 0, .high_pc = 0, .kind = compilerModule(f.module) orelse kindOfOrigin(dwarf.origin.ofFunction(@intCast(i))) };
         return .{
             .gpa = gpa,
             .arena_state = arena.state,
@@ -114,6 +117,7 @@ pub const Symbolizer = struct {
             .dwarf = dwarf,
             .functions_slid = funcs,
             .rows_slid = rows.items,
+            .declared = declared,
         };
     }
 
@@ -190,6 +194,12 @@ pub const Symbolizer = struct {
         // a module's code into a builtin it calls: neither is shared code.
         if (std.mem.eql(u8, other, "Builtin") or std.mem.eql(u8, module, "Builtin")) return "";
         return other;
+    }
+
+    /// Every Roc function, also those that exist only inlined; without
+    /// addresses.
+    pub fn declaredFunctions(self: *const Symbolizer) []const Function {
+        return self.declared;
     }
 
     /// Line-table rows for Roc code, sorted by address (for line coverage).

@@ -644,6 +644,11 @@ const AxisGrowth = struct {
     fit: ?stats.Growth = null,
     /// Why there is no fit.
     reason: []const u8 = "",
+    /// Whether the declared `max_growth` was judged here, and exceeded.
+    judged: bool = false,
+    over: bool = false,
+    /// Why it was not judged.
+    unjudged: []const u8 = "",
 };
 
 const CeilingVerdict = struct {
@@ -670,7 +675,7 @@ const Attribution = struct {
     profiled: bool = false,
 
     /// Below this share findings name no functions.
-    pub const withhold_below = 0.8;
+    pub const withhold_below = model.stacks_needed;
     /// Below this share findings say their shares are a lower bound.
     pub const caveat_below = 0.98;
 
@@ -3047,10 +3052,15 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
                 try j.write(a.at);
                 try j.objectField("metric");
                 try j.write(headlineName());
-                if (a.fit) |f| try writeGrowth(&j, f) else {
+                if (a.fit) |f| try writeGrowth(&j, f);
+                if (a.fit == null or a.unjudged.len > 0) {
                     try j.objectField("reason");
-                    try j.write(a.reason);
+                    try j.write(if (a.unjudged.len > 0) a.unjudged else a.reason);
                 }
+                try j.objectField("judged");
+                try j.write(a.judged);
+                try j.objectField("over");
+                try j.write(a.over);
                 try j.endObject();
             }
             try j.endArray();
@@ -3845,8 +3855,8 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         if (std.mem.indexOf(u8, missing.items, x.row.module) != null) continue;
         missing.print(arena, "{s}{s}", .{ if (missing.items.len == 0) "" else ", ", x.row.module }) catch {};
     };
-    for (model.mismatched.keys(), model.mismatched.values()) |module, path| {
-        doc.p("- no excerpts from {s}: {s}\n", .{ module, path });
+    for (model.mismatched.keys(), model.mismatched.values()) |module, refusal| {
+        doc.p("- no excerpts from {s}: {s}: {s}\n", .{ module, refusal.path, refusal.reason });
         limits += 1;
     }
     if (missing.items.len > 0) {
@@ -4407,22 +4417,27 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
     const c = w.plan.max_growth orelse return;
     var unjudged: std.ArrayList(u8) = .empty;
     var tighter: ?Shape = null;
-    for (w.axes.items) |a| {
+    for (w.axes.items) |*a| {
         const g = a.fit orelse {
-            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.reason });
+            a.unjudged = a.reason;
+            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         };
         if (g.step_to > 0 or g.low == .irregular) {
-            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, try shapeWords(arena, g) });
+            a.unjudged = try shapeWords(arena, g);
+            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         }
         // The spread of the headline runs settles no shape.
         if (std.mem.eql(u8, a.name, w.axis)) if (headlineRow(w)) |row| if (row.unsettled()) {
-            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, growthLine(arena, row) });
+            a.unjudged = growthLine(arena, row);
+            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         };
         w.ceiling.judged = true;
+        a.judged = true;
         if (overCeiling(g, c)) {
+            a.over = true;
             if (!w.ceiling.over) {
                 w.ceiling.over = true;
                 w.ceiling.axis = a.name;
