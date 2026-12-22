@@ -4289,6 +4289,11 @@ test "a worker that Ctrl-C or another program ended is not a finding" {
         try std.testing.expect(!outsideSignal(.SEGV) and !outsideSignal(.ABRT));
     }
 
+    // Mutants that the deadline left untried give their member that cause, and
+    // one that failed by itself does not.
+    try std.testing.expectEqual(StopCause.deadline, mutantStop(&.{.{ .slot = 1, .name = "one", .outcome = "Error", .phase = "skipped" }}, 1).?);
+    try std.testing.expect(mutantStop(&.{.{ .slot = 1, .name = "one", .outcome = "Error" }}, 1) == null);
+
     // Without the column, only the words of an earlier release count.
     const old: SchemaCaps = .{};
     const unused: db.Database = undefined;
