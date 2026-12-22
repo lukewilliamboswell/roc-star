@@ -104,13 +104,24 @@ const WorkerWire = struct {
 pub const TraceFacts = struct {
     /// The start state came from the recording and not from the machine.
     from_snapshot: bool = false,
+    /// Null when the target names no hidden steps. Otherwise the fewest steps
+    /// that the recording does not hold and its explanation needs, and the
+    /// most states the run may have been in at one time.
+    hidden_steps: ?u64 = null,
+    possible_states: ?u64 = null,
+    /// What the recorded events alone would have got; empty when accepted.
+    without_hidden: []const u8 = "",
+    /// Why the search for hidden steps gave no verdict. The target then
+    /// rejects the input, which decides nothing about the recording.
+    undecided: ?[]const u8 = null,
 };
 
 /// Of the one input this worker checks.
 var trace_facts: ?TraceFacts = null;
 
 pub fn traceFacts(bytes: []const u8) void {
-    trace_facts = (std.json.parseFromSlice(TraceFacts, std.heap.c_allocator, bytes, .{}) catch |err| failError(err)).value;
+    // `bytes` is freed when the target returns.
+    trace_facts = (std.json.parseFromSlice(TraceFacts, std.heap.c_allocator, bytes, .{ .allocate = .alloc_always }) catch |err| failError(err)).value;
 }
 
 const PreparationWire = struct { format: []const u8, examples: []const Example, goals: []const []const u8 = &.{} };
@@ -1351,7 +1362,22 @@ const ExampleReport = struct {
     diagnostics: ?std.json.Value = null,
     /// The declared goals this input reached, when it was kept.
     goals_reached: ?[]const []const u8 = null,
+    /// Why a trace target decided nothing about this recording, when `outcome`
+    /// is `undecided`.
+    undecided: ?[]const u8 = null,
 };
+
+/// Whether some example did not pass and none of those failed: a trace target
+/// left every one of them undecided.
+fn onlyUndecided(examples: []const ExampleReport) bool {
+    var found = false;
+    for (examples) |example| {
+        if (commandIs(example.outcome, "passed")) continue;
+        if (example.undecided == null) return false;
+        found = true;
+    }
+    return found;
+}
 
 /// The first input that reached a goal: a declared example, an input of the
 /// corpus exploration started from (which includes copies of the examples), or
@@ -2076,6 +2102,10 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     if (goals_declared) |declared| declared.* = wire.goals_declared;
     report.outcome = if (!wire.accepted) "rejected" else if (!wire.metric_valid) "invalid_metrics" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "incomplete_observations" else "passed";
     report.finding_kind = if (!wire.accepted) null else if (!wire.metric_valid) "invalid_observation" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "invalid_observation" else null;
+    if (!wire.accepted) if (wire.trace) |facts| if (facts.undecided) |why| {
+        report.outcome = "undecided";
+        report.undecided = why;
+    };
     if (example.shown_sha256.len != 0 and !diag.reject_reason.isDecodeFailure()) {
         diag.shown_mismatch = checkShownDrift(allocator, executable, example, input_path, report_dir, index, log_path, options.timeout_ms);
     }
@@ -2425,8 +2455,14 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
     if (commandIs(report.outcome, "passed")) return null;
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
     const single_input = commandIs(report.command, "replay") or commandIs(report.command, "measure");
+    const undecided = onlyUndecided(report.examples);
     for (report.examples) |example| {
         if (commandIs(example.outcome, "passed")) continue;
+        if (example.undecided) |why| {
+            // An example that failed says more.
+            if (!undecided) continue;
+            return .{ .reason = if (single_input) why else try std.fmt.allocPrint(allocator, "example {s}: {s}", .{ example.name, why }), .input_path = if (single_input) example.name else example.input_path };
+        }
         const messages = logFacts(allocator, log_path, example.log).messages;
         const reason = try inputReason(allocator, example.finding_kind, messages, example.diagnostics);
         return try failureOn(allocator, report, .{
@@ -3322,6 +3358,8 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         agentMessages(&doc, logFacts(allocator, log_path, example.log));
         if (is_decode) {
             doc.p("- binary decode failed ({s}) before running the property; re-encode or regenerate the saved witness (`{s}`)\n", .{ @tagName(ex_diag.reject_reason), agentCommand(allocator, target, &.{ "retain", example.input_path, retainedName(allocator, example.input_path), "--output=.roc-star/retained" }) });
+        } else if (example.undecided) |why| {
+            doc.p("- {s}\n", .{why});
         } else if (commandIs(example.outcome, "rejected")) {
             doc.raw("- the target rejected the input (`Fuzz.reject` or a nonzero outcome): an example must be kept\n");
         }
@@ -3551,7 +3589,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         report_diag.examples = try example_diags.toOwnedSlice(allocator);
         report.goals = try tally.report(allocator, goals_required);
         if (!valid) {
-            report.outcome = "finding";
+            report.outcome = if (onlyUndecided(report.examples)) "inconclusive" else "finding";
             report.baseline_status = "not_checked";
             report.exploration = .{ .status = "skipped", .skipped_reason = "example_checks_failed" };
             try saveReportWith(allocator, report, report_dir, report_diag);
@@ -3786,7 +3824,7 @@ fn runInput(allocator: Allocator, executable: []const u8, target: []const u8, op
         .host_target = hostTarget(),
         .profile = options.profile,
         .command = options.command,
-        .outcome = if (doubt != null) "inconclusive" else if (passed) "passed" else "finding",
+        .outcome = if (doubt != null or result.undecided != null) "inconclusive" else if (passed) "passed" else "finding",
         .error_message = doubt,
         .baseline_path = try baselinePath(allocator, target, options.baseline),
         .examples = reports,

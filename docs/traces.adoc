@@ -321,9 +321,10 @@ names the goals it reached; `--detailed` also names the goals it did not.
 record.
 `unreadable`:: The recording was made at a setting the machine cannot use, a
 row does not fit the row type, or `decode` refused the rows.
+`inconclusive`:: The search for <<hidden-steps,hidden steps>> reached a limit.
 
 `validate` exits with `0` when every recording is accepted, `1` when one is
-rejected, incomplete or unreadable, and `2` when it could not do all of its
+rejected, incomplete, unreadable or inconclusive, and `2` when it could not do all of its
 work. That includes a query that returns no rows or does not fix their order,
 and a database that does not say whether its recording is whole.
 
@@ -428,6 +429,7 @@ The first line of a failure says which kind it is:
 recording rejected: ...      the machine refused an event, a rule broke, or the run stopped where `finished` is false
 recording incomplete: ...    the recording lost records or its run did not end; the machine was not run
 recording unreadable: ...    a setting the machine cannot use, a row that does not fit, or `decode` failed
+recording inconclusive: ...  the search for hidden steps reached a limit
 ----
 
 A rejection names the rule or the reason for a refusal, the index of the event
@@ -460,10 +462,59 @@ A rejection has one of these causes. Check them in this order:
   combined step, or let `advance` skip a record that changes nothing, and say
   so in the machine. Do not edit the recording to hide the difference.
 . *Something happened that the recorder cannot see*, such as a message lost on
-  the network. Record it if you can. Do not loosen `allows` until the
-  recording passes: a machine that accepts the loss anywhere also accepts a
-  program that drops the message itself.
+  the network. Record it if you can. Otherwise name the step; see
+  <<hidden-steps>>. Do not loosen `allows` until the recording passes: a
+  machine that accepts the loss anywhere also accepts a program that drops the
+  message itself.
 . *The program is wrong.*
+
+[#hidden-steps]
+== Explain a step the recorder cannot see
+
+A program sends a message, gets no answer and sends it again. The network lost
+the first one, and no recorder can write that down. A machine whose link holds
+one message refuses the second `Send`. Give the machine a `Lose` event, and
+tell the target when it can happen without a record:
+
+[source,roc]
+----
+losses : Model.Hidden(State, Event)
+losses = Model.hidden_steps({ events: |state| state.held.map(|id| Lose(id)) })
+
+target = Model.trace_target({ name: "link", machine, needs: [], decode, allows, finished, hidden: losses })
+----
+
+Before each recorded event, and after the last, the run may take hidden steps.
+`validate` follows every state the run may then be in, and accepts the
+recording if one way through fits. It says what it had to suppose:
+
+[source,text]
+----
+accepted	capture	3 rows	...	reached 1 of 1 goals
+  It is allowed only with 1 hidden step, the fewest that explain it, for its 3 rows. Without it: recording rejected: Refused({ at: 1, why: "the link is full" }) of 3 events; ...
+----
+
+Read that line. A loss now and then is what you declared; a hidden step for
+every second row means that the machine explains too much. Two habits keep the
+check strong:
+
+* List a hidden event only in the states where it can happen, and only events
+  that the program itself does not cause. `allows` is not asked about them.
+* Keep a recording that must be rejected, and check it in `roc test` with
+  `Model.check_recording`. If a new hidden event makes it pass, the event is
+  too broad.
+
+Rules are checked in every state and on every step, the hidden ones too. A way
+through that breaks a rule is dropped, because the run may not have gone that
+way. So the recording is rejected only when every way through ends in a broken
+rule, a refused event or an unfinished state. A goal counts as reached only if
+every way with the fewest hidden steps reaches it.
+
+The search follows at most 1000 possible states at a time and 10 hidden steps
+between two records; set `max_states` and `max_steps` to change that. A
+recording that reaches a limit is `inconclusive`, with exit status `1`, even if
+some way through fits. To avoid that, make sure that hidden events run out:
+`Lose` does, because it empties the link.
 
 [#what-accepted-guarantees]
 == What an accepted recording guarantees
