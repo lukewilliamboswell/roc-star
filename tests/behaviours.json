@@ -1072,7 +1072,7 @@
     {
       "id": "MUT-04",
       "promise": "A mutant that runs out of time on an input that the unchanged property did not run is neither killed nor survived.",
-      "why": "The unchanged property may be as slow there, so counting it as killed would raise the score of weak checks. It takes ten seconds because only the default time limit of an input ends the search.",
+      "why": "The unchanged property may be as slow there, so counting it as killed would raise the score of weak checks.",
       "verdict": "not judged",
       "program": "battery",
       "run": [
@@ -1094,6 +1094,7 @@
         "[verified]"
       ],
       "budget_ms": 11500,
+      "slow_because": "Only the default limit of 10 seconds for each input stops the mutant. Neither `suite` nor the target can set a shorter one.",
       "twin": "MUT-01"
     },
     {
@@ -3481,6 +3482,11 @@
       "id": "BUD-13",
       "promise": "Noisy metrics fail only when the minimum of five runs is over.",
       "because": "Only noise shows it, and a row must not depend on noise."
+    },
+    {
+      "id": "BEN-16",
+      "promise": "A growth limit that is not judged says which growth is ruled out all the same.",
+      "because": "It depends on the machine: with hardware counters the same program is judged, and noise can leave nothing ruled out. src/perf/bench_command.zig tests the text, and src/perf/growth_limit.zig the exponent on recorded and noisy times."
     },
     {
       "id": "BEN-14",
