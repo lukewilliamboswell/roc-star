@@ -337,7 +337,8 @@ list cases by size.
 Duplicate cases are measured once. Sizes `0` and `1` are measured but
 excluded from the growth fit, which operates on the logarithm of size; the
 output notes when sizes were excluded or when too few sizes remain to fit. A
-workload with no cases is reported as not measured while the rest continue. A
+workload with no cases is reported as not measured while the rest continue, and
+fails if it declares `max_growth`, which can then never be checked. A
 run shorter than the clock's tick prints as `<42 ns`, and function shares are
 omitted when fewer than 50 CPU samples were collected.
 
