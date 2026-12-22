@@ -58,9 +58,13 @@ ReportApp := [Report].{
 			suite_active: Engine.cell(""),
 			suite_secondary: Engine.cell(""),
 			suite_focus: Engine.cell(""),
-			suite_moves: Engine.cell({ serial: 0.U64, how: Stay }),
+			suite_moves: Engine.cell({ serial: 0.U64, how: Stay, frame: Narrow, to: Route.parse("") }),
 			suite_followed: Engine.cell({ to: "", how: Back("") }),
 			suite_ahead: Engine.cell(""),
+			suite_wide: Engine.cell(False),
+			suite_expanded: Engine.cell(False),
+			suite_picked: Engine.cell(0.U64),
+			suite_strip: Engine.cell({ on: 0.U64, tip: 0.U64 }),
 			suite_tab: Engine.cell(""),
 			suite_menu: Engine.cell(""),
 			suite_panel: Engine.cell(SuiteView.initial),
@@ -138,7 +142,7 @@ ReportApp := [Report].{
 
 	program : Engine.Program
 	program = Engine.program_store(
-		{ storage_keys: [SuiteApp.theme_key, SuiteApp.shell_key], max_inflight: 32 },
+		{ storage_keys: [SuiteApp.theme_key, SuiteApp.shell_key], max_inflight: 32, media: [SuiteApp.wide_query] },
 		|boot| {
 			cells = ReportApp.cell_set
 			location = Route.parse(boot.url)
@@ -148,6 +152,8 @@ ReportApp := [Report].{
 				.with_initial(cells.suite_active, Route.selection(location, "case"))
 				.with_initial(cells.suite_secondary, Route.selection(location, "diff_case"))
 				.with_initial(cells.suite_tab, Route.selection(location, "tab"))
+				.with_initial(cells.suite_wide, Engine.boot_media(boot, SuiteApp.wide_query) ?? False)
+				.with_initial(cells.suite_expanded, SuiteApp.is_full(location))
 				.with_initial(cells.suite_theme, SuiteApp.theme_of(Engine.boot_storage(boot, SuiteApp.theme_key) ?? ""))
 				.with_initial(cells.suite_shell, Engine.boot_storage(boot, SuiteApp.shell_key) ?? "")
 		},
@@ -164,6 +170,10 @@ ReportApp := [Report].{
 					moves: cells.suite_moves,
 					followed: cells.suite_followed,
 					ahead: cells.suite_ahead,
+					wide: cells.suite_wide,
+					expanded: cells.suite_expanded,
+					picked: cells.suite_picked,
+					strip: cells.suite_strip,
 					tab: cells.suite_tab,
 					menu: cells.suite_menu,
 					panel: cells.suite_panel,

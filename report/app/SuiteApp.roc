@@ -29,6 +29,10 @@ SuiteApp := [].{
 	## scrolls. `ToRow` is a link to a list: it scrolls to that element too.
 	Move : [ToContent, Stay, Back(Str), ToRow(Str)]
 
+	## What the window shows: the list with a target beside it, a target with all
+	## the room there is, or one of the two where there is no room for both.
+	Frame : [Split, Full, Narrow]
+
 	Cells(st) : {
 		location : Engine.Cell(st, Route.Location),
 		cache : Engine.Cell(st, List(SuiteApp.Entry)),
@@ -40,7 +44,7 @@ SuiteApp := [].{
 		active : Engine.Cell(st, Str),
 		secondary : Engine.Cell(st, Str),
 		focus : Engine.Cell(st, Str),
-		moves : Engine.Cell(st, { serial : U64, how : SuiteApp.Move }),
+		moves : Engine.Cell(st, { serial : U64, how : SuiteApp.Move, frame : SuiteApp.Frame, to : Route.Location }),
 
 		## The link that was just followed. The browser changes the address after
 		## the click, and the view moves with it.
@@ -48,6 +52,15 @@ SuiteApp := [].{
 
 		## The address of a check that the pointer or the focus is on.
 		ahead : Engine.Cell(st, Str),
+
+		## Whether there is room for the list and a target beside each other, and
+		## whether the reader gave the target all of it.
+		wide : Engine.Cell(st, Bool),
+		expanded : Engine.Cell(st, Bool),
+
+		## The target that was shown last, for an address that names none.
+		picked : Engine.Cell(st, U64),
+		strip : Engine.Cell(st, SuiteView.Strip),
 
 		## The open detail tab and the open menu of the top bar.
 		tab : Engine.Cell(st, Str),
@@ -135,7 +148,7 @@ SuiteApp := [].{
 
 	## Everything to have at hand: what is shown, the state of the run, and
 	## the checks the reader is likely to open next.
-	asks : { loc : Route.Location, cache : List(SuiteApp.Entry), refresh : U64, ahead : Str } -> List(SuiteApp.Ask)
+	asks : { loc : Route.Location, cache : List(SuiteApp.Entry), refresh : U64, ahead : Str, all : List(Decode.Row), shown : List(Decode.Row) } -> List(SuiteApp.Ask)
 	asks = |v| {
 		token = v.loc.token
 		own = Route.api(v.loc)
@@ -157,8 +170,7 @@ SuiteApp := [].{
 		if SuiteApp.running(run) or !ready(own) {
 			return shown
 		}
-		rows = Decode.rows(Api.contents(run), "targets")
-		near = SuiteApp.neighbours(rows, SuiteApp.current_target(Api.contents(run), v.loc))
+		near = SuiteApp.neighbours(v.all, v.shown, Route.id_of(v.loc.page))
 		likely = [near.next, near.previous].keep_if(|r| !r.is_empty()).map(|r| SuiteView.target_href(r, token)).append(v.ahead).drop_if(Str.is_empty)
 		wanted = likely.fold(
 			[],
@@ -178,7 +190,7 @@ SuiteApp := [].{
 		listed = [1.U64, 2, 3].map(|n| [("target_id", n.to_str()), ("kind", "solve"), ("name", "c")])
 		run = |status| { path: Route.run_api, token: "k", revision: 0, content: Loaded([("run_meta", [[("status", status)]]), ("targets", listed)]), problem: "" }
 		own = { path: "/api/solve/2", token: "k", revision: 0, content: Loaded([]), problem: "" }
-		paths = |cache| SuiteApp.asks({ loc: Route.parse("#/solve/2?token=k"), cache, refresh: 0, ahead: "" }).map(|a| a.path)
+		paths = |cache| SuiteApp.asks({ loc: Route.parse("#/solve/2?token=k"), cache, refresh: 0, ahead: "", all: listed, shown: listed }).map(|a| a.path)
 		paths([]) == ["/api/solve/2", Route.run_api]
 			and paths([run("ok"), own]) == ["/api/solve/2", Route.run_api, "/api/solve/3", "/api/solve/1"]
 			and paths([run("running"), own]).len() == 2
@@ -186,20 +198,76 @@ SuiteApp := [].{
 
 	## Go to `location`, and drop every choice that belongs to what was shown.
 	clear : SuiteApp.Cells(st), Route.Location -> List(Engine.Write(st))
-	clear = |cells, location| [
-		cells.cache.update(|cache| SuiteApp.opened(cache, location)),
-		cells.location.set(location),
-		cells.active.set(Route.selection(location, "case")),
-		cells.secondary.set(Route.selection(location, "diff_case")),
-		cells.focus.set(""),
-		cells.tab.set(Route.selection(location, "tab")),
-		cells.menu.set(""),
-		cells.ahead.set(""),
-		cells.panel.update(|p| { ..p, held: False }),
-	]
+	clear = |cells, location| {
+		id = Route.id_of(location.page)
+		[
+			cells.cache.update(|cache| SuiteApp.opened(cache, location)),
+			cells.location.set(location),
+			cells.active.set(Route.selection(location, "case")),
+			cells.secondary.set(Route.selection(location, "diff_case")),
+			cells.focus.set(""),
+			cells.tab.set(Route.selection(location, "tab")),
+			cells.menu.set(""),
+			cells.ahead.set(""),
+			cells.panel.update(|p| { ..p, asked: id }),
+			cells.picked.update(
+				|before| if id == 0 {
+					before
+				} else {
+					id
+				},
+			),
+		]
+	}
 
-	go : SuiteApp.Cells(st), Route.Location, SuiteApp.Move -> List(Engine.Write(st))
-	go = |cells, location, how| SuiteApp.clear(cells, location).append(cells.moves.update(|m| { serial: m.serial + 1, how }))
+	go : SuiteApp.Cells(st), Route.Location, SuiteApp.Move, SuiteApp.Frame -> List(Engine.Write(st))
+	go = |cells, location, how, frame| SuiteApp.clear(cells, location).append(cells.moves.update(|m| { serial: m.serial + 1, how, frame, to: location }))
+
+	## The room that a target needs beside the list. The style sheet uses the
+	## same width.
+	wide_query = "(min-width: 1000px)"
+
+	is_full : Route.Location -> Bool
+	is_full = |location| Route.selection(location, "view") == "full"
+
+	Place : { loc : Route.Location, run : Decode.Slice, all : List(Decode.Row), shown : List(Decode.Row), panel : SuiteView.Panel, wide : Bool, picked : U64 }
+
+	## The target on screen. Beside the list it is always one that the filters
+	## leave: the one of the address, the last one, or the first. The address
+	## keeps its target, so that it comes back with the filters. A target that a
+	## link led to is shown whatever the filters say.
+	place : SuiteApp.Place -> Route.Location
+	place = |v| {
+		page_of = |r| Route.target(Decode.text(r, "kind"), SuiteView.id_of(r))
+		listed = |id| v.shown.find_first(|r| SuiteView.id_of(r) == id)
+		at = |page| { page, token: v.loc.token, query: [] }
+		id = Route.id_of(v.loc.page)
+		if !v.wide or v.all.is_empty() or (id == 0 and v.loc.page != Suite) or (id != 0 and (v.panel.asked == id or listed(id).is_ok())) {
+			return v.loc
+		}
+		first = [v.picked, SuiteView.first_choice(v.run, v.shown)].map(listed).find_first(|found| found.is_ok()) ?? Err(NotFound)
+		match first {
+			Ok(row) => at(page_of(row))
+			Err(_) => at(Suite)
+		}
+	}
+
+	expect {
+		row = |id, status| [("target_id", id), ("kind", "solve"), ("status", status), ("trust_level", "full"), ("name", "c")]
+		all = [row("1", "verified"), row("2", "finding"), row("3", "finding")]
+		run = [("targets", all)]
+		page = |url, panel, wide, picked| SuiteApp.place({ loc: Route.parse(url), run, all, shown: SuiteView.shown_rows(run, all, panel), panel, wide, picked }).page
+		failed = { ..SuiteView.initial, outcome: "Failed" }
+		page("#/suite?token=k", SuiteView.initial, True, 0) == Solve(2)
+			and page("#/suite?token=k", SuiteView.initial, True, 3) == Solve(3)
+			and page("#/suite?token=k", SuiteView.initial, False, 3) == Suite
+			and page("#/solve/1?token=k", SuiteView.initial, True, 1) == Solve(1)
+			and page("#/solve/1?token=k", failed, True, 1) == Solve(2)
+			and page("#/solve/1?token=k", { ..failed, asked: 1 }, True, 1) == Solve(1)
+			and page("#/solve/1?token=k", failed, False, 1) == Solve(1)
+			and page("#/solve/1?token=k", { ..failed, query: "zzz" }, True, 1) == Suite
+			and page("#/sql?token=k", failed, True, 1) == Sql
+	}
 
 	## Remember how a link was followed. The view must not change yet: the
 	## browser reads the address of the link after this, and a link that
@@ -208,6 +276,27 @@ SuiteApp := [].{
 	follow = |cells, click, how| match SuiteApp.destination(click) {
 		Ok(to) => [cells.followed.set({ to, how })]
 		Err(_) => []
+	}
+
+	## A row or a mark: beside the list the reader stays where they are. The
+	## address may already be that of the target, when a filter chose it. Then
+	## the browser has nothing to do, and the choice becomes the reader's.
+	pick : SuiteApp.Cells(st), { split : Bool, now : Route.Location, at : Route.Location }, Engine.Click -> List(Engine.Write(st))
+	pick = |cells, seen, click| {
+		how = if seen.split {
+			Stay
+		} else {
+			ToContent
+		}
+		own = match SuiteApp.destination(click) {
+			Ok(to) => if seen.now.page != Suite and seen.now.page != seen.at.page and Route.parse(to).page == seen.at.page {
+				[cells.location.set({ ..seen.at, query: [("token", seen.at.token)] }), cells.picked.set(Route.id_of(seen.at.page))]
+			} else {
+				[]
+			}
+			Err(_) => []
+		}
+		SuiteApp.follow(cells, click, how).concat(own)
 	}
 
 	## Where a click leads inside this report. Every other click is left to
@@ -278,15 +367,20 @@ SuiteApp := [].{
 	}
 
 	view : SuiteApp.Cells(st), Str -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
+		where [ctx.store : () -> Engine.Reach(ctx, st), ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	view = |cells, shortcut| {
 		location = cells.location.signal()
 		cache = cells.cache.signal()
-		page = location.map(|loc| loc.page)
-		path = location.map(Route.api)
-		run = location.map2(cache, |loc, stored| Api.contents(SuiteApp.held(stored, Route.run_api, loc.token)))
-		answer = location.map2(cache, |loc, stored| SuiteApp.held(stored, Route.api(loc), loc.token))
-		# The header is right before the check's own answer is there.
+		panel = cells.panel.signal()
+		wide = cells.wide.signal()
+		run_answer = location.map2(cache, |loc, stored| SuiteApp.held(stored, Route.run_api, loc.token))
+		run = run_answer.map(Api.contents)
+		inventory = run.map(|doc| Decode.rows(doc, "targets"))
+		all = { run, inventory, panel }.Engine.Signal.map(|v| SuiteView.in_order(v.run, v.inventory, v.panel))
+		shown = { run, all, panel }.Engine.Signal.map(|v| SuiteView.visible(v.run, v.all, v.panel.filter, v.panel.outcome, v.panel.query))
+		at = { loc: location, run, all, shown, panel, wide, picked: cells.picked.signal() }.Engine.Signal.map(SuiteApp.place)
+		answer = at.map2(cache, |loc, stored| SuiteApp.held(stored, Route.api(loc), loc.token))
+		# The header is right before the target's own answer is there.
 		about = answer.map2(
 			run,
 			|own, whole| match own {
@@ -294,17 +388,53 @@ SuiteApp := [].{
 				_ => whole
 			},
 		)
-		here = about.map2(location, SuiteApp.current_target)
-		stale = location.map2(cache, |loc, stored| [Route.api(loc), Route.run_api].map(|p| SuiteApp.lookup(stored, p, loc.token).map_ok(|entry| entry.problem) ?? "").find_first(|why| !why.is_empty()) ?? "")
-		wanted = { loc: location, cache, refresh: cells.refresh.signal(), ahead: cells.ahead.signal() }.Engine.Signal.map(SuiteApp.asks)
+		here = about.map2(at, SuiteApp.current_target)
+		mode = { loc: location, at, run: run_answer, all, wide, expanded: cells.expanded.signal() }.Engine.Signal.map(SuiteApp.mode_of)
+		frame = mode.map(SuiteApp.frame_of)
+		stale = at.map2(cache, |loc, stored| [Route.api(loc), Route.run_api].map(|p| SuiteApp.lookup(stored, p, loc.token).map_ok(|entry| entry.problem) ?? "").find_first(|why| !why.is_empty()) ?? "")
+		wanted = { loc: at, cache, refresh: cells.refresh.signal(), ahead: cells.ahead.signal(), all, shown }.Engine.Signal.map(SuiteApp.asks)
 		# Ask again only when the last answers are in, so that no tick cuts off a
 		# slow one.
-		due = { loc: location, cache, refresh: cells.refresh.signal() }.Engine.Signal.map(
+		due = { loc: at, cache, refresh: cells.refresh.signal() }.Engine.Signal.map(
 			|v| SuiteApp.running(SuiteApp.held(v.cache, Route.run_api, v.loc.token))
 				and [Route.api(v.loc), Route.run_api].all(|p| SuiteApp.lookup(v.cache, p, v.loc.token).map_ok(|e| e.revision == v.refresh) ?? False),
 		)
-		address = { loc: location, active: cells.active.signal(), secondary: cells.secondary.signal(), tab: cells.tab.signal() }.Engine.Signal.map(|v| Route.address(v.loc, [("case", v.active), ("diff_case", v.secondary), ("tab", v.tab)]))
-		title = { doc: about, run, target: here, page }.Engine.Signal.map(|v| SuiteApp.title_of(v.doc, v.run, v.target, v.page))
+		choices = { active: cells.active.signal(), secondary: cells.secondary.signal(), tab: cells.tab.signal(), full: mode.map(|m| m == "full") }.Engine.Signal.map(
+			|v| [
+				("case", v.active),
+				("diff_case", v.secondary),
+				("tab", v.tab),
+				(
+					"view",
+					if v.full {
+						"full"
+					} else {
+						""
+					},
+				),
+			],
+		)
+		# The address names the target on screen once the reader chose something
+		# in it.
+		address = { loc: location, at, choices }.Engine.Signal.map(
+			|v| if v.loc.page == Suite and v.choices.all(|(_, value)| value.is_empty()) {
+				Route.address(v.loc, [])
+			} else {
+				Route.address(v.at, v.choices)
+			},
+		)
+		title = { doc: about, run, target: here, loc: location, at }.Engine.Signal.map(
+			|v| SuiteApp.title_of(
+				v.doc,
+				v.run,
+				v.target,
+				if v.loc.page == Suite {
+					Suite
+				} else {
+					v.at.page
+				},
+			),
+		)
 		Html.div_attrs(
 			[
 				Engine.class("suite-report"),
@@ -315,20 +445,55 @@ SuiteApp := [].{
 				Engine.on_click(Engine.handle(|click| SuiteApp.follow(cells, click, ToContent))),
 			],
 			[
+				Engine.watch(
+					Engine.const({}),
+					|_| [Engine.media_changes(SuiteApp.wide_query)],
+					Engine.react(
+						|_, response| match response {
+							Ok(matches) => [cells.wide.set(matches)]
+							Err(_) => []
+						},
+					),
+				),
+				# The target of an address that names none stays the same while a run
+				# goes on, also when another one fails first.
+				Engine.watch(
+					{ loc: location, at, panel }.Engine.Signal.map(
+						|v| if v.loc.page == Suite and !SuiteView.is_filtered(v.panel) {
+							Route.id_of(v.at.page)
+						} else {
+							0
+						},
+					),
+					|_| [Engine.again({})],
+					Engine.react(
+						|id, _| if id == 0 {
+							[]
+						} else {
+							[cells.picked.set(id)]
+						},
+					),
+				),
+				# A choice inside a target does not go on to the one that a filter puts
+				# in its place.
+				Engine.remount_on(
+					location,
+					|| Engine.watch_changes(at.map(|loc| loc.page), |_| [Engine.again({})], Engine.react(|_, _| [cells.active.set(""), cells.secondary.set(""), cells.focus.set(""), cells.tab.set("")])),
+				),
 				# An address that no link led to is Back, Forward or one the reader
 				# typed.
 				Engine.watch(
 					Engine.const({}),
 					|_| [Engine.popstate({})],
 					Engine.react_by(
-						{ now: location, link: cells.followed.signal(), run, panel: cells.panel.signal() }.Engine.Signal.map(|v| v),
+						{ now: location, at, link: cells.followed.signal(), run, panel, frame }.Engine.Signal.map(|v| v),
 						|seen, _, response| match response.map_ok(Route.parse) {
 							Ok(to) => if to == seen.now {
 								[]
 							} else if Route.parse(seen.link.to) == to {
-								SuiteApp.go(cells, to, seen.link.how).append(cells.followed.set({ to: "", how: Back("") }))
+								SuiteApp.go(cells, to, seen.link.how, seen.frame).append(cells.followed.set({ to: "", how: Back("") }))
 							} else {
-								SuiteApp.go(cells, to, Back(SuiteApp.return_to(seen.run, seen.panel, seen.now, to)))
+								SuiteApp.go(cells, to, Back(SuiteApp.return_to(seen.run, seen.panel, seen.at, to)), seen.frame).append(cells.expanded.set(SuiteApp.is_full(to)))
 							}
 							Err(_) => []
 						},
@@ -340,7 +505,7 @@ SuiteApp := [].{
 					Engine.react_by(
 						due,
 						|ready, _, _| if ready {
-							[cells.refresh.update(|n| n + 1), cells.panel.update(|p| { ..p, held: True })]
+							[cells.refresh.update(|n| n + 1)]
 						} else {
 							[]
 						},
@@ -377,34 +542,19 @@ SuiteApp := [].{
 				),
 				# A choice replaces the address of its own check. Moving to another one
 				# is left to the link, so that the browser keeps a history entry.
-				Engine.remount_on(page.map(Route.path), || Engine.watch_changes(address, |url| [Engine.command(Engine.replace(url))], Engine.ignore({}))),
+				Engine.remount_on(location.map(|loc| Route.path(loc.page)), || Engine.watch_changes(address, |url| [Engine.command(Engine.replace(url))], Engine.ignore({}))),
 				Engine.watch_changes(cells.theme.signal(), |theme| [Engine.command(Engine.storage_set(Local, { key: SuiteApp.theme_key, value: theme }))], Engine.ignore({})),
 				Engine.watch_changes(cells.shell.signal(), |shell| [Engine.command(Engine.storage_set(Local, { key: SuiteApp.shell_key, value: shell }))], Engine.ignore({})),
 				Engine.watch(title, |text| [Engine.command(Engine.title(text))], Engine.ignore({})),
-				SuiteApp.navigation(location, run, about, cells),
-				SuiteApp.main_area({ location, page, path, answer, about, here, stale, shortcut, cells }),
+				SuiteApp.navigation(location, run, mode, cells),
+				SuiteApp.main_area({ location, at, run_answer, run, inventory, all, shown, answer, about, here, stale, mode, shortcut, cells }),
 				# After the menus, which take the focus back when they close.
+				Engine.watch_changes(cells.moves.signal(), SuiteApp.arrival, Engine.ignore({})),
 				Engine.watch_changes(
-					cells.moves.signal(),
-					|move| {
-						top = Engine.command(Engine.scroll_into_view("suite-top", { block: Start, behavior: Instant }))
-						match move.how {
-							ToContent => [Engine.command(FocusInPlace("suite-main")), top]
-							Stay => [top]
-							ToRow(name) => [Engine.command(FocusInPlace(name)), Engine.command(Engine.scroll_into_view(name, { block: Center, behavior: Instant }))]
-							# The browser puts the scroll position back.
-							Back(name) => [
-								Engine.command(
-									FocusInPlace(
-										if name.is_empty() {
-											"suite-main"
-										} else {
-											name
-										},
-									),
-								),
-							]
-						}
+					mode,
+					|m| match m {
+						"full" => [Engine.command(Engine.scroll_into_view("suite-pane", { block: Start, behavior: Instant }))]
+						_ => []
 					},
 					Engine.ignore({}),
 				),
@@ -412,61 +562,160 @@ SuiteApp := [].{
 		)
 	}
 
+	## Where the focus and the scroll position go after a move. Beside the list
+	## only the target scrolls, and the list goes no further than its own row.
+	arrival : { serial : U64, how : SuiteApp.Move, frame : SuiteApp.Frame, to : Route.Location } -> List(Engine.Ask({}, error))
+	arrival = |move| {
+		id = Route.id_of(move.to.page)
+		row = SuiteView.row_ref(id.to_str())
+		scroll = |name, props| Engine.command(Engine.scroll_into_view(name, props))
+		content = if id == 0 {
+			"suite-main"
+		} else {
+			"suite-pane"
+		}
+		top = scroll("suite-top", { block: Start, behavior: Instant })
+		focus = |name| Engine.command(FocusInPlace(name))
+		to_row = |name| [focus(name), scroll(name, { block: Center, behavior: Instant })]
+		if id != 0 and move.frame == Split {
+			beside = [scroll("suite-pane-top", { behavior: Instant }), scroll(row, { behavior: Instant })]
+			match move.how {
+				Stay => beside
+				ToContent => beside.prepend(focus(content))
+				ToRow(name) => to_row(name)
+				Back(_) => beside.prepend(focus(row))
+			}
+		} else if id != 0 and move.frame == Full {
+			start = [Engine.command(Engine.replace(Route.address(move.to, [("case", Route.selection(move.to, "case")), ("diff_case", Route.selection(move.to, "diff_case")), ("tab", Route.selection(move.to, "tab")), ("view", "full")]))), scroll("suite-pane", { block: Start, behavior: Instant })]
+			match move.how {
+				Stay => start
+				_ => start.prepend(focus(content))
+			}
+		} else {
+			match move.how {
+				ToContent => [focus(content), top]
+				Stay => [top]
+				ToRow(name) => to_row(name)
+				# The browser puts the scroll position back.
+				Back(name) => [
+					focus(
+						if name.is_empty() {
+							content
+						} else {
+							name
+						},
+					),
+				]
+			}
+		}
+	}
+
+	## "split" and "full" are for a wide window, "list" and "page" for a narrow
+	## one. While the list is on its way a wide window keeps its room.
+	mode_of : { loc : Route.Location, at : Route.Location, run : Api.Load, all : List(Decode.Row), wide : Bool, expanded : Bool } -> Str
+	mode_of = |v| {
+		coming = match v.run {
+			Waiting => True
+			_ => !v.all.is_empty()
+		}
+		one = Route.id_of(v.at.page) != 0
+		match v.loc.page {
+			Unknown => "unknown"
+			Modules => "modules"
+			Sql => "sql"
+			_ => if v.wide and coming {
+				if v.expanded and one {
+					"full"
+				} else {
+					"split"
+				}
+			} else if Route.id_of(v.loc.page) != 0 {
+				"page"
+			} else {
+				"list"
+			}
+		}
+	}
+
+	frame_of : Str -> SuiteApp.Frame
+	frame_of = |mode| match mode {
+		"split" => Split
+		"full" => Full
+		_ => Narrow
+	}
+
 	Area(ctx, st) : {
 		location : Signal(ctx, Route.Location),
-		page : Signal(ctx, Route.Page),
-		path : Signal(ctx, Str),
+		at : Signal(ctx, Route.Location),
+		run_answer : Signal(ctx, Api.Load),
+		run : Signal(ctx, Decode.Slice),
+		inventory : Signal(ctx, List(Decode.Row)),
+		all : Signal(ctx, List(Decode.Row)),
+		shown : Signal(ctx, List(Decode.Row)),
 		answer : Signal(ctx, Api.Load),
 		about : Signal(ctx, Decode.Slice),
 		here : Signal(ctx, Decode.Row),
 		stale : Signal(ctx, Str),
+		mode : Signal(ctx, Str),
 		shortcut : Str,
 		cells : SuiteApp.Cells(st),
 	}
 
-	## Everything below the top bar. The header of a check stays through every
-	## check, and the evidence stays through checks of one kind. Both follow
-	## the location and the answers.
+	loaded : Api.Load -> Bool
+	loaded = |a| match a {
+		Loaded(_) => True
+		_ => False
+	}
+
+	missing_from : Api.Load, Str -> List(Str)
+	missing_from = |a, name| match a {
+		Loaded(data) => Decode.missing(data, SuiteApp.sections(name))
+		_ => []
+	}
+
+	## Said only after a moment, and with the room of a full view.
+	waiting : {} -> Elem(ctx)
+	waiting = |{}| Html.div_attrs([Engine.class("suite-waiting"), Engine.test_id("suite-waiting")], [Engine.element("p", [Engine.class("muted"), Engine.attr("role", "status")], [Engine.text("Loading…")])])
+
+	## Everything below the top bar.
 	main_area : SuiteApp.Area(ctx, st) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
+		where [ctx.store : () -> Engine.Reach(ctx, st), ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	main_area = |p| {
-		{ location, page, path, answer, about, here, stale, shortcut, cells } = p
+		{ location, at, run_answer, run, inventory, shown, stale, mode, shortcut, cells, .. } = p
 		token = location.map(|loc| loc.token)
-		kind = page.map(SuiteApp.view_of)
-		failed = answer.map(
-			|a| match a {
-				Failed(_) => True
-				_ => False
-			},
-		)
-		shown = kind.map2(
-			answer,
-			|name, a| if name == "unknown" {
-				name
+		is_in = |names| mode.map(|m| names.contains(m))
+		front = mode.map2(
+			run_answer,
+			|m, a| if m == "unknown" {
+				m
+			} else if m == "page" or (m == "full" and SuiteApp.loaded(a)) {
+				"none"
 			} else match a {
-				Waiting => "waiting"
+				Waiting => if m == "split" or m == "full" {
+					"none"
+				} else {
+					"waiting"
+				}
 				Failed(_) => "error"
-				Loaded(_) => name
+				Loaded(_) => if m == "list" or m == "split" {
+					"none"
+				} else {
+					m
+				}
 			},
 		)
-		document = answer.map(Api.contents)
+		listing = mode.map2(run_answer, |m, a| (m == "list" or m == "split") and SuiteApp.loaded(a))
+		over = mode.map2(run_answer, |m, a| ["list", "split", "full"].contains(m) and SuiteApp.loaded(a))
+		current = at.map(|loc| Route.id_of(loc.page))
+		picking = { split: mode.map(|m| m == "split"), now: location, at }.Engine.Signal.map(|v| v)
 		Engine.element(
 			"main",
 			[
-				Engine.class("suite-main"),
+				Engine.class_s(mode.map(|m| "suite-main in-${m}")),
 				Engine.ref("suite-main"),
 				Engine.test_id("suite-main"),
 				Engine.attr("tabindex", "-1"),
-				Engine.attr_s(
-					"aria-busy",
-					shown.map(
-						|s| if s == "waiting" {
-							"true"
-						} else {
-							"false"
-						},
-					),
-				),
+				Engine.attr_s("aria-busy", front.map(|s| SuiteView.pressed(s == "waiting"))),
 			],
 			[
 				Html.div(
@@ -484,46 +733,183 @@ SuiteApp := [].{
 							|| Engine.text(""),
 						),
 						SuiteApp.not_sent(
-							answer.map2(
-								kind,
-								|a, name| match a {
-									Loaded(data) => Decode.missing(data, SuiteApp.sections(name))
-									_ => []
+							run_answer.map2(
+								mode,
+								|a, m| if m == "page" {
+									[]
+								} else {
+									SuiteApp.missing_from(a, "overview")
 								},
 							),
 						),
-						Engine.when(here.map2(failed, |r, bad| !r.is_empty() and !bad), || CheckPage.header(about, here), || Engine.text("")),
+						Engine.when(over, || SuiteView.summary(run, inventory, cells.panel.state()), || Engine.text("")),
+						Engine.when(over.map2(inventory, |yes, rows| yes and rows.len() > 1), || SuiteView.tools(run, inventory, cells.panel.state()), || Engine.text("")),
+						Engine.when(is_in(["list", "split", "full", "page"]).map2(inventory, |yes, rows| yes and rows.len() > 1), || SuiteView.strip(run, inventory, shown, current, token, cells.strip, cells.ahead, picking, |seen, click| SuiteApp.pick(cells, seen, click)), || Engine.text("")),
 						Engine.switch(
-							shown,
-							["waiting", "error", "unknown", "overview", "bench", "fuzz", "model", "solve", "profile", "mutants"],
-							|name| {
-								kept = { tab: cells.tab, shell: cells.shell, ahead: cells.ahead }
-								match name {
-									# Said only after a moment, and with the room of a full view.
-									"waiting" => Html.div_attrs([Engine.class("suite-waiting"), Engine.test_id("suite-waiting")], [Engine.element("p", [Engine.class("muted"), Engine.attr("role", "status")], [Engine.text("Loading…")])])
-									"unknown" => SuiteApp.problem(Engine.const("There is no such view"), Engine.const("The address does not name a view of this report."), token, Engine.const(False), cells)
-									"error" => SuiteApp.refused(p, token)
-									"overview" => SuiteView.overview(document, location, cells.panel.state(), cells.sql.state(), cells.ahead, shortcut, |loc| SuiteApp.clear(cells, loc))
-									"bench" => BenchSuiteView.view(
-										document,
-										path,
-										token,
-										cells.active,
-										cells.secondary,
-										cells.focus,
-										kept,
-										ProbeView.bench(token, here.map(|r| Decode.uint(r, "target_id")), here.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
-									)
-									"fuzz" => FuzzView.view(document, token, cells.active, cells.secondary, kept)
-									"model" => ModelView.view(document, token, cells.active, kept)
-									"solve" => SolveView.view(document, token, cells.active, cells.secondary, kept)
-									"mutants" => MutantsView.view(document, token, cells.active, kept)
-									_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus, kept)
-								}
+							front,
+							["none", "waiting", "error", "unknown", "modules", "sql"],
+							|name| match name {
+								"waiting" => SuiteApp.waiting({})
+								"error" => SuiteApp.refused(run_answer, token, "This report could not be shown", mode.map(|m| m == "sql"), shortcut, cells)
+								"unknown" => SuiteApp.problem(Engine.const("There is no such view"), Engine.const("The address does not name a view of this report."), token, Engine.const(False), cells)
+								"modules" => Html.div("suite-checks", [SuiteView.matrix(run, inventory, token), SuiteView.experimental({})])
+								"sql" => Html.div("", [Engine.element("h1", [], [Engine.text("Query with SQL")]), SqlView.view(token, shortcut, run, cells.sql.state())])
+								_ => Engine.text("")
 							},
 						),
+						Html.div(
+							"suite-layout",
+							[
+								Engine.when(listing, || SuiteView.ledger(run, inventory, shown, current, token, cells.panel.state(), cells.ahead, picking, |seen, click| SuiteApp.pick(cells, seen, click)), || Engine.text("")),
+								Engine.when(is_in(["page", "split", "full"]).map2(current, |yes, id| yes and id != 0), || SuiteApp.pane(p), || Engine.text("")),
+							],
+						),
+						Engine.when(listing, || SuiteView.about(run, inventory, token), || Engine.text("")),
 					],
 				),
+				Engine.when(
+					is_in(["full"]),
+					|| Engine.element("div", [Engine.attr("hidden", ""), Engine.on_document_key({ keymap: Engine.const(Engine.Keymap.prevent([Engine.Chord.plain("Escape")])) }, Engine.handle(|_| [cells.expanded.set(False)]))], []),
+					|| Engine.text(""),
+				),
+			],
+		)
+	}
+
+	## One target: its own page, or the pane beside the list. The header stays
+	## through every target, and the evidence stays through targets of one kind.
+	pane : SuiteApp.Area(ctx, st) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	pane = |p| {
+		{ at, answer, about, here, mode, shortcut, cells, .. } = p
+		token = at.map(|loc| loc.token)
+		path = at.map(Route.api)
+		kind = at.map(|loc| SuiteApp.view_of(loc.page))
+		shown = kind.map2(
+			answer,
+			|name, a| match a {
+				Waiting => "waiting"
+				Failed(_) => "error"
+				Loaded(_) => name
+			},
+		)
+		document = answer.map(Api.contents)
+		beside = mode.map(|m| m == "split")
+		Engine.element(
+			"section",
+			[
+				Engine.class("suite-pane"),
+				Engine.ref("suite-pane"),
+				Engine.test_id("suite-pane"),
+				Engine.attr("aria-label", "Selected target"),
+				Engine.attr("tabindex", "-1"),
+				Engine.attr_s("aria-busy", shown.map(|s| SuiteView.pressed(s == "waiting"))),
+			],
+			[
+				SuiteApp.pane_bar(p),
+				SuiteApp.not_sent(answer.map2(kind, SuiteApp.missing_from)),
+				Engine.when(here.map2(shown, |r, s| !r.is_empty() and s != "error"), || CheckPage.header(about, here, beside), || Engine.text("")),
+				Engine.switch(
+					shown,
+					["waiting", "error", "bench", "fuzz", "model", "solve", "profile", "mutants"],
+					|name| {
+						kept = { tab: cells.tab, shell: cells.shell, ahead: cells.ahead }
+						match name {
+							"waiting" => SuiteApp.waiting({})
+							"error" => SuiteApp.refused(answer, token, "This target could not be shown", Engine.const(False), shortcut, cells)
+							"bench" => BenchSuiteView.view(
+								document,
+								path,
+								token,
+								cells.active,
+								cells.secondary,
+								cells.focus,
+								kept,
+								ProbeView.bench(token, here.map(|r| Decode.uint(r, "target_id")), here.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
+							)
+							"fuzz" => FuzzView.view(document, token, cells.active, cells.secondary, kept)
+							"model" => ModelView.view(document, token, cells.active, kept)
+							"solve" => SolveView.view(document, token, cells.active, cells.secondary, kept)
+							"mutants" => MutantsView.view(document, token, cells.active, kept)
+							_ => ProfileView.view(document, token, at.map(Route.probe_id), cells.active, cells.secondary, cells.focus, kept)
+						}
+					},
+				),
+			],
+		)
+	}
+
+	## The way back, the number of the target, and the arrows.
+	pane_bar : SuiteApp.Area(ctx, st) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	pane_bar = |p| {
+		{ location, at, run, all, shown, here, mode, cells, .. } = p
+		token = at.map(|loc| loc.token)
+		Html.div_attrs(
+			[Engine.class("suite-pane-bar"), Engine.ref("suite-pane-top")],
+			[
+				Engine.when(
+					mode.map(|m| m == "page"),
+					|| Engine.element(
+						"a",
+						[
+							Engine.class("suite-button"),
+							Engine.test_id("suite-back"),
+							Engine.attr_s("href", token.map(|key| Route.link(Suite, key))),
+							Engine.on_click(
+								Engine.handle_by(
+									{ run, now: location, panel: cells.panel.signal() }.Engine.Signal.map(|v| v),
+									|seen, click| match SuiteApp.destination(click) {
+										# Its address is always the same.
+										Ok(href) => {
+											to = Route.parse(href)
+											row = SuiteApp.return_to(seen.run, seen.panel, seen.now, to)
+											how = if row.is_empty() {
+												ToContent
+											} else {
+												ToRow(row)
+											}
+											SuiteApp.go(cells, to, how, Narrow)
+										}
+										Err(_) => []
+									},
+								),
+							),
+						],
+						[Engine.text("← Targets")],
+					),
+					|| Engine.text(""),
+				),
+				Html.span_s(
+					here.map(
+						|r| if r.is_empty() {
+							""
+						} else {
+							Outcome.numbered(r)
+						},
+					),
+					[Engine.class("suite-pane-number"), Engine.test_id("suite-target-number")],
+				),
+				Engine.when(
+					mode.map(|m| m != "page"),
+					|| Engine.element(
+						"button",
+						[Engine.attr("type", "button"), Engine.test_id("suite-expand"), Engine.on_click(Engine.handle(|_| [cells.expanded.update(|open| !open)]))],
+						[
+							Engine.text_s(
+								mode.map(
+									|m| if m == "full" {
+										"Show list"
+									} else {
+										"Expand"
+									},
+								),
+							),
+						],
+					),
+					|| Engine.text(""),
+				),
+				SuiteApp.pager({ all, shown, current: at.map(|loc| Route.id_of(loc.page)), run, token, cells }),
 			],
 		)
 	}
@@ -544,28 +930,21 @@ SuiteApp := [].{
 	is_check = |page| !["overview", "unknown"].contains(SuiteApp.view_of(page))
 
 	## What an answer that did not come leaves on screen.
-	refused : SuiteApp.Area(ctx, st), Signal(ctx, Str) -> Elem(ctx)
+	refused : Signal(ctx, Api.Load), Signal(ctx, Str), Str, Signal(ctx, Bool), Str, SuiteApp.Cells(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	refused = |p, token| {
-		why = p.answer.map(
+	refused = |answer, token, heading, querying, shortcut, cells| {
+		why = answer.map(
 			|a| match a {
 				Failed(text) => text
 				_ => ""
 			},
 		)
-		heading = p.page.map(
-			|page| if SuiteApp.is_check(page) {
-				"This target could not be shown"
-			} else {
-				"This report could not be shown"
-			},
-		)
 		Html.div(
 			"",
 			[
-				SuiteApp.problem(heading, why, token, why.map(Api.can_retry), p.cells),
+				SuiteApp.problem(Engine.const(heading), why, token, why.map(Api.can_retry), cells),
 				# A query may still work when the overview is too large to send.
-				Engine.when(why.map2(p.page, |text, page| page == Sql and Api.can_retry(text)), || SqlView.view(token, p.shortcut, Engine.const([]), p.cells.sql.state()), || Engine.text("")),
+				Engine.when(why.map2(querying, |text, sql| sql and Api.can_retry(text)), || SqlView.view(token, shortcut, Engine.const([]), cells.sql.state()), || Engine.text("")),
 			],
 		)
 	}
@@ -729,32 +1108,51 @@ SuiteApp := [].{
 		)
 	}
 
-	## Follow recorded suite order, including checks from other disciplines.
-	neighbours : List(Decode.Row), Decode.Row -> { previous : Decode.Row, next : Decode.Row, position : Str }
-	neighbours = |rows, current| {
-		id = Decode.text(current, "target_id")
-		empty = { previous: [], next: [], position: "" }
-		if id.is_empty() or rows.len() < 2 {
-			return empty
-		}
-		match rows.find_first_index(|r| Decode.text(r, "target_id") == id) {
-			Err(_) => empty
-			Ok(i) => {
-				previous: if i == 0 {
-					[]
-				} else {
-					rows.get(i - 1) ?? []
-				},
-				next: rows.get(i + 1) ?? [],
-				position: "${(i + 1).to_str()} of ${rows.len().to_str()}",
-			}
+	## The targets before and after one in the list. A target that the filters
+	## leave out still has a place in the order.
+	neighbours : List(Decode.Row), List(Decode.Row), U64 -> { previous : Decode.Row, next : Decode.Row }
+	neighbours = |all, shown, id| {
+		ids = shown.map(SuiteView.id_of)
+		listed = |rows| rows.keep_if(|r| ids.contains(SuiteView.id_of(r)))
+		match all.find_first_index(|r| SuiteView.id_of(r) == id) {
+			Err(_) => { previous: [], next: [] }
+			Ok(i) => { previous: listed(all.take_first(i)).last() ?? [], next: listed(all.drop_first(i + 1)).first() ?? [] }
 		}
 	}
 
-	## An arrow of the pager. It is the same element for every check, so the
-	## focus stays on it and Enter goes on from check to check. At the end of
+	expect {
+		rows : List(U64) -> List(Decode.Row)
+		rows = |ids| ids.map(|n| [("target_id", n.to_str())])
+		near = |shown, id| {
+			found = SuiteApp.neighbours(rows([2, 5, 1, 3]), rows(shown), id)
+			(SuiteView.id_of(found.previous), SuiteView.id_of(found.next))
+		}
+		near([2, 5, 1, 3], 5) == (2, 1) and near([2, 3], 5) == (2, 3) and near([2, 5, 1, 3], 2) == (0, 5) and near([], 5) == (0, 0) and near([2], 9) == (0, 0)
+	}
+
+	Pager(ctx, st) : { all : Signal(ctx, List(Decode.Row)), shown : Signal(ctx, List(Decode.Row)), current : Signal(ctx, U64), run : Signal(ctx, Decode.Slice), token : Signal(ctx, Str), cells : SuiteApp.Cells(st) }
+
+	## Previous and Next follow the list as it is on screen.
+	pager : SuiteApp.Pager(ctx, st) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	pager = |p| {
+		near = { all: p.all, shown: p.shown, current: p.current }.Engine.Signal.map(|v| SuiteApp.neighbours(v.all, v.shown, v.current))
+		beyond = |row, side| { all: p.all, shown: p.shown, row }.Engine.Signal.map(|v| !side(SuiteApp.neighbours(v.all, v.shown, SuiteView.id_of(v.row))).is_empty())
+		previous = near.map(|n| n.previous)
+		next = near.map(|n| n.next)
+		Html.div(
+			"suite-pager",
+			[
+				SuiteApp.step_link({ id: "previous", symbol: "←", label: "Previous", row: previous, beyond: beyond(previous, |n| n.previous), run: p.run, token: p.token, cells: p.cells }),
+				SuiteApp.step_link({ id: "next", symbol: "→", label: "Next", row: next, beyond: beyond(next, |n| n.next), run: p.run, token: p.token, cells: p.cells }),
+			],
+		)
+	}
+
+	## An arrow of the pager. It is the same element for every target, so the
+	## focus stays on it and Enter goes on from target to target. At the end of
 	## the list it leads nowhere.
-	step_link : { id : Str, symbol : Str, label : Str, row : Signal(ctx, Decode.Row), beyond : Signal(ctx, Bool), token : Signal(ctx, Str), cells : SuiteApp.Cells(st) } -> Elem(ctx)
+	step_link : { id : Str, symbol : Str, label : Str, row : Signal(ctx, Decode.Row), beyond : Signal(ctx, Bool), run : Signal(ctx, Decode.Slice), token : Signal(ctx, Str), cells : SuiteApp.Cells(st) } -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	step_link = |p| {
 		present = |text| p.row.map2(
@@ -765,10 +1163,11 @@ SuiteApp := [].{
 				Present(value)
 			},
 		)
-		title = p.row.map(|r| "${p.label} target: ${SuiteApp.target_label(r)}")
+		title = p.run.map2(p.row, |doc, r| "${p.label} target: ${SuiteView.mark_label(doc, r)}")
 		Engine.element(
 			"a",
 			[
+				Engine.class("suite-button"),
 				Engine.test_id("pager-${p.id}"),
 				Engine.attr_presence("href", present(p.row.map2(p.token, SuiteView.target_href))),
 				Engine.attr_presence("title", present(title)),
@@ -814,149 +1213,81 @@ SuiteApp := [].{
 		)
 	}
 
-	## Previous, the position and Next. Its place and size are the same for
-	## every check of a run, so the pointer can rest on an arrow.
-	pager : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, Str), SuiteApp.Cells(st) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	pager = |entries, current, token, cells| {
-		near = entries.map2(current, SuiteApp.neighbours)
-		previous = near.map(|n| n.previous)
-		next = near.map(|n| n.next)
-		beyond = |row, side| entries.map2(row, |rows, r| !side(SuiteApp.neighbours(rows, r)).is_empty())
-		Html.div(
-			"suite-pager",
-			[
-				SuiteApp.step_link({ id: "previous", symbol: "←", label: "Previous", row: previous, beyond: beyond(previous, |n| n.previous), token, cells }),
-				Engine.element("span", [Engine.class("suite-pager-order")], [Engine.text("Run order")]),
-				Html.span_s(
-					near.map(|n| n.position),
-					[
-						Engine.attr_s("style", entries.map(|rows| "min-width:${(rows.len().to_str().count_utf8_bytes() * 2 + 4).to_str()}ch")),
-					],
-				),
-				SuiteApp.step_link({ id: "next", symbol: "→", label: "Next", row: next, beyond: beyond(next, |n| n.next), token, cells }),
-			],
-		)
-	}
+	## The folded star. Its colours follow the theme.
+	star = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 -3 102 102\" aria-hidden=\"true\"><path fill=\"var(--fold-mid)\" d=\"M51 0 66 35H102L74 60 83 96 51 76 19 96 28 60 0 35H37.58Z\"/><path fill=\"var(--fold-turn)\" d=\"M51 0 66 35 28 60Z M51 76 74 60 83 96Z\"/><path fill=\"var(--fold-light)\" d=\"M51 0 52 44.21 28 60Z\"/><path fill=\"var(--fold-back)\" d=\"M19 96 28 60 51 76Z\"/><path fill=\"var(--fold-face)\" d=\"M28 60 66 35 51 76Z\"/></svg>"
 
-	## The top bar is there from the first moment and is never built again. It
-	## reads the state of the run and the location. `about` helps only when the
-	## answer for the run is missing.
-	navigation : Signal(ctx, Route.Location), Signal(ctx, Decode.Slice), Signal(ctx, Decode.Slice), SuiteApp.Cells(st) -> Elem(ctx)
+	## The top bar is there from the first moment and is never built again.
+	navigation : Signal(ctx, Route.Location), Signal(ctx, Decode.Slice), Signal(ctx, Str), SuiteApp.Cells(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	navigation = |location, run, about, cells| {
+	navigation = |location, run, mode, cells| {
 		token = location.map(|loc| loc.token)
 		meta = run.map(|doc| Decode.first(doc, "run_meta"))
-		entries = run.map(SuiteApp.named_checks)
-		current = { run, about, loc: location }.Engine.Signal.map(
-			|v| {
-				named = |doc| SuiteApp.with_spoken_kind(doc, SuiteApp.current_target(doc, v.loc))
-				listed = named(v.run)
-				if listed.is_empty() {
-					named(v.about)
-				} else {
-					listed
-				}
-			},
-		)
+		view_link = |page, label| {
+			own = mode.map(
+				|m| match page {
+					Modules => m == "modules"
+					Sql => m == "sql"
+					_ => ["list", "page", "split", "full"].contains(m)
+				},
+			)
+			Engine.element(
+				"a",
+				[
+					Engine.class("suite-view-link"),
+					Engine.attr_s("href", token.map(|key| Route.link(page, key))),
+					Engine.attr_presence(
+						"aria-current",
+						own.map(
+							|yes| if yes {
+								Present("page")
+							} else {
+								Absent
+							},
+						),
+					),
+					Engine.on_click(
+						Engine.handle(
+							|click| match SuiteApp.destination(click) {
+								Ok(href) => SuiteApp.clear(cells, Route.parse(href))
+								Err(_) => []
+							},
+						),
+					),
+				],
+				[Engine.text(label)],
+			)
+		}
 		Engine.element(
-			"nav",
-			[Engine.class("suite-navigation"), Engine.attr("aria-label", "Suite navigation")],
+			"header",
+			[Engine.class_s(mode.map(|m| "suite-navigation in-${m}"))],
 			[
-				Engine.when(
-					location.map(|loc| SuiteApp.is_check(loc.page)),
-					|| Html.div(
-						"suite-crumb",
-						[
-							Engine.element(
-								"a",
-								[
-									Engine.class("tab"),
-									Engine.attr_s("href", token.map(|key| Route.link(Suite, key))),
-									Engine.on_click(
-										Engine.handle_by(
-											{ run, now: location, panel: cells.panel.signal() }.Engine.Signal.map(|v| v),
-											|seen, click| match SuiteApp.destination(click) {
-												# Its address is always the same.
-												Ok(href) => {
-													to = Route.parse(href)
-													row = SuiteApp.return_to(seen.run, seen.panel, seen.now, to)
-													how = if row.is_empty() {
-														ToContent
-													} else {
-														ToRow(row)
-													}
-													SuiteApp.go(cells, to, how)
-												}
-												Err(_) => []
-											},
-										),
-									),
-								],
-								[Engine.text_s(run.map2(cells.panel.signal(), |doc, panel| "← ${SuiteView.way_back(doc, Decode.rows(doc, "targets"), panel)}"))],
-							),
-							SuiteApp.pager(entries, current, token, cells),
-							SuiteApp.menu(
-								"checks",
-								"suite-target-menu",
-								current.map(SuiteApp.target_label),
-								cells,
-								|| [
-									Engine.each(
-										entries.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
-										|entry| {
-											row = entry.item()
-											href = row.map2(token.lift_row(), SuiteView.target_href)
-											Engine.element(
-												"a",
-												[
-													Engine.attr_s("href", href),
-													Engine.on("pointerenter", Engine.handle_by(href, |to, _| [cells.ahead.set(to)])),
-													Engine.attr_presence(
-														"aria-current",
-														row.map2(
-															current.lift_row(),
-															|r, c| if Decode.text(r, "target_id") == Decode.text(c, "target_id") {
-																Present("page")
-															} else {
-																Absent
-															},
-														),
-													),
-												],
-												[Engine.text_s(row.map(SuiteApp.target_label))],
-											)
-										},
-									),
-								],
-							),
-						],
-					),
-					|| Html.div(
-						"suite-crumb",
-						[
-							Engine.element("span", [Engine.class("suite-brand")], [Engine.text("roc-star")]),
-							Engine.text("/"),
-							Html.span_s(
-								run.map(
-									|doc| {
-										name = Decode.text(Decode.first(doc, "report_file"), "name")
-										if name.is_empty() {
-											"Suite report"
-										} else {
-											name
-										}
-									},
-								),
-								[Engine.class("mono")],
-							),
-							Html.span_s(meta.map(|r| SuiteView.stamp(Decode.text(r, "started_at_utc"))), [Engine.class("suite-crumb-time")]),
-						],
-					),
-				),
 				Html.div(
-					"suite-top-controls",
+					"suite-identity",
 					[
+						Html.div("suite-brand", [Html.unsafe_html("span", [Engine.class("suite-star")], Engine.const(SuiteApp.star)), Engine.text("roc-star")]),
+						Html.span_s(
+							run.map(
+								|doc| {
+									name = Decode.text(Decode.first(doc, "report_file"), "name")
+									if name.is_empty() {
+										"Suite report"
+									} else {
+										name
+									}
+								},
+							),
+							[Engine.class("mono suite-recording"), Engine.test_id("suite-recording")],
+						),
+						Html.span_s(meta.map(|r| SuiteView.stamp(Decode.text(r, "started_at_utc"))), [Engine.class("suite-recorded")]),
+					],
+				),
+				Engine.element(
+					"nav",
+					[Engine.class("suite-views"), Engine.attr("aria-label", "Report views")],
+					[
+						view_link(Suite, "Targets"),
+						view_link(Modules, "By module"),
+						view_link(Sql, "Query with SQL"),
 						Engine.when(
 							meta.map(|r| !r.is_empty()),
 							|| SuiteApp.menu(
@@ -974,35 +1305,32 @@ SuiteApp := [].{
 							),
 							|| Engine.text(""),
 						),
-						Engine.element(
-							"button",
-							[
-								Engine.attr_s("title", cells.theme.signal().map(|_| "Change between light, dark and the system's theme")),
-								Engine.on_click(
-									Engine.handle(
-										|_| [
-											cells.theme.update(
-												|theme| match theme {
-													"light" => "dark"
-													"dark" => "system"
-													_ => "light"
-												},
-											),
-										],
-									),
-								),
-							],
-							[
-								Engine.text_s(
-									cells.theme.signal().map(
-										|theme| match theme {
-											"light" => "Theme: Light"
-											"dark" => "Theme: Dark"
-											_ => "Theme: System"
-										},
-									),
-								),
-							],
+					],
+				),
+				Engine.element(
+					"label",
+					[Engine.class("suite-theme")],
+					[
+						Engine.element("span", [Engine.attr("aria-hidden", "true")], [Engine.text("Theme")]),
+						Html.select(
+							Engine.const("Theme"),
+							cells.theme.signal(),
+							Engine.const(Engine.Rows.distinct(["system", "light", "dark"], |theme| theme)),
+							{
+								key: |theme| theme,
+								label: |theme| match theme {
+									"light" => "Light"
+									"dark" => "Dark"
+									_ => "System"
+								},
+							},
+							[Engine.class("suite-quiet"), Engine.test_id("suite-theme")],
+							Engine.handle(
+								|event| match event {
+									Chose(theme) => [cells.theme.set(theme)]
+									NotOffered => []
+								},
+							),
 						),
 					],
 				),
@@ -1153,40 +1481,5 @@ SuiteApp := [].{
 			""
 		}
 		Str.join_with([lb, rc].drop_if(Str.is_empty), " · ")
-	}
-
-	## The checks of the run in order, each with the kind its page shows.
-	named_checks : Decode.Slice -> List(Decode.Row)
-	named_checks = |doc| Decode.rows(doc, "targets").map(|row| SuiteApp.with_spoken_kind(doc, row))
-
-	## `kind` chooses the address. A trace check has that of a fuzz check, but is
-	## called a trace.
-	with_spoken_kind : Decode.Slice, Decode.Row -> Decode.Row
-	with_spoken_kind = |doc, row| if row.is_empty() {
-		row
-	} else {
-		row.append(("spoken_kind", Outcome.kind_of(doc, row)))
-	}
-
-	target_label : Decode.Row -> Str
-	target_label = |row| {
-		name = Decode.text(row, "name")
-		spoken = Decode.text(row, "spoken_kind")
-		kind = if spoken.is_empty() {
-			Decode.text(row, "kind")
-		} else {
-			spoken
-		}
-		if name.is_empty() {
-			""
-		} else {
-			"${name} (${Outcome.kind_name(kind)})"
-		}
-	}
-
-	expect {
-		row = [("target_id", "16"), ("kind", "fuzz"), ("name", "the lock")]
-		doc = [("targets", [row]), ("notes", [[("target_id", "16"), ("code", "trace_target")]])]
-		SuiteApp.named_checks(doc).map(SuiteApp.target_label) == ["the lock (Trace)"] and SuiteApp.target_label(row) == "the lock (Fuzz)"
 	}
 }
