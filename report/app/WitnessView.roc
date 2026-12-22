@@ -150,7 +150,29 @@ WitnessView := [].{
 
 	## A text that a reader can copy by eye.
 	is_plain : Str -> Bool
-	is_plain = |text| text == text.trim() and !text.contains("�") and text.to_utf8().all(|b| b == 10 or (b >= 32 and b != 127))
+	is_plain = |text| text == text.trim() and !text.contains("�") and !text.to_utf8().any(WitnessView.is_control)
+
+	is_control : U8 -> Bool
+	is_control = |b| (b < 32 and b != 10) or b == 127
+
+	## A text with its control characters written out, as in `escaped`.
+	visible : Str -> Str
+	visible = |text| Str.from_utf8_lossy(
+		text.to_utf8().map(
+			|b| if b == '\\' {
+				['\\', '\\']
+			} else if WitnessView.is_control(b) {
+				digit = |n| if n < 10 {
+					n.plus_wrap('0')
+				} else {
+					n.minus_wrap(10).plus_wrap('a')
+				}
+				['\\', 'x', digit(b // 16), digit(b % 16)]
+			} else {
+				[b]
+			},
+		).join(),
+	)
 
 	shown : Decode.Row -> WitnessView.Shown
 	shown = |r| {
@@ -201,7 +223,27 @@ WitnessView := [].{
 				hex,
 			}
 		} else {
-			{ size: "Stored as ${size}", note: "The text below is the value that the check made from them.", text: told, bytes: "", hex }
+			value = "The text below is the value that the check made from them."
+			(control, lost) = (told.to_utf8().any(WitnessView.is_control), told.contains("�"))
+			if control or lost {
+				# A copy of this text would be another input.
+				notes = [
+					value,
+					if control {
+						"A byte that cannot be printed is written as \\x and two hex digits."
+					} else {
+						""
+					},
+					if lost {
+						"� stands for bytes that are not text."
+					} else {
+						""
+					},
+				]
+				{ size: "Stored as ${size}", note: Str.join_with(notes.drop_if(Str.is_empty), " "), text: "", bytes: WitnessView.visible(told), hex }
+			} else {
+				{ size: "Stored as ${size}", note: value, text: told, bytes: "", hex }
+			}
 		}
 	}
 
@@ -211,6 +253,10 @@ WitnessView := [].{
 		value = WitnessView.shown(row("20", "52465a01", "LET"))
 		control.size == "10 bytes" and control.text.is_empty() and control.bytes == "ROC!\\x01\\x00\\x00\\x00\\x00\\x00"
 			and value.size == "Stored as 20 bytes" and value.text == "LET"
+			# A value made from the bytes hides nothing either.
+			and WitnessView.shown(row("34", "52465a01", "ROC!\u(1)\u(0)\u(1f)é")).bytes == "ROC!\\x01\\x00\\x1fé"
+			and WitnessView.shown(row("34", "52465a01", "ROC!\u(1)")).text.is_empty()
+			and WitnessView.shown(row("9", "52465a01", "a�")).note.contains("not text")
 			and WitnessView.shown(row("3", "4c4554", "LET")) == { size: "3 bytes", note: "", text: "LET", bytes: "", hex: "4c4554" }
 			and WitnessView.shown(row("0", "", "")).note == "The input is empty."
 			# A break inside a text stays a text. One at the end would be lost.
