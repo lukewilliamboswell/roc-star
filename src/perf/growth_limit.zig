@@ -161,6 +161,94 @@ pub fn judge(g: stats.Growth, c: Ceiling, times: ?Times) Verdict {
     return if (points < time_sizes) .few_sizes else .over;
 }
 
+/// The slowest growth that the measurements rule out, as an exponent of n: at
+/// the measured sizes the cost grows slower than this. Null when they rule
+/// nothing out. It comes from the ranges that `judge` reads, and is no verdict.
+///
+/// A cost with a linear and a small quadratic part fits a power below its
+/// growth at the largest sizes, so the slope there counts too.
+pub fn ruledOut(g: stats.Growth) ?f64 {
+    if (g.step_to > 0 or g.low == .irregular) return null;
+    const shape: f64 = switch (g.high) {
+        .constant => 0,
+        .logarithmic => 0.15,
+        .sub_linear, .super_linear => g.power_high,
+        .linear => 1.05,
+        .n_log_n => 1.2,
+        .quadratic => 2,
+        .cubic => 3,
+        .irregular, .exponential_or_worse, .exponential => return null,
+    };
+    const most = @max(shape, g.power_high, g.top_high);
+    // The fit tries no larger power, so nothing above it was ruled out.
+    if (most >= stats.max_power - 0.01) return null;
+    // The next tenth above everything that fits.
+    return (@floor(most * 10 + 1e-6) + 1) / 10;
+}
+
+/// How the declared limits of several workloads ended.
+pub const Tally = struct {
+    declared: usize = 0,
+    kept: usize = 0,
+    exceeded: usize = 0,
+    /// Of those not judged, how many have a growth that was ruled out, and the
+    /// largest exponent of theirs.
+    ruled_out: usize = 0,
+    ruled_out_from: f64 = 0,
+
+    pub fn add(t: *Tally, judged: bool, over: bool, ruled_out: ?f64) void {
+        t.declared += 1;
+        if (over) t.exceeded += 1 else if (judged) t.kept += 1 else if (ruled_out) |power| {
+            t.ruled_out += 1;
+            t.ruled_out_from = @max(t.ruled_out_from, power);
+        }
+    }
+
+    pub fn words(t: Tally, arena: std.mem.Allocator) ![]const u8 {
+        const unjudged = t.declared - t.kept - t.exceeded;
+        const line = try std.fmt.allocPrint(arena, "max_growth: of {d} declared limit{s}, {d} kept, {d} exceeded, {d} NOT JUDGED", .{ t.declared, if (t.declared == 1) "" else "s", t.kept, t.exceeded, unjudged });
+        if (t.ruled_out == 0) return line;
+        return std.fmt.allocPrint(arena, "{s}, of which {d} with growth of n^{d:.1} or more ruled out", .{ line, t.ruled_out, t.ruled_out_from });
+    }
+};
+
+test "growth is ruled out only above everything that fits" {
+    const base: stats.Growth = .{ .exponent = 1, .r2 = 1, .points = 5, .fixed = 0, .scale = 1, .shape = .linear, .power = 1, .power_low = 0.98, .power_high = 1.02, .low = .linear, .high = .linear, .class = .linear, .max_size = 8000, .fixed_share = 0 };
+    for ([_]struct { stats.Class, f64, f64, ?f64 }{
+        .{ .linear, 1.02, 1.02, 1.1 },
+        .{ .n_log_n, 1.05, 1.1, 1.3 },
+        .{ .n_log_n, 1.27, 1.1, 1.3 },
+        .{ .n_log_n, 1.3, 1.1, 1.4 },
+        .{ .n_log_n, 1.27, 1.52, 1.6 },
+        .{ .quadratic, 1.9, 1.9, 2.1 },
+        .{ .cubic, 4, 2, null },
+        .{ .exponential, 2, 2, null },
+        .{ .irregular, 2, 2, null },
+    }) |case| {
+        var g = base;
+        g.high, g.power_high, g.top_high, const expected = case;
+        const actual = ruledOut(g);
+        try std.testing.expectEqual(expected == null, actual == null);
+        if (expected) |power| try std.testing.expectApproxEqAbs(power, actual.?, 1e-9);
+    }
+    var step = base;
+    step.step_to = 2000;
+    try std.testing.expectEqual(null, ruledOut(step));
+}
+
+test "limits are counted apart, and what was ruled out is not a pass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var t: Tally = .{};
+    t.add(true, false, null);
+    t.add(true, true, null);
+    t.add(false, false, null);
+    try std.testing.expectEqualStrings("max_growth: of 3 declared limits, 1 kept, 1 exceeded, 1 NOT JUDGED", try t.words(arena.allocator()));
+    t.add(false, false, 1.3);
+    t.add(false, false, 2.1);
+    try std.testing.expectEqualStrings("max_growth: of 5 declared limits, 1 kept, 1 exceeded, 3 NOT JUDGED, of which 2 with growth of n^2.1 or more ruled out", try t.words(arena.allocator()));
+}
+
 test "a growth limit is kept only when every plausible growth keeps it" {
     const growth = struct {
         fn of(low: stats.Class, high: stats.Class, power_low: f64, power_high: f64) stats.Growth {
@@ -248,6 +336,10 @@ const recorded = [_]struct { first: f64, programs: usize = 1, times: []const []c
 /// Judge doubling sizes from `first` as `bench` does, each row of `rounds`
 /// with the times of one round.
 fn judgeRounds(first: f64, rounds: []const []const f64, limit: Ceiling) Verdict {
+    return judgedRounds(first, rounds, limit).verdict;
+}
+
+fn judgedRounds(first: f64, rounds: []const []const f64, limit: Ceiling) struct { verdict: Verdict = .unsettled, ruled_out: ?f64 = null } {
     const count = rounds[0].len;
     var sizes: [8]f64 = undefined;
     var costs: [8]f64 = undefined;
@@ -265,9 +357,9 @@ fn judgeRounds(first: f64, rounds: []const []const f64, limit: Ceiling) Verdict 
         costs[i] = e.value;
         noise[i] = e.err + stats.time_noise + 50 / e.value;
     }
-    const g = stats.fitWithNoise(sizes[0..count], costs[0..count], noise[0..count]) orelse return .unsettled;
-    if (g.step_to > 0 or g.low == .irregular) return .unsettled;
-    return judge(g, limit, .{ .sizes = sizes[0..count], .costs = costs[0..count] });
+    const g = stats.fitWithNoise(sizes[0..count], costs[0..count], noise[0..count]) orelse return .{};
+    if (g.step_to > 0 or g.low == .irregular) return .{};
+    return .{ .verdict = judge(g, limit, .{ .sizes = sizes[0..count], .costs = costs[0..count] }), .ruled_out = ruledOut(g) };
 }
 
 test "no recorded time of linear code is over a linear limit" {
@@ -338,6 +430,39 @@ test "a limit on time never fails linear code and always fails quadratic code" {
             },
         }
     };
+}
+
+test "growth that a time rules out is not the growth it has" {
+    var prng = std.Random.DefaultPrng.init(21);
+    const random = prng.random();
+    const sweeps = 200;
+    var wrong: usize = 0;
+    var bounded: usize = 0;
+    for ([_]usize{ 3, 4, 5, 7 }) |count| for ([_]f64{ 0.03, 0.07, 0.15 }) |spread| {
+        // Linear code with a quadratic part that is this many times the linear
+        // one at the largest size, and at last a cost that is only quadratic.
+        for ([_]f64{ 0, 0.3, 1, 3, 10, std.math.inf(f64) }) |part| for (0..sweeps) |_| {
+            var times: [5][7]f64 = undefined;
+            var rounds: [5][]const f64 = undefined;
+            for (&times, &rounds) |*row, *round| {
+                for (row[0..count], 0..) |*t, i| {
+                    const share = std.math.pow(f64, 2, @as(f64, @floatFromInt(i)) - @as(f64, @floatFromInt(count - 1)));
+                    const exact = if (std.math.isInf(part)) share * share else share * (1 + part * share);
+                    t.* = 1e8 * exact * @exp(spread * random.floatNorm(f64));
+                }
+                round.* = row[0..count];
+            }
+            const power = judgedRounds(1000, &rounds, .{ .shape = .linear }).ruled_out orelse continue;
+            // Its growth between the two largest sizes.
+            const growth = if (std.math.isInf(part)) 2 else 1 + @log2((1 + part) / (1 + part / 2));
+            bounded += 1;
+            wrong += @intFromBool(power <= growth);
+        };
+    };
+    try std.testing.expect(bounded > 12_000);
+    // One in a thousand is clearly rare. Without the slope at the largest
+    // sizes it is one in twelve.
+    try std.testing.expect(wrong * 1000 <= bounded);
 }
 
 test "too few sizes are named only when a time is otherwise over its limit" {

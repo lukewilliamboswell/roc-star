@@ -1033,8 +1033,8 @@ fn saveGrowth(a: Allocator, d: db.Database, target: i64, axis: []const u8, ceili
     const limited = ceiling == .object;
     const reason = str(get(fit, "reason")) orelse if (limited and !boolean(get(verdict, "judged"))) str(get(verdict, "reason")) else null;
     const slice = try std.json.Stringify.valueAlloc(a, get(fit, "at"), .{});
-    try insert(a, d, "bench_growth_fits", "target_id,axis_name,slice_at_json,points,class,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason", .{
-        target, axis, slice, int(get(fit, "points")) orelse 0, str(get(fit, "class")) orelse "unsettled", if (limited) str(get(ceiling, "declared")) else null, limited and boolean(get(verdict, "over")), limited and boolean(get(verdict, "judged")), reason,
+    try insert(a, d, "bench_growth_fits", "target_id,axis_name,slice_at_json,points,class,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason,growth_ruled_out", .{
+        target, axis, slice, int(get(fit, "points")) orelse 0, str(get(fit, "class")) orelse "unsettled", if (limited) str(get(ceiling, "declared")) else null, limited and boolean(get(verdict, "over")), limited and boolean(get(verdict, "judged")), reason, if (limited) number(get(verdict, "growth_ruled_out")) else null,
     }, "metric exponent r2 class_low class_high shape fixed scale power power_low power_high fixed_share misfit spread step_from step_to", fit);
 }
 
@@ -1131,9 +1131,11 @@ test "a declared limit is judged on the headline fit alone, and an unjudged one 
     const growth = "\"growth\":[{\"metric\":\"ns\",\"class\":\"n^2.03 (quadratic)\"},{\"metric\":\"instructions\",\"class\":\"n^2.00 (quadratic)\"},{\"metric\":\"allocs\",\"class\":\"constant\"}],\"axis\":{\"name\":\"size\"}";
     try state.record(&database, 1, .bench_report, "{\"workloads\":[{" ++ growth ++ ",\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":true,\"over\":true}],\"max_growth\":{\"declared\":\"Linear\",\"judged\":true,\"over\":true},\"stacks\":{\"cpu_complete\":0.8,\"alloc_complete\":null}}]}");
     try state.record(&database, 2, .bench_report, "{\"workloads\":[{" ++ growth ++ ",\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":true,\"over\":false}],\"max_growth\":{\"declared\":\"Quadratic\",\"judged\":true,\"over\":false},\"stacks\":{\"cpu_complete\":0.79,\"alloc_complete\":1}}]}");
-    try state.record(&database, 3, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":false,\"over\":false,\"reason\":\"too few cases\"}],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false}}]}");
+    try state.record(&database, 3, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":false,\"over\":false,\"growth_ruled_out\":1.3,\"reason\":\"too few cases\"}],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false}}]}");
     try state.record(&database, 4, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false}}]}");
     try testQuery(database, "SELECT group_concat(target_id || metric || coalesce(max_growth_declared,'-') || max_growth_judged || max_growth_over,' ') FROM bench_growth_fits", "1ns-00 1instructionsLinear11 1allocs-00 2ns-00 2instructionsQuadratic10 2allocs-00 3instructionsLinear00 4nsLinear00");
+    // What was ruled out has a column of its own, and changes no verdict.
+    try testQuery(database, "SELECT group_concat(target_id || ' ' || growth_ruled_out,' ') FROM bench_growth_fits", "3 1.3");
     // Eighty per cent of whole stacks is the least a fully trusted profile has.
     try testQuery(database, "SELECT group_concat(trust_level,' ') FROM targets", "full caveat caveat caveat");
     try testQuery(database, "SELECT group_concat(target_id || code,' ') FROM notes WHERE severity='caveat'", "2stacks_incomplete 3max_growth_not_judged 4max_growth_not_judged");

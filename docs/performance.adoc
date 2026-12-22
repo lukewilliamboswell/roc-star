@@ -259,7 +259,9 @@ a ceiling checked along every fitted axis:
   super-linear ceiling (such as `Quadratic`) suppresses super-linear warnings;
 * a cost that the measured sizes cannot settle (too few cases, a sudden step,
   noisy runs, or a fit whose range spans the ceiling) is reported as not judged
-  and does not fail. The report says why, and what may settle it;
+  and does not fail. The report says why, what may settle it, and which growth is
+  ruled out all the same, such as `n^1.3` or more. That holds for the measured
+  sizes only, and is not a pass;
 * a run shorter than one tick of the clock cannot be judged on time. Give the
   workload larger sizes, or have `run` do the work many times;
 * cases without a whole number that varies can never be judged. `bench` ends
