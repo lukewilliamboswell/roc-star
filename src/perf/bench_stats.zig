@@ -327,6 +327,8 @@ pub const Growth = struct {
     /// more than 0.5: that slope, from size `top_from` to `max_size`.
     top_slope: f64 = 0,
     top_from: f64 = 0,
+    /// The steepest slope that two standard errors allow between those sizes.
+    top_high: f64 = 0,
     /// For `.exponential`: the factor one unit of size multiplies the cost
     /// by. For `.irregular`: the largest cost over the smallest.
     base: f64 = 0,
@@ -796,7 +798,7 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
             .fixed_share = if (max_cost > 0) @min(f.fixed / max_cost, 1) else 0,
             .misfit = best.chi2 / dof,
             .max_cost = max_cost,
-        }, ns[0..k], ys[0..k]);
+        }, ns[0..k], ys[0..k], ws[0..k]);
     }
     // No named shape fits: report the free power with its own coefficient.
     const class = Class.ofFreePower(best_k);
@@ -818,12 +820,13 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         .misfit = best.chi2 / dof,
         .max_cost = max_cost,
         .free = true,
-    }, ns[0..k], ys[0..k]);
+    }, ns[0..k], ys[0..k], ws[0..k]);
 }
 
 /// Note when the slope between the two largest sizes departs from the fit
-/// (a search budget saturating, a cache filling).
-fn withTopSlope(g: Growth, ns: []const f64, ys: []const f64) Growth {
+/// (a search budget saturating, a cache filling), and how steep it may be.
+/// `ws` weights each cost by its inverse variance.
+fn withTopSlope(g: Growth, ns: []const f64, ys: []const f64, ws: []const f64) Growth {
     var out = g;
     var a: usize = 0;
     var b: usize = 0;
@@ -835,6 +838,8 @@ fn withTopSlope(g: Growth, ns: []const f64, ys: []const f64) Growth {
     };
     if (a == b or ys[a] <= 0 or ys[b] <= 0) return out;
     const local = @log(ys[b] / ys[a]) / @log(ns[b] / ns[a]);
+    const err = @sqrt(1 / (ws[a] * ys[a] * ys[a]) + 1 / (ws[b] * ys[b] * ys[b]));
+    out.top_high = local + 2 * err / @log(ns[b] / ns[a]);
     if (@abs(local - g.power) > 0.5) {
         out.top_from = ns[a];
         out.top_slope = local;

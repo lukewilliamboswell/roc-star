@@ -85,7 +85,8 @@ roc-star then prints.
   `inconclusive`. Build with `roc build --fuzz`.
 * `max_growth` passes only when every plausible growth of the cost is within
   the limit. A workload near its limit may now be reported as not judged:
-  measure larger sizes or for longer.
+  measure larger sizes or for longer. The report then says which growth is ruled
+  out all the same, for example `n^1.3` or more.
 * Recordings from 0.11.0 open in this release. Details they do not hold are
   shown as not recorded.
 

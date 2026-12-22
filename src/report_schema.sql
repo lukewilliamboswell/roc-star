@@ -268,7 +268,10 @@ CREATE TABLE bench_growth_fits (
     -- `unsettled_reason` says why. Without a declared limit it means nothing.
     max_growth_declared TEXT,
     max_growth_over INTEGER NOT NULL DEFAULT 0,
-    max_growth_judged INTEGER NOT NULL DEFAULT 1
+    max_growth_judged INTEGER NOT NULL DEFAULT 1,
+    -- When the limit was not judged: growth of n to this power or more is ruled
+    -- out at the measured sizes. NULL when nothing is. It is not a verdict.
+    growth_ruled_out REAL
 );
 
 CREATE TABLE bench_function_growth (
