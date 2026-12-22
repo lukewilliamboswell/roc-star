@@ -178,12 +178,31 @@ fn watch() void {
 fn settle(now: u64, verdict: Verdict, used: Used) void {
     if (@cmpxchgStrong(u64, &turn, now, claimed, .acq_rel, .acquire) != null) return;
     var buffer: [160]u8 = undefined;
-    const line = (if (verdict == .over)
-        std.fmt.bufPrint(&buffer, mark ++ "one input held {d} MiB, over the limit of {d} MiB\n", .{ used.input >> 20, limit_mb })
-    else
-        std.fmt.bufPrint(&buffer, unclear_mark ++ "process {d} MiB, input {d} MiB, limit {d} MiB\n", .{ used.process >> 20, used.input >> 20, limit_mb })) catch unreachable;
+    const line = lineFor(&buffer, verdict, used, limit_mb);
     _ = native.write(2, line.ptr, line.len);
     finish();
+}
+
+/// What to say about the end of the process. It starts with a line break: the
+/// other thread may be in the middle of a line of libFuzzer's, and a mark that
+/// does not start a line is not found, which reads as a failure of the input.
+fn lineFor(buffer: *[160]u8, verdict: Verdict, used: Used, limit: u64) []const u8 {
+    return (if (verdict == .over)
+        std.fmt.bufPrint(buffer, "\n" ++ mark ++ "one input held {d} MiB, over the limit of {d} MiB\n", .{ used.input >> 20, limit })
+    else
+        std.fmt.bufPrint(buffer, "\n" ++ unclear_mark ++ "process {d} MiB, input {d} MiB, limit {d} MiB\n", .{ used.process >> 20, used.input >> 20, limit })) catch unreachable;
+}
+
+test "the line about the limit is found though it comes in the middle of another" {
+    var buffer: [160]u8 = undefined;
+    const line = lineFor(&buffer, .unclear, .{ .process = 35 << 20, .input = 0 }, 20);
+    const log = try std.mem.concat(std.testing.allocator, u8, &.{ "INFO: A corpus is not provided, starti", line, "ng from an empty corpus\n" });
+    defer std.testing.allocator.free(log);
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    const found = while (lines.next()) |one| {
+        if (readUnclear(one)) |figures| break figures;
+    } else null;
+    try std.testing.expectEqual(Unclear{ .process_mb = 35, .input_mb = 0, .limit_mb = 20 }, found);
 }
 
 fn nap() void {
