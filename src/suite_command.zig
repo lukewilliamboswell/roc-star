@@ -658,6 +658,14 @@ fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const 
     return reasons.target(a, database, target_id);
 }
 
+/// Where a model can stop for good although no rule says whether it may.
+fn unjudgedStop(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
+    const stmt = try database.prepare("SELECT message FROM notes WHERE target_id=?1 AND code='resting_state' LIMIT 1");
+    defer stmt.finalize();
+    try stmt.bindInt(1, target_id);
+    return if (try stmt.step() == .row and stmt.column(0) == .text) try a.dupe(u8, stmt.column(0).text) else null;
+}
+
 /// Run one member and commit its grade. The `member` record opens when the
 /// target is marked running and closes in the transaction that stores its
 /// status, so a reader never sees a grade without the reason for it.
@@ -1306,6 +1314,8 @@ fn modelOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
         if (exhausted) return .Killed;
         if (bounded or conditional) return .BoundedMiss;
     }
+    // Nothing happened that the rules could test: neither killed nor survived.
+    if (cap.verdict == 1 and (std.mem.eql(u8, verdict, "Vacuous") or (std.mem.eql(u8, verdict, "Holds") and bounded))) return .Inconclusive;
     if (std.mem.eql(u8, verdict, "Holds")) {
         if (exhausted and cap.verdict == 0) return .Survived;
         if ((bounded and cap.verdict == 4) or (conditional and cap.verdict == 1)) return .Inconclusive;
@@ -1409,7 +1419,7 @@ fn runModelMutants(
     const base_stats = try spawnStreamWorker(a, io, &base_argv, base_log, started, options.timeout, true, &base_cap, MutantCapture.onFrame);
     const base_result = modelOutcome(base_stats, &base_cap);
     const base_ok = base_result == .Survived;
-    const base_status_str = if (base_ok) "Holds" else if (base_result == .Inconclusive or base_result == .BoundedMiss) base_cap.model_extent.? else base_stats.stopped orelse base_stats.diagnostic orelse base_cap.model_verdict orelse @tagName(base_result);
+    const base_status_str = if (base_ok) "Holds" else if (base_cap.model_verdict != null and std.mem.eql(u8, base_cap.model_verdict.?, "Vacuous")) "Vacuous" else if (base_result == .Inconclusive or base_result == .BoundedMiss) base_cap.model_extent.? else base_stats.stopped orelse base_stats.diagnostic orelse base_cap.model_verdict orelse @tagName(base_result);
 
     if (!base_ok) {
         const sum_json = try std.json.Stringify.valueAlloc(a, .{
@@ -1502,7 +1512,7 @@ fn runModelMutants(
                 if (first_survivor == null) first_survivor = mname;
             },
             .Inconclusive => {
-                row.error_message = cap.model_extent;
+                row.error_message = if (std.mem.eql(u8, cap.model_verdict.?, "Vacuous")) cap.model_verdict else cap.model_extent;
                 inconclusive += 1;
             },
             .InvalidReduction, .TimedOut, .Error => {
@@ -4066,6 +4076,11 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         any_limit = true;
         doc.p("- {d} `model_explore` target(s) used `verify: NewStates` (revisited transitions skipped)\n", .{new_states_models});
     }
+    for (targets_list.items) |t| {
+        const message = try unjudgedStop(a, database, t.target_id) orelse continue;
+        any_limit = true;
+        doc.p("- `{s}`: {s}\n", .{ t.name, message });
+    }
     if (!any_limit) doc.raw("- none\n");
 
     if (passed.items.len > 0) {
@@ -4178,6 +4193,7 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
             try out.print(a, "  [{s}] {s} {s}: {s}\n", .{ status, kind, name, evidence });
         }
         if (try failureReason(a, database, stmt.column(5).integer)) |reason| if (!std.mem.eql(u8, reason, evidence)) try out.print(a, "    {s}\n", .{reason});
+        if (try unjudgedStop(a, database, stmt.column(5).integer)) |message| try out.print(a, "    {s}\n", .{message});
     }
     return out.items;
 }

@@ -710,6 +710,10 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
         quality.breadcrumb(encoded.items());
         return;
     }
+    if (tag_number == 30) {
+        quality.traceFacts(encoded.items());
+        return;
+    }
     const compact_tag = tag_number & 0xff;
     if (compact_tag >= 24 and compact_tag <= 27) {
         quality.healthModel(@intCast(compact_tag), tag_number >> 8);
@@ -1367,6 +1371,10 @@ fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void
         else => "The run ended without saying why",
     };
     verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
+    if (evidence.unjudged_stop) |message| {
+        writeErr(message);
+        writeErr("\n");
+    }
     if (verdict == .passed) return;
     writeErr("Next:\n  record the evidence and open it: ");
     writeErr(commands.line(a, &.{ executable_name, "suite", commands.targetOption(a, name), "--serve" }));

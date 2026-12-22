@@ -16,6 +16,7 @@ test {
     _ = @import("recorded_commands.zig");
     _ = @import("perf/symbols.zig");
     _ = @import("perf/unwind.zig");
+    _ = @import("query_order.zig");
     _ = @import("report_db.zig");
     _ = @import("suite_ingest.zig");
     _ = @import("suite_command.zig");

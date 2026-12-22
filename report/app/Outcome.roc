@@ -325,7 +325,14 @@ Outcome := [].{
 			if !missed.is_empty() {
 				return "Goal `${Decode.text(missed.first() ?? [], "name")}` was not reached"
 			}
+			untested = Decode.rows(data, "rules").find_first(|r| Decode.text(r, "verdict") == "vacuous") ?? []
+			if !untested.is_empty() {
+				return "Rule `${Decode.text(untested, "name")}` was not tested, because its trigger never held"
+			}
 			verdict = Decode.text(run, "verdict")
+			if verdict == "Vacuous" or (verdict == "Holds" and Decode.text(run, "total_steps") == "0") {
+				return "No step was taken, so no rule was tested"
+			}
 			if verdict == "Crashed" {
 				last_step = trace.last() ?? []
 				event = Decode.text(last_step, "event_name")
@@ -590,6 +597,7 @@ Outcome := [].{
 			{ text: "Not reached in the part checked", tone: Caution }
 		}
 		"unreached_bounded" => { text: "Not reached in the part checked", tone: Caution }
+		"vacuous" => { text: "Not tested: its trigger never held", tone: Caution }
 		"assumption" => { text: "Assumed, not checked", tone: Neutral }
 		"unchecked" => { text: "Not checked", tone: Caution }
 		_ => { text: "Not recorded", tone: Neutral }
@@ -999,7 +1007,7 @@ expect {
 ## A bounded search wrote `held` before 0.12: evidence/apps/model.sqlite target 1.
 expect Outcome.rule_verdict({ verdict: "held", extent: "Bounded" }) == { text: "Not broken in the part checked", tone: Caution }
 expect Outcome.rule_verdict({ verdict: "held", extent: "Exhausted" }).tone == Good
-expect ["unchecked", "bounded", "conditional", "unreached_bounded", "", "brand_new"].all(|verdict| Outcome.rule_verdict({ verdict, extent: "Exhausted" }).tone != Good)
+expect ["unchecked", "bounded", "conditional", "vacuous", "unreached_bounded", "", "brand_new"].all(|verdict| Outcome.rule_verdict({ verdict, extent: "Exhausted" }).tone != Good)
 expect Outcome.rule_verdict({ verdict: "unreached", extent: "Bounded" }).text == "Not reached in the part checked"
 
 ## The codes from the issue are never shown as they are.

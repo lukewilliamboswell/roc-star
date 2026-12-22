@@ -73,6 +73,8 @@ pub const Evidence = struct {
     values: std.ArrayList(u8) = .empty,
     values_claim: i64 = -1,
     failed_claim: i64 = -1,
+    /// Where a model can stop for good although no rule says whether it may.
+    unjudged_stop: ?[]const u8 = null,
 
     pub fn observe(self: *Evidence, tag: wire.Tag, payload: []const u8) void {
         self.read(tag, payload) catch {};
@@ -86,14 +88,17 @@ pub const Evidence = struct {
         const a = self.arena;
         const row = try std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{ .allocate = .alloc_always });
         switch (tag) {
-            .model_runs => if (is(string(row, "verdict"), "Deadlock")) self.because(3, .deadlock),
+            .model_runs => if (is(string(row, "verdict"), "Deadlock"))
+                self.because(3, .deadlock)
+            else if (reasons.idle(string(row, "verdict"), number(row, "total_steps"), number(row, "max_depth_reached"))) |cause|
+                self.because(if (is(string(row, "verdict"), "VacuousAction")) 6 else 1, .{ .text = cause }),
             .model_rules => {
                 const rule = string(row, "verdict");
                 const undecided = for ([_][]const u8{ "held", "reached", "bounded", "conditional", "unchecked" }) |one| {
                     if (is(rule, one)) break true;
                 } else false;
                 if (undecided and !flagged(row, "blamed")) return;
-                const rank: u8 = if (is(rule, "unreached")) 5 else if (is(rule, "unreached_bounded")) 4 else 6;
+                const rank: u8 = if (is(rule, "unreached")) 5 else if (is(rule, "unreached_bounded")) 4 else if (is(rule, "vacuous")) 3 else 6;
                 self.because(rank, .{ .rule = .{ .verdict = rule, .name = string(row, "name") } });
             },
             .model_trace_steps => {
@@ -131,7 +136,10 @@ pub const Evidence = struct {
                 };
                 if (value.len > 0) try self.values.print(a, "{s}{s} = {s}", .{ if (self.values.items.len == 0) "" else ", ", string(row, "name"), value });
             },
-            .worker_note => if (is(string(row, "severity"), "error")) self.because(2, .{ .text = string(row, "message") }),
+            .worker_note => {
+                if (is(string(row, "severity"), "error")) self.because(2, .{ .text = string(row, "message") });
+                if (is(string(row, "code"), "resting_state")) self.unjudged_stop = string(row, "message");
+            },
             else => unreachable,
         }
     }
@@ -187,6 +195,18 @@ test "evidence of a model names the broken rule and its events" {
     evidence.observe(.model_rules, "{\"name\":\"n is small\",\"verdict\":\"violated\"}");
     try std.testing.expectEqualStrings("Rule `n is small` is broken after 2 steps", evidence.why().?);
     try std.testing.expectEqualStrings("[Add(2), Up]", evidence.input().?);
+}
+
+test "evidence of a model in which nothing happened says what never did" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var evidence: Evidence = .{ .arena = arena.allocator() };
+    evidence.observe(.model_runs, "{\"verdict\":\"Vacuous\",\"total_steps\":0}");
+    try std.testing.expectEqualStrings("No step was taken, so no rule was tested", evidence.why().?);
+    evidence.observe(.model_rules, "{\"name\":\"answered\",\"verdict\":\"vacuous\"}");
+    try std.testing.expectEqualStrings("Rule `answered` was not tested, because its trigger never held", evidence.why().?);
+    evidence.observe(.model_rules, "{\"name\":\"n is small\",\"verdict\":\"violated\"}");
+    try std.testing.expectEqualStrings("Rule `n is small` is broken", evidence.why().?);
 }
 
 test "evidence of a claim names it and the values that refute it" {
