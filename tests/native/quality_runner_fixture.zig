@@ -195,6 +195,7 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.Dir.cwd().readFileAlloc(init.io, "large-input.bin", allocator, .limited(2 * 1024 * 1024 + 1))
         else
             "original entropy";
+        if (modeIs("no-counters")) quality.healthCoverage(0, 0) else quality.healthCoverage(40, if (modeIs("unread-counters") or modeIs("unread-crash")) 0 else 40);
         quality.healthAttempt(input);
         quality.healthObservationReady();
         quality.healthFinish(!modeIs("all-rejected"));
@@ -204,7 +205,7 @@ pub fn main(init: std.process.Init) !void {
             quality.healthGoalInventory(3);
             if (modeIs("goals-explore") or modeIs("goals-explore-crash")) quality.healthGoalsReached(&.{2}, "original entropy");
         }
-        if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash")) std.c.abort();
+        if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash") or modeIs("unread-crash")) std.c.abort();
         return;
     }
     return error.UnhandledCommand;

@@ -151,9 +151,10 @@ roc-star treats all of the following as failures or non-passing outcomes:
   `--max-METRIC-per-byte`;
 * growth-ceiling failures (`--max-growth` during exploration, or `max_growth`
   on a `Bench` workload); and
-* `inconclusive` runs: exploration with zero accepted inputs, or a campaign
-  that fails to reach every declared xref:observations.adoc#grade-goals[goal]
-  (unless `--allow-unreached-goals` is passed).
+* `inconclusive` runs: exploration with zero accepted inputs, exploration
+  without coverage feedback (a build without `--fuzz`), or a campaign that fails
+  to reach every declared xref:observations.adoc#grade-goals[goal] (unless
+  `--allow-unreached-goals` is passed).
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,
@@ -213,7 +214,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET` or `TARGET run [CORPUS] [OPTIONS]` |Check declared examples and allocation baselines, then explore, producing one report.
 |`TARGET check [OPTIONS]` |Run each declared example once in a fresh process and compare its allocations against the baseline's ceilings.
 |`TARGET accept [OPTIONS]` |Record complete, valid allocation observations as baseline ceilings, lowering accepted values; refuse to raise a ceiling without `--allow-increase`.
-|`TARGET explore [CORPUS] [OPTIONS]` |Run coverage-guided exploration independently (requires a `--fuzz` build).
+|`TARGET explore [CORPUS] [OPTIONS]` |Run coverage-guided exploration independently (requires a `--fuzz` build; without one the search is blind, and a campaign that finds nothing is `inconclusive`).
 |`TARGET examples` |List declared example names, revisions, and input digests.
 |`TARGET show INPUT` |Display the decoded human-readable representative of a saved input.
 |`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace.

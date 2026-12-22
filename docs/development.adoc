@@ -402,6 +402,14 @@ and none otherwise; `test-targets` checks both on each host.
 libFuzzer's extra counters are not an option: the pinned source reads them on
 Linux only.
 
+The same entry points register the program's own counters. On Linux and macOS
+the compiled program calls them from a constructor; on Windows it has none, and
+`src/coverage.zig` calls them before the goals. On every host the first input
+then checks that libFuzzer cleared the counters. A campaign for which it did not
+ends `inconclusive`, and `coverage_counters` in its report is `0`. The
+`coverageGuided` target has a planted bug that needs this feedback, and must be
+found in a fixed number of attempts on every host.
+
 `src/macos_sancov.c` supplies the public TLS slot required by Roc's
 macOS stack-depth coverage instrumentation.
 `src/macos_fuzzer_ext_functions.cpp` binds the standalone runner hooks
