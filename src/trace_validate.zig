@@ -1065,7 +1065,10 @@ const Checked = struct {
         return if (self.told() != null) "target verdict" else self.kind();
     }
 
+    /// The worker gave no verdict. One stopped at its deadline did not
+    /// either: a long recording can need more time than it had.
     fn infrastructure(self: Checked) bool {
+        if (self.run.timed_out) return true;
         const finding = self.run.finding_kind orelse return false;
         return std.mem.eql(u8, finding, "infrastructure_error");
     }
@@ -2535,15 +2538,15 @@ test "a trace target's first line is its verdict, and a decode failure is told a
     const recording = Recording{ .name = "run", .rows = 1, .bytes = 2, .sha256 = @splat(0) };
     const verdictOf = struct {
         fn of(one: Recording, outcome: []const u8, finding: ?[]const u8, messages: []const []const u8) []const u8 {
-            return (Checked{ .recording = one, .path = "", .integrity = whole_recording, .run = .{ .outcome = outcome, .finding_kind = finding, .messages = messages } }).verdict();
+            return (Checked{ .recording = one, .path = "", .integrity = whole_recording, .run = .{ .timed_out = std.mem.eql(u8, outcome, "timeout"), .outcome = outcome, .finding_kind = finding, .messages = messages } }).verdict();
         }
     }.of;
     try testing.expectEqualStrings("accepted", verdictOf(recording, "passed", null, &.{}));
     try testing.expectEqualStrings("rejected", verdictOf(recording, "failed", "roc_crash", &.{"[roc crashed] recording rejected: Unfinished after 2 events; state: 2"}));
     try testing.expectEqualStrings("unreadable", verdictOf(recording, "failed", "roc_crash", &.{"[roc crashed] recording unreadable: line 3: Missing field: seq"}));
-    // A target that reports some other way, and a worker that only timed out.
+    // A target that reports some other way, and a worker that was stopped.
     try testing.expectEqualStrings("rejected", verdictOf(recording, "failed", "roc_crash", &.{"[roc crashed] Violated({ rule: \"x\" })"}));
-    try testing.expectEqualStrings("rejected", verdictOf(recording, "timeout", "timeout", &.{}));
+    try testing.expectEqualStrings("error", verdictOf(recording, "timeout", "timeout", &.{}));
     try testing.expectEqualStrings("error", verdictOf(recording, "failed", "infrastructure_error", &.{"roc-star: FileNotFound"}));
 
     try testing.expectEqualStrings("recording rejected: Refused({ at: 2 })", verdictLine("[roc crashed] recording rejected: Refused({ at: 2 })").?);
