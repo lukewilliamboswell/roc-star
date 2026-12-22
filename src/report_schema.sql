@@ -172,6 +172,12 @@ CREATE TABLE bench_cases (
     runs INTEGER NOT NULL,
     warmup_runs INTEGER NOT NULL,
     wall_ns INTEGER NOT NULL,
+    -- What a growth of time is fitted to: the median over the rounds of the
+    -- thread's CPU time, its relative standard error, and how many rounds.
+    -- NULL when it was not measured. No columns: recorded by 0.11 or earlier.
+    cpu_ns REAL,
+    cpu_ns_error REAL,
+    cpu_rounds INTEGER,
     cpu_runs INTEGER NOT NULL,
     cpu_wall_ns INTEGER NOT NULL,
     start_offset_ms INTEGER NOT NULL,

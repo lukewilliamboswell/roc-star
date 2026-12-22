@@ -802,7 +802,7 @@ fn fuzzTrace(d: db.Database, target: i64, example: ?i64, scope: []const u8, trac
 }
 
 fn benchCase(a: Allocator, d: db.Database, target: i64, probe_seq: i64, record: Json) !void {
-    try insert(a, d, "bench_cases", "target_id,probe_seq", .{ target, probe_seq }, "case_index label size_value x_value axis_name axis_source in_fit is_sentinel at_floor single_run wall_capped seed runs warmup_runs wall_ns cpu_runs cpu_wall_ns start_offset_ms minor_page_faults major_page_faults failed_stage failed_reason unwind_mode unwind_samples unwind_rooted unwind_incomplete unwind_dropped unwind_elided unwind_too_deep unwind_signals unwind_ticks unwind_rule_misses unwind_read_failures", record);
+    try insert(a, d, "bench_cases", "target_id,probe_seq,cpu_rounds", .{ target, probe_seq, if (get(record, "cpu_ns") == .null) null else @as(?i64, @intCast(rows(get(record, "rounds")).len)) }, "case_index label size_value x_value axis_name axis_source in_fit is_sentinel at_floor single_run wall_capped seed runs warmup_runs wall_ns cpu_ns cpu_ns_error cpu_runs cpu_wall_ns start_offset_ms minor_page_faults major_page_faults failed_stage failed_reason unwind_mode unwind_samples unwind_rooted unwind_incomplete unwind_dropped unwind_elided unwind_too_deep unwind_signals unwind_ticks unwind_rule_misses unwind_read_failures", record);
     const id = d.lastInsertRowId();
     const params = get(record, "params");
     const sizes = get(record, "sizes");
@@ -1131,6 +1131,22 @@ test "a declared limit is judged on the headline fit alone, and an unjudged one 
     defer arena.deinit();
     try std.testing.expectEqualStrings("The instruction count grows quadratically with size (n^2.00), over the declared Linear limit", (try reasons.target(arena.allocator(), database, 1)).?);
     try std.testing.expectEqual(null, try reasons.target(arena.allocator(), database, 3));
+}
+
+test "a case keeps the CPU time that its growth is fitted to, and none when it was not measured" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'t','bench_workload','verified')");
+    var state: State = .{};
+    defer state.deinit();
+    const counts = "\"in_fit\":1,\"is_sentinel\":0,\"at_floor\":0,\"single_run\":0,\"wall_capped\":0,\"runs\":9,\"warmup_runs\":1,\"wall_ns\":10,\"cpu_runs\":0,\"cpu_wall_ns\":0,\"start_offset_ms\":0,\"unwind_samples\":0,\"unwind_rooted\":0,\"unwind_incomplete\":0,\"unwind_dropped\":0,\"unwind_elided\":0,\"unwind_too_deep\":0,\"unwind_signals\":0,\"unwind_ticks\":0,\"unwind_rule_misses\":0,\"unwind_read_failures\":0";
+    try state.record(&database, 1, .bench_case, "{\"case_index\":0,\"label\":\"new\",\"cpu_ns\":4700.5,\"cpu_ns_error\":0.02,\"rounds\":[{},{},{}]," ++ counts ++ "}");
+    try state.record(&database, 1, .bench_case, "{\"case_index\":1,\"label\":\"old\"," ++ counts ++ "}");
+    try testQuery(database, "SELECT group_concat(label || ' ' || coalesce(cpu_ns,'-') || ' ' || coalesce(cpu_ns_error,'-') || ' ' || coalesce(cpu_rounds,'-'),', ') FROM bench_cases", "new 4700.5 0.02 3, old - - -");
 }
 
 test "a line is charged once per stack, and a series that was not recorded stays unknown" {
