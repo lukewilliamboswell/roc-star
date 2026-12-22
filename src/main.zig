@@ -1752,6 +1752,8 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
         return;
     }
 
+    // Every process the engine starts from here on is one of its own.
+    if (setenv(engine_worker_variable, "1", 1) != 0) selectionError("cannot pass the native mode to workers");
     if (std.mem.eql(u8, command, "raw")) {
         var index: usize = 2;
         while (index < original_count) : (index += 1) pushArg(&count, original[index]);
@@ -1759,9 +1761,26 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
         return;
     }
 
-    // libFuzzer workers re-exec this binary with an already translated native
-    // argument list. Passing unknown commands through also keeps that native
-    // interface available for debugging and future libFuzzer flags.
+    // A single leading dash is native libFuzzer too, without the word `raw`.
+}
+
+const engine_worker_variable = "ROC_STAR_ENGINE_WORKER";
+
+/// libFuzzer starts its workers with the arguments it was given, in which
+/// `raw` is no longer there and a corpus directory may come first. Put `raw`
+/// back, so that nothing reads the directory as a command.
+fn recogniseEngineWorker(argc: *c_int, argv: *[*][*:0]u8) void {
+    if (getenv(engine_worker_variable) == null) return;
+    const count: usize = @intCast(argc.*);
+    if (count < 2) return;
+    const first = std.mem.span(argv.*[1]);
+    if (std.mem.eql(u8, first, "raw") or std.mem.startsWith(u8, first, "__")) return;
+    const extended = std.heap.c_allocator.allocSentinel(?[*:0]u8, count + 1, null) catch selectionError("out of memory");
+    extended[0] = argv.*[0];
+    extended[1] = mutableLiteral("raw");
+    for (1..count) |i| extended[i + 1] = argv.*[i];
+    argv.* = @ptrCast(extended.ptr);
+    argc.* += 1;
 }
 
 fn selectionError(message: []const u8) noreturn {
@@ -1934,6 +1953,7 @@ fn selectMutant(argc: *c_int, argv: *[*][*:0]u8) void {
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
     if (native.windows) native.star_utf8_argv(argc, argv);
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
+    recogniseEngineWorker(argc, argv);
     agent.configure(argc, argv);
     configurePolicy(argc, argv);
     crash_probe.configure(argc, argv);

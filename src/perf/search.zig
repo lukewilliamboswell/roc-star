@@ -368,6 +368,9 @@ pub fn hadKeepCost() bool {
     return had_keep_cost;
 }
 
+/// The engine's argument for one attempt to make a failing input smaller.
+const minimize_step = "-minimize_crash_internal_step=1";
+
 /// Remove performance options from argv and remember them for every child
 /// process. A process started without them inherits the parent's through
 /// `ROC_STAR_PERF`. Call before any other argument handling.
@@ -381,10 +384,13 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
         const arg = std.mem.span(argv.*[i]);
         // `raw` passes native flags through untouched.
         if (i == 1 and std.mem.eql(u8, arg, "raw")) {
+            for (i..count) |rest| {
+                if (std.mem.eql(u8, std.mem.span(argv.*[rest]), minimize_step)) budget.noisy_margin = 0.01;
+            }
             output = count;
             break;
         }
-        if (std.mem.eql(u8, arg, "-minimize_crash_internal_step=1")) budget.noisy_margin = 0.01;
+        if (std.mem.eql(u8, arg, minimize_step)) budget.noisy_margin = 0.01;
         if (parseOption(arg)) {
             found = true;
             forward(arg);
@@ -574,6 +580,20 @@ pub fn prepareKeepCost(argc: c_int, argv: [*][*:0]u8) void {
     forwarded_count = merged.count;
     had_keep_cost = true;
     keep_cost = null;
+}
+
+test "an attempt to make an input smaller is judged with the margin after `raw` as well" {
+    defer budget.noisy_margin = 0;
+    for ([_]bool{ false, true }) |native_mode| {
+        budget.noisy_margin = 0;
+        var args = [_][*:0]u8{ @constCast("target"), @constCast("raw"), @constCast("-timeout=1"), @constCast(minimize_step) };
+        if (!native_mode) args[1] = @constCast("-runs=1");
+        var argc: c_int = args.len;
+        var argv: [*][*:0]u8 = &args;
+        configure(&argc, &argv);
+        try std.testing.expectEqual(@as(f64, 0.01), budget.noisy_margin);
+        try std.testing.expectEqual(@as(c_int, args.len), argc);
+    }
 }
 
 test "mergeKeepCostFlags preserves non-conflicting flags and drops aliasing" {
