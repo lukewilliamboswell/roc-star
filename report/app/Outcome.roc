@@ -1,4 +1,5 @@
 import Decode
+import GrowthLimit
 import Fmt
 
 ## The only place that turns recorded codes into words. Every page asks here
@@ -383,7 +384,8 @@ Outcome := [].{
 		status = Decode.text(row, "status")
 		sizes = Decode.rows(data, "notes").find_first(|n| Decode.text(n, "code") == "max_growth_cannot_be_checked" and Decode.text(n, "target_id") == Decode.text(row, "target_id")) ?? []
 		if status == "inconclusive" and !sizes.is_empty() {
-			return Decode.text(sizes, "message")
+			short = GrowthLimit.short(data, Decode.text(row, "target_id"))
+			return if (short.is_empty()) Decode.text(sizes, "message") else short
 		}
 		from_rows = if ["finding", "error", "inconclusive"].contains(status) {
 			Outcome.reason_from_rows(data)
@@ -427,7 +429,9 @@ Outcome := [].{
 			return ""
 		}
 		states = Decode.uint(found, "total_states")
-		"The search stopped at ${cap}${
+		# The depth is the bound itself only where the steps were the limit.
+		depth = if (Decode.text(found, "bounded_reason") == "max_steps") Decode.uint(Decode.first(data, "run"), "max_depth_reached") else 0
+		"The search stopped at ${cap}${if (depth == 0) "" else ", ${Fmt.plural(depth, "step", "steps")} from the start,"}${
 			if states == 0 {
 				""
 			} else {
@@ -1097,7 +1101,13 @@ Outcome := [].{
 	## The limit to name beside a result that is not complete.
 	leading_limit : Decode.Slice, Decode.Row -> Str
 	leading_limit = |data, row| match Outcome.limits(data, row).find_first(|l| l.weight != Scope) {
-		Ok(found) => found.says
+		Ok(found) => {
+			# The list below has the whole diagnostic of a growth limit.
+			id = Decode.text(row, "target_id")
+			growth = Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code").starts_with("max_growth_") and Outcome.note_limit(n).says == found.says)
+			short = if (growth) GrowthLimit.short(data, id) else ""
+			if (short.is_empty()) found.says else short
+		}
 		Err(_) => {
 			id = Decode.text(row, "target_id")
 			Decode.text(Decode.rows(data, "notes").find_first(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == "solve_redundant_given") ?? [], "message")
@@ -1481,11 +1491,14 @@ expect {
 	row = |id| [("target_id", id), ("kind", "model_explore"), ("status", "inconclusive"), ("trust_level", "full"), ("failure_reason", "Goal `nine` was not reached, and the search did not cover every state")]
 	found = |id, cap, states| [("target_id", id), ("model_extent", "Bounded"), ("bounded_reason", cap), ("total_states", states)]
 	data = [("assurance", [found("6", "max_steps", "7"), found("7", "max_states", "4"), found("8", "", "4")])]
-	["6", "7", "8"].map(|id| Outcome.target(data, row(id)).sentence) == [
-		"The search stopped at its step limit after finding 7 states. Goal `nine` was not reached.",
-		"The search stopped at its limit on states after finding 4 states. Goal `nine` was not reached.",
-		"Goal `nine` was not reached, and the search did not cover every state.",
-	]
+	deep = data.append(("run", [[("max_depth_reached", "6")]]))
+	Outcome.target(deep, row("6")).sentence.starts_with("The search stopped at its step limit, 6 steps from the start, after finding 7 states.")
+		and Outcome.target(deep, row("7")).sentence == Outcome.target(data, row("7")).sentence
+		and ["6", "7", "8"].map(|id| Outcome.target(data, row(id)).sentence) == [
+			"The search stopped at its step limit after finding 7 states. Goal `nine` was not reached.",
+			"The search stopped at its limit on states after finding 4 states. Goal `nine` was not reached.",
+			"Goal `nine` was not reached, and the search did not cover every state.",
+		]
 }
 
 ## A profile that an input ended says so, once.

@@ -12,22 +12,24 @@ const recorder = `(() => {
   const seen = (e) => !!e && e.checkVisibility({ visibilityProperty: true, opacityProperty: true });
   const find = (selector) => document.querySelector(selector);
   const box = (e) => { const r = e.getBoundingClientRect(); return [r.left, r.top + scrollY, r.width].map((n) => Math.round(n * 10) / 10); };
+  // Beside the list the target scrolls by itself, so its parts are placed in it.
+  const placed = (e, pane) => { const r = e.getBoundingClientRect(), p = pane.getBoundingClientRect(); return [r.left - p.left, r.top - p.top + pane.scrollTop, r.width].map((n) => Math.round(n * 10) / 10); };
   const motion = window.__motion = { frames: [], on: false, start: 0 };
   const step = (now) => {
     if (motion.on) {
-      const main = find("main"), next = find(".suite-pager [data-testid=pager-next]") ?? find(".suite-pager > :last-child");
+      const main = find("main"), pane = find("[data-testid=suite-pane]"), next = find(".suite-pager [data-testid=pager-next]") ?? find(".suite-pager > :last-child");
       const parts = {};
-      for (const id of ["suite-target-title", "check-sentence", "check-evidence", "check-next", "check-unchecked", "check-details"]) { const e = find("[data-testid=" + id + "]"); if (seen(e)) parts[id] = box(e); }
-      parts.blocks = [...(main?.querySelectorAll("h2, h3, table, svg, pre, select, [role=tab]") ?? [])].filter(seen).map((e) => [e.tagName, ...box(e)].join(" "));
+      for (const id of ["suite-target-title", "check-sentence", "check-evidence", "check-next", "check-unchecked", "check-details"]) { const e = find("[data-testid=" + id + "]"); if (pane && seen(e)) parts[id] = placed(e, pane); }
+      parts.blocks = [...(pane?.querySelectorAll("h2, h3, table, svg, pre, select, [role=tab]") ?? [])].filter(seen).map((e) => [e.tagName, ...placed(e, pane)].join(" "));
       const evidence = find("[data-testid=check-evidence]");
       motion.frames.push({
-        at: Math.round(now - motion.start), y: Math.round(scrollY), width: Math.round(document.body.getBoundingClientRect().width), height: document.documentElement.scrollHeight,
-        nav: seen(find("nav.suite-navigation")), bar: seen(find("nav.suite-navigation")) ? box(find("nav.suite-navigation")).concat(find("nav.suite-navigation").offsetHeight) : null,
-        next: seen(next) ? box(next)[0] : null, position: find(".suite-pager")?.innerText.match(/\\d+ of \\d+/)?.[0] ?? "",
+        at: Math.round(now - motion.start), y: Math.round(scrollY), width: Math.round(document.body.getBoundingClientRect().width), height: pane?.scrollHeight ?? 0, down: pane?.scrollTop ?? 0,
+        nav: seen(find(".suite-strip")), bar: seen(find(".suite-strip")) ? box(find(".suite-strip")).concat(find(".suite-strip").offsetHeight) : null,
+        next: seen(next) ? box(next)[0] : null, position: find("[data-testid=suite-target-number]")?.textContent ?? "",
         title: seen(find("[data-testid=suite-target-title]")) ? find("[data-testid=suite-target-title]").textContent : "",
-        content: seen(evidence) && evidence.innerText.trim() !== "", waiting: !!find("[data-testid=suite-waiting]") || /Loading/.test(main?.innerText ?? ""),
-        said: find("[data-testid=suite-waiting]") ? seen(find("[data-testid=suite-waiting] p")) : /Loading/.test(main?.innerText ?? ""),
-        problem: seen(find("[data-testid=suite-problem]")), empty: !main || main.innerText.trim() === "", parts,
+        content: seen(evidence) && evidence.innerText.trim() !== "", waiting: !!find("[data-testid=suite-waiting]") || /Loading/.test(pane?.innerText ?? ""),
+        said: find("[data-testid=suite-waiting]") ? seen(find("[data-testid=suite-waiting] p")) : /Loading/.test(pane?.innerText ?? ""),
+        problem: seen(find("[data-testid=suite-problem]")), empty: !pane || pane.innerText.trim() === "", parts,
       });
     }
     requestAnimationFrame(step);
@@ -39,7 +41,8 @@ export async function check_motion({ server, targets, page, look, until, settle,
   const { send, evaluate, on } = page;
   const label = (t) => `${t.kind} "${t.name}"`;
   const address = (t) => `#/${route_of[t.kind]}/${t.target_id}?token=${server.token}`;
-  const next = "document.querySelector('.suite-pager [aria-label^=\"Next check\"]')";
+  const next = "document.querySelector('.suite-pager [data-testid=pager-next]')";
+  const number = (t) => `Target ${String(t.target_id).padStart(2, "0")}`;
   const quiet = async () => { await settle(); await sleep(120); };
   const record = () => evaluate("(__motion.frames = [], __motion.start = performance.now(), __motion.on = true)");
   const recorded = () => evaluate("(__motion.on = false, __motion.frames)");
@@ -56,11 +59,11 @@ export async function check_motion({ server, targets, page, look, until, settle,
   };
   const click = async (x, y) => { for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }); };
   // What the reader has open, besides the text.
-  const state = "[document.querySelector('main').innerText.replace(/\\s+/g, ' '), ...[...document.querySelectorAll('main [aria-pressed], main [aria-selected], main .tab, main select, main input, main details')].map((e) => [e.className, e.getAttribute('aria-pressed'), e.getAttribute('aria-selected'), e.value, e.open].join())].join('\\n')";
+  const state = "[document.querySelector('[data-testid=suite-pane]').innerText.replace(/\\s+/g, ' '), ...[...document.querySelector('[data-testid=suite-pane]').querySelectorAll('[aria-pressed], [aria-selected], .tab, select, input, details')].map((e) => [e.className, e.getAttribute('aria-pressed'), e.getAttribute('aria-selected'), e.value, e.open].join())].join('\\n')";
   // Open, sort and choose things that belong to this check alone.
   const disturb = `(async () => {
     const pause = () => new Promise((done) => setTimeout(done, 30));
-    const each = (selector) => [...document.querySelectorAll("main " + selector)].filter((e) => e.checkVisibility() && !e.disabled);
+    const each = (selector) => [...document.querySelectorAll("[data-testid=suite-pane] " + selector)].filter((e) => e.checkVisibility() && !e.disabled);
     for (const group of [".tabs", "[role=tablist]", ".bench-segment"]) for (const strip of each(group)) { const buttons = strip.querySelectorAll("button"); if (buttons.length > 1 && !strip.closest(".check-shell") && !strip.classList.contains("check-shell")) { buttons[buttons.length - 1].click(); await pause(); } }
     for (const choice of each("select")) if (choice.options.length > 1) { choice.selectedIndex = choice.options.length - 1; choice.dispatchEvent(new Event("change", { bubbles: true })); await pause(); }
     for (const sort of each("th button").slice(0, 1)) { sort.click(); await pause(); }
@@ -69,23 +72,23 @@ export async function check_motion({ server, targets, page, look, until, settle,
   })()`;
 
   /** Every rule about one move from a check to another. */
-  const judge = (frames, from, to, { wait }) => {
+  const judge = (frames, from, to, { wait, narrow = false }) => {
     const where = `${label(from)} to ${label(to)}`;
     const said = new Set();
     const wrong = (rule, detail) => { if (!said.has(rule)) { said.add(rule); fail(where, rule, detail); } };
     const start = frames[0];
     let shown = null;
     for (const f of frames) {
-      if (!f.nav) wrong("navigation gone", `no top bar ${f.at} ms after the click`);
+      if (!f.nav) wrong("navigation gone", `no strip of targets ${f.at} ms after the click`);
       if (f.next === null) wrong("navigation gone", `no pager ${f.at} ms after the click`);
       else if (f.next !== start.next) wrong("pager moved", `Next is at x ${f.next} after ${start.next}`);
-      if (f.nav && f.bar[3] !== start.bar[3]) wrong("top bar changed height", `${f.bar[3]} px after ${start.bar[3]}`);
+      if (f.nav && f.bar[3] !== start.bar[3]) wrong("strip changed height", `${f.bar[3]} px after ${start.bar[3]}`);
       if (f.width !== start.width) wrong("content width changed", `${f.width} px after ${start.width}, ${f.at} ms after the click`);
       if (f.empty) wrong("empty page", `nothing below the top bar ${f.at} ms after the click`);
       if (f.said && f.at < 250) wrong("loading flashed", `a loading text ${f.at} ms after the click`);
       if (f.waiting && !wait) wrong("waited", `the content was not ready ${f.at} ms after the click`);
-      if (f.title && f.title === from.name && f.position.startsWith(`${targets.indexOf(to) + 1} of`) && from.name !== to.name) wrong("two checks at once", `the page of ${label(from)} below the position of the next check`);
-      if (f.title === to.name && f.content && f.position.startsWith(`${targets.indexOf(to) + 1} of`)) {
+      if (f.title && f.title === from.name && f.position === number(to) && from.name !== to.name) wrong("two checks at once", `the page of ${label(from)} below the position of the next check`);
+      if (f.title === to.name && f.content && f.position === number(to)) {
         shown ??= f;
         for (const [id, place] of Object.entries(f.parts)) if (id === "blocks") {
           // A chart is drawn once its frame is measured, in room that is already
@@ -97,7 +100,7 @@ export async function check_motion({ server, targets, page, look, until, settle,
       }
     }
     if (!shown) wrong("never shown", "the next check did not appear");
-    else if (frames.at(-1).y !== 0) wrong("scroll", `the new check starts ${frames.at(-1).y} px down`);
+    else if (frames.at(-1).down !== 0 || (narrow && frames.at(-1).y !== 0)) wrong("scroll", `the new check starts ${frames.at(-1).down || frames.at(-1).y} px down`);
   };
 
   // Every check as it is when it is opened by itself.
@@ -120,27 +123,27 @@ export async function check_motion({ server, targets, page, look, until, settle,
       const where = `${label(from)} to ${label(to)}`;
       at(where);
       if (how === "keyboard") { await evaluate(disturb); await settle(); await evaluate(`${next}.focus({ preventScroll: true })`); }
-      await evaluate(`for (const e of document.querySelectorAll("nav.suite-navigation, .suite-pager, .suite-pager > *")) e.__kept = true; { const e = document.querySelector("[data-testid=check-evidence]"); if (e) e.__of = ${JSON.stringify(route_of[from.kind])}; }`);
-      await evaluate("scrollTo(0, 200)");
+      await evaluate(`for (const e of document.querySelectorAll(".suite-navigation, .suite-strip, .suite-pager, .suite-pager > *")) e.__kept = true; { const e = document.querySelector("[data-testid=check-evidence]"); if (e) e.__of = ${JSON.stringify(route_of[from.kind])}; }`);
+      await evaluate("scrollTo(0, 200); document.querySelector('[data-testid=suite-pane]').scrollTop = 200");
       await sleep(40);
       const before = requests.length;
       await record();
       await sleep(40);
       if (how === "keyboard") await press("Enter", 13); else { await evaluate("scrollTo(0, 0)"); await sleep(20); await click(...spot); }
-      await until(`document.querySelector(".suite-pager")?.innerText.includes("${i + 1} of")`, 3000);
+      await until(`document.querySelector("[data-testid=suite-target-number]")?.textContent === "${number(to)}"`, 3000);
       await quiet();
       const frames = await recorded();
-      judge(frames, from, to, { wait: false });
+      judge(frames, from, to, { wait: false, narrow: how === "pointer" });
       const own = `/api/${route_of[to.kind]}/${to.target_id}`;
       const asked = requests.slice(before);
       if (asked.includes(own) || asked.includes("/api/suite")) fail(where, "asked again", `the click requested ${asked.filter((p) => p === own || p === "/api/suite")}`);
       else kept.preloaded++;
       kept.moves++;
-      if (!await evaluate(`[...document.querySelectorAll("nav.suite-navigation, .suite-pager, .suite-pager > *")].every((e) => e.__kept)`)) fail(where, "built again", "the top bar is not the same elements as before");
+      if (!await evaluate(`[...document.querySelectorAll(".suite-navigation, .suite-strip, .suite-pager, .suite-pager > *")].every((e) => e.__kept)`)) fail(where, "built again", "the top bar is not the same elements as before");
       if (route_of[from.kind] === route_of[to.kind] && !await evaluate(`document.querySelector("[data-testid=check-evidence]")?.__of === ${JSON.stringify(route_of[to.kind])}`)) fail(where, "built again", "the view was built again for a check of the same kind");
       if (how === "keyboard") {
         const last = i === targets.length - 1;
-        if (!await evaluate(last ? "document.activeElement === document.querySelector('main')" : `document.activeElement === ${next}`)) fail(where, "focus", `focus is on ${await evaluate("document.activeElement.outerHTML.slice(0, 80)")}`);
+        if (!await evaluate(last ? "document.activeElement === document.querySelector('[data-testid=suite-pane]')" : `document.activeElement === ${next}`)) fail(where, "focus", `focus is on ${await evaluate("document.activeElement.outerHTML.slice(0, 80)")}`);
         // Commands and tables are compared with the reader's own shell kept.
         const now = await evaluate(state);
         if (now !== alone[i]) { const [a, b] = [now.split("\n"), alone[i].split("\n")]; const k = a.findIndex((line, n) => line !== b[n]); const c = [...(a[k] ?? "")].findIndex((ch, n) => ch !== (b[k] ?? "")[n]); fail(where, "left behind", `it differs from the same check opened by itself: "${(a[k] ?? "").slice(Math.max(0, c - 30), c + 50)}", not "${(b[k] ?? "").slice(Math.max(0, c - 30), c + 50)}"`); }
@@ -149,7 +152,7 @@ export async function check_motion({ server, targets, page, look, until, settle,
   }
 
   // Back returns to the place the reader left.
-  await look(view);
+  await look({ ...view, width: 390, height: 844 });
   const long = targets.findIndex((t, i) => t.kind === "fuzz" && i + 1 < targets.length);
   at(`Back to ${label(targets[long])}`);
   await load(address(targets[long]));
@@ -176,6 +179,7 @@ export async function check_motion({ server, targets, page, look, until, settle,
     await send("Fetch.continueRequest", { requestId: m.requestId }).catch(() => {});
   });
   const slow = targets.length - 1;
+  await look(view);
   at(`slow answer for ${label(targets[slow])}`);
   await load(address(targets[0]));
   await quiet();
@@ -207,18 +211,18 @@ export async function check_overview_motion({ server, page, look, until, settle,
   await send("Page.navigate", { url: server.url });
   await until("!!document.querySelector('[data-testid=suite-target]')");
   await settle();
-  const places = "JSON.stringify([...document.querySelectorAll('nav.suite-navigation, .suite-lens-tabs .tab')].map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top + scrollY), Math.round(r.width)]; }))";
+  const places = "JSON.stringify([...document.querySelectorAll('.suite-navigation, .suite-view-link')].map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top + scrollY), Math.round(r.width)]; }))";
   const start = await evaluate(places);
   for (const name of ["By module", "Query with SQL", "Targets"]) {
-    await evaluate(`[...document.querySelectorAll(".suite-lens-tabs .tab")].find((e) => e.textContent === ${JSON.stringify(name)}).click()`);
+    await evaluate(`[...document.querySelectorAll(".suite-view-link")].find((e) => e.textContent === ${JSON.stringify(name)}).click()`);
     await settle();
     const now = await evaluate(places);
     if (now !== start) fail(`overview > ${name}`, "tabs moved", `${now}, not ${start}`);
   }
-  const tools = "JSON.stringify([...document.querySelectorAll('.suite-check-tools > *:not([data-testid=suite-reset]), .suite-check-tools .suite-filters button')].map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top + scrollY), Math.round(r.width)]; }))";
+  const tools = "JSON.stringify([...document.querySelectorAll('.suite-check-tools > *:not([data-testid=suite-reset]), .suite-outcomes button, .suite-mark')].map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top + scrollY), Math.round(r.width)]; }))";
   const still = await evaluate(tools);
   for (const index of [1, 2]) {
-    await evaluate(`document.querySelectorAll(".suite-check-tools .suite-filters button")[${index}].click()`);
+    await evaluate(`document.querySelectorAll(".suite-outcomes button")[${index}].click()`);
     await settle();
     const now = await evaluate(tools);
     if (now !== still) fail("overview > filters", "filters moved", `${now}, not ${still}`);

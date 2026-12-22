@@ -650,7 +650,7 @@ SuiteView := [].{
 			"tr",
 			[],
 			[
-				Engine.element("th", [Engine.attr("scope", "row")], [Engine.text_s(name.map2(entries, |current, rows| SuiteView.module_title(current, rows.len())))]),
+				Engine.element("th", [Engine.attr("scope", "row")], [Engine.element("h2", [], [Engine.text_s(name.map2(entries, |current, rows| SuiteView.module_title(current, rows.len())))])]),
 				Engine.each(
 					kinds.map(|ks| Engine.Rows.distinct(ks, |(kind, _)| kind)),
 					|column| {
@@ -671,10 +671,10 @@ SuiteView := [].{
 							],
 							[
 								# Shown where the table has no columns to head.
-								Html.span_s(column.field(|(_, label)| label), [Engine.class("suite-matrix-kind"), Engine.attr("aria-hidden", "true")]),
+								Html.span_s(column.field(|(_, label)| label), [Engine.class("suite-matrix-kind")]),
 								Engine.when(
 									matching.map(|rows| rows.is_empty()),
-									|| Engine.element("span", [Engine.class("muted")], [Engine.element("span", [Engine.attr("aria-hidden", "true")], [Engine.text("–")]), Engine.element("span", [Engine.class("visually-hidden")], [Engine.text("No target recorded")])]),
+									|| Engine.element("span", [Engine.class("muted")], [Engine.element("span", [Engine.attr("aria-hidden", "true")], [Engine.text("–")]), Engine.element("span", [Engine.class("visually-hidden")], [Engine.text("No linked targets")])]),
 									|| Engine.text(""),
 								),
 								Engine.each(
@@ -704,14 +704,14 @@ SuiteView := [].{
 				),
 				Engine.element(
 					"td",
-					[Engine.class("suite-matrix-absent"), Engine.attr("aria-hidden", "true")],
+					[Engine.class("suite-matrix-absent")],
 					[
 						Engine.text_s(
 							absent.map(
 								|labels| if labels.is_empty() {
 									""
 								} else {
-									"No target recorded: ${Str.join_with(labels, ", ")}"
+									"No linked targets: ${Str.join_with(labels, ", ")}"
 								},
 							),
 						),

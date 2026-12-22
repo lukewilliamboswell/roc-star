@@ -83,7 +83,7 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
       await until(`document.querySelector("[data-testid=suite-target-title]")?.textContent === ${JSON.stringify(target.name)}`);
       await settle();
       const place = await focused();
-      if (place !== "main") fail(how, "focus", `opening a check leaves the focus on ${place}, not on its content`);
+      if (place !== "section") fail(how, "focus", `opening a check leaves the focus on ${place}, not on its content`);
       await press("Tab");
       if (!await evaluate("document.activeElement.closest('main') !== null && document.activeElement.tagName !== 'MAIN'")) fail(how, "focus", `Tab goes from the check to ${await focused()}, outside its content`);
     };
@@ -95,7 +95,8 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
       const box = await evaluate(`(() => { const r = ${row(target)}?.getBoundingClientRect(); return r && [r.top, r.bottom, innerHeight]; })()`);
       if (!box || box[0] < 0 || box[1] > box[2]) fail(how, "focus", "the row that was opened is outside the window");
     };
-    await look(wide);
+    // Beside the list the focus stays on the row, which shell.mjs checks.
+    await look({ ...wide, width: 390, height: 844 });
     const far = targets.at(-2);
     at("Back to a row far down");
     await list();
@@ -105,7 +106,7 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
     await evaluate("history.forward()");
     await until(`document.querySelector("[data-testid=suite-target-title]")?.textContent === ${JSON.stringify(far.name)}`);
     await settle();
-    if (await focused() !== "main") fail("Forward to a check", "focus", `the focus is on ${await focused()}, not on its content`);
+    if (await focused() !== "section") fail("Forward to a check", "focus", `the focus is on ${await focused()}, not on its content`);
 
     at("back to a filtered list");
     await list();
@@ -116,10 +117,10 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
     const among = targets.filter((t) => t.name.includes("count")).at(-1);
     if (matches < 2 || matches >= targets.length) fail("a filtered list", "focus", `"count" leaves ${matches} of ${targets.length} rows`);
     await enter(among, "a row of a filtered list");
-    const back = await evaluate("(() => { const link = [...document.querySelectorAll('nav.suite-navigation a')].find((a) => /matches/.test(a.textContent)); link?.click(); return link?.textContent.trim() ?? ''; })()");
-    if (!back.includes(`${matches} matches`)) fail("a row of a filtered list", "focus", `the way back says "${back}", not that there are ${matches} matches`);
+    await evaluate("document.querySelector('[data-testid=suite-back]').click()");
     await returned(among, "back to a filtered list");
     if (await evaluate("document.querySelectorAll('[data-testid=suite-target]').length") !== matches) fail("back to a filtered list", "focus", "the list is no longer filtered");
+    await look(wide);
   }
 
   /** A button that names a source line brings that line into view. */
@@ -207,11 +208,11 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
       const here = `mutants "${target.name}" of a suite that was stopped`;
       at(here);
       await open(server, target);
-      const main = await evaluate("document.querySelector('main').innerText");
+      const main = await evaluate("document.querySelector('[data-testid=suite-pane]').innerText");
       const passed = main.match(/^.*\b(?:Passed|Proved|within)\b.*$/m)?.[0];
       if (passes && !/The original target\s+Passed/.test(main)) fail(here, "baseline", "the recorded baseline passed, and the page does not say so");
       if (!passes && passed) fail(here, "baseline", `no baseline was recorded, and the page says "${passed}"`);
-      if (!passes && !/Not run|No result/.test(await evaluate("document.querySelector('[data-testid=check-badge]')?.innerText ?? ''"))) fail(here, "baseline", "the badge does not say that there is no result");
+      if (!passes && !/Not run|No result/.test(await evaluate("document.querySelector('[data-testid=suite-pane] .suite-badge')?.innerText ?? ''"))) fail(here, "baseline", "the badge does not say that there is no result");
     }
     await send("Page.navigate", { url: server.url });
     await until("!!document.querySelector('[data-testid=suite-target]')");

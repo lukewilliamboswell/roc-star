@@ -13,9 +13,11 @@ import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome, openPage, sleep } from "../../report/dev/chrome.mjs";
-import { audit_source, drawn_states_source } from "./audit.mjs";
+import { audit_source, cut_off_source, drawn_states_source } from "./audit.mjs";
 import { check_motion, check_overview_motion } from "./motion.mjs";
 import { reader } from "./reader.mjs";
+import { sql_page } from "./sql.mjs";
+import { check_shell } from "./shell.mjs";
 
 const [executable, recording, output, chrome] = process.argv.slice(2);
 if (!output) { console.error("usage: node tests/dashboard/browser.mjs EXECUTABLE RECORDING OUTPUT_DIR [CHROME]"); process.exit(2); }
@@ -45,6 +47,8 @@ const inflight = new Map();
 const requests = [];
 let quiet_since = Date.now();
 const finish = (id) => { inflight.delete(id); quiet_since = Date.now(); };
+// A page that is left takes its open requests with it.
+on("Page.frameNavigated", (m) => { if (!m.frame.parentId) { inflight.clear(); quiet_since = Date.now(); } });
 on("Network.requestWillBeSent", (m) => { inflight.set(m.requestId, m.request.url); requests.push(path_of(m.request.url)); quiet_since = Date.now(); });
 on("Network.loadingFinished", (m) => finish(m.requestId));
 on("Network.loadingFailed", (m) => { const url = inflight.get(m.requestId); finish(m.requestId); if (!m.canceled) fail(where, "request", `${path_of(url)} failed: ${m.errorText}`); });
@@ -124,8 +128,9 @@ const clean = (text) => String(text).replace(/\s+/g, " ").trim();
 /** Recorded text as a page shows it, which sets names between backticks apart. */
 const plain = (text) => clean(text).replaceAll("`", "").toLowerCase();
 /** The outcomes the page states in badges, apart from the words around them. */
-const badge_text = async () => clean(await evaluate(`${shown("[data-testid=check-badge],.suite-badge")}.map((e) => e.innerText).join(" | ")`));
-const body_text = async () => clean(await evaluate("document.body.innerText"));
+const badge_text = async () => clean(await evaluate(`${shown("[data-testid=suite-pane] .suite-badge")}.map((e) => e.innerText).join(" | ")`));
+/** What the page says about the target, apart from the list beside it. */
+const body_text = async () => clean(await evaluate("(document.querySelector('[data-testid=suite-pane]') ?? document.body).innerText"));
 
 /** The rules in audit.mjs, each against a page that is known to break it. */
 async function check_rules() {
@@ -289,7 +294,7 @@ async function check_limits(server, target) {
   const notes = await server.sql(`SELECT code, message FROM notes WHERE severity<>'info' AND (target_id=${target.target_id}${measured ? " OR target_id IS NULL" : ""})`);
   for (const { code, message } of notes) if (!reworded.includes(code) && !said.includes(plain(message))) fail(at, "limit", `the recording says "${message}" and the page does not`);
   if (measured && run.instrumented && !said.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
-  const top = await evaluate(`document.querySelector("main")?.innerText ?? ""`);
+  const top = await evaluate(`document.querySelector("[data-testid=suite-pane]")?.innerText ?? ""`);
   // A trace is stored as a fuzz check with a note, and has words of its own.
   const trace = (await server.sql(`SELECT code FROM notes WHERE target_id=${target.target_id} AND code='trace_target'`)).length > 0;
   const empty = trace ? "No recording to replay" : "NIL targets to check";
@@ -299,27 +304,22 @@ async function check_limits(server, target) {
     const result = top.match(/^(?:.*\t)?(Not reached|Reached|Passed|Failed|Kept|Broken|Caught|Not caught)(?:\t.*)?$/m)?.[1];
     if (result) fail(at, "outcome", `nothing was checked, and the page states the result "${result}"`);
   }
-  const kind = top.trim().split(" · ")[0];
-  const bar = plain(await evaluate(`document.querySelector(".suite-navigation")?.innerText ?? ""`));
-  if (!bar.includes(`(${plain(kind)})`)) fail(at, "outcome", `the page calls the check "${kind}", and the top bar does not`);
+  const kind = (await evaluate(`document.querySelector(".check-header .suite-kind")?.innerText ?? ""`)).split(" · ")[0];
+  const mark = plain(await evaluate(`document.querySelector(".suite-mark[aria-current]")?.getAttribute("aria-label") ?? ""`));
+  if (!mark.includes(`${plain(target.name)} (${plain(kind)})`) || !mark.startsWith(`target ${String(target.target_id).padStart(2, "0")} `)) fail(at, "outcome", `the page calls the target "${kind}", and its mark in the strip says "${mark}"`);
   if ((notes.length || target.trust_level !== "full" || (measured && run.instrumented)) && said.includes("lists nothing")) fail(at, "limit", "the page says that nothing was left out, and the recording holds a limit");
   if (target.trust_level === "caveat" && /does not (?:name|say why)/.test(said)) fail(at, "limit", "the page says that no reason is recorded, and there is one");
 }
 
 /** What the overview says about each check. */
 async function check_overview(server, when) {
-  const rows = await evaluate(`Object.fromEntries([...document.querySelectorAll("[data-testid=suite-target]")].map((row) => [row.getAttribute("href").match(/\\/(\\d+)/)[1], row.innerText.replace(/\\s+/g, " ").trim()]))`);
+  const rows = await evaluate(`Object.fromEntries([...document.querySelectorAll("[data-testid=suite-target]")].map((row) => [row.getAttribute("href").match(/\\/(\\d+)/)[1], row.textContent.replace(/\\s+/g, " ").trim()]))`);
   for (const target of await server.sql("SELECT * FROM targets ORDER BY seq_order")) {
     const at = `suite${when}`;
     const row = rows[target.target_id];
     if (!row) { fail(at, "fact", `no row for ${target.kind} "${target.name}"`); continue; }
     if (!row.includes(target.name)) fail(at, "fact", `the row for target ${target.target_id} does not name "${target.name}"`);
-    if (["finding", "error"].includes(target.status) && !(target.failure_reason && gives_reason(row, target.failure_reason))) fail(at, "fact", `the row for ${target.kind} "${target.name}" does not say why it failed: "${row}"`);
-    if (target.kind === "profile") {
-      const [{ inputs }] = await server.sql(`SELECT count(*) AS inputs FROM profile_inputs WHERE target_id=${target.target_id} AND probe_seq=0`);
-      const said = row.match(/(\d[\d,]*) inputs?\b/);
-      if (said && Number(said[1].replaceAll(",", "")) !== inputs) fail(at, "fact", `profile "${target.name}" has ${inputs} inputs and its row says "${said[0]}"`);
-    }
+    if (!row.includes(`Target ${String(target.target_id).padStart(2, "0")} `)) fail(at, "fact", `the row for "${target.name}" does not have its number ${target.target_id}: "${row}"`);
     if (target.kind === "solve") {
       const other = await server.sql(`SELECT verdict FROM solve_claims WHERE target_id=${target.target_id} AND verdict<>'Proved'`);
       if (other.length && /✓ ?Proved|\bProved\b/.test(row)) fail(at, "verdict", `the row for "${target.name}" says Proved, and its verdict is ${other[0].verdict}`);
@@ -357,6 +357,10 @@ async function visit_target(server, target) {
     all += ` ${await body_text()}`;
     badges += ` | ${await badge_text()}`;
     for (const state of await evaluate(drawn_states_source)) states.add(state);
+    // Beside the list there is the least room for the evidence.
+    await look({ ...views[0], width: 1000 });
+    for (const cut of await evaluate(cut_off_source)) fail(where, "cut off", `${cut} is wider than its place beside the list`);
+    await look(views[0]);
     const alert = await evaluate("[...document.querySelectorAll('[role=alert],.status.error')].filter((e) => e.checkVisibility()).map((e) => e.innerText)[0] ?? null");
     if (alert) fail(where, "error shown", clean(alert));
     const nonsense = (await body_text()).match(/\bNaN\b|\bundefined%?(?=$| ·)|-?\bInfinity\b|\[object Object\]/);
@@ -426,7 +430,7 @@ async function check_missing_sections(server, targets) {
     await send("Page.navigate", { url: `${new URL(server.url).origin}/#/${route_of[kind]}/${target.target_id}?token=${server.token}` });
     await until("!!document.querySelector('nav')");
     await settle();
-    if (!await evaluate(`[...document.querySelectorAll("[role=alert],.status.error,.error")].some((e) => e.checkVisibility() && e.innerText.includes(${JSON.stringify(key)}))`)) fail(where, "missing section", "the page shows no error");
+    if (!await evaluate(`[...document.querySelectorAll("[data-testid=suite-pane] [role=alert],.status.error,.error")].some((e) => e.checkVisibility() && e.innerText.includes(${JSON.stringify(key)}))`)) fail(where, "missing section", "the page shows no error");
   }
   await send("Fetch.disable");
 }
@@ -498,8 +502,12 @@ try {
   console.log(`Paged through every check: ${moves} moves, ${preloaded} without a request for the check.`);
   await check_overview_motion(tools);
   await read.check_focus(server, targets);
+  await check_shell({ server, targets, page, look, until, settle, fail, route_of, views, at: tools.at });
   console.log(`Read the charts of ${await read.check_chart_keys(server, targets)} kinds of check with the keyboard, and jumped to ${await read.check_line_jumps(server, targets)} source lines.`);
   await read.check_stopped_run({ executable: resolve(executable), output: resolve(output), serve });
+  const queries = sql_page({ page, until, settle, fail, at: tools.at, look, wide: views[0] });
+  console.log(`Ran ${await queries.check_saved_queries(server)} saved queries, and came back to ${await queries.check_way_back(server)} links in their results.`);
+  await queries.check_phone(server);
   await look(views[0]);
   if (process.env.ONLY === "motion") throw "stop";
   where = "suite";

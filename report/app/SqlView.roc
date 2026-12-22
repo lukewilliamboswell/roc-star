@@ -3,6 +3,7 @@ import pf.Html
 import Api
 import Decode
 import Fmt
+import Outcome
 import ReportTable
 import Route
 
@@ -15,6 +16,11 @@ SqlView := [].{
 	## `written` holds every text that the report put in the editor, exactly as
 	## it did. Any other text is the reader's, and goes into `drafts` when
 	## something replaces it. The newest is the first.
+	##
+	## `page` is the page of the result that is shown, and `opened` the link in
+	## it that was followed last, with the run of the query it belongs to.
+	##
+	## `editing` keeps the editor open where a small screen folds it away.
 	State : {
 		query : Str,
 		execute : Str,
@@ -25,19 +31,67 @@ SqlView := [].{
 		drafts : List(Str),
 		case : Str,
 		as_lists : Bool,
+		editing : Bool,
+		page : U64,
+		opened : { serial : U64, place : ReportTable.Place, id : Str },
 	}
 
 	initial : SqlView.State
-	initial = { query: SqlView.overview, execute: "", label: "", serial: 0, result: Idle, written: [SqlView.overview], drafts: [], case: "", as_lists: False }
+	initial = { query: SqlView.overview, execute: "", label: "", serial: 0, result: Idle, written: [SqlView.overview], drafts: [], case: "", as_lists: False, editing: False, page: 0, opened: { serial: 0, place: { row: 0, column: 0 }, id: "" } }
 
 	Preset : { label : Str, sql : Str, note : Str }
 
-	overview = "SELECT target_id, name, kind, status, trust_level, duration_ms, summary_line\nFROM v_suite_overview ORDER BY seq_order"
+	overview = "SELECT o.target_id, o.name, ${SqlView.kinds("o")},\n  o.status, o.trust_level, o.duration_ms, o.summary_line\nFROM v_suite_overview AS o ORDER BY o.seq_order"
 
-	## What a check is called, for a table alias that has `target_id` and
-	## `kind`. A trace is stored as a fuzz check with a note.
-	spoken_kind : Str -> Str
-	spoken_kind = |table| "CASE WHEN EXISTS (SELECT 1 FROM notes n WHERE n.target_id = ${table}.target_id AND n.code = 'trace_target') THEN 'trace' ELSE ${table}.kind END AS kind"
+	## The recorded kind, which `WHERE` can use, and the word for it on every
+	## page, for a table alias that has `target_id` and `kind`. A trace is
+	## recorded as a fuzz target with a note.
+	kinds : Str -> Str
+	kinds = |table| {
+		whens = |stored| Str.join_with(stored.map(|kind| "WHEN '${kind}' THEN '${Outcome.kind_name(kind)}'"), " ")
+		checks = whens(["solve", "model_explore", "model_mutants", "fuzz_mutants"])
+		costs = whens(["bench_workload", "bench_scenario", "profile"])
+		is_trace = "EXISTS (SELECT 1 FROM notes AS n WHERE n.target_id = ${table}.target_id AND n.code = 'trace_target')"
+		"${table}.kind AS stored_kind,\n  CASE ${table}.kind ${checks}\n    ${costs}\n    ELSE CASE WHEN ${is_trace} THEN '${Outcome.kind_name("trace_replay")}' ELSE '${Outcome.kind_name("fuzz")}' END END AS display_kind"
+	}
+
+	## Every required goal that no passing input or state reached, and why, in
+	## the words of the target's own page. A goal that nothing tried has no
+	## count: a trace without a recording evaluates none, and an interrupted
+	## target may not get to them. The goals of a model come with the limit
+	## that ended its search.
+	goals =
+		\\SELECT g.target_id, t.name AS target_name, ${SqlView.kinds("t")},
+		\\  g.goal_name, g.evaluation, g.hits, g.search_limit, t.status
+		\\FROM (
+		\\  SELECT target_id, name AS goal_name, NULL AS search_limit,
+		\\    CASE WHEN tried THEN hit_inputs END AS hits,
+		\\    CASE
+		\\      WHEN hit_inputs > 0 THEN 'Reached only by a failing input'
+		\\      WHEN NOT tried AND status IN ('pending', 'running', 'error') THEN 'Not checked'
+		\\      WHEN NOT tried THEN 'Not evaluated'
+		\\      WHEN status = 'running' THEN 'Not reached yet'
+		\\      WHEN status = 'error' THEN 'Not reached before the target stopped'
+		\\      ELSE 'Not reached'
+		\\    END AS evaluation
+		\\  FROM (
+		\\    SELECT f.target_id, f.name, f.hit_inputs, a.status,
+		\\      f.hit_inputs > 0 OR a.fuzz_attempted > 0 OR a.fuzz_examples_total > 0 AS tried
+		\\    FROM fuzz_goals AS f JOIN v_assurance_summary AS a ON a.target_id = f.target_id
+		\\    WHERE f.required = 1 AND f.reached = 0
+		\\  )
+		\\  UNION ALL
+		\\  SELECT r.target_id, r.name, m.bounded_reason, r.hit_count,
+		\\    CASE
+		\\      WHEN r.verdict = 'unreached' AND m.extent = 'Exhausted' THEN 'Never reached'
+		\\      WHEN r.verdict IN ('unreached', 'unreached_bounded') THEN 'Not reached in the part checked'
+		\\      WHEN r.verdict = 'unchecked' THEN 'Not checked'
+		\\      ELSE r.verdict
+		\\    END
+		\\  FROM model_rules AS r LEFT JOIN model_runs AS m ON m.target_id = r.target_id
+		\\  WHERE r.rule_kind IN ('sometimes', 'step_sometimes') AND r.verdict <> 'reached'
+		\\) AS g JOIN targets AS t ON t.target_id = g.target_id
+		\\ORDER BY t.seq_order, g.goal_name
 
 	## The saved queries that fit this recording. One without speed readings
 	## is not offered any, and one of roc-star 0.11 has no failure reasons.
@@ -57,11 +111,11 @@ SqlView := [].{
 		[
 			{ label: "Suite overview", sql: SqlView.overview, note: "" },
 			{ label: "Evidence summary", sql: "SELECT target_id, name, status, trust_level, evidence_summary\nFROM v_assurance_summary ORDER BY seq_order", note: "" },
-			{ label: "Targets needing attention", sql: "SELECT q.target_id, ${SqlView.spoken_kind("q")},\n  q.target_name, q.status, ${reason}, q.repair_class, q.failure_mode\nFROM v_repair_queue AS q\nWHERE q.status IN ('finding', 'error', 'inconclusive')\nORDER BY q.priority, q.seq_order", note: "" },
+			{ label: "Targets needing attention", sql: "SELECT q.target_id, q.target_name, ${SqlView.kinds("q")},\n  q.status, ${reason}, q.repair_class, q.failure_mode\nFROM v_repair_queue AS q\nWHERE q.status IN ('finding', 'error', 'inconclusive')\nORDER BY q.priority, q.seq_order", note: "" },
 			{ label: "Mutation scores", sql: "SELECT target_id, target_name, baseline_ok, total_mutants, killed_mutants, survived_mutants, mutation_score_pct\nFROM v_spec_mutation_score ORDER BY mutation_score_pct, target_id", note: "" },
 			runs_by_case,
 			{ label: "Bench case summary", sql: "SELECT target_id, case_id, label, x_value, runs, metric, median, iqr, ci_low, ci_high\nFROM v_bench_case_summary ORDER BY case_id, metric", note: "" },
-			{ label: "Goals not reached", sql: "SELECT g.target_id, ${SqlView.spoken_kind("t")},\n  g.target_name, t.status, g.goal_name, g.hit_inputs\nFROM v_fuzz_goal_gaps AS g JOIN targets AS t ON t.target_id = g.target_id\nWHERE g.required = 1 AND g.reached = 0\nORDER BY g.target_name, g.goal_name", note: "" },
+			{ label: "Unreached and unevaluated goals", sql: SqlView.goals, note: "Goals of fuzz targets, traces and models." },
 			{ label: "Proof solver usage", sql: "SELECT target_id, target_name, claim_name, verdict, clauses, conflicts, conflict_budget, budget_pct\nFROM v_solve_pressure ORDER BY budget_pct DESC, claim_id", note: "" },
 			{ label: "List all tables", sql: "SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'view') ORDER BY type, name", note: "" },
 		]
@@ -88,7 +142,7 @@ SqlView := [].{
 	run = |s, label| if s.query.trim().is_empty() {
 		s
 	} else {
-		{ ..s, execute: s.query, label, serial: s.serial + 1, result: Running }
+		{ ..s, execute: s.query, label, page: 0, serial: s.serial + 1, result: Running }
 	}
 
 	## The name of a statement that the reader runs as it is in the editor.
@@ -117,7 +171,7 @@ SqlView := [].{
 	## Put a query of the report in the editor.
 	load : SqlView.State, SqlView.Preset -> SqlView.State
 	load = |s, preset| {
-		kept = SqlView.put(s, preset.sql)
+		kept = { ..SqlView.put(s, preset.sql), editing: False }
 		if s.written.contains(preset.sql) {
 			kept
 		} else {
@@ -144,6 +198,25 @@ SqlView := [].{
 	## The statement that the result on screen belongs to.
 	revert : SqlView.State -> SqlView.State
 	revert = |s| SqlView.put(s, s.execute)
+
+	## Whether a small screen can fold the editor away: it holds a query of the
+	## report, and the result below is that query's. Text that would be out of
+	## sight otherwise, the reader's own or one that has not run, stays open.
+	folds : SqlView.State -> Bool
+	folds = |s| s.query == s.execute and s.written.contains(s.query) and (
+		match s.result {
+			Done(_) => True
+			_ => False
+		}
+	)
+
+	expect {
+		empty = Done({ columns: [], rows: [], elapsed_ms: 1, truncated: False })
+		saved = { ..SqlView.run(SqlView.load(SqlView.initial, SqlView.runs_of("1")), ""), result: empty }
+		own = SqlView.run({ ..saved, query: "SELECT 1" }, "")
+		SqlView.folds(saved)
+			and [{ ..saved, query: "SELECT 1" }, { ..own, result: empty }, { ..saved, result: Failed("") }, { ..saved, result: Running }, SqlView.load(saved, SqlView.runs_of("2")), SqlView.initial].all(|s| !SqlView.folds(s))
+	}
 
 	## Nothing that puts a text in the editor costs a draft or runs a query.
 	expect {
@@ -203,6 +276,56 @@ SqlView := [].{
 		SqlView.linked(result, checks, "k").map(|r| r.map(|(_, href)| href)) == [["#/profile/19?token=k", ""], ["#/fuzz/11?token=k", ""], ["", ""]]
 	}
 
+	value_at : SqlView.State, ReportTable.Place -> Str
+	value_at = |s, place| match s.result {
+		Done(d) => match (d.rows.get(place.row) ?? []).get(place.column) {
+			Ok(Value(text)) => text
+			_ => ""
+		}
+		_ => ""
+	}
+
+	## The name that a cell with a link takes the focus under.
+	place_ref : ReportTable.Place -> Str
+	place_ref = |place| "sql-cell-${place.row.to_str()}-${place.column.to_str()}"
+
+	name_ref = "suite-sql-name"
+
+	## Where the focus goes when the reader comes back to the result: the link
+	## that was followed, or the heading when that link is not on screen. The
+	## place decides, because several rows can lead to one target.
+	return_ref : SqlView.State -> Str
+	return_ref = |s| {
+		at = s.opened
+		if s.serial == 0 {
+			""
+		} else if at.serial == s.serial and !at.id.is_empty() and SqlView.value_at(s, at.place) == at.id and s.page == at.place.row // ReportTable.page_rows {
+			SqlView.place_ref(at.place)
+		} else {
+			SqlView.name_ref
+		}
+	}
+
+	held : Engine.State(ctx, SqlView.State) -> ReportTable.Held(ctx, SqlView.State)
+	held = |state| {
+		state,
+		page: |s| s.page,
+		turn: |s, page| { ..s, page },
+		opened: |s, place| { ..s, opened: { serial: s.serial, place, id: SqlView.value_at(s, place) } },
+		name: SqlView.place_ref,
+	}
+
+	expect {
+		rows = List.repeat([Value("2"), Value("7")], 40)
+		shown = { ..SqlView.initial, serial: 3, page: 1, result: Done({ columns: ["case_id", "target_id"], rows, elapsed_ms: 1, truncated: False }) }
+		followed = |row| { ..shown, opened: { serial: 3, place: { row, column: 1 }, id: "7" } }
+		SqlView.return_ref(followed(35)) == "sql-cell-35-1"
+			# Another page, another run of a query, other data, no link followed, no result.
+			and [followed(5), { ..followed(35), serial: 4 }, { ..followed(35), result: Running }, shown].all(|s| SqlView.return_ref(s) == SqlView.name_ref)
+			and SqlView.return_ref(SqlView.initial).is_empty()
+			and SqlView.run(followed(35), "").page == 0
+	}
+
 	row_limit = 5000
 
 	## How much of the result this is, in one line.
@@ -249,6 +372,13 @@ SqlView := [].{
 		}
 	}
 
+	truth : Bool -> Str
+	truth = |yes| if yes {
+		"true"
+	} else {
+		"false"
+	}
+
 	view : Signal(ctx, Str), Str, Signal(ctx, Decode.Slice), Engine.State(ctx, SqlView.State) -> Elem(ctx)
 	view = |token, shortcut, data, panel| {
 		state = panel.signal()
@@ -268,7 +398,7 @@ SqlView := [].{
 			"suite-panel suite-sql-view",
 			[
 				Html.h2("Query recorded data (SQL)", ""),
-				Html.p("Choose a query to run it, or write one read-only SELECT. Results are limited to 5,000 rows, 8 MiB and 2 seconds.", "muted"),
+				Html.p("Choose a query to run it, or write one read-only SELECT. Results are limited to 5,000 rows, 8 MiB and 2 seconds.", "muted suite-sql-wide"),
 				Html.div(
 					"toolbar suite-sql-saved",
 					[
@@ -313,6 +443,7 @@ SqlView := [].{
 				Html.div(
 					"suite-sql-pick",
 					[
+						Html.p("Choose a saved query, then press Run query.", "muted"),
 						Html.select(
 							Engine.const("Saved query"),
 							saved.map2(query, |all, text| SqlView.name_of(all, text)),
@@ -339,31 +470,60 @@ SqlView := [].{
 						),
 					],
 				),
-				Html.textarea(
-					Engine.const("SQL query"),
-					query,
+				Html.div_attrs(
 					[
-						Engine.test_id("suite-sql-text"),
-						Engine.class("suite-sql"),
-						Engine.attr("spellcheck", "false"),
-						Engine.attr_presence(
-							"aria-describedby",
-							stale.map(
-								|old| if old {
-									Present("suite-sql-stale")
+						Engine.attr("id", "suite-sql-editor"),
+						Engine.class_s(
+							state.map(
+								|s| if SqlView.folds(s) and !s.editing {
+									"suite-sql-folded"
 								} else {
-									Absent
+									""
 								},
 							),
 						),
-						Engine.on_key({ keymap: Engine.const(Engine.Keymap.prevent([Engine.Chord.plain("Enter").primary()])) }, panel.update_by(saved, run_draft)),
 					],
-					panel.set_value(|s, text| { ..s, query: text }),
+					[
+						Html.textarea(
+							Engine.const("SQL query"),
+							query,
+							[
+								Engine.test_id("suite-sql-text"),
+								Engine.class("suite-sql"),
+								Engine.attr("spellcheck", "false"),
+								Engine.attr_presence(
+									"aria-describedby",
+									stale.map(
+										|old| if old {
+											Present("suite-sql-stale")
+										} else {
+											Absent
+										},
+									),
+								),
+								Engine.on_key({ keymap: Engine.const(Engine.Keymap.prevent([Engine.Chord.plain("Enter").primary()])) }, panel.update_by(saved, |s, all| { ..run_draft(s, all), editing: True })),
+							],
+							panel.set_value(|s, text| { ..s, query: text, editing: True }),
+						),
+					],
 				),
 				Html.div(
 					"toolbar",
 					[
 						Html.action_button(Engine.const("Run query"), query.map(|text| text.trim().is_empty()), [Engine.test_id("suite-sql-run"), Engine.class("suite-sql-run")], panel.update_by(saved, run_draft)),
+						Engine.when(
+							state.map(SqlView.folds),
+							|| Html.button(
+								"Edit SQL",
+								[
+									Engine.class("suite-sql-edit"),
+									Engine.attr("aria-controls", "suite-sql-editor"),
+									Engine.attr_s("aria-expanded", state.map(|s| SqlView.truth(s.editing))),
+								],
+								panel.update(|s| { ..s, editing: !s.editing }),
+							),
+							|| Engine.text(""),
+						),
 						match shortcut.split_first(" ") {
 							Ok({ before, after }) => Engine.element("span", [Engine.class("muted suite-sql-keys")], [Engine.element("kbd", [], [Engine.text(before)]), Engine.text(" ${after}")])
 							Err(_) => Engine.element("kbd", [Engine.class("suite-sql-keys")], [Engine.text(shortcut)])
@@ -408,18 +568,7 @@ SqlView := [].{
 					"section",
 					[Engine.class("suite-sql-results"), Html.aria_label("Query result")],
 					[
-						Engine.when(state.map(|s| s.serial > 0), || Engine.element("h3", [Engine.test_id("suite-sql-name")], [Engine.text_s(state.map(|s| "Last result · ${s.label}"))]), || Engine.text("")),
-						# The one line that is announced.
-						Html.p_s(
-							state.map(
-								|s| match s.result {
-									Running => "Running query…"
-									Done(d) => SqlView.extent(d)
-									_ => ""
-								},
-							),
-							[Engine.class("muted"), Engine.attr("role", "status"), Engine.test_id("suite-sql-extent")],
-						),
+						Engine.when(state.map(|s| s.serial > 0), || Engine.element("h3", [Engine.test_id("suite-sql-name"), Engine.ref(SqlView.name_ref), Engine.attr("tabindex", "-1")], [Engine.text_s(state.map(|s| "Last result · ${s.label}"))]), || Engine.text("")),
 						Html.p_s(state.map2(saved, |s, all| if (s.serial > 0) (all.find_first(|p| p.sql == s.execute).map_ok(|p| p.note) ?? "") else ""), [Engine.class("check-note"), Engine.test_id("suite-sql-note")]),
 						Html.p_s(done.map(SqlView.advice), [Engine.class("banner warn"), Engine.test_id("suite-sql-cut")]),
 						Engine.when(
@@ -485,6 +634,27 @@ SqlView := [].{
 							|| Engine.text(""),
 						),
 						Engine.when(
+							done.map(|d| d.columns.len() > 3 and !d.rows.is_empty()),
+							|| Html.div_attrs(
+								[Engine.class("bench-segment"), Engine.attr("role", "group"), Html.aria_label("Show the rows as")],
+								[("Table", False), ("List", True)].map(
+									|(name, lists)| Html.button(name, [Engine.attr_s("aria-pressed", state.map(|s| SqlView.truth(s.as_lists == lists)))], panel.update(|s| { ..s, as_lists: lists })),
+								),
+							),
+							|| Engine.text(""),
+						),
+						# The one line that is announced.
+						Html.p_s(
+							state.map(
+								|s| match s.result {
+									Running => "Running query…"
+									Done(d) => SqlView.extent(d)
+									_ => ""
+								},
+							),
+							[Engine.class("muted"), Engine.attr("role", "status"), Engine.test_id("suite-sql-extent")],
+						),
+						Engine.when(
 							state.map(
 								|s| match s.result {
 									Done(_) => True
@@ -504,29 +674,8 @@ SqlView := [].{
 									),
 								],
 								[
-									Engine.when(
-										done.map(|d| d.columns.len() > 3 and !d.rows.is_empty()),
-										|| Html.button(
-											"Show each row as a list",
-											[
-												Engine.class("small"),
-												Engine.test_id("suite-sql-lists"),
-												Engine.attr_s(
-													"aria-pressed",
-													state.map(
-														|s| if s.as_lists {
-															"true"
-														} else {
-															"false"
-														},
-													),
-												),
-											],
-											panel.update(|s| { ..s, as_lists: !s.as_lists }),
-										),
-										|| Engine.text(""),
-									),
-									ReportTable.dynamic(
+									ReportTable.held_dynamic(
+										SqlView.held(panel),
 										done.map(|d| d.columns),
 										{ done, data, token }.Engine.Signal.map(|v| SqlView.linked(v.done, Decode.rows(v.data, "targets"), v.token)),
 										"No rows matched this query.",
