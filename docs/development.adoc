@@ -737,17 +737,26 @@ Blueprint supplies Node.js on Linux and macOS. Name the browser with
 failure of every kind;
 . checks the recording with `tests/native/dashboard_artifact.zig`;
 . checks a recorded run that breaks its model with `validate`;
-. opens every page and tab in Chrome with `tests/dashboard/browser.mjs`, at
+. opens every view and tab in Chrome with `tests/dashboard/browser.mjs`, at
 desktop and phone widths and in both themes, and measures twice on one server;
-. runs every command the pages offer, unchanged, from an empty directory; and
+. steps through every check and compares positions on each frame with
+`tests/dashboard/motion.mjs`;
+. runs one offered command of each shape, unchanged, in each of its shells and
+from an empty directory; and
 . compiles every Roc snippet they offer.
 
 `--bundle PATH` builds against a platform bundle, as CI does, and
-`--skip-browser` stops after the third step. Each failure names the page, the
+`--skip-browser` stops after the third step. While you work on the dashboard or
+on this test, `--keep-recording` and `--keep-executable` use those of the last
+run. Run the task without them before you commit. Each failure names the page, the
 check and the rule. `.test-cache/dashboard` keeps the recording,
 `report/findings.json` with every place a rule fails, and
 `report/screenshots`. No test compares the screenshots: look at them when you
 change a page.
+
+The fixture is a `--fuzz` build, so its growth limits are judged only where
+instructions can be counted. Test how a limit on time is judged or shown with
+made-up measurements, so that no result depends on how busy the machine is.
 
 When you add a kind of check or a verdict, add a target with that failure to
 `tests/dashboard/checks.roc` and its expected facts to
