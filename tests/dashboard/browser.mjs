@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome, openPage, sleep } from "../../report/dev/chrome.mjs";
 import { audit_source, drawn_states_source } from "./audit.mjs";
+import { check_motion, check_overview_motion } from "./motion.mjs";
 
 const [executable, recording, output, chrome] = process.argv.slice(2);
 if (!output) { console.error("usage: node tests/dashboard/browser.mjs EXECUTABLE RECORDING OUTPUT_DIR [CHROME]"); process.exit(2); }
@@ -40,9 +41,10 @@ const { send, evaluate, on } = page;
 const servers = [];
 let where = "start";
 const inflight = new Map();
+const requests = [];
 let quiet_since = Date.now();
 const finish = (id) => { inflight.delete(id); quiet_since = Date.now(); };
-on("Network.requestWillBeSent", (m) => { inflight.set(m.requestId, m.request.url); quiet_since = Date.now(); });
+on("Network.requestWillBeSent", (m) => { inflight.set(m.requestId, m.request.url); requests.push(path_of(m.request.url)); quiet_since = Date.now(); });
 on("Network.loadingFinished", (m) => finish(m.requestId));
 on("Network.loadingFailed", (m) => { const url = inflight.get(m.requestId); finish(m.requestId); if (!m.canceled) fail(where, "request", `${path_of(url)} failed: ${m.errorText}`); });
 on("Network.responseReceived", (m) => {
@@ -342,12 +344,10 @@ async function visit_target(server, target) {
 async function check_offers(server, target, path, clipboard) {
   const at = `${target.kind} "${target.name}"`;
   let commands = [];
-  if (!target.kind.endsWith("_mutants")) {
-    const detail = await server.api(path.slice(1));
-    if (!Array.isArray(detail.commands)) fail(at, "commands", `/api${path} has no commands section`);
-    else commands = detail.commands;
-    if (target.status === "finding" && !commands.some((c) => ["replay", "rerun"].includes(c.action))) fail(at, "commands", "a failed check offers no command that shows the failure");
-  }
+  const detail = await server.api(path.slice(1));
+  if (!Array.isArray(detail.commands)) fail(at, "commands", `/api${path} has no commands section`);
+  else commands = detail.commands;
+  if (target.status === "finding" && !commands.some((c) => ["replay", "rerun"].includes(c.action))) fail(at, "commands", "a failed check offers no command that shows the failure");
   for (const command of commands) {
     const failed = await outcome_of(server, target, command);
     if (failed === null) fail(at, "commands", `"${command.label}" is about ${command.subject_kind} ${command.subject_id}, which is not recorded`);
@@ -376,7 +376,7 @@ async function outcome_of({ sql }, target, { subject_kind, subject_id }) {
 
 /** A section missing from a response is an error the reader sees. */
 async function check_missing_sections(server, targets) {
-  const removed = { solve: "claims", model_explore: "rules", fuzz: "findings", bench_workload: "cases", profile: "inputs" };
+  const removed = { solve: "claims", model_explore: "rules", model_mutants: "mutants", fuzz: "findings", bench_workload: "cases", profile: "inputs" };
   let path = null, section = null;
   on("Fetch.requestPaused", async (m) => {
     if (m.responseStatusCode !== 200 || path_of(m.request.url).split("?")[0] !== path) return send("Fetch.continueRequest", { requestId: m.requestId });
@@ -459,6 +459,12 @@ try {
   const server = await serve(["serve", resolve(recording)]);
   const targets = await server.sql("SELECT * FROM targets ORDER BY seq_order");
   if (targets.length === 0) throw new Error("the recording has no targets");
+  const tools = { server, targets, page, look, until, settle, requests, fail, route_of, at: (name) => { where = name; } };
+  const { moves, preloaded } = await check_motion(tools);
+  console.log(`Paged through every check: ${moves} moves, ${preloaded} without a request for the check.`);
+  await check_overview_motion(tools);
+  await look(views[0]);
+  if (process.env.ONLY === "motion") throw "stop";
   where = "suite";
   await send("Page.navigate", { url: server.url });
   if (!await until("!!document.querySelector('nav')")) throw new Error(`the dashboard did not start: ${JSON.stringify(failures)}`);
@@ -478,7 +484,7 @@ try {
   // A server that dies while it measures is a finding, not a broken test.
   await check_measurements().catch((error) => { if (!(error instanceof ServerGone)) throw error; fail(where, "server", error.message); });
 } catch (error) {
-  broken = error;
+  if (error !== "stop") broken = error;
 } finally {
   for (const child of servers) { child.removeAllListeners("exit"); child.kill(); }
   await page.close();
