@@ -345,10 +345,6 @@
         "after": "a search of days",
         "do": "kill the worker"
       },
-      "known_defect": {
-        "waits_for": "a fix in src/suite_command.zig: a model search that is killed is reported as a crash of the model",
-        "shows": "\"verified\", \"finding\", \"finding\""
-      },
       "state": [
         {
           "db": "r.sqlite",
@@ -364,7 +360,10 @@
         "[verified] model_explore a search"
       ],
       "budget_ms": 2000,
-      "twin": "SUI-04 within"
+      "twin": "SUI-04 within",
+      "prints": [
+        "Something outside stopped the worker before it ended, so its checks are not done"
+      ]
     },
     {
       "id": "SUI-06",
@@ -417,7 +416,7 @@
     },
     {
       "id": "MOD-01",
-      "promise": "A finished search in which every rule holds is verified.",
+      "promise": "A finished search in which every rule holds is verified, with full trust.",
       "why": "A false \"proved\" is the worst answer this tool can give.",
       "verdict": "passes",
       "program": "battery",
@@ -432,9 +431,9 @@
       "state": [
         {
           "db": "r.sqlite",
-          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "query": "SELECT status||' '||trust_level FROM targets ORDER BY seq_order",
           "is": [
-            "verified"
+            "verified full"
           ]
         }
       ],
@@ -446,7 +445,7 @@
     },
     {
       "id": "MOD-03",
-      "promise": "A search that a limit stopped is bounded, not verified.",
+      "promise": "A search that a limit stopped is bounded, with a caveat, and not verified.",
       "why": "A false \"proved\" is the worst answer this tool can give.",
       "verdict": "not judged",
       "program": "battery",
@@ -461,9 +460,9 @@
       "state": [
         {
           "db": "r.sqlite",
-          "query": "SELECT status FROM targets ORDER BY seq_order",
+          "query": "SELECT status||' '||trust_level FROM targets ORDER BY seq_order",
           "is": [
-            "passed_bounded"
+            "passed_bounded caveat"
           ]
         }
       ],
@@ -1071,6 +1070,33 @@
       "twin": "MUT-01"
     },
     {
+      "id": "MUT-04",
+      "promise": "A mutant that runs out of time on an input that the unchanged property did not run is neither killed nor survived.",
+      "why": "The unchanged property may be as slow there, so counting it as killed would raise the score of weak checks. It takes ten seconds because only the default time limit of an input ends the search.",
+      "verdict": "not judged",
+      "program": "battery",
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--target=mutant hangs"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT t.status||' '||killed_mutants||' '||survived_mutants FROM mutant_summaries JOIN targets t USING(target_id)",
+          "is": [
+            "inconclusive 0 0"
+          ]
+        }
+      ],
+      "not_prints": [
+        "[verified]"
+      ],
+      "budget_ms": 11500,
+      "twin": "MUT-01"
+    },
+    {
       "id": "MUT-06",
       "promise": "A bug that the unchanged property has too does not kill the mutant.",
       "why": "The score says how good the checks are, so a wrong kill is a false pass.",
@@ -1095,12 +1121,12 @@
       "not_prints": [
         "[verified]"
       ],
-      "known_defect": {
-        "waits_for": "the second wave of verdicts: a mutant is killed only by its own defect",
-        "shows": "prints `[verified]`"
-      },
       "budget_ms": 2000,
-      "twin": "MUT-01"
+      "twin": "MUT-01",
+      "known_defect": {
+        "waits_for": "a fix in src/suite_command.zig: an input that the search found is not run on the unchanged property, so its own bug counts as the mutant's",
+        "shows": "prints `[verified]`"
+      }
     },
     {
       "id": "TRA-01",
@@ -1533,10 +1559,14 @@
       ],
       "exit": 1,
       "prints": [
-        "NOT JUDGED"
+        "NOT JUDGED and left out of the growth fits"
       ],
       "budget_ms": 2000,
-      "twin": "BEN-07 steady"
+      "twin": "BEN-07 steady",
+      "not_prints": [
+        "FAILED",
+        "failed"
+      ]
     },
     {
       "id": "BEN-06",
@@ -1913,7 +1943,7 @@
       "exit": 1,
       "prints": [
         "hungry: failed",
-        "more memory than the limit",
+        "This input used more memory than the limit",
         "input:"
       ],
       "not_prints": [
@@ -2450,9 +2480,9 @@
     {
       "id": "GOL-12",
       "case": "never ends",
-      "promise": "An expected crash that does not come in `--crash-probe-timeout-ms` does not pass.",
+      "promise": "An expected crash that does not come in `--crash-probe-timeout-ms` of processor time fails.",
       "why": "These are the assertions of a test, so one that never fails hides the bug.",
-      "verdict": "not judged",
+      "verdict": "fails",
       "program": "battery",
       "budget_s": 1,
       "setup": [
@@ -2469,6 +2499,7 @@
       ],
       "exit": 1,
       "prints": [
+        "contracts: failed",
         "never ends"
       ],
       "not_prints": [
@@ -3379,17 +3410,12 @@
     {
       "id": "FUZ-21",
       "promise": "Given a target that leaks, the run fails with the leak; `--no-detect-leaks` turns this off.",
-      "because": "A Roc program leaks only through a bug of the compiler, so no program here can. tests/native/quality_runner_integration.zig checks the verdict on a leak; nothing checks that the host detects one."
+      "because": "A Roc program leaks only through a bug of the compiler, so no program here can. scripts/test_leaks.roc links the host with an application that leaks on purpose, and runs `check`, `replay` and `raw` on it."
     },
     {
       "id": "FUZ-17",
       "promise": "Interrupting `run`, `raw` merge or `cleanse` never ends as a pass.",
-      "because": "`run` prints nothing until it ends, so a row cannot tell when to interrupt it. src/quality_runner.zig tests that a child which something else stopped is no finding."
-    },
-    {
-      "id": "MUT-04",
-      "promise": "Given a mutant whose search is bounded or times out, it is not counted as killed or survived without saying so.",
-      "because": "Its rules are being changed: a mutant that nothing tried will be neither killed nor survived. The row comes with that change."
+      "because": "`run` prints nothing until it ends, so a row cannot tell when to interrupt it. tests/native/quality_runner_integration.zig interrupts one: it ends with 130 and is inconclusive."
     },
     {
       "id": "SOL-09",
