@@ -3,6 +3,8 @@
   (steps
     (stub-http "page" :url "/api/bench/4" :status 200 :body "{\"run_meta\":[{\"status\":\"findings\",\"os\":\"windows\",\"arch\":\"x86_64\",\"headline_metric\":\"ns\",\"instrumented\":1}],\"target\":[{\"target_id\":4,\"name\":\"count marks\",\"kind\":\"bench_workload\",\"status\":\"verified\",\"trust_level\":\"caveat\"}],\"cases\":[{\"case_id\":1,\"label\":\"size 1024\",\"x_value\":1024,\"in_fit\":1,\"runs\":9,\"probe_seq\":0},{\"case_id\":2,\"label\":\"size 4096\",\"x_value\":4096,\"in_fit\":1,\"runs\":9,\"probe_seq\":0}],\"metrics\":[{\"case_id\":1,\"metric\":\"ns\",\"n\":9,\"median\":100,\"ci_low\":90,\"ci_high\":110},{\"case_id\":2,\"metric\":\"ns\",\"n\":9,\"median\":200,\"ci_low\":180,\"ci_high\":220}],\"growth_rules\":[{\"min_sizes\":4,\"min_span\":4,\"time_sizes\":5}],\"growth\":[{\"metric\":\"ns\",\"class\":\"unsettled\",\"points\":0,\"unsettled_reason\":\"too few cases\",\"max_growth_declared\":\"Linear\",\"max_growth_judged\":0,\"max_growth_over\":0}],\"notes\":[],\"commands\":[]}")
     (run-effect 1)
+    (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
+    (run-effect 2)
     (expect-visible (text "Case medians"))
     (expect-visible (text "Linear reference · not evaluated"))
     (expect-text (test-id "bench-limit") "The Linear limit was not evaluated.")

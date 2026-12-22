@@ -3,6 +3,8 @@
   (steps
     (stub-http "bench target" :url "/api/bench/4" :status 200 :body "{\"target\":[{\"target_id\":4,\"name\":\"Scan\",\"kind\":\"bench_workload\",\"status\":\"verified\"}],\"cases\":[],\"metrics\":[]}")
     (run-effect 1)
+    (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
+    (run-effect 2)
     (stub-http "running" :url "/api/probes?target=4" :status 200 :body "{\"live\":[{\"enabled\":1,\"busy\":1}],\"probes\":[{\"probe_id\":8,\"target_id\":4,\"status\":\"running\",\"summary\":\"Two of four sizes.\"}]}")
     (run-effect 3)
     (expect-visible (text "Two of four sizes."))

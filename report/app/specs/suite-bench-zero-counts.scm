@@ -3,6 +3,8 @@
   (steps
     (stub-http "bench" :url "/api/bench/5" :status 200 :body "{\"target\":[{\"target_id\":5,\"name\":\"rescan\",\"kind\":\"bench_workload\",\"status\":\"verified\"}],\"run_meta\":[{\"headline_metric\":\"ns\",\"counter_backend\":\"none\"}],\"cases\":[{\"case_id\":1,\"label\":\"size 16\",\"x_value\":16,\"runs\":9,\"in_fit\":1},{\"case_id\":2,\"label\":\"size 64\",\"x_value\":64,\"runs\":9,\"in_fit\":1}],\"metrics\":[{\"case_id\":1,\"metric\":\"ns\",\"median\":50,\"ci_low\":49,\"ci_high\":51},{\"case_id\":2,\"metric\":\"ns\",\"median\":100,\"ci_low\":98,\"ci_high\":103},{\"case_id\":1,\"metric\":\"allocs\",\"median\":0,\"ci_low\":0,\"ci_high\":0,\"min_val\":0,\"max_val\":0},{\"case_id\":2,\"metric\":\"allocs\",\"median\":0,\"ci_low\":0,\"ci_high\":0,\"min_val\":0,\"max_val\":0},{\"case_id\":1,\"metric\":\"alloc_bytes\",\"median\":0},{\"case_id\":2,\"metric\":\"alloc_bytes\",\"median\":32}],\"params\":[],\"growth\":[],\"alloc_sites\":[],\"functions\":[],\"function_cases\":[],\"sources\":[]}")
     (run-effect 1)
+    (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
+    (run-effect 2)
     (expect-text (test-id "bench-guide") "A flat line means the cost grows in proportion to the size. Select a point to choose that case.")
     (expect-attr (role button :name "Per unit") "aria-pressed" "true")
     (expect-attr (role button :name "Scaling") "aria-pressed" "true")

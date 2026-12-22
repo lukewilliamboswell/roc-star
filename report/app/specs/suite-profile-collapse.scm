@@ -3,6 +3,8 @@
   (steps
     (stub-http "profile" :url "/api/profile/2" :status 200 :body "{\"run_meta\":[{\"debug_info\":1}],\"target\":[{\"target_id\":2,\"name\":\"Queue\",\"kind\":\"profile\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"notes\":[],\"inputs\":[{\"input_id\":1,\"name\":\"example/one\",\"source_kind\":\"example\",\"byte_len\":8,\"ns_median\":90,\"probe_seq\":0}],\"weights\":[{\"series\":\"cpu\",\"stack_id\":1,\"weight\":60},{\"series\":\"cpu\",\"stack_id\":2,\"weight\":40},{\"series\":\"allocs\",\"stack_id\":3,\"weight\":2}],\"stacks\":[{\"stack_id\":1,\"frame_ids_json\":\"[10,20]\"},{\"stack_id\":2,\"frame_ids_json\":\"[10,30]\"},{\"stack_id\":3,\"frame_ids_json\":\"[10]\"}],\"frames\":[{\"frame_id\":10,\"name\":\"run\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"frame_id\":20,\"name\":\"scan\",\"module\":\"Queue\",\"line\":4,\"kind\":\"roc\"},{\"frame_id\":30,\"name\":\"0x7ff01\",\"module\":\"\",\"line\":0,\"kind\":\"unknown\"}],\"functions\":[],\"lines\":[],\"sources\":[]}")
     (run-effect 1)
+    (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
+    (run-effect 2)
     (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
     (run-effect 3)
     (click (text "Stacks & source"))
@@ -13,7 +15,7 @@
     (click (role button :name "Collapse library frames"))
     (expect-attr (role button :name "Collapse library frames") "aria-pressed" "true")
     (expect-text (test-id "flame-attribution") "Unknown frames and stacks without app code remain in the total. 60 of 100 samples (60.0%) passed through named app functions, and 40 samples did not. For 40 samples the recording has code of unknown origin.")
-    (expect-text (test-id "flame-readout") "Whole width: 100 samples.")
+    (expect-text (test-id "flame-readout") "Whole width: 100 samples. Callers are above callees.")
     (click (role button :name "0x7ff0140.0%"))
     (expect-text (test-id "flame-readout") "0x7ff01: 40 samples, 40.0% of 100 samples.")
     (click (text "Back to the whole stack"))
