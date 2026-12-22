@@ -819,6 +819,8 @@ failure of every kind;
 . checks a recorded run that breaks its model with `validate`;
 . opens every view and tab in Chrome with `tests/dashboard/browser.mjs`, at
 desktop and phone widths and in both themes, and measures twice on one server;
+. runs every saved SQL query, follows links in the results and comes back, and
+checks the SQL page on a phone, with `tests/dashboard/sql.mjs`;
 . steps through every check and compares positions on each frame with
 `tests/dashboard/motion.mjs`;
 . runs one offered command of each shape, in each of its shells and from an

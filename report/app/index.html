@@ -603,10 +603,11 @@
       /* Query with SQL. */
       .suite-sql-view > .suite-sql-results { margin-top: 20px; }
       .suite-sql-results .suite-table-wrap { max-height: 55vh; margin-top: 8px; }
-      .suite-sql-pick { display: none; }
+      .suite-sql-results :is(td a, h3) { scroll-margin-block: 3rem; }
+      .suite-sql-pick, .suite-report .suite-sql-edit { display: none; }
       .suite-as-lists .suite-table thead { display: none; }
       .suite-as-lists :is(.suite-table, .suite-table tbody, .suite-table tr) { display: block; }
-      .suite-as-lists .suite-table-wrap { max-height: none; }
+      .suite-sql-results .suite-as-lists .suite-table-wrap { max-height: none; overflow: visible; }
       .suite-as-lists .suite-table tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
       .suite-as-lists .suite-table td { display: grid; grid-template-columns: minmax(90px, 160px) minmax(0, 1fr); gap: 12px; padding: 2px 0; border: 0; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
       .suite-as-lists .suite-table td::before { content: attr(data-column); color: var(--muted); overflow-wrap: anywhere; }
@@ -654,8 +655,12 @@
         .suite-target .suite-badge { grid-area: 2 / 3; justify-self: end; }
         .suite-duration { grid-area: 1 / 3; }
         .suite-target-head > :nth-child(3) { display: none; }
-        .suite-sql-saved, .suite-sql-keys { display: none; }
-        .suite-sql-pick { display: block; }
+        .suite-sql-saved, .suite-sql-keys, .suite-sql-wide, .suite-sql-folded { display: none; }
+        .suite-sql-pick { display: block; margin-bottom: 12px; }
+        .suite-report .suite-sql-edit { display: inline-flex; }
+        /* The page is the only thing that scrolls up and down. */
+        .suite-sql-results .suite-table-wrap { max-height: none; }
+        .suite-as-lists .suite-table td { grid-template-columns: 96px minmax(0, 1fr); }
         .suite-sql-pick select { width: 100%; }
         .suite-sql-view { margin-top: 16px; }
         .suite-document { padding: 0 12px 48px; }
