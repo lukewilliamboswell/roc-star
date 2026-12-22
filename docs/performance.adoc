@@ -372,9 +372,12 @@ integer overflow, or a stack overflow) or runs out of memory, `bench` reports
 `FAILED` with the error message and whether it failed in `setup` or `run`,
 continues with the remaining cases and workloads, writes the report, and exits
 with status `1`. Inline `expect` statements do not fail a case because
-`roc build` omits them with or without `--debug`. A case that exceeds
-`--memory-limit=MB` (default: half the machine's RAM; `0` is no limit) is killed and reported the
-same way. A case that runs past `--timeout=SECONDS` on the clock (default: ten
+`roc build` omits them with or without `--debug`. A case for which
+Roc holds more than `--memory-limit=MB` at one time, its input included (default:
+half the machine's RAM; `0` is no limit), fails the same way. roc-star counts the
+bytes at each allocation, so the shortest peak counts and the result repeats. If
+the rest of the process, such as its stack, runs away instead, the case is
+stopped and reported as `NOT JUDGED`. A case that runs past `--timeout=SECONDS` on the clock (default: ten
 times the requested pass budget, at least five minutes) is stopped and reported
 as `NOT JUDGED`, since a busy machine can cause that too. So is a case that
 another program stops, or that ends without saying why. The exit status is then

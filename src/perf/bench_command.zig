@@ -92,6 +92,9 @@ pub const Host = struct {
     /// One run of an empty workload through the measured region.
     floor_run: *const fn () void,
     held_target: *const fn () *abi.Target,
+    /// From now on, a case for which Roc holds more bytes than this fails at
+    /// the allocation that does it.
+    hold: *const fn (bytes: u64) void,
     reset: *const fn () void,
     make_input: *const fn (bytes: []const u8) abi.RocListWith(u8, false),
 };
@@ -445,7 +448,7 @@ fn printHelp() void {
         \\                        (report only); a failed case always exits 1
         \\  --in-process          run every case in this process (for a debugger; a crash ends the bench)
         \\  --timeout=SECONDS     kill and report a case that runs longer (default 10x the passes' limits, at least 300)
-        \\  --memory-limit=MB     kill and report a case whose process holds more, 0 for no limit (default half the machine's memory)
+        \\  --memory-limit=MB     fail a case for which Roc holds more at once, input included, 0 for no limit (default half the machine's memory)
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
         \\  --output=DIR          where bench.json and folded/ go (default .roc-star/bench)
         \\  --serve               then serve the interactive report on 127.0.0.1 and open it: re-run a workload,
@@ -1356,6 +1359,7 @@ fn addProfile(arena: std.mem.Allocator, c: *Case, part: *const Case, what: Pass)
 }
 
 const WindowsJob = @import("../windows_job.zig");
+const memory_limit = @import("../memory_limit.zig");
 const CaseRequest = struct {
     index: u64,
     label: []const u8,
@@ -1367,6 +1371,7 @@ const CaseRequest = struct {
     cpu_samples: u64,
     cpu_time_s: f64,
     interval_us: u32,
+    memory_limit: u64,
     what: Pass,
 };
 
@@ -1388,6 +1393,7 @@ fn windowsWorker(arena: std.mem.Allocator, gpa: std.mem.Allocator) !noreturn {
     // Only timed runs have the cost of an empty one taken off.
     if (req.what == .metrics) calibrateFloor(gpa);
     var raw = capture.RawStacks.init(gpa);
+    host.hold(req.memory_limit);
     runPass(gpa, &raw, &w, &c, &.{
         .min_runs = req.min_runs,
         .max_runs = req.max_runs,
@@ -1449,7 +1455,7 @@ const Deadline = struct {
 };
 
 fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options, what: Pass) !void {
-    var job: WindowsJob = .{ .memory_limit = memoryLimit(o), .out_cap = 512 << 20 };
+    var job: WindowsJob = .{ .memory_limit = processLimit(o, what), .out_cap = 512 << 20 };
     defer job.deinit(gpa);
     try job.request(arena, &.{ session.executable, "bench", "__windows_case" }, CaseRequest{
         .index = w.index,
@@ -1462,6 +1468,7 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
         .cpu_samples = o.cpu_samples,
         .cpu_time_s = o.cpu_time_s,
         .interval_us = o.interval_us,
+        .memory_limit = memoryLimit(o),
         .what = what,
     });
     const deadline = Deadline.of(job.started_ns, o);
@@ -1481,6 +1488,8 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
         c.unfinished = late;
         if (late) {
             c.failed = Deadline.words(arena, o);
+        } else if (job.over_limit and what == .metrics) {
+            settleProcessLimit(arena, c, job.messages.items);
         } else if (job.over_limit) {
             c.failed = failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
         } else settleEnd(arena, c, if (job.status) |code| .{ .exit = code } else null, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
@@ -1528,6 +1537,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         _ = std.c.sigaction(.TERM, &default, null);
         // The counters must count this process, not the parent.
         counters.afterFork();
+        host.hold(memoryLimit(o));
         runPass(gpa, raw, w, c, o, what);
         sendCase(data[1], gpa, raw, c);
         std.c._exit(0);
@@ -1540,9 +1550,11 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
     var open: usize = 2;
     var chunk: [65536]u8 = undefined;
     // The child is watched while it runs: a case that runs past the
-    // timeout, or whose memory passes the limit, is killed and reported.
+    // timeout is killed and reported. It counts what Roc holds itself, and is
+    // killed for its memory only when the rest of its process runs away.
     const deadline = Deadline.of(started, o);
-    const limit_bytes = memoryLimit(o);
+    const limit_bytes = processLimit(o, what);
+    var over_memory = false;
     var stopped: ?[]const u8 = null;
     var late = false;
     while (open > 0) {
@@ -1554,6 +1566,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
                 late = true;
             } else if (residentBytes(pid)) |rss| if (rss > limit_bytes) {
                 stopped = std.fmt.allocPrint(arena, "exceeded the memory limit: {s} resident against {s} (--memory-limit)", .{ agent.fmtBytes(arena, @floatFromInt(rss)), agent.fmtBytes(arena, @floatFromInt(limit_bytes)) }) catch "exceeded the memory limit";
+                over_memory = true;
             };
             if (stopped != null) {
                 c.limited = !@atomicLoad(bool, &interrupted, .acquire);
@@ -1607,7 +1620,9 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
             return;
         }
     }
-    if (stopped) |why| {
+    if (over_memory and what == .metrics) {
+        settleProcessLimit(arena, c, messages.items);
+    } else if (stopped) |why| {
         c.failed = why;
     } else settleEnd(arena, c, exit_cause.Status.of(st), messages.items, exitWords(arena, st));
 }
@@ -1625,12 +1640,20 @@ fn settleEnd(arena: std.mem.Allocator, c: *Case, status: ?exit_cause.Status, mes
     };
 }
 
+/// A case whose process was stopped for memory that is not Roc's. Nothing is
+/// known of its code, unless it failed by itself just before.
+fn settleProcessLimit(arena: std.mem.Allocator, c: *Case, messages: []const u8) void {
+    if (failureLine(messages) != null) return settleEnd(arena, c, .{ .exit = 1 }, messages, "exit code 1");
+    c.unfinished = true;
+    c.failed = "stopped from outside: its process ran away with the machine's memory, while Roc held no more than --memory-limit allows; the rest is its stack or roc-star's own records";
+}
+
 /// The line in which a case's process names its own failure.
 fn failureLine(messages: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, messages, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \r\t");
-        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "roc-star bench:" }) |start| if (std.mem.startsWith(u8, line, start)) return line;
+        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "roc-star bench:", memory_limit.mark }) |start| if (std.mem.startsWith(u8, line, start)) return line;
     }
     return null;
 }
@@ -1642,11 +1665,20 @@ fn caseTimeout(o: *const Options) f64 {
     return @max(300, 10 * (o.max_time_s * 3 + o.cpu_time_s * 3 + 1));
 }
 
-/// Bytes a case's process may hold: `--memory-limit` (MB, 0 for no limit),
-/// else half the machine's memory.
+/// Bytes Roc may hold at once for a case: `--memory-limit` (MB, 0 for no
+/// limit), else half the machine's memory.
 fn memoryLimit(o: *const Options) u64 {
     if (o.memory_limit_mb) |mb| return if (mb == 0) std.math.maxInt(u64) else mb *| (1024 * 1024);
     return physicalMemory() / 2;
+}
+
+/// Bytes the process of a case may hold before it is killed. In a timed run
+/// that only stops a runaway that Roc's allocations do not show: the process
+/// also keeps up to 512 MiB of freed blocks for the next run, its stack and
+/// roc-star's records, and when it is looked at depends on the clock. A profile
+/// is roc-star's own record of the stacks, so the limit itself holds for it.
+fn processLimit(o: *const Options, what: Pass) u64 {
+    return memoryLimit(o) +| (if (what == .metrics) @min(1 << 30, physicalMemory() / 4) else 0);
 }
 
 fn physicalMemory() u64 {
@@ -5865,6 +5897,13 @@ test "a case that ran out of time is not judged, and one that crashed has failed
     settleEnd(arena, &cases[1], killed, "measuring\n", "killed");
     try std.testing.expect(cases[1].unfinished);
     try std.testing.expectEqualStrings("stopped from outside: measuring (killed)", cases[1].failed.?);
+    // Roc's own count over the limit is the case's failure; memory that only
+    // the process shows is not.
+    var held: Case = cases[1];
+    settleProcessLimit(arena, &held, "");
+    try std.testing.expect(held.unfinished);
+    settleProcessLimit(arena, &held, memory_limit.mark ++ "Roc held 9 bytes at once\n (in run)");
+    try std.testing.expect(!held.unfinished and std.mem.indexOf(u8, held.failed.?, "in run: " ++ memory_limit.mark ++ "Roc held 9 bytes") != null);
     settleEnd(arena, &cases[1], .{ .exit = 1 }, "[roc crashed] no\n (in run)", "exit code 1");
     try std.testing.expect(!cases[1].unfinished);
     one = aggregate(arena, arena, &cases);
