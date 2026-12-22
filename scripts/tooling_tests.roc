@@ -15,6 +15,7 @@ import src/ReleaseExamples
 import src/LinkInputs
 import src/Archive
 import src/DashboardOffers
+import src/ExampleDocs
 import src/Glue
 import src/Integrity
 import src/LibrarySource
