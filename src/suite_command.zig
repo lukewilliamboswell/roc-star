@@ -12,6 +12,7 @@ const environment = @import("suite_environment.zig");
 const quality = @import("quality_runner.zig");
 const advice = @import("suite_advice.zig");
 const agent = @import("perf/agent.zig");
+const growth_limit = @import("perf/growth_limit.zig");
 const commands = @import("commands.zig");
 const recorded_commands = @import("recorded_commands.zig");
 const verdicts = @import("verdict.zig");
@@ -654,6 +655,30 @@ fn notJudged(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
     defer stmt.finalize();
     try stmt.bindInt(1, target_id);
     return if (try stmt.step() == .row and stmt.column(0) == .text) try a.dupe(u8, stmt.column(0).text) else null;
+}
+
+/// Why the target's growth limit was not judged. The agent report has it among
+/// the notes of the target.
+fn limitNotJudged(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
+    const stmt = try database.prepare("SELECT message FROM notes WHERE target_id=?1 AND code='max_growth_not_judged' LIMIT 1");
+    defer stmt.finalize();
+    try stmt.bindInt(1, target_id);
+    return if (try stmt.step() == .row) try colStr(a, stmt, 0) else null;
+}
+
+/// How the declared growth limits ended, one for each benchmark, in one line.
+/// Null without one, and for a recording older than what the line says.
+fn growthLimits(a: Allocator, database: db.Database) !?[]const u8 {
+    if (!try recorded_commands.hasColumn(database, "bench_growth_fits", "growth_ruled_out")) return null;
+    const stmt = try database.prepare(
+        \\SELECT min(max_growth_judged),max(max_growth_over),
+        \\       CASE WHEN count(*) FILTER (WHERE max_growth_judged=0 AND growth_ruled_out IS NULL)=0 THEN max(growth_ruled_out) END
+        \\FROM bench_growth_fits WHERE max_growth_declared IS NOT NULL GROUP BY target_id
+    );
+    defer stmt.finalize();
+    var tally: growth_limit.Tally = .{};
+    while (try stmt.step() == .row) tally.add(stmt.column(0).integer != 0, stmt.column(1).integer != 0, colReal(stmt, 2));
+    return if (tally.declared == 0) null else try tally.words(a);
 }
 
 /// Run one member and commit its grade. The `member` record opens when the
@@ -2585,6 +2610,8 @@ const BenchFitRow = struct {
     r2: ?f64,
     class: []const u8,
     unsettled_reason: ?[]const u8,
+    /// Null too in a recording older than the column.
+    growth_ruled_out: ?f64,
     max_growth_declared: ?[]const u8,
     max_growth_over: bool,
 };
@@ -3116,10 +3143,9 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
             t.bench_failed_cases = list.items;
         }
         {
-            const fq = try database.prepare(
-                "SELECT axis_name,metric,points,exponent,r2,class,unsettled_reason,max_growth_declared,max_growth_over " ++
-                    "FROM bench_growth_fits WHERE target_id=?1 ORDER BY fit_id",
-            );
+            const fits = "FROM bench_growth_fits WHERE target_id=?1 ORDER BY fit_id";
+            const columns = "SELECT axis_name,metric,points,exponent,r2,class,unsettled_reason,max_growth_declared,max_growth_over,";
+            const fq = try database.prepare(if (try recorded_commands.hasColumn(database, "bench_growth_fits", "growth_ruled_out")) columns ++ "growth_ruled_out " ++ fits else columns ++ "NULL " ++ fits);
             defer fq.finalize();
             try fq.bindInt(1, tid);
             var list: std.ArrayList(BenchFitRow) = .empty;
@@ -3134,6 +3160,7 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
                     .unsettled_reason = try colStr(a, fq, 6),
                     .max_growth_declared = try colStr(a, fq, 7),
                     .max_growth_over = (colInt(fq, 8) orelse 0) != 0,
+                    .growth_ruled_out = colReal(fq, 9),
                 });
             }
             t.bench_fits = list.items;
@@ -3965,6 +3992,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     } else {
         doc.raw("trust: full\n");
     }
+    if (try growthLimits(a, database)) |line| doc.p("{s}\n", .{line});
     doc.p("repair_classes: {s}\n", .{if (repair_classes.items.len == 0) "none" else tryJoinSlice(a, repair_classes.items, 12)});
     doc.p("schema: {s} | db: {s} | instrumented: {s} | metric: {s}\n", .{
         meta.schema_version,
@@ -4260,8 +4288,9 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
             try out.print(a, "  [{s}] {s} {s}: {s}\n", .{ status, kind, name, evidence });
         }
         if (try failureReason(a, database, stmt.column(5).integer)) |reason| if (!std.mem.eql(u8, reason, evidence)) try out.print(a, "    {s}\n", .{reason});
-        if (try notJudged(a, database, stmt.column(5).integer)) |message| try out.print(a, "    {s}\n", .{message});
+        if (try notJudged(a, database, stmt.column(5).integer) orelse try limitNotJudged(a, database, stmt.column(5).integer)) |message| try out.print(a, "    {s}\n", .{message});
     }
+    if (try growthLimits(a, database)) |line| try out.print(a, "{s}\n", .{line});
     if (!checked and out.items.len > 0) return std.fmt.allocPrint(a, "NIL targets to check\n{s}", .{out.items});
     return out.items;
 }
@@ -4270,6 +4299,30 @@ fn testSuiteDbPath(dir: std.testing.TmpDir, name: []const u8) ![:0]u8 {
     const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     return std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ root, name }, 0);
+}
+
+test "a suite counts its growth limits by benchmark" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testSuiteDbPath(dir, "growth.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try std.testing.expectEqual(null, try growthLimits(a, database));
+    try database.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\ (1,1,'kept','bench_workload','verified'),(2,2,'over','bench_workload','finding'),(3,3,'open','bench_workload','verified'),
+        \\ (4,4,'half open','bench_workload','verified'),(5,5,'no limit','bench_workload','verified');
+        \\INSERT INTO bench_growth_fits(target_id,axis_name,slice_at_json,metric,points,class,max_growth_declared,max_growth_over,max_growth_judged,growth_ruled_out) VALUES
+        \\ (1,'size','null','ns',5,'linear','Linear',0,1,NULL),(2,'size','null','ns',5,'quadratic','Linear',1,1,NULL),
+        \\ (3,'size','null','ns',5,'linear','Linear',0,0,1.3),(3,'width','null','ns',5,'linear','Linear',0,1,NULL),
+        \\ (4,'size','null','ns',5,'linear','Linear',0,0,1.3),(4,'width','null','ns',5,'linear','Linear',0,0,NULL),
+        \\ (5,'size','null','ns',5,'linear',NULL,0,1,NULL);
+    );
+    try std.testing.expectEqualStrings("max_growth: of 4 declared limits, 1 kept, 1 exceeded, 2 NOT JUDGED, of which 1 with growth of n^1.3 or more ruled out", (try growthLimits(a, database)).?);
 }
 
 // What a suite did not judge never passes, and what ended it from outside is
