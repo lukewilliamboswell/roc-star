@@ -169,7 +169,9 @@ const fuzz = [_]Query{
     scoped("trace_events", "fuzz_trace_events", "scope_kind,example_id,seq"),
     scoped("trace_rules", "fuzz_trace_rules", "rule_id"),
     scoped("findings", "fuzz_findings", "finding_id"),
-    witnesses("SELECT witness_id FROM fuzz_findings WHERE target_id=?1 UNION SELECT minimized_witness_id FROM fuzz_findings WHERE target_id=?1"),
+    witnesses("SELECT witness_id FROM fuzz_findings WHERE target_id=?1 UNION SELECT minimized_witness_id FROM fuzz_findings WHERE target_id=?1" ++
+        " UNION SELECT witness_id FROM (SELECT witness_id FROM fuzz_goals WHERE target_id=?1 AND witness_id IS NOT NULL ORDER BY goal_id LIMIT 10)" ++
+        " UNION SELECT witness_id FROM (SELECT witness_id,min(size_class_bytes) FROM fuzz_worst_frontier WHERE target_id=?1 AND witness_id IS NOT NULL AND size_class_bytes>0 AND worst_value>0 GROUP BY metric)"),
     scoped("frontier", "fuzz_worst_frontier", "metric,size_class_bytes"),
 };
 const model = [_]Query{
@@ -1215,6 +1217,29 @@ test "sources carry the reason a file was refused, and recordings without one st
     try writer.exec("ALTER TABLE source_files DROP COLUMN mismatch_reason; ALTER TABLE source_files DROP COLUMN verified");
     const before = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
     try std.testing.expect(rowsOf(before, "sources")[0].object.get("mismatch_reason").? == .null);
+}
+
+test "a fuzz target comes with the inputs that its goals and costs open with" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var reply_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer reply_arena.deinit();
+    const arena = reply_arena.allocator();
+    const path = try std.fmt.allocPrintSentinel(arena, ".zig-cache/tmp/{s}/inputs.sqlite", .{dir.sub_path}, 0);
+    const writer = try db.Database.create(path);
+    defer writer.close();
+    try writer.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'f','fuzz','verified');
+        \\INSERT INTO witnesses(witness_id,sha256,byte_len,raw_bytes) VALUES (1,'a',1,x'01'),(2,'b',1,x'02'),(3,'c',1,x'03'),(4,'d',1,x'04');
+        \\INSERT INTO fuzz_goals(target_id,name,witness_id) VALUES (1,'g',1);
+        \\INSERT INTO fuzz_worst_frontier(target_id,metric,size_class_bytes,worst_value,witness_id) VALUES (1,'allocs',8,5,2),(1,'allocs',16,9,3),(1,'time',4,7,4);
+    );
+    var state: State = .{ .path = path, .source = .{ .database_path = path } };
+    const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
+    const answer = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "fuzz/1", get).body, .{});
+    const sent = rowsOf(answer, "witnesses");
+    try std.testing.expectEqual(3, sent.len);
+    for (sent, [_]i64{ 1, 2, 4 }) |row, id| try std.testing.expectEqual(id, row.object.get("witness_id").?.integer);
 }
 
 test "every check gets the limits of the whole run, from older recordings too" {
