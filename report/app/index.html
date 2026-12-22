@@ -274,6 +274,10 @@
         max-height: min(70vh, 560px); overflow: auto; border-radius: 8px; padding: 14px; color: var(--ink);
         border: 1px solid var(--line); background: var(--panel); box-shadow: 0 4px 18px #0002;
       }
+      .suite-environment-card { right: 0; left: auto; }
+      .suite-report .suite-environment-card h2 { margin: 0 0 6px; }
+      .suite-target-menu-card a { display: block; border-radius: 5px; padding: 5px 8px; overflow-wrap: anywhere; text-decoration: none; color: var(--ink); }
+      .suite-target-menu-card a:hover, .suite-target-menu-card a[aria-current] { background: var(--sel); }
       .suite-navigation .tab { padding: 2px 4px; border-bottom: none; text-decoration: none; }
       .suite-navigation a:hover { color: var(--accent); }
       .suite-main .suite-document { max-width: 1180px; margin: auto; }
@@ -536,9 +540,9 @@
         .suite-welcome { width: calc(100% - 24px); flex-wrap: wrap; gap: 8px; }
         .suite-document { padding: 18px 12px 48px; }
         .suite-navigation { padding: 9px 12px; }
-        .suite-nav-popover { position: fixed; top: 54px; left: 12px; right: 12px; width: auto; max-width: none; }
-        .suite-navigation { flex-wrap: wrap; position: static; }
-        .suite-nav-popover { top: 12px; max-height: calc(100vh - 24px); }
+        .suite-navigation { flex-wrap: wrap; position: relative; }
+        .suite-nav-menu { position: static; }
+        .suite-nav-popover { top: calc(100% + 4px); left: 12px; right: 12px; width: auto; max-width: none; }
         .suite-pager a, .suite-pager [aria-hidden] { width: 34px; height: 34px; }
       }
       /* Outcome, CheckPage, ReportTable and SuiteLenses. */
