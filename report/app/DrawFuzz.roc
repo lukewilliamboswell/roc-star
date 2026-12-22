@@ -153,10 +153,10 @@ DrawFuzz := [].{
 			marks: segments.fold([], |out, s| out.concat(s.marks)),
 			hits: segments.map(|s| s.hit),
 			keys: [
-				{ label: "Kept", symbol: Fill, color: "var(--ok)" },
-				{ label: "Rejected by the check", symbol: Fill, color: "var(--warnc)" },
-				{ label: "Did not decode", symbol: Fill, color: "var(--bad)" },
-			].concat(
+				("accepted", { label: "Kept", symbol: Fill, color: "var(--ok)" }),
+				("property_rejected", { label: "Rejected by the check", symbol: Fill, color: "var(--warnc)" }),
+				("decode_rejected", { label: "Did not decode", symbol: Fill, color: "var(--bad)" }),
+			].keep_if(|(key, _)| Decode.uint(final, key) > 0).map(|(_, k)| k).concat(
 				if DrawFuzz.has_unclassified(ticks) {
 					[{ label: "Not recorded", symbol: Fill, color: "var(--muted)" }]
 				} else {

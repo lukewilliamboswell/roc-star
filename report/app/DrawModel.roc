@@ -61,15 +61,15 @@ DrawModel := [].{
 			marks: horizon.concat(columns.fold([], |out, c| out.concat(c.marks))),
 			hits: columns.map(|c| c.hit),
 			keys: [
-				{ label: "New states", symbol: Fill, color: "var(--c0)" },
-				{ label: "Seen before", symbol: Fill, color: "var(--muted)" },
-				{ label: "No change", symbol: Fill, color: "var(--warnc)" },
-			],
+				("new_states", { label: "New states", symbol: Fill, color: "var(--c0)" }),
+				("revisited_transitions", { label: "Seen before", symbol: Fill, color: "var(--muted)" }),
+				("self_loops", { label: "No change", symbol: Fill, color: "var(--warnc)" }),
+			].keep_if(|(key, _)| depth.any(|row| Decode.uint(row, key) > 0)).map(|(_, k)| k),
 		}
 	}
 }
 
 expect {
 	frame = DrawModel.frontier([[("depth", "0"), ("new_states", "1")], [("depth", "1"), ("new_states", "3"), ("self_loops", "2")]], [("extent", "Exhausted")])
-	frame.hits.map(|h| h.y) == [1, 5] and frame.keys.len() == 3
+	frame.hits.map(|h| h.y) == [1, 5] and frame.keys.map(|k| k.label) == ["New states", "No change"]
 }
