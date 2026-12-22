@@ -599,7 +599,8 @@
         .suite-sql-pick { display: block; }
         .suite-sql-pick select { width: 100%; }
         .suite-sql-view { margin-top: 16px; }
-        .suite-crumb-time, .suite-pager-order { display: none; }
+        .suite-crumb-time { display: none; }
+        .suite-navigation:has(.suite-pager) { column-gap: 8px; }
         .suite-document { padding: 18px 12px 48px; }
         .suite-navigation { position: relative; padding: 8px 12px; }
         /* Two rows on a check: the way back and the arrows, then the name and the controls. */
@@ -609,6 +610,7 @@
         .suite-nav-menu { position: static; }
         .suite-nav-popover { top: calc(100% + 4px); left: 12px; right: 12px; width: auto; max-width: none; }
       }
+      @media (max-width: 359px) { .suite-pager-order { display: none; } }
     </style>
   </head>
   <body>
