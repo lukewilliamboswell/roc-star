@@ -852,6 +852,7 @@ quality_step! = |roc, item, work, stated| {
 	}
 	if item.name == "coverageGuided" {
 		coverage_feedback!(roc, item, work, directory)?
+		guide_commands!(executable, directory)?
 	}
 	if item.name == "starCounters" {
 		cleared = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?
@@ -1022,6 +1023,42 @@ ratchet! = |executable, directory, outcome| {
 	tightened = executable.output!(["accept", "--baseline=ratchet.json", "--report-dir=tightened"], directory)?
 	if tightened.status != Exited(0) or Path.read_utf8!(baseline)? != accepted {
 		return Err(StepFailed("accept did not tighten the ceilings to the observations\n${tail(tightened)}"))
+	}
+	Ok({})
+}
+
+## The commands of the getting-started guide, from finding a bug to retaining
+## it, in a folder whose name has spaces and a letter outside ASCII, with the
+## executable named as the guide names it: without `.exe` on Windows.
+guide_commands! = |built, directory| {
+	folder = Path.join(directory, "a folder for café & co")
+	Path.create_all!(folder)?
+	program = Path.join(folder, "guided-target")
+	Path.copy!(Path.from_os_str(built.program), program)?
+	executable = Script.command(Path.to_os_str(program))
+	steps : List((List(OsStr), I32))
+	steps = [
+		(["run", "--seed=1", "--runs=4000000", "--report-dir=first run"], 1),
+		(["show", "first run/original-input.bin"], 0),
+		(["replay", "first run/original-input.bin"], 1),
+		(["minimize", "first run/original-input.bin", "smallest crash", "--time=5"], 0),
+		(["show", "smallest crash"], 0),
+		(["replay", "smallest crash"], 1),
+		(["retain", "smallest crash", "--name", "previous-crash", "--output=kept inputs"], 0),
+		(["explore", "a corpus", "--seed=2", "--runs=2000", "--report-dir=second run"], 0),
+		(["reduce-corpus", "a corpus", "reduced corpus"], 0),
+	]
+	for (args, code) in steps {
+		output = executable.output!(args, folder)?
+		if output.status != Exited(code) {
+			return Err(StepFailed("`${Str.join_with(args.map(OsStr.display), " ")}` did not exit with ${code.to_str()} in a folder with spaces\n${tail(output)}"))
+		}
+	}
+	if Path.read_bytes!(Path.join(folder, "smallest crash"))? != Str.to_utf8("ROC!") {
+		return Err(StepFailed("minimize did not reduce the planted bug to its four bytes"))
+	}
+	if Path.list!(Path.join(folder, "reduced corpus"))?.is_empty() {
+		return Err(StepFailed("reduce-corpus kept nothing"))
 	}
 	Ok({})
 }

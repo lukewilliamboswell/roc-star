@@ -432,8 +432,55 @@ pub fn baselinePath(allocator: Allocator, target: []const u8, override: ?[]const
         if (path.len == 0) return error.EmptyBaselinePath;
         return allocator.dupe(u8, path);
     }
-    if (target.len == 0 or std.mem.indexOfAny(u8, target, "/\\\x00") != null or std.mem.eql(u8, target, ".") or std.mem.eql(u8, target, "..")) return error.InvalidTargetNameForBaseline;
-    return std.fmt.allocPrint(allocator, "{s}_baseline.json", .{target});
+    if (target.len == 0) return error.InvalidTargetNameForBaseline;
+    const path = try baselineFileName(allocator, target);
+    // Linux and macOS allow most characters, and an earlier release used the
+    // name as it was there. Go on with a baseline that was accepted that way.
+    if (!native.windows and std.mem.indexOfAny(u8, target, "/\x00") == null) {
+        const plain = try std.fmt.allocPrint(allocator, "{s}" ++ baseline_suffix, .{target});
+        if (!std.mem.eql(u8, plain, path) and !fileExists(path) and fileExists(plain)) {
+            allocator.free(path);
+            return plain;
+        }
+        allocator.free(plain);
+    }
+    return path;
+}
+
+fn fileExists(path: []const u8) bool {
+    std.Io.Dir.cwd().access(io(), path, .{}) catch return false;
+    return true;
+}
+
+const baseline_suffix = "_baseline.json";
+
+/// A target's name as a file name that every system accepts, so a baseline can
+/// be committed on one and read on another. Characters that some system
+/// refuses become `%XX`, and so does a `%` that would read as one of those; a
+/// name with none of them is unchanged.
+fn baselineFileName(allocator: Allocator, target: []const u8) ![]const u8 {
+    var name: std.ArrayList(u8) = .empty;
+    errdefer name.deinit(allocator);
+    for (target, 0..) |byte, i| {
+        const escape = switch (byte) {
+            0...0x1f, 0x7f, '<', '>', ':', '"', '/', '\\', '|', '?', '*' => true,
+            '%' => i + 2 < target.len and std.ascii.isHex(target[i + 1]) and std.ascii.isHex(target[i + 2]),
+            else => false,
+        };
+        if (escape) try name.print(allocator, "%{X:0>2}", .{byte}) else try name.append(allocator, byte);
+    }
+    // File systems stop at 255 bytes. A hash of the whole name keeps two long
+    // names apart.
+    const longest = 255 - baseline_suffix.len;
+    if (name.items.len > longest) {
+        var end: usize = longest - 17;
+        while (end > 0 and name.items[end] & 0xc0 == 0x80) end -= 1;
+        name.shrinkRetainingCapacity(end);
+        const digest = try hashBytes(target);
+        try name.print(allocator, "~{s}", .{std.fmt.bytesToHex(digest[0..8].*, .lower)});
+    }
+    try name.appendSlice(allocator, baseline_suffix);
+    return name.toOwnedSlice(allocator);
 }
 
 pub fn hostTarget() []const u8 {
@@ -3737,79 +3784,56 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
     const seconds = options.time_seconds orelse 60;
     if (seconds == 0) return error.FindingBudgetMustBePositive;
-    const deadline = try std.math.add(u64, try std.math.mul(u64, seconds, 1000), try std.math.add(u64, options.timeout_ms, 5000));
-    var arguments: std.ArrayList([]const u8) = .empty;
-    try arguments.appendSlice(allocator, &.{ executable, "raw" });
-    try arguments.append(allocator, try std.fmt.allocPrint(allocator, "-timeout={d}", .{options.timeout_ms / 1000}));
-    // libFuzzer's crash minimizer otherwise silently substitutes 600 seconds,
-    // including when a run bound is provided. Always supply the campaign bound.
-    try arguments.append(allocator, try std.fmt.allocPrint(allocator, "-max_total_time={d}", .{seconds}));
+    var engine: Engine = .{
+        .allocator = allocator,
+        .executable = executable,
+        .log_path = log_path,
+        .timeout = try std.fmt.allocPrint(allocator, "-timeout={d}", .{options.timeout_ms / 1000}),
+        .grace_ms = try std.math.add(u64, options.timeout_ms, 5000),
+        .started_ms = monotonicMilliseconds(),
+        .budget_ms = try std.math.mul(u64, seconds, 1000),
+    };
     for (options.exploration_options) |argument| {
         if (valueAfter(argument, "--runs=")) |value| {
-            try arguments.append(allocator, try std.fmt.allocPrint(allocator, "-runs={s}", .{value}));
+            engine.runs = try std.fmt.allocPrint(allocator, "-runs={s}", .{value});
         } else if (!std.mem.startsWith(u8, argument, "--time=") and !std.mem.startsWith(u8, argument, "--timeout=")) return error.UnsupportedFindingOption;
     }
     var finding: FindingRun = .{ .command = options.command, .input = input, .output = output, .log_path = log_path, .original_len = original.len };
     if (!minimizing) {
         try std.Io.Dir.createDirPath(.cwd(), io(), output_path);
-        try arguments.appendSlice(allocator, &.{ "-merge=1", output_path, input_path });
-        const result = try runChild(allocator, arguments.items, log_path, deadline);
-        if (agent.enabled) {
-            finding.exit = if (result.passed()) 0 else 1;
-            finding.timed_out = result.timed_out;
-            printFindingRun(allocator, finding);
-        } else try printLog(log_path, allocator);
-        return if (result.passed()) 0 else 1;
+        const control = try std.fs.path.join(allocator, &.{ report_path, "merge.txt" });
+        defer std.Io.Dir.cwd().deleteFile(io(), control) catch {};
+        const failure = try engine.reduceCorpus(input_path, output_path, control);
+        finding.timed_out = engine.timed_out;
+        finding.exit = if (failure == null) 0 else 1;
+        finding.error_message = failure;
+        if (agent.enabled) printFindingRun(allocator, finding) else {
+            try printLog(log_path, allocator);
+            if (failure) |reason| writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: reduce-corpus failed: {s}\n", .{reason}));
+        }
+        return finding.exit;
     }
     if (std.fs.path.dirname(output_path)) |parent| try std.Io.Dir.createDirPath(.cwd(), io(), parent);
     const staging = try std.fmt.allocPrintSentinel(allocator, "{s}.minimize-XXXXXX", .{output_path}, 0);
     if (mkdtemp(staging.ptr) == null) return error.CannotCreateMinimizationDirectory;
     defer std.Io.Dir.cwd().deleteTree(io(), staging) catch {};
     const staged_input = try std.fs.path.join(allocator, &.{ staging, "input.bin" });
-    const staged_output = try std.fs.path.join(allocator, &.{ staging, "output.bin" });
     try writeFile(allocator, staged_input, original);
-    try arguments.appendSlice(allocator, &.{ "-minimize_crash=1", try std.fmt.allocPrint(allocator, "-exact_artifact_path={s}", .{staged_output}), staged_input });
-    const result = try runChild(allocator, arguments.items, log_path, deadline);
-    if (!agent.enabled) try printLog(log_path, allocator);
-    finding.timed_out = result.timed_out;
-    if (!result.passed()) {
-        // Each minimization step writes the smaller failing input it found
-        // to the staged output before the next step re-runs it, so a
-        // minimization stopped by the deadline still leaves a smaller
-        // witness (possibly not yet re-verified by a fresh process). Keep it.
-        if (result.timed_out) if (readFile(allocator, staged_output, max_input_len)) |partial| {
-            if (partial.len < original.len) {
-                if (options.require_budget_exceeded) {
-                    if (try verifyBudgetExceeded(allocator, executable, staged_output, staging, options.timeout_ms)) |reason| {
-                        finding.exit = 1;
-                        finding.error_message = reason;
-                        if (agent.enabled) {
-                            printFindingRun(allocator, finding);
-                        } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize --keep-cost rejected partial witness ({d} of {d} bytes): {s}\n", .{ partial.len, original.len, reason }));
-                        return 1;
-                    }
-                }
-                try atomicWrite(allocator, output, partial);
-                if (agent.enabled) {
-                    finding.reduced_len = partial.len;
-                    printFindingRun(allocator, finding);
-                } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimization stopped at the deadline; kept the smallest witness found so far ({d} of {d} bytes) in {s}; replay it to confirm\n", .{ partial.len, original.len, output }));
-                return 0;
-            }
-        } else |_| {};
-        finding.exit = 1;
-        if (agent.enabled) printFindingRun(allocator, finding);
-        return 1;
-    }
-    const reduced = readFile(allocator, staged_output, max_input_len) catch |err| switch (err) {
-        error.FileNotFound => original,
-        else => return err,
+    const smallest = engine.minimize(staged_input, original.len, staging) catch |err| {
+        if (err == error.EngineDidNotRunTheInput) try printLog(log_path, allocator);
+        return err;
     };
-    const is_smaller = reduced.len < original.len;
-    const candidate = if (is_smaller) reduced else original;
-    const candidate_path = if (is_smaller) staged_output else staged_input;
+    finding.timed_out = engine.timed_out;
+    if (!agent.enabled) try printLog(log_path, allocator);
+    const kept = smallest orelse {
+        finding.exit = 1;
+        finding.error_message = "the input did not fail when it was run again, so there is nothing to minimize";
+        if (agent.enabled) printFindingRun(allocator, finding) else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize failed: {s}\n", .{finding.error_message.?}));
+        return 1;
+    };
+    const candidate = try readFile(allocator, kept, max_input_len);
     if (options.require_budget_exceeded) {
-        if (try verifyBudgetExceeded(allocator, executable, candidate_path, staging, options.timeout_ms)) |reason| {
+        if (try verifyBudgetExceeded(allocator, executable, kept, staging, options.timeout_ms)) |reason| {
             finding.exit = 1;
             finding.error_message = reason;
             if (agent.enabled) {
@@ -3818,12 +3842,225 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
             return 1;
         }
     }
-    // libFuzzer may succeed without writing a smaller witness. The command's
-    // output contract still holds, with the exact original storage witness.
+    // With no smaller input the command's output contract still holds, with
+    // the exact original storage witness.
     try atomicWrite(allocator, output, candidate);
     finding.reduced_len = candidate.len;
     if (agent.enabled) printFindingRun(allocator, finding);
     return 0;
+}
+
+/// Minimization and corpus reduction over libFuzzer's single steps.
+///
+/// libFuzzer has a loop of its own for each (`-minimize_crash=1`, `-merge=1`)
+/// that restarts the program through a shell with unquoted arguments. That
+/// fails wherever the executable or a file has a space in its path, on Windows
+/// also where it is named with `/` or without `.exe`, and a merge then reports
+/// success with an empty corpus. So the loops are here, and each step is a
+/// supervised child with exact arguments.
+const Engine = struct {
+    allocator: Allocator,
+    executable: []const u8,
+    log_path: []const u8,
+    timeout: []const u8,
+    runs: ?[]const u8 = null,
+    /// What one step may take beyond the budget.
+    grace_ms: u64,
+    started_ms: u64,
+    budget_ms: u64,
+    timed_out: bool = false,
+
+    fn remaining(self: *const Engine) u64 {
+        return self.budget_ms -| (monotonicMilliseconds() - self.started_ms);
+    }
+
+    fn step(self: *Engine, arguments: []const []const u8) !ChildResult {
+        const argv = try std.mem.concat(self.allocator, []const u8, &.{ &.{ self.executable, "raw", self.timeout }, arguments });
+        const result = try runChild(self.allocator, argv, self.log_path, self.remaining() + self.grace_ms);
+        self.timed_out = self.timed_out or result.timed_out;
+        return result;
+    }
+
+    fn note(self: *Engine, comptime format: []const u8, arguments: anytype) !void {
+        const log = native.fopen((try self.allocator.dupeSentinel(u8, self.log_path, 0)).ptr, "a+b") orelse return error.CannotCreateLog;
+        defer _ = std.c.fclose(log);
+        const text = try std.fmt.allocPrint(self.allocator, format, arguments);
+        if (std.c.fwrite(text.ptr, 1, text.len, log) != text.len) return error.CannotWriteFile;
+    }
+
+    /// Run one input in a process of its own. An engine that ends before it
+    /// names the input says nothing about it.
+    fn fails(self: *Engine, path: []const u8) !bool {
+        const offset = try logSize(self.log_path);
+        const result = try self.step(&.{path});
+        if (result.passed()) return false;
+        const log = try readFile(self.allocator, self.log_path, max_merge_len);
+        if (std.mem.indexOf(u8, log[@intCast(@min(offset, log.len))..], "Running: ") == null) return error.EngineDidNotRunTheInput;
+        return true;
+    }
+
+    /// The smallest failing input found, `path` itself if there is no smaller
+    /// one, or null if `path` does not fail. Whatever is returned failed in a
+    /// process of its own.
+    fn minimize(self: *Engine, path: []const u8, len: usize, staging: []const u8) !?[]const u8 {
+        try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ path, len });
+        if (!try self.fails(path)) {
+            try self.note("ERROR: the input {s} did not crash\n", .{path});
+            return null;
+        }
+        var best = path;
+        var best_len = len;
+        var round: usize = 0;
+        while (true) : (round += 1) {
+            const left = self.remaining();
+            if (left == 0) {
+                try self.note("CRASH_MIN: the time is up\n", .{});
+                return best;
+            }
+            const found = try std.fmt.allocPrint(self.allocator, "{s}{c}smaller-{d}.bin", .{ staging, std.fs.path.sep, round });
+            var arguments: std.ArrayList([]const u8) = .empty;
+            try arguments.append(self.allocator, try std.fmt.allocPrint(self.allocator, "-max_total_time={d}", .{std.math.divCeil(u64, left, 1000) catch unreachable}));
+            if (self.runs) |runs| try arguments.append(self.allocator, runs);
+            try arguments.appendSlice(self.allocator, &.{ "-minimize_crash_internal_step=1", try std.fmt.allocPrint(self.allocator, "-exact_artifact_path={s}", .{found}), best });
+            if ((try self.step(arguments.items)).passed()) {
+                try self.note("CRASH_MIN: found nothing smaller than {d} bytes\n", .{best_len});
+                return best;
+            }
+            const smaller = readFile(self.allocator, found, max_input_len) catch |err| switch (err) {
+                error.FileNotFound => {
+                    try self.note("CRASH_MIN: the search stopped without a smaller input\n", .{});
+                    return best;
+                },
+                else => return err,
+            };
+            if (smaller.len >= best_len) return best;
+            // The search ran many inputs in one process, so its find may
+            // depend on the ones before it.
+            if (!try self.fails(found)) {
+                try self.note("CRASH_MIN: {d} bytes failed in the search and not when run again; kept the input of {d} bytes\n", .{ smaller.len, best_len });
+                return best;
+            }
+            best = found;
+            best_len = smaller.len;
+            try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ best, best_len });
+        }
+    }
+
+    /// Copy the inputs that add coverage, smallest first, into `output`.
+    /// Returns why there is no result, or null.
+    fn reduceCorpus(self: *Engine, input: []const u8, output: []const u8, control: []const u8) !?[]const u8 {
+        const allocator = self.allocator;
+        const files = try corpusFiles(allocator, input);
+        if (files.len == 0) return null;
+        var list: std.ArrayList(u8) = .empty;
+        try list.print(allocator, "{d}\n0\n", .{files.len});
+        for (files) |file| {
+            // The control file has one name on each line.
+            if (std.mem.indexOfAny(u8, file.path, "\r\n") != null) return try std.fmt.allocPrint(allocator, "the name of a corpus file has a line break in it: {s}", .{file.path});
+            try list.print(allocator, "{s}\n", .{file.path});
+        }
+        try writeFile(allocator, control, list.items);
+        // A step appends each file's coverage and ends early at a file that
+        // fails; the next one goes on after it.
+        var merge: MergeProgress = .{};
+        while (true) {
+            if (self.remaining() == 0) return "the time ran out before every input was measured";
+            const result = try self.step(&.{ try std.fmt.allocPrint(allocator, "-merge_control_file={s}", .{control}), "-merge_inner=1" });
+            if (result.timed_out) return "the time ran out before every input was measured";
+            const before = merge.started;
+            merge = try MergeProgress.parse(allocator, try readFile(allocator, control, max_merge_len));
+            if (result.passed()) {
+                if (merge.started != files.len) return "libFuzzer did not measure every input";
+                break;
+            }
+            if (merge.started == before) return "libFuzzer could not start; its log says why";
+            if (merge.started == files.len) break;
+        }
+        if (merge.failed == files.len) return "every input makes the target fail";
+        if (merge.useful.len == 0) return "no input reached a coverage counter; build the target with `roc build --fuzz`";
+        for (merge.useful) |index| {
+            const bytes = try readFile(allocator, files[index].path, max_merge_len);
+            var digest: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(bytes, &digest, .{});
+            try writeFile(allocator, try std.fs.path.join(allocator, &.{ output, &std.fmt.bytesToHex(digest, .lower) }), bytes);
+        }
+        try self.note("MERGE: kept {d} of {d} inputs", .{ merge.useful.len, files.len });
+        if (merge.failed != 0) try self.note("; left out {d} that make the target fail", .{merge.failed});
+        try self.note("\n", .{});
+        return null;
+    }
+};
+
+/// The most a merge may write about a corpus, and the largest file in one.
+const max_merge_len = 1 << 30;
+
+const CorpusFile = struct { path: []const u8, size: u64 };
+
+/// Every file below `input` that has bytes in it, smallest first.
+fn corpusFiles(allocator: Allocator, input: []const u8) ![]CorpusFile {
+    var files: std.ArrayList(CorpusFile) = .empty;
+    var directory = try std.Io.Dir.cwd().openDir(io(), input, .{ .iterate = true });
+    defer directory.close(io());
+    var walker = try directory.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io())) |entry| {
+        if (entry.kind == .directory) continue;
+        const stat = directory.statFile(io(), entry.path, .{}) catch continue;
+        if (stat.kind != .file or stat.size == 0) continue;
+        try files.append(allocator, .{ .path = try std.fs.path.join(allocator, &.{ input, entry.path }), .size = stat.size });
+    }
+    std.mem.sort(CorpusFile, files.items, {}, struct {
+        fn lessThan(_: void, a: CorpusFile, b: CorpusFile) bool {
+            return if (a.size != b.size) a.size < b.size else std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.lessThan);
+    return files.items;
+}
+
+/// What libFuzzer has written to a merge control file. After the names come,
+/// for each file, `STARTED index size` and then, unless the target failed,
+/// `FT index feature...` with the features that no earlier file had.
+const MergeProgress = struct {
+    started: usize = 0,
+    failed: usize = 0,
+    useful: []const usize = &.{},
+
+    fn parse(allocator: Allocator, text: []const u8) !MergeProgress {
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        const count = try std.fmt.parseUnsigned(usize, std.mem.trim(u8, lines.next() orelse return error.BadMergeControlFile, "\r"), 10);
+        for (0..count + 1) |_| _ = lines.next() orelse return error.BadMergeControlFile;
+        var result: MergeProgress = .{};
+        var useful: std.ArrayList(usize) = .empty;
+        var measured: usize = 0;
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeAny(u8, line, " \r");
+            const marker = words.next() orelse continue;
+            if (commandIs(marker, "STARTED")) result.started += 1;
+            if (!commandIs(marker, "FT")) continue;
+            const index = try std.fmt.parseUnsigned(usize, words.next() orelse return error.BadMergeControlFile, 10);
+            if (index >= count) return error.BadMergeControlFile;
+            measured += 1;
+            if (words.next() != null) try useful.append(allocator, index);
+        }
+        if (result.started > count or measured > result.started) return error.BadMergeControlFile;
+        result.failed = result.started - measured;
+        result.useful = useful.items;
+        return result;
+    }
+};
+
+test "a merge keeps inputs with new coverage and counts the ones that fail" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const names = "4\n0\n/a b/one\n/a b/STARTED 9\n/a b/three\n/a b/four\n";
+    const nothing = try MergeProgress.parse(arena, names);
+    try std.testing.expectEqual(@as(usize, 0), nothing.started);
+    const all = try MergeProgress.parse(arena, names ++ "STARTED 0 1\nFT 0 7 9\nCOV 0 1\nSTARTED 1 2\nSTARTED 2 3\nFT 2\nCOV 2\nSTARTED 3 3\nFT 3 11\nCOV 3\n");
+    try std.testing.expectEqual(@as(usize, 4), all.started);
+    try std.testing.expectEqual(@as(usize, 1), all.failed);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 3 }, all.useful);
+    try std.testing.expectError(error.BadMergeControlFile, MergeProgress.parse(arena, "2\n0\n/a\n"));
 }
 
 /// What `minimize` or `reduce-corpus` did, for its agent report.
@@ -3860,15 +4097,15 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
     if (!minimizing) {
         if (run.exit == 0) {
             doc.p("verdict: merged (exit 0): {d} inputs of {s} kept in {s}\n", .{ countFiles(run.output), run.input, run.output });
-        } else doc.p("verdict: failed (exit 1){s}\n", .{if (run.timed_out) ": the merge passed its deadline" else ""});
+        } else doc.p("verdict: failed (exit 1): {s}\n", .{run.error_message orelse "see the log"});
     } else if (run.reduced_len) |len| {
         if (run.timed_out) {
-            doc.p("verdict: partly minimized (exit 0): {s} ({d} bytes) -> {s} ({d} bytes); the deadline stopped minimization before the result was re-run\n", .{ run.input, run.original_len, run.output, len });
+            doc.p("verdict: partly minimized (exit 0): {s} ({d} bytes) -> {s} ({d} bytes); the deadline stopped the search for a smaller one\n", .{ run.input, run.original_len, run.output, len });
         } else if (len == run.original_len) {
             doc.p("verdict: minimized (exit 0): no smaller failing input found; {s} is a copy of {s} ({d} bytes)\n", .{ run.output, run.input, len });
         } else doc.p("verdict: minimized (exit 0): {s} ({d} bytes) -> {s} ({d} bytes)\n", .{ run.input, run.original_len, run.output, len });
     } else {
-        doc.p("verdict: failed (exit 1): {s}\n", .{if (run.timed_out) "the minimization passed its deadline without a smaller failing input" else "the input could not be minimized; check that it still fails"});
+        doc.p("verdict: failed (exit 1): {s}\n", .{run.error_message orelse "the input could not be minimized"});
     }
 
     doc.section("Findings");
@@ -3968,7 +4205,33 @@ test "baseline filenames use declared target and explicit override" {
     const explicit = try baselinePath(allocator, "ignored", "profiles/accepted.json");
     defer allocator.free(explicit);
     try std.testing.expectEqualStrings("profiles/accepted.json", explicit);
-    try std.testing.expectError(error.InvalidTargetNameForBaseline, baselinePath(allocator, "../target", null));
+    try std.testing.expectError(error.InvalidTargetNameForBaseline, baselinePath(allocator, "", null));
+}
+
+test "every target name has a baseline file name of its own that every system accepts" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "is it ok?", "is it ok%3F_baseline.json" },
+        .{ "a <b>", "a %3Cb%3E_baseline.json" },
+        .{ "say \"hi\"", "say %22hi%22_baseline.json" },
+        .{ "encode/decode", "encode%2Fdecode_baseline.json" },
+        .{ "json: round trip", "json%3A round trip_baseline.json" },
+        .{ "../target", "..%2Ftarget_baseline.json" },
+        // Names that had a usable file name keep it.
+        .{ "parser-roundtrip", "parser-roundtrip_baseline.json" },
+        .{ "50% full, caf\u{e9} (a & b)", "50% full, caf\u{e9} (a & b)_baseline.json" },
+        // The name of another target's file is not that target's.
+        .{ "is it ok%3F", "is it ok%253F_baseline.json" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try baselinePath(arena, case[0], null));
+    var long: [202]u8 = undefined;
+    for (&long, 0..) |*byte, i| byte.* = "\u{e9}/a"[if (i < 200) i % 3 else 3];
+    const first = try baselinePath(arena, &long, null);
+    long[201] = 'b';
+    const second = try baselinePath(arena, &long, null);
+    try std.testing.expect(first.len <= 255 and std.unicode.utf8ValidateSlice(first));
+    try std.testing.expect(!std.mem.eql(u8, first, second));
 }
 
 fn testRegions(allocator: Allocator, stats: []const u8) !std.json.Value {
