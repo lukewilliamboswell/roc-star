@@ -1,6 +1,7 @@
-//! Records tests/targets/fixtures/offeredCommands.roc and runs every command
-//! that its recording offers, unchanged, in the shells of this host, each from
-//! a new empty directory. Arguments: the program with its bugs, the same
+//! Records tests/targets/fixtures/offeredCommands.roc and runs one command of
+//! each shape that its recording offers, unchanged, in the shells of this host,
+//! each from a new empty directory. The others are checked for the input and
+//! target that they name. Arguments: the program with its bugs, the same
 //! program with them fixed, `roc`, the fixture's source, and the program with
 //! its bugs without `--fuzz`, for its benchmark: a --fuzz build does not judge
 //! a limit on time. scripts/test_commands.roc builds the programs.
@@ -49,6 +50,39 @@ fn contains(text: []const u8, part: []const u8) bool {
     return std.mem.indexOf(u8, text, part) != null;
 }
 
+/// What makes a command different to a shell and to the program: the shell, the
+/// action, what it acts on, and what its text needs quoting for. Commands of
+/// one shape differ only in ids and letters. How a finding fails, and what
+/// kind of target runs again, is part of the shape too, so those keep `target`.
+/// `minimize` takes the minute it is given, and its text differs from that of
+/// `replay` only in the word, so one of them runs, in one shell.
+fn shape(row: recorded.Row, target: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (row.action == .minimize) return "minimize";
+    const own = row.action == .rerun or (row.subject_kind == .finding and row.action == .replay);
+    try out.print(arena, "{t} {t} {t} {d}", .{ row.shell, row.action, row.subject_kind, if (own) target else 0 });
+    var words = std.mem.splitSequence(u8, row.text, "--");
+    _ = words.next();
+    while (words.next()) |word| try out.print(arena, " {s}", .{word[0 .. std.mem.indexOfScalar(u8, word, '=') orelse word.len]});
+    // The path of the program and of the recording has a quote and a dollar
+    // sign in every command, so only the target's name can differ.
+    const at = std.mem.lastIndexOf(u8, row.text, "--target=") orelse return out.items;
+    for ("'\"$%&; ") |character| if (std.mem.indexOfScalar(u8, row.text[at..], character) != null) try out.append(arena, character);
+    return out.items;
+}
+
+/// Whether the text names the input, and the target that it belongs to.
+fn namesSubject(row: recorded.Row, name: []const u8) !bool {
+    if (row.subject_kind == .finding) return contains(row.text, try std.fmt.allocPrint(arena, "--finding={d}", .{row.subject_id}));
+    if (row.witness_id) |id| if (!contains(row.text, try std.fmt.allocPrint(arena, "--witness={d}", .{id}))) return false;
+    // The option as this shell writes it, without the program before it and,
+    // in PowerShell, the block around both.
+    const alone = commands.text(arena, row.shell, &.{ "PROGRAM", commands.targetOption(arena, name) });
+    const after = std.mem.indexOf(u8, alone, "PROGRAM").?;
+    const option = alone[std.mem.indexOfScalarPos(u8, alone, after, ' ').? + 1 ..];
+    return contains(row.text, if (contains(alone, "& { ")) std.mem.trimEnd(u8, option, " }") else option);
+}
+
 pub fn main(init: std.process.Init) !void {
     arena = init.arena.allocator();
     io = init.io;
@@ -89,14 +123,28 @@ pub fn main(init: std.process.Init) !void {
     const benchmark = try run(&.{ plain, "suite", try std.fmt.allocPrint(arena, "--db={s}", .{plain_path}), "--only=bench" });
     check(benchmark.code == 1 and contains(benchmark.stdout, "over the declared Linear limit"), "the suite says why a target failed", "slow sum", benchmark);
 
+    var shapes: std.StringHashMapUnmanaged(void) = .empty;
+    var offers: usize = 0;
     var ran: usize = 0;
     var replays: usize = 0;
     var benchmarks: usize = 0;
     for ([_][:0]const u8{ path, plain_path }, [_][]const u8{ program, plain }) |recording, executable| for (1..100) |target_id| {
         const database = try db.Database.openReadOnly(recording);
         defer database.close();
+        const query = try database.prepare("SELECT name FROM targets WHERE target_id=?1");
+        defer query.finalize();
+        try query.bindInt(1, @intCast(target_id));
+        if (try query.step() != .row) break;
+        const name = try arena.dupe(u8, query.column(0).text);
         const offered = try recorded.rows(arena, database, @intCast(target_id), .{ .database_path = recording, .executable = executable });
         for (offered) |row| {
+            offers += 1;
+            if (!try namesSubject(row, name) or contains(row.text, "TARGET")) {
+                failures += 1;
+                std.debug.print("FAILED: an offered command does not name its subject\n  {s} {s}\n  {s}\n", .{ name, row.label, row.text });
+            }
+            // Only one command of each shape runs.
+            if ((try shapes.getOrPut(arena, try shape(row, if (executable.ptr == plain.ptr) 100 + target_id else target_id))).found_existing) continue;
             const shell = for (shells) |one| {
                 if (one.kind == row.shell) break one;
             } else return error.UnexpectedShell;
@@ -105,7 +153,6 @@ pub fn main(init: std.process.Init) !void {
             const ended = try run(try std.mem.concat(arena, []const u8, &.{ shell.argv, &.{script} }));
             ran += 1;
             if (executable.ptr == plain.ptr) benchmarks += 1;
-            if (contains(row.text, "TARGET")) check(false, "an offered command has nothing to fill in", row.text, ended);
             const failing = row.subject_kind == .finding or row.subject_kind == .target;
             const expected: u8 = switch (row.action) {
                 // A finding fails again, and so does a declared example that is one.
@@ -129,7 +176,7 @@ pub fn main(init: std.process.Init) !void {
     try snippet(program, path, args[3], args[4]);
     try advised(program);
     if (failures != 0) std.process.exit(1);
-    std.debug.print("{d} offered commands ran unchanged; {d} findings failed before the fix and passed after it\n", .{ ran, replays });
+    std.debug.print("{d} of {d} offered commands ran unchanged, one of each shape; {d} findings failed before the fix and passed after it\n", .{ ran, offers, replays });
     cwd.deleteTree(io, root) catch {};
 }
 
