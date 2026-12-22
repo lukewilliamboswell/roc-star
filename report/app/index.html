@@ -279,7 +279,7 @@
       .proof-bits > div:first-of-type > .on { color: var(--accent); border-color: var(--accent); }
       .proof-bits small { font-size: var(--small); color: var(--muted); }
       .proof-bits.refuted > div:first-of-type > .on { color: var(--bad); border-color: var(--bad); }
-      .proof-value > div:first-of-type > div { padding: 9px 2px 7px; font-size: 22px; }
+      .proof-value > div:first-of-type > div { padding: 9px 2px 7px; font-size: var(--large); }
       .proof-value > div:first-of-type > .on { background: var(--accent); color: var(--panel); font-weight: var(--strong); }
       .proof-value > div:first-of-type > .on small { color: inherit; }
       .proof-value.refuted > div:first-of-type > .on { color: var(--panel); background: var(--bad); }
@@ -629,7 +629,8 @@
       :is(.bench-growth, .cost-chart, .scaling, .suite-input-cost) .chart-frame > h3 { display: none; }
       .chart-scroll { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
       .chart-scroll.unmeasured { overflow: hidden; visibility: hidden; }
-      .chart-scroll.tall { max-height: min(70vh, 560px); overflow-y: auto; }
+      /* The room of the scroll bar is held, or the chart would be drawn twice. */
+      .chart-scroll.tall { max-height: min(70vh, 560px); overflow-y: auto; scrollbar-gutter: stable; }
       .chart-stage { position: relative; touch-action: pan-x pan-y; user-select: none; }
       .chart-stage[tabindex] { cursor: pointer; }
       .chart-stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
@@ -756,7 +757,7 @@
       @media (max-width: 360px) {
         .suite-report .suite-views, .suite-report .suite-views > *, .suite-report .suite-views button { font-size: var(--small); }
         .suite-report .suite-views :is(a, button) { padding-left: 4px; padding-right: 4px; }
-        .suite-report .suite-run-heading h1 { font-size: 21px; }
+        .suite-report .suite-run-heading h1 { font-size: var(--large); }
         .suite-report .suite-outcomes { gap: 4px; }
         .suite-report .suite-outcomes button { padding: 4px 2px; font-size: var(--small); }
         .suite-order > span { display: none; }

@@ -7,7 +7,7 @@
     (run-effect 4)
     (expect-text (test-id "check-failing") "A related target failed: Target 04 · Fuzz · rows survive, the fuzz target the inputs come from.")
     (expect-visible (test-id "profile-ticks"))
-(check (label "short"))
+    (check (label "short"))
     (check (label "long"))
     (expect-visible (text "2 inputs selected"))
     (stub-http "measure" :url "/api/profile" :status 200 :body "{}")

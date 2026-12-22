@@ -51,7 +51,6 @@ ProfileView := [].{
 					)
 					target = document.map(|d| Decode.first(d, "target"))
 					target_id = target.map(|r| Decode.uint(r, "target_id"))
-					batch = { id: target_id, witnesses: probe_inputs, is_scenario: Engine.const(False) }.Engine.Signal
 					functions = document.map(ProfileView.app_functions)
 					has_inputs = items.map(|rs| !rs.is_empty())
 					has_stacks = document.map(|d| !ProfileView.series_keys(d).is_empty())
@@ -71,7 +70,7 @@ ProfileView := [].{
 								|| Engine.element("p", [Engine.test_id("profile-nothing")], [Engine.text_s(document.map(|d| if (ProfileView.stopped_at_once(d)) "" else ProfileView.nothing(d)))]),
 								|| Engine.when(
 									has_inputs,
-									|| ProfileView.panes({ token, items, visible, selection, chosen, picked, document, input, offered, measuring, batch }, subject, source, focus),
+									|| ProfileView.panes({ token, items, visible, selection, chosen, document, input, offered }, subject, source, focus),
 									# What was sampled before the profile stopped is still of use.
 									|| ProfileView.stacks(document, token, source.state(), focus),
 								),
@@ -79,7 +78,22 @@ ProfileView := [].{
 						],
 						subjects: Engine.const([]),
 						advice: document.map(ProfileView.advice),
-						next: [ProbeView.profile(measuring, token, target_id, probe_inputs.map2(picked, |ids, some| if (some.is_empty()) ids else []), probe.lift().lift())],
+						# Inputs can be chosen in a tab and in the table below, and the
+						# one button for them is between the two.
+						next: [
+							Engine.when(
+								picked.map(|ids| !ids.is_empty()),
+								|| Html.div(
+									"toolbar",
+									[
+										Html.span_s(picked.map(|ids| "${Fmt.plural(ids.len(), "input", "inputs")} selected"), [Engine.class("muted")]),
+										Html.button("Clear selection", [], chosen.update(|_| [])),
+									],
+								),
+								|| Engine.text(""),
+							),
+							ProbeView.profile(measuring, token, target_id, probe_inputs, probe.lift().lift()),
+						],
 						details: [
 							{
 								id: "inputs",
@@ -217,7 +231,7 @@ ProfileView := [].{
 						shown,
 						ProfileView.tabs,
 						|pane| if pane == "Inputs" {
-							ProfileView.inputs({ token: p.token.lift(), items: p.items.lift(), visible: p.visible.lift(), selection: p.selection.lift(), chosen: p.chosen.lift(), picked: p.picked.lift(), document: p.document.lift(), input: p.input, offered: p.offered.lift(), measuring: p.measuring.lift(), batch: p.batch.lift() })
+							ProfileView.inputs({ token: p.token.lift(), items: p.items.lift(), visible: p.visible.lift(), selection: p.selection.lift(), chosen: p.chosen.lift(), document: p.document.lift(), input: p.input, offered: p.offered.lift() })
 						} else {
 							ProfileView.stacks(p.document.lift(), p.token.lift(), source.state(), focus)
 						},
@@ -235,14 +249,11 @@ ProfileView := [].{
 		visible : Signal(ctx, List(Decode.Row)),
 		selection : Signal(ctx, Decode.Row),
 		chosen : Engine.State(ctx, List(Str)),
-		picked : Signal(ctx, List(Str)),
 		document : Signal(ctx, Decode.Slice),
 		input : Engine.Cell(st, Str),
 
-		## Whether this server can measure, and what it would measure.
+		## Whether this server can measure.
 		offered : Signal(ctx, Bool),
-		measuring : Engine.State(ctx, ProbeView.State),
-		batch : Signal(ctx, { id : U64, witnesses : List(U64), is_scenario : Bool }),
 	}
 
 	inputs : ProfileView.Inputs(ctx, st) -> Elem(ctx)
@@ -304,7 +315,6 @@ ProfileView := [].{
 					{ of: id, scale: "Per byte", metric: "ns_median" }
 				},
 			)
-			picked = p.picked.lift()
 			items = p.items.lift()
 			chosen = p.chosen.lift()
 			offered = items.map(ProfileView.available_metrics)
@@ -384,24 +394,12 @@ ProfileView := [].{
 					Html.p_s(
 						p.offered.lift().map(
 							|can| if can {
-								"Select a point to see its input. To profile several again, drag across them, or tick them in the saved inputs table."
+								"Select a point to see its input. To profile several again, drag across them, or tick them in the saved inputs table. The button is under What to do next."
 							} else {
 								"Select a point to see its input."
 							},
 						),
 						[Engine.class("check-note")],
-					),
-					Engine.when(
-						picked.map(|ids| !ids.is_empty()),
-						|| Html.div(
-							"toolbar",
-							[
-								Html.span_s(picked.map(|ids| "${Fmt.plural(ids.len(), "input", "inputs")} selected"), [Engine.class("muted")]),
-								ProbeView.form(Profile, p.batch.lift(), p.measuring.lift()),
-								Html.button("Clear selection", [], chosen.update(|_| [])),
-							],
-						),
-						|| Engine.text(""),
 					),
 				],
 			)

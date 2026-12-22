@@ -108,7 +108,6 @@ ProbeView := [].{
 						"suite-panel",
 						[
 							Html.h3("Supplemental measurements", ""),
-							# Nothing to send here while inputs are chosen: that button is with them.
 							Engine.when(control.map2(current, |s, r| ProbeView.enabled(s.data) and (mode == Bench or !r.witnesses.is_empty())), || ProbeView.form(mode, current, state), || Engine.text("")),
 							Html.p_s(control.map(|s| s.message), [Engine.class("muted"), Engine.test_id("probe-message")]),
 							Engine.when(selected.map(|probe| mode == Profile and probe > 0), || Engine.element("a", [Engine.attr_s("href", api_token.map2(id, |key, n| Route.link(Profile(n), key)))], [Engine.text("Show original profile")]), || Engine.text("")),
