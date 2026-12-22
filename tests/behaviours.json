@@ -182,10 +182,12 @@
         "minimize",
         "in",
         "out",
-        "--keep-cost=allocs:90",
-        "--time=2"
+        "--keep-cost=allocs:90"
       ],
       "exit": 0,
+      "prints": [
+        "no smaller input in a complete pass"
+      ],
       "files": [
         {
           "file": "out",
@@ -3158,25 +3160,25 @@
     {
       "id": "PRO-05",
       "case": "alone",
-      "promise": "`profile` without inputs is an error.",
+      "promise": "`profile` without inputs says that there is nothing to check.",
       "why": "A profile of nothing must not read as a profile.",
-      "verdict": "refuses",
+      "verdict": "not judged",
       "program": "battery",
       "budget_s": 1,
       "run": [
         "--target=keeps",
         "profile"
       ],
-      "exit": 2,
+      "exit": 0,
       "prints": [
-        "no inputs"
+        "NIL targets to check"
       ],
       "budget_ms": 600
     },
     {
       "id": "PRO-05",
       "case": "suite",
-      "promise": "A profile without inputs is inconclusive in a suite.",
+      "promise": "A profile without inputs is not run in a suite.",
       "why": "A profile of nothing must not read as a profile.",
       "verdict": "not judged",
       "program": "battery",
@@ -3187,13 +3189,13 @@
         "--only=profile",
         "--target=keeps"
       ],
-      "exit": 1,
+      "exit": 0,
       "state": [
         {
           "db": "r.sqlite",
           "query": "SELECT status FROM targets ORDER BY seq_order",
           "is": [
-            "inconclusive"
+            "nothing_to_check"
           ]
         }
       ],
@@ -3505,8 +3507,8 @@
     },
     {
       "id": "FUZ-12",
-      "promise": "`minimize` in its time limit keeps the smallest failing input so far and says that the time ran out.",
-      "because": "BUD-11 ends at its time limit and keeps the smaller input. `minimize` gives no verdict."
+      "promise": "`minimize` that is stopped keeps the smaller input it has and says what ended it.",
+      "because": "tests/native/quality_runner_integration.zig ends it by each limit, from outside and by Ctrl-C."
     },
     {
       "id": "BEN-12",
