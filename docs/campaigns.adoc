@@ -345,7 +345,7 @@ workload- and sampler-specific flags such as `--sizes`, `--max-size`,
 |`--serve` |Start the local HTTP report server on `127.0.0.1` and open the interactive report (`suite`, `bench`, `profile`).
 |`--port=N` |TCP port for `serve` or `--serve`.
 |`--no-open` |Print the `http://127.0.0.1:...` URL without launching a browser.
-|`--sentinel` |`suite` only: re-measure the smallest benchmark case of at least 100 clock ticks at the end of a sweep to check for timing drift.
+|`--sentinel` |`suite` only: report how much the speed of the machine changed between the first and the last round of each benchmark.
 |`--shrink-findings` |`suite` on a `--fuzz` build: attempt to minimize captured campaign findings and keep smaller witnesses that reproduce the same finding kind.
 |`--source-dir=DIR` |Add a root directory for `.roc` source lookup in Bench and Profile views (repeatable).
 |===
