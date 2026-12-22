@@ -288,6 +288,8 @@ NIL targets to check
   stack: it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`
 ----
 
+For a trace target alone the first line is `No recording to replay`.
+
 The exit status is `0`, because nothing failed, but it is not a pass. In
 `report.json` the `outcome` is `nothing_to_check`, so a script can tell the two
 apart. When a suite has one property and some workloads, the property decides the

@@ -967,7 +967,7 @@ fn endWithoutInput(arena: std.mem.Allocator, options: *const Options) noreturn {
     }
     if (given) fail("no inputs: the target declares no examples, and the given paths have no files", .{});
     const nothing = [_]verdicts.Nothing{.{ .target = host.target_name, .reason = no_input }};
-    const text = verdicts.formatNothing(arena, &nothing) catch fail("out of memory", .{});
+    const text = verdicts.formatNothing(arena, .targets, &nothing) catch fail("out of memory", .{});
     if (agent.enabled) {
         var doc = agent.Doc.init(arena);
         doc.p("# roc-star profile: {s}\nverdict: nothing_to_check (exit {d}): {s}", .{ host.target_name, verdicts.nothing_exit, text });

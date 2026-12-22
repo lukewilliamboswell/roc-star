@@ -991,7 +991,7 @@ verdict_table = [
 	{ program: Suite, args: ["--target=shows-input", "minimize", "many", "limited.min", "--runs=2", "--agent"], exit: 0, says: ["verdict: partly minimized (exit 0)", "stopped after 2 inputs (--runs)"], never: ["complete pass"] },
 	# Without a recorded input nothing was checked, which is no pass.
 	{ program: Unrecorded, args: ["--target=unrecorded", "check"], exit: 0, says: ["NIL targets to check", "unrecorded: it declares no example"], never: ["passed", "verified", "inconclusive"] },
-	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["NIL targets to check", "recording: it declares no recording"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["No recording to replay", "recording: it declares no recording"], never: ["NIL", "passed", "verified", "inconclusive"] },
 	{ program: Unrecorded, args: ["--target=sort", "check"], exit: 0, says: ["NIL targets to check", "sort: it is a bench workload"], never: ["passed", "verified", "inconclusive"] },
 	{ program: Unrecorded, args: ["--target=unrecorded", "check", "--agent"], exit: 0, says: ["verdict: nothing_to_check (exit 0)"], never: ["passed", "verified", "trust: full"] },
 	{ program: Unrecorded, args: ["--target=absent", "check"], exit: 2, says: ["unknown fuzz target name"], never: ["NIL"] },

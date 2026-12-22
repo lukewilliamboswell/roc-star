@@ -18,11 +18,24 @@ pub const Nothing = struct { target: []const u8, reason: []const u8 };
 /// Nothing failed, and nothing passed either.
 pub const nothing_exit: u8 = 0;
 
-/// What stdout says in place of a verdict when no selected target has
-/// anything to check.
-pub fn formatNothing(arena: Allocator, targets: []const Nothing) ![]const u8 {
+/// What every output says in place of a verdict when no target has anything to
+/// check. The dashboard uses the same words.
+pub const Empty = enum {
+    targets,
+    /// Each of them is a trace target without a recording.
+    recordings,
+
+    pub fn text(empty: Empty) []const u8 {
+        return switch (empty) {
+            .targets => "NIL targets to check",
+            .recordings => "No recording to replay",
+        };
+    }
+};
+
+pub fn formatNothing(arena: Allocator, empty: Empty, targets: []const Nothing) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "NIL targets to check\n");
+    try out.print(arena, "{s}\n", .{empty.text()});
     for (targets) |one| try out.print(arena, "  {s}: {s}\n", .{ one.target, one.reason });
     return out.items;
 }

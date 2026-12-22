@@ -3156,7 +3156,7 @@
     },
     {
       "id": "FUZ-25",
-      "promise": "`check` of a target without recorded inputs says that there is nothing to check, and does not say that it passed.",
+      "promise": "`check` of a trace target without a recording says that there is no recording to replay, and does not say that it passed.",
       "why": "Nothing was checked.",
       "verdict": "not judged",
       "program": "recorded",
@@ -3167,14 +3167,99 @@
       ],
       "exit": 0,
       "prints": [
-        "NIL targets to check",
+        "No recording to replay",
         "it declares no recording"
       ],
       "not_prints": [
-        "passed"
+        "passed",
+        "NIL targets"
       ],
       "budget_ms": 600,
-      "twin": "TRA-01"
+      "twin": "TRA-01",
+      "case": "check"
+    },
+    {
+      "id": "FUZ-25",
+      "case": "suite",
+      "promise": "A suite says the same of it.",
+      "why": "The dashboard uses these words, and one state has one name.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_ms": 600,
+      "exit": 0,
+      "prints": [
+        "No recording to replay",
+        "it declares no recording"
+      ],
+      "not_prints": [
+        "NIL targets",
+        "[verified"
+      ],
+      "twin": "TRA-01",
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=fuzz",
+        "--target=orders"
+      ]
+    },
+    {
+      "id": "FUZ-25",
+      "case": "report",
+      "promise": "`report --agent` says the same of it.",
+      "why": "The dashboard uses these words, and one state has one name.",
+      "verdict": "not judged",
+      "program": "recorded",
+      "budget_ms": 600,
+      "exit": 0,
+      "prints": [
+        "No recording to replay",
+        "it declares no recording"
+      ],
+      "not_prints": [
+        "NIL targets",
+        "[verified"
+      ],
+      "twin": "TRA-01",
+      "run": [
+        "report",
+        "r.sqlite",
+        "--agent"
+      ],
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=r.sqlite",
+            "--only=fuzz",
+            "--target=orders"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FUZ-25",
+      "case": "other target",
+      "promise": "A target of another kind without an input is no recording that is missing.",
+      "why": "The dashboard uses these words, and one state has one name.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_ms": 600,
+      "exit": 0,
+      "prints": [
+        "NIL targets to check"
+      ],
+      "not_prints": [
+        "No recording to replay",
+        "[verified"
+      ],
+      "twin": "PRO-05 with inputs",
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=profile",
+        "--target=keeps"
+      ]
     },
     {
       "id": "FUZ-27",
