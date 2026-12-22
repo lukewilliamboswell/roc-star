@@ -448,7 +448,7 @@ BenchPlots := [].{
 		most = values.fold(0, |top, v| if (v > top) v else top)
 		band_room = band.map(|(_, y)| if (y > most * 2) most * 2 else y)
 		summary = match (line.first(), line.last()) {
-			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${Fmt.compact(x0)} to ${Fmt.unit(y1, unit)} at ${Fmt.compact(x1)}."
+			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${BenchPlots.plain_size(x0)} to ${Fmt.unit(y1, unit)} at ${BenchPlots.plain_size(x1)}."
 			_ => "${Fmt.plural(left.drawn, "case", "cases")}."
 		}
 		against = match BenchPlots.verdict(data, fit) {
@@ -476,7 +476,7 @@ BenchPlots := [].{
 				},
 				"",
 				xs,
-			), log: mode != Linear, whole: Chart.is_whole(xs) },
+			), log: mode != Linear, whole: Chart.is_whole(xs), ticks: BenchPlots.size_ticks(xs) },
 			# A cost starts at zero, so a small wobble does not look like growth.
 			y: { ..ChartFrame.axis(
 				title,
@@ -506,7 +506,7 @@ BenchPlots := [].{
 			selected,
 			keys: (
 				if has_line {
-					[{ label: "Case medians", symbol: Line, color: "var(--c0)" }]
+					[{ label: BenchPlots.line_words(fit), symbol: Line, color: "var(--c0)" }]
 				} else {
 					[]
 				}
@@ -541,6 +541,29 @@ BenchPlots := [].{
 						]
 					},
 				),
+		}
+	}
+
+	## A size as the names of the cases give it: "size 4096".
+	plain_size : F64 -> Str
+	plain_size = |x| match x.round_to_i64_try() {
+		Ok(whole) if whole.to_f64() == x => whole.to_str()
+		_ => Fmt.unit(x, "")
+	}
+
+	## The measured sizes themselves, so a point can be read off the axis.
+	size_ticks : List(F64) -> ChartFrame.Ticks
+	size_ticks = |xs| At(Set.from_list(xs).to_list().sort_with(|a, b| if (a < b) Before else if (a > b) After else Same).map(|x| (x, BenchPlots.plain_size(x))))
+
+	## The line joins what was measured, and is no fitted curve. How it grows is what the fit found, and
+	## is said only when the fit settled it.
+	line_words : Decode.Row -> Str
+	line_words = |fit| {
+		class = Decode.text(fit, "class")
+		if class.is_empty() or class == "unsettled" {
+			"Case medians"
+		} else {
+			"Case medians, growth fitted as ${class}"
 		}
 	}
 
@@ -1102,6 +1125,24 @@ expect {
 		},
 	)
 	line == [(10, 100), (20, 200)] and frame.hits.any(|h| h.label.starts_with("size 10 · repeat 1")) and frame.keys.map(|k| k.symbol) == [Line, Dot, Square, Diamond]
+}
+
+## The axis is marked at the measured sizes, with a grid line each where there
+## is room, and the text gives a size as it was. The legend says how the line
+## grows once the fit has settled it.
+expect {
+	page = |class| [
+		("cases", [sized("1", "1024", "0", "1"), sized("2", "1100", "0", "1"), sized("3", "4096", "0", "1")]),
+		("metrics", [cost("1", "100"), cost("2", "110"), cost("3", "1600")]),
+		("growth", [[("metric", "ns"), ("class", class)]]),
+	]
+	frame = BenchPlots.scaling(page("quadratic"), "ns", Linear, [], "")
+	svg = ChartFrame.draw(frame, "", 600).svg
+	legend = |class| BenchPlots.scaling(page(class), "ns", Linear, [], "").keys.first().map_ok(|k| k.label)
+	svg.contains(">1024<") and svg.contains(">4096<") and !svg.contains(">1100<") and svg.split_on("class=\"grid\"").len() > ChartFrame.lay_axis(frame.y, 6).ticks.len() + 2
+		and frame.about.starts_with("Wall time goes from 100 ns at 1024 to 1.6 µs at 4096.")
+		and legend("quadratic") == Ok("Case medians, growth fitted as quadratic")
+		and legend("unsettled") == Ok("Case medians") and legend("") == Ok("Case medians")
 }
 
 ## The declared limit is not drawn a second time as a guide.
