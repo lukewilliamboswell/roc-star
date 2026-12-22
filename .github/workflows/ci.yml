@@ -101,6 +101,9 @@ jobs:
       - name: Cross-check the solver and generated clauses with Z3
         run: blueprint run z3
 
+      - name: Check the solver's proofs with a second, verified checker
+        run: blueprint run second-checker
+
       - name: Generate and audit the API reference
         env:
           ROC_DOCS_URL_ROOT: /roc-star/main
@@ -261,6 +264,11 @@ jobs:
         with:
           name: platform-bundle
           path: .test-cache/ci-bundle
+
+      # The Linux and Windows jobs run every solver test, this one included.
+      - name: Ask the solver random claims with a known answer
+        if: runner.os == 'macOS'
+        run: roc test tests/solve/KnownAnswers.roc
 
       - name: Run every target against the bundle
         run: blueprint run test-bundle -- .test-cache/ci-bundle/*.tar.zst
@@ -482,6 +490,8 @@ jobs:
           roc scripts/test_targets.roc --operation=verdicts
           # Every command that a recording offers, in Git Bash and PowerShell.
           roc scripts/test_commands.roc
+          # Models that test nothing must say so.
+          roc scripts/test_models.roc
           roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc
           $uDir = "out/ci/path with spaces/café_日本語"
           New-Item -ItemType Directory -Force $uDir | Out-Null

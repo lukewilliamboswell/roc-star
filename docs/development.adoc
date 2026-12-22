@@ -76,6 +76,7 @@ blueprint tasks          # list the declared tasks
 blueprint run check      # repository checks and Roc tests
 blueprint run lean       # type-check the foundational theorems
 blueprint run z3         # compare solver results and generated clauses
+blueprint run second-checker # check solver proofs with cake_lpr
 blueprint run graph      # compare temporal verdicts on small graphs
 blueprint shell          # enter the environment and run scripts/*.roc directly
 ----
@@ -156,6 +157,14 @@ reference test enumerates all 4,096 partial transition graphs with three
 states and two events. It compares three verdicts under fixed fairness
 rules. Keep separate tests for trace reconstruction and reductions.
 
+Run `blueprint run second-checker` after changing `LratCheck`, the clauses or
+the `rocsat` release. It gives the proofs of several claims, and damaged copies
+of them, to `LratCheck` and to https://github.com/tanyongkiam/cake_lpr[cake_lpr],
+a checker whose correctness is proved. The task builds cake_lpr from two files
+at the commit and digests stated in `tests/solve/validate/second_checker.roc`.
+To upgrade it, change all three and the entry in `sbom/composition.json`. The
+build works on x86-64 Linux; elsewhere pass `--checker FILE`.
+
 The `formal` environment extends `dev` with Lean, Python and Z3.
 Platform users need neither Lean nor Z3.
 
@@ -197,22 +206,25 @@ fetches and compiles the packages under `packages` in `platform/main.roc`. Give
 each release URL a reviewed component in `sbom/composition.json`, with that URL
 as its `download`, its SHA-256 and license, and a `dependsOn` relationship from
 `Subject` with scope `runtime`. The supply-chain check refuses a URL without
-one. `THIRD_PARTY_LICENSES.md` lists only what the bundle contains or links, and
-editing it changes the linker-input fingerprint.
+one. The bundle does not contain these packages, so they need no license notice.
 Update a dashboard package:: The packages `report/app/main.roc` names, and their
 own dependencies, are compiled into the module the host embeds. Give each one a
 reviewed component in `sbom/composition.json` in the same way, with a `contains`
 relationship from `Subject`. The supply-chain check refuses a package the header
 names without one, and `check-report` refuses any other in the tree `roc deps`
 prints. For roc-signals, change the version and digests in
-`scripts/src/ReportAssets.roc` too.
+`scripts/src/ReportAssets.roc` too. Set the version in `DASHBOARD_LICENSES.md`,
+and for a new package add a row with the copyright line of its own `LICENSE`.
+Leave `THIRD_PARTY_LICENSES.md` alone: it is a linker input and covers only the
+native libraries.
 Keep the SBOM composition current:: `sbom/composition.json` gives every input
 `Blueprint.roc` declares (each source, tool, fetched program on each system,
 script package and task) a disposition. A new task, tool or system needs an
 entry there too, or the release dry run's SBOM step refuses the composition.
 A change to what the
 native inputs contain, such as a new library or a new Zig release, changes its
-components.
+components, and `THIRD_PARTY_LICENSES.md` with them. The supply-chain check
+compares both license files with the components the bundle contains.
 Regenerate the host bindings:: See xref:development.adoc#host-bindings[Host bindings].
 
 == Repository scripting convention
@@ -609,7 +621,7 @@ compile-time checks under `tests/compiler-contracts/`, are declared in
 
 `ci.yml`:: Does the change work on the pinned compiler? The repository
 job runs `blueprint run check`, the Lean proofs, the Z3 and graph
-comparisons, and the API audit. Another job regenerates the
+comparisons, the second proof checker, and the API audit. Another job regenerates the
 host bindings and compares them with the committed file. One builder
 cross-compiles all three hosts around the locked inputs and assembles a
 single bundle. Linux and macOS runners download that bundle and run every
@@ -760,7 +772,7 @@ blueprint run bundle -- --output-dir dist
 ----
 
 `build_bundle.roc` verifies every generated input checksum, then includes the
-archives and license notices in
+archives and the notices that `scripts/src/Notices.roc` names in
 `roc bundle`. Test the resulting bundle from an external
 target with:
 

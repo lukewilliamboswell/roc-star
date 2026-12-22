@@ -72,6 +72,20 @@
       "origin": "reviewed"
     },
     {
+      "id": "mingw-w64",
+      "name": "MinGW-w64 runtime and Windows import libraries as bundled by Zig 0.17.1",
+      "version": "0.17.1",
+      "producer": "Organization: mingw-w64 project",
+      "license": "ZPL-2.1",
+      "license_url": "",
+      "identity": "pkg:generic/zig-mingw-w64@0.17.1?download_url=https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "download": "https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "sha256": "1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
       "id": "llvm-runtimes",
       "name": "LLVM libc++, libc++abi, libunwind and compiler-rt as bundled by Zig 0.17.1",
       "version": "0.17.1",
@@ -260,7 +274,14 @@
       "to": "musl",
       "relation": "contains",
       "scope": "",
-      "basis": "targets/x64musl/libc.a and crt1.o are Zig's bundled musl"
+      "basis": "targets/x64musl/libc.a and rcrt1.o are Zig's bundled musl"
+    },
+    {
+      "from": "Subject",
+      "to": "mingw-w64",
+      "relation": "contains",
+      "scope": "",
+      "basis": "targets/x64mingw/crt2.obj, libmingw32.lib and the import libraries of the Windows system DLLs are from Zig's bundled MinGW-w64. THIRD_PARTY_LICENSES.md has the terms of the files that are not under ZPL-2.1"
     },
     {
       "from": "Subject",
@@ -743,6 +764,11 @@
       "input": "task:z3",
       "component": "",
       "reason": "Compares arithmetic and solver results with Z3."
+    },
+    {
+      "input": "task:second-checker",
+      "component": "",
+      "reason": "Checks solver proofs in CI with cake_lpr v1.0.0 (https://github.com/tanyongkiam/cake_lpr, commit 033aad53d1733bd4b8ca41cf6f1b5fb5d84f8de2, BSD-3-Clause), whose two source files the task fetches by SHA-256 and builds. Nothing from it ships."
     },
     {
       "input": "task:graph",

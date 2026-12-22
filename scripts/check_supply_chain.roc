@@ -16,6 +16,7 @@ import src/AutomationIO
 import src/Files
 import src/LinkInputs
 import src/NativeDeps
+import src/Notices
 import src/Project
 import src/SbomPackages
 import src/Script
@@ -41,6 +42,7 @@ main! = |raw_args| {
 	validate_recipe_paths!(root)?
 	validate_script_headers!(root)?
 	validate_platform_packages!(root)?
+	validate_notices!(root)?
 	validate_unpinned_sources!(root)?
 	validate_targets!(root)?
 	Script.pass!("Supply-chain metadata is pinned and internally consistent.")
@@ -78,7 +80,6 @@ validate_script_headers! = |root| {
 ## sbom/composition.json, at exactly that URL, that the subject depends on.
 ## The dashboard's packages are compiled into the module the host embeds, so the
 ## subject contains those; `check-report` holds their own dependencies to it too.
-## THIRD_PARTY_LICENSES.md is a linker input, so no script rewrites it.
 validate_platform_packages! = |root| {
 	urls = Tooling.platform_packages(Path.read_utf8!(Path.join(root, "platform/main.roc"))?)?
 	composition = SbomPackages.load!(root)?
@@ -95,6 +96,26 @@ validate_platform_packages! = |root| {
 	# zero external dependencies.
 	for url in Tooling.header_urls(Path.read_utf8!(Path.join(root, "platform/checker.roc"))?) {
 		return Err(CheckerPackageMustHaveNoDependencies(url))
+	}
+	Ok({})
+}
+
+## The notices in the bundle must list what `sbom/composition.json` says it
+## contains, and every native library of every target.
+validate_notices! = |root| {
+	read! = |name| Path.read_utf8!(Path.join(root, name))
+	var $libraries = []
+	for target in Project.all_targets {
+		$libraries = $libraries.concat(Project.library_names(target.spec()))
+	}
+	Notices.check(
+		SbomPackages.load!(root)?,
+		$libraries,
+		{ native: read!(Notices.native)?, dashboard: read!(Notices.dashboard)?, sqlite: read!(Notices.sqlite)? },
+	)?
+	# A dashboard package changes often, and must not ask for a publication.
+	if read!(".github/workflows/link-inputs.yml")?.contains(Notices.dashboard) {
+		return Err(DashboardNoticesMustNotBeALinkerInput)
 	}
 	Ok({})
 }

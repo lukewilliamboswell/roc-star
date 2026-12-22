@@ -12,7 +12,7 @@ Signed := [].{
 	One : { x : Solve.Uint }
 
 	## Is the absolute value of every `I32` at least zero?
-	absolute_is_not_negative : {} -> Try([Proved, Refuted(One), Crashes(One)], Solve.Problem)
+	absolute_is_not_negative : {} -> Try(Solve.Verdict(One), Solve.Problem)
 	absolute_is_not_negative = |{}| Solve.prove(
 		Solve.map(Solve.u32, |x| { x: x }),
 		|v| absolute(v.x).gte_signed(0),
@@ -20,7 +20,7 @@ Signed := [].{
 
 	Pair : { a : Solve.Uint, b : Solve.Uint }
 
-	Answer : Try([Proved, Refuted(Pair), Crashes(Pair)], Solve.Problem)
+	Answer : Try(Solve.Verdict(Pair), Solve.Problem)
 
 	pairs : U8 -> Solve.Vars(Pair)
 	pairs = |width| { a: Solve.uint(width), b: Solve.uint(width) }.Solve
@@ -141,3 +141,30 @@ expect {
 		and Solve.prove(Solve.u8, |x| x.rem_signed(255).eq(0)) == Ok(Proved)
 		and Solve.prove(Solve.u8, |x| x.div_signed(255).eq(0).either(x.neq(0))) == Ok(Crashes(128))
 }
+
+## `shr_signed` is Roc's `shr_wrap` on signed integers: every `I8` with every
+## shift count, and the edges of the wider types.
+expect {
+	every_i8 = List.repeat({}, 256).map_with_index(|_, i| i.to_i8_wrap())
+	every_count = List.repeat({}, 256).map_with_index(|_, i| i.to_u8_wrap())
+	every_i8.all(
+		|x| every_count.all(
+			|count| Solve.Uint.from_i8(x).shr_signed(count).eval_signed() == Ok(x.shr_wrap(count).to_i64()),
+		),
+	)
+}
+
+expect {
+	counts : List(U8)
+	counts = [0, 1, 7, 15, 16, 31, 32, 63, 64, 255]
+	counts.all(
+		|n| [I16.lowest, -2, -1, 0, 1, I16.highest].all(|x| Solve.Uint.from_i16(x).shr_signed(n).eval_signed() == Ok(x.shr_wrap(n).to_i64()))
+			and [I32.lowest, -2, -1, 0, 1, I32.highest].all(|x| Solve.Uint.from_i32(x).shr_signed(n).eval_signed() == Ok(x.shr_wrap(n).to_i64()))
+			and [I64.lowest, -2, -1, 0, 1, I64.highest].all(|x| Solve.Uint.from_i64(x).shr_signed(n).eval_signed() == Ok(x.shr_wrap(n))),
+	)
+}
+
+## `shr_wrap` on a term fills with zeros, so it is the unsigned shift only.
+expect Solve.Uint.from_i8(-128).shr_wrap(1).eval_signed() == Ok(64)
+expect Solve.Uint.from_i8(-128).shr_signed(1).eval_signed() == Ok(-64)
+expect Solve.prove(Solve.uint(16), |x| x.shr_signed(3).eq(Solve.if_else(x.lt_signed(0), x.bitwise_not().shr_wrap(3).bitwise_not(), x.shr_wrap(3)))) == Ok(Proved)

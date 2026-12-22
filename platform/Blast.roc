@@ -156,6 +156,7 @@ Blast := [].{
 			match direction {
 				Left => Ok((net1, Word(Circuit.shift_left(xs, by)), defined))
 				Right => Ok((net1, Word(Circuit.shift_right(xs, by)), defined))
+				RightSigned => Ok((net1, Word(Circuit.shift_right_signed(xs, by)), defined))
 			}
 		}
 		Resize(mode, a, to) => {

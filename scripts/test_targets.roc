@@ -81,7 +81,10 @@ main! = |raw_args| {
 				fixture = Path.join(suite_root, "tests/targets/fixtures/suiteVerification.roc")
 				binary = Path.join(work, "suite")
 				run_quiet!(settings.verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
-				return measure_twice_step!(binary, work)
+				measure_twice_step!(binary, work)?
+				slow = Path.join(work, "findings")
+				run_quiet!(settings.verbose, roc, ["build", "--debug", Path.to_os_str(Path.join(suite_root, "tests/targets/fixtures/findings/main.roc")), OsStr.from_str("--output=${Path.display(slow)}")], 0)?
+				return killed_suite_step!(slow, work)
 			}
 			if cli_options.operation == Verdicts {
 				return verdict_step!(settings.verbose, roc, suite_root, work)
@@ -103,7 +106,9 @@ main! = |raw_args| {
 					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
 					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
 					verdict_step!(settings.verbose, roc, fixture_root, work)?
+					killed_suite_step!(Path.join(work, "suite-report/findings"), work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
+					solve_verdicts_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/solveVerdicts.roc")?, work)?
 				}
 			}
 			Ok({})
@@ -550,6 +555,81 @@ suite_report_step! = |verbose, roc, fixture, findings_fixture, work| {
 	Script.pass!("Suite reporting passed against both fixture builds and the suite of findings.")
 }
 
+## What a suite prints for proofs, in pairs: one that must pass beside one that
+## must not. A line is matched up to the colon, so counts may change. The
+## recording is read back, because it must say the same.
+solve_verdicts_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "solve-verdicts")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "verdicts")
+	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	suite! = |name, options, wanted, recorded| {
+		database = Path.join(directory, name)
+		args = ["suite", "--timeout=60", OsStr.from_str("--db=${Path.display(database)}")].concat(options)
+		output = Script.command(Path.to_os_str(binary)).output!(args, directory)?
+		printed = Str.from_utf8_lossy(output.stdout_bytes.concat(output.stderr_bytes))
+		missing = wanted.keep_if(|line| !printed.contains(line))
+		if output.status != Exited(1) or !missing.is_empty() {
+			return Err(StepFailed("suite of proofs did not print ${Str.inspect(missing)}\n${tail(output)}"))
+		}
+		report = Script.command(Path.to_os_str(binary)).output!(["report", Path.to_os_str(database), "--format=json"], directory)?
+		text = Str.from_utf8_lossy(report.stdout_bytes)
+		unrecorded = recorded.keep_if(|part| !text.contains(part))
+		if unrecorded.is_empty() {
+			Ok({})
+		} else {
+			Err(StepFailed("the recording of proofs does not hold ${Str.inspect(unrecorded)}"))
+		}
+	}
+	proofs = [
+		"[verified] solve premise holds for some:",
+		"[finding] solve premise never holds:",
+		"[verified] solve premise holds, written with not:",
+		"[finding] solve premise never holds, written with not:",
+		"[inconclusive] solve side of an or is always true:",
+		"was not broken, but its assumptions could not all be checked",
+		"[verified] solve compared with itself:",
+		"[verified] solve skips an addition that overflows:",
+		"[verified] solve every factor of 12:",
+	]
+	# What a failed proof says about the compiled function.
+	replayed = [
+		"[finding] solve function-wrong-proof:",
+		"The compiled function returns the same value on this input, 102, so it breaks the claim too",
+		"[finding] solve function-crashes-proof:",
+		"The compiled function crashes on this input too: Integer addition overflowed",
+		"[finding] solve copy-wrong-proof:",
+		"The symbolic copy in `copy-wrong-proof` disagrees with the compiled function",
+		"[finding] solve copy-crashes-proof:",
+		"The symbolic copy in `copy-crashes-proof` disagrees with the compiled function",
+		"[verified] solve both-right-proof:",
+	]
+	notes = ["\"solve_values_tried\"", "\"solve_copy_differs\"", "\"solve_compiled_fails\"", "\"Vacuous\"", "\"Incomplete\"", "solve_claim_folds_to_true", "solve_skipped_crash", "solve_vacuity_unsupported"]
+	suite!("plain.sqlite", ["--only=solve"], proofs.concat(replayed), notes)?
+	suite!("certified.sqlite", ["--only=solve", "--certify"], proofs.concat(replayed), notes)?
+	# A proof covers what the term evaluates. The compiled function also
+	# crashes on what the term skips, so these must be found every time.
+	suite!(
+		"compiled.sqlite",
+		["--only=fuzz"],
+		[
+			"[verified/caveat] fuzz function-wrong-check:",
+			"[finding] fuzz function-crashes-check:",
+			"[finding] fuzz copy-wrong-check:",
+			"[finding] fuzz copy-crashes-check:",
+			"[verified/caveat] fuzz both-right-check:",
+			"[finding] fuzz gap-check:",
+			"Integer subtraction overflowed",
+			"[verified/caveat] fuzz gap-fixed-check:",
+			"[finding] fuzz sum-bound-first-check:",
+			"Integer addition overflowed",
+			"[verified/caveat] fuzz sum-when-needed-check:",
+		],
+		["Integer subtraction overflowed", "Integer addition overflowed"],
+	)?
+	Script.pass!("A suite of proofs ended as each claim deserves.")
+}
+
 ## One `suite --serve` process measures a workload twice. Each run completes,
 ## and the suite is readable at every moment in between.
 measure_twice_step! = |binary, work| {
@@ -596,6 +676,47 @@ settled! = |server| {
 		Sleep.millis!(50)?
 	}
 	Err(StepFailed("the server was still measuring after a minute"))
+}
+
+## A suite that ends before its checks do takes its server with it, and its
+## report lists what was not checked. `binary` needs a suite of many seconds.
+killed_suite_step! = |binary, work| {
+	directory = Path.join(work, "suite-killed")
+	Path.create_all!(directory)?
+	ended_early! = |name, end!, verdict| {
+		# With port 0 the printed address has the port that the system chose.
+		server = SuiteServer.start!(Path.to_os_str(binary), ["suite", OsStr.from_str("--db=${name}.sqlite"), "--serve", "--no-open", "--port=0"], directory)?
+		reached = server.get!("/api/suite")
+		end!(server)?
+		if (reached.map_ok(|reply| reply.status) ?? 0) != 200 {
+			return Err(StepFailed("the server is not at the address it printed: ${Str.inspect(reached)}"))
+		}
+		var $turns = 0.U64
+		while server.get!("/api/suite").is_ok() {
+			if $turns == 100 {
+				return Err(StepFailed("the server of a suite that was ${name} still answers"))
+			}
+			$turns = $turns + 1
+			Sleep.millis!(100)?
+		}
+		output = Script.command(Path.to_os_str(binary)).output!(["report", OsStr.from_str("${name}.sqlite")], directory)?
+		report = Str.from_utf8_lossy(output.stdout_bytes)
+		for expected in [verdict, "\n## Not run\n", " target(s) were not checked"] {
+			if !report.contains(expected) {
+				return Err(StepFailed("the report of a suite that was ${name} does not say `${expected}`\n${report}"))
+			}
+		}
+		if report.contains("(exit 0)") {
+			return Err(StepFailed("a suite that was ${name} passed\n${report}"))
+		}
+		Ok({})
+	}
+	ended_early!("killed", |server| server.kill!(), "\n- the suite ended without finishing: ")?
+	# Nothing here can press Ctrl-C in a console of Windows.
+	if Project.host_target!()? != Project.Target.X64Mingw {
+		ended_early!("interrupted", |server| server.stop!(), "\nverdict: interrupted (exit 130): ")?
+	}
+	Script.pass!("A suite that ended early left no server and passed nothing it did not check.")
 }
 
 ## Verify that a standalone Bench target exits 0 without arguments, and that a
@@ -1299,7 +1420,61 @@ engine_merge! = |built, directory| {
 	if broken.status == Exited(0) {
 		return Err(StepFailed("a merge whose worker failed looked successful\n${tail(broken)}"))
 	}
+	if (Project.host_target!()? == X64Mingw) Ok({}) else engine_interrupt!(executable, folder)
+}
+
+## Ctrl-C reaches the engine and its worker at once. The engine must stop and
+## report a failure. It must not take the worker's end for a crash of the input:
+## a merge would leave that input out, and `-cleanse_crash` would write a result
+## that nothing checked.
+engine_interrupt! = |executable, folder| {
+	for name in ["first", "second"] {
+		Path.create_all!(Path.join(folder, name))?
+	}
+	Path.write_bytes!(Path.join(folder, "first/old"), "xx".to_utf8())?
+	Path.write_bytes!(Path.join(folder, "second/new"), "ROCx".to_utf8())?
+	Path.write_bytes!(Path.join(folder, "second/slow"), List.repeat('s', 6000))?
+	merged = interrupted!(executable, folder, ["raw", "first", "second", "-merge=1", "-merge_control_file=merged"], "merged", "STARTED 2 ")?
+	kept = Path.list!(Path.join(folder, "first"))?
+	if merged.status == Exited(0) or kept.len() != 1 {
+		return Err(StepFailed("an interrupted merge looked successful or changed its first folder\n${tail(merged)}"))
+	}
+	if Path.read_utf8!(Path.join(folder, "merged"))?.contains("STARTED 2 ") {
+		return Err(StepFailed("an interrupted merge recorded the input it was reading as one that crashes"))
+	}
+	# Every byte after the first four can be replaced, two workers at most for
+	# each, so the signal arrives long before the end.
+	Path.write_bytes!(Path.join(folder, "crashing"), "ROC!".to_utf8().concat(List.repeat('x', 4000)))?
+	cleansed = interrupted!(executable, folder, ["raw", "-cleanse_crash=1", "-exact_artifact_path=cleansed", "crashing"], "cleansed", "ROC! ")?
+	if cleansed.status == Exited(0) or Path.exists!(Path.join(folder, "cleansed"))? {
+		return Err(StepFailed("an interrupted -cleanse_crash looked successful or left a result\n${tail(cleansed)}"))
+	}
 	Ok({})
+}
+
+## Start the engine, and once `watched` contains `text` interrupt the process
+## group that holds it and its workers, as a terminal does.
+interrupted! = |executable, folder, args, watched, text| {
+	child = executable.cmd(args.map(OsStr.from_str)).cwd(folder).stdout(Capture).stderr(Capture).manage_tree(Bool.True).spawn!().map_err(|err| StepFailed("the engine did not start: ${Str.inspect(err)}"))?
+	path = Path.join(folder, watched)
+	started = Monotonic.now!()
+	var $reached = Bool.False
+	while !$reached {
+		$reached = Path.exists!(path)? and Str.from_utf8_lossy(Path.read_bytes!(path)?).contains(text)
+		if !$reached {
+			match child.poll!().map_err(|err| StepFailed("the engine was lost: ${Str.inspect(err)}"))? {
+				Finished(output) => return Err(StepFailed("the engine ended before it could be interrupted\n${tail(output)}"))
+				Running => {}
+			}
+			if started.elapsed!().is_gt(Duration.seconds(120)) {
+				child.kill!().map_err(|err| StepFailed("the engine could not be stopped: ${Str.inspect(err)}"))?
+				return Err(StepFailed("`${watched}` did not come to hold `${text}`"))
+			}
+			Sleep.millis!(20)?
+		}
+	}
+	Cmd.call!("kill", ["-INT", "--", OsStr.from_str("-${child.pid().to_str()}")])?
+	child.wait!().map_err(|err| StepFailed("the interrupted engine did not end: ${Str.inspect(err)}"))
 }
 
 ## Coverage feedback finds the planted bug from an empty corpus within a fixed

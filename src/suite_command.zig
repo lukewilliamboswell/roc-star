@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const counters = @import("perf/counters.zig");
 const environment = @import("suite_environment.zig");
 const quality = @import("quality_runner.zig");
+const advice = @import("suite_advice.zig");
 const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const recorded_commands = @import("recorded_commands.zig");
@@ -138,7 +139,40 @@ fn installInterrupt() void {
     _ = std.c.sigemptyset(&action.mask);
     _ = std.c.sigaction(.INT, &action, null);
     _ = std.c.sigaction(.TERM, &action, null);
+    serve.onHangup(&action);
 }
+
+/// On Windows a process in this job ends when the handle is closed, which the
+/// system does for a suite that is killed. The browser that a report server
+/// opens is not part of the job.
+const ServerJob = struct {
+    const Limits = extern struct {
+        process_time: i64 = 0,
+        job_time: i64 = 0,
+        flags: u32,
+        minimum_working_set: usize = 0,
+        maximum_working_set: usize = 0,
+        active_processes: u32 = 0,
+        affinity: usize = 0,
+        priority: u32 = 0,
+        scheduling: u32 = 0,
+        io: [6]u64 = @splat(0),
+        memory: [4]usize = @splat(0),
+    };
+    extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn SetInformationJobObject(*anyopaque, c_int, *const Limits, u32) callconv(.winapi) c_int;
+    extern "kernel32" fn AssignProcessToJobObject(*anyopaque, *anyopaque) callconv(.winapi) c_int;
+
+    fn hold(process: *anyopaque) ?*anyopaque {
+        const job = CreateJobObjectW(null, null) orelse return null;
+        // KILL_ON_JOB_CLOSE and SILENT_BREAKAWAY_OK.
+        const limits: Limits = .{ .flags = 0x2000 | 0x1000 };
+        const extended_limits = 9;
+        if (SetInformationJobObject(job, extended_limits, &limits, @sizeOf(Limits)) != 0 and AssignProcessToJobObject(job, process) != 0) return job;
+        _ = native.CloseHandle(job);
+        return null;
+    }
+};
 
 fn elapsed(started: u64) u64 {
     return (profile.nowNs() - started) / std.time.ns_per_ms;
@@ -233,7 +267,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\Run targets in series and save evidence to a new SQLite database.
             \\--time sets the fuzz campaign duration (default 60 seconds).
             \\--timeout sets the total deadline per target.
-            \\--certify requests DRUP proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
+            \\--certify requests LRAT proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
             \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
             \\--shrink-findings requests a short minimization of captured fuzz failures.
@@ -261,22 +295,14 @@ fn writeAllFd(fd: c_int, bytes: []const u8) void {
     }
 }
 
-/// What to do about an error that the command line can cause.
-fn advice(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.DatabaseExists => "the recording already exists, and a suite never overwrites one. Name another file with --db=FILE, or delete it first",
-        error.DatabaseOpen => "the file cannot be opened. Check that it exists, that it is a recording, and that its folder can be written to",
-        error.NoMatchingTargets => "no target matches. Check the names given to --target and --only; `list` prints the targets",
-        else => null,
-    };
-}
-
 fn failCmd(cmd: []const u8, exe: []const u8, err: anyerror) noreturn {
     const name = @errorName(err);
+    const known = advice.find(cmd, err);
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const command = if (known) |one| if (one.arguments.len > 0) commands.line(a, std.mem.concat(a, []const u8, &.{ &.{exe}, one.arguments }) catch &.{exe}) else null else null;
     if (agent.enabled) {
-        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
         var doc = agent.Doc.init(a);
         doc.p("# roc-star {s}: error\n", .{cmd});
         doc.p("verdict: error (exit 2): {s}\n", .{name});
@@ -285,8 +311,9 @@ fn failCmd(cmd: []const u8, exe: []const u8, err: anyerror) noreturn {
         doc.section("Findings");
         doc.p("### 1. [artifact_or_environment_drift] {s}: {s}\n", .{ cmd, name });
         doc.p("- diagnosis: command failed before producing a complete report (`{s}`)\n", .{name});
-        if (advice(err)) |text| doc.p("- advice: {s}\n", .{text});
+        if (known) |one| doc.p("- advice: {s}\n", .{one.text});
         doc.section("Next commands");
+        if (command) |line| doc.command(known.?.label, line);
         doc.command("inspect CLI usage", commands.line(a, &.{ exe, cmd, "--help" }));
         doc.emit();
         std.c._exit(2);
@@ -294,11 +321,18 @@ fn failCmd(cmd: []const u8, exe: []const u8, err: anyerror) noreturn {
     const prefix = if (std.mem.eql(u8, cmd, "report")) "roc-star report: " else if (std.mem.eql(u8, cmd, "serve")) "roc-star serve: " else "roc-star suite: ";
     writeAllFd(2, prefix);
     writeAllFd(2, name);
-    if (advice(err)) |text| {
+    if (known) |one| {
         writeAllFd(2, ": ");
-        writeAllFd(2, text);
+        writeAllFd(2, one.text);
     }
     writeAllFd(2, "\n");
+    if (command) |line| {
+        writeAllFd(2, "  ");
+        writeAllFd(2, known.?.label);
+        writeAllFd(2, ": ");
+        writeAllFd(2, line);
+        writeAllFd(2, "\n");
+    }
     std.c._exit(2);
 }
 
@@ -345,8 +379,17 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     defer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
 
     var database = try db.Database.create(path);
+    // Given up after the database is closed.
+    var writer_lock = db.WriterLock.take(path);
+    defer if (writer_lock) |lock| lock.release();
     var db_open = true;
     defer if (db_open) database.close();
+    // A suite that stops on an error does not leave a recording that says it
+    // is still running.
+    errdefer if (db_open) {
+        database.run("UPDATE run_meta SET status='error',finished_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1", .{}) catch {};
+        finishDatabase(database) catch {};
+    };
     var command: std.ArrayList(u8) = .empty;
     for (0..argc) |i| {
         if (i != 0) try command.append(a, ' ');
@@ -360,12 +403,13 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         \\command=?1, executable=?2, os=?3, arch=?4, abi=?5, instrumented=?6, page_size=?7,
         \\headline_metric=?8, counter_backend=?9, counter_scope=?10, counter_verified=?11,
         \\counter_overhead_insns=?12, clock_source=?13, clock_tick_ns=?14, realloc_always_copies=1,
-        \\lowering_policy=?15
+        \\lowering_policy=?15,writer_lock=?16
         \\WHERE id=1
     , .{
-        command.items,                              exe,                                                        @tagName(builtin.os.tag),                                                                                                                    @tagName(builtin.cpu.arch),                                                               @tagName(builtin.abi),
-        @as(i64, @intFromBool(host.instrumented)),  if (pageSize()) |page| @as(?i64, @intCast(page)) else null, if (counters.available) "instructions" else "ns",                                                                                            if (linux_counter) "perf_event_open" else if (mac_counter) "proc_pid_rusage" else "none", if (linux_counter) "thread_user_only" else if (mac_counter) "process_user_kernel" else "none",
-        @as(i64, @intFromBool(counters.available)), @as(i64, @intCast(counters.overhead.instructions)),         if (native.windows) "QueryPerformanceCounter" else if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),                                                                    if (std.c.getenv("ROC_STAR_POLICY")) |policy| std.mem.span(policy) else "lss-speed",
+        command.items,                                   exe,                                                        @tagName(builtin.os.tag),                                                                                                                    @tagName(builtin.cpu.arch),                                                               @tagName(builtin.abi),
+        @as(i64, @intFromBool(host.instrumented)),       if (pageSize()) |page| @as(?i64, @intCast(page)) else null, if (counters.available) "instructions" else "ns",                                                                                            if (linux_counter) "perf_event_open" else if (mac_counter) "proc_pid_rusage" else "none", if (linux_counter) "thread_user_only" else if (mac_counter) "process_user_kernel" else "none",
+        @as(i64, @intFromBool(counters.available)),      @as(i64, @intCast(counters.overhead.instructions)),         if (native.windows) "QueryPerformanceCounter" else if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),                                                                    if (std.c.getenv("ROC_STAR_POLICY")) |policy| std.mem.span(policy) else "lss-speed",
+        if (writer_lock != null) @as(?i64, 1) else null,
     });
     try environment.save(a, io, database);
     if (!counters.available) {
@@ -390,14 +434,20 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     recording.suite = recording.begin(.host, "suite", null, .{ .members = members.items.len, .timeout_ms = options.timeout, .fuzz_seconds = std.fmt.parseInt(u32, options.seconds, 10) catch null, .instrumented = host.instrumented });
 
     installInterrupt();
+    try quality.supervision.beginSupervising();
     var server: ?std.process.Child = null;
     defer if (server) |*child| child.kill(io);
+    var server_job: ?*anyopaque = null;
+    defer if (native.windows) if (server_job) |job| {
+        _ = native.CloseHandle(job);
+    };
     if (options.serve_options) |server_options| {
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(a, &.{ exe, "__suite_live", path });
         if (server_options.port) |port| try args.append(a, try std.fmt.allocPrint(a, "--port={d}", .{port}));
         if (!server_options.open_browser) try args.append(a, "--no-open");
         server = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .pgid = if (native.windows) null else 0 });
+        if (native.windows) server_job = ServerJob.hold(server.?.id.?) orelse return error.CannotSuperviseChild;
     }
 
     if (options.certify) {
@@ -437,6 +487,9 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         profile.print("Suite report: {s}\n", .{path});
         if (exit != 0 and exit != 130) writeAllFd(2, try renderNext(a, ro, path, exe));
     }
+    // From here on the report server may add measurements.
+    if (writer_lock) |lock| lock.release();
+    writer_lock = null;
     if (server) |*child| {
         while (!wasInterrupted()) {
             if (native.windows) {
@@ -490,7 +543,71 @@ fn verdictExit(verdict: u8) ?u8 {
     };
 }
 
-const Result = struct { status: Status, summary: ?[]const u8 = null, reason: Reason = .mutants, failure: ?[]const u8 = null };
+/// What ended a member from outside, before it was judged. Such an end says
+/// nothing about the user's program. `targets.stopped_by` keeps it.
+const StopCause = enum { interrupted, deadline, signal, host };
+
+const Result = struct {
+    status: Status,
+    summary: ?[]const u8 = null,
+    reason: Reason = .mutants,
+    failure: ?[]const u8 = null,
+    stopped_by: ?StopCause = null,
+
+    fn cause(self: Result) ?StopCause {
+        return self.stopped_by orelse switch (self.reason) {
+            .interrupted => .interrupted,
+            .deadline => .deadline,
+            .record_error, .host_error => .host,
+            else => null,
+        };
+    }
+};
+
+const interrupted_text = "Interrupted during execution";
+const windows_interrupt = 0xC000013A; // STATUS_CONTROL_C_EXIT
+
+/// Whether Ctrl-C ended a worker whose raw exit status is `bits`. On Windows
+/// the console sends it to the workers too, and they may end before the suite
+/// has heard of it, or say that they failed. Elsewhere they do not get it.
+fn endedByInterrupt(windows: bool, bits: u32, asked: bool) bool {
+    return windows and (bits == windows_interrupt or (asked and bits != 0));
+}
+
+/// Whether a signal comes from outside: no program fault raises these.
+fn outsideSignal(signal: std.c.SIG) bool {
+    return switch (signal) {
+        .KILL, .TERM, .INT, .HUP, .QUIT => true,
+        else => false,
+    };
+}
+
+/// Why a mutant member was not judged: some of its mutants were not tried.
+fn mutantStop(rows: []const MutantRow, errored: u64) ?StopCause {
+    if (errored > 0 and wasInterrupted()) return .interrupted;
+    return if (untried(rows) > 0) .deadline else null;
+}
+
+/// `errored` counts the mutants without an outcome, tried or not.
+fn missing(a: Allocator, rows: []const MutantRow, errored: u64) ![]const u8 {
+    const skipped = untried(rows);
+    if (skipped == 0) return std.fmt.allocPrint(a, "{d} errored", .{errored});
+    if (skipped == errored) return std.fmt.allocPrint(a, "{d} not run", .{skipped});
+    return std.fmt.allocPrint(a, "{d} errored, {d} not run", .{ errored - skipped, skipped });
+}
+
+fn untried(rows: []const MutantRow) u64 {
+    var count: u64 = 0;
+    for (rows) |row| count += @intFromBool(std.mem.eql(u8, row.phase orelse "", "skipped"));
+    return count;
+}
+
+/// The cause that a failed baseline worker gives its member.
+fn baselineStop(stats: StreamStats) ?StopCause {
+    if (stats.record_error != null) return .host;
+    if (stats.timed_out) return .deadline;
+    return if (stats.stopped != null) .interrupted else null;
+}
 
 fn recordedText(a: Allocator, database: db.Database, sql: [:0]const u8) !?[]const u8 {
     const stmt = try database.prepare(sql);
@@ -512,6 +629,14 @@ fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const 
     return reasons.target(a, database, target_id);
 }
 
+/// Where a model can stop for good although no rule says whether it may.
+fn unjudgedStop(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
+    const stmt = try database.prepare("SELECT message FROM notes WHERE target_id=?1 AND code='resting_state' LIMIT 1");
+    defer stmt.finalize();
+    try stmt.bindInt(1, target_id);
+    return if (try stmt.step() == .row and stmt.column(0) == .text) try a.dupe(u8, stmt.column(0).text) else null;
+}
+
 /// Run one member and commit its grade. The `member` record opens when the
 /// target is marked running and closes in the transaction that stores its
 /// status, so a reader never sees a grade without the reason for it.
@@ -528,8 +653,8 @@ fn superviseMember(a: Allocator, exe: []const u8, scratch: []const u8, member: M
     try database.exec("BEGIN");
     errdefer database.exec("ROLLBACK") catch {};
     try database.run(
-        "UPDATE targets SET status=?1,duration_ms=?2,summary_line=coalesce(?3,summary_line,?1),trust_level=coalesce(trust_level,?4) WHERE target_id=?5",
-        .{ @tagName(result.status), elapsed(target_start), result.summary, if (result.status == .@"error") "degraded" else if (result.status == .passed_bounded) "caveat" else "full", member.id },
+        "UPDATE targets SET status=?1,duration_ms=?2,summary_line=coalesce(?3,summary_line,?1),trust_level=coalesce(trust_level,?4),stopped_by=?6 WHERE target_id=?5",
+        .{ @tagName(result.status), elapsed(target_start), result.summary, if (result.status == .@"error") "degraded" else if (result.status == .passed_bounded) "caveat" else "full", member.id, if (result.cause()) |cause| @as(?[]const u8, @tagName(cause)) else null },
     );
     if (try reasons.target(a, database.*, member.id)) |why| try database.run("UPDATE targets SET failure_reason=?1 WHERE target_id=?2", .{ why, member.id });
     recording.end(.host, "member", span, .{ .status = @tagName(result.status), .reason = @tagName(result.reason), .@"error" = result.failure });
@@ -706,7 +831,7 @@ fn streamWorker(
         }
         if (child.id != null and stopped == null) {
             if (wasInterrupted()) {
-                stopped = "Interrupted during execution";
+                stopped = interrupted_text;
             } else if (deadline_ms) |timeout| {
                 if (elapsed(started) >= timeout) {
                     timed_out = true;
@@ -785,6 +910,7 @@ fn streamWorker(
         if (record_error != null) break;
     }
     const bits: u32 = @bitCast(status_bits);
+    if (reaped and stopped == null and endedByInterrupt(native.windows, bits, wasInterrupted())) stopped = interrupted_text;
     const diagnostic = if (stopped == null and exited(bits) and exitStatus(bits) == 0) null else workerDiagnostic(a, io, log_path, log_fd);
     _ = recording.point(.host, "stream.end", worker, .{ .truncated = pending.items.len != 0, .pending_bytes = pending.items.len, .frames = frames, .unread_bytes = unread });
     return .{
@@ -1159,6 +1285,8 @@ fn modelOutcome(stats: StreamStats, cap: *const MutantCapture) MutationOutcome {
         if (exhausted) return .Killed;
         if (bounded or conditional) return .BoundedMiss;
     }
+    // Nothing happened that the rules could test: neither killed nor survived.
+    if (cap.verdict == 1 and (std.mem.eql(u8, verdict, "Vacuous") or (std.mem.eql(u8, verdict, "Holds") and bounded))) return .Inconclusive;
     if (std.mem.eql(u8, verdict, "Holds")) {
         if (exhausted and cap.verdict == 0) return .Survived;
         if ((bounded and cap.verdict == 4) or (conditional and cap.verdict == 1)) return .Inconclusive;
@@ -1262,7 +1390,7 @@ fn runModelMutants(
     const base_stats = try spawnStreamWorker(a, io, &base_argv, base_log, started, options.timeout, true, &base_cap, MutantCapture.onFrame);
     const base_result = modelOutcome(base_stats, &base_cap);
     const base_ok = base_result == .Survived;
-    const base_status_str = if (base_ok) "Holds" else if (base_result == .Inconclusive or base_result == .BoundedMiss) base_cap.model_extent.? else base_stats.stopped orelse base_stats.diagnostic orelse base_cap.model_verdict orelse @tagName(base_result);
+    const base_status_str = if (base_ok) "Holds" else if (base_cap.model_verdict != null and std.mem.eql(u8, base_cap.model_verdict.?, "Vacuous")) "Vacuous" else if (base_result == .Inconclusive or base_result == .BoundedMiss) base_cap.model_extent.? else base_stats.stopped orelse base_stats.diagnostic orelse base_cap.model_verdict orelse @tagName(base_result);
 
     if (!base_ok) {
         const sum_json = try std.json.Stringify.valueAlloc(a, .{
@@ -1280,7 +1408,7 @@ fn runModelMutants(
             .paired_target_name = paired_name,
         }, .{});
         try state.record(database, member.id, .mutant_summary, sum_json);
-        return .{ .status = if (base_result == .Inconclusive or base_result == .BoundedMiss) .inconclusive else .@"error", .summary = try std.fmt.allocPrint(a, "Baseline failed or incomplete ({s}), skipped {d} mutants", .{ base_status_str, mutant_count }) };
+        return .{ .status = if (base_result == .Inconclusive or base_result == .BoundedMiss) .inconclusive else .@"error", .summary = try std.fmt.allocPrint(a, "Baseline failed or incomplete ({s}), skipped {d} mutants", .{ base_status_str, mutant_count }), .stopped_by = baselineStop(base_stats) };
     }
 
     var rows: std.ArrayList(MutantRow) = .empty;
@@ -1355,7 +1483,7 @@ fn runModelMutants(
                 if (first_survivor == null) first_survivor = mname;
             },
             .Inconclusive => {
-                row.error_message = cap.model_extent;
+                row.error_message = if (std.mem.eql(u8, cap.model_verdict.?, "Vacuous")) cap.model_verdict else cap.model_extent;
                 inconclusive += 1;
             },
             .InvalidReduction, .TimedOut, .Error => {
@@ -1385,7 +1513,7 @@ fn runModelMutants(
         try state.record(database, member.id, .mutant_result, res_json);
     }
 
-    const score: ?f64 = if (mutant_count == 0) null else @as(f64, @floatFromInt(killed)) * 100.0 / @as(f64, @floatFromInt(mutant_count));
+    const score: ?f64 = if (mutant_count == 0 or untried(rows.items) > 0) null else @as(f64, @floatFromInt(killed)) * 100.0 / @as(f64, @floatFromInt(mutant_count));
     const sum_json = try std.json.Stringify.valueAlloc(a, .{
         .mode = "model_mutants",
         .baseline_ok = true,
@@ -1408,7 +1536,7 @@ fn runModelMutants(
         return .{ .status = .inconclusive, .summary = msg };
     }
     if (errored > 0) {
-        return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} errored)", .{ killed, mutant_count, errored }) };
+        return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({s})", .{ killed, mutant_count, try missing(a, rows.items, errored) }), .stopped_by = mutantStop(rows.items, errored) };
     }
     if (survived > 0) {
         return .{ .status = .finding, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} survived, first {s})", .{ killed, mutant_count, survived, first_survivor.? }) };
@@ -1474,7 +1602,7 @@ fn runFuzzMutants(
             .paired_target_name = paired_name,
         }, .{});
         try state.record(database, member.id, .mutant_summary, sum_json);
-        return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "Baseline failed ({s}); aborted {d} mutants", .{ base_status_str, mutant_count }) };
+        return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "Baseline failed ({s}); aborted {d} mutants", .{ base_status_str, mutant_count }), .stopped_by = baselineStop(base_stats) };
     }
 
     const seeds = try collectMutantSeeds(a, io, scratch, base_dir, paired_name);
@@ -1686,7 +1814,7 @@ fn runFuzzMutants(
         try state.record(database, member.id, .mutant_result, res_json);
     }
 
-    const score: ?f64 = if (mutant_count == 0) null else @as(f64, @floatFromInt(killed)) * 100.0 / @as(f64, @floatFromInt(mutant_count));
+    const score: ?f64 = if (mutant_count == 0 or untried(rows.items) > 0) null else @as(f64, @floatFromInt(killed)) * 100.0 / @as(f64, @floatFromInt(mutant_count));
     const sum_json = try std.json.Stringify.valueAlloc(a, .{
         .mode = "fuzz_mutants",
         .baseline_ok = true,
@@ -1717,7 +1845,7 @@ fn runFuzzMutants(
         return .{ .status = .inconclusive, .summary = msg };
     }
     if (errored > 0) {
-        return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} errored)", .{ killed, mutant_count, errored }) };
+        return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({s})", .{ killed, mutant_count, try missing(a, rows.items, errored) }), .stopped_by = mutantStop(rows.items, errored) };
     }
     if (survived > 0) {
         return .{ .status = .finding, .summary = try std.fmt.allocPrint(a, "{d}/{d} mutants killed ({d} survived, first {s})", .{ killed, mutant_count, survived, first_survivor.? }) };
@@ -1812,7 +1940,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
         }
     }
     if (signaled(bits)) {
-        return .{ .status = .@"error", .summary = stats.diagnostic orelse if (native.windows) try std.fmt.allocPrint(a, "Worker terminated with Windows exception 0x{X:0>8}", .{bits}) else try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}), .reason = .signaled };
+        return .{ .status = .@"error", .summary = stats.diagnostic orelse if (native.windows) try std.fmt.allocPrint(a, "Worker terminated with Windows exception 0x{X:0>8}", .{bits}) else try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}), .reason = .signaled, .stopped_by = if (!native.windows and outsideSignal(std.c.W.TERMSIG(bits))) .signal else null };
     }
     if (stats.truncated_frame) return .{ .status = .@"error", .summary = "Worker ended during a telemetry frame", .reason = .truncated_frame };
     if (!exited(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status", .reason = .no_exit_status };
@@ -1907,6 +2035,7 @@ fn probeRun(argc: usize, argv: [*][*:0]u8) !u8 {
     const id = try std.fmt.parseInt(i64, std.mem.span(argv[3]), 10);
     const seq = try std.fmt.parseInt(i64, std.mem.span(argv[4]), 10);
     if (id < 1 or seq < 1) return error.InvalidProbeRequest;
+    try quality.supervision.beginSupervising();
     var database = try db.Database.openProbeWriter(path);
     defer database.close();
     // No statement survives across measurement or final checkpoint.
@@ -2006,6 +2135,7 @@ pub fn serveSaved(argc: usize, argv: [*][*:0]u8, live: bool) noreturn {
         } else failCmd("serve", exe_hint, error.UnknownServeOption);
     }
     if (live) {
+        quality.supervision.beginSupervising() catch |err| failCmd("serve", exe_hint, err);
         const exe = std.process.executablePathAlloc(profile.io(), std.heap.c_allocator) catch failCmd("serve", exe_hint, error.CannotLocateSuiteExecutable);
         serve.runLiveSuite(std.mem.span(argv[2]), exe, options);
     }
@@ -2098,6 +2228,7 @@ const SchemaCaps = struct {
     model_has_por_mode: bool = false,
     model_has_por_disabled_reason: bool = false,
     model_has_dedup_mode: bool = false,
+    targets_have_stopped_by: bool = false,
     solve_has_certified: bool = false,
     solve_has_certify_requested: bool = false,
     solve_has_proof_steps: bool = false,
@@ -2111,7 +2242,7 @@ const SchemaCaps = struct {
 };
 
 fn detectSchema(database: db.Database) !SchemaCaps {
-    var caps: SchemaCaps = .{};
+    var caps: SchemaCaps = .{ .targets_have_stopped_by = try recorded_commands.hasColumn(database, "targets", "stopped_by") };
     {
         const stmt = try database.prepare(
             "SELECT type, name FROM sqlite_master WHERE (type='table' AND name IN ('worker_notes','mutant_summaries','mutant_results')) OR (type='view' AND name='v_assurance_summary')",
@@ -2451,6 +2582,8 @@ const TargetReportData = struct {
     kind: []const u8,
     module_hint: ?[]const u8,
     status: []const u8,
+    /// What ended it from outside, or null.
+    stopped_by: ?[]const u8 = null,
     trust_level: []const u8,
     summary_line: ?[]const u8,
     duration_ms: ?i64,
@@ -2495,6 +2628,8 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
         .duration_ms = colInt(stmt_row, 8),
         .validity_json = try colStr(a, stmt_row, 9),
     };
+
+    t.stopped_by = try stoppedBy(a, database, caps, tid, t.status, t.summary_line);
 
     if (t.validity_json) |vj| {
         if (std.json.parseFromSliceLeaky(std.json.Value, a, vj, .{ .allocate = .alloc_if_needed })) |val| {
@@ -3020,6 +3155,42 @@ fn loadTargetData(a: Allocator, database: db.Database, caps: SchemaCaps, stmt_ro
     return t;
 }
 
+/// What ended a target from outside. A recording of 0.11 or earlier says it
+/// only in the words of its summary.
+fn stoppedBy(a: Allocator, database: db.Database, caps: SchemaCaps, target_id: i64, status: []const u8, summary: ?[]const u8) !?[]const u8 {
+    if (caps.targets_have_stopped_by) {
+        const query = try database.prepare("SELECT stopped_by FROM targets WHERE target_id=?1");
+        defer query.finalize();
+        try query.bindInt(1, target_id);
+        return if (try query.step() == .row) try colStr(a, query, 0) else null;
+    }
+    if (!std.mem.eql(u8, status, "error")) return null;
+    const said = summary orelse return null;
+    if (std.mem.eql(u8, said, interrupted_text) or std.mem.eql(u8, said, std.fmt.comptimePrint("Worker terminated with Windows exception 0x{X:0>8}", .{windows_interrupt}))) return @tagName(StopCause.interrupted);
+    return if (std.mem.eql(u8, said, "Target exceeded its deadline")) @tagName(StopCause.deadline) else null;
+}
+
+/// Where a report lists a target. Only a status that says so is a pass.
+const Standing = enum { act, not_run, passed };
+
+fn standing(status: []const u8, stopped_by: ?[]const u8) Standing {
+    const known = std.meta.stringToEnum(Status, status) orelse return .not_run;
+    if (stopped_by) |cause| return if (std.mem.eql(u8, cause, @tagName(StopCause.interrupted))) .not_run else .act;
+    return switch (known) {
+        .verified, .improved => .passed,
+        .passed_bounded, .inconclusive, .finding, .@"error" => .act,
+    };
+}
+
+/// Why a target that is `not_run` was not checked. A recording can end while
+/// a target runs, and a suite can still be writing it.
+fn notRunReason(status: []const u8, stopped_by: ?[]const u8, writer_gone: ?bool) []const u8 {
+    if (std.mem.eql(u8, status, "pending")) return "not started";
+    if (std.mem.eql(u8, status, "running")) return if (writer_gone == false) "running now" else "started and not finished";
+    if (stopped_by != null) return "interrupted";
+    return "its status is unknown to this release";
+}
+
 fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
     var caveats: std.ArrayList([]const u8) = .empty;
     for (t.notes) |n| {
@@ -3052,6 +3223,19 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
     else
         5;
 
+    if (standing(t.status, t.stopped_by) == .not_run) {
+        t.priority = 6;
+        t.failure_mode = "not_run";
+        t.repair_class = "none";
+        return;
+    }
+    if (t.stopped_by) |cause| {
+        t.priority = 1;
+        t.failure_mode = cause;
+        t.repair_class = if (std.mem.eql(u8, cause, "deadline")) "resource_or_horizon_ceiling" else "artifact_or_environment_drift";
+        return;
+    }
+
     if (std.mem.eql(u8, t.kind, "solve")) {
         var first_bad: ?[]const u8 = null;
         var has_platform = false;
@@ -3068,7 +3252,8 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
         }
         if (caveatHasCode(caveats.items, "solve_redundant_given") or
             caveatHasCode(caveats.items, "solve_disabled_by_truth_false") or
-            caveatHasCode(caveats.items, "solve_vacuous_disjunction"))
+            caveatHasCode(caveats.items, "solve_vacuous_disjunction") or
+            caveatHasCode(caveats.items, "solve_copy_differs"))
         {
             has_spec = true;
         }
@@ -3213,6 +3398,16 @@ fn caveatHasCode(codes: []const []const u8, wanted: []const u8) bool {
     return false;
 }
 
+/// The exit code of the run that a recording is of. `worst` is that of its
+/// targets.
+fn runExitCode(status: []const u8, worst: u8) u8 {
+    if (std.mem.eql(u8, status, "interrupted")) return 130;
+    if (std.mem.eql(u8, status, "error")) return @max(worst, 2);
+    if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "findings")) return worst;
+    // It has not finished, so it has not passed.
+    return @max(worst, 1);
+}
+
 fn targetExitCode(status: []const u8) u8 {
     if (std.mem.eql(u8, status, "verified") or std.mem.eql(u8, status, "passed_bounded") or std.mem.eql(u8, status, "improved")) return 0;
     if (std.mem.eql(u8, status, "error")) return 2;
@@ -3345,7 +3540,7 @@ fn renderSolveClaimsDetails(doc: *agent.Doc, a: Allocator, claims: []const Solve
         if (c.vacuity_status) |vs| if (vs.len > 0 and !std.mem.eql(u8, vs, "not_applicable")) doc.p(" [vacuity={s}]", .{vs});
         if (c.necessity_status) |ns| if (ns.len > 0 and !std.mem.eql(u8, ns, "not_checked")) doc.p(" [necessity={s}]", .{ns});
         if (c.certified) {
-            if (c.proof_steps) |ps| doc.p(" [DRUP-certified: {d} steps]", .{ps}) else doc.raw(" [DRUP-certified]");
+            if (c.proof_steps) |ps| doc.p(" [LRAT-certified: {d} steps]", .{ps}) else doc.raw(" [LRAT-certified]");
         }
         if (c.clauses) |cl| doc.p(" | clauses={d}", .{cl});
         if (c.conflicts) |cf| doc.p(" | conflicts={d}/{s}", .{ cf, c.conflict_budget });
@@ -3517,6 +3712,8 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
 
     var queue: std.ArrayList(TargetReportData) = .empty;
     var passed: std.ArrayList(TargetReportData) = .empty;
+    var not_run: std.ArrayList(TargetReportData) = .empty;
+    const writer_gone = try database.writerGone();
     var n_verified: usize = 0;
     var n_bounded: usize = 0;
     var n_improved: usize = 0;
@@ -3548,7 +3745,11 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     }
 
     for (targets_list.items) |t| {
-        exit_code = @max(exit_code, targetExitCode(t.status));
+        exit_code = @max(exit_code, if (t.stopped_by == null) targetExitCode(t.status) else 2);
+        if (standing(t.status, t.stopped_by) == .not_run) {
+            try not_run.append(a, t);
+            continue;
+        }
         if (std.mem.eql(u8, t.status, "verified")) n_verified += 1 else if (std.mem.eql(u8, t.status, "passed_bounded")) n_bounded += 1 else if (std.mem.eql(u8, t.status, "improved")) n_improved += 1 else if (std.mem.eql(u8, t.status, "finding")) n_finding += 1 else if (std.mem.eql(u8, t.status, "inconclusive")) n_inconclusive += 1 else if (std.mem.eql(u8, t.status, "error")) n_error += 1;
 
         if (std.mem.eql(u8, t.trust_level, "degraded")) has_degraded = true else if (std.mem.eql(u8, t.trust_level, "caveat")) has_caveat = true;
@@ -3614,6 +3815,8 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         }
     }
 
+    exit_code = runExitCode(meta.status, exit_code);
+
     std.mem.sort(TargetReportData, queue.items, {}, struct {
         fn lessThan(_: void, lhs: TargetReportData, rhs: TargetReportData) bool {
             if (lhs.priority != rhs.priority) return lhs.priority < rhs.priority;
@@ -3640,7 +3843,9 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
                 .finding = n_finding,
                 .inconclusive = n_inconclusive,
                 .@"error" = n_error,
+                .not_run = not_run.items.len,
             },
+            .writer_gone = writer_gone,
             .assurance = .{
                 .uncertified_claims = uncertified_claims,
                 .uncertified_targets = uncertified_targets,
@@ -3654,6 +3859,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
             },
             .global_notes = global_notes.items,
             .repair_queue = queue.items,
+            .not_run = not_run.items,
             .passed = passed.items,
         }, .{ .whitespace = .indent_2 });
     }
@@ -3661,7 +3867,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     var doc = agent.Doc.init(a);
     const subject = opts.target orelse std.fs.path.basename(db_path);
     doc.p("# roc-star {s}: {s}\n", .{ opts.command, subject });
-    doc.p("verdict: {s} (exit {d}): {d} target(s) ({d} verified, {d} bounded, {d} improved, {d} finding, {d} inconclusive, {d} error)\n", .{
+    doc.p("verdict: {s} (exit {d}): {d} target(s) ({d} verified, {d} bounded, {d} improved, {d} finding, {d} inconclusive, {d} error, {d} not run)\n", .{
         meta.status,
         exit_code,
         targets_list.items.len,
@@ -3671,6 +3877,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         n_finding,
         n_inconclusive,
         n_error,
+        not_run.items.len,
     });
     if (has_degraded) {
         doc.p("trust: degraded ({s})\n", .{tryJoinSlice(a, trust_codes.items, 12)});
@@ -3783,8 +3990,23 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         }
     }
 
+    if (not_run.items.len > 0) {
+        doc.section("Not run");
+        for (not_run.items, 0..) |t, idx| {
+            if (idx >= 24) {
+                doc.p("- ... ({d} more targets that were not checked)\n", .{not_run.items.len - idx});
+                break;
+            }
+            doc.p("- `{s}` ({s}): {s}\n", .{ t.name, t.kind, notRunReason(t.status, t.stopped_by, writer_gone) });
+        }
+    }
+
     doc.section("Limits");
     var any_limit = false;
+    if (not_run.items.len > 0 or !finishedRun(meta.status)) {
+        any_limit = true;
+        doc.p("- {s}: {d} target(s) were not checked, and nothing is known about them\n", .{ unfinishedBecause(meta.status, writer_gone), not_run.items.len });
+    }
     for (global_notes.items) |gn| {
         if (!std.mem.eql(u8, gn.severity, "info") or std.mem.eql(u8, gn.code, "macos_pmu_kernel_scope") or std.mem.eql(u8, gn.code, "no_pmu")) {
             any_limit = true;
@@ -3801,7 +4023,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     }
     if (uncertified_claims > 0) {
         any_limit = true;
-        doc.p("- {d} uncertified claim(s) across {d} target(s): re-run with `--certify` for independent DRUP proof checking\n", .{ uncertified_claims, uncertified_targets });
+        doc.p("- {d} uncertified claim(s) across {d} target(s): re-run with `--certify` for independent LRAT proof checking\n", .{ uncertified_claims, uncertified_targets });
     }
     if (vacuity_ignored_claims > 0) {
         any_limit = true;
@@ -3831,6 +4053,11 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
         any_limit = true;
         doc.p("- {d} `model_explore` target(s) used `verify: NewStates` (revisited transitions skipped)\n", .{new_states_models});
     }
+    for (targets_list.items) |t| {
+        const message = try unjudgedStop(a, database, t.target_id) orelse continue;
+        any_limit = true;
+        doc.p("- `{s}`: {s}\n", .{ t.name, message });
+    }
     if (!any_limit) doc.raw("- none\n");
 
     if (passed.items.len > 0) {
@@ -3852,6 +4079,17 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     doc.command("open browser report", commands.line(a, &.{ exe, "serve", path }));
 
     return try a.dupe(u8, doc.buf.items);
+}
+
+fn finishedRun(status: []const u8) bool {
+    return std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "findings") or std.mem.eql(u8, status, "error");
+}
+
+fn unfinishedBecause(status: []const u8, writer_gone: ?bool) []const u8 {
+    if (std.mem.eql(u8, status, "interrupted")) return "the suite was interrupted";
+    if (std.mem.eql(u8, status, "error")) return "the suite stopped on an error";
+    if (writer_gone) |gone| return if (gone) "the suite ended without finishing" else "the suite is still running";
+    return "the suite has not finished, or ended without finishing";
 }
 
 fn absolutePath(a: Allocator, path: []const u8) []const u8 {
@@ -3924,6 +4162,11 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
         const status = (try colStr(a, stmt, 2)) orelse "pending";
         const trust = (try colStr(a, stmt, 3)) orelse "full";
         const evidence = (try colStr(a, stmt, 4)) orelse status;
+        const stopped_by = try stoppedBy(a, database, caps, stmt.column(5).integer, status, evidence);
+        if (standing(status, stopped_by) == .not_run) {
+            try out.print(a, "  [not run] {s} {s}: {s}\n", .{ kind, name, notRunReason(status, stopped_by, null) });
+            continue;
+        }
         const show_trust = (std.mem.eql(u8, trust, "caveat") or std.mem.eql(u8, trust, "degraded")) and
             (std.mem.eql(u8, status, "verified") or std.mem.eql(u8, status, "improved") or std.mem.eql(u8, status, "passed_bounded"));
         if (show_trust) {
@@ -3932,6 +4175,7 @@ pub fn renderInteractiveFooter(a: Allocator, database: db.Database) ![]const u8 
             try out.print(a, "  [{s}] {s} {s}: {s}\n", .{ status, kind, name, evidence });
         }
         if (try failureReason(a, database, stmt.column(5).integer)) |reason| if (!std.mem.eql(u8, reason, evidence)) try out.print(a, "    {s}\n", .{reason});
+        if (try unjudgedStop(a, database, stmt.column(5).integer)) |message| try out.print(a, "    {s}\n", .{message});
     }
     return out.items;
 }
@@ -3940,6 +4184,151 @@ fn testSuiteDbPath(dir: std.testing.TmpDir, name: []const u8) ![:0]u8 {
     const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     return std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ root, name }, 0);
+}
+
+// What a suite did not judge never passes, and what ended it from outside is
+// never a fault of the user's program.
+test "only a judged target passes, in every report and exit code" {
+    var case_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer case_arena.deinit();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testSuiteDbPath(dir, "judged.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    // A status of a later release is not one this release may call a pass.
+    try database.exec("PRAGMA ignore_check_constraints=ON");
+    const statuses = [_][]const u8{ "pending", "running", "skipped", "inconclusive", "error", "finding", "passed_bounded", "verified", "improved" };
+    const causes = [_]?[]const u8{ null, "interrupted", "deadline", "signal", "host" };
+    const runs = [_][]const u8{ "running", "interrupted", "error", "unheard of", "findings", "completed" };
+
+    var id: i64 = 0;
+    for (std.enums.values(Kind)) |kind| for (statuses) |status| for (causes) |cause| {
+        id += 1;
+        try database.run("INSERT INTO targets(target_id,seq_order,name,kind,status,stopped_by) VALUES (?1,?1,'t' || ?1 || '.',?2,?3,?4)", .{ id, @tagName(kind), status, cause });
+    };
+    for (runs) |run_status| {
+        try database.run("UPDATE run_meta SET status=?1", .{run_status});
+        const finished = std.mem.eql(u8, run_status, "completed") or std.mem.eql(u8, run_status, "findings");
+        id = 0;
+        // The status of the run is the same for each kind: `completed`, where
+        // a pass is possible, tries them all.
+        const kinds = std.enums.values(Kind);
+        for (kinds[0..if (std.mem.eql(u8, run_status, "completed")) kinds.len else 1]) |kind| for (statuses, 0..) |status, status_index| for (causes) |cause| {
+            id += 1;
+            defer _ = case_arena.reset(.retain_capacity);
+            const a = case_arena.allocator();
+            const name = try std.fmt.allocPrint(a, "t{d}.", .{id});
+            errdefer std.debug.print("{s} {s}, stopped by {s}, in a run that is {s}\n", .{ @tagName(kind), status, cause orelse "nothing", run_status });
+            const unrun = status_index < 3 or (cause != null and std.mem.eql(u8, cause.?, "interrupted"));
+            const passes = status_index >= 6 and cause == null;
+
+            const json = try renderSuiteReport(a, database, path, "app", .{ .format = .json, .target = name });
+            const report = (try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{})).object;
+            const listed = struct {
+                fn count(of: std.json.ObjectMap, key: []const u8) usize {
+                    return of.get(key).?.array.items.len;
+                }
+            }.count;
+            try std.testing.expectEqual(@as(usize, @intFromBool(unrun)), listed(report, "not_run"));
+            try std.testing.expectEqual(@as(usize, @intFromBool(passes and status_index != 6)), listed(report, "passed"));
+            try std.testing.expectEqual(1, listed(report, "not_run") + listed(report, "passed") + listed(report, "repair_queue"));
+            const exit = report.get("exit_code").?.integer;
+            try std.testing.expectEqual(passes and finished, exit == 0);
+            if (std.mem.eql(u8, run_status, "interrupted")) try std.testing.expectEqual(130, exit);
+            if (unrun) try std.testing.expectEqual(0, listed(report, "repair_classes"));
+            if (cause != null) for (report.get("repair_classes").?.array.items) |class| try std.testing.expect(!std.mem.eql(u8, class.string, "code_defect"));
+            var counted: i64 = 0;
+            var counts = report.get("counts").?.object.iterator();
+            while (counts.next()) |entry| counted += if (std.mem.eql(u8, entry.key_ptr.*, "total")) 0 else entry.value_ptr.integer;
+            try std.testing.expectEqual(1, counted);
+
+            const markdown = try renderSuiteReport(a, database, path, "app", .{ .target = name });
+            const item = try std.fmt.allocPrint(a, "- `{s}` (", .{name});
+            try std.testing.expect(std.mem.indexOf(u8, markdown, try std.fmt.allocPrint(a, "(exit {d})", .{exit})) != null);
+            try std.testing.expectEqual(unrun, std.mem.indexOf(u8, markdown, "\n## Not run\n") != null and std.mem.indexOf(u8, markdown, item) != null);
+            try std.testing.expectEqual(passes and status_index != 6, std.mem.indexOf(u8, markdown, "\n## Passed\n") != null);
+        };
+    }
+
+    // The same in the console and in the views that a recording keeps.
+    const footer = try renderInteractiveFooter(case_arena.allocator(), database);
+    var lines = std.mem.splitScalar(u8, footer, '\n');
+    var not_run: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "  [not run] ")) not_run += 1;
+        try std.testing.expect(std.mem.indexOf(u8, line, "[pending]") == null and std.mem.indexOf(u8, line, "[running]") == null);
+    }
+    var views = try database.prepare(
+        \\SELECT (SELECT count(*) FROM v_not_run),
+        \\ (SELECT count(*) FROM targets WHERE status='skipped' AND stopped_by IS NOT 'interrupted'),
+        \\ (SELECT count(*) FROM v_not_run JOIN v_repair_queue USING(target_id)),
+        \\ (SELECT count(*) FROM v_repair_queue JOIN targets t USING(target_id) WHERE t.stopped_by IS NOT NULL AND repair_class='code_defect')
+    );
+    defer views.finalize();
+    _ = try views.step();
+    try std.testing.expectEqual(not_run, @as(usize, @intCast(views.column(0).integer + views.column(1).integer)));
+    try std.testing.expect(not_run > 0);
+    try std.testing.expectEqual(0, views.column(2).integer);
+    try std.testing.expectEqual(0, views.column(3).integer);
+}
+
+test "a worker that Ctrl-C or another program ended is not a finding" {
+    // The console of Windows can end a worker before the suite has heard of it.
+    try std.testing.expect(endedByInterrupt(true, windows_interrupt, false));
+    try std.testing.expect(endedByInterrupt(true, 1, true));
+    try std.testing.expect(!endedByInterrupt(true, 1, false));
+    try std.testing.expect(!endedByInterrupt(true, 0, true));
+    try std.testing.expect(!endedByInterrupt(true, 0xC0000005, false));
+    try std.testing.expect(!endedByInterrupt(false, 1 << 8, true));
+    if (!native.windows) {
+        try std.testing.expect(outsideSignal(.KILL) and outsideSignal(.TERM));
+        try std.testing.expect(!outsideSignal(.SEGV) and !outsideSignal(.ABRT));
+    }
+
+    // Mutants that the deadline left untried give their member that cause, and
+    // one that failed by itself does not.
+    try std.testing.expectEqual(StopCause.deadline, mutantStop(&.{.{ .slot = 1, .name = "one", .outcome = "Error", .phase = "skipped" }}, 1).?);
+    try std.testing.expect(mutantStop(&.{.{ .slot = 1, .name = "one", .outcome = "Error" }}, 1) == null);
+
+    // Without the column, only the words of an earlier release count.
+    const old: SchemaCaps = .{};
+    const unused: db.Database = undefined;
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("interrupted", (try stoppedBy(a, unused, old, 1, "error", "Worker terminated with Windows exception 0xC000013A")).?);
+    try std.testing.expectEqualStrings("interrupted", (try stoppedBy(a, unused, old, 1, "error", "Interrupted during execution")).?);
+    try std.testing.expect(try stoppedBy(a, unused, old, 1, "error", "Worker terminated with Windows exception 0xC0000005") == null);
+    try std.testing.expect(try stoppedBy(a, unused, old, 1, "finding", "Interrupted during execution") == null);
+}
+
+test "an interrupted suite records what it did not finish" {
+    const fixture = std.mem.span(std.c.getenv("ROC_STAR_SUITE_WORKER_FIXTURE") orelse return error.SkipZigTest);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const scratch = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const path = try testSuiteDbPath(dir, "interrupted.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'hang','solve','pending'),(2,2,'mutants','model_mutants','pending')");
+    const host: Host = .{ .count = probeHostCount, .name = probeHostName, .kind = probeHostKind, .instrumented = false };
+    markInterrupted();
+    defer @atomicStore(bool, &interrupted, false, .release);
+    const member: Member = .{ .id = 1, .name = "hang", .kind = .solve };
+    try std.testing.expectEqual(Status.@"error", try superviseMember(a, fixture, scratch, member, &database, .{}, profile.nowNs(), host));
+    // No mutant was tried, and none counts as one that failed.
+    const rows = [_]MutantRow{.{ .slot = 1, .name = "one", .outcome = "Error", .phase = "skipped" }};
+    try std.testing.expectEqual(StopCause.interrupted, mutantStop(&rows, 1).?);
+    try std.testing.expectEqualStrings("1 not run", try missing(a, &rows, 1));
+    var query = try database.prepare("SELECT stopped_by,(SELECT count(*) FROM v_repair_queue) FROM targets WHERE target_id=1");
+    defer query.finalize();
+    _ = try query.step();
+    try std.testing.expectEqualStrings("interrupted", query.column(0).text);
+    try std.testing.expectEqual(0, query.column(1).integer);
 }
 
 test "a failed target says why, and one that did not run never blames its rows" {
@@ -4422,7 +4811,7 @@ test "renderSuiteReport handles both roc-star-db/1 and roc-star-db/2 databases u
         defer v2_ro.close();
         const v2_md = try renderSuiteReport(a, v2_ro, v2_path, "TARGET", .{ .command = "suite", .format = .md });
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "schema: roc-star-db/2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, v2_md, "[DRUP-certified: 42 steps]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, v2_md, "[LRAT-certified: 42 steps]") != null);
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "unsat_core: `[\"lo <= hi\",\"lo > 10\"]`") != null);
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "dropped_hypotheses: `[\"unused_h\"]`") != null);
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "stem: [Send] | cycle: [Drop] (loops back to step 2)") != null);
@@ -4487,7 +4876,7 @@ test "parse accepts --certify and report enriches Passed, Limits, JSON assurance
 
     const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
     // Passed line uses evidence_summary rather than bare ": verified".
-    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): 1/1 proved · DRUP certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): 1/1 proved · LRAT certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): verified\n") == null);
     // Limits includes uncertified, vacuity: Ignore, standalone, Fingerprint128, and NewStates counts.
     try std.testing.expect(std.mem.indexOf(u8, md, "uncertified claim(s)") != null);
@@ -4513,7 +4902,7 @@ test "parse accepts --certify and report enriches Passed, Limits, JSON assurance
 
     // Interactive footer lists compact per-target verdict + evidence_summary.
     const footer = try renderInteractiveFooter(a, ro);
-    try std.testing.expect(std.mem.indexOf(u8, footer, "[verified] solve checked_solve: 1/1 proved · DRUP certified") != null);
+    try std.testing.expect(std.mem.indexOf(u8, footer, "[verified] solve checked_solve: 1/1 proved · LRAT certified") != null);
     try std.testing.expect(std.mem.indexOf(u8, footer, "[verified/caveat] solve redundant_solve:") != null);
 }
 

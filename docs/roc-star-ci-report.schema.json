@@ -350,7 +350,8 @@
         "diagnostics",
         "finding_kind",
         "log",
-        "goals_reached"
+        "goals_reached",
+        "undecided"
       ],
       "properties": {
         "name": {
@@ -378,8 +379,13 @@
             "incomplete_observations",
             "invalid_observations",
             "stopped",
+            "undecided",
             "error"
           ]
+        },
+        "undecided": {
+          "description": "Why a trace target decided nothing about this recording, when the outcome is undecided.",
+          "type": ["string", "null"]
         },
         "duration_ms": {
           "description": "Elapsed milliseconds for an example run in a suite, when recorded.",
