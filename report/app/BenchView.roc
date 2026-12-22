@@ -112,32 +112,51 @@ BenchView := [].{
 		{ ..p, cards }
 	}
 
-	## How much a metric may move between runs of unchanged code: time by a
-	## few percent, instructions by a fraction of one; the rest are exact.
-	noise : Str -> F64
-	noise = |k| if (k == "ns" or k == "cycles") 0.03 else if (k == "instructions") 0.005 else 0.001
+	## Times differ between two launches of one program by more than the runs
+	## inside either of them show, so two runs never show a change of time.
+	is_time : Str -> Bool
+	is_time = |k| ["ns", "cycles"].contains(k)
 
-	## "24.8x less", "1.3x more", or "same" within the metric's noise.
-	ratio_words : Str, F64, F64 -> Str
-	ratio_words = |k, before, after|
-		if before == after {
+	## The standard error of a median, from the spread of its runs.
+	median_error : Bench.Stat, U64 -> F64
+	median_error = |stat, runs| 1.4826 * stat.mad * 1.2533 / F64.sqrt(runs.max(1).to_f64())
+
+	## Whether a count moved beyond three combined standard errors, beyond 1%,
+	## and for instructions beyond what differs between two processes.
+	changed : Str, { stat : Bench.Stat, runs : U64 }, { stat : Bench.Stat, runs : U64 } -> Bool
+	changed = |k, before, after| {
+		e0 = BenchView.median_error(before.stat, before.runs)
+		e1 = BenchView.median_error(after.stat, after.runs)
+		jitter = if (k == "instructions") 70 else 0
+		least = (3 * F64.sqrt(e0 * e0 + e1 * e1)).max(0.01 * before.stat.median.max(after.stat.median)).max(jitter)
+		(after.stat.median - before.stat.median).abs() > least
+	}
+
+	## "24.8x less", "1.3x more", "within noise", or for a time "not judged".
+	ratio_words : Str, { stat : Bench.Stat, runs : U64 }, { stat : Bench.Stat, runs : U64 } -> Str
+	ratio_words = |k, before, after| {
+		(x, y) = (before.stat.median, after.stat.median)
+		if BenchView.is_time(k) {
+			"not judged"
+		} else if x == y {
 			"same"
-		} else if before <= 0 or after <= 0 {
-			"–"
-		} else if (after - before).abs() <= BenchView.noise(k) * before {
-			"same"
-		} else if after < before {
-			"${BenchView.times(before / after)} less"
+		} else if !BenchView.changed(k, before, after) {
+			"within noise"
+		} else if x <= 0 or y <= 0 {
+			"changed"
+		} else if y < x {
+			"${BenchView.times(x / y)} less"
 		} else {
-			"${BenchView.times(after / before)} more"
+			"${BenchView.times(y / x)} more"
 		}
+	}
 
 	times : F64 -> Str
 	times = |r| "${Fmt.fixed(r, if (r >= 10) 0 else if (r < 1.1) 2 else 1)}x"
 
 	## What a re-run changed: per size both runs measured, the headline
-	## metrics before and after (sizes where nothing moved beyond noise share
-	## one line); the sizes only one of them has; the growth exponents.
+	## metrics before and after (sizes where only counts were measured and none
+	## moved beyond noise share one line); the sizes only one of them has; the growth exponents.
 	change_lines : Bench.Workload, Bench.Workload -> List(Str)
 	change_lines = |before, after| {
 		keys = ["instructions", "ns", "alloc_bytes"]
@@ -147,7 +166,10 @@ BenchView := [].{
 				Ok(b) => {
 					parts = keys.keep_oks(
 						|k| match (Bench.stat(b, k), Bench.stat(c, k)) {
-							(Ok(x), Ok(y)) => Ok({ text: "${Bench.metric_label(k)} ${Fmt.metric_value(x.median, k)} → ${Fmt.metric_value(y.median, k)} (${BenchView.ratio_words(k, x.median, y.median)})", same: BenchView.ratio_words(k, x.median, y.median) == "same" })
+							(Ok(x), Ok(y)) => {
+								words = BenchView.ratio_words(k, { stat: x, runs: b.runs }, { stat: y, runs: c.runs })
+								Ok({ text: "${Bench.metric_label(k)} ${Fmt.metric_value(x.median, k)} → ${Fmt.metric_value(y.median, k)} (${words})", same: ["same", "within noise"].contains(words) })
+							}
 							_ => Err(Missing)
 						},
 					)
@@ -166,7 +188,15 @@ BenchView := [].{
 			if Bench.is_sized(after) and Bench.is_sized(before) {
 				gs = keys.keep_oks(
 					|k| match (BenchView.growth_of(before, k), BenchView.growth_of(after, k)) {
-						(Ok(x), Ok(y)) => Ok("${Bench.metric_label(k)} ${BenchView.power(x.exponent)} → ${BenchView.power(y.exponent)}")
+						(Ok(x), Ok(y)) => Ok(
+							"${Bench.metric_label(k)} ${BenchView.power(x.exponent)} → ${BenchView.power(y.exponent)}${
+								if BenchView.is_time(k) {
+									" (not judged)"
+								} else {
+									""
+								}
+							}",
+						)
 						_ => Err(Missing)
 					},
 				)
@@ -889,7 +919,7 @@ expect {
 	p = BenchView.prepare_live(base, [{ id: 4, model: Bench.decode(rerun.to_utf8()) ?? Bench.empty }])
 	c = p.cards.first() ?? BenchView.empty_card
 	c.run == 4
-		and c.change.first() == Ok("size 1000: instructions 1.00M → 10.0k (100x less); time 10.00 ms → 100.0 µs (100x less)")
+		and c.change.first() == Ok("size 1000: instructions 1.00M → 10.0k (100x less); time 10.00 ms → 100.0 µs (not judged)")
 		and c.change.contains("new: size 2000")
 		and c.change.contains("not re-run: size 10, size 100")
 		and (p.cards.get(1) ?? BenchView.empty_card).run == 0
@@ -898,4 +928,16 @@ expect {
 expect {
 	row = BenchView.stat_row("single", 1, Bench.empty_stat, "ns")
 	row.mad == "—" and row.stddev == "—"
+}
+
+## A time never counts as changed, and a count only beyond its error and 1%.
+expect {
+	of = |median, mad, runs| { stat: { ..Bench.empty_stat, median, mad }, runs }
+	words = BenchView.ratio_words
+	words("ns", of(10, 0, 100), of(5000, 0, 100)) == "not judged"
+		and words("alloc_bytes", of(1000, 0, 10), of(1009, 0, 10)) == "within noise"
+		and words("alloc_bytes", of(1000, 0, 10), of(1020, 0, 10)) == "1.02x more"
+		and words("alloc_bytes", of(1000, 40, 4), of(1100, 40, 4)) == "within noise"
+		and words("instructions", of(1000, 0, 10), of(1060, 0, 10)) == "within noise"
+		and words("allocs", of(0, 0, 10), of(3, 0, 10)) == "changed"
 }
