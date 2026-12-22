@@ -479,6 +479,18 @@ at this output directory, used by `--agent` to report changes after a fix.
 Re-running one workload preserves the stored entries for the others; removed or
 renamed workloads are noted once and dropped.
 
+In the suite report, a benchmark page shows whether each growth is within the
+declared limit, exceeds it, or was *not judged*. Not judged means that the
+measurements could not decide; it is not a pass. In the growth chart, cases
+measured again from the page have their own symbol and are left out of the fitted
+line. Every chart also works from the keyboard: the arrow keys read each value
+and Enter selects it.
+
+The source table shows the cost of each line. *CPU self* counts samples that
+stopped on the line, and *CPU inclusive* adds the calls the line made. *Allocated
+self* counts the bytes that the line requested. If a file changed since the target
+was built, the page warns that the costs may be beside the wrong lines.
+
 In a flame graph, each box represents a function stacked above its caller and
 below its callees. Box width is the share of samples (the horizontal axis is
 *not* chronological time). After a finding names a function, locate it in the
@@ -514,6 +526,16 @@ bearing the random access token embedded in the URL it prints. Both standalone
 and suite reports show Roc source lines whenever they find matching `.roc`
 files under the working directory, the executable's directory, or
 `--source-dir=DIR`.
+
+A file is shown only if it declares the functions the build has for that module.
+If several different files fit equally well, none is shown and the report gives
+the reason; pass `--source-dir=DIR` with the directory that holds the right one.
+A file edited since the build is marked as changed, because its line numbers may
+no longer match.
+
+Costs on a source line are those of the stacks whose nearest function in your
+own code is on that line. Time spent in the platform or in `Builtin` therefore
+counts on the line of yours that called it.
 
 [#performance-budgets]
 == Guard per-input performance budgets

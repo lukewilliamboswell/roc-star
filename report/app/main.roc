@@ -1,4 +1,7 @@
-app [main] { pf: platform "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/J6Dq7kXvGEmY7EeG4fTz5A2Zz5PNmZn2yk6qaTrqUtVY.tar.zst" }
+app [main] {
+	layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.5.0/layout-GYNv1c9YMtJtqRVUBmERrZYvpVWWdydRWc3yjamdtW64.tar.zst",
+	pf: platform "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/J6Dq7kXvGEmY7EeG4fTz5A2Zz5PNmZn2yk6qaTrqUtVY.tar.zst",
+}
 
 import pf.Engine
 import ReportApp
@@ -17,8 +20,11 @@ import BenchView
 import BenchDraw
 import Live
 import Chart
+import ChartFrame
 import Route
 import Decode
+import Outcome
+import CheckPage
 import SuiteView
 import ReportTable
 import SqlView
@@ -27,12 +33,14 @@ import SliceUi
 import ModelView
 import MutantsView
 import DrawModel
+import DrawStateGraph
 import FuzzView
 import DrawFuzz
 import WitnessView
 import SolveView
 import ProfileView
-import SourceView
+import SourcePane
+import Outcome
 import DrawFlame
 import BenchSuiteView
 import SuiteApp

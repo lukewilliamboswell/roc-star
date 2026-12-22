@@ -3,13 +3,14 @@ import pf.Html
 import Api
 import BenchPlots
 import BenchRuns
-import BenchSource
 import Chart
 import Decode
 import DrawFlame
 import Fmt
+import CheckPage
 import ReportTable
 import SliceUi
+import SourcePane
 
 BenchSuiteView := [].{
 	col = ReportTable.column
@@ -38,16 +39,16 @@ BenchSuiteView := [].{
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	selected_case = |cases, active| cases.map2(active.signal(), |rs, id| rs.find_first(|r| Decode.text(r, "case_id") == id) ?? BenchSuiteView.default_case(rs))
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Elem(ctx) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, base, token, active, compare, focus| {
+	view = |data, base, token, active, compare, focus, tab, probe| {
 		cases = data.map(|d| Decode.rows(d, "cases"))
 		selected = BenchSuiteView.selected_case(cases, active)
 		case_metrics = SliceUi.selected_rows(data, selected, "metrics", "case_id")
 		is_scenario = data.map(|d| Decode.text(Decode.first(d, "target"), "kind") == "bench_scenario")
 		settings : BenchSuiteView.Settings
 		settings = { lens: "Scaling", metric: "", scale: NormalizedPerX, slice: ("", ""), series: "cpu" }
-		Engine.state(settings, |controls| {
+		analysis = Engine.state(settings, |controls| {
 			d = data.lift()
 			case_ = selected.lift()
 			metric_rows = case_metrics.lift()
@@ -59,21 +60,18 @@ BenchSuiteView := [].{
 			axes = params.map(BenchPlots.param_axes)
 			lenses = scenario.map(|fixed| if fixed { BenchSuiteView.scenario_lenses } else { BenchSuiteView.workload_lenses })
 			lens = lenses.map2(controls.signal(), |known, s| if known.contains(s.lens) { s.lens } else { known.first() ?? "Scaling" })
-			keys = d.map(|source| unique(Decode.rows(source, "metrics").map(|r| Decode.text(r, "metric"))))
+			keys = d.map(|doc| unique(Decode.rows(doc, "metrics").map(|r| Decode.text(r, "metric"))))
 			metric = { keys, data: d, wanted: controls.signal().map(|s| s.metric) }.Engine.Signal.map(|v| {
 				headline = Decode.text(Decode.first(v.data, "run_meta"), "headline_metric")
 				[v.wanted, headline, "instructions", "ns"].find_first(|name| v.keys.contains(name)) ?? (v.keys.first() ?? "")
 			})
-			plot_controls = Html.div("bench-metric", [
-				Html.span_s(Engine.const("Metric to plot"), [Engine.class("muted")]),
-				Html.select(
-					Engine.const("Metric"), metric, keys.map(|xs| Engine.Rows.distinct(xs, |v| v)), { key: |v| v, label: friendly }, [],
-					controls.set_value(|s, event| match event {
-						Chose(wanted) => { ..s, metric: wanted }
-						NotOffered => s
-					}),
-				),
-			])
+			plot_controls = Html.select(
+				Engine.const("Metric"), metric, keys.map(|xs| Engine.Rows.distinct(xs, |v| v)), { key: |v| v, label: friendly }, [],
+				controls.set_value(|s, event| match event {
+					Chose(wanted) => { ..s, metric: wanted }
+					NotOffered => s
+				}),
+			)
 			series = controls.signal().map(|s| s.series)
 			series_control = Html.div("bench-segment", BenchSuiteView.series_choices.map(|(id, label)| Html.button(
 				label,
@@ -83,7 +81,7 @@ BenchSuiteView := [].{
 			allowed = params.map2(controls.signal(), |rows, s| if s.slice.0.is_empty() { [] } else { BenchPlots.cases_for(rows, s.slice) })
 			chosen = case_.map(|r| Decode.text(r, "case_id"))
 			Html.section("Benchmark analysis", "suite-lenses suite-benchmark", [
-				Engine.when(scenario.map(|fixed| !fixed), || BenchSuiteView.key_finding(d, case_, metric_rows, controls), || Engine.text("")),
+				Engine.when(scenario.map(|fixed| !fixed), || BenchSuiteView.key_finding(d, case_, controls), || Engine.text("")),
 				Engine.when(scenario.map(|fixed| !fixed), || BenchSuiteView.stat_line(d, case_, metric_rows, metric), || Engine.text("")),
 				Html.div("bench-lens-bar", [
 					Html.div("tabs", ["Summary & memory", "Scaling", "Where time goes", "Memory", "Measurement health"].map(|name| Engine.when(
@@ -97,7 +95,7 @@ BenchSuiteView := [].{
 							Engine.const("Selected case"),
 							case_,
 							all_cases.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "case_id"))),
-							{ key: |r| Decode.text(r, "case_id"), label: |r| Decode.text(r, "label") },
+							{ key: |r| Decode.text(r, "case_id"), label: BenchPlots.case_label },
 							[Engine.test_id("bench-case-select")],
 							Engine.handle(|event| match event { Chose(r) => [active.set(Decode.text(r, "case_id"))], NotOffered => [] }),
 						),
@@ -106,17 +104,15 @@ BenchSuiteView := [].{
 				Engine.switch(lens, ["Scaling", "Summary & memory", "Where time goes", "Memory", "Measurement health"], |mode| match mode {
 					"Where time goes" => Html.div("suite-lenses", [
 						Html.div("suite-panel", [
-							Html.div("bench-section-head", [Html.h2("Call-stack flame graph", ""), series_control]),
+							Html.div("bench-section-head", [Html.h2("Which calls the cost was in", ""), series_control]),
 							BenchSuiteView.flame_graph(path, key, all_cases, case_, scenario, series, compare, focus),
 						]),
-						Html.div("bench-attribution-split", [
-							Html.div("suite-panel", [BenchSuiteView.functions(d, series, chosen, active, focus, case_, allowed)]),
-							BenchSource.view(d, key, focus, chosen, series),
-						]),
+						Html.div("suite-panel", [BenchSuiteView.functions(d, series, chosen, active, focus, case_, allowed)]),
+						BenchSuiteView.source(d, path, key, case_, focus, Cpu),
 					])
 					"Memory" => Html.div("suite-lenses", [
 						Html.div("suite-panel", [BenchSuiteView.allocations(d, case_, metric_rows, focus)]),
-						BenchSource.view(d, key, focus, chosen, Engine.const("alloc_bytes")),
+						BenchSuiteView.source(d, path, key, case_, focus, Memory),
 					])
 					"Measurement health" => Html.div("suite-panel", [
 						Html.h2("Run-by-run measurement health", ""),
@@ -137,7 +133,7 @@ BenchSuiteView := [].{
 									))),
 								]),
 							]),
-							Html.p_s(controls.signal().map(|s| if s.scale == NormalizedPerX { "A flat line means cost grows in proportion to input size. Select a point to inspect that case." } else if s.scale == Log10 { "Log-log axes turn power laws into straight lines; compare your curve against the O(n), O(n log n), and O(n²) reference slopes." } else { "Select a point to inspect that case." }), [Engine.class("bench-section-note")]),
+							Html.p_s(controls.signal().map(|s| if s.scale == NormalizedPerX { "A flat line means the cost grows in proportion to the size. Select a point to choose that case." } else if s.scale == Log10 { "On this scale a power of the size is a straight line, and the dotted lines show common ones. Select a point to choose that case." } else { "Select a point to choose that case." }), [Engine.class("bench-section-note")]),
 							Engine.when(controls.signal().map(|s| !s.slice.0.is_empty()), || Html.div("toolbar", [
 								Html.p_s(controls.signal().map(|s| "Sliced to ${s.slice.0} = ${s.slice.1}"), [Engine.class("muted")]),
 								Html.button("Clear parameter slice", [], controls.update(|s| { ..s, slice: ("", "") })),
@@ -153,64 +149,77 @@ BenchSuiteView := [].{
 						]),
 					])
 				}),
-				Engine.when(scenario.map(|fixed| !fixed), || Engine.element("details", [Engine.class("suite-notes")], [
-					Engine.element("summary", [], [Engine.text("Recorded case measurements")]),
-					BenchSuiteView.measurements(metric_rows),
-				]), || Engine.text("")),
 			])
+		})
+		CheckPage.body({
+			data,
+			token,
+			tab,
+			row: data.map(|d| Decode.first(d, "target")),
+			evidence_title: is_scenario.map(|fixed| if fixed { "What the scenario cost" } else { "How the cost grows" }),
+			evidence: [analysis],
+			subjects: Engine.const([]),
+			next: [probe],
+			details: [
+				{ id: "case", label: "Every figure for the selected case", hidden: case_metrics.map(|rs| rs.is_empty()), body: || BenchSuiteView.measurements(case_metrics) },
+				{ id: "growth", label: "How the growth was estimated", hidden: data.map(|d| Decode.rows(d, "growth").is_empty()), body: || BenchSuiteView.fits(data) },
+			],
 		})
 	}
 
-	key_finding : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.State(ctx, BenchSuiteView.Settings) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	key_finding = |data, chosen_case, metrics, controls| {
-		finding = { data, chosen_case, metrics }.Engine.Signal.map(|v| {
-			growth = Decode.rows(v.data, "growth").keep_if(|r| Decode.uint(r, "points") >= 2)
-			worst = growth.fold([], |best, r| {
-				exp = Decode.number(r, "exponent") ?? -1.0
-				best_exp = Decode.number(best, "exponent") ?? -1.0
-				over = Decode.text(r, "max_growth_over") == "1"
-				best_over = Decode.text(best, "max_growth_over") == "1"
-				if best.is_empty() or (over and !best_over) or (over == best_over and exp > best_exp) { r } else { best }
-			})
-			exp = Decode.number(worst, "exponent") ?? 0.0
-			over = Decode.text(worst, "max_growth_over") == "1"
-			metric = Decode.text(worst, "metric")
-			cls = Decode.text(worst, "class")
-			if !worst.is_empty() and (over or exp >= 1.35) {
-				med = BenchSuiteView.median_of(v.metrics, metric)
-				case_lbl = Decode.text(v.chosen_case, "label")
-				med_part = match med {
-					Ok(n) => " — ${BenchSuiteView.format_measure(Ok(n), metric)}${if case_lbl.is_empty() { "" } else { " at ${case_lbl}" }}"
-					Err(_) => ""
-				}
-				is_mem = metric.ends_with("bytes") or metric == "allocs"
-				traffic = BenchSuiteView.median_of(v.metrics, "requested_bytes") ?? (BenchSuiteView.median_of(v.metrics, "alloc_bytes") ?? 0)
-				peak = BenchSuiteView.median_of(v.metrics, "peak_live_bytes") ?? 0
-				churn_part = if is_mem and peak > 0 and traffic >= peak * 4 { " (${Fmt.fixed(traffic / peak, 0)}× peak live)" } else { "" }
-				limit_part = if over { " — exceeds declared ${Decode.text(worst, "max_growth_declared")} limit" } else { "" }
-				{
-					tone: if over or exp >= 1.75 { "banner bad" } else { "banner warn" },
-					text: "Key finding: ${friendly(metric)} grows as ${cls} (n^${Fmt.fixed(exp, 2)})${med_part}${churn_part}${limit_part}.",
-					metric,
-					lens: if is_mem { "Memory" } else { "Scaling" },
-					action: if is_mem { "Open Memory" } else { "Plot ${friendly(metric)}" },
-				}
-			} else {
-				{ tone: "", text: "", metric: "", lens: "", action: "" }
+	Finding : { tone : Str, text : Str, metric : Str, lens : Str, action : Str }
+
+	## The one growth result worth reading first: a broken limit, else the
+	## steepest growth. Red is for a declared limit that was exceeded with
+	## evidence to trust; anything else is a caution.
+	finding : Decode.Slice, Decode.Row -> BenchSuiteView.Finding
+	finding = |data, case_| {
+		trusted = Decode.text(Decode.first(data, "target"), "trust_level") == "full"
+		fits_ = Decode.rows(data, "growth").keep_if(|r| Decode.uint(r, "points") >= 2)
+		steep = |r| Decode.number(r, "exponent") ?? 0
+		over = |r| match BenchPlots.verdict(data, r) { Exceeds(_) => True, _ => False }
+		worst = match fits_.find_first(over) {
+			Ok(r) => r
+			Err(_) => fits_.fold([], |best, r| if best.is_empty() or steep(r) > steep(best) { r } else { best })
+		}
+		metric = Decode.text(worst, "metric")
+		if worst.is_empty() or (!over(worst) and steep(worst) < 1.35) {
+			{ tone: "", text: "", metric: "", lens: "", action: "" }
+		} else {
+			own = Decode.rows(data, "metrics").keep_if(|r| Decode.text(r, "case_id") == Decode.text(case_, "case_id"))
+			at = match BenchSuiteView.median_of(own, metric) {
+				Ok(n) => " ${BenchSuiteView.format_measure(Ok(n), metric)} at ${BenchPlots.case_label(case_)}."
+				Err(_) => ""
 			}
-		})
+			is_mem = metric.ends_with("bytes") or metric == "allocs"
+			limit = match BenchPlots.verdict(data, worst) {
+				Exceeds(name) => if trusted { ", above the declared limit of ${name}" } else { ", above the declared limit of ${name}, but the measurement has limits" }
+				_ => ""
+			}
+			{
+				tone: if over(worst) and trusted { "banner bad" } else { "banner warn" },
+				text: "${friendly(metric)}: ${Decode.text(worst, "class")} growth${limit}.${at}",
+				metric,
+				lens: if is_mem { "Memory" } else { "Scaling" },
+				action: if is_mem { "Open Memory" } else { "Plot ${friendly(metric)}" },
+			}
+		}
+	}
+
+	key_finding : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Engine.State(ctx, BenchSuiteView.Settings) -> Elem(ctx)
+	key_finding = |data, chosen_case, controls| {
+		found = data.map2(chosen_case, BenchSuiteView.finding)
 		Engine.when(
-			finding.map(|f| !f.text.is_empty()),
+			found.map(|f| !f.text.is_empty()),
 			|| Html.div_attrs(
-				[Engine.class_s(finding.map(|f| f.tone)), Engine.test_id("bench-key-finding")],
+				[Engine.class_s(found.map(|f| f.tone)), Engine.test_id("bench-key-finding")],
 				[
-					Engine.text_s(finding.map(|f| f.text)),
+					Engine.text_s(found.map(|f| f.text)),
 					Html.action_button(
-						finding.map(|f| f.action),
+						found.map(|f| f.action),
 						Engine.const(False),
 						[Engine.class("small")],
-						controls.update_by(finding, |s, f| { ..s, lens: f.lens, metric: f.metric }),
+						controls.update_by(found, |s, f| { ..s, lens: f.lens, metric: f.metric }),
 					),
 				],
 			),
@@ -230,7 +239,7 @@ BenchSuiteView := [].{
 		Html.div("bench-stat-line", [
 			BenchSuiteView.stat(metric.map(|name| "Measured growth (${friendly(name)})"), fit.map(|r| Decode.text(r, "class"))),
 			BenchSuiteView.stat(chosen_case.map(|r| {
-				label = Decode.text(r, "label")
+				label = BenchPlots.case_label(r)
 				if label.is_empty() { "Selected median" } else { "Median · ${label}" }
 			}), median.map2(metric, BenchSuiteView.format_measure)),
 			BenchSuiteView.stat(Engine.const("Allocation churn (exact)"), churn_ratio),
@@ -274,7 +283,7 @@ BenchSuiteView := [].{
 		Html.div("bench-case-list", [
 			Engine.each(cases.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "case_id"))), |row| {
 				id = row.field(|r| Decode.text(r, "case_id"))
-				label = row.field(|r| Decode.text(r, "label"))
+				label = row.field(BenchPlots.case_label)
 				median = medians.lift_row().map2(id, |values, key| values.get(key) ?? "—")
 				pressed = selected_id.lift_row().map2(id, |now, key| now == key)
 				Engine.element("button", [
@@ -557,14 +566,6 @@ BenchSuiteView := [].{
 			"suite-lenses",
 			[
 				Chart.view("bench-scaling", "Cost by size", plot, |id| [active.set(id)]),
-				Html.div("plot-legend", [
-					Html.span_s(Engine.const("Fitted median"), [Engine.class("plot-key")]),
-					Engine.element("span", [Engine.class("plot-key")], [Engine.element("span", [Engine.class("swatch-bars"), Engine.attr("aria-hidden", "true")], []), Engine.text("Middle 50% (thick bar) & 5–95% (thin bar)")]),
-					Engine.element("span", [Engine.class("plot-key")], [Engine.element("span", [Engine.class("swatch-hollow"), Engine.attr("aria-hidden", "true")], []), Engine.text("Below floor")]),
-					Engine.element("span", [Engine.class("plot-key")], [Engine.element("span", [Engine.class("swatch-diamond"), Engine.attr("aria-hidden", "true")], []), Engine.text("Outside fit")]),
-					Engine.element("span", [Engine.class("plot-key")], [Engine.element("span", [Engine.class("swatch-cross"), Engine.attr("aria-hidden", "true")], []), Engine.text("Failed")]),
-					Engine.element("span", [Engine.class("plot-key")], [Engine.element("span", [Engine.class("swatch-ring"), Engine.attr("aria-hidden", "true")], []), Engine.text("Drift or bimodal")]),
-				]),
 				Html.p_s(
 					data.map2(
 						metric,
@@ -581,53 +582,49 @@ BenchSuiteView := [].{
 					),
 					[Engine.class("muted")],
 				),
-				Html.p_s(data.map2(metric, |d, m| {
-					fit = BenchPlots.growth_for(d, m)
-					class = Decode.text(fit, "class")
-					decl = Decode.text(fit, "max_growth_declared")
-					passed = Decode.text(fit, "max_growth_passed")
-					verdict = if decl.is_empty() {
-						""
-					} else if passed == "0" or passed == "false" {
-						"exceeds declared ${decl} limit"
-					} else {
-						"within declared ${decl} limit"
-					}
-					if class.is_empty() {
-						""
-					} else {
-						Str.join_with(["Fitted growth · ${class}", verdict, BenchSuiteView.accuracy(m)].drop_if(Str.is_empty), " · ")
-					}
-				}), [Engine.class("bench-fit")]),
-				Engine.element("details", [Engine.class("bench-model")], [
-					Engine.element("summary", [], [Engine.text("Growth estimates")]),
-					ReportTable.named(
-					"Fit details",
-					[
-						BenchSuiteView.col("axis_name", "Axis"),
-						BenchSuiteView.col("class", "Class"),
-						BenchSuiteView.col("points", "Cases"),
-						BenchSuiteView.col("exponent", "Exponent"),
-						BenchSuiteView.col("r2", "R²"),
-						BenchSuiteView.col("misfit", "Misfit"),
-						BenchSuiteView.col("unsettled_reason", "Unsettled reason"),
-						BenchSuiteView.col("max_growth_declared", "Declared maximum"),
-					],
-					data.map2(metric, |d, m| Decode.rows(d, "growth").keep_if(|r| Decode.text(r, "metric") == m).map(|r|
-						r.map(|(key, value)| {
-							display = if ["exponent", "r2", "misfit"].contains(key) {
-								F64.from_str(value).map_ok(|n| Fmt.fixed(n, 3)) ?? value
-							} else {
-								value
-							}
-							(key, display)
-						})
-					)),
-					),
-				]),
+				Html.p_s(data.map2(metric, BenchSuiteView.fit_line), [Engine.class("bench-fit"), Engine.test_id("bench-fit")]),
 			],
 		)
 	}
+
+	## One line on how the plotted cost grew. The class carries the exponent.
+	fit_line : Decode.Slice, Str -> Str
+	fit_line = |data, metric| {
+		fit = BenchPlots.growth_for(data, metric)
+		class = Decode.text(fit, "class")
+		limit = match BenchPlots.verdict(data, fit) {
+			NoLimit => ""
+			Within(name) => "Within the declared limit of ${name}"
+			Exceeds(name) => "Exceeds the declared limit of ${name}"
+			NotJudged(name) => "Not judged against the declared limit of ${name}"
+		}
+		why = Decode.text(fit, "unsettled_reason")
+		Str.join_with([if class.is_empty() { "" } else { "Growth: ${class}" }, limit, why, BenchSuiteView.accuracy(metric)].drop_if(Str.is_empty), " · ")
+	}
+
+	fits : Signal(ctx, Decode.Slice) -> Elem(ctx)
+	fits = |data| ReportTable.named(
+		"Fit details",
+		[
+			BenchSuiteView.col("metric_label", "Metric"),
+			BenchSuiteView.col("axis_name", "Axis"),
+			BenchSuiteView.col("class", "Growth"),
+			BenchSuiteView.col("limit", "Declared limit"),
+			BenchSuiteView.col("points", "Cases"),
+			BenchSuiteView.col("r2", "R²"),
+			BenchSuiteView.col("misfit", "Misfit"),
+			BenchSuiteView.col("unsettled_reason", "Why it is unsettled"),
+		],
+		data.map(|d| Decode.rows(d, "growth").map(|r| [
+			("metric_label", friendly(Decode.text(r, "metric"))),
+			("limit", match BenchPlots.verdict(d, r) {
+				NoLimit => ""
+				Within(name) => "${name}: within"
+				Exceeds(name) => "${name}: exceeds"
+				NotJudged(name) => "${name}: not judged"
+			}),
+		].concat(r.map(|(key, value)| (key, if ["r2", "misfit"].contains(key) { F64.from_str(value).map_ok(|n| Fmt.fixed(n, 3)) ?? value } else { value }))))),
+	)
 
 	parameters : Signal(ctx, Decode.Slice), Signal(ctx, List(Str)), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.State(ctx, BenchSuiteView.Settings) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
@@ -732,6 +729,9 @@ BenchSuiteView := [].{
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	functions = |data, series_key, chosen, case_cell, focus, case_, allowed| {
 		rows = data.map2(series_key, |d, s| BenchPlots.function_rows(d, s).map(|r| r.append(("pretty_name", Fmt.pretty_fn(Decode.text(r, "name"))))))
+		frames = data.map2(rows, |d, rs| rs.concat(Decode.rows(d, "frames")))
+		choices = rows.map(DrawFlame.choices)
+		current = { frames, choices, focus: focus.signal() }.Engine.Signal.map(|v| DrawFlame.choice_id(v.frames, v.choices, v.focus))
 		has_via = rows.map(|rs| rs.any(|r| {
 			v = Decode.text(r, "via_callee")
 			!v.is_empty() and v != "—"
@@ -742,11 +742,7 @@ BenchSuiteView := [].{
 				Ok(n) => Fmt.share(n)
 				Err(_) => "—"
 			}
-			exp_fmt = match Decode.number(r, "exponent") {
-				Ok(n) => "n^${Fmt.fixed(n, 2)}"
-				Err(_) => "—"
-			}
-			r.concat([("share_fmt", share_fmt), ("exp_fmt", exp_fmt)])
+			r.append(("share_fmt", share_fmt))
 		}))
 		Engine.when(
 			case_.map2(series_key, |row, series| series == "cpu" and Decode.uint(row, "unwind_samples") + Decode.uint(row, "unwind_dropped") > 0 and BenchSuiteView.unwind(row).rate < 0.8),
@@ -764,8 +760,8 @@ BenchSuiteView := [].{
 							_ => []
 						},
 					),
-					Html.p("Lines show each function's inclusive share at each size (callers include callees, so lines do not stack to 100%). Growth exponents estimate how each function's share-weighted cost scales with size.", "muted"),
-					SliceUi.pick(rows, "frame_id", "pretty_name", "Inspect function and source", focus),
+					Html.p("A function's share includes everything it called, so the lines add up to more than 100%. The table says how each function's own share of the cost grows with the size.", "muted"),
+					SliceUi.pick_with(choices, "frame_id", "choice", "Function", current, focus),
 					Engine.when(
 						has_via,
 						|| ReportTable.named(
@@ -774,8 +770,7 @@ BenchSuiteView := [].{
 								BenchSuiteView.col("pretty_name", "Function"),
 								BenchSuiteView.col("module", "Module"),
 								BenchSuiteView.col("share_fmt", "Largest-case share"),
-								BenchSuiteView.col("exp_fmt", "Cost exponent"),
-								BenchSuiteView.col("class", "Class"),
+								BenchSuiteView.col("class", "Growth"),
 								BenchSuiteView.col("via_callee", "Via callee"),
 							],
 							table_rows,
@@ -786,8 +781,7 @@ BenchSuiteView := [].{
 								BenchSuiteView.col("pretty_name", "Function"),
 								BenchSuiteView.col("module", "Module"),
 								BenchSuiteView.col("share_fmt", "Largest-case share"),
-								BenchSuiteView.col("exp_fmt", "Cost exponent"),
-								BenchSuiteView.col("class", "Class"),
+								BenchSuiteView.col("class", "Growth"),
 							],
 							table_rows,
 						),
@@ -809,12 +803,14 @@ BenchSuiteView := [].{
 			pretty = Fmt.pretty_fn(Decode.text(r, "name"))
 			r.concat([("pretty_name", pretty), ("location_fmt", loc), ("caller_fmt", caller)])
 		}))
+		choices = sites.map(DrawFlame.choices)
+		current = { sites, choices, focus: focus.signal() }.Engine.Signal.map(|v| DrawFlame.choice_id(v.sites, v.choices, v.focus))
 		Html.div(
 			"suite-lenses",
 			[
 				BenchSuiteView.allocation_bars("Allocation traffic and working set", metrics),
 				Html.p_s(metrics.map(BenchSuiteView.churn), [Engine.class("muted")]),
-				SliceUi.pick(sites, "frame_id", "pretty_name", "Inspect allocation site", focus),
+				SliceUi.pick_with(choices, "frame_id", "choice", "Allocation site", current, focus),
 				ReportTable.named(
 					"Allocation sites for selected case",
 					[
@@ -852,9 +848,8 @@ BenchSuiteView := [].{
 			get = |key| BenchSuiteView.median_of(rows, key) ?? 0
 			requested = get("requested_bytes").max(get("alloc_bytes"))
 			peak = get("peak_live_bytes")
-			req_color = if peak > 0 and requested >= peak * 4 { "requested-high" } else { "requested" }
 			values = [
-				{ title: "Total bytes requested", key: "requested", color: req_color, value: requested },
+				{ title: "Total bytes requested", key: "requested", color: "requested", value: requested },
 				{ title: "Bytes copied while growing buffers", key: "copied", color: "copied", value: get("realloc_moved_bytes") },
 				{ title: "Peak live memory", key: "live", color: "live", value: peak },
 			]
@@ -926,6 +921,57 @@ BenchSuiteView := [].{
 		)
 	}
 
+	Fetched : { cpu : Api.Load, bytes : Api.Load }
+
+	## The recorded source, with the selected case's own stacks beside it.
+	source : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Decode.Row), Engine.Cell(st, Str), [Cpu, Memory] -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	source = |data, base, token, case_, focus, lead| {
+		request = base.map2(case_, |url, row| BenchSuiteView.case_url(url, row, "flame"))
+		blank : BenchSuiteView.Fetched
+		blank = { cpu: Waiting, bytes: Waiting }
+		Html.div(
+			"suite-panel",
+			[
+				Html.h2("What each line cost", ""),
+				Engine.when(
+					data.map(|d| Decode.rows(d, "sources").is_empty()),
+					|| Html.p("No source was recorded for this benchmark.", "muted"),
+					|| Engine.remount_on(
+						request,
+						|| Engine.state(
+							blank,
+							|held| {
+								ask = |series| request.lift().map2(token.lift(), |url, key| if url.is_empty() { ("", "") } else { ("${url}&series=${series}", key) })
+								get = |(url, key)| if url.is_empty() { [] } else { [Api.get(key, url)] }
+								failed = held.signal().map(|h| [h.cpu, h.bytes].fold("", |out, load| match load { Failed(why) => why, _ => out }))
+								Html.div(
+									"suite-lenses",
+									[
+										Engine.keep_current(ask("cpu"), get, held.on_result(|h, _, result| { ..h, cpu: Api.loaded(result) })),
+										Engine.keep_current(ask("alloc_bytes"), get, held.on_result(|h, _, result| { ..h, bytes: Api.loaded(result) })),
+										Engine.when(failed.map(|why| !why.is_empty()), || Html.p_s(failed.map(|why| "Some line costs could not be loaded. ${why}"), [Engine.class("banner warn")]), || Engine.text("")),
+										Engine.state(
+											"",
+											|picked| SourcePane.browse({
+												uid: "bench-source",
+												token: token.lift().lift(),
+												data: data.lift().lift(),
+												stacks: held.signal().lift().map(|h| { cpu: { doc: Api.contents(h.cpu), name: "cpu" }, bytes: { doc: Api.contents(h.bytes), name: "alloc_bytes" }, lead }),
+												focus: focus.signal(),
+												picked,
+											}),
+										),
+									],
+								)
+							},
+						),
+					),
+				),
+			],
+		)
+	}
+
 	flame_graph : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, Bool), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	flame_graph = |base, token, cases, case_, scenario, series_key, compare, focus| {
@@ -994,7 +1040,7 @@ BenchSuiteView := [].{
 			"Call-stack comparison",
 			"",
 			[
-				Engine.when(scenario.map(|fixed| !fixed), || SliceUi.pick(choices, "case_id", "label", "Compare sizes", compare), || Engine.text("")),
+				Engine.when(scenario.map(|fixed| !fixed), || SliceUi.pick(choices.map(|rs| rs.map(|r| r.append(("choice", BenchPlots.case_label(r))))), "case_id", "choice", "Compare with", compare), || Engine.text("")),
 				Engine.when(
 					request.map(|u| !u.is_empty()),
 					|| Engine.remount_on(
@@ -1026,3 +1072,32 @@ unique = |keys| keys.fold(
 		seen.append(key)
 	},
 )
+
+## The page once said "exceeds declared limit" about every metric, and
+## repeated the exponent that the class already gives.
+growth_page : Str, List((Str, Str)) -> Decode.Slice
+growth_page = |trust_, extra| {
+	fit = |metric, exponent| [("metric", metric), ("points", "6"), ("exponent", exponent), ("class", "n^${exponent} (quadratic)")].concat(extra)
+	[
+		("target", [[("trust_level", trust_)]]),
+		("run_meta", [[("headline_metric", "ns")]]),
+		("metrics", [[("case_id", "1"), ("metric", "ns"), ("median", "2000")]]),
+		("growth", [fit("ns", "1.91"), fit("alloc_bytes", "2.05")]),
+	]
+}
+
+expect {
+	limit = [("max_growth_declared", "Linear"), ("max_growth_over", "1"), ("max_growth_judged", "1")]
+	case_ = [("case_id", "1"), ("label", "size 64")]
+	found = BenchSuiteView.finding(growth_page("full", limit), case_)
+	limited = BenchSuiteView.finding(growth_page("caveat", limit), case_)
+	found.tone == "banner bad" and found.text == "Wall time: n^1.91 (quadratic) growth, above the declared limit of Linear. ${Fmt.unit(2000, "ns")} at size 64." and limited.tone == "banner warn"
+}
+
+## Without a limit steep growth is a caution, not a failure.
+expect BenchSuiteView.finding(growth_page("full", []), []).tone == "banner warn"
+
+expect {
+	page = growth_page("full", [("max_growth_declared", "Linear"), ("max_growth_over", "0"), ("max_growth_judged", "0")])
+	BenchSuiteView.fit_line(page, "ns").contains("Not judged against the declared limit of Linear") and !BenchSuiteView.fit_line(page, "alloc_bytes").contains("limit")
+}
