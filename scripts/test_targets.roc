@@ -1085,7 +1085,9 @@ ratchet! = |executable, directory, outcome| {
 	}
 	report : { baseline_status : Str, baseline_comparison : { improved : List({ statistic : Str }), next_command : Str } }
 	report = Json.parse(Path.read_utf8!(Path.join(directory, "improved/report.json"))?)?
-	if report.baseline_status != "improved" or report.baseline_comparison.improved.is_empty() or !report.baseline_comparison.improved.all(|change| change.statistic == "peak_live_bytes") or !report.baseline_comparison.next_command.contains("accept --baseline=ratchet.json") {
+	# PowerShell needs quotes around an argument with a dot in it.
+	accepts_ratchet = ["accept --baseline=ratchet.json", "accept '--baseline=ratchet.json'"].any(|command| report.baseline_comparison.next_command.contains(command))
+	if report.baseline_status != "improved" or report.baseline_comparison.improved.is_empty() or !report.baseline_comparison.improved.all(|change| change.statistic == "peak_live_bytes") or !accepts_ratchet {
 		return Err(StepFailed("observations below their ceilings were not reported as improvements"))
 	}
 	tightened = executable.output!(["accept", "--baseline=ratchet.json", "--report-dir=tightened"], directory)?
