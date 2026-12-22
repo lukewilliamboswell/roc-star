@@ -86,8 +86,8 @@ SolveView := [].{
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	answer = |claims, claim, vars, solutions, active, active_solution| Html.div("solve-answer", [
 		Engine.when(claims.map(|cs| cs.len() > 1), || SliceUi.pick(claims, "claim_id", "choice", "Show claim", active), || Engine.text("")),
-		# With one claim, the sentence at the top of the page has said this.
-		Engine.when(claims.map(|cs| cs.len() > 1), || Html.div("check-result", [
+		# With one claim and an input, the top of the page has said this.
+		Engine.when(claims.map2(vars, |cs, vs| cs.len() > 1 or vs.is_empty()), || Html.div("check-result", [
 			Html.span_s(claim.map(|c| Outcome.claim_words(c).text), [Engine.class_s(claim.map(|c| "suite-badge ${Outcome.tone_class(Outcome.claim_words(c).tone)}")), Engine.test_id("solve-verdict")]),
 			Engine.element("p", [Engine.test_id("solve-sentence")], [CheckPage.rich(claim.map2(vars, |c, vs| {
 				why = Outcome.claim_reason(c, vs)
