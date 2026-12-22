@@ -710,6 +710,20 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 		}
 	}
 
+	# A limit that cannot be judged says why.
+	unusual = plain.output!(["bench", "instant", "sizes without a type", "fractions", "--no-cpu"].concat(short), directory)?
+	sizes : { workloads : List({ name : Str, axes : List({ metric : Str }), cases : List({ label : Str }), max_growth : { judged : Bool, note : Str } }) }
+	sizes = Json.parse(report!({})?)?
+	says = |name, words| sizes.workloads.any(|w| w.name == name and !w.max_growth.judged and w.max_growth.note.contains(words))
+	whole = sizes.workloads.any(|w| w.name == "sizes without a type" and w.cases.map(|c| c.label) == ["size 1024", "size 4096", "size 16384", "size 32768", "size 65536"] and !w.max_growth.note.contains("cannot"))
+	unusual_text = Str.from_utf8_lossy(unusual.stdout_bytes)
+	if !whole or !says("fractions", "sizes must be whole numbers") or !unusual_text.contains("WARNING: fractions: max_growth Constant cannot be judged on these cases") {
+		return Err(StepFailed("sizes were not read as the numbers they are: ${Str.inspect(sizes)}\n${tail(unusual)}"))
+	}
+	if sizes.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns")) and !says("instant", " clock: give it larger sizes") {
+		return Err(StepFailed("a run shorter than a clock tick gave another reason: ${Str.inspect(sizes)}"))
+	}
+
 	# Stacks deeper than a sample keeps are whole at both ends.
 	deep = plain.output!(["bench", "deep"].concat(short), directory)?
 	deep_report : { workloads : List({ cases : List({ unwind : { max_depth : U64, rooted : U64, samples : U64 } }) }) }
