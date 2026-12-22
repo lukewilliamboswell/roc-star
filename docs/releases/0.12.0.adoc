@@ -53,6 +53,9 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
 * `replay`, `show`, `minimize` and `retain` read an input straight from a
   recording, for example `TARGET replay results.sqlite --finding=1`. `replay`
   exits with `0` only when the failure is gone, so it also verifies a fix.
+* `suite --memory-limit=MB` also holds profiles and benchmarks to the limit.
+  A profile that is too large or passes a limit is left out, with the reason,
+  and the times and counts of its benchmark stay.
 
 === Dashboard
 
