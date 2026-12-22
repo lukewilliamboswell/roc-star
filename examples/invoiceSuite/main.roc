@@ -76,6 +76,9 @@ fair = Fuzz.target_with({
 		}
 		Fuzz.keep
 	},
+	# Fuzzing also alters the saved example directly, which can go past the
+	# generator's ranges, so say here which inputs count.
+	valid: |{ total, people }| total <= 100_000_000 and people >= 1 and people <= 50,
 	show: Str.inspect,
 	examples: [Fuzz.example({ name: "ten dollars between three", revision: "1", make: || { total: 1000, people: 3 } })],
 })
