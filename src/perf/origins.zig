@@ -7,6 +7,11 @@
 //! is. A function's name and its lines do: `platform_declarations.txt` lists
 //! every function the platform and its package declare, with the lines each
 //! covers, and a function is the platform's when it lies on them.
+//!
+//! A closure has no name. A line that no declaration of the platform covers
+//! is not the platform's. One that a declaration covers may be either's: then
+//! only the function it is directly inlined into can tell, and where that
+//! cannot either, the origin is unknown. It is never guessed.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -48,7 +53,7 @@ fn covers(spans: []const Span, line: u32) bool {
     return false;
 }
 
-pub const Origin = enum { app, platform };
+pub const Origin = enum { app, platform, unknown };
 
 pub const Function = struct {
     /// As shown: `Engine.compile`, `take_node`, or `Engine:12#1` for a closure.
@@ -60,24 +65,21 @@ pub const Function = struct {
     /// The function this one is inlined into, where it is inlined at all.
     parent: ?u32 = null,
 };
+/// A line of the function's own code, or of a call in it, in its own module.
 pub const Row = struct { function: u32, line: u32 };
 
 /// What one build has under one of the platform's module names.
 const Module = struct {
+    name: []const u8,
     declarations: *const Declarations,
     app: u32 = 0,
     platform: u32 = 0,
-    /// Lines the application's functions of this module are known to cover.
-    app_lines: ?Span = null,
-    closures_on: u32 = 0,
-    closures_off: u32 = 0,
 
+    /// Whose the module is, when the build has code of one side alone. Every
+    /// program has a `main` of both.
     fn only(self: *const Module) ?Origin {
-        if (self.app > 0 and self.platform > 0) return null;
-        if (self.app > 0) return .app;
-        if (self.platform > 0) return .platform;
-        // Nothing but closures is left of the module.
-        return if (self.closures_on > 0 and self.closures_off == 0) .platform else .app;
+        if (std.mem.eql(u8, self.name, "main") or (self.app > 0) == (self.platform > 0)) return null;
+        return if (self.app > 0) .app else .platform;
     }
 
     fn coversLine(self: *const Module, line: u32) bool {
@@ -85,26 +87,42 @@ const Module = struct {
         while (it.next()) |spans| if (covers(spans.*, line)) return true;
         return false;
     }
-
-    /// A line on its own, in a module both sides have: the platform's only
-    /// where the application is not known to have code.
-    fn ofLine(self: *const Module, line: u32) Origin {
-        if (self.app_lines) |own| if (line >= own.first and line <= own.last) return .app;
-        return if (line != 0 and self.coversLine(line)) .platform else .app;
-    }
 };
 
 pub const Origins = struct {
     modules: std.StringHashMapUnmanaged(Module) = .empty,
+    /// All that the platform declares, by module.
+    table: Table = .empty,
     /// By function index; null for functions of other modules.
     functions: []const ?Origin = &.{},
 
-    /// The origin of code of `module` at `line` whose function is declared
-    /// elsewhere (a builtin inlined there). `around` is the origin of the
-    /// function of that module it is inlined into, when there is one.
+    /// The origin of code of `module` at `line`. `around` is the origin of
+    /// the function of that module it is in, or of the one its builtins are
+    /// inlined into.
     pub fn ofCode(self: *const Origins, module: []const u8, line: u32, around: ?Origin) Origin {
         const m = self.modules.getPtr(module) orelse return .app;
-        return m.only() orelse around orelse m.ofLine(line);
+        if (line != 0 and !m.coversLine(line)) return .app;
+        return m.only() orelse around orelse .unknown;
+    }
+
+    /// The origin of a function whose file the compiler did not record, by its
+    /// name and a line of its code in `module`; null when they do not tell.
+    pub fn ofName(self: *const Origins, module: []const u8, name: []const u8, line: u32) ?Origin {
+        const m = self.modules.getPtr(module) orelse return null;
+        const bare = bareName(name);
+        if (isEntryPoint(module, bare)) return .platform;
+        if (!isDeclarable(name) or std.mem.startsWith(u8, name, "roc__")) return null;
+        if (m.declarations.get(bare)) |spans| return if (covers(spans, line)) .platform else null;
+        // A function of another module of the platform, with code inlined in it.
+        var others = self.table.valueIterator();
+        while (others.next()) |declarations| if (declarations.contains(bare)) return null;
+        return .app;
+    }
+
+    /// Whether a function is one of the compiler's builtins, which have the
+    /// lines of their callers where no record of their own says otherwise.
+    pub fn isBuiltin(module: []const u8, name: []const u8) bool {
+        return std.mem.eql(u8, module, "Builtin") or (module.len == 0 and (std.mem.startsWith(u8, name, "list_") or std.mem.startsWith(u8, name, "dict_") or std.mem.startsWith(u8, name, "str_") or std.mem.startsWith(u8, name, "box_")));
     }
 
     pub fn ofFunction(self: *const Origins, index: u32) Origin {
@@ -120,90 +138,94 @@ fn isClosure(name: []const u8) bool {
     return std.mem.indexOfScalar(u8, name, '#') != null or std.mem.startsWith(u8, name, "boxy.");
 }
 
-/// The platform's `main.roc` provides these to the host, and no app can.
+/// The host's names for the functions the platform's `main.roc` provides.
 fn isEntryPoint(module: []const u8, bare: []const u8) bool {
-    if (!std.mem.eql(u8, module, "main")) return false;
-    const pure = std.mem.trimEnd(u8, bare, "!");
-    return std.mem.startsWith(u8, bare, "roc_star_") or std.mem.endsWith(u8, pure, "_for_host");
+    return std.mem.eql(u8, module, "main") and std.mem.startsWith(u8, bare, "roc_star_");
 }
 
-const Lines = struct { on: u32 = 0, off: u32 = 0, first: u32 = 0, last: u32 = 0 };
+/// How many rows of a function lie on the platform's declaration of its name,
+/// on others of the platform's, and on none.
+const Lines = struct { on: u32 = 0, others: u32 = 0, outside: u32 = 0 };
 
-/// Whose a named function is, or null when the evidence is too thin. A
-/// declaration line is exact. Rows are not: a function inlined in several
-/// places carries lines of its callers, sometimes more of them than its own.
-fn judge(declarations: *const Declarations, f: Function, bare: []const u8, rows: Lines) ?Origin {
+/// Whose a function is by its own name and lines, or null when they do not
+/// tell. Its rows are its callers' too where it is inlined, but all of them
+/// are lines of one file.
+fn judge(m: *const Module, f: Function, bare: []const u8, rows: Lines) ?Origin {
     if (isEntryPoint(f.module, bare)) return .platform;
-    const spans = declarations.get(bare) orelse {
-        for (derived) |d| if (std.mem.eql(u8, bare, d)) return null;
-        return .app;
-    };
-    if (f.line != 0) return if (covers(spans, f.line)) .platform else .app;
-    if (rows.on > 0 and rows.on * 4 >= rows.off) return .platform;
-    // One line alone may be a caller.
-    return if (rows.first != rows.last) .app else null;
+    const spans = if (isClosure(f.name)) null else m.declarations.get(bare);
+    if (f.line != 0) {
+        if (spans) |own| return if (covers(own, f.line)) .platform else .app;
+        if (!m.coversLine(f.line)) return .app;
+    } else {
+        if (rows.outside > 0) return .app;
+        if (spans != null and rows.on > 0) return .platform;
+    }
+    return if (spans == null and !isClosure(f.name) and !isDerived(bare)) .app else null;
+}
+
+fn isDerived(bare: []const u8) bool {
+    for (derived) |d| if (std.mem.eql(u8, bare, d)) return true;
+    return false;
 }
 
 pub fn find(a: Allocator, functions: []const Function, rows: []const Row) !Origins {
     const table = try a.create(Table);
     table.* = try parse(a, listing);
-    var self: Origins = .{};
+    var self: Origins = .{ .table = table.* };
     const origins = try a.alloc(?Origin, functions.len);
     @memset(origins, null);
+    for (functions) |f| {
+        const declarations = table.getPtr(f.module) orelse continue;
+        const module = try self.modules.getOrPut(a, f.module);
+        if (!module.found_existing) module.value_ptr.* = .{ .name = f.module, .declarations = declarations };
+    }
     const lines = try a.alloc(Lines, functions.len);
     @memset(lines, .{});
     for (rows) |row| {
         const f = functions[row.function];
         if (row.line == 0) continue;
-        const declarations = table.getPtr(f.module) orelse continue;
+        const m = self.modules.getPtr(f.module) orelse continue;
         const l = &lines[row.function];
-        const spans = declarations.get(bareName(f.name)) orelse &.{};
-        if (covers(spans, row.line)) l.on += 1 else l.off += 1;
-        l.first = if (l.first == 0) row.line else @min(l.first, row.line);
-        l.last = @max(l.last, row.line);
+        const spans = m.declarations.get(bareName(f.name)) orelse &.{};
+        if (covers(spans, row.line)) l.on += 1 else if (m.coversLine(row.line)) l.others += 1 else l.outside += 1;
     }
     for (functions, lines, origins) |f, l, *origin| {
-        const declarations = table.getPtr(f.module) orelse continue;
-        const module = try self.modules.getOrPut(a, f.module);
-        if (!module.found_existing) module.value_ptr.* = .{ .declarations = declarations };
-        const m = module.value_ptr;
-        if (isClosure(f.name)) {
-            const line = if (f.line != 0) f.line else l.first;
-            if (line == 0) continue;
-            if (m.coversLine(line)) m.closures_on += 1 else m.closures_off += 1;
-            continue;
-        }
-        origin.* = judge(declarations, f, bareName(f.name), l);
+        const m = self.modules.getPtr(f.module) orelse continue;
+        origin.* = judge(m, f, bareName(f.name), l);
         switch (origin.* orelse continue) {
             .platform => m.platform += 1,
-            .app => {
-                m.app += 1;
-                const first = if (f.line != 0) f.line else l.first;
-                if (first == 0) continue;
-                // Only the declaration is exact; rows may stray.
-                const last = if (f.line == 0 or l.last < f.line) first else l.last;
-                m.app_lines = if (m.app_lines) |own| .{ .first = @min(own.first, first), .last = @max(own.last, last) } else .{ .first = first, .last = last };
-            },
+            .app => m.app += 1,
+            .unknown => unreachable,
         }
     }
-    // Closures, and functions with too little evidence of their own.
-    for (functions, lines, origins, 0..) |f, l, *origin, index| {
+    const judged = try a.dupe(?Origin, origins);
+    for (functions, origins, 0..) |f, *origin, index| {
         if (origin.* != null) continue;
         const m = self.modules.getPtr(f.module) orelse continue;
-        origin.* = m.only() orelse enclosing(functions, origins, @intCast(index)) orelse m.ofLine(if (f.line != 0) f.line else l.first);
+        origin.* = m.only() orelse enclosing(functions, judged, @intCast(index)) orelse .unknown;
     }
     self.functions = origins;
     return self;
 }
 
-/// The origin of the innermost function of the same module that function
-/// `index` is inlined into.
-fn enclosing(functions: []const Function, origins: []const ?Origin, index: u32) ?Origin {
+/// The origin of the innermost judged function that function `index` is
+/// inlined into, when every function up to it is of the same module. Code of
+/// another module in between calls whatever it was given, and so may a
+/// function of the platform, except those of its `main`.
+///
+/// The platform's `main` makes no closure, as a test here checks, so one that
+/// code of another module calls is the application's.
+fn enclosing(functions: []const Function, judged: []const ?Origin, index: u32) ?Origin {
     var at = functions[index].parent;
     var hops: usize = 0;
     while (at) |parent| : (hops += 1) {
+        const module = functions[parent].module;
         if (hops == 64) return null;
-        if (std.mem.eql(u8, functions[parent].module, functions[index].module)) if (origins[parent]) |origin| return origin;
+        if (!std.mem.eql(u8, module, functions[index].module)) {
+            const known = module.len > 0 and module[0] != '<';
+            return if (known and isClosure(functions[index].name) and std.mem.eql(u8, functions[index].module, "main")) .app else null;
+        }
+        if (judged[parent]) |origin| return if (origin == .app or std.mem.eql(u8, functions[parent].module, "main")) origin else null;
         at = functions[parent].parent;
     }
     return null;
@@ -296,8 +318,7 @@ pub fn declares(declared: *const Declared, name: []const u8, line: u32) bool {
 /// the methods the compiler writes are declared nowhere.
 pub fn isDeclarable(name: []const u8) bool {
     if (name.len == 0 or std.mem.indexOfAny(u8, name, ":#~<> ") != null or isClosure(name)) return false;
-    for (derived) |d| if (std.mem.eql(u8, bareName(name), d)) return false;
-    return true;
+    return !isDerived(bareName(name));
 }
 
 fn listModule(a: Allocator, out: *std.ArrayList(u8), module: []const u8, source: []const u8) !void {
@@ -426,7 +447,7 @@ test "a module both sides have is split by declaration, never by name" {
         }, &.{});
         for (0..2) |i| try std.testing.expectEqual(Origin.platform, o.ofFunction(@intCast(i)));
         try std.testing.expectEqual(Origin.platform, o.ofFunction(3));
-        try std.testing.expectEqual(Origin.platform, o.ofCode("Engine", 9, null));
+        try std.testing.expectEqual(Origin.platform, o.ofCode("Engine", compile, null));
     }
     // The application's own module, even with a function the platform's has.
     {
@@ -452,11 +473,86 @@ test "a module both sides have is split by declaration, never by name" {
             .{ .name = "cases", .module = "main", .line = 90, .parent = null },
             .{ .name = "target", .module = "main", .line = 140, .parent = null },
         }, &.{ .{ .function = 0, .line = 4 }, .{ .function = 0, .line = 9 } });
-        for ([_]Origin{ .app, .platform, .platform, .app, .platform, .platform, .app, .app, .app }, 0..) |expected, i| {
+        // Two closures on lines of the platform's, inlined into nothing.
+        for ([_]Origin{ .app, .platform, .unknown, .app, .platform, .platform, .unknown, .app, .app }, 0..) |expected, i| {
             try std.testing.expectEqual(expected, o.ofFunction(@intCast(i)));
         }
         // A builtin inlined in either is the side's it is inlined into.
-        try std.testing.expectEqual(Origin.platform, o.ofCode("Engine", 6, .platform));
-        try std.testing.expectEqual(Origin.app, o.ofCode("Engine", 6, null));
+        try std.testing.expectEqual(Origin.platform, o.ofCode("Engine", compile, .platform));
+        try std.testing.expectEqual(Origin.app, o.ofCode("Engine", 6, .app));
+
+        try std.testing.expectEqual(Origin.unknown, o.ofCode("Engine", compile, null));
     }
+}
+
+test "the platform's main.roc makes no closure" {
+    const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "platform/main.roc", std.testing.allocator, .limited(1 << 20));
+    defer std.testing.allocator.free(source);
+    var lines = std.mem.tokenizeAny(u8, source, "\r\n");
+    while (lines.next()) |line| {
+        if (line[0] == '#') continue;
+        const bar = std.mem.indexOfScalar(u8, line, '|') orelse continue;
+        // `name = |arguments| body`, or `name = || body`.
+        try std.testing.expect(std.mem.endsWith(u8, line[0..bar], " = ") and std.ascii.isLower(line[0]));
+        const end = std.mem.indexOfScalarPos(u8, line, bar + 1, '|').?;
+        try std.testing.expect(std.mem.indexOfScalar(u8, line[end + 1 ..], '|') == null);
+    }
+}
+
+test "a line that two main.roc files have never decides whose code it is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const table = try parse(a, listing);
+    const run_line = table.get("main").?.get("run_for_host!").?[0].first;
+    const plan_line = table.get("main").?.get("plan_for_host").?[0].first;
+    // Between two declarations there is a line of neither.
+    try std.testing.expect(!covers(table.get("main").?.get("run_for_host!").?, run_line + 1));
+    const functions = [_]Function{
+        // The host's call of the platform, and what the compiler puts in it.
+        .{ .name = "roc_star_run", .module = "main", .line = 0 },
+        .{ .name = "main:9#1", .module = "main", .line = run_line, .parent = 0 },
+        .{ .name = "run_for_host!", .module = "main", .line = run_line, .parent = 1 },
+        // The app's closure, given to the platform, on the platform's lines:
+        // one line, a line and the next, and with a line of its own.
+        .{ .name = "Fuzz:301#3", .module = "Fuzz", .line = 301, .parent = 2 },
+        .{ .name = "main:133#1", .module = "main", .line = 0, .parent = 3 },
+        .{ .name = "main:133#2", .module = "main", .line = 0, .parent = 3 },
+        .{ .name = "main:133#3", .module = "main", .line = plan_line, .parent = 3 },
+        .{ .name = "main:133#4", .module = "main", .line = run_line + 1, .parent = 3 },
+        // Called from the app's function.
+        .{ .name = "on_bytes", .module = "main", .line = 84 },
+        .{ .name = "main:133#5", .module = "main", .line = plan_line, .parent = 8 },
+        // Compiled on its own: nothing says who calls it.
+        .{ .name = "main:133#6", .module = "main", .line = plan_line },
+        .{ .name = "main:133#7", .module = "main", .line = 0, .parent = 12 },
+        .{ .name = "decode_input_with", .module = "", .line = 0 },
+        .{ .name = "Fuzz.target_with!", .module = "Fuzz", .line = table.get("Fuzz").?.get("target_with!").?[0].first },
+    };
+    const o = try find(a, &functions, &.{
+        .{ .function = 4, .line = plan_line },
+        .{ .function = 5, .line = plan_line },
+        .{ .function = 5, .line = plan_line + 1 },
+    });
+    for ([_]Origin{ .platform, .platform, .platform, .platform, .app, .app, .app, .app, .app, .app, .unknown, .unknown }, 0..) |expected, i| {
+        try std.testing.expectEqual(expected, o.ofFunction(@intCast(i)));
+    }
+    // Code without a function of its own: beside the platform's line it is
+    // the app's, on it only the function around it tells.
+    try std.testing.expectEqual(Origin.app, o.ofCode("main", run_line + 1, .platform));
+    try std.testing.expectEqual(Origin.platform, o.ofCode("main", run_line, .platform));
+    try std.testing.expectEqual(Origin.unknown, o.ofCode("main", run_line, null));
+    // A function without a file is known by its name and its line together.
+    const selected = table.get("main").?.get("selected").?[0].first;
+    try std.testing.expectEqual(Origin.platform, o.ofName("main", "selected", selected).?);
+    try std.testing.expectEqual(null, o.ofName("main", "selected", run_line));
+    try std.testing.expectEqual(Origin.app, o.ofName("main", "round_trip", run_line).?);
+    try std.testing.expectEqual(null, o.ofName("main", "decode_input_with", run_line));
+    // Fuzz.roc is the platform's alone here, whatever the code in it is part of.
+    try std.testing.expectEqual(Origin.platform, o.ofCode("Fuzz", 0, .app));
+    try std.testing.expectEqual(null, o.ofName("main", "main:133#1", plan_line));
+    // A platform that is alone but for closures it may have made is not
+    // enough: every program has a main.roc of its own.
+    const alone = try find(a, functions[0..3] ++ &[_]Function{.{ .name = "main:133#1", .module = "main", .line = plan_line }}, &.{});
+    try std.testing.expectEqual(Origin.unknown, alone.ofFunction(3));
 }
