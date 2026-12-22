@@ -17,7 +17,7 @@ pub const Digest = [16]u8;
 pub const File = struct {
     /// The path in the program, or the module name an older compiler gives.
     path: []const u8,
-    /// MD5 of the source as the compiler read it (see `digestOf`).
+    /// The source's checksum (see `digestOf`).
     md5: ?Digest = null,
     /// The module name: no folder, no `.roc`.
     base: []const u8,
@@ -35,11 +35,11 @@ pub const File = struct {
         return isPath(f.path);
     }
 
-    /// The end of the file's path on disk, as far as the build says: without
-    /// `..` and without a name in angle brackets.
-    pub fn onDisk(f: *const File) []const u8 {
+    /// The end of the file's path on disk: without `..` and without a name in
+    /// angle brackets. Null when the build does not say where the file is.
+    pub fn onDisk(f: *const File) ?[]const u8 {
         if (inside(f.path, "<roc-packages>")) |rest| return rest;
-        if (f.path[0] == '<') return std.fs.path.basenamePosix(f.path);
+        if (f.path[0] == '<') return null;
         var rest = f.path;
         while (std.mem.startsWith(u8, rest, "../")) rest = rest[3..];
         return rest;
@@ -74,17 +74,10 @@ pub fn join(a: Allocator, directory: []const u8, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/{s}", .{ folder, file });
 }
 
-/// MD5 of a source as the compiler reads it: with LF line endings.
-pub fn digestOf(text: []const u8) Digest {
-    var md5: std.crypto.hash.Md5 = .init(.{});
-    var rest = text;
-    while (std.mem.indexOf(u8, rest, "\r\n")) |at| {
-        md5.update(rest[0..at]);
-        rest = rest[at + 1 ..];
-    }
-    md5.update(rest);
+/// The checksum the compiler states: MD5 of the file's bytes on disk.
+pub fn digestOf(bytes: []const u8) Digest {
     var digest: Digest = undefined;
-    md5.final(&digest);
+    std.crypto.hash.Md5.hash(bytes, &digest, .{});
     return digest;
 }
 
@@ -237,15 +230,15 @@ test "paths join and end as on disk" {
     for ([_][2][]const u8{
         .{ "../../util/Text.roc", "util/Text.roc" },
         .{ "<roc-packages>/4zta/Json.roc", "4zta/Json.roc" },
-        .{ "<roc-module>/0303/main.roc", "main.roc" },
     }) |row| {
         const file: File = .init(row[0], null);
-        try std.testing.expectEqualStrings(row[1], file.onDisk());
+        try std.testing.expectEqualStrings(row[1], file.onDisk().?);
     }
+    const lost: File = .init("<roc-module>/0303/main.roc", null);
+    try std.testing.expectEqual(null, lost.onDisk());
 }
 
-test "a checksum is of the source with LF line endings" {
-    try std.testing.expectEqual(digestOf("a\nb\n"), digestOf("a\r\nb\r\n"));
-    try std.testing.expect(!std.mem.eql(u8, &digestOf("a\rb"), &digestOf("a\nb")));
+test "a checksum is of the bytes on disk, line endings and all" {
+    try std.testing.expect(!std.mem.eql(u8, &digestOf("a\r\nb\r\n"), &digestOf("a\nb\n")));
     try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72", &std.fmt.bytesToHex(digestOf("abc"), .lower));
 }
