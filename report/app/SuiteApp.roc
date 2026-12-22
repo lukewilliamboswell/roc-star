@@ -177,7 +177,7 @@ SuiteApp := [].{
 			"model" => check(["run", "rules", "traces", "frontier", "events", "edges", "claims"])
 			"fuzz" => check(["progress", "examples", "regions", "goals", "trace_events", "trace_rules", "findings", "frontier"])
 			"solve" => check(["claims", "variables", "blast_ops", "eval_nodes"])
-			_ => ["run_meta", "target", "notes"]
+			_ => ["run_meta", "target", "notes", "commands"]
 		}
 	}
 
