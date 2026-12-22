@@ -21,6 +21,7 @@ const suite = @import("suite_command.zig");
 const suite_wire = @import("suite_wire.zig");
 const trace_validate = @import("trace_validate.zig");
 const crash_probe = @import("crash_probe.zig");
+const crash_stack = @import("crash_stack.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -2027,6 +2028,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.
+    crash_stack.reserve();
     loadGoals();
     quality.healthGoalInventory(goal_tracker.count);
     coverage.register();
