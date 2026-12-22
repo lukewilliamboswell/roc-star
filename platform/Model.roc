@@ -1013,6 +1013,90 @@ Model := [].{
 		}
 	}
 
+	## Steps of a machine that a recorder cannot see, such as a message lost on
+	## the network. [`hidden_steps`](#Model.hidden_steps) makes the `hidden` of
+	## a [`TraceTarget`](#Model.TraceTarget) from one.
+	##
+	## - `events` lists the hidden events that can happen in a state. It is
+	##   their only guard: `allows` is not asked about them. List as few as
+	##   you can, each only where it can happen. An event that is always
+	##   possible, or that can lead to any state, explains any recording.
+	## - `max_states` is the most states the run may be in at one time.
+	## - `max_steps` is the most hidden steps between two recorded events.
+	##
+	## Reaching either limit leaves the recording undecided. It is then
+	## neither accepted nor rejected.
+	HiddenSteps(state, event) := {
+		events : state -> List(event),
+		max_states : U64 ?? 1000,
+		max_steps : U64 ?? 10,
+	}
+
+	## Whether a [`TraceTarget`](#Model.TraceTarget) looks for steps that the
+	## recorder could not see. Make one with
+	## [`hidden_steps`](#Model.hidden_steps).
+	Hidden(state, event) := [
+		AllRecorded,
+		Hidden({ events : state -> List(event), max_states : U64, max_steps : U64, improve : List(PossibleState(state)), List(PossibleState(state)), U64 -> { known : List(PossibleState(state)), changed : List(PossibleState(state)), full : Bool } }),
+	]
+
+	## A state the run may be in, with the fewest hidden steps that lead to it
+	## and the goals that every such shortest way reached.
+	PossibleState(state) : { state : state, hidden : U64, reached : List(Str) }
+
+	## Let a recording be explained with steps that it does not hold.
+	##
+	## ```roc
+	## losses : Model.Hidden(State, Event)
+	## losses = Model.hidden_steps({ events: |state| state.in_flight.map(|id| Lose(id)) })
+	## ```
+	##
+	## Write the type of the result, as here: the function in `events` needs it.
+	hidden_steps : HiddenSteps(state, event) -> Hidden(state, event)
+		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher]
+	hidden_steps = |{ events, max_states, max_steps }| Hidden({ events, max_states, max_steps, improve: improve_possible })
+
+	## What [`check_trace_hidden`](#Model.check_trace_hidden) concluded.
+	##
+	## - `Explained`: the machine allows the run. `hidden_steps` is the fewest
+	##   hidden steps that any explanation needs, and 0 when the recording
+	##   needs none. `without` is the verdict of
+	##   [`check_trace`](#Model.check_trace) on the recorded events alone: when
+	##   it is not `Accepted`, only the hidden steps excuse the run. `states`
+	##   is the most states the run may have been in at one time. `reached`
+	##   names the goals that every explanation with the fewest hidden steps
+	##   reaches.
+	## - `Refuted`: every explanation ends in a broken rule, a refused event or
+	##   an unfinished state. `verdict` is where the explanations that got
+	##   farthest end, for the one with the fewest hidden steps, and `states`
+	##   is how many states were tried there.
+	## - `Undecided`: a limit was reached before the recorded event `at`, or
+	##   after the last one when `at` is their number.
+	HiddenVerdict(state, event) := [
+		Explained({ hidden_steps : U64, states : U64, state : state, reached : List(Str), unreached : List(Str), without : TraceVerdict(state, event) }),
+		Refuted({ verdict : TraceVerdict(state, event), states : U64 }),
+		Undecided({ at : U64, limit : [MaxStates(U64), MaxSteps(U64)] }),
+	].{
+
+		## Compare two verdicts for equality.
+		is_eq : _
+	}
+
+	## [`check_trace`](#Model.check_trace) for a run with steps that the
+	## recorder could not see. Before each recorded event, and after the last,
+	## the run may take hidden steps, so it may be in one of several states.
+	##
+	## Rules are checked in every one of those states and on every step,
+	## hidden ones too. An explanation that breaks a rule is dropped, because
+	## the run may not have gone that way. The program is refuted only when no
+	## explanation is left.
+	##
+	## ```roc
+	## Model.check_trace_hidden(link, { allows, finished, hidden: Model.hidden_steps({ events }) }, [Send(1), Send(1), Deliver(1)])
+	## ```
+	check_trace_hidden : Machine(state, event), { allows : state, event -> Try({}, Str), finished : state -> Bool, hidden : Hidden(state, event) }, List(event) -> HiddenVerdict(state, event)
+	check_trace_hidden = |machine, checks, events| explain_hidden(machine, machine.init, checks, events)
+
 	## An `allows` for [`check_trace`](#Model.check_trace) that asks the
 	## machine's `enabled`: an event is allowed in a state when `enabled`
 	## lists it there, and refused with the same reason everywhere else. Use
@@ -1188,6 +1272,12 @@ Model := [].{
 	##   `import "recordings/run.recording" as run : List(U8)` and declare them
 	##   with `Fuzz.saved({ name: "a full run", revision: "1", bytes: run })`.
 	##
+	## - `hidden` names steps of the machine that the recorder cannot see; see
+	##   [`hidden_steps`](#Model.hidden_steps). Leave it out when every step
+	##   is recorded.
+	## - `snapshot_sync` starts from a state read from row 1 instead of `init`;
+	##   see [`trace_target_from_snapshot`](#Model.trace_target_from_snapshot).
+	##
 	## `row` is a record whose fields name the columns the query selects.
 	## Columns the record does not name are skipped. Each field's type says
 	## what the column holds:
@@ -1223,6 +1313,7 @@ Model := [].{
 		finished : state -> Bool,
 		examples : List(Fuzz.Example(List(U8))) ?? [],
 		snapshot_sync : SnapshotSync(state, row) ?? FromInit,
+		hidden : Hidden(state, event) ?? AllRecorded,
 	}
 
 	## Type-only name for a recording row's codec marker. Roc resolves this
@@ -1315,6 +1406,10 @@ Model := [].{
 	## decoded event with its index. For an accepted recording the verdict's
 	## line names the goals it did not reach.
 	##
+	## With `hidden`, a recording that reached a limit is inconclusive and
+	## fails nothing. [`check_recording`](#Model.check_recording) gives it as
+	## `Unreadable`, with the reason.
+	##
 	## The machine's goals are declared to the runner as they are for
 	## [`apply_target`](#Model.apply_target), so `replay` names the goals an
 	## accepted recording reached, and `check` grades them over the
@@ -1336,12 +1431,16 @@ Model := [].{
 				match found.verdict {
 					Accepted(run) => {
 						fuzz_coverage!(Apply, found.events.len())
-						if found.snapshot_mode {
-							Telemetry.row!(30, [("from_snapshot", "true")])
-						}
+						trace_facts!(found)
 						kept!(run.reached)
 					}
-					refused => crash trace_rejection(refused, { events: found.events.len(), records: found.records })
+					refused => match found.explained {
+						Unsettled(_) => {
+							trace_facts!(found)
+							Fuzz.reject
+						}
+						_ => crash rejection_text(refused, found)
+					}
 				}
 			},
 			show: |bytes| recording_listing(recorded(config, bytes), bytes),
@@ -5766,14 +5865,25 @@ lift_ref_rule = |rule| match rule {
 	StepSometimes(name, fn) => StepSometimes(name, |{ before: RefState.(b), event, after: RefState.(a) }| fn({ before: b.ref, event, after: a.ref }))
 }
 
-recorded : Model.TraceTarget(state, event, row), List(U8) -> { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }
+## What a target found in a recording. `explained` says what the search for
+## hidden steps added: nothing, when the target names none or the recording
+## never reached the machine.
+Recorded(state, event) : {
+	verdict : Model.TraceVerdict(state, event),
+	events : List(event),
+	records : Try(U64, [Null]),
+	snapshot_mode : Bool,
+	explained : [Nothing, Needed({ steps : U64, states : U64, without : Str }), Tried(U64), Unsettled(Str)],
+}
+
+recorded : Model.TraceTarget(state, event, row), List(U8) -> Recorded(state, event)
 	where [row.Model.Columns]
 recorded = |config, bytes| {
 	is_snapshot = match config.snapshot_sync {
 		FromInit => Bool.False
 		FromSnapshot(_) => Bool.True
 	}
-	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null), snapshot_mode: is_snapshot }
+	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null), snapshot_mode: is_snapshot, explained: Nothing }
 	if bytes.is_empty() {
 		return unreadable("the recording does not state its integrity: the file is empty. ${header_advice}")
 	}
@@ -5786,7 +5896,7 @@ recorded = |config, bytes| {
 		Ok(stated) => {
 			match header_refusal(stated, config.needs) {
 				Err(verdict) => {
-					return { verdict, events: [], records: stated.records, snapshot_mode: is_snapshot }
+					return { verdict, events: [], records: stated.records, snapshot_mode: is_snapshot, explained: Nothing }
 				}
 				Ok({}) => {}
 			}
@@ -5806,8 +5916,7 @@ recorded = |config, bytes| {
 							Err(reason) => unreadable(reason)
 							Ok([]) => unreadable("`decode` made no events of ${rows_of(held)}, and a run with no events breaks no rule")
 							Ok(events) => {
-								verdict = Model.check_trace(config.machine, { allows: config.allows, finished: config.finished }, events)
-								{ verdict, events, records: stated.records, snapshot_mode: Bool.False }
+								judged(config, config.machine.init, events, { records: stated.records, snapshot_mode: Bool.False })
 							}
 						}
 						FromSnapshot(sync_fn) => {
@@ -5826,8 +5935,7 @@ recorded = |config, bytes| {
 								Err(reason) => unreadable(reason)
 								Ok([]) => unreadable("`decode` made no events from the rows after the snapshot, and a run with no events breaks no rule")
 								Ok(events) => {
-									verdict = Model.check_trace_from(config.machine, start_state, { allows: config.allows, finished: config.finished }, events)
-									{ verdict, events, records: stated.records, snapshot_mode: Bool.True }
+									judged(config, start_state, events, { records: stated.records, snapshot_mode: Bool.True })
 								}
 							}
 						}
@@ -5837,6 +5945,237 @@ recorded = |config, bytes| {
 		}
 	}
 }
+
+judged : Model.TraceTarget(state, event, row), state, List(event), { records : Try(U64, [Null]), snapshot_mode : Bool } -> Recorded(state, event)
+judged = |config, start, events, { records, snapshot_mode }| {
+	count = events.len()
+	answer = |verdict, explained| { verdict, events, records, snapshot_mode, explained }
+	match config.hidden {
+		AllRecorded => answer(Model.check_trace_from(config.machine, start, { allows: config.allows, finished: config.finished }, events), Nothing)
+		_ => match explain_hidden(config.machine, start, { allows: config.allows, finished: config.finished, hidden: config.hidden }, events) {
+			Explained({ hidden_steps, states, state, reached: met, unreached, without }) => answer(
+				Accepted({ state, reached: met, unreached }),
+				Needed({ steps: hidden_steps, states, without: if (without.is_accepted()) "" else trace_rejection(without, { events: count, records }) }),
+			)
+			Refuted({ verdict, states }) => answer(verdict, Tried(states))
+			Undecided({ at, limit }) => {
+				place = if (at == count) "after the last of ${counted_events(count)}" else "before event ${at.to_str()} of ${counted_events(count)}"
+				why = match limit {
+					MaxStates(most) => "${place} the run may be in more than ${most.to_str()} states. List fewer hidden events, or raise `max_states`"
+					MaxSteps(most) => "${place} more than ${most.to_str()} hidden steps still lead to new states. List fewer hidden events, or raise `max_steps`"
+				}
+				answer(Unreadable(why), Unsettled(why))
+			}
+		}
+	}
+}
+
+## The most explanations of a run kept apart are one for each state it may be
+## in: how it got there matters only for the number of hidden steps and the
+## goals.
+explain_hidden : Model.Machine(state, event), state, { allows : state, event -> Try({}, Str), finished : state -> Bool, hidden : Model.Hidden(state, event) }, List(event) -> Model.HiddenVerdict(state, event)
+explain_hidden = |machine, start, { allows, finished, hidden }, events| {
+	rules = sorted(machine.rules)
+	# The recorded events alone, first: a recording that needs no hidden step
+	# is accepted as it is without them.
+	without = Model.check_trace_from(machine, start, { allows, finished }, events)
+	search = match (hidden, without) {
+		(_, Accepted({ state, reached: met, unreached })) => {
+			return Explained({ hidden_steps: 0, states: 1, state, reached: met, unreached, without })
+		}
+		(_, ViolatedAtStart(_)) | (AllRecorded, _) => {
+			return Refuted({ verdict: without, states: 1 })
+		}
+		(Hidden(limits), _) => limits
+	}
+	improve = search.improve
+	var $possible = [{ state: start, hidden: 0, reached: reached(rules.goals, start, []) }]
+	var $most = 1.U64
+	var $at = 0.U64
+	for event in events {
+		open = match reach_hidden(machine, rules, search, $possible) {
+			Err(limit) => {
+				return Undecided({ at: $at, limit })
+			}
+			Ok(found) => found
+		}
+		$most = U64.max($most, open.len())
+		var $next = []
+		var $failed = []
+		for from in open {
+			match allows(from.state, event) {
+				Err(why) => {
+					$failed = $failed.append({ hidden: from.hidden, verdict: Refused({ at: $at, event, state: from.state, why }) })
+				}
+				Ok(_) => match rule_step(machine, rules, from, event) {
+					Err({ rule, after }) => {
+						$failed = $failed.append({ hidden: from.hidden, verdict: Violated({ rule, at: $at, event, before: from.state, after }) })
+					}
+					Ok(entry) => {
+						$next = $next.append(entry)
+					}
+				}
+			}
+		}
+		if $next.is_empty() {
+			return Refuted({ verdict: fewest_hidden($failed, without), states: open.len() })
+		}
+		$possible = improve([], $next, search.max_states).known
+		$at = $at + 1
+	}
+	open = match reach_hidden(machine, rules, search, $possible) {
+		Err(limit) => {
+			return Undecided({ at: $at, limit })
+		}
+		Ok(found) => found
+	}
+	ended = open.keep_if(|one| finished(one.state))
+	least = ended.fold(U64.highest, |so_far, one| U64.min(so_far, one.hidden))
+	match ended.keep_if(|one| one.hidden == least) {
+		[] => Refuted({ verdict: fewest_hidden(open.map(|one| { hidden: one.hidden, verdict: Unfinished({ state: one.state }) }), without), states: open.len() })
+		[first, .. as others] => {
+			met = others.fold(first.reached, |so_far, one| so_far.keep_if(|name| one.reached.contains(name)))
+			goals_in_order = waiting(rules.goals, rules.step_goals)
+			Explained({
+				hidden_steps: least,
+				states: U64.max($most, open.len()),
+				state: first.state,
+				reached: goals_in_order.keep_if(|name| met.contains(name)),
+				unreached: goals_in_order.drop_if(|name| met.contains(name)),
+				without,
+			})
+		}
+	}
+}
+
+## Every state that hidden steps can lead to, the given ones included.
+reach_hidden : Model.Machine(state, event), Sorted(state, event), { events : state -> List(event), max_states : U64, max_steps : U64, improve : List(Model.PossibleState(state)), List(Model.PossibleState(state)), U64 -> { known : List(Model.PossibleState(state)), changed : List(Model.PossibleState(state)), full : Bool } }, List(Model.PossibleState(state)) -> Try(List(Model.PossibleState(state)), [MaxStates(U64), MaxSteps(U64)])
+reach_hidden = |machine, rules, { events, max_states, max_steps, improve }, start| {
+	var $known = start
+	var $changed = start
+	var $steps = 0.U64
+	if start.len() > max_states {
+		return Err(MaxStates(max_states))
+	}
+	while !$changed.is_empty() {
+		var $found = []
+		for from in $changed {
+			for event in events(from.state) {
+				match rule_step(machine, rules, from, event) {
+					# The run did not go this way, or it broke the rule unseen.
+					Err(_) => {}
+					Ok(entry) => {
+						$found = $found.append({ ..entry, hidden: entry.hidden + 1 })
+					}
+				}
+			}
+		}
+		better = improve($known, $found, max_states)
+		if better.full {
+			return Err(MaxStates(max_states))
+		}
+		if !better.changed.is_empty() and $steps == max_steps {
+			return Err(MaxSteps(max_steps))
+		}
+		$known = better.known
+		$changed = better.changed
+		$steps = $steps + 1
+	}
+	Ok($known)
+}
+
+## Take one step, unless it breaks a rule.
+rule_step : Model.Machine(state, event), Sorted(state, event), Model.PossibleState(state), event -> Try(Model.PossibleState(state), { rule : Str, after : state })
+rule_step = |machine, rules, from, event| {
+	step = { before: from.state, event, after: (machine.step)(from.state, event) }
+	broken = match first_broken(rules.always, step.after) {
+		Fine => first_broken(rules.step_always, step)
+		Broken(rule) => Broken(rule)
+	}
+	match broken {
+		Broken(rule) => Err({ rule, after: step.after })
+		Fine => Ok({ state: step.after, hidden: from.hidden, reached: reached(rules.step_goals, step, reached(rules.goals, step.after, from.reached)) })
+	}
+}
+
+## The failure to show of several: the one that supposes the least.
+fewest_hidden : List({ hidden : U64, verdict : Model.TraceVerdict(state, event) }), Model.TraceVerdict(state, event) -> Model.TraceVerdict(state, event)
+fewest_hidden = |failures, otherwise| {
+	var $least = U64.highest
+	var $verdict = otherwise
+	for failure in failures {
+		if failure.hidden < $least {
+			$least = failure.hidden
+			$verdict = failure.verdict
+		}
+	}
+	$verdict
+}
+
+## Add states to those known. A state found again keeps its fewest hidden
+## steps, and of its goals those that every way with so few reaches. `changed`
+## holds the states that are new or better.
+improve_possible : List(Model.PossibleState(state)), List(Model.PossibleState(state)), U64 -> { known : List(Model.PossibleState(state)), changed : List(Model.PossibleState(state)), full : Bool }
+	where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher]
+improve_possible = |before, found, max_states| {
+	var $known = before
+	var $places = Dict.empty()
+	var $index = 0.U64
+	for one in before {
+		$places = $places.insert(one.state, $index)
+		$index = $index + 1
+	}
+	var $changed = []
+	for one in found {
+		match $places.get(one.state) {
+			Err(_) => {
+				$places = $places.insert(one.state, $known.len())
+				$known = $known.append(one)
+				$changed = $changed.append(one)
+				if $known.len() > max_states {
+					return { known: $known, changed: $changed, full: Bool.True }
+				}
+			}
+			Ok(place) => {
+				old = $known.get(place) ?? one
+				shared = old.reached.keep_if(|name| one.reached.contains(name))
+				better = if (one.hidden < old.hidden) one else if (one.hidden == old.hidden) { ..old, reached: shared } else old
+				if better.hidden < old.hidden or better.reached.len() < old.reached.len() {
+					$known = $known.set(place, better) ?? $known
+					$changed = $changed.append(better)
+				}
+			}
+		}
+	}
+	{ known: $known, changed: $changed, full: Bool.False }
+}
+
+## Tell the runner how a recording was accepted, or why it was not decided.
+## `validate` prints it.
+trace_facts! : Recorded(state, event) => {}
+trace_facts! = |{ snapshot_mode, explained, .. }| {
+	hidden = match explained {
+		Needed({ steps, states, without }) => [("hidden_steps", Telemetry.unsigned(steps)), ("possible_states", Telemetry.unsigned(states)), ("without_hidden", Telemetry.string(without))]
+		Unsettled(why) => [("undecided", Telemetry.string("recording inconclusive: ${why}"))]
+		_ => []
+	}
+	if snapshot_mode or !hidden.is_empty() {
+		Telemetry.row!(30, [("from_snapshot", Telemetry.boolean(snapshot_mode))].concat(hidden))
+	}
+}
+
+rejection_text : Model.TraceVerdict(state, event), Recorded(state, event) -> Str
+rejection_text = |verdict, found| {
+	line = trace_rejection(verdict, { events: found.events.len(), records: found.records })
+	match found.explained {
+		Tried(states) => "${line}; no hidden step explains the recording: ${if (states == 1) "the run could only be in this state" else "it fails from each of the ${states.to_str()} states the run may be in here"}"
+		Unsettled(why) => "recording inconclusive: ${why}"
+		_ => line
+	}
+}
+
+counted_events : U64 -> Str
+counted_events = |count| if (count == 1) "1 event" else "${count.to_str()} events"
 
 ## `1 row` or `N rows`.
 rows_of : U64 -> Str
@@ -5889,7 +6228,7 @@ any_of = |values| {
 ## out, because a recording holds thousands.
 trace_rejection : Model.TraceVerdict(state, event), { events : U64, records : Try(U64, [Null]) } -> Str
 trace_rejection = |verdict, { events: count, records }| {
-	events = if (count == 1) "1 event" else "${count.to_str()} events"
+	events = counted_events(count)
 	match verdict {
 		Accepted(_) => "recording accepted: ${events}"
 		Violated({ rule, at, event, before, after }) => "recording rejected: Violated({ rule: ${Str.inspect(rule)}, at: ${at.to_str()} }) of ${events}; event ${at.to_str()}: ${Str.inspect(event)}; before: ${Str.inspect(before)}; after: ${Str.inspect(after)}"
@@ -5919,8 +6258,9 @@ trace_rejection = |verdict, { events: count, records }| {
 ## its index, the `at` of a rejection. The line for an accepted recording
 ## counts the goals it reached and names the others, so a run that reached
 ## none says so.
-recording_listing : { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }, List(U8) -> Str
-recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
+recording_listing : Recorded(state, event), List(U8) -> Str
+recording_listing = |found, bytes| {
+	{ verdict, events, snapshot_mode, .. } = found
 	told = match verdict {
 		Accepted({ state: _, reached: met, unreached }) => {
 			all = met.len() + unreached.len()
@@ -5933,7 +6273,11 @@ recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
 				"recording accepted: reached ${count} of ${all.to_str()} goals; not reached: ${quoted(unreached)}"
 			}
 		}
-		refused => trace_rejection(refused, { events: events.len(), records })
+		refused => rejection_text(refused, found)
+	}
+	needed = match found.explained {
+		Needed({ steps, without, .. }) if steps > 0 => ["hidden steps: ${steps.to_str()}; without them: ${without}"]
+		_ => []
 	}
 	saved = match Recording.stated(bytes) {
 		Err(_) => []
@@ -5950,7 +6294,7 @@ recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
 	}
 	shown = if (events.is_empty()) [] else [trace_listing(events)]
 	prefix = if (snapshot_mode) ["sync_mode: snapshot (verdict holds relative to row 1; reachability from init not checked)"] else []
-	Str.join_with(prefix.concat([told]).concat(saved).concat(shown), "\n")
+	Str.join_with(prefix.concat([told]).concat(needed).concat(saved).concat(shown), "\n")
 }
 
 ## How many events a recording decodes to, then each event beside its index.
