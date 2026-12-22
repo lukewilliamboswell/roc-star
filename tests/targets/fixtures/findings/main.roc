@@ -104,11 +104,15 @@ wrong_crash = on_bytes(
 	"crash with another message",
 	[{ name: "contract", bytes: [1] }],
 	|bytes| {
-		Star.expect_crash_matching!("rejects", "index out of range", || {
-			if !bytes.is_empty() {
-				crash "list was empty"
-			}
-		})
+		Star.expect_crash_matching!(
+			"rejects",
+			"index out of range",
+			|| {
+				if !bytes.is_empty() {
+					crash "list was empty"
+				}
+			},
+		)
 		Fuzz.keep
 	},
 )
@@ -172,19 +176,30 @@ target = Star.suite([
 	search("search stopped by its depth", counter(20, [below_ten, Model.sometimes("reaches nineteen", |n| n == 19)]), 5),
 	search("rule broken after ten steps", counter(20, [below_ten, Model.sometimes("reaches three", |n| n == 3)]), 30),
 	search("goal out of reach", counter(5, [below_ten, Model.sometimes("reaches nine", |n| n == 9)]), 30),
-	search("step crashes", { ..counter(9, [below_ten]), step: |n, event| match event {
-		Up => if n == 3 {
-			crash "stepped off the end"
-		} else {
-			n + 1
-		}
-		Down => n - 1
-	} }, 30),
+	search(
+		"step crashes",
+		{
+			..counter(9, [below_ten]),
+			step: |n, event| match event {
+				Up => if n == 3 {
+					crash "stepped off the end"
+				} else {
+					n + 1
+				}
+				Down => n - 1
+			},
+		},
+		30,
+	),
 	fingerprinted,
-	mutants("mutant survives", counter(5, [below_ten]), [
-		{ name: "climbs past ten", machine: counter(20, [below_ten]) },
-		{ name: "stops at four", machine: counter(4, [below_ten]) },
-	]),
+	mutants(
+		"mutant survives",
+		counter(5, [below_ten]),
+		[
+			{ name: "climbs past ten", machine: counter(20, [below_ten]) },
+			{ name: "stops at four", machine: counter(4, [below_ten]) },
+		],
+	),
 	mutants("mutation baseline fails", counter(20, [below_ten]), [{ name: "stops at four", machine: counter(4, [below_ten]) }]),
 	symbolic,
 	Solve.prove_target({
