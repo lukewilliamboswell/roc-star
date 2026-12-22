@@ -1,0 +1,462 @@
+// Open every page of a recording in Chrome and check what a reader sees.
+//
+//   node tests/dashboard/browser.mjs EXECUTABLE RECORDING OUTPUT_DIR [CHROME]
+//
+// EXECUTABLE made RECORDING. Pages come from a read-only server, as a user
+// opens a saved report; measurements run on a copy of the recording. OUTPUT_DIR gets
+// `findings.json`, `offered.json` with the commands and snippets the dashboard
+// offers, and `screenshots/` for a person to look at. Nothing compares the
+// pictures. Exits 1 when a check fails and 2 when the test itself cannot run.
+import { spawn } from "node:child_process";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { findChrome, openPage, sleep } from "../../report/dev/chrome.mjs";
+import { audit_source, drawn_states_source } from "./audit.mjs";
+
+const [executable, recording, output, chrome] = process.argv.slice(2);
+if (!output) { console.error("usage: node tests/dashboard/browser.mjs EXECUTABLE RECORDING OUTPUT_DIR [CHROME]"); process.exit(2); }
+const here = dirname(fileURLToPath(import.meta.url));
+const shots = join(output, "screenshots");
+mkdirSync(shots, { recursive: true });
+
+const views = [
+  { name: "desktop light", width: 1440, height: 900, theme: "light" },
+  { name: "desktop dark", width: 1440, height: 900, theme: "dark" },
+  { name: "phone light", width: 390, height: 844, theme: "light" },
+  { name: "phone dark", width: 390, height: 844, theme: "dark" },
+];
+// The pages a person reviews: one failing check of each kind.
+const reviewed = ["suite", "modules", "sql", "every byte is below 200", "two workers race", "count to six", "rules miss a slow leaver", "the parser's crash", "tidy within one allocation", "rescan marks", "tidy two sizes", "profile of tidy is stable"];
+const route_of = { solve: "solve", model_explore: "model", model_mutants: "mutants", fuzz: "fuzz", fuzz_mutants: "mutants", bench_workload: "bench", bench_scenario: "bench", profile: "profile" };
+
+const failures = [];
+/** One failed check: the page, the rule and what was found. */
+const fail = (page, rule, detail) => failures.push({ page, rule, detail });
+
+const page = await openPage(findChrome(chrome));
+const { send, evaluate, on } = page;
+const servers = [];
+let where = "start";
+const inflight = new Map();
+let quiet_since = Date.now();
+const finish = (id) => { inflight.delete(id); quiet_since = Date.now(); };
+on("Network.requestWillBeSent", (m) => { inflight.set(m.requestId, m.request.url); quiet_since = Date.now(); });
+on("Network.loadingFinished", (m) => finish(m.requestId));
+on("Network.loadingFailed", (m) => { const url = inflight.get(m.requestId); finish(m.requestId); if (!m.canceled) fail(where, "request", `${path_of(url)} failed: ${m.errorText}`); });
+on("Network.responseReceived", (m) => {
+  const path = path_of(m.response.url);
+  // Chrome asks for the icon itself; the page does not.
+  if (m.response.status >= 400 && path !== "/favicon.ico") fail(where, "request", `${path} answered ${m.response.status}`);
+});
+on("Runtime.exceptionThrown", (m) => fail(where, "exception", first_line(m.exceptionDetails.exception?.description ?? m.exceptionDetails.text)));
+on("Runtime.consoleAPICalled", (m) => { if (m.type === "error") fail(where, "console error", first_line(m.args.map((a) => a.value ?? a.description).join(" "))); });
+const first_line = (text) => String(text).split("\n")[0];
+const path_of = (url) => { try { const u = new URL(url); return u.pathname + u.search; } catch { return String(url); } };
+
+/** Wait for `expression` to hold in the page. */
+async function until(expression, milliseconds = 20000) {
+  const end = Date.now() + milliseconds;
+  do { if (await evaluate(expression)) return true; await sleep(25); } while (Date.now() < end);
+  return false;
+}
+/** Wait for the page's requests to end and what they change to be drawn. */
+async function settle() {
+  const end = Date.now() + 20000;
+  while (Date.now() < end) {
+    if (inflight.size === 0 && Date.now() - quiet_since > 60 && !(await evaluate("/\\bLoading\\b.*…|Loading report data/.test(document.body.innerText)"))) {
+      return evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))");
+    }
+    await sleep(20);
+  }
+  fail(where, "loading", `still loading after 20 s${inflight.size ? `: ${[...inflight.values()].map(path_of).join(", ")}` : ""}`);
+}
+async function look(view) {
+  await send("Emulation.setDeviceMetricsOverride", { width: view.width, height: view.height, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: view.theme }, { name: "prefers-reduced-motion", value: "reduce" }] });
+  await evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))");
+}
+
+class ServerGone extends Error {}
+
+/** Fetch, trying again when the connection is cut while the server is busy. */
+async function answer(server, url, options) {
+  for (let turn = 1; ; turn++) {
+    if (server.exited !== null) throw new ServerGone(`the report server ended with ${server.exited}`);
+    try { return await fetch(url, options); } catch (error) {
+      if (turn === 20) throw new ServerGone(`the report server does not answer: ${error.cause?.message ?? error.message}`);
+      await sleep(250);
+    }
+  }
+}
+
+/** Start the executable's report server and return how to talk to it. */
+async function serve(args) {
+  const child = spawn(executable, [...args, "--no-open"], { stdio: ["ignore", "pipe", "pipe"], cwd: output });
+  servers.push(child);
+  const url = await new Promise((done, no) => {
+    let said = "";
+    const hear = (chunk) => { said += chunk; const match = said.match(/http:\/\/\S+token=\w+/); if (match) done(match[0]); };
+    child.stdout.on("data", hear);
+    child.stderr.on("data", hear);
+    child.once("error", no);
+    child.once("exit", (code) => no(new Error(`the report server exited with ${code}: ${said}`)));
+  });
+  const server = { url, child, exited: null };
+  child.removeAllListeners("exit").once("exit", (code, signal) => { server.exited = code ?? signal; });
+  const token = url.match(/token=(\w+)/)[1];
+  const api = async (path, body) => {
+    const response = await answer(server, `${new URL(url).origin}/api/${path}`, { method: body ? "POST" : "GET", headers: { "x-roc-star-token": token, connection: "close" }, body: body && JSON.stringify(body) });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`/api/${path} answered ${response.status}: ${text}`);
+    return JSON.parse(text);
+  };
+  const sql = async (statement) => { const { columns, rows } = await api("sql", { sql: statement }); return rows.map((row) => Object.fromEntries(row.map((value, i) => [columns[i], value]))); };
+  return Object.assign(server, { token, api, sql });
+}
+
+const quoted = (text) => `'${String(text).replaceAll("'", "''")}'`;
+const clean = (text) => String(text).replace(/\s+/g, " ").trim();
+/** Recorded text as a page shows it, which sets names between backticks apart. */
+const plain = (text) => clean(text).replaceAll("`", "").toLowerCase();
+/** The outcomes the page states in badges, apart from the words around them. */
+const badge_text = async () => clean(await evaluate(`${shown("[data-testid=check-badge],.suite-badge")}.map((e) => e.innerText).join(" | ")`));
+const body_text = async () => clean(await evaluate("document.body.innerText"));
+
+/** The rules in audit.mjs, each against a page that is known to break it. */
+async function check_rules() {
+  const html = readFileSync(join(here, "defects.html"));
+  const server = createServer((request, response) => { if (request.url === "/") response.setHeader("content-type", "text/html").end(html); else { response.statusCode = 404; response.end(); } });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  where = "known defects";
+  await look(views[0]);
+  await send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/` });
+  await until("document.readyState === 'complete' && document.title === 'Known defects'");
+  await settle();
+  await sleep(100);
+  const found = [...failures.splice(0).map((f) => f.rule), ...(await evaluate(audit_source)).map((d) => `${d.rule}: ${d.at}`)].sort();
+  const expected = [
+    "axis labels: chart \"repeated ticks\"", "broken word: td.broken", "chart text: chart \"small text\"", "console error",
+    "contrast: chart \"dark bar\"", "contrast: p.faint", "exception", "overflow: p.wide", "request",
+    "state names: chart \"same names\"", "state overlap: chart \"overlapping states\"",
+  ].sort();
+  if (JSON.stringify(found) !== JSON.stringify(expected)) throw new Error(`the page checks do not find the known defects\nexpected ${JSON.stringify(expected, null, 1)}\nfound ${JSON.stringify(found, null, 1)}`);
+  server.close();
+  await send("Page.navigate", { url: "about:blank" });
+  await sleep(50);
+  failures.length = 0;
+}
+
+const defects = new Map();
+/** Audit what is on screen in every view and keep one entry per defect. */
+async function audit(at) {
+  await evaluate("document.querySelectorAll('details').forEach((d) => { d.open = true; })");
+  for (const view of views) {
+    await look(view);
+    for (const { rule, at: element, detail } of await evaluate(audit_source)) {
+      // The same element fails the same way with other data on other pages.
+      const key = `${rule}|${element.replace(/\d+/g, "#")}`;
+      const entry = defects.get(key) ?? { rule, element, detail, page: at, view: view.name, places: new Set() };
+      entry.places.add(`${at} (${view.name})`);
+      defects.set(key, entry);
+    }
+  }
+  await look(views[0]);
+}
+
+async function screenshots(name) {
+  for (const view of [views[0], views[3]]) {
+    await look(view);
+    await evaluate("window.scrollTo(0, 0)");
+    const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+    writeFileSync(join(shots, `${name.replace(/\W+/g, "-")}-${view.name.replace(" ", "-")}.png`), Buffer.from(data, "base64"));
+  }
+  await look(views[0]);
+}
+
+const tabs = "[role=tab], .bench-lens-bar .tabs button, .suite-tabs button, .tabs button";
+const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.checkVisibility())`;
+
+/** Press every Copy button on screen; say what each put on the clipboard. */
+async function copied() {
+  const found = [];
+  const labels = await evaluate(`${shown("button")}.map((e) => e.getAttribute("aria-label") ?? e.textContent.trim())`);
+  for (const [index, label] of labels.entries()) {
+    if (!/^Copy\b/.test(label)) continue;
+    const before = await evaluate("window.__copied.length");
+    await evaluate(`${shown("button")}[${index}].click()`);
+    if (await until(`window.__copied.length > ${before}`, 3000)) found.push({ label, text: await evaluate("window.__copied.at(-1)") });
+    else fail(where, "copy", `"${label}" copied nothing`);
+  }
+  return found;
+}
+
+/** Facts from SQLite that the first tab of a check must show. */
+async function check_facts(server, target, { first, all, badges, states }) {
+  const { sql } = server;
+  const at = `${target.kind} "${target.name}"`;
+  const has = (text, what, seen = first) => { if (!plain(seen).includes(plain(text))) fail(at, "fact", `${what} is recorded as "${clean(text)}" and is not on the page`); };
+  const never = (pattern, why, seen = all) => { const match = seen.match(pattern); if (match) fail(at, "verdict", `the page says "${match[0]}", but ${why}`); };
+  if (["finding", "error"].includes(target.status)) {
+    if (target.failure_reason) has(target.failure_reason, "the reason");
+    else fail(at, "fact", "the recording has no reason for this failure");
+  }
+  const id = target.target_id;
+  if (target.kind === "solve") {
+    for (const claim of await sql(`SELECT * FROM solve_claims WHERE target_id=${id}`)) {
+      has(claim.name, "a claim", all);
+      if (!["Proved"].includes(claim.verdict)) never(/\b(?:Proved|Passed)\b/, `the verdict of "${claim.name}" is ${claim.verdict}`, badges);
+    }
+    for (const { name, value_u64 } of await sql(`SELECT v.name, v.value_u64 FROM solve_variables v JOIN solve_claims c USING(claim_id) WHERE c.target_id=${id} AND c.verdict='Refuted'`)) has(value_u64, `the value of ${name}`);
+  } else if (target.kind === "model_explore") {
+    const [run] = await sql(`SELECT * FROM model_runs WHERE target_id=${id}`);
+    for (const rule of await sql(`SELECT * FROM model_rules WHERE target_id=${id}`)) has(rule.name, "a rule", rule.blamed ? first : all);
+    // Without this, a graph the audit cannot read would look correct.
+    const [{ recorded }] = await sql(`SELECT count(*) AS recorded FROM (SELECT from_state_id FROM model_abstract_edges WHERE target_id=${id} UNION SELECT to_state_id FROM model_abstract_edges WHERE target_id=${id})`);
+    if (recorded > 0 && recorded <= 40 && states.size !== recorded) fail(at, "state graph", `${recorded} states are recorded and the graph shows ${states.size} different names`);
+    if (run.extent !== "Exhausted") {
+      const why = `the search ended ${run.verdict}, extent ${run.extent ?? "not recorded"}`;
+      never(/\b(?:Passed|Proved|Holds)\b/, why, badges);
+      never(/✓ ?Passed\b|\bHolds\b(?! up to| so far| within)/, why);
+    }
+    if (run.extent === "Bounded") {
+      if (run.max_depth_reached < run.depth_limit) never(new RegExp(`[Bb]ounded at depth ${run.depth_limit}\\b`), `the search reached depth ${run.max_depth_reached}`);
+      if (!new RegExp(`\\b(?:depth|steps?|deepest)\\b\\D{0,24}\\b${run.max_depth_reached}\\b|\\b${run.max_depth_reached} (?:steps?|events?|deep)\\b`, "i").test(all)) fail(at, "fact", `the search reached depth ${run.max_depth_reached}, which is not on the page`);
+      never(/Never reached/i, "the search stopped before it could tell");
+    }
+  } else if (target.kind.endsWith("_mutants")) {
+    const [score] = await sql(`SELECT * FROM mutant_summaries WHERE target_id=${id}`);
+    if (!new RegExp(`\\b${score.killed_mutants} ?(?:/|of) ?${score.total_mutants}\\b`).test(first)) fail(at, "fact", `${score.killed_mutants} of ${score.total_mutants} mutants were killed, which is not on the page`);
+    for (const { name } of await sql(`SELECT name FROM mutant_results WHERE target_id=${id} AND outcome='Survived'`)) has(name, "the surviving mutant");
+  } else if (target.kind === "fuzz") {
+    for (const finding of await sql(`SELECT * FROM fuzz_findings WHERE target_id=${id}`)) {
+      for (const column of ["contract_expected", "contract_actual", "budget_limit", "budget_value"]) if (finding[column] != null) has(finding[column], column.replace("_", "'s "), all);
+    }
+  } else if (target.kind.startsWith("bench_")) {
+    for (const fit of await sql(`SELECT * FROM bench_growth_fits WHERE target_id=${id} AND max_growth_declared IS NOT NULL`)) {
+      if (fit.max_growth_over) never(/within (?:the |its )?declared[^.]{0,24}limit/i, `${fit.metric} grew as ${fit.class}, over the declared ${fit.max_growth_declared}`);
+    }
+    if (target.name === "tidy two sizes" && !/(?:not|cannot|never) (?:be )?judged?/i.test(first)) fail(at, "verdict", "its declared growth limit was not judged, and the page does not say so");
+    for (const { label } of await sql(`SELECT label FROM bench_cases WHERE target_id=${id} AND probe_seq=0`)) has(label, "a measured case", all);
+  } else if (target.kind === "profile") {
+    for (const match of all.matchAll(/\b(\d+(?:\.\d+)?)%/g)) if (Number(match[1]) > 100) { fail(at, "fact", `a share of the whole is shown as ${match[0]}`); break; }
+  }
+}
+
+/** What the overview says about each check. */
+async function check_overview(server, when) {
+  const rows = await evaluate(`Object.fromEntries([...document.querySelectorAll("[data-testid=suite-target]")].map((row) => [row.getAttribute("href").match(/\\/(\\d+)/)[1], row.innerText.replace(/\\s+/g, " ").trim()]))`);
+  for (const target of await server.sql("SELECT * FROM targets ORDER BY seq_order")) {
+    const at = `suite${when}`;
+    const row = rows[target.target_id];
+    if (!row) { fail(at, "fact", `no row for ${target.kind} "${target.name}"`); continue; }
+    if (!row.includes(target.name)) fail(at, "fact", `the row for target ${target.target_id} does not name "${target.name}"`);
+    if (["finding", "error"].includes(target.status) && !(target.failure_reason && plain(row).includes(plain(target.failure_reason)))) fail(at, "fact", `the row for ${target.kind} "${target.name}" does not say why it failed: "${row}"`);
+    if (target.kind === "profile") {
+      const [{ inputs }] = await server.sql(`SELECT count(*) AS inputs FROM profile_inputs WHERE target_id=${target.target_id} AND probe_seq=0`);
+      const said = row.match(/(\d[\d,]*) inputs?\b/);
+      if (said && Number(said[1].replaceAll(",", "")) !== inputs) fail(at, "fact", `profile "${target.name}" has ${inputs} inputs and its row says "${said[0]}"`);
+    }
+    if (target.kind === "solve") {
+      const other = await server.sql(`SELECT verdict FROM solve_claims WHERE target_id=${target.target_id} AND verdict<>'Proved'`);
+      if (other.length && /✓ ?Proved|\bProved\b/.test(row)) fail(at, "verdict", `the row for "${target.name}" says Proved, and its verdict is ${other[0].verdict}`);
+    }
+    if (target.trust_level !== "full" && /\bfull trust\b/i.test(row)) fail(at, "verdict", `the row for "${target.name}" claims full trust, and ${target.trust_level} is recorded`);
+  }
+}
+
+const offered = { commands: [], snippets: [] };
+
+async function visit_target(server, target) {
+  const path = `/${route_of[target.kind]}/${target.target_id}`;
+  const at = `${target.kind} "${target.name}"`;
+  where = at;
+  await evaluate(`location.hash = "#${path}?token=${server.token}"`);
+  if (!await until(`[...document.querySelectorAll("h1,h2,[data-testid=suite-target-title]")].some((e) => e.textContent.includes(${JSON.stringify(target.name)}))`)) {
+    fail(at, "loading", "the page never showed the check's name");
+    return;
+  }
+  await settle();
+  if (reviewed.includes(target.kind === "profile" ? `profile of ${target.name}` : target.name)) await screenshots(target.kind === "profile" ? `profile ${target.name}` : target.name);
+  const first = await body_text();
+  let all = "", badges = "";
+  const labels = await evaluate(`${shown(tabs)}.map((e) => e.textContent.trim())`);
+  const clipboard = [];
+  const states = new Set();
+  for (const [index, label] of [...labels.entries(), ...(labels.length ? [] : [[-1, ""]])]) {
+    where = label ? `${at} > ${label}` : at;
+    if (index >= 0) await evaluate(`${shown(tabs)}[${index}].click()`);
+    await settle();
+    await audit(where);
+    all += ` ${await body_text()}`;
+    badges += ` | ${await badge_text()}`;
+    for (const state of await evaluate(drawn_states_source)) states.add(state);
+    const alert = await evaluate("[...document.querySelectorAll('[role=alert],.status.error')].filter((e) => e.checkVisibility()).map((e) => e.innerText)[0] ?? null");
+    if (alert) fail(where, "error shown", clean(alert));
+    const nonsense = (await body_text()).match(/\bNaN\b|\bundefined%?(?=$| ·)|-?\bInfinity\b|\[object Object\]/);
+    if (nonsense) fail(where, "error shown", `the page says "${nonsense[0]}"`);
+    clipboard.push(...(await copied()).map((copy) => ({ ...copy, where })));
+  }
+  where = at;
+  await check_facts(server, target, { first, all, badges, states });
+  await check_offers(server, target, path, clipboard);
+}
+
+/** The commands the server sends are the commands the page copies. */
+async function check_offers(server, target, path, clipboard) {
+  const at = `${target.kind} "${target.name}"`;
+  let commands = [];
+  if (!target.kind.endsWith("_mutants")) {
+    const detail = await server.api(path.slice(1));
+    if (!Array.isArray(detail.commands)) fail(at, "commands", `/api${path} has no commands section`);
+    else commands = detail.commands;
+    if (target.status === "finding" && !commands.some((c) => ["replay", "rerun"].includes(c.action))) fail(at, "commands", "a failed check offers no command that shows the failure");
+  }
+  for (const command of commands) {
+    const failed = await outcome_of(server, target, command);
+    if (failed === null) fail(at, "commands", `"${command.label}" is about ${command.subject_kind} ${command.subject_id}, which is not recorded`);
+    offered.commands.push({ page: at, shell: command.shell, action: command.action, outcome: failed ?? "unknown", text: command.text });
+  }
+  for (const { label, text, where: from } of clipboard) {
+    if (/Roc code|snippet|expect template/i.test(label)) {
+      if (!offered.snippets.some((s) => s.target === target.name && s.text === text)) offered.snippets.push({ page: from, target: target.name, text });
+    } else if (/command/i.test(label) && !commands.some((c) => c.text === text)) {
+      fail(from, "commands", `"${label}" copies a command the server did not send: ${text}`);
+    }
+  }
+}
+
+/** What the recording says about a command's subject: "finding", "passed", or
+    a target's status. Null when the recording has no such subject. */
+async function outcome_of({ sql }, target, { subject_kind, subject_id }) {
+  if (subject_kind === "target") return Number(subject_id) === target.target_id ? target.status : null;
+  if (subject_kind === "finding") return "finding";
+  if (subject_kind === "goal" || subject_kind === "frontier") return "passed";
+  // Under Example a profile lists the inputs it ran.
+  const [table, key] = target.kind === "profile" ? ["profile_inputs", "input_id"] : ["fuzz_examples", "example_id"];
+  const [input] = await sql(`SELECT EXISTS(SELECT 1 FROM fuzz_findings f JOIN targets t USING(target_id) WHERE t.name=${quoted(target.name)} AND t.kind='fuzz' AND i.witness_id IN (f.witness_id, f.minimized_witness_id)) AS fails FROM ${table} i WHERE ${key}=${Number(subject_id)}`);
+  return input ? (input.fails ? "finding" : "passed") : null;
+}
+
+/** A section missing from a response is an error the reader sees. */
+async function check_missing_sections(server, targets) {
+  const removed = { solve: "claims", model_explore: "rules", fuzz: "findings", bench_workload: "cases", profile: "inputs" };
+  let path = null, section = null;
+  on("Fetch.requestPaused", async (m) => {
+    if (m.responseStatusCode !== 200 || path_of(m.request.url).split("?")[0] !== path) return send("Fetch.continueRequest", { requestId: m.requestId });
+    const { body, base64Encoded } = await send("Fetch.getResponseBody", { requestId: m.requestId });
+    const answer = JSON.parse(base64Encoded ? Buffer.from(body, "base64").toString() : body);
+    delete answer[section];
+    await send("Fetch.fulfillRequest", { requestId: m.requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "application/json" }], body: Buffer.from(JSON.stringify(answer)).toString("base64") });
+  });
+  await send("Fetch.enable", { patterns: [{ urlPattern: "*/api/*", requestStage: "Response" }] });
+  for (const [kind, key] of Object.entries(removed)) {
+    const target = targets.find((t) => t.kind === kind);
+    [path, section] = [`/api/${route_of[kind]}/${target.target_id}`, key];
+    where = `${kind} "${target.name}" without its ${key} section`;
+    await evaluate(`location.hash = "#/suite?token=${server.token}"`);
+    await settle();
+    await evaluate(`location.hash = "#/${route_of[kind]}/${target.target_id}?token=${server.token}"`);
+    await sleep(100);
+    await settle();
+    if (!await evaluate(`[...document.querySelectorAll("[role=alert],.status.error,.error")].some((e) => e.checkVisibility() && e.innerText.includes(${JSON.stringify(key)}))`)) fail(where, "missing section", "the page shows no error");
+  }
+  await send("Fetch.disable");
+}
+
+/** Measure twice on one server, from the page. */
+async function check_measurements() {
+  const copy = join(resolve(output), "measured.sqlite");
+  copyFileSync(recording, copy);
+  const server = await serve(["__suite_live", copy]);
+  const targets = await server.sql("SELECT * FROM targets");
+  await send("Page.navigate", { url: "about:blank" });
+  await send("Page.navigate", { url: server.url });
+  await until("!!document.querySelector('a[href]')");
+  for (const [kind, name] of [["bench_workload", "tidy two sizes"], ["profile", "tidy is stable"]]) {
+    const target = targets.find((t) => t.kind === kind && t.name === name);
+    where = `${kind} "${name}" measured again`;
+    await evaluate(`location.hash = "#/${route_of[kind]}/${target.target_id}?token=${server.token}"`);
+    const button = "document.querySelector('[data-testid=probe-submit]')";
+    if (!await until(`!!${button} && ${button}.checkVisibility()`, 10000)) {
+      // The button is on the measurements tab in some layouts.
+      let found = false;
+      for (let i = 0; i < await evaluate(`${shown(tabs)}.length`) && !found; i++) { await evaluate(`${shown(tabs)}[${i}].click()`); await settle(); found = await evaluate(`!!${button}`); }
+      if (!found) { fail(where, "measurement", "the page has no button to measure again"); continue; }
+    }
+    for (let turn = 1; turn <= 2; turn++) {
+      if (!await until(`!!${button} && !${button}.disabled`, 30000)) { fail(where, "measurement", `the button is still disabled before measurement ${turn}`); break; }
+      const before = (await server.api(`probes?target=${target.target_id}`)).probes.length;
+      await evaluate(`${button}.click()`);
+      let row = null;
+      const end = Date.now() + 120000;
+      while (Date.now() < end) {
+        const answer = await server.api(`probes?target=${target.target_id}`);
+        row = answer.probes.length > before ? answer.probes[0] : null;
+        if (row && row.status !== "running" && !answer.live[0].busy) break;
+        // The server is idle and the row says otherwise: it will not change.
+        if (row && !answer.live[0].busy) { await sleep(1500); row = (await server.api(`probes?target=${target.target_id}`)).probes[0]; break; }
+        await sleep(200);
+      }
+      const expected = kind === "profile" ? "verified" : target.status;
+      if (!row) fail(where, "measurement", `measurement ${turn} never started`);
+      else if (row.status !== expected) fail(where, "measurement", `measurement ${turn} ended as ${row.status}${row.summary ? ` (${row.summary})` : ""}, not ${expected}`);
+      else if (!await until(`document.body.innerText.includes("Measurement ${row.probe_id} · ")`, 5000)) fail(where, "measurement", `the page does not list measurement ${turn}`);
+      await settle();
+    }
+    if (kind === "bench_workload" && target) {
+      const repeated = await server.sql(`SELECT label FROM bench_cases WHERE target_id=${target.target_id} AND probe_seq=0`);
+      if (repeated.length !== 2) fail(where, "measurement", `the original run now has ${repeated.length} cases, not 2`);
+    }
+  }
+  where = "suite after measuring again";
+  await evaluate(`location.hash = "#/suite?token=${server.token}"`);
+  await until("!!document.querySelector('[data-testid=suite-title], h1')");
+  await settle();
+  await check_overview(server, " after measuring again");
+}
+
+let broken = null;
+try {
+  await check_rules();
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: "window.__copied = []; if (navigator.clipboard) { navigator.clipboard.writeText = async (text) => { __copied.push(text); }; navigator.clipboard.write = async (items) => { for (const item of items) __copied.push(await (await item.getType('text/plain')).text()); }; }" });
+  const server = await serve(["serve", resolve(recording)]);
+  const targets = await server.sql("SELECT * FROM targets ORDER BY seq_order");
+  if (targets.length === 0) throw new Error("the recording has no targets");
+  where = "suite";
+  await send("Page.navigate", { url: server.url });
+  if (!await until("!!document.querySelector('nav')")) throw new Error(`the dashboard did not start: ${JSON.stringify(failures)}`);
+  await settle();
+  await screenshots("suite");
+  await check_overview(server, "");
+  await audit("suite");
+  for (const name of ["modules", "sql"]) {
+    where = name;
+    await evaluate(`location.hash = "#/${name}?token=${server.token}"`);
+    await settle();
+    await screenshots(name);
+    await audit(name);
+  }
+  for (const target of targets) await visit_target(server, target);
+  await check_missing_sections(server, targets);
+  // A server that dies while it measures is a finding, not a broken test.
+  await check_measurements().catch((error) => { if (!(error instanceof ServerGone)) throw error; fail(where, "server", error.message); });
+} catch (error) {
+  broken = error;
+} finally {
+  for (const child of servers) { child.removeAllListeners("exit"); child.kill(); }
+  await page.close();
+}
+
+for (const entry of defects.values()) {
+  const more = entry.places.size - 1;
+  failures.push({ page: `${entry.page} (${entry.view})`, rule: entry.rule, detail: `${entry.element}: ${entry.detail}${more ? ` (and ${more} more ${more === 1 ? "place" : "places"})` : ""}`, places: [...entry.places] });
+}
+const unique = [...new Map(failures.map((f) => [JSON.stringify([f.page, f.rule, f.detail]), f])).values()];
+writeFileSync(join(output, "findings.json"), JSON.stringify(unique, null, 1));
+writeFileSync(join(output, "offered.json"), JSON.stringify(offered, null, 1));
+for (const { page: at, rule, detail } of unique) console.log(`FAIL ${at}: ${rule}: ${detail}`);
+if (broken) { console.error(`error: the browser test stopped at ${where}: ${broken.stack}${broken.cause ? `\n${broken.cause.stack}` : ""}`); process.exit(2); }
+console.log(unique.length ? `${unique.length} dashboard checks failed. Every place: ${join(output, "findings.json")}` : "Every dashboard page passed.");
+process.exit(unique.length ? 1 : 0);
