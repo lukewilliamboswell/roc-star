@@ -710,9 +710,22 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
         quality.breadcrumb(encoded.items());
         return;
     }
+    if (tag_number == 30) {
+        quality.traceFacts(encoded.items());
+        return;
+    }
     const compact_tag = tag_number & 0xff;
     if (compact_tag >= 24 and compact_tag <= 27) {
         quality.healthModel(@intCast(compact_tag), tag_number >> 8);
+        return;
+    }
+    if (tag_number == 65) {
+        // Empty when the compiled function returned.
+        replaying = if (encoded.items().len == 0) null else std.heap.c_allocator.dupe(u8, encoded.items()) catch outOfMemory();
+        return;
+    }
+    if (compact_tag == 31) {
+        quality.healthWalkChoices(tag_number >> 8);
         return;
     }
     if ((tag_number >= 1 and tag_number <= 11) or tag_number == 29) {
@@ -771,6 +784,7 @@ pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
 pub export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) void {
     if (crash_probe.inChild()) crash_probe.childExpectFailed(bytes[0..len]);
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
+    endReplay(bytes[0..len]);
     writeErr("[roc expect failed] ");
     writeErr(bytes[0..len]);
     writeErr("\n");
@@ -780,6 +794,7 @@ pub export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) voi
 pub export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     if (crash_probe.inChild()) crash_probe.childCrashed(bytes[0..len]);
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
+    endReplay(bytes[0..len]);
     if (standalone_evidence != null) last_failure = std.heap.c_allocator.dupe(u8, bytes[0..len]) catch null;
     writeErr("[roc crashed] ");
     writeErr(bytes[0..len]);
@@ -1144,6 +1159,7 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
     const command = std.mem.span(argv.*[1]);
     if (std.mem.eql(u8, command, "__suite_worker")) {
         if (argc.* < 3) selectionError("missing suite worker command");
+        suite.endWithParent(.worker);
         suite_wire.attach() catch selectionError("cannot attach suite telemetry");
         if (setenv("ROC_STAR_SUITE_REPORTER", "1", 1) != 0) selectionError("cannot enable suite telemetry");
         syncZigGlobalEnviron();
@@ -1170,9 +1186,11 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
         recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, false);
     } else if (std.mem.eql(u8, command, "__suite_live")) {
+        suite.endWithParent(.server);
         recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, true);
     } else if (std.mem.eql(u8, command, "__suite_probe")) {
+        suite.endWithParent(.worker);
         suite.probeCli(@intCast(argc.*), argv.*);
     }
 }
@@ -1331,8 +1349,35 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
         suite_wire.observer = &observeStandalone;
     }
     const status = abi.roc_star_run(heldTarget(), selected_target, if (certify) makeInput(&.{1}) else makeInput(&.{}));
+    finishVerification(status);
+}
+
+/// The proof's compiled function that is running on a counterexample, as
+/// `{"code": ..., "before": ...}`.
+var replaying: ?[]const u8 = null;
+
+/// A crash in that function is evidence about it. The proof has failed and is
+/// recorded already, so its finding stands.
+fn endReplay(said: []const u8) void {
+    const payload = replaying orelse return;
+    replaying = null;
+    const a = std.heap.c_allocator;
+    const Replay = struct { code: []const u8, before: []const u8 };
+    const replay = std.json.parseFromSliceLeaky(Replay, a, payload, .{}) catch outOfMemory();
+    const text = std.unicode.fmtUtf8(said);
+    const note = std.json.Stringify.valueAlloc(a, .{
+        .severity = "caveat",
+        .code = replay.code,
+        .trust_level = "full",
+        .message = std.fmt.allocPrint(a, "{s}{f}", .{ replay.before, text }) catch outOfMemory(),
+    }, .{}) catch outOfMemory();
+    suite_wire.emitRaw(.worker_note, note);
+    finishVerification(2);
+}
+
+fn finishVerification(status: u8) noreturn {
     const exit_code: u8 = if (status == 0 or status == 4) 0 else if (status == 3) 2 else 1;
-    if (suite_worker) {
+    if (suite_wire.active()) {
         suite_wire.emit(.verdict, status);
     } else {
         printStandaloneVerdict(switch (status) {
@@ -1364,6 +1409,10 @@ fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void
         else => "The run ended without saying why",
     };
     verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
+    if (evidence.not_judged) |message| {
+        writeErr(message);
+        writeErr("\n");
+    }
     if (verdict == .passed) return;
     writeErr("Next:\n  record the evidence and open it: ");
     writeErr(commands.line(a, &.{ executable_name, "suite", commands.targetOption(a, name), "--serve" }));

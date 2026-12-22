@@ -163,4 +163,6 @@ found through fuzzing.
 
 Repository development begins in [the contributor guide](CONTRIBUTING.md), and
 security reports follow [the private reporting policy](SECURITY.md). roc-star
-is released under the [MIT License](LICENSE). See also [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+is released under the [MIT License](LICENSE). See also the notices for
+the software in it: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and
+[DASHBOARD_LICENSES.md](DASHBOARD_LICENSES.md).

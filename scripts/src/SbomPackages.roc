@@ -3,7 +3,7 @@ import Script
 
 ## The Roc packages a release depends on, held to `sbom/composition.json`.
 SbomPackages := [].{
-	Component : { id : Str, download : Str, license : Str, origin : Str, sha256 : Str }
+	Component : { id : Str, version : Str, download : Str, license : Str, origin : Str, sha256 : Str }
 
 	Relationship : { from : Str, to : Str, relation : Str }
 
@@ -52,7 +52,7 @@ SbomPackages := [].{
 
 sample : SbomPackages.Composition
 sample = {
-	components: [{ id: "one", download: one, license: "UPL-1.0", origin: "reviewed", sha256: "ab" }, { id: "two", download: two, license: "", origin: "reviewed", sha256: "ab" }],
+	components: [{ id: "one", version: "1.0.0", download: one, license: "UPL-1.0", origin: "reviewed", sha256: "ab" }, { id: "two", version: "1.0.0", download: two, license: "", origin: "reviewed", sha256: "ab" }],
 	relationships: [{ from: "Subject", to: "one", relation: "contains" }],
 }
 

@@ -160,7 +160,8 @@ Fuzzing:: A clean run covers only accepted inputs from your generator. Check
   acceptance counts and require key cases with goals; an unreached goal marks
   the run `inconclusive`.
 Explicit models:: Start with full-state keys and no reduction. `Exhausted`
-  covers the reachable graph of the declared model; `Bounded` stops at a limit;
+  covers the reachable graph of the declared model; `Vacuous` means that
+  nothing in that graph tested the rules; `Bounded` stops at a limit;
   `Conditional` depends on a reduction assumption. `EveryStep` checks state
   rules on transitions the search visits, not transitions lost when states
   merge. See xref:modelling.adoc#model-a-component-and-check-it[Model a stateful component].
@@ -170,11 +171,13 @@ Symbolic models:: Induction checks a symbolic transition system. Compare it to
   xref:modelling-advanced.adoc#deep-states-liveness-and-symbolic-models[Deep states, liveness, and symbolic models].
 Integer proofs:: A claim can pass because no input meets its premises; check
   for `Vacuous` or `Incomplete`. A Binary LRAT certificate checks the solver's
-  refutation of the encoded query. Use `Solve.prove_and_check` to compare
-  symbolic expressions against compiled Roc. See
+  refutation of the encoded query. A proof does not cover work that the term
+  skips and compiled Roc performs. Use `Solve.prove_and_check` to compare the
+  two. See
   xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Specification quality].
 Recorded runs:: Covers only the runs that were recorded, and relies on honest
-  `trace_integrity` plus capturing every event the model reads. See
+  `trace_integrity` plus capturing every event the model reads, and on a query
+  that selects those events in the order they happened. See
   xref:traces.adoc#check-recorded-runs[Check recorded runs against a model].
 Performance:: Measurements depend on input shape, size, and host hardware.
   Build with `--debug` and omit `--fuzz` when attributing costs to functions

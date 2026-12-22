@@ -1,6 +1,7 @@
 //! Read-only endpoints over one suite database snapshot per request.
 
 const std = @import("std");
+const advice = @import("../suite_advice.zig");
 const db = @import("../report_db.zig");
 const serve = @import("serve.zig");
 const recorded_commands = @import("../recorded_commands.zig");
@@ -69,7 +70,8 @@ const related_links: Query = .{
     \\       CASE
     \\           WHEN peer.kind IN ('model_mutants','fuzz_mutants') THEN coalesce(
     \\               ms.mutation_score_pct,
-    \\               CASE WHEN ms.baseline_ok=1 AND ms.total_mutants>0 THEN ROUND(100.0*ms.killed_mutants/ms.total_mutants,2) END
+    \\               CASE WHEN ms.baseline_ok=1 AND ms.total_mutants>0
+    \\                   AND NOT EXISTS (SELECT 1 FROM mutant_results r WHERE r.target_id=ms.target_id AND r.phase='skipped') THEN ROUND(100.0*ms.killed_mutants/ms.total_mutants,2) END
     \\           )
     \\           ELSE NULL
     \\       END AS peer_mutation_score_pct
@@ -342,7 +344,10 @@ fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query
     try j.beginObject();
     if (params.report_name) |name| {
         try j.objectField("report_file");
-        try j.write([_]struct { name: []const u8 }{.{ .name = name }});
+        // `writer_gone` is 1 when the run never finished and its suite is gone,
+        // 0 when that suite still runs, and null when neither is known.
+        const gone: ?u8 = if (try database.writerGone()) |gone| @intFromBool(gone) else null;
+        try j.write(.{.{ .name = name, .writer_gone = gone }});
     }
     if (detail) |from| {
         _ = try queryRows(database, &out, &j, run_metadata, .{}, 0);
@@ -497,7 +502,11 @@ fn tableExists(database: db.Database, table: []const u8) !bool {
     return try check.step() == .row;
 }
 
+/// Whether the suite is done with its recording. It still closes the file and
+/// reads its report from it after it has saved that the run has finished, and
+/// a measurement that starts then makes it fail.
 fn runFinished(database: db.Database) !bool {
+    if (database.writer_held == true) return false;
     const stmt = try database.prepare("SELECT 1 FROM run_meta WHERE id=1 AND finished_at_utc IS NOT NULL");
     defer stmt.finalize();
     return try stmt.step() == .row;
@@ -709,8 +718,9 @@ const State = struct {
 
 pub fn run(path: []const u8, executable: ?[]const u8, options: serve.Options) noreturn {
     const z_path = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch std.c._exit(2);
-    const database = db.Database.openReadOnly(z_path) catch {
-        serve.print("roc-star: cannot open suite database {s}\n", .{path});
+    const database = db.Database.openReadOnly(z_path) catch |err| {
+        const what_to_do = if (advice.find("serve", err)) |known| known.text else "the recording cannot be opened";
+        serve.print("roc-star serve: {s}: {s}: {s}\n", .{ @errorName(err), path, what_to_do });
         std.c._exit(2);
     };
     database.close();
@@ -734,6 +744,23 @@ pub fn run(path: []const u8, executable: ?[]const u8, options: serve.Options) no
         .what = path,
         .initial_route = "/suite",
     }, options);
+}
+
+test "a measurement waits until the suite has let its recording go" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/held.sqlite", .{dir.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    const writer = try db.Database.create(path);
+    defer writer.close();
+    const lock = db.WriterLock.take(path) orelse return error.SkipZigTest;
+    try writer.exec("UPDATE run_meta SET status='completed',finished_at_utc='2026-01-01T00:00:00.000Z'");
+    for ([_]bool{ false, true }) |finished| {
+        const reader = try openSnapshot(path);
+        defer reader.close();
+        try std.testing.expectEqual(finished, try runFinished(reader));
+        if (!finished) lock.release();
+    }
 }
 
 test "suite endpoints read independent slices and preserve raw witnesses" {

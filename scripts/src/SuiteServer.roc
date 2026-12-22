@@ -39,6 +39,17 @@ SuiteServer := { child : Cmd.Child, port : U16, token : Str }.{
 			_ = self.child.wait!()?
 			Ok({})
 		}
+
+	## Kill the suite's own process, which can then end nothing itself.
+	kill! = |self| {
+		pid = OsStr.from_str(self.child.pid().to_str())
+		if Project.host_target!()? == X64Mingw {
+			_ = Cmd.new("taskkill").args(["/F", "/PID", pid]).run!()?
+		} else {
+			Cmd.call!("kill", ["-KILL", pid])?
+		}
+		Ok({})
+	}
 }
 
 ## `http://127.0.0.1:PORT/#/suite?token=TOKEN`, once the whole line is there.

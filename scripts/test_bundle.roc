@@ -7,6 +7,7 @@ app [main!] {
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 }
 
+import cli.Env
 import cli.OsStr
 import cli.Path
 import cli.Stderr
@@ -14,6 +15,9 @@ import weaver.Cli
 import weaver.Param
 import src/BundleServer
 import src/CliValues
+import src/Files
+import src/Notices
+import src/Project
 import src/Script
 import src/WeaverCli
 
@@ -23,9 +27,33 @@ main! = |raw_args| {
 		Exit => return Ok({})
 	}
 	bundle = Path.absolute!(bundle_path)?
+	notices_present!(bundle)?
 	suite_root = Script.env_path_or!("ROC_STAR_SUITE_ROOT", Path.utf8("."))?
 	filename = smoke_test!(bundle, suite_root)?
 	Script.pass!("Bundle smoke test passed: ${filename}")
+}
+
+## The bundle must hold every notice, byte for byte as the repository has it.
+notices_present! = |bundle| {
+	root = Project.root!()?
+	Env.with_temp_dir!(
+		|temporary| {
+			(Script.roc_stable!()?).cmd(["unbundle", Path.to_os_str(bundle)]).cwd(temporary).call!().map_err(|err| CannotUnbundle(err))?
+			files = Files.files!(temporary)?
+			for notice in Notices.bundled {
+				wanted = Path.read_bytes!(Path.join(root, notice.source))?
+				found = files.keep_if(|path| Path.filename(path).map_ok(Path.display) == Ok(notice.name))
+				var $same = Bool.False
+				for path in found {
+					$same = $same or Path.read_bytes!(path)? == wanted
+				}
+				if !$same {
+					return Err(BundleLacksNotice(notice.name))
+				}
+			}
+			Ok({})
+		},
+	)
 }
 
 smoke_test! = |bundle, suite_root| {

@@ -142,7 +142,7 @@ expect {
 		_ => Bool.False
 	}
 	proved_ok = match Model.prove_inductive(mk_window(w16, w16.safe_send, w16.strong_rules), { budget: 100_000 }) {
-		Ok(Proved({ actions_checked: 3, effort: _ })) => Bool.True
+		Ok(Proved({ actions_checked: 3, .. })) => Bool.True
 		_ => Bool.False
 	}
 	overflow_ok = match Model.prove_inductive(mk_window(w16, w16.overflow_send, w16.strong_rules), { budget: 100_000 }) {
@@ -162,7 +162,7 @@ expect {
 		_ => Bool.False
 	}
 	bmc_holds_ok = match Model.bmc(mk_window(w64, w64.safe_send, w64.strong_rules), { depth: 4, budget: 100_000 }) {
-		Ok(Holds({ depth: 4, effort: _ })) => Bool.True
+		Ok(Holds({ depth: 4, longest_run: 4, effort: _ })) => Bool.True
 		_ => Bool.False
 	}
 	goal_state_ok = match Model.find_goal(mk_window(w64, w64.safe_send, w64.strong_rules), "window is full", { depth: 6, budget: 100_000 }) {
@@ -249,7 +249,7 @@ stuck_pop = Model.symbolic_action(
 ## Wrapping SPSC ring buffer: proved safe + deadlock-free, wrap bug caught, deadlock caught.
 expect {
 	ring_proved = match Model.prove_inductive(ring_machine(good_push, good_pop), { budget: 100_000, certify: Auto }) {
-		Ok(Proved({ actions_checked: 2, effort: _ })) => Bool.True
+		Ok(Proved({ actions_checked: 2, .. })) => Bool.True
 		_ => Bool.False
 	}
 	ring_wrap_crash = match Model.prove_inductive(ring_machine(checked_sub_push, good_pop), { budget: 100_000 }) {
@@ -320,7 +320,7 @@ expect {
 		_ => Bool.False
 	}
 	k_ind_proved = match Model.prove_k_inductive(pipe_machine(pipe_limit), { max_k: 4, budget: 100_000, certify: Auto }) {
-		Ok(Proved({ k: 2, effort: _ })) => Bool.True
+		Ok(Proved({ k: 2, .. })) => Bool.True
 		_ => Bool.False
 	}
 	buggy_bmc = match Model.prove_k_inductive(pipe_machine(pipe_limit + 1), { max_k: 4, budget: 100_000 }) {
@@ -435,7 +435,7 @@ expect {
 		[Model.always("bounded", |s| s.lte(5)), Model.at_rest("never stops", |_| Solve.truth(Bool.False))],
 	)
 	strong_ok = match Model.prove_inductive(strong_m, {}) {
-		Ok(Proved({ actions_checked: 2, effort: _ })) => Bool.True
+		Ok(Proved({ actions_checked: 2, .. })) => Bool.True
 		_ => Bool.False
 	}
 
@@ -511,15 +511,15 @@ expect {
 expect {
 	empty_ok = tiny_machine([], [Model.always("init zero", |s| s.eq(0)), Model.at_rest("rest at zero", |s| s.eq(0)), Model.sometimes("zero", |s| s.eq(0))])
 	ind_empty = match Model.prove_inductive(empty_ok, {}) {
-		Ok(Proved({ actions_checked: 0, effort: _ })) => Bool.True
+		Ok(Vacuous({ reason: NoStep, effort: _ })) => Bool.True
 		_ => Bool.False
 	}
 	bmc_empty = match Model.bmc(empty_ok, { depth: 3 }) {
-		Ok(Holds({ depth: 3, effort: _ })) => Bool.True
+		Ok(Vacuous({ reason: NoStep, effort: _ })) => Bool.True
 		_ => Bool.False
 	}
 	k_empty = match Model.prove_k_inductive(empty_ok, { max_k: 3 }) {
-		Ok(Proved({ k: 1, effort: _ })) => Bool.True
+		Ok(Vacuous({ reason: NoStep, effort: _ })) => Bool.True
 		_ => Bool.False
 	}
 	goal_empty = match Model.find_goal(empty_ok, "zero", { depth: 3 }) {
@@ -661,7 +661,7 @@ expect {
 }
 
 # ===========================================================================
-# Wave 2A: Auto-DRUP Certification, Action-Guard Non-Vacuity, Goal Checking,
+# Wave 2A: Auto-LRAT Certification, Action-Guard Non-Vacuity, Goal Checking,
 # and Zero-SAT Differential `cross_check`
 # ===========================================================================
 
@@ -707,7 +707,7 @@ has_proof_steps = |steps| match steps {
 	Err(NotCertified) => Bool.False
 }
 
-## Auto-DRUP certification across `prove_inductive_detailed`, `bmc_detailed`,
+## Auto-LRAT certification across `prove_inductive_detailed`, `bmc_detailed`,
 ## `prove_k_inductive_detailed` (certifying only the winning UNSAT `k*`), and
 ## `find_goal_detailed` under `Off`, `Auto`, and `Always`.
 expect {
@@ -762,6 +762,8 @@ expect {
 
 	bmc_auto = Model.bmc_detailed(counter_with_rest, { depth: 2, budget: 100_000, certify: Auto })?
 	bmc_off = Model.bmc_detailed(counter_with_rest, { depth: 2, budget: 100_000, certify: Off })?
+	bmc_auto_proofs = bmc_auto.claims.keep_if(|c| c.query_kind == "symbolic_bmc")
+	bmc_off_proofs = bmc_off.claims.keep_if(|c| c.query_kind == "symbolic_bmc")
 	goal_auto = Model.find_goal_detailed(counter_with_rest, "unreachable", { depth: 2, budget: 100_000, certify: Auto })?
 	goal_always = Model.find_goal_detailed(counter_with_rest, "unreachable", { depth: 2, budget: 100_000, certify: Always })?
 	goal_off = Model.find_goal_detailed(counter_with_rest, "unreachable", { depth: 2, budget: 100_000, certify: Off })?
@@ -775,8 +777,8 @@ expect {
 		\\k_step2: ${k_step2.verdict}/${Str.inspect(k_step2.certified)}/${Str.inspect(k_step2.certify_requested)}/${Str.inspect(has_proof_steps(k_step2.proof_steps))}
 		\\k_always_step2: ${k_always_step2.verdict}/${Str.inspect(k_always_step2.certified)}/${Str.inspect(k_always_step2.certify_requested)}
 		\\k_off_step2: ${k_off_step2.verdict}/${Str.inspect(k_off_step2.certified)}/${Str.inspect(k_off_step2.certify_requested)}
-		\\bmc_auto: ${Str.inspect(bmc_auto.claims.len() == 4 and bmc_auto.claims.all(|c| c.certified and has_proof_steps(c.proof_steps)))}
-		\\bmc_off: ${Str.inspect(bmc_off.claims.len() == 4 and bmc_off.claims.all(|c| !c.certified and !c.certify_requested))}
+		\\bmc_auto: ${Str.inspect(bmc_auto_proofs.len() == 4 and bmc_auto_proofs.all(|c| c.certified and has_proof_steps(c.proof_steps)))}
+		\\bmc_off: ${Str.inspect(bmc_off_proofs.len() == 4 and bmc_off_proofs.all(|c| !c.certified and !c.certify_requested))}
 		\\goal_auto: ${Str.inspect(goal_auto.verdict == Unreached({ depth: 2 }) and goal_auto.claims.all(|c| c.certified and c.certify_requested))}
 		\\goal_always: ${Str.inspect(goal_always.verdict == Unreached({ depth: 2 }) and goal_always.claims.all(|c| c.certified and c.certify_requested))}
 		\\goal_off: ${Str.inspect(goal_off.verdict == Unreached({ depth: 2 }) and goal_off.claims.all(|c| !c.certified and !c.certify_requested))}
@@ -841,7 +843,7 @@ expect {
 	ring_res = Model.prove_inductive_detailed(rest_counter, { budget: 100_000, vacuity: Check })?
 	ring_rest_claim = ring_res.claims.find_first(|c| c.name == "inductive_at_rest")?
 	ring_proved = match ring_res.verdict {
-		Proved({ actions_checked: 2, effort: _ }) => Bool.True
+		Proved({ actions_checked: 2, .. }) => Bool.True
 		_ => Bool.False
 	}
 
@@ -865,7 +867,7 @@ expect {
 	}
 	fd_res = Model.prove_k_inductive_detailed(finite_diam_machine, { max_k: 4, vacuity: Check })?
 	fd_proved_k = match fd_res.verdict {
-		Proved({ k, effort: _ }) => k.to_str()
+		Proved({ k, .. }) => k.to_str()
 		_ => "other"
 	}
 
@@ -1467,4 +1469,97 @@ expect {
 		and is_invalid(Model.symbolic_step(u8_rec, Solve.pure({}), "a' = let x = 300 in x"), "literal 300 does not fit")
 		and ev_rec_ok
 		and ev_single_ok
+}
+
+# ---------------------------------------------------------------------------
+# A bounded check in which nothing could happen
+# ---------------------------------------------------------------------------
+
+## A counter that stops for good at three.
+stopping : List(Model.SymbolicAction(Solve.Uint, CounterEvent)) -> Model.SymbolicMachine(Solve.Uint, CounterEvent)
+stopping = |extra| {
+	..counter_sym_machine([Model.always("at most three", |s| s.lte(3))]),
+	actions: [Model.symbolic_action(Tick, |s| s.lt(3), |s| s + 1)].concat(extra),
+}
+
+## No state satisfies this guard, so the action is dead.
+dead_clear : Model.SymbolicAction(Solve.Uint, CounterEvent)
+dead_clear = Model.symbolic_action(Clear, |s| s.lt(2).both(s.gt(5)), |s| s)
+
+bounded_run : Model.SymbolicMachine(Solve.Uint, CounterEvent), Model.BmcOptions -> Str
+bounded_run = |machine, options| match Model.bmc(machine, options) {
+	Ok(Holds({ depth, longest_run, effort: _ })) => "held to ${depth.to_str()}, ran ${longest_run.to_str()}"
+	Ok(Vacuous({ reason: NoStep, effort: _ })) => "vacuous"
+	Ok(VacuousAction({ action_index, effort: _ })) => "dead action ${action_index.to_str()}"
+	Ok(Violated({ depth, .. })) => "violated at ${depth.to_str()}"
+	Ok(GaveUp(_)) => "gave up"
+	_ => "other"
+}
+
+# The longest run is found on both sides of the bound.
+expect [0.U64, 1, 2, 3, 4, 7, 8].map(|steps| bounded_run(stopping([]), { depth: steps })) == [
+	"held to 0, ran 0",
+	"held to 1, ran 1",
+	"held to 2, ran 2",
+	"held to 3, ran 3",
+	"held to 4, ran 3",
+	"held to 7, ran 3",
+	"held to 8, ran 3",
+]
+
+# No action can happen in `init`: it starts at rest, or every guard is false.
+expect bounded_run({ ..stopping([]), init: Solve.Uint.from_u8(3) }, { depth: 4 }) == "vacuous"
+expect bounded_run({ ..stopping([]), actions: [dead_clear] }, { depth: 4 }) == "vacuous"
+
+# One dead action among live ones, as `prove_inductive` reports it.
+expect bounded_run(stopping([dead_clear]), { depth: 4 }) == "dead action 1"
+expect bounded_run(stopping([dead_clear]), { depth: 4, vacuity: Ignore }) == "held to 4, ran 3"
+expect match Model.prove_inductive(stopping([dead_clear]), {}) {
+	Ok(VacuousAction({ action_index: 1, effort: _ })) => Bool.True
+	_ => Bool.False
+}
+
+# A broken rule comes before a dead action.
+expect bounded_run({ ..stopping([dead_clear]), rules: [Model.always("at most one", |s| s.lte(1))] }, { depth: 4 }) == "violated at 2"
+
+## A proof about a machine that cannot leave `init` tests nothing, so both
+## induction engines say `Vacuous`. When some action can happen there, they name
+## the ones that they do not know to happen in any run.
+expect {
+	up = Model.symbolic_action(Reset, |s| s.eq(0), |_| Solve.Uint.from_u8(1))
+	# Two is allowed by the rule below, and no run reaches it.
+	apart = Model.symbolic_action(Reset, |s| s.eq(2), |s| s)
+	parameterized = |least| Model.symbolic_action_with({
+		event: Solve.map(Solve.u8, |d| Inc(d)),
+		guard: |s, _| s.gte(least),
+		step: |s, _| s,
+	})
+	proofs = |actions, dead_guards| {
+		machine = tiny_machine(actions, [Model.always("at most two", |s| s.lte(2))])
+		one = match if (dead_guards == Named) Model.prove_inductive(machine, {}) else Model.prove_inductive(machine, { vacuity: Ignore }) {
+			Ok(Vacuous({ reason: NoStep, .. })) => "vacuous"
+			Ok(VacuousAction({ action_index, .. })) => "dead ${action_index.to_str()}"
+			Ok(Proved({ reach_unchecked, .. })) => Str.inspect(reach_unchecked)
+			_ => "other"
+		}
+		many = match if (dead_guards == Named) Model.prove_k_inductive(machine, { max_k: 2 }) else Model.prove_k_inductive(machine, { max_k: 2, vacuity: Ignore }) {
+			Ok(Vacuous({ reason: NoStep, .. })) => "vacuous"
+			Ok(VacuousAction({ action_index, .. })) => "dead ${action_index.to_str()}"
+			Ok(Proved({ reach_unchecked, .. })) => Str.inspect(reach_unchecked)
+			_ => "other"
+		}
+		(one, many)
+	}
+	both = |said| (said, said)
+
+	proofs([up], Named) == both("[]")
+		and proofs([up, apart], Named) == both("[1]")
+		and proofs([up, parameterized(0)], Named) == both("[]")
+		and proofs([up, parameterized(1)], Named) == both("[1]")
+		and proofs([], Named) == both("vacuous")
+		and proofs([apart], Named) == both("vacuous")
+		and proofs([apart, parameterized(1)], Named) == both("vacuous")
+		and proofs([up, parameterized(3)], Named) == both("dead 1")
+		and proofs([up, parameterized(3)], Skipped) == both("[1]")
+		and proofs([parameterized(3)], Skipped) == both("vacuous")
 }

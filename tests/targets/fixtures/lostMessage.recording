@@ -1,0 +1,4 @@
+{"recording":{"version":1,"records":28,"lost":0,"ended":1,"rows":3,"meta":{"app":"shop","app_build":"5f1c09a7d2e84b36","detail":"default","host_build":"1.4.0","payload_encoding":"json","payloads":"full","trace_version":"1"}}}
+{"seq":1,"name":"send","id":1}
+{"seq":2,"name":"send","id":1}
+{"seq":3,"name":"deliver","id":1}

@@ -33,7 +33,7 @@ main! = |_args| {
 			Path.delete!(copy)?
 			built?
 			runner = Path.join(temporary, "offered-commands.exe")
-			zig.run!(["build-exe", "-target", OsStr.from_str(target), "--dep", "recorded_commands", "-Mroot=tests/native/offered_commands.zig", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c", "-Isrc/sqlite", "-Mrecorded_commands=src/recorded_commands.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(runner)}")])?
+			zig.run!(["build-exe", "-target", OsStr.from_str(target), "--dep", "recorded_commands", "--dep", "suite_advice", "-Mroot=tests/native/offered_commands.zig", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c", "-Isrc/sqlite", "-Mrecorded_commands=src/recorded_commands.zig", "-Msuite_advice=src/suite_advice.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(runner)}")])?
 			Script.command(Path.to_os_str(runner)).run!([Path.to_os_str(broken), Path.to_os_str(fixed), roc.program, Path.to_os_str(fixture)])
 		},
 	)?

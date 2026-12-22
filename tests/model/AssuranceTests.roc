@@ -131,7 +131,7 @@ expect match Model.check_independence(fork, { depth: 80, key: |_| 0.U64, indepen
 
 # A reduction rejected only by the mutant is not a kill.
 expect {
-	baseline = { ..fork, enabled: |_| [] }
+	baseline = { ..fork, enabled: |s| if (s < 65) [Next] else [] }
 	report = Model.check_mutants(baseline, [{ name: "fork", machine: fork }], { depth: 80, key: |s| s, independent: ValidateIndependent(indep) })
 	report.baseline_ok and !report.all_killed and report.killed == 0 and Model.mutant_trace(report, "fork") == Err(InvalidReduction)
 }

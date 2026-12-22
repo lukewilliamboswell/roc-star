@@ -343,7 +343,7 @@ workload- and sampler-specific flags such as `--sizes`, `--max-size`,
 |`--db=PATH` |`suite` only: path for the new SQLite evidence database (defaults to a generated filename in the working directory).
 |`--only=DISCIPLINES` |`suite` only: comma-separated subset of `solve`, `model`, `fuzz`, `profile`, and `bench`.
 |`--serve` |Start the local HTTP report server on `127.0.0.1` and open the interactive report (`suite`, `bench`, `profile`).
-|`--port=N` |TCP port for `serve` or `--serve`.
+|`--port=N` |TCP port for `serve` or `--serve`; 0 picks a free one.
 |`--no-open` |Print the `http://127.0.0.1:...` URL without launching a browser.
 |`--sentinel` |`suite` only: re-measure the smallest benchmark case at the end of a sweep to check for timing drift.
 |`--shrink-findings` |`suite` on a `--fuzz` build: attempt to minimize captured campaign findings and keep smaller witnesses that reproduce the same finding kind.
