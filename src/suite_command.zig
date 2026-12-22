@@ -16,6 +16,20 @@ const trace = @import("suite_trace.zig");
 
 const Allocator = std.mem.Allocator;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
+/// A new directory for the files of one run, in the system's place for them.
+/// Not below the working directory: a corpus adds more than 100 characters,
+/// and Windows refuses a path of 260.
+pub fn scratchDir(a: Allocator, comptime name: []const u8) !?[]const u8 {
+    var buffer: [1024]u8 = undefined;
+    const root: []const u8 = if (native.windows) blk: {
+        const len = native.star_temp_dir(&buffer, buffer.len);
+        if (len <= 0) return null;
+        break :blk buffer[0..@intCast(len)];
+    } else "/tmp";
+    const template = try std.fmt.allocPrintSentinel(a, "{s}/" ++ name ++ "-XXXXXX", .{root}, 0);
+    return std.mem.span(mkdtemp(template.ptr) orelse return null);
+}
 extern "c" fn sysconf(name: c_int) c_long;
 const fileno = native.fileno;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -297,8 +311,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         }
     }
     if (members.items.len == 0) return error.NoMatchingTargets;
-    var scratch_template = (if (native.windows) "roc-star-suite-XXXXXX" else "/tmp/roc-star-suite-XXXXXX").*;
-    const scratch = std.mem.span(mkdtemp(&scratch_template) orelse return error.CannotCreateSuiteScratch);
+    const scratch = try scratchDir(a, "roc-star-suite") orelse return error.CannotCreateSuiteScratch;
     defer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
 
     var database = try db.Database.create(path);
@@ -4386,4 +4399,13 @@ test "Skipped, mixed and incomplete evidence remains visible in SQL, footer, Mar
     for ([_][]const u8{ "necessity_skipped_claims", "vacuity_incomplete_claims", "conditional_models" }) |key| {
         try std.testing.expectEqual(@as(i64, 1), summary.get(key).?.integer);
     }
+}
+
+test "the files of a run do not depend on the length of the working directory" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = (try scratchDir(arena.allocator(), "roc-star-test")).?;
+    defer std.Io.Dir.cwd().deleteDir(std.testing.io, scratch) catch {};
+    try std.testing.expect(std.fs.path.isAbsolute(scratch));
+    try std.Io.Dir.cwd().access(std.testing.io, scratch, .{});
 }
