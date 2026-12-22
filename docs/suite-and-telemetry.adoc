@@ -296,7 +296,10 @@ Open the browser report with `TARGET serve results.sqlite`:
   kinds of target each module has.
 * For a benchmark, choose a case from the list or the chart. The chart
   opens on the cost that went over its declared limit, if one did.
-* For a state machine, *Transitions* draws the states and the events
+* For a profile with several inputs, a live report can measure some of them again.
+  Drag across them in the chart, or tick them in *Saved inputs table*, then choose
+  *Profile … selected inputs*. A saved report shows the inputs without this offer.
+* For a state machine, *States and events* draws the states and the events
   between them for up to 60 states and 180 transitions. The table lists every
   transition at any size.
 * *What to do next* has the most useful command for this recording; *Other
