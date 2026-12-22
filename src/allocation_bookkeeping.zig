@@ -5,6 +5,15 @@ const std = @import("std");
 pub const Error = error{ Overflow, AlreadyPending, NoPending, WrongScope, WrongBox };
 
 /// Keep the existing one-word host prefix. Requested lengths never include it.
+/// The bytes one process can address on every system roc-star supports.
+const address_space = 1 << 47;
+
+/// Whether any machine could serve a block of `requested` bytes. A size that
+/// no machine can is a mistake in the program, not a shortage of memory.
+pub fn addressable(requested: usize) bool {
+    return requested < address_space;
+}
+
 pub fn pack(requested: usize, bookkeeping: bool) Error!usize {
     return (std.math.mul(usize, requested, 2) catch return error.Overflow) | @intFromBool(bookkeeping);
 }
@@ -139,4 +148,13 @@ test "aligned allocation layout preserves alignment, metadata, and realloc conte
             }
         }
     }
+}
+
+test "a size beyond the address space is told from a large one" {
+    try std.testing.expect(addressable(0));
+    try std.testing.expect(addressable(1 << 40));
+    try std.testing.expect(!addressable(1 << 47));
+    try std.testing.expect(!addressable(std.math.maxInt(usize)));
+    // Whatever is addressable fits the metadata word.
+    _ = try pack(address_space - 1, true);
 }

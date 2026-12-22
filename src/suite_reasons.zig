@@ -28,7 +28,8 @@ pub fn finding(a: Allocator, kind: []const u8, messages: []const []const u8) !Fi
     if (is(kind, "assertion")) if (after(messages, "[roc expect failed] ")) |text| return .{ .message = try print(a, "Expect failed: {s}", .{text}) };
     if (is(kind, "performance_budget")) if (after(messages, "[roc-star budget exceeded] ")) |text| return budget(a, text);
     if (is(kind, "leak")) return .{ .message = "Memory allocated for this input was never freed" };
-    if (is(kind, "timeout")) return .{ .message = "This input did not finish before its deadline" };
+    if (is(kind, "timeout")) return .{ .message = "This input used more processor time than the limit" };
+    if (is(kind, "oom") and after(messages, "[roc-star out of memory] ") != null) return .{ .message = "The program ran out of memory" };
     if (is(kind, "oom")) return .{ .message = "This input used more memory than the limit" };
     if (is(kind, "trace_violation")) return .{ .message = "A trace rule does not hold" };
     if (is(kind, "invalid_observation")) return .{ .message = "The measurements of this input are incomplete or invalid" };
@@ -129,6 +130,7 @@ pub fn target(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const kind = try copy(a, row, 0);
     const status = try copy(a, row, 1);
     const summary = try copy(a, row, 2);
+    if (is(status, "nothing_to_check")) return if (summary.len == 0 or is(summary, status)) "It had nothing to check" else summary;
     const errored = is(status, "error");
     if (!errored and !is(status, "finding") and !is(status, "inconclusive")) return null;
     if (std.mem.endsWith(u8, kind, "_mutants")) if (try mutants(a, d, id)) |why| return why;
@@ -285,7 +287,7 @@ fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 fn fuzz(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     // Before 0.12 a finding held only its kind, and the summary line the words.
     if (try lookup(a, d, "SELECT iif(message=finding_kind,'',message) FROM fuzz_findings WHERE target_id=?1 ORDER BY finding_id LIMIT 1", id)) |message| return if (message.len > 0) message else null;
-    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome NOT IN ('passed','undecided') ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "Example `{s}` was rejected", .{name});
+    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome NOT IN ('passed','undecided','stopped','error') ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "Example `{s}` was rejected", .{name});
     if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome='undecided' ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "The search for hidden steps in example `{s}` reached a limit, so it was not decided", .{name});
     if (try lookup(a, d, "SELECT DISTINCT e.name FROM fuzz_regions r JOIN fuzz_examples e USING(example_id) WHERE r.target_id=?1 AND r.baseline_status='exceeded' LIMIT 1", id)) |name| return try print(a, "Example `{s}` allocates more than its accepted baseline", .{name});
     if (try lookup(a, d, "SELECT name FROM fuzz_goals WHERE target_id=?1 AND required=1 AND reached=0 ORDER BY goal_id LIMIT 1", id)) |name| return try print(a, "Goal `{s}` was never reached", .{name});
@@ -293,7 +295,7 @@ fn fuzz(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 }
 
 fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
-    const failed = try d.prepare("SELECT label,failed_reason FROM bench_cases WHERE target_id=?1 AND probe_seq=0 AND failed_reason IS NOT NULL ORDER BY case_index LIMIT 1");
+    const failed = try d.prepare("SELECT label,failed_reason FROM bench_cases WHERE target_id=?1 AND probe_seq=0 AND failed_reason IS NOT NULL ORDER BY failed_reason LIKE '%timed out after%',case_index LIMIT 1");
     defer failed.finalize();
     try failed.bindInt(1, id);
     if (try failed.step() == .row) return try benchCase(a, try copy(a, failed, 0), try copy(a, failed, 1));
@@ -307,6 +309,10 @@ fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 /// `failed` is what the case's process left: where it was, its message, and
 /// how it ended. After a crash's own message, the end adds nothing.
 pub fn benchCase(a: Allocator, label: []const u8, failed: []const u8) ![]const u8 {
+    for ([_][]const u8{ "timed out after ", "interrupted ", "not run: " }) |stopped| {
+        if (std.mem.startsWith(u8, failed, stopped)) return try print(a, "Case `{s}` was not judged: {s}", .{ label, failed });
+    }
+    if (std.mem.indexOf(u8, failed, " instances were not judged: ") != null) return try print(a, "Case `{s}` was not judged: {s}", .{ label, failed });
     const in_setup = std.mem.startsWith(u8, failed, "in setup: ");
     var message = failed;
     for ([_][]const u8{ "in setup: ", "in run: " }) |where| {
@@ -326,7 +332,7 @@ test "a crashed benchmark case is told in the crash's own words" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("Case `size 9` failed: too large", try benchCase(a, "size 9", "in run: [roc crashed] too large (exited with status 1)"));
     try std.testing.expectEqualStrings("Case `size 9` failed in setup: no (more) room", try benchCase(a, "size 9", "in setup: [roc crashed] no (more) room (exit code 1)"));
-    try std.testing.expectEqualStrings("Case `size 9` failed: timed out after 5 s (--timeout)", try benchCase(a, "size 9", "timed out after 5 s (--timeout)"));
+    try std.testing.expectEqualStrings("Case `size 9` was not judged: timed out after 5 s (--timeout)", try benchCase(a, "size 9", "timed out after 5 s (--timeout)"));
 }
 
 /// `class` is the fitted growth of `metric` along `axis`.

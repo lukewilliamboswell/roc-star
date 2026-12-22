@@ -80,6 +80,17 @@ pub fn rows(arena: Allocator, database: db.Database, target_id: i64, context: Co
             try input.add(arena, target, .retain, "Keep this input as an example", &out);
         }
         try frontierRows(arena, database, target_id, target, &out);
+        // An input that a run kept though it proves nothing on its own.
+        if (try hasColumn(database, "worker_notes", "details_json")) {
+            const leads = try database.prepare("SELECT witness_id,substr(sha256,1,12) FROM worker_notes JOIN witnesses ON sha256=json_extract(details_json,'$.input_sha256') WHERE target_id=?1 AND code IN ('campaign_stopped','other_failure') ORDER BY note_id");
+            defer leads.finalize();
+            try leads.bindInt(1, target_id);
+            while (try leads.step() == .row) {
+                const input: Input = .{ .kind = .target, .id = target_id, .witness = leads.column(0).integer, .digest = try arena.dupe(u8, leads.column(1).text) };
+                try input.add(arena, target, .replay, "Replay the input kept as a lead", &out);
+                try input.add(arena, target, .show, "Show the input kept as a lead", &out);
+            }
+        }
         const examples = try database.prepare("SELECT example_id,witness_id," ++ digest_sql ++ "e.witness_id) FROM fuzz_examples e WHERE target_id=?1 ORDER BY example_id");
         defer examples.finalize();
         try examples.bindInt(1, target_id);
@@ -154,12 +165,14 @@ fn findingRows(arena: Allocator, database: db.Database, target_id: i64, target: 
     while (try query.step() == .row) {
         const input: Input = .{ .kind = .finding, .id = query.column(0).integer, .witness = query.column(1).integer, .digest = try arena.dupe(u8, query.column(4).text) };
         const alone = beyondReplay(query.column(2).text, query.column(5).text) == null;
+        // `minimize` and `retain` refuse a larger input.
+        const small = query.column(3).integer <= quality.max_input_len;
         if (alone) try input.add(arena, target, .replay, "Replay this failure", out);
         try input.add(arena, target, .show, "Show the failing input", out);
-        if (alone and !target.recorded_runs and query.column(3).integer > 0 and quality.canMinimize(query.column(2).text) and !isContract(query.column(5).text, query.column(6).text)) {
+        if (alone and small and !target.recorded_runs and query.column(3).integer > 0 and quality.canMinimize(query.column(2).text) and !isContract(query.column(5).text, query.column(6).text)) {
             try input.add(arena, target, .minimize, "Find a smaller failing input", out);
         }
-        try input.add(arena, target, .retain, "Keep this input as an example", out);
+        if (small) try input.add(arena, target, .retain, "Keep this input as an example", out);
     }
 }
 
@@ -231,7 +244,6 @@ pub const Finding = struct {
 
 /// Why replaying one input cannot decide a failure of this kind.
 pub fn beyondReplay(kind: []const u8, message: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, kind, "oom")) return "a replay has no memory limit, so it cannot show that an out-of-memory failure is fixed";
     if (std.mem.eql(u8, kind, "performance_budget") and (std.mem.indexOf(u8, message, "growth of ") != null or std.mem.indexOf(u8, message, " grows faster than ") != null)) return "a growth limit is broken by many inputs together, so one input cannot show that it is fixed";
     return null;
 }
@@ -301,6 +313,7 @@ pub fn resolve(arena: Allocator, io: std.Io, arguments: []const []const u8, prog
     var result: Resolved = .{ .arguments = &.{} };
     var witness: i64 = undefined;
     var original: ?i64 = null;
+    var out_of_memory = false;
     var recorded_target: ?[]const u8 = null;
     if (finding_text) |text| {
         const id = std.fmt.parseInt(i64, text, 10) catch return refuse(arena, "--finding={s} is not a number", .{text});
@@ -318,6 +331,7 @@ pub fn resolve(arena: Allocator, io: std.Io, arguments: []const []const u8, prog
         witness = smaller orelse found orelse return refuse(arena, "finding {d} has no saved input", .{id});
         if (smaller != null and found != null and smaller.? != found.?) original = found;
         if (action == .minimize and isContract(query.column(2).text, query.column(6).text)) return refuse(arena, "finding {d} is a failed crash contract, which only check and replay test, so it cannot be minimized; replay it instead", .{id});
+        out_of_memory = std.mem.eql(u8, query.column(1).text, "oom");
         result.finding = .{ .id = id, .beyond_replay = beyondReplay(query.column(1).text, query.column(2).text) };
         if (target_name) |asked| if (!std.mem.eql(u8, asked, recorded_target.?)) return refuse(arena, "finding {d} is of the target {s}, not {s}", .{ id, recorded_target.?, asked });
     } else {
@@ -332,7 +346,7 @@ pub fn resolve(arena: Allocator, io: std.Io, arguments: []const []const u8, prog
     try settings.bindText(1, name);
     if (try settings.step() != .row) return refuse(arena, "{s} has no property target named {s}", .{ from, name });
     var recorded: []const []const u8 = &.{};
-    if (settings.column(0) == .text) recorded = try recordedOptions(arena, settings.column(0).text, action);
+    if (settings.column(0) == .text) recorded = try recordedOptions(arena, settings.column(0).text, action, out_of_memory);
 
     const input = try extract(arena, io, database, from, witness);
     if (action == .replay) if (original) |id| {
@@ -401,11 +415,20 @@ fn findingList(arena: Allocator, database: db.Database) ![]const u8 {
 }
 
 /// The recorded options that decide whether an input fails.
-fn recordedOptions(arena: Allocator, config: []const u8, action: Action) ![]const []const u8 {
+fn recordedOptions(arena: Allocator, config: []const u8, action: Action, out_of_memory: bool) ![]const []const u8 {
     if (action != .replay and action != .minimize) return &.{};
     var out: std.ArrayList([]const u8) = .empty;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, config, .{ .allocate = .alloc_always }) catch return &.{};
     if (parsed != .object) return &.{};
+    // Only a run with the campaign's limit can fail again on memory. Without
+    // an option of its own a campaign had libFuzzer's limit.
+    if (action == .replay) {
+        var limit: ?[]const u8 = if (out_of_memory) "2048" else null;
+        if (parsed.object.get("exploration_options")) |options| if (options == .array) for (options.array.items) |option| {
+            if (option == .string) limit = after(option.string, "-rss_limit_mb=") orelse limit;
+        };
+        if (limit) |mb| try out.append(arena, try std.fmt.allocPrint(arena, "--memory-limit={s}", .{mb}));
+    }
     if (parsed.object.get("performance_options")) |options| if (options == .array) for (options.array.items) |option| {
         if (option != .string) continue;
         const budget = std.mem.startsWith(u8, option.string, "--max-") and !std.mem.startsWith(u8, option.string, "--max-growth=");
@@ -539,9 +562,19 @@ test "a recording offers only commands that can succeed" {
     try std.testing.expect(testing.find(parser, .minimize, .goal, 1, null) == null);
     try std.testing.expectEqualStrings("app suite '--target=it'\\''s \"a\" $parser' --only=fuzz", testing.find(parser, .rerun, .target, 1, null).?.text);
 
+    // An input that was slow once is no finding, and can still be replayed.
+    try database.exec("INSERT INTO worker_notes(target_id,severity,code,message,details_json) VALUES (2,'warning','campaign_stopped','','{\"input_sha256\":\"bbbbbbbbbbbbbbbbbbbb\"}')");
     const costs = try rows(arena, database, 2, context);
+    try std.testing.expectEqualStrings("app replay r.sqlite --witness=2 --target=costs", testing.find(costs, .replay, .target, 2, null).?.text);
     try std.testing.expectEqualStrings("app minimize r.sqlite --witness=1 --target=costs --keep-cost=allocs-per-byte:90", testing.find(costs, .minimize, .frontier, 1, "allocs-per-byte").?.text);
     try std.testing.expect(testing.find(costs, .minimize, .frontier, 1, "allocs") == null);
+
+    // Neither command takes an input over the limit of its size.
+    try database.exec("UPDATE witnesses SET byte_len=2097153 WHERE witness_id=2");
+    const oversized = try rows(arena, database, 1, context);
+    try std.testing.expect(testing.find(oversized, .replay, .finding, 1, null) != null);
+    try std.testing.expect(testing.find(oversized, .minimize, .finding, 1, null) == null);
+    try std.testing.expect(testing.find(oversized, .retain, .finding, 1, null) == null);
 
     // Nor can it run the probe that decides a crash contract.
     try std.testing.expect(testing.find(costs, .replay, .finding, 5, null) != null);
@@ -602,6 +635,8 @@ test "a command on a recording becomes the same command on the saved input" {
             \\UPDATE witnesses SET sha256='039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81' WHERE witness_id=1;
             \\UPDATE witnesses SET sha256='4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a' WHERE witness_id=2;
             \\UPDATE targets SET config_json='{"performance_options":["--max-allocs=5","--max-growth=allocs:1"],"invocation_deadline_ms":30000}' WHERE target_id=1;
+            \\UPDATE targets SET config_json='{"exploration_options":["-runs=1"]}' WHERE target_id=2;
+            \\INSERT INTO fuzz_findings(finding_id,target_id,finding_kind,message,witness_id,original_bytes) VALUES (6,2,'oom','',1,3);
         );
     }
     const target = "--target=it's \"a\" $parser";
@@ -624,6 +659,13 @@ test "a command on a recording becomes the same command on the saved input" {
     try std.testing.expect(std.mem.startsWith(u8, unnamed.arguments[2], ".roc-star/minimized/finding-1-4bf5122f3445"));
     const kept = (try resolve(arena, io, &.{ "retain", path, "--witness=1", target, "--name=x" }, program)).?;
     try testing.expectArguments(&.{ "retain", large, "--name=x", "--output=.roc-star/retained", target }, kept.arguments);
+
+    // Memory is a limit of the campaign, so the replay gets it too.
+    const memory = (try resolve(arena, io, &.{ "replay", path, "--finding=6" }, program)).?;
+    try testing.expectArguments(&.{ "replay", large, "--memory-limit=2048", "--target=costs" }, memory.arguments);
+    try std.testing.expectEqual(@as(?[]const u8, null), memory.finding.?.beyond_replay);
+    const limited = try recordedOptions(arena, "{\"exploration_options\":[\"-rss_limit_mb=80\",\"-runs=1\"]}", .replay, false);
+    try testing.expectArguments(&.{"--memory-limit=80"}, limited);
 
     // A file that is no recording goes to the command as it is.
     try std.testing.expect(try resolve(arena, io, &.{ "replay", small }, program) == null);
