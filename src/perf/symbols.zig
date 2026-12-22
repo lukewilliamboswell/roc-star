@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const origins = @import("origins.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Kind = enum { roc, platform, builtin, runtime, host, unknown };
@@ -39,15 +40,8 @@ pub const Frame = struct {
 
 pub const max_frames_per_pc = 64;
 
-pub const Function = struct { name: []const u8, module: []const u8, decl_line: u32, low_pc: usize, high_pc: usize };
+pub const Function = struct { name: []const u8, module: []const u8, decl_line: u32, low_pc: usize, high_pc: usize, kind: Kind = .roc };
 pub const LineRow = struct { pc: usize, module: []const u8, line: u32 };
-
-/// Modules that belong to the roc-star platform rather than the user's app.
-pub const platform_modules = [_][]const u8{
-    "Fuzz",     "Star",     "Target",        "Arbitrary", "Binary", "Blast",  "Circuit",
-    "Engine",   "Bench",    "Model",         "Solve",     "Term",   "solver", "main",
-    "RupCheck", "SolveDsl", "SymbolicModel", "Telemetry", "Health",
-};
 
 const none: u32 = std.math.maxInt(u32);
 
@@ -691,7 +685,7 @@ fn parsePE(a: Allocator, bytes: []const u8) !ObjectFile {
         while (idx < total) {
             const sym = symtab.at(idx, .symbol).symbol;
             idx += 1 + @as(usize, sym.number_of_aux_symbols);
-            const sec_num = @intFromEnum(sym.section_number);
+            const sec_num = @backingInt(sym.section_number);
             if (sec_num <= 0 or @as(usize, @intCast(sec_num)) > sections.len) continue;
             const sec = &sections[@intCast(sec_num - 1)];
             if (!sec.isCode()) continue;
@@ -988,72 +982,20 @@ pub fn classifySymbol(name: []const u8) Kind {
     return .host;
 }
 
-/// The platform's `main.roc` and an app file named `main.roc` are both
-/// module `main` in debug info, so a `main` frame is the platform's only when
-/// it is one of these functions, an exported `roc_star_` wrapper, or a
-/// closure on one of their lines. The test below keeps the lists in step
-/// with platform/main.roc.
-pub const platform_main_functions = [_][]const u8{
-    "build_for_host",         "target_count_for_host",   "selected",               "name_for_host",
-    "example_count_for_host", "example_for_host",        "goals_for_host",         "run_for_host!",
-    "show_for_host",          "kind_for_host",           "mutant_count_for_host",  "mutant_name_for_host",
-    "mutant_target_for_host", "mutant_seconds_for_host", "paired_target_for_host", "budgets_for_host",
-    "plan_for_host",          "bench_floor_for_host!",
-};
-pub const platform_main_lines = [_]u32{ 79, 82, 85, 88, 91, 94, 97, 100, 103, 106, 109, 112, 115, 118, 121, 124, 127, 130 };
-
-/// The kind of a frame of `module` named `name`; see `platform_main_functions`.
-pub fn kindForFrame(module: []const u8, name: []const u8) Kind {
-    if (!std.mem.eql(u8, module, "main")) return kindForModule(module);
-    return if (isPlatformMain(name)) .platform else .roc;
+/// The kind of Roc code that is neither the compiler's nor its builtins'.
+/// `origins.zig` tells the application's modules from the platform's.
+fn kindOfOrigin(origin: origins.Origin) Kind {
+    return switch (origin) {
+        .app => .roc,
+        .platform => .platform,
+    };
 }
 
-pub fn isPlatformMain(name: []const u8) bool {
-    if (std.mem.startsWith(u8, name, "roc_star_")) return true;
-    const bare = if (std.mem.startsWith(u8, name, "main.")) name[5..] else name;
-    for (platform_main_functions) |f| if (std.mem.eql(u8, bare, f)) return true;
-    // A closure: `main:LINE#N`.
-    if (std.mem.startsWith(u8, name, "main:")) {
-        const end = std.mem.indexOfScalar(u8, name, '#') orelse name.len;
-        const line = std.fmt.parseInt(u32, name[5..end], 10) catch return false;
-        for (platform_main_lines) |l| if (l == line) return true;
-    }
-    return false;
-}
-
-test "platform main functions match platform/main.roc" {
-    const a = std.testing.allocator;
-    const text = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "platform/main.roc", a, .limited(1 << 20)) catch return error.SkipZigTest;
-    defer a.free(text);
-    var found: usize = 0;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var number: u32 = 0;
-    while (lines.next()) |line| {
-        number += 1;
-        if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
-        const eq = std.mem.indexOf(u8, line, " = ") orelse continue;
-        const name = line[0..eq];
-        if (std.mem.indexOfAny(u8, name, " :") != null) continue;
-        try std.testing.expect(isPlatformMain(name));
-        var on_line = false;
-        for (platform_main_lines) |l| on_line = on_line or l == number;
-        try std.testing.expect(on_line);
-        found += 1;
-    }
-    try std.testing.expectEqual(platform_main_functions.len, found);
-    try std.testing.expectEqual(platform_main_lines.len, found);
-    try std.testing.expect(isPlatformMain("main:100#2"));
-    try std.testing.expect(!isPlatformMain("main:18#1"));
-    try std.testing.expect(!isPlatformMain("push"));
-    try std.testing.expectEqual(Kind.roc, kindForFrame("main", "push"));
-    try std.testing.expectEqual(Kind.platform, kindForFrame("Fuzz", "push"));
-}
-
-pub fn kindForModule(module: []const u8) Kind {
+/// The kind a module's name settles by itself.
+fn compilerModule(module: []const u8) ?Kind {
     if (std.mem.eql(u8, module, "Builtin")) return .builtin;
     if (std.mem.eql(u8, module, "<roc-generated>")) return .runtime;
-    for (platform_modules) |m| if (std.mem.eql(u8, module, m)) return .platform;
-    return .roc;
+    return null;
 }
 
 /// "./Fuzz" -> "Fuzz"; "/abs/path/Fuzz.roc" -> "Fuzz".
@@ -1170,6 +1112,23 @@ const DwarfIndex = struct {
     /// Sorted, merged Roc CU address ranges.
     cu_ranges: []const PcRange = &.{},
     functions: []const Function = &.{},
+    origin: origins.Origins = .{},
+
+    /// The kind of code of `module` at `line` in node `n`. The function may
+    /// be declared elsewhere: a builtin inlined there without a record.
+    fn kindAt(d: *const DwarfIndex, module: []const u8, line: u32, n: u32) Kind {
+        if (compilerModule(module)) |kind| return kind;
+        var around: ?origins.Origin = null;
+        var at = n;
+        while (at != none) : (at = d.nodes[at].parent) {
+            const f = d.nodes[at].func;
+            if (!std.mem.eql(u8, d.funcs[f].module, module)) continue;
+            around = d.origin.ofFunction(f);
+            if (at == n) return kindOfOrigin(around.?);
+            break;
+        }
+        return kindOfOrigin(d.origin.ofCode(module, line, around));
+    }
 
     fn inRocCu(d: *const DwarfIndex, addr: u64) bool {
         var lo: usize = 0;
@@ -1215,14 +1174,14 @@ const DwarfIndex = struct {
         var i: usize = 0;
         if (n == none) {
             // Roc CU code outside any subprogram DIE.
-            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = kindForFrame(loc_module, ""), .inlined = false };
+            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = d.kindAt(loc_module, loc_line, none), .inlined = false };
             return 1;
         }
         while (n != none and i < max_frames_per_pc) : (i += 1) {
             const node = d.nodes[n];
             const f = d.funcs[node.func];
             const module = if (loc_module.len != 0) loc_module else f.module;
-            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = kindForFrame(module, f.display), .inlined = node.inlined };
+            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = d.kindAt(module, loc_line, n), .inlined = node.inlined };
             loc_module = node.call_module;
             loc_line = node.call_line;
             n = node.parent;
@@ -1821,6 +1780,25 @@ const Builder = struct {
         }
     }
 
+    fn findOrigins(a: Allocator, funcs: []const ResolvedFunc, nodes: []const Node, rows: []const Row, seg_start: []const u64, seg_node: []const u32) !origins.Origins {
+        const functions = try a.alloc(origins.Function, funcs.len);
+        for (funcs, functions) |f, *out| out.* = .{ .name = f.display, .module = f.module, .line = f.decl_line };
+        for (nodes) |n| if (n.parent != none and functions[n.func].parent == null) {
+            const parent = nodes[n.parent].func;
+            if (parent != n.func) functions[n.func].parent = parent;
+        };
+        const placed: DwarfIndex = .{ .seg_start = seg_start, .seg_node = seg_node };
+        var lines: std.ArrayList(origins.Row) = .empty;
+        for (rows) |row| {
+            if (row.end_sequence or row.line == 0) continue;
+            const n = placed.nodeAt(row.addr);
+            if (n == none) continue;
+            const f = nodes[n].func;
+            if (std.mem.eql(u8, funcs[f].module, row.module)) try lines.append(a, .{ .function = f, .line = row.line });
+        }
+        return origins.find(a, functions, lines.items);
+    }
+
     fn finish(b: *Builder) !DwarfIndex {
         const a = b.a;
         // Resolve functions, deduplicated by the DIE they were resolved from.
@@ -1978,11 +1956,15 @@ const Builder = struct {
             fn_hi[rg.node] = @max(fn_hi[rg.node], rg.hi);
         }
         var functions: std.ArrayList(Function) = .empty;
+        var function_index: std.ArrayList(u32) = .empty;
         for (nodes, 0..) |n, i| {
             if (n.inlined) continue;
             const f = funcs.items[n.func];
+            try function_index.append(a, n.func);
             try functions.append(a, .{ .name = f.display, .module = f.module, .decl_line = f.decl_line, .low_pc = @intCast(fn_lo[i]), .high_pc = @intCast(fn_hi[i]) });
         }
+        const origin = try findOrigins(a, funcs.items, nodes, b.rows.items, seg_start.items, seg_node.items);
+        for (functions.items, function_index.items) |*f, index| f.kind = compilerModule(f.module) orelse kindOfOrigin(origin.ofFunction(index));
         std.mem.sort(Function, functions.items, {}, struct {
             fn lt(_: void, x: Function, y: Function) bool {
                 return x.low_pc < y.low_pc;
@@ -1997,6 +1979,7 @@ const Builder = struct {
             .rows = b.rows.items,
             .cu_ranges = merged.items,
             .functions = functions.items,
+            .origin = origin,
         };
     }
 };
@@ -2052,10 +2035,9 @@ test "classify symbols" {
 }
 
 test "module kinds" {
-    try std.testing.expectEqual(Kind.builtin, kindForModule("Builtin"));
-    try std.testing.expectEqual(Kind.platform, kindForModule("Fuzz"));
-    try std.testing.expectEqual(Kind.platform, kindForModule("Star"));
-    try std.testing.expectEqual(Kind.roc, kindForModule("jsonRoundTrip"));
+    try std.testing.expectEqual(Kind.builtin, compilerModule("Builtin").?);
+    try std.testing.expectEqual(Kind.runtime, compilerModule("<roc-generated>").?);
+    try std.testing.expectEqual(null, compilerModule("Fuzz"));
     try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("./Fuzz"));
     try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("/a/b/Fuzz.roc"));
     try std.testing.expectEqualStrings("Builtin", modulePrefix("Builtin.List.append"));

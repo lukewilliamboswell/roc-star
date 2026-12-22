@@ -286,18 +286,10 @@ pub fn foldedText(arena: Allocator, model: *const Model, p: *const Profile) ![]u
 
 // ---------------------------------------------------------------- summary
 
-const platform_modules = [_][]const u8{ "Fuzz", "Star", "Target", "Arbitrary", "Binary", "Blast", "Circuit", "Engine", "Model", "Solve", "Term", "solver", "main", "Builtin" };
-
-/// A coverage function of the platform: by its recorded kind, which tells
-/// the platform's `main.roc` from an app file of that name, else its module.
+/// A function of the platform or of Roc's builtins, as the profile recorded.
 fn isPlatformFunction(f: std.json.Value) bool {
-    if (string(field(f, "kind"))) |kind| return std.mem.eql(u8, kind, "platform") or std.mem.eql(u8, kind, "builtin");
-    return isPlatformModule(string(field(f, "module")) orelse "");
-}
-
-fn isPlatformModule(m: []const u8) bool {
-    for (platform_modules) |p| if (std.mem.eql(u8, p, m)) return true;
-    return false;
+    const kind = string(field(f, "kind")) orelse return false;
+    return std.mem.eql(u8, kind, "platform") or std.mem.eql(u8, kind, "builtin");
 }
 
 const Style = struct {
