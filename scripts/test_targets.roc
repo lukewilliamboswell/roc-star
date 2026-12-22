@@ -942,11 +942,11 @@ verdict_step! = |verbose, roc, root, work| {
 		}
 	}
 	# Shrinking keeps the failure it was given, whatever values its message
-	# shows, and the smallest input is known for each target.
+	# shows, and ends by itself. The least length is known for each target.
 	for (name, length) in [("two-bugs", 8), ("shows-input", 3), ("shows-number", 3), ("borrowed-words", 1), ("walk", 3), ("differential", 4)] {
-		smallest = Path.read_bytes!(Path.join(directory, "${name}.min"))?
-		if smallest.len() != length {
-			$wrong = $wrong.append("the smallest input of ${name} has ${smallest.len().to_str()} bytes, expected ${length.to_str()}")
+		result = Path.read_bytes!(Path.join(directory, "${name}.min"))?
+		if result.len() != length {
+			$wrong = $wrong.append("the input that minimize kept for ${name} has ${result.len().to_str()} bytes, expected ${length.to_str()}")
 		}
 	}
 	for name in ["walk", "differential"] {
@@ -968,12 +968,14 @@ verdict_table = [
 	{ program: Suite, args: ["chekc"], exit: 2, says: ["chekc"], never: [": passed"] },
 	{ program: Workload, args: ["chekc"], exit: 2, says: ["chekc"], never: [": passed"] },
 	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--max-growth=alloc-bytes:1.5"], exit: 1, says: ["large: inconclusive"], never: [": passed"] },
-	{ program: Suite, args: ["--target=two-bugs", "minimize", "many", "two-bugs.min", "--time=10"], exit: 0, says: ["this failure: BUG ONE", "the other: BUG TWO"], never: [] },
-	{ program: Suite, args: ["--target=shows-input", "minimize", "many", "shows-input.min", "--time=2"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
-	{ program: Suite, args: ["--target=shows-number", "minimize", "many", "shows-number.min", "--time=2"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
-	{ program: Suite, args: ["--target=borrowed-words", "minimize", "many", "borrowed-words.min", "--time=2"], exit: 0, says: ["(1 of 40 bytes)"], never: ["another reason"] },
-	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--time=2", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
-	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--time=2", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=two-bugs", "minimize", "many", "two-bugs.min"], exit: 0, says: ["this failure: BUG ONE", "the other: BUG TWO", "no smaller input in a complete pass"], never: [] },
+	{ program: Suite, args: ["--target=shows-input", "minimize", "many", "shows-input.min"], exit: 0, says: ["(3 of 40 bytes)", "no smaller input in a complete pass"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=shows-number", "minimize", "many", "shows-number.min"], exit: 0, says: ["(3 of 40 bytes)", "no smaller input in a complete pass"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=borrowed-words", "minimize", "many", "borrowed-words.min"], exit: 0, says: ["(1 of 40 bytes)", "no smaller input: there is none to try"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)", "no smaller input in a complete pass"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)", "no smaller input in a complete pass"], never: ["another reason"] },
+	# A limit is no complete pass.
+	{ program: Suite, args: ["--target=shows-input", "minimize", "many", "limited.min", "--runs=2", "--agent"], exit: 0, says: ["verdict: partly minimized (exit 0)", "stopped after 2 inputs (--runs)"], never: ["complete pass"] },
 	# Without a recorded input nothing was checked, which is no pass.
 	{ program: Unrecorded, args: ["--target=unrecorded", "check"], exit: 0, says: ["NIL targets to check", "unrecorded: it declares no example"], never: ["passed", "verified", "inconclusive"] },
 	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["NIL targets to check", "recording: it declares no recording"], never: ["passed", "verified", "inconclusive"] },
@@ -987,6 +989,14 @@ verdict_table = [
 	# A mutant that nothing tried has not survived.
 	{ program: Unrecorded, args: ["suite", "--target=faults", "--db=faults.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] fuzz_mutants faults: no example or saved input tried its mutants"], never: ["finding", "noticed", "killed"] },
 	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--target=unrecorded", "--db=nothing.sqlite"], exit: 0, says: ["NIL targets to check"], never: ["passed", "verified"] },
+	# A profile without an input had nothing to do. One whose inputs were all
+	# rejected, or whose campaign kept none, tried and shows nothing.
+	{ program: Unrecorded, args: ["--target=unrecorded", "profile"], exit: 0, says: ["NIL targets to check", "unrecorded: it has no example or saved input to profile"], never: ["passed", "verified"] },
+	{ program: Unrecorded, args: ["suite", "--only=profile", "--target=unrecorded", "--db=unprofiled.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] profile unrecorded: it has no example or saved input to profile"], never: ["verified", "inconclusive"] },
+	{ program: Suite, args: ["suite", "--only=profile", "--target=refuses", "--db=refuses.sqlite"], exit: 1, says: ["[inconclusive] profile refuses", "rejected every input"], never: ["NIL", "verified"] },
+	# A mutant is killed by an input that passes without it, and by no other.
+	{ program: Suite, args: ["suite", "--target=mutant-shares-bug", "--db=shares.sqlite"], exit: 1, says: ["[finding] fuzz_mutants mutant-shares-bug: 0/1 killed", "The original fails on an input that `the mutant` failed on"], never: ["verified"] },
+	{ program: Suite, args: ["suite", "--target=mutant-rejected-input", "--db=rejected.sqlite"], exit: 1, says: ["[inconclusive] fuzz_mutants mutant-rejected-input: 0/1 killed", "The mutant `the mutant` is undecided: The original did not pass on this input"], never: ["verified", "[finding]"] },
 	# An input that never ends is slow every time.
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "replay", "endless", "--timeout=1"], exit: 1, says: ["endless: failed", "used more processor time than the limit"], never: [": passed"] },

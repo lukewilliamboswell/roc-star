@@ -263,12 +263,29 @@ fn afterSteps(a: Allocator, steps: ?i64) ![]const u8 {
     return try print(a, " after {d} {s}", .{ count, if (count == 1) "step" else "steps" });
 }
 
+/// Why some mutants are neither killed nor survived, in one line.
+fn undecided(a: Allocator, count: i64, total: i64, first: []const u8, why: []const u8) !?[]const u8 {
+    // A model that ended at a limit has only the name of its extent.
+    if (count == 0) return null;
+    const line = if (is(why, "Bounded") or is(why, "Conditional")) "its search did not cover every state" else if (is(why, "Vacuous")) "nothing happened that its rules could test" else why;
+    if (count == 1) return try print(a, "The mutant `{s}` is undecided{s}{s}", .{ first, if (line.len > 0) ": " else "", line });
+    return try print(a, "{d} of {d} mutants are undecided, the first `{s}`{s}{s}", .{ count, total, first, if (line.len > 0) ": " else "", line });
+}
+
+/// The code of the note that says how the property without a mutant fails.
+pub const original_fails = "mutants_original_fails";
+
 fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
+    // A bug in the program itself comes before what its mutants show.
+    if (try lookup(a, d, "SELECT message FROM worker_notes WHERE target_id=?1 AND code='" ++ original_fails ++ "' LIMIT 1", id)) |message| return message;
     const row = try d.prepare(
         \\SELECT baseline_ok,baseline_status,survived_mutants,errored_mutants,total_mutants,
         \\ (SELECT name FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='Survived' ORDER BY slot LIMIT 1),
         \\ (SELECT error_message FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='Error' ORDER BY slot LIMIT 1),
-        \\ (SELECT count(*) FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='NotTried')
+        \\ (SELECT count(*) FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='NotTried'),
+        \\ (SELECT count(*) FROM mutant_results r WHERE r.target_id=s.target_id AND outcome IN ('Inconclusive','BoundedMiss')),
+        \\ (SELECT name FROM mutant_results r WHERE r.target_id=s.target_id AND outcome IN ('Inconclusive','BoundedMiss') ORDER BY slot LIMIT 1),
+        \\ (SELECT error_message FROM mutant_results r WHERE r.target_id=s.target_id AND outcome IN ('Inconclusive','BoundedMiss') ORDER BY slot LIMIT 1)
         \\FROM mutant_summaries s WHERE target_id=?1
     );
     defer row.finalize();
@@ -281,7 +298,8 @@ fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     if (survived > 1) return try print(a, "No check noticed {d} of {d} mutants, the first `{s}`", .{ survived, total, try copy(a, row, 5) });
     const not_tried = row.column(7).integer;
     const errored = row.column(3).integer - not_tried;
-    if (errored == 0) return if (not_tried == 0) null else try print(a, "{d} of {d} mutants were not tried: they declare no example and there is no saved input; add an example, or build with `--fuzz` to search for one", .{ not_tried, total });
+    if (errored == 0 and not_tried == 0) return try undecided(a, row.column(8).integer, total, try copy(a, row, 9), plain(a, try copy(a, row, 10)));
+    if (errored == 0) return try print(a, "{d} of {d} mutants were not tried: they declare no example and there is no saved input; add an example, or build with `--fuzz` to search for one", .{ not_tried, total });
     const why = plain(a, try copy(a, row, 6));
     return try print(a, "{d} of {d} mutants did not run to the end{s}{s}", .{ errored, total, if (why.len > 0) ": " else "", why });
 }

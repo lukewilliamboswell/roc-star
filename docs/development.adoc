@@ -409,8 +409,10 @@ arguments. `src/fuzzer_command.cpp` takes the place of those functions on every
 target: it starts the program directly, so any path and target name works, and
 makes a merge fail when its worker stopped before the last input. The upstream
 source stays as published: the build renames its functions with a define.
-`minimize` and `reduce-corpus` do not use these loops; `src/quality_runner.zig`
-repeats the steps itself and checks each result.
+`minimize` and `reduce-corpus` do not use these loops. `src/minimize.zig` lists
+the smaller inputs that `minimize` tries, and `src/quality_runner.zig` checks each
+that fails in a process of its own. It also repeats the merge steps for
+`reduce-corpus`.
 
 Roc's compare and switch instrumentation still supplies value feedback.
 

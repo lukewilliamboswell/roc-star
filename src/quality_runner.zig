@@ -13,6 +13,7 @@ pub const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const memory_limit = @import("memory_limit.zig");
 const exit_cause = @import("exit_cause.zig");
+pub const minimize = @import("minimize.zig");
 pub const supervision = @import("supervision.zig");
 pub const time_limit = @import("time_limit.zig");
 const verdicts = @import("verdict.zig");
@@ -4849,7 +4850,7 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     };
     for (options.exploration_options) |argument| {
         if (valueAfter(argument, "--runs=")) |value| {
-            engine.runs = try std.fmt.allocPrint(allocator, "-runs={s}", .{value});
+            engine.runs = try std.fmt.parseUnsigned(u64, value, 10);
         } else if (!std.mem.startsWith(u8, argument, "--time=") and !std.mem.startsWith(u8, argument, "--timeout=")) return error.UnsupportedFindingOption;
     }
     var finding: FindingRun = .{ .command = options.command, .input = input, .output = output, .log_path = log_path, .original_len = original.len };
@@ -4873,11 +4874,11 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     defer std.Io.Dir.cwd().deleteTree(io(), staging) catch {};
     const staged_input = try std.fs.path.join(allocator, &.{ staging, "input.bin" });
     try writeFile(allocator, staged_input, original);
-    const smallest = engine.minimize(staged_input, original.len, staging) catch |err| {
+    const smaller = engine.minimizeInput(staged_input, original, staging) catch |err| {
         if (err == error.EngineDidNotRunTheInput) try printLog(log_path, allocator);
         return err;
     };
-    finding.timed_out = engine.timed_out;
+    finding.search = engine.search;
     if (!agent.enabled) try printLog(log_path, allocator);
     if (engine.other) |other| {
         // A second bug is worth as much as the first one.
@@ -4886,14 +4887,14 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
         finding.other = .{ .path = path, .len = other.len, .failure = other.failure };
     }
     finding.failure = engine.failure;
-    const kept = smallest orelse {
+    const kept = smaller orelse {
         finding.exit = 1;
-        finding.error_message = if (engine.held) "the input was given up before it had used its time, so there is no failure to keep; try again when the machine is less busy" else "the input did not fail when it was run again, so there is nothing to minimize";
+        finding.error_message = if (engine.search.why.len != 0) try std.fmt.allocPrint(allocator, "the input got no verdict, so there is no failure to keep: {s}", .{engine.search.why}) else "the input did not fail when it was run again, so there is nothing to minimize";
         if (agent.enabled) printFindingRun(allocator, finding) else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize failed: {s}\n", .{finding.error_message.?}));
         return 1;
     };
     const candidate = try readFile(allocator, kept, max_input_len);
-    if (options.require_budget_exceeded) {
+    if (options.require_budget_exceeded and !wasInterrupted()) {
         if (try verifyBudgetExceeded(allocator, executable, kept, staging, options.timeout_ms)) |reason| {
             finding.exit = 1;
             finding.error_message = reason;
@@ -4908,14 +4909,16 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     const replaced = if (std.Io.Dir.cwd().statFile(io(), output, .{})) |_| true else |_| false;
     try atomicWrite(allocator, output, candidate);
     finding.reduced_len = candidate.len;
+    finding.exit = if (wasInterrupted()) interrupted_exit else 0;
     finding.replaced = replaced;
     if (agent.enabled) printFindingRun(allocator, finding) else {
-        writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: {s} ({d} of {d} bytes) in {s}{s}\nNext:\n  replay it: {s}\n", .{
-            if (candidate.len < original.len) (if (engine.timed_out) "the time ran out; the smallest failing input so far" else "smaller failing input") else (if (engine.timed_out) "the time ran out before a smaller failing input was found; a copy" else "no smaller failing input; a copy"),
+        writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: {s} ({d} of {d} bytes) in {s}{s}\n  {s}\nNext:\n  replay it: {s}\n", .{
+            if (candidate.len < original.len) "smaller failing input" else "no smaller failing input; a copy",
             candidate.len,
             original.len,
             output,
             if (replaced) ", which replaced an earlier file" else "",
+            try engine.search.text(allocator),
             agentCommand(allocator, current_target, concat(allocator, &.{ "replay", output }, budgetArguments(allocator))),
         }));
         if (finding.other) |other| writeFd(2, try std.fmt.allocPrint(allocator, "An even smaller input seems to fail for another reason, so it was not used. It is kept in {s} ({d} bytes).\n  this failure: {s}\n  the other: {s}\n  replay the other: {s}\n", .{
@@ -4926,7 +4929,7 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
             agentCommand(allocator, current_target, concat(allocator, &.{ "replay", other.path }, budgetArguments(allocator))),
         }));
     }
-    return 0;
+    return finding.exit;
 }
 
 const OtherFailure = struct { path: []const u8, len: usize, failure: InputFailure };
@@ -5055,10 +5058,12 @@ test "the same failure on other values keeps its identity" {
     try std.testing.expect(after_three.eql(distinct[8]));
 }
 
-/// Minimization and corpus reduction over libFuzzer's single steps.
+/// Minimization by the search in minimize.zig, and corpus reduction over
+/// libFuzzer's single steps.
 ///
-/// libFuzzer has a loop of its own for each (`-minimize_crash=1`, `-merge=1`)
-/// that restarts the program through a shell with unquoted arguments. That
+/// libFuzzer has a loop of its own for each (`-minimize_crash=1`, `-merge=1`).
+/// The first mutates at random until its time is up, so it cannot say that it
+/// is done. Both restart the program through a shell with unquoted arguments. That
 /// fails wherever the executable or a file has a space in its path, on Windows
 /// also where it is named with `/` or without `.exe`, and a merge then reports
 /// success with an empty corpus. So the loops are here, and each step is a
@@ -5068,18 +5073,53 @@ const Engine = struct {
     executable: []const u8,
     log_path: []const u8,
     timeout: []const u8,
-    runs: ?[]const u8 = null,
+    /// The most inputs that a search may run.
+    runs: u64 = std.math.maxInt(u64),
     /// What one step may take beyond the budget.
     grace_ms: u64,
     started_ms: u64,
     budget_ms: u64,
     timed_out: bool = false,
-    /// How the input to minimize fails, and the smallest input found that
+    /// How the input to minimize fails, and the shortest input found that
     /// fails in another way.
     failure: ?InputFailure = null,
     other: ?OtherFailure = null,
-    /// An input was given up without a verdict.
-    held: bool = false,
+    /// How the search ended, and what it did.
+    search: Search = .{},
+
+    const Search = struct {
+        /// `not_started`: the input could not be judged itself.
+        ended: enum { not_started, whole_pass, time, runs, interrupted, broken_off } = .not_started,
+        /// The smaller inputs that were tried since the last one that was kept.
+        changes: u64 = 0,
+        random: u64 = 0,
+        runs: u64 = 0,
+        /// The result is too long for every change to be tried.
+        cut_short: bool = false,
+        /// How many of them ended without a verdict, and why the last one did.
+        unjudged: u64 = 0,
+        why: []const u8 = "",
+
+        /// Whether the search tried all that it has for the result.
+        fn complete(self: Search) bool {
+            return self.ended == .whole_pass and self.unjudged == 0;
+        }
+
+        /// What is known of inputs that are smaller than the result.
+        fn text(self: Search, allocator: Allocator) ![]const u8 {
+            return switch (self.ended) {
+                .not_started => unreachable,
+                .whole_pass => if (self.unjudged == 0)
+                    if (self.changes + self.random == 0) "no smaller input: there is none to try" else if (self.cut_short) try std.fmt.allocPrint(allocator, "no smaller input in {d} {s} and {d} random {s}; the input is too long to try every change", .{ self.changes, plural(self.changes, "change", "changes"), self.random, plural(self.random, "one", "ones") }) else try std.fmt.allocPrint(allocator, "no smaller input in a complete pass of {d} {s} and {d} random {s}", .{ self.changes, plural(self.changes, "change", "changes"), self.random, plural(self.random, "one", "ones") })
+                else
+                    try std.fmt.allocPrint(allocator, "{d} smaller {s} got no verdict, so a smaller one may fail: {s}", .{ self.unjudged, plural(self.unjudged, "input", "inputs"), self.why }),
+                .time => "stopped at the time limit; a longer --time may find a smaller one",
+                .runs => try std.fmt.allocPrint(allocator, "stopped after {d} {s} (--runs); more may find a smaller one", .{ self.runs, plural(self.runs, "input", "inputs") }),
+                .broken_off => try std.fmt.allocPrint(allocator, "the search ended before it was complete: {s}", .{self.why}),
+                .interrupted => "interrupted; a complete search may find a smaller one",
+            };
+        }
+    };
 
     fn remaining(self: *const Engine) u64 {
         return self.budget_ms -| (monotonicMilliseconds() - self.started_ms);
@@ -5099,28 +5139,24 @@ const Engine = struct {
         if (std.c.fwrite(text.ptr, 1, text.len, log) != text.len) return error.CannotWriteFile;
     }
 
+    const Judged = union(enum) { passes, fails: InputFailure, unjudged: []const u8 };
+
     /// Run one input in a process of its own, and say how it failed. An engine
     /// that ends before it names the input says nothing about it.
-    fn fails(self: *Engine, path: []const u8) !?InputFailure {
+    fn judgeAlone(self: *Engine, path: []const u8) !Judged {
         const offset = try logSize(self.log_path);
         const result = try self.step(&.{path});
-        if (result.passed()) return null;
+        if (result.passed()) return .passes;
         const span: LogSpan = .{ .offset = offset, .length = (try logSize(self.log_path)) - offset };
         const log = try readFile(self.allocator, self.log_path, max_merge_len);
-        if (std.mem.indexOf(u8, log[@intCast(@min(offset, log.len))..], "Running: ") == null) return error.EngineDidNotRunTheInput;
+        const named = std.mem.indexOf(u8, log[@intCast(@min(offset, log.len))..], "Running: ") != null;
         const end = try ChildEnd.read(self.allocator, self.log_path, span, result);
-        // Nothing is known about an input that got too little time, so the
-        // search does not follow it.
-        if (end.signs.held != null or end.timed_out) {
-            try self.note("CRASH_MIN: no verdict: {s}\n", .{end.why(self.allocator)});
-            self.held = true;
-            return null;
-        }
-        if (end.interrupted) endInterrupted();
-        if (end.cause == .stopped) fail("the minimizer was stopped: something outside ended the process that ran an input");
-        const kind = end.kind orelse "unknown";
+        if (!named and !end.timed_out and !end.interrupted) return error.EngineDidNotRunTheInput;
+        // Nothing is known about an input that got too little time or that
+        // something outside stopped, so the search does not follow it.
+        const kind = end.finding() orelse return .{ .unjudged = if (end.cause == .stopped) end.why(self.allocator) else "the host could not go on" };
         const rule = if (commandIs(kind, "trace_violation")) try self.brokenRule(path) else null;
-        return try failureOf(self.allocator, kind, logFacts(self.allocator, self.log_path, span), rule);
+        return .{ .fails = try failureOf(self.allocator, kind, logFacts(self.allocator, self.log_path, span), rule) };
     }
 
     /// The trace rule that this input breaks, which only a supervised worker
@@ -5136,70 +5172,119 @@ const Engine = struct {
         return suite_reasons.brokenTraceRule(allocator, wire.diagnostics);
     }
 
-    /// The smallest input found that fails as `path` does, `path` itself if
-    /// there is no smaller one, or null if `path` does not fail. Whatever is
-    /// returned failed in a process of its own.
+    /// A smaller input that fails as `path` does, `path` itself if none was
+    /// found, or null if `path` does not fail. Whatever is returned failed in
+    /// a process of its own. `search` says how far the search went.
     ///
-    /// A search step takes any failure, so it can find a smaller input with
-    /// another bug. That one is kept aside in `other`, and the search goes on
-    /// from the same input, with other mutations, until it has slipped
-    /// `max_slips` times with nothing in between.
-    fn minimize(self: *Engine, path: []const u8, len: usize, staging: []const u8) !?[]const u8 {
-        try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ path, len });
-        const original = try self.fails(path) orelse {
-            try self.note("ERROR: the input {s} did not crash\n", .{path});
-            return null;
+    /// A smaller input can fail because of another bug. The shortest of those
+    /// is kept aside in `other`, and the search goes on with the next one.
+    fn minimizeInput(self: *Engine, path: []const u8, bytes: []const u8, staging: []const u8) !?[]const u8 {
+        try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ path, bytes.len });
+        const original = switch (try self.judgeAlone(path)) {
+            .fails => |failure| failure,
+            .passes => {
+                try self.note("ERROR: the input {s} did not crash\n", .{path});
+                return null;
+            },
+            .unjudged => |why| {
+                if (wasInterrupted()) endInterrupted();
+                try self.note("CRASH_MIN: no verdict: {s}\n", .{why});
+                self.search.why = why;
+                return null;
+            },
         };
         self.failure = original;
+        const shared_path = try std.fmt.allocPrint(self.allocator, "{s}{c}search.shared", .{ staging, std.fs.path.sep });
+        const shared = try minimize.share(self.allocator, shared_path, true);
+        defer minimize.unmap(shared);
+        shared.left_runs = self.runs;
+        const assignment = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ minimize.argument, shared_path });
         var best = path;
-        var best_len = len;
+        var current = bytes;
         var round: usize = 0;
-        var slips: usize = 0;
         while (true) : (round += 1) {
-            const left = self.remaining();
-            if (left == 0) {
-                try self.note("CRASH_MIN: the time is up\n", .{});
-                return best;
+            shared.left_ms = self.remaining();
+            shared.ended = 0;
+            shared.running = 0;
+            const offset = try logSize(self.log_path);
+            const result = try self.step(&.{ assignment, best });
+            self.search.changes = shared.changes;
+            self.search.random = shared.random;
+            self.search.runs = shared.runs;
+            self.search.cut_short = minimize.leavesOut(current);
+            self.search.ended = if (result.passed() and shared.how() == .whole_pass)
+                .whole_pass
+            else if (wasInterrupted())
+                .interrupted
+            else if (result.timed_out or self.remaining() == 0)
+                .time
+            else if (result.passed()) switch (shared.how()) {
+                .time => .time,
+                .runs => .runs,
+                else => return error.EngineDidNotRunTheInput,
+            } else .not_started;
+            if (self.search.ended != .not_started) break;
+            const span: LogSpan = .{ .offset = offset, .length = (try logSize(self.log_path)) - offset };
+            const end = try ChildEnd.read(self.allocator, self.log_path, span, result);
+            if (shared.running == 0) {
+                // No candidate ended it. Whatever was found before stays.
+                if (round == 0) return error.EngineDidNotRunTheInput;
+                self.search.ended = .broken_off;
+                self.search.why = end.why(self.allocator);
+                break;
             }
+            const buffer = try self.allocator.alloc(u8, current.len);
+            const index: usize = @intCast(shared.index);
+            const made = minimize.candidate(current, @intCast(shared.start), index, buffer) orelse return error.EngineDidNotRunTheInput;
             const found = try std.fmt.allocPrint(self.allocator, "{s}{c}smaller-{d}.bin", .{ staging, std.fs.path.sep, round });
-            var arguments: std.ArrayList([]const u8) = .empty;
-            try arguments.append(self.allocator, try std.fmt.allocPrint(self.allocator, "-max_total_time={d}", .{std.math.divCeil(u64, left, 1000) catch unreachable}));
-            if (self.runs) |runs| try arguments.append(self.allocator, runs);
-            try arguments.appendSlice(self.allocator, &.{ "-minimize_crash_internal_step=1", try std.fmt.allocPrint(self.allocator, "-exact_artifact_path={s}", .{found}), best });
-            if ((try self.step(arguments.items)).passed()) {
-                try self.note("CRASH_MIN: found nothing smaller than {d} bytes\n", .{best_len});
-                return best;
-            }
-            const smaller = readFile(self.allocator, found, max_input_len) catch |err| switch (err) {
-                error.FileNotFound => {
-                    try self.note("CRASH_MIN: the search stopped without a smaller input\n", .{});
-                    return best;
-                },
-                else => return err,
+            if (self.other) |other| if (other.len <= made.len) if (end.finding()) |kind| if (!commandIs(kind, "trace_violation")) {
+                // Another reason, and a shorter input for one is kept already.
+                const failure = try failureOf(self.allocator, kind, logFacts(self.allocator, self.log_path, span), null);
+                if (!failure.eql(original)) {
+                    try self.note("CRASH_MIN: {d} bytes fail for another reason ({s}); kept the input of {d} bytes\n", .{ made.len, failure.message, current.len });
+                    shared.skip(made);
+                    continue;
+                }
             };
-            if (smaller.len >= best_len) return best;
             // The search ran many inputs in one process, so its find may
             // depend on the ones before it.
-            const failure = try self.fails(found) orelse {
-                try self.note("CRASH_MIN: {d} bytes failed in the search and not when run again; kept the input of {d} bytes\n", .{ smaller.len, best_len });
-                return best;
+            const judged: Judged = if (end.finding() == null) .{ .unjudged = end.why(self.allocator) } else judged: {
+                try writeFile(self.allocator, found, made);
+                break :judged self.judgeAlone(found) catch |err| if (err == error.EngineDidNotRunTheInput) .{ .unjudged = "its process did not run it" } else return err;
             };
-            if (!failure.eql(original)) {
-                if (self.other == null or smaller.len < self.other.?.len) self.other = .{ .path = found, .len = smaller.len, .failure = failure };
-                slips += 1;
-                try self.note("CRASH_MIN: {d} bytes fail for another reason ({s}); kept the input of {d} bytes\n", .{ smaller.len, failure.message, best_len });
-                if (slips < max_slips) continue;
-                try self.note("CRASH_MIN: only other failures were found {d} times in a row\n", .{slips});
-                return best;
+            switch (judged) {
+                .passes => {
+                    try self.note("CRASH_MIN: {d} bytes failed in the search and not when run again; kept the input of {d} bytes\n", .{ made.len, current.len });
+                    shared.skip(made);
+                },
+                .unjudged => |why| {
+                    if (wasInterrupted()) continue;
+                    try self.note("CRASH_MIN: no verdict on {d} bytes: {s}\n", .{ made.len, why });
+                    self.search.unjudged += 1;
+                    self.search.why = why;
+                    shared.skip(null);
+                },
+                .fails => |failure| if (failure.eql(original)) {
+                    shared.restart(minimize.continueAt(current, @intCast(shared.start), index, made));
+                    self.search.unjudged = 0;
+                    best = found;
+                    current = made;
+                    try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ best, current.len });
+                    continue;
+                } else {
+                    try self.note("CRASH_MIN: {d} bytes fail for another reason ({s}); kept the input of {d} bytes\n", .{ made.len, failure.message, current.len });
+                    shared.skip(made);
+                    if (self.other == null or made.len < self.other.?.len) {
+                        self.other = .{ .path = found, .len = made.len, .failure = failure };
+                        continue;
+                    }
+                },
             }
-            slips = 0;
-            best = found;
-            best_len = smaller.len;
-            try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ best, best_len });
+            std.Io.Dir.cwd().deleteFile(io(), found) catch {};
         }
+        try self.note("CRASH_MIN: {s}\n", .{try self.search.text(self.allocator)});
+        return best;
     }
-
-    const max_slips = 20;
 
     /// Copy the inputs that add coverage, smallest first, into `output`.
     /// Returns why there is no result, or null.
@@ -5330,6 +5415,7 @@ const FindingRun = struct {
     /// Whether that replaced a file that was there.
     replaced: bool = false,
     timed_out: bool = false,
+    search: Engine.Search = .{},
     exit: u8 = 0,
     error_message: ?[]const u8 = null,
     /// How the input fails, and a smaller input that fails in another way.
@@ -5359,11 +5445,11 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
             doc.p("verdict: merged (exit 0): {d} inputs of {s} kept in {s}\n", .{ countFiles(run.output), run.input, run.output });
         } else doc.p("verdict: failed (exit 1): {s}\n", .{run.error_message orelse "see the log"});
     } else if (run.reduced_len) |len| {
-        if (run.timed_out) {
-            doc.p("verdict: partly minimized (exit 0): {s} ({d} bytes) -> {s} ({d} bytes); the deadline stopped the search for a smaller one\n", .{ run.input, run.original_len, run.output, len });
-        } else if (len == run.original_len) {
-            doc.p("verdict: minimized (exit 0): no smaller failing input found; {s} is a copy of {s} ({d} bytes)\n", .{ run.output, run.input, len });
-        } else doc.p("verdict: minimized (exit 0): {s} ({d} bytes) -> {s} ({d} bytes)\n", .{ run.input, run.original_len, run.output, len });
+        const done = if (run.search.complete()) "minimized" else "partly minimized";
+        const why = run.search.text(allocator) catch "";
+        if (len == run.original_len) {
+            doc.p("verdict: {s} (exit {d}): {s} is a copy of {s} ({d} bytes); {s}\n", .{ done, run.exit, run.output, run.input, len, why });
+        } else doc.p("verdict: {s} (exit {d}): {s} ({d} bytes) -> {s} ({d} bytes); {s}\n", .{ done, run.exit, run.input, run.original_len, run.output, len, why });
     } else {
         doc.p("verdict: failed (exit 1): {s}\n", .{run.error_message orelse "the input could not be minimized"});
     }
