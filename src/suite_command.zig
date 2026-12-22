@@ -3869,6 +3869,11 @@ fn verifyCommands(a: Allocator, database: db.Database, db_path: []const u8, targ
     const offered = try recorded_commands.rows(a, database, target_id, .{ .database_path = absolutePath(a, db_path), .executable = program, .shells = &.{commands.currentShell()} });
     var replays: usize = 0;
     for (offered) |row| {
+        if (row.action == .replay and row.subject_kind == .target) {
+            // A lead decides nothing, so it does not stand in for the target.
+            const witness = try std.fmt.allocPrint(a, "--witness={d}", .{row.witness_id.?});
+            try out.append(a, commands.line(a, try std.mem.concat(a, []const u8, &.{ &.{ program, "replay", absolutePath(a, db_path), witness, commands.targetOption(a, name) }, flags })));
+        }
         if (row.action != .replay or row.subject_kind != .finding) continue;
         replays += 1;
         const finding = try std.fmt.allocPrint(a, "--finding={d}", .{row.subject_id});

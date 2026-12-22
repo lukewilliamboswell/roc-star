@@ -632,6 +632,8 @@ verdict_step! = |verbose, roc, root, work| {
 	Path.write_bytes!(Path.join(directory, "steps"), List.repeat(0, 40))?
 	Path.write_bytes!(Path.join(directory, "large"), ['M'])?
 	Path.write_bytes!(Path.join(directory, "endless"), ['L'])?
+	Path.create_all!(Path.join(directory, "endless-corpus"))?
+	Path.write_bytes!(Path.join(directory, "endless-corpus/endless"), ['L'])?
 	Path.create_all!(Path.join(directory, "large-corpus"))?
 	Path.write_bytes!(Path.join(directory, "large-corpus/large"), ['M'])?
 	Path.write_utf8!(Path.join(directory, "words"), "\"good\"\nbad\n")?
@@ -679,6 +681,8 @@ verdict_table = [
 	{ program: Suite, args: ["--target=borrowed-words", "minimize", "many", "borrowed-words.min", "--time=2"], exit: 0, says: ["(1 of 40 bytes)"], never: ["another reason"] },
 	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--time=2", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
 	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--time=2", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)"], never: ["another reason"] },
+	# An input that never ends is slow every time.
+	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "did not finish before its deadline", "--timeout=1"], never: [": passed"] },
 	# A memory limit holds for one input too, so an input that broke it can be
 	# replayed under it, and passes without it.
 	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=60", "--report-dir=large-run"], exit: 1, says: ["large: failed", "used more memory than the limit", "--memory-limit=60"], never: [": passed"] },
