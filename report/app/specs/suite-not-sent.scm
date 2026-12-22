@@ -5,5 +5,5 @@
     (run-effect 1)
     (expect-visible (test-id "suite-not-sent"))
     (expect-text (test-id "suite-not-sent") "Something is missing here. The report server did not send: commands, rules. Open the recording with the version of roc-star that made it, or a newer one.")
-    (expect-absent (text "No rule or goal was recorded for this check.") :never-drawn)
+    (expect-absent (text "No rule or goal was recorded for this target.") :never-drawn)
   ))

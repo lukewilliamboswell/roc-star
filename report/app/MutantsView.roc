@@ -64,7 +64,7 @@ MutantsView := [].{
 			[(label, count.to_str())]
 		}
 		[
-			[("The check without a fault", MutantsView.baseline(r).text)],
+			[("The original target", MutantsView.baseline(r).text)],
 			if total == 0 {
 				[]
 			} else {
@@ -95,7 +95,7 @@ MutantsView := [].{
 	expect {
 		m = |outcome| [("slot", "1"), ("outcome", outcome), ("baseline_ok", "1"), ("baseline_status", "Holds"), ("total_mutants", "5"), ("errored_mutants", "1")]
 		shown = MutantsView.facts([m("Killed"), m("Killed"), m("Survived"), m("KilledByCrash"), m("TimedOut")])
-		shown == [("The check without a fault", "Passed"), ("Caught", "3 of 5"), ("Not caught", "1"), ("Reached the time limit", "1")]
+		shown == [("The original target", "Passed"), ("Caught", "3 of 5"), ("Not caught", "1"), ("Reached the time limit", "1")]
 	}
 	expect MutantsView.facts([[("slot", ""), ("baseline_ok", "0"), ("baseline_status", "Violated"), ("total_mutants", "1")]]).contains(("Caught", "None were run"))
 
@@ -108,9 +108,9 @@ MutantsView := [].{
 		} else if message.is_empty() or message.starts_with("Report: ") {
 			match Decode.text(m, "outcome") {
 				"NotTried" => "No example or saved input tried this fault"
-				"Survived" => "The check passed with this fault"
-				"TimedOut" => "The check did not finish with this fault"
-				"Error" => "The check could not run with this fault"
+				"Survived" => "The target passed with this fault"
+				"TimedOut" => "The target did not finish with this fault"
+				"Error" => "The target could not run with this fault"
 				_ => ""
 			}
 		} else {
@@ -137,7 +137,7 @@ MutantsView := [].{
 			data,
 			row: data.map(|d| Decode.first(d, "target")),
 			token,
-			evidence_title: Engine.const("Which faults the check caught"),
+			evidence_title: Engine.const("Which faults the target caught"),
 			evidence: [
 				Html.p("Each mutant is the same code with one deliberate fault. A check that is good enough fails on every one of them.", "check-note"),
 				CheckPage.facts(rows.map(MutantsView.facts)),
@@ -212,17 +212,17 @@ MutantsView := [].{
 		if rows.is_empty() {
 			""
 		} else if MutantsView.baseline(rows.first() ?? []).tone == Bad {
-			"Make the check pass without a fault first. The mutants run only after that."
+			"Make the target pass without a fault first. The mutants run only after that."
 		} else if real.is_empty() {
-			"Declare mutants for this check, then run it again. Until then nothing shows whether it can fail."
+			"Declare mutants for this target, then run it again. Until then nothing shows whether it can fail."
 		} else if real.all(|m| Decode.text(m, "outcome") == "NotTried") {
-			"Add an example to each mutant, or build with --fuzz to search for inputs. Until then nothing shows whether this check can fail."
+			"Add an example to each mutant, or build with --fuzz to search for inputs. Until then nothing shows whether this target can fail."
 		} else if outcome(["Survived"]) {
 			"For each fault that was not caught, add a rule, a goal or an expect that fails when the fault is present. If the fault changes nothing that matters, remove the mutant."
 		} else if real.all(|m| Outcome.mutant(m).tone == Good) and MutantsView.baseline(rows.first() ?? []).tone == Good {
-			"Nothing. The check caught every deliberate fault."
+			"Nothing. The target caught every deliberate fault."
 		} else {
-			"Some faults have no answer yet. Give the check a longer time limit or a larger search limit, then run it again."
+			"Some faults have no answer yet. Give the target a longer time limit or a larger search limit, then run it again."
 		}
 	}
 
