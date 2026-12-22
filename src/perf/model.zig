@@ -300,6 +300,11 @@ pub const Table = struct {
         return self.builder.stacks.items;
     }
 
+    /// Leave a stack out of the report. Its id stays, and names no frames.
+    pub fn leaveOut(self: *Table, id: usize) void {
+        self.builder.stacks.items[id] = &.{};
+    }
+
     /// The declaration line of a Roc function from its debug info
     /// (`DW_AT_decl_line`), also for a function that exists only inlined;
     /// 0 when unknown.

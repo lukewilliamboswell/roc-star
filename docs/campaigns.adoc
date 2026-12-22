@@ -331,7 +331,7 @@ file in `.roc-star/minimized/` unless you name an `OUTPUT`, and `retain` writes 
 |`--runs=N` |Stop exploration after `N` attempted executions (also sets repeat count for `cost`).
 |`--timeout=N` |Processor time that one input may use, in seconds; default `10`. For `suite`, the time on the clock that each target may take.
 |`--max-input-size=N` |Bound corpus input bytes, from 1 byte through 2 MiB.
-|`--memory-limit=N` |The most memory the process may use, in MiB; `0` is no limit. A campaign has a limit of `2048` without it. `check`, `accept`, `replay` and `measure` take it too, for each input.
+|`--memory-limit=N` |The most memory the process may use, in MiB; `0` is no limit. A campaign has a limit of `2048` without it. `check`, `accept`, `replay` and `measure` take it too, for each input. `suite` passes it to fuzz, profile and benchmark targets; it has no effect on Solve and Model targets. One process profiles all inputs and holds roc-star's recording of them, so a profile over the limit is inconclusive and blames no input.
 |`--dictionary=FILE` |Mutation token dictionary file, for `run` and `explore`.
 |`--seed=N` |Exploration random seed, for `run` and `explore`; keep witness bytes for reproduction.
 |`--report-dir=DIR` |Absent or empty directory for the complete quality report. `validate` refuses a directory that holds anything; without the option it makes a new directory under `.roc-star/reports/` and prints its path.
