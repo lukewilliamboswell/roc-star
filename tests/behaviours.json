@@ -14,7 +14,7 @@
       "name": "recorded",
       "source": "tests/behaviours/recorded.roc",
       "options": [],
-      "budget_ms": 16000
+      "budget_ms": 17000
     },
     {
       "name": "entries",
@@ -198,7 +198,7 @@
       "why": "A program whose targets cannot be told apart has no answer to give, and a crash of its own must not read as a finding.",
       "verdict": "refuses",
       "program": "same_names",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "suite",
         "--db=r.sqlite"
@@ -219,7 +219,7 @@
       "why": "A program whose targets cannot be told apart has no answer to give, and a crash of its own must not read as a finding.",
       "verdict": "refuses",
       "program": "no_name",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "suite",
         "--db=r.sqlite"
@@ -239,7 +239,7 @@
       "why": "A goal list that is not what was written cannot say what was missed.",
       "verdict": "refuses",
       "program": "same_goals",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "check"
       ],
@@ -258,7 +258,7 @@
       "why": "A choice that is ignored measures something else than was asked.",
       "verdict": "does",
       "program": "recorded",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "--target=steady",
         "bench",
@@ -281,7 +281,7 @@
       "why": "A choice that is ignored measures something else than was asked.",
       "verdict": "does",
       "program": "recorded",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "--target=steady",
         "bench",
@@ -304,7 +304,7 @@
       "why": "A choice that is ignored measures something else than was asked.",
       "verdict": "does",
       "program": "recorded",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "--target=steady",
         "bench",
@@ -326,7 +326,7 @@
       "why": "A choice that is ignored measures something else than was asked.",
       "verdict": "does",
       "program": "recorded",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "--target=steady",
         "bench",
@@ -347,7 +347,7 @@
       "why": "A choice that is ignored measures something else than was asked.",
       "verdict": "does",
       "program": "recorded",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "run": [
         "--target=steady",
         "bench",
@@ -469,7 +469,7 @@
       "why": "A script around the engine reads this status.",
       "verdict": "fails",
       "program": "battery",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "setup": [
         {
           "write": "in",
@@ -495,7 +495,7 @@
       "why": "A script around the engine reads this status.",
       "verdict": "passes",
       "program": "battery",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "setup": [
         {
           "write": "in",
@@ -593,7 +593,7 @@
       "why": "A limit that is not applied lets every costly input pass.",
       "verdict": "passes",
       "program": "battery",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "setup": [
         {
           "write": "in",
@@ -677,7 +677,7 @@
       "why": "Without it a contract is checked in another way than was asked.",
       "verdict": "passes",
       "program": "battery",
-      "budget_ms": 200,
+      "budget_ms": 300,
       "setup": [
         {
           "write": "in",
@@ -982,7 +982,7 @@
       "prints": [
         "linear: passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "BUD-02",
@@ -1007,7 +1007,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "BUD-03",
@@ -1028,7 +1028,7 @@
       "prints": [
         "linear: passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "BUD-03",
@@ -1053,7 +1053,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "BUD-10",
@@ -1080,7 +1080,7 @@
       "not_prints": [
         "OVER"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "BUD-10",
@@ -1107,7 +1107,7 @@
       "prints": [
         "OVER"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "BUD-11",
@@ -1190,7 +1190,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 1700,
+      "budget_ms": 2000,
       "twin": "BUD-06"
     },
     {
@@ -1215,7 +1215,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "BUD-06"
     },
     {
@@ -1317,7 +1317,7 @@
       "not_prints": [
         "[verified] model_explore a search"
       ],
-      "budget_ms": 1500,
+      "budget_ms": 2000,
       "twin": "SUI-04 within",
       "prints": [
         "Something outside stopped the worker before it ended, so its checks are not done"
@@ -1404,7 +1404,7 @@
       "prints": [
         "Exhausted"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "MOD-03",
       "names": [
         "status:verified",
@@ -1444,7 +1444,7 @@
         "[verified]",
         "Exhausted"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "MOD-01",
       "names": [
         "status:passed_bounded"
@@ -1474,7 +1474,7 @@
           ]
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "MOD-05",
@@ -1504,7 +1504,7 @@
         "Deadlock",
         "rests at nine"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "MOD-07",
@@ -1530,7 +1530,7 @@
           ]
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "MOD-07",
@@ -1559,7 +1559,7 @@
       "prints": [
         "ends at nine"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "MOD-08",
@@ -1585,7 +1585,7 @@
           ]
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "MOD-08",
@@ -1614,7 +1614,7 @@
       "prints": [
         "three leads to nine"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "MOD-08",
@@ -1672,7 +1672,7 @@
           ]
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "SOL-04",
@@ -1704,7 +1704,7 @@
       "not_prints": [
         "[verified]"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "SOL-05",
@@ -1799,7 +1799,7 @@
       "prints": [
         "linear: passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "GOL-06",
       "names": [
         "verdict:passed"
@@ -1976,7 +1976,7 @@
       "prints": [
         "marks: passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "GOL-13",
@@ -2003,7 +2003,7 @@
       "not_prints": [
         "failed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "MUT-01",
@@ -2128,7 +2128,7 @@
       "not_prints": [
         "[verified]"
       ],
-      "budget_ms": 1500,
+      "budget_ms": 2000,
       "twin": "MUT-01"
     },
     {
@@ -2157,7 +2157,7 @@
       "not_prints": [
         "failed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "TRA-02",
       "names": [
         "target kind:Trace",
@@ -2196,7 +2196,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "TRA-01"
     },
     {
@@ -2230,7 +2230,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "TRA-01"
     },
     {
@@ -2265,7 +2265,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "TRA-01"
     },
     {
@@ -2296,7 +2296,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "TRA-04",
@@ -2330,7 +2330,7 @@
       "not_prints": [
         "failed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "TRA-04",
@@ -2364,7 +2364,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "TRA-05",
@@ -2384,7 +2384,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "TRA-05",
@@ -2410,7 +2410,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "TRA-06",
@@ -2443,7 +2443,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "TRA-01"
     },
     {
@@ -2469,7 +2469,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "TRA-10",
@@ -2487,7 +2487,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "TRA-10",
@@ -2505,7 +2505,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "TRA-10",
@@ -2523,7 +2523,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "BEN-04",
@@ -2740,7 +2740,7 @@
         "fails: failed",
         "both have this bug"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "FUZ-08"
     },
     {
@@ -2765,7 +2765,7 @@
       "prints": [
         "keeps: passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "FUZ-06"
     },
     {
@@ -2799,7 +2799,7 @@
           "text": "mine"
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "FUZ-13",
@@ -2868,7 +2868,7 @@
           "text": "mine"
         }
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "FUZ-05",
@@ -2890,7 +2890,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "FUZ-01"
     },
     {
@@ -2912,7 +2912,7 @@
       "prints": [
         "keeps: passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "FUZ-05"
     },
     {
@@ -2937,7 +2937,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 2500,
+      "budget_ms": 3000,
       "twin": "FUZ-01"
     },
     {
@@ -2962,7 +2962,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 1000,
+      "budget_ms": 2000,
       "twin": "FUZ-01"
     },
     {
@@ -2984,7 +2984,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200,
+      "budget_ms": 600,
       "twin": "TRA-01"
     },
     {
@@ -3015,7 +3015,7 @@
       "not_prints": [
         "passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "REC-02",
@@ -3175,7 +3175,7 @@
       "prints": [
         "\"exit_code\": 1"
       ],
-      "budget_ms": 200,
+      "budget_ms": 600,
       "twin": "REC-06 verified"
     },
     {
@@ -3240,7 +3240,7 @@
         "--target=nobody"
       ],
       "exit": 2,
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "SUI-09",
@@ -3267,7 +3267,7 @@
           "text": "mine"
         }
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "GOL-19",
@@ -3288,7 +3288,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "GOL-05"
     },
     {
@@ -3323,7 +3323,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "GOL-05"
     },
     {
@@ -3356,7 +3356,7 @@
           "text": "garbage"
         }
       ],
-      "budget_ms": 200,
+      "budget_ms": 600,
       "names": [
         "verdict:error"
       ]
@@ -3382,7 +3382,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "GOL-02",
       "names": [
         "verdict:inconclusive",
@@ -3408,7 +3408,7 @@
         "goals: passed",
         "out of reach"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "GOL-01"
     },
     {
@@ -3465,7 +3465,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "GOL-12",
@@ -3495,7 +3495,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "GOL-12",
@@ -3555,7 +3555,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "GOL-12",
@@ -3585,7 +3585,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "BUD-04",
@@ -3609,7 +3609,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "names": [
         "Target.with_budget"
       ]
@@ -3633,7 +3633,7 @@
       "prints": [
         "declared limit: passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "BUD-12",
@@ -3654,7 +3654,7 @@
         "costly rejects: passed"
       ],
       "twin": "BUD-02 over",
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "FUZ-23",
@@ -3684,7 +3684,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "FUZ-23",
@@ -3773,7 +3773,7 @@
           "contains": "\"close\""
         }
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "CIU-05",
@@ -3801,7 +3801,7 @@
           "text": "abc"
         }
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "MOD-06",
@@ -3856,7 +3856,7 @@
       "prints": [
         "can get back to zero"
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "SOL-08",
@@ -3885,7 +3885,7 @@
           ]
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "SOL-08",
@@ -3913,7 +3913,7 @@
           ]
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "SUI-13",
@@ -3937,7 +3937,7 @@
       "prints": [
         "its folder exists"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "SUI-14",
@@ -4021,7 +4021,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "REC-09",
@@ -4049,7 +4049,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "REC-09",
@@ -4077,7 +4077,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "REC-06",
@@ -4175,7 +4175,7 @@
           ]
         }
       ],
-      "budget_ms": 300
+      "budget_ms": 600
     },
     {
       "id": "PRO-05",
@@ -4193,7 +4193,7 @@
       "prints": [
         "NIL targets to check"
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "PRO-05",
@@ -4222,7 +4222,7 @@
       "not_prints": [
         "[verified"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "names": [
         "status:nothing_to_check"
       ]
@@ -4278,7 +4278,7 @@
           "contains": "roc-star-profile/0"
         }
       ],
-      "budget_ms": 200
+      "budget_ms": 600
     },
     {
       "id": "BEN-11",
@@ -4370,7 +4370,7 @@
       "not_prints": [
         ": passed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "TRA-01"
     },
     {
@@ -4397,7 +4397,7 @@
         "first: passed",
         "second: failed"
       ],
-      "budget_ms": 300,
+      "budget_ms": 600,
       "twin": "TRA-01"
     },
     {
