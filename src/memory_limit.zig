@@ -16,6 +16,8 @@ const native = @import("native.zig");
 pub const mark = "[roc-star memory limit] ";
 /// The start of the line that says the process passed it, and no input did.
 pub const unclear_mark = "[roc-star memory unclear] ";
+/// The start of the line that says the process passed it before any input ran.
+pub const start_mark = "[roc-star memory start] ";
 
 /// What ends the process once a line has said why. It does not return.
 pub var finish: *const fn () void = &leave;
@@ -52,6 +54,50 @@ pub fn canBeKept() bool {
 pub fn exceeded() ?bool {
     if (limit_mb == 0) return false;
     return (peakBytes() orelse return null) >> 20 > limit_mb;
+}
+
+var started = false;
+
+/// End a campaign whose process has passed the limit before its first input:
+/// it would blame whatever input came first. A replay starts with less than a
+/// campaign, so it can keep each limit that a campaign gets past here with.
+pub fn start() void {
+    if (started or limit_mb == 0) return;
+    started = true;
+    const used = (peakBytes() orelse return) >> 20;
+    if (used <= limit_mb) return;
+    var buffer: [160]u8 = undefined;
+    const line = startLine(&buffer, .{ .process_mb = used, .limit_mb = limit_mb });
+    _ = native.write(2, line.ptr, line.len);
+    std.c._exit(1);
+}
+
+/// The figures of a process that passed the limit before any input ran.
+pub const Start = struct { process_mb: u64, limit_mb: u64 };
+
+fn startLine(buffer: *[160]u8, used: Start) []const u8 {
+    return std.fmt.bufPrint(buffer, "\n" ++ start_mark ++ "process {d} MiB, limit {d} MiB\n", .{ used.process_mb, used.limit_mb }) catch unreachable;
+}
+
+pub fn readStart(line: []const u8) ?Start {
+    var figures: [2]u64 = undefined;
+    if (!readFigures(line, start_mark, &figures)) return null;
+    return .{ .process_mb = figures[0], .limit_mb = figures[1] };
+}
+
+pub fn whyStart(allocator: std.mem.Allocator, used: Start) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "the limit of {d} MiB is below what the program needs to start: it held {d} MiB before its first input, so no input was checked; give --memory-limit more than {d}", .{ used.limit_mb, used.process_mb, used.process_mb });
+}
+
+test "a limit below what the program needs to start is said to be that" {
+    var buffer: [160]u8 = undefined;
+    const line = std.mem.trim(u8, startLine(&buffer, .{ .process_mb = 35, .limit_mb = 8 }), "\n");
+    const used = readStart(line).?;
+    try std.testing.expectEqual(Start{ .process_mb = 35, .limit_mb = 8 }, used);
+    try std.testing.expectEqual(null, readUnclear(line));
+    const words = try whyStart(std.testing.allocator, used);
+    defer std.testing.allocator.free(words);
+    try std.testing.expect(std.mem.startsWith(u8, words, "the limit of 8 MiB is below what the program needs to start: it held 35 MiB"));
 }
 
 /// The input starts now, when `held` bytes are allocated and not freed.
@@ -213,15 +259,21 @@ fn nap() void {
 pub const Unclear = struct { process_mb: u64, input_mb: u64, limit_mb: u64 };
 
 pub fn readUnclear(line: []const u8) ?Unclear {
-    if (!std.mem.startsWith(u8, line, unclear_mark)) return null;
     var figures: [3]u64 = undefined;
-    var words = std.mem.tokenizeAny(u8, line[unclear_mark.len..], " ,");
-    for (&figures) |*figure| {
+    if (!readFigures(line, unclear_mark, &figures)) return null;
+    return .{ .process_mb = figures[0], .input_mb = figures[1], .limit_mb = figures[2] };
+}
+
+/// Read the numbers of `NAME N MiB, NAME N MiB` after the mark.
+fn readFigures(line: []const u8, start_of_line: []const u8, figures: []u64) bool {
+    if (!std.mem.startsWith(u8, line, start_of_line)) return false;
+    var words = std.mem.tokenizeAny(u8, line[start_of_line.len..], " ,");
+    for (figures) |*figure| {
         _ = words.next();
-        figure.* = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+        figure.* = std.fmt.parseInt(u64, words.next() orelse return false, 10) catch return false;
         _ = words.next();
     }
-    return .{ .process_mb = figures[0], .input_mb = figures[1], .limit_mb = figures[2] };
+    return true;
 }
 
 pub fn why(allocator: std.mem.Allocator, used: Unclear) ![]const u8 {
