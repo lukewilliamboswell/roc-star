@@ -10,8 +10,10 @@ export const least_ring_contrast = 3;
 export const least_target = 24;
 /** The smallest text in a chart, in CSS pixels as drawn. */
 export const least_chart_text = 10;
+/** The names in the style sheet of every size that text may have. */
+export const text_sizes = ["--fine", "--small", "--text", "--large", "--title"];
 
-function audit({ least_contrast, least_ring_contrast, least_target, least_chart_text }) {
+function audit({ least_contrast, least_ring_contrast, least_target, least_chart_text, text_sizes }) {
   const defects = [];
   const seen = new Set();
   const report = (rule, at, detail) => {
@@ -48,6 +50,14 @@ function audit({ least_contrast, least_ring_contrast, least_target, least_chart_
     const element = node.parentElement;
     if (!node.data.trim() || element.closest("script,style,noscript,title,option")) continue;
     if (visible(element)) texts.push({ node, element });
+  }
+
+  // Text has one of the shared sizes.
+  const root = getComputedStyle(document.documentElement);
+  const sizes = text_sizes.map((size) => root.getPropertyValue(size).trim()).filter(Boolean);
+  for (const { element } of texts) {
+    const size = getComputedStyle(element).fontSize;
+    if (!sizes.includes(size)) report("text size", name(element), `${size} is not one of ${sizes.join(", ")}`);
   }
 
   // No word in a table cell is broken across lines.
@@ -277,6 +287,6 @@ export function graph_nodes(svg) {
   });
 }
 
-export const audit_source = `(() => { ${graph_nodes}; return (${audit})(${JSON.stringify({ least_contrast, least_ring_contrast, least_target, least_chart_text })}); })()`;
+export const audit_source = `(() => { ${graph_nodes}; return (${audit})(${JSON.stringify({ least_contrast, least_ring_contrast, least_target, least_chart_text, text_sizes })}); })()`;
 /** The names of the states drawn on the page. */
 export const drawn_states_source = `(() => { ${graph_nodes}; return [...document.querySelectorAll("svg")].flatMap(graph_nodes).map((node) => node.text); })()`;

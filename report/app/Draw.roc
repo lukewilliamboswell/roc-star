@@ -9,6 +9,14 @@ import Stats
 ## on the wrapper's zone are hit-tested in Roc (`Flame.hit`).
 Draw := [].{
 
+	## A picture drawn at its own size, so that its text and lines are as large
+	## as they say. Every picture of the report starts here.
+	svg : U64, U64, Str, Str -> Str
+	svg = |width, height, attributes, body| {
+		(w, h) = (width.to_str(), height.to_str())
+		"<svg width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\" ${attributes}>${body}</svg>"
+	}
+
 	row_h : U64
 	row_h = 18
 
@@ -64,7 +72,7 @@ Draw := [].{
 				"${acc}${box}${label}"
 			},
 		)
-		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width.to_str()}\" height=\"${h.to_str()}\" viewBox=\"0 0 ${width.to_str()} ${h.to_str()}\" class=\"flame-svg\">${body}</svg>"
+		Draw.svg(width, h, "class=\"flame-svg\"", body)
 	}
 }
 
