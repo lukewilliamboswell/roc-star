@@ -658,6 +658,16 @@ message, the fields of a report, the verdict words of `Model` and `Solve`,
 environment variables, or an exit status that has no name in the source, and it
 does not run the tests that it finds. Look for those in review.
 
+`blueprint run test-commands` runs the commands that recordings, reports and
+the console offer. `tests/native/offer_sites.zig` lists each line of the source
+that offers one, with the scenario in `tests/native/offered_commands.zig` that
+shows it. A new line fails the check until it has both. The commands run as
+they are written, in each shell of the machine, and each must end with its
+expected exit status. Three things are changed: the names left to the reader,
+such as `APP.roc`, are filled in; a search or a measurement gets a short limit;
+and one target stands for a whole suite. The `verify_fix` commands run again
+after the bug is fixed.
+
 `test-behaviours` checks what a user sees: the verdict, the exit status, the
 output, the files and the recording of a command. `tests/behaviours.json` holds
 one row for each promise. A row names one of the programs in

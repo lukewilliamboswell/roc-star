@@ -11,33 +11,48 @@ import cli.Path
 import src/Project
 import src/Script
 
-## Run one command of each shape that a suite recording offers, unchanged and
-## from an empty directory, in each shell of this host.
+fixtures = "tests/targets/fixtures"
+
+## Run the commands that roc-star offers, unchanged, in each shell of this host:
+## the rows of ten recordings, and what the reports and the console offer after
+## each kind of result. First compare the list of the places that offer one with
+## the source, since that needs no Roc build.
+## Takes about five minutes on Windows, where two shells run at once. About
+## half of that builds the programs.
 main! = |_args| {
 	zig = Script.command("zig")
 	roc = Script.roc!()?
 	target = Project.host_target!()?.spec().zig_target
-	fixture = Path.utf8("tests/targets/fixtures/offeredCommands.roc")
-	copy = Path.utf8("tests/targets/fixtures/offeredCommandsFixed.roc")
 	Env.with_temp_dir!(
 		|temporary| {
+			runner = Path.join(temporary, "offered-commands.exe")
+			zig.run!(["build-exe", "-target", OsStr.from_str(target), "--dep", "recorded_commands", "--dep", "suite_advice", "-Mroot=tests/native/offered_commands.zig", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c", "-Isrc/sqlite", "-Mrecorded_commands=src/recorded_commands.zig", "-Msuite_advice=src/suite_advice.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(runner)}")])?
+			Script.command(Path.to_os_str(runner)).run!(["sites"])?
 			echo = Path.join(temporary, "shell-commands.exe")
 			zig.run!(["build-exe", "-target", OsStr.from_str(target), "--dep", "commands", "-Mroot=tests/native/shell_commands.zig", "-Mcommands=src/commands.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(echo)}")])?
 			Script.command(Path.to_os_str(echo)).run!([])?
-			broken = Path.join(temporary, "broken.exe")
-			fixed = Path.join(temporary, "fixed.exe")
-			plain = Path.join(temporary, "plain.exe")
-			roc.run!(["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(plain)}")])?
-			roc.run!(["build", "--fuzz", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(broken)}")])?
-			source = Path.read_utf8!(fixture)?
-			Path.write_utf8!(copy, source.replace_each("broken = Bool.True", "broken = Bool.False"))?
-			built = roc.run!(["build", "--fuzz", Path.to_os_str(copy), OsStr.from_str("--output=${Path.display(fixed)}")])
-			Path.delete!(copy)?
-			built?
-			runner = Path.join(temporary, "offered-commands.exe")
-			zig.run!(["build-exe", "-target", OsStr.from_str(target), "--dep", "recorded_commands", "--dep", "suite_advice", "-Mroot=tests/native/offered_commands.zig", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c", "-Isrc/sqlite", "-Mrecorded_commands=src/recorded_commands.zig", "-Msuite_advice=src/suite_advice.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(runner)}")])?
-			Script.command(Path.to_os_str(runner)).run!([Path.to_os_str(broken), Path.to_os_str(fixed), roc.program, Path.to_os_str(fixture), Path.to_os_str(plain)])
+			(bugs, no_bugs) = with_and_without_bugs!(roc, temporary, "offeredCommands", "--fuzz")?
+			# A --fuzz build does not judge a limit on time.
+			(benchmarks, no_benchmark_bugs) = with_and_without_bugs!(roc, temporary, "onlyBenchmarks", "--debug")?
+			offers = Path.join(temporary, "offers.exe")
+			roc.run!(["build", "--fuzz", "--debug", OsStr.from_str("${fixtures}/everyOffer.roc"), OsStr.from_str("--output=${Path.display(offers)}")])?
+			programs = [bugs, no_bugs, benchmarks, no_benchmark_bugs, offers]
+			Script.command(Path.to_os_str(runner)).run!(["shells"].concat(programs.map(Path.to_os_str)).append(roc.program))
 		},
 	)?
-	Script.pass!("A command of every offered shape ran unchanged.")
+	Script.pass!("The offered commands ran unchanged.")
+}
+
+## Build a fixture as it is, and once more with its `broken` false.
+with_and_without_bugs! = |roc, folder, name, option| {
+	source = Path.utf8("${fixtures}/${name}.roc")
+	copy = Path.utf8("${fixtures}/${name}Fixed.roc")
+	broken = Path.join(folder, "${name}.exe")
+	fixed = Path.join(folder, "${name}Fixed.exe")
+	roc.run!(["build", option, Path.to_os_str(source), OsStr.from_str("--output=${Path.display(broken)}")])?
+	Path.write_utf8!(copy, Path.read_utf8!(source)?.replace_each("broken = Bool.True", "broken = Bool.False"))?
+	built = roc.run!(["build", option, Path.to_os_str(copy), OsStr.from_str("--output=${Path.display(fixed)}")])
+	Path.delete!(copy)?
+	built?
+	Ok((broken, fixed))
 }
