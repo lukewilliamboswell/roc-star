@@ -261,7 +261,58 @@ SolveView := [].{
 				),
 				|| Engine.text(""),
 			),
+			Engine.each(vars.map(|rs| Engine.Rows.by_position(if (rs.len() > 2) [] else rs.keep_if(SolveView.has_bits))), |v| SolveView.bit_row(v.item())),
 			CheckPage.facts(claims.map2(claim, SolveView.behind)),
+		],
+	)
+
+	## A value short enough to draw each of its bits.
+	has_bits : Decode.Row -> Bool
+	has_bits = |v| {
+		width = Decode.uint(v, "width_bits")
+		width >= 4 and width <= 16 and Decode.text(v, "sort") != "flag" and Decode.uint(v, "value_u64") > 0
+	}
+
+	## The weight of each bit, the highest first, and whether it is set.
+	bit_list : Decode.Row -> List({ weight : U64, on : Bool })
+	bit_list = |v| {
+		n = Decode.uint(v, "value_u64")
+		var $out = []
+		var $i = 0.U64
+		while $i < Decode.uint(v, "width_bits").min(16) {
+			weight = SolveView.pow2($i)
+			$out = $out.prepend({ weight, on: (n // weight) % 2 == 1 })
+			$i = $i + 1
+		}
+		$out
+	}
+
+	bit_sum : Decode.Row -> Str
+	bit_sum = |v| "${Decode.text(v, "name")} = ${Str.join_with(SolveView.bit_list(v).keep_if(|b| b.on).map(|b| b.weight.to_str()), " + ")}"
+
+	expect SolveView.bit_sum([("name", "x"), ("value_u64", "200"), ("width_bits", "8")]) == "x = 128 + 64 + 8"
+
+	bit_row : Signal(ctx, Decode.Row) -> Elem(ctx)
+	bit_row = |v| Html.div(
+		"proof-bits",
+		[
+			Engine.element("p", [Engine.class("mono"), Engine.test_id("proof-bits")], [Engine.text_s(v.map(SolveView.bit_sum))]),
+			Engine.element(
+				"div",
+				[Engine.attr("aria-hidden", "true")],
+				[
+					Engine.each(
+						v.map(|row| Engine.Rows.by_position(SolveView.bit_list(row))),
+						|bit| Html.div_attrs(
+							[Engine.class_s(bit.item().map(|b| if (b.on) "on" else ""))],
+							[
+								Html.span_s(bit.item().map(|b| if (b.on) "1" else "0"), []),
+								Engine.element("small", [], [Engine.text_s(bit.item().map(|b| b.weight.to_str()))]),
+							],
+						),
+					),
+				],
+			),
 		],
 	)
 
