@@ -16,6 +16,7 @@ import { findChrome, openPage, sleep } from "../../report/dev/chrome.mjs";
 import { audit_source, drawn_states_source } from "./audit.mjs";
 import { check_motion, check_overview_motion } from "./motion.mjs";
 import { reader } from "./reader.mjs";
+import { sql_page } from "./sql.mjs";
 
 const [executable, recording, output, chrome] = process.argv.slice(2);
 if (!output) { console.error("usage: node tests/dashboard/browser.mjs EXECUTABLE RECORDING OUTPUT_DIR [CHROME]"); process.exit(2); }
@@ -500,6 +501,8 @@ try {
   await read.check_focus(server, targets);
   console.log(`Read the charts of ${await read.check_chart_keys(server, targets)} kinds of check with the keyboard, and jumped to ${await read.check_line_jumps(server, targets)} source lines.`);
   await read.check_stopped_run({ executable: resolve(executable), output: resolve(output), serve });
+  const queries = sql_page({ page, until, settle, fail, at: tools.at });
+  console.log(`Ran ${await queries.check_saved_queries(server)} saved queries.`);
   await look(views[0]);
   if (process.env.ONLY === "motion") throw "stop";
   where = "suite";

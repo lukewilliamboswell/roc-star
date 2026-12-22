@@ -3,6 +3,7 @@ import pf.Html
 import Api
 import Decode
 import Fmt
+import Outcome
 import ReportTable
 import Route
 
@@ -32,12 +33,55 @@ SqlView := [].{
 
 	Preset : { label : Str, sql : Str, note : Str }
 
-	overview = "SELECT target_id, name, kind, status, trust_level, duration_ms, summary_line\nFROM v_suite_overview ORDER BY seq_order"
+	overview = "SELECT o.target_id, o.name, ${SqlView.kinds("o")},\n  o.status, o.trust_level, o.duration_ms, o.summary_line\nFROM v_suite_overview AS o ORDER BY o.seq_order"
 
-	## What a check is called, for a table alias that has `target_id` and
-	## `kind`. A trace is stored as a fuzz check with a note.
-	spoken_kind : Str -> Str
-	spoken_kind = |table| "CASE WHEN EXISTS (SELECT 1 FROM notes n WHERE n.target_id = ${table}.target_id AND n.code = 'trace_target') THEN 'trace' ELSE ${table}.kind END AS kind"
+	## The recorded kind, which `WHERE` can use, and the word for it on every
+	## page, for a table alias that has `target_id` and `kind`. A trace is
+	## recorded as a fuzz target with a note.
+	kinds : Str -> Str
+	kinds = |table| {
+		whens = ["solve", "model_explore", "model_mutants", "fuzz_mutants", "bench_workload", "bench_scenario", "profile"].map(|kind| "\n    WHEN '${kind}' THEN '${Outcome.kind_name(kind)}'")
+		trace = "(SELECT 1 FROM notes AS n WHERE n.target_id = ${table}.target_id AND n.code = 'trace_target')"
+		"${table}.kind AS stored_kind,\n  CASE ${table}.kind${Str.join_with(whens, "")}\n    ELSE CASE WHEN EXISTS ${trace} THEN '${Outcome.kind_name("trace_replay")}' ELSE '${Outcome.kind_name("fuzz")}' END\n  END AS display_kind"
+	}
+
+	## Every required goal that no passing input or state reached, and why, in
+	## the words of the target's own page. A goal that nothing tried has no
+	## count: a trace without a recording evaluates none, and an interrupted
+	## target may not get to them. The goals of a model come with the limit
+	## that ended its search.
+	goals =
+		\\SELECT g.target_id, t.name AS target_name, ${SqlView.kinds("t")},
+		\\  g.goal_name, g.evaluation, g.hits, g.search_limit, t.status
+		\\FROM (
+		\\  SELECT target_id, name AS goal_name, NULL AS search_limit,
+		\\    CASE WHEN tried THEN hit_inputs END AS hits,
+		\\    CASE
+		\\      WHEN hit_inputs > 0 THEN 'Reached only by a failing input'
+		\\      WHEN NOT tried AND status IN ('pending', 'running', 'error') THEN 'Not checked'
+		\\      WHEN NOT tried THEN 'Not evaluated'
+		\\      WHEN status = 'running' THEN 'Not reached yet'
+		\\      WHEN status = 'error' THEN 'Not reached before the target stopped'
+		\\      ELSE 'Not reached'
+		\\    END AS evaluation
+		\\  FROM (
+		\\    SELECT f.target_id, f.name, f.hit_inputs, a.status,
+		\\      f.hit_inputs > 0 OR a.fuzz_attempted > 0 OR a.fuzz_examples_total > 0 AS tried
+		\\    FROM fuzz_goals AS f JOIN v_assurance_summary AS a ON a.target_id = f.target_id
+		\\    WHERE f.required = 1 AND f.reached = 0
+		\\  )
+		\\  UNION ALL
+		\\  SELECT r.target_id, r.name, m.bounded_reason, r.hit_count,
+		\\    CASE
+		\\      WHEN r.verdict = 'unreached' AND m.extent = 'Exhausted' THEN 'Never reached'
+		\\      WHEN r.verdict IN ('unreached', 'unreached_bounded') THEN 'Not reached in the part checked'
+		\\      WHEN r.verdict = 'unchecked' THEN 'Not checked'
+		\\      ELSE r.verdict
+		\\    END
+		\\  FROM model_rules AS r LEFT JOIN model_runs AS m ON m.target_id = r.target_id
+		\\  WHERE r.rule_kind IN ('sometimes', 'step_sometimes') AND r.verdict <> 'reached'
+		\\) AS g JOIN targets AS t ON t.target_id = g.target_id
+		\\ORDER BY t.seq_order, g.goal_name
 
 	## The saved queries that fit this recording. One without speed readings
 	## is not offered any, and one of roc-star 0.11 has no failure reasons.
@@ -57,11 +101,11 @@ SqlView := [].{
 		[
 			{ label: "Suite overview", sql: SqlView.overview, note: "" },
 			{ label: "Evidence summary", sql: "SELECT target_id, name, status, trust_level, evidence_summary\nFROM v_assurance_summary ORDER BY seq_order", note: "" },
-			{ label: "Targets needing attention", sql: "SELECT q.target_id, ${SqlView.spoken_kind("q")},\n  q.target_name, q.status, ${reason}, q.repair_class, q.failure_mode\nFROM v_repair_queue AS q\nWHERE q.status IN ('finding', 'error', 'inconclusive')\nORDER BY q.priority, q.seq_order", note: "" },
+			{ label: "Targets needing attention", sql: "SELECT q.target_id, q.target_name, ${SqlView.kinds("q")},\n  q.status, ${reason}, q.repair_class, q.failure_mode\nFROM v_repair_queue AS q\nWHERE q.status IN ('finding', 'error', 'inconclusive')\nORDER BY q.priority, q.seq_order", note: "" },
 			{ label: "Mutation scores", sql: "SELECT target_id, target_name, baseline_ok, total_mutants, killed_mutants, survived_mutants, mutation_score_pct\nFROM v_spec_mutation_score ORDER BY mutation_score_pct, target_id", note: "" },
 			runs_by_case,
 			{ label: "Bench case summary", sql: "SELECT target_id, case_id, label, x_value, runs, metric, median, iqr, ci_low, ci_high\nFROM v_bench_case_summary ORDER BY case_id, metric", note: "" },
-			{ label: "Goals not reached", sql: "SELECT g.target_id, ${SqlView.spoken_kind("t")},\n  g.target_name, t.status, g.goal_name, g.hit_inputs\nFROM v_fuzz_goal_gaps AS g JOIN targets AS t ON t.target_id = g.target_id\nWHERE g.required = 1 AND g.reached = 0\nORDER BY g.target_name, g.goal_name", note: "" },
+			{ label: "Unreached and unevaluated goals", sql: SqlView.goals, note: "Goals of fuzz targets, traces and models." },
 			{ label: "Proof solver usage", sql: "SELECT target_id, target_name, claim_name, verdict, clauses, conflicts, conflict_budget, budget_pct\nFROM v_solve_pressure ORDER BY budget_pct DESC, claim_id", note: "" },
 			{ label: "List all tables", sql: "SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'view') ORDER BY type, name", note: "" },
 		]
