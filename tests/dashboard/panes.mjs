@@ -1,7 +1,8 @@
 // What the page of a target says and leads to: what to do about a failure, the
 // evidence for it, the links to other targets, and where the focus and the
-// list are after a button. browser.mjs runs this. It takes about 25 seconds:
-// it opens each target that failed or stopped.
+// list are after a button. Nothing in a target may move once it is shown.
+// browser.mjs runs this. It takes about 40 seconds: it opens each target that
+// failed, stopped or came to no result.
 
 export async function check_panes({ server, targets, page, look, until, settle, fail, views, at }) {
   const { send, evaluate } = page;
@@ -24,7 +25,7 @@ export async function check_panes({ server, targets, page, look, until, settle, 
   const named = (name, kind) => targets.find((t) => t.name === name && t.kind === kind);
 
   await look(wide);
-  for (const target of targets.filter((t) => ["finding", "error"].includes(t.status))) {
+  for (const target of targets.filter((t) => ["finding", "error", "inconclusive"].includes(t.status))) {
     step(`what to do about ${target.name}`);
     await load(route_to(target));
     const advice = await evaluate("(() => { const a = document.querySelector('[data-testid=check-advice]'); const c = document.querySelector('.check-commands'); return a && [a.textContent.trim(), !c || !!(a.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING)]; })()");
@@ -33,16 +34,20 @@ export async function check_panes({ server, targets, page, look, until, settle, 
     const same = targets.filter((t) => t.name === target.name && t !== target);
     const links = await texts("[data-testid=check-peer] a");
     for (const other of same) if (!links.some((text) => text.startsWith(`Target ${two(other.target_id)} · `))) fail(here, "same name", `target ${other.target_id} has the same name and no link leads to it`);
-    const scrolls = await evaluate("[...document.querySelectorAll('[data-testid=check-evidence] .chart-scroll')].filter((e) => e.scrollHeight > e.clientHeight + 2 && getComputedStyle(e).overflowY !== 'hidden').length");
-    holds("areas in the evidence that scroll up and down", scrolls, 0);
+    const scrolls = await evaluate("[...document.querySelectorAll('[data-testid=check-evidence] .chart-scroll')].filter((e) => e.checkVisibility() && e.scrollHeight > e.clientHeight + 2).length");
+    holds("areas in the evidence that scroll up and down or are cut off", scrolls, 0);
+    // Buttons and names can repeat, and a sentence says one thing once.
+    const sentences = (await evaluate("document.querySelector('[data-testid=suite-pane]').innerText")).split(/\n|(?<=[.!?]) (?=[A-Z])/).map((s) => s.trim()).filter((s) => /^[A-Z].*[^.]\.$/.test(s) && s.split(" ").length > 3);
+    for (const twice of new Set(sentences.filter((s, i) => sentences.indexOf(s) !== i))) fail(here, "once", `the page says twice: ${twice}`);
   }
 
   const stopped = targets.filter((t) => t.kind === "profile" && t.status === "error");
   for (const target of stopped) {
     step(`the stopped profile ${target.name}`);
     await load(route_to(target));
-    const said = (await evaluate("document.querySelector('.suite-pane').innerText")).match(/recorded any costs|nothing was measured|No costs/gi) ?? [];
-    if (said.length > 1) fail(here, "once", `the page says ${said.length} times that nothing was measured`);
+    const text = await evaluate("[...document.querySelectorAll('.suite-pane p, .suite-pane li, .suite-pane td')].filter((e) => e.checkVisibility() && !e.closest('[data-testid=check-advice], .check-commands')).map((e) => e.innerText).join('\\n')");
+    const said = text.split(/\n|(?<=\.) /).filter((s) => /\b(no|none|not|nothing|never|before|without)\b/i.test(s) && /\b(costs?|measured?|measurements?|profiled|figures?)\b/i.test(s));
+    if (said.length > 1) fail(here, "once", `the page says ${said.length} times that nothing was measured: ${said.join(" | ")}`);
   }
 
   const refuted = named("every byte is below 200", "solve");
@@ -82,6 +87,13 @@ export async function check_panes({ server, targets, page, look, until, settle, 
   await evaluate("document.querySelector('[data-testid=suite-reset]').focus()");
   await click("[data-testid=suite-reset]");
   holds("focus", await focused(), "suite-search");
+  // The other button is in the list that a filter left empty.
+  await evaluate("(() => { const f = document.querySelector('[data-testid=suite-search]'); f.focus(); f.select(); })()");
+  await send("Input.insertText", { text: "no such target" });
+  await settle();
+  await evaluate("document.querySelector('[data-testid=suite-reset-empty]').focus()");
+  await click("[data-testid=suite-reset-empty]");
+  holds("focus after the button in the empty list", await focused(), "suite-search");
 
   step("the place in the list after Show list");
   await load();
@@ -90,6 +102,39 @@ export async function check_panes({ server, targets, page, look, until, settle, 
   await click("[data-testid=suite-expand]");
   await click("[data-testid=suite-expand]");
   holds("scroll position", await evaluate("Math.round(scrollY)"), 40);
+
+  // On each frame: where every heading, sentence and button of the target is,
+  // from the first frame that shows it.
+  const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+    const first = new Map();
+    window.__moved = [];
+    const step = () => {
+      for (const e of document.querySelectorAll(".suite-strip, [data-testid=suite-title], [data-testid=suite-pane], [data-testid=suite-pane] :is(h1, h2, h3, p, button, select, pre, table)")) {
+        const r = e.getBoundingClientRect();
+        if (!r.width || !r.height || !e.checkVisibility({ visibilityProperty: true })) continue;
+        const place = [Math.round(r.left), Math.round(r.top + scrollY)];
+        const was = first.get(e);
+        if (!was) first.set(e, place);
+        else if (Math.abs(was[0] - place[0]) > 1 || Math.abs(was[1] - place[1]) > 1) { __moved.push((e.dataset.testid ?? e.tagName + " " + e.textContent.slice(0, 30)) + " from " + was + " to " + place); first.set(e, place); }
+      }
+      window.__shown = first.size;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  })()` });
+  const kinds = [...new Set(targets.map((t) => views_of[t.kind]))].map((kind) => targets.find((t) => views_of[t.kind] === kind && t.status !== "error") ?? targets.find((t) => views_of[t.kind] === kind));
+  for (const view of [wide, phone]) {
+    await look(view);
+    for (const target of kinds) {
+      step(`a direct link to ${target.kind} "${target.name}" (${view.name})`);
+      await load(route_to(target));
+      await until("false", 400);
+      const { moved, shown } = await evaluate("({ moved: __moved, shown: __shown })");
+      if (!shown) fail(here, "stays in place", "nothing was watched");
+      if (moved.length) fail(here, "stays in place", `${moved.length} parts moved after they were shown, such as ${moved[0]}`);
+    }
+  }
+  await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
 
   step("What to do next on a phone");
   await look(phone);
