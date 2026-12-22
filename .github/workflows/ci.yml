@@ -278,6 +278,21 @@ jobs:
       - name: Try the bug that each example names
         run: blueprint run test-examples -- --operation bugs --bundle .test-cache/ci-bundle/*.tar.zst
 
+      # These build programs against the platform in the working tree, which
+      # is the one in the bundle except for its hosts.
+      - name: Put the hosts from the bundle into the working tree
+        run: |
+          mkdir -p .test-cache/unbundled
+          bundle=$(echo "$PWD"/.test-cache/ci-bundle/*.tar.zst)
+          (cd .test-cache/unbundled && roc unbundle "$bundle")
+          cp -R .test-cache/unbundled/*/targets/. platform/targets/
+
+      - name: Check what the commands promise, offer and say of idle models
+        run: |
+          blueprint run test-behaviours
+          blueprint run test-commands
+          blueprint run test-models
+
   # Rebuilding must give the files the host embeds, so a change under report/app
   # cannot merge without them.
   report:
