@@ -550,6 +550,11 @@ pub fn main(init: std.process.Init) !void {
     try expectString(innocent, "outcome", "inconclusive");
     try expectContains((try field(innocent, "error_message")).string, "held at most 3 MiB of it");
     try std.testing.expect((try field(try field(innocent, "exploration"), "finding_kind")) == .null);
+    // Ctrl-C ends the command as it ends a suite, with what was checked.
+    const interrupted = try suite.run("explore-interrupted", &.{"run"}, "explore-interrupted", 130);
+    try expectString(interrupted, "outcome", "inconclusive");
+    try expectContains((try field(interrupted, "error_message")).string, "it was interrupted");
+    for ((try field(interrupted, "examples")).array.items) |example| try expectString(example, "outcome", "passed");
     // What ended a run from outside is no finding against the program, and no
     // pass either: the input that was running is only a lead.
     for ([_][]const u8{ "check", "run" }) |command| {

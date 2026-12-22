@@ -158,8 +158,9 @@ roc-star treats all of the following as failures or non-passing outcomes:
   `--allow-unreached-goals` is passed).
 
 A run that is cut short is `inconclusive` too, and never a finding: a campaign
-whose time ends while it still reads the saved corpus, or one that another
-program or the system stops. Linux kills a process that uses up the machine's
+whose time ends while it still reads the saved corpus, or one that you, another
+program or the system stops. `Ctrl-C` ends the command with exit status `130`,
+and its report keeps what was checked by then. Linux kills a process that uses up the machine's
 memory in this way. The report keeps the input that was running as a lead;
 `replay` it to see whether it fails on its own. A failure of
 roc-star itself, such as a full disk, has the outcome `infrastructure_error` and

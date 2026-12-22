@@ -396,6 +396,51 @@ fn fail(message: []const u8) noreturn {
 /// The option `parseOptions` did not recognise, for the error message.
 var unknown_option: ?[]const u8 = null;
 
+/// Set when the user, or the system, asks this command to stop. The child that
+/// runs gets the same request, and no other child is started.
+var stop_asked = false;
+const interrupted_exit = 130;
+const interrupted_reason = "it was interrupted, so what was left was not checked";
+/// How long a child that is asked to stop may take before it is ended.
+const interrupt_grace_ms = 2000;
+
+fn markInterrupted() callconv(.c) void {
+    @atomicStore(bool, &stop_asked, true, .release);
+}
+
+fn onInterrupt(_: std.c.SIG) callconv(.c) void {
+    markInterrupted();
+}
+
+fn wasInterrupted() bool {
+    return @atomicLoad(bool, &stop_asked, .acquire);
+}
+
+/// A suite takes the request itself and ends its workers.
+fn installInterrupt() void {
+    if (suite_wire.active()) return;
+    if (native.windows) return native.star_interrupt(&markInterrupted);
+    var action: std.c.Sigaction = .{ .handler = .{ .handler = &onInterrupt }, .mask = undefined, .flags = 0 };
+    _ = std.c.sigemptyset(&action.mask);
+    _ = std.c.sigaction(.INT, &action, null);
+    _ = std.c.sigaction(.TERM, &action, null);
+}
+
+/// End the command with what it returned. An error that comes after an
+/// interrupt is most likely the interrupt's own.
+fn finish(result: anyerror!u8) noreturn {
+    const code = result catch |err| {
+        if (wasInterrupted()) endInterrupted();
+        failError(err);
+    };
+    std.c._exit(if (code == 2 and wasInterrupted()) interrupted_exit else code);
+}
+
+fn endInterrupted() noreturn {
+    writeFd(2, "roc-star: interrupted; what was left was not checked\n");
+    std.c._exit(interrupted_exit);
+}
+
 fn failError(err: anyerror) noreturn {
     if (err == error.UnknownQualityOption) if (unknown_option) |arg| {
         var buffer: [1024]u8 = undefined;
@@ -1121,6 +1166,7 @@ const ChildEnd = struct {
     kind: ?[]const u8 = null,
     signs: LogSigns = .{},
     timed_out: bool = false,
+    interrupted: bool = false,
 
     fn of(termination: ChildResult, signs: LogSigns) ChildEnd {
         if (termination.passed()) return .{ .cause = .passed, .signs = signs };
@@ -1128,6 +1174,7 @@ const ChildEnd = struct {
         if (signs.held != null or signs.memory != null or signs.engine_memory) return .{ .cause = .stopped, .signs = signs };
         // A failure that was written down stands, whatever ended the process.
         if (signs.kind) |kind| return .{ .cause = .failed, .kind = kind, .signs = signs };
+        if (wasInterrupted()) return .{ .cause = .stopped, .signs = signs, .interrupted = true };
         // The process judges its input itself (time_limit.zig), long before the
         // supervisor gives up waiting for it.
         if (termination.timed_out) return .{ .cause = .stopped, .signs = signs, .timed_out = true };
@@ -1147,6 +1194,7 @@ const ChildEnd = struct {
 
     /// Why a run that was stopped has no verdict.
     fn why(self: ChildEnd, allocator: Allocator) []const u8 {
+        if (self.interrupted) return interrupted_reason;
         if (self.signs.held) |used| return time_limit.why(allocator, used) catch stopped_reason;
         if (self.signs.memory) |used| return memory_limit.why(allocator, used) catch stopped_reason;
         if (self.signs.engine_memory) return "libFuzzer stopped the run at its own memory limit, which counts the whole process, so no input is known to be at fault";
@@ -1222,6 +1270,14 @@ test "a child that something else stopped is no finding" {
         // What the program did before it was stopped still counts.
         try std.testing.expectEqualStrings("leak", ChildEnd.of(ended, .{ .kind = "leak" }).finding().?);
     }
+    // Nor one that ended after the user asked it to, unless it had failed.
+    markInterrupted();
+    defer stop_asked = false;
+    try std.testing.expectEqualStrings(interrupted_reason, ChildEnd.of(abort, .{}).why(std.testing.failing_allocator));
+    try std.testing.expectEqualStrings("leak", ChildEnd.of(abort, .{ .kind = "leak" }).finding().?);
+    try std.testing.expectEqual(@as(u8, 130), outcomeExit("inconclusive"));
+    try std.testing.expectEqual(@as(u8, 1), outcomeExit("finding"));
+    stop_asked = false;
     // Neither is one that was given up before it had used its time, whatever
     // libFuzzer says while it writes the input down.
     for ([_][]const u8{ time_limit.held_mark ++ "after 10000 ms, 3 ms of processor time", "==1== ERROR: libFuzzer: timeout after 10 seconds", memory_limit.unclear_mark ++ "process 90 MiB, input 3 MiB, limit 60 MiB", "==1== ERROR: libFuzzer: out-of-memory (used: 65Mb; limit: 64Mb)" }) |line| {
@@ -1623,6 +1679,9 @@ fn runChildObserved(allocator: Allocator, argv: []const []const u8, log_path: []
     return runChildObservedEnv(allocator, argv, log_path, deadline_ms, progress, null);
 }
 
+/// The end of a child that was asked to stop and did not, or never started.
+const interrupted_child: ChildResult = .{ .signal = if (native.windows) 0xC000_013A else @backingInt(std.c.SIG.INT) };
+
 fn drainPipeToFile(pipe: std.Io.File, log: *std.c.FILE, drain_all: bool) void {
     var chunk: [65536]u8 = undefined;
     var rounds: usize = 0;
@@ -1649,6 +1708,7 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
     }
     const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
     const enclosed_by_suite = suite_wire.active();
+    if (wasInterrupted()) return interrupted_child;
     try supervision.beginSupervising();
     var child = try std.process.spawn(io(), .{
         .argv = child_argv,
@@ -1663,6 +1723,7 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
         const job = native.star_job(child.id.?) orelse return error.CannotSuperviseChild;
         defer _ = native.CloseHandle(job);
         const started = monotonicMilliseconds();
+        var asked: ?u64 = null;
         while (true) {
             if (child.stdout) |p| drainPipeToFile(p, log, false);
             if (child.stderr) |p| drainPipeToFile(p, log, false);
@@ -1683,7 +1744,11 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
                     if (!got_code) return .{ .signal = 0 };
                     return if (raw_code <= 255) .{ .exit_code = @intCast(raw_code) } else .{ .signal = raw_code };
                 },
-                258 => if (deadline_ms) |deadline| {
+                // Ctrl-C reaches every process of the console.
+                258 => if (wasInterrupted()) {
+                    if (asked == null) asked = elapsed;
+                    if (elapsed - asked.? >= interrupt_grace_ms) return interrupted_child;
+                } else if (deadline_ms) |deadline| {
                     if (elapsed >= deadline) return .{ .timed_out = true };
                 },
                 else => return error.CannotWaitForChild,
@@ -1696,6 +1761,7 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
         child.kill(io());
     }
     const started = monotonicMilliseconds();
+    var asked: ?u64 = null;
     while (true) {
         var status: c_int = 0;
         const pid = std.c.waitpid(child.id.?, &status, std.c.W.NOHANG);
@@ -1714,13 +1780,19 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
             return error.CannotWaitForChild;
         }
         if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, false);
-        if (deadline_ms) |deadline| if (monotonicMilliseconds() - started >= deadline) {
+        if (wasInterrupted() and asked == null) {
+            // The child leads a group of its own, so Ctrl-C did not reach it.
+            asked = monotonicMilliseconds();
+            _ = std.c.kill(if (enclosed_by_suite) process_group else -process_group, .INT);
+        }
+        const refused = if (asked) |since| monotonicMilliseconds() - since >= interrupt_grace_ms else false;
+        if (refused or (if (deadline_ms) |deadline| monotonicMilliseconds() - started >= deadline else false)) {
             if (!enclosed_by_suite) _ = std.c.kill(-process_group, .KILL);
             child.kill(io());
             if (!enclosed_by_suite) try stopProcessGroup(process_group);
             if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, true);
-            return .{ .timed_out = true };
-        };
+            return if (refused) interrupted_child else .{ .timed_out = true };
+        }
         const pause = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
         _ = std.c.nanosleep(&pause, null);
     }
@@ -2060,6 +2132,7 @@ fn checkShownDrift(allocator: Allocator, executable: []const u8, example: Exampl
         return .{ .example = example.name, .expected_sha256 = example.shown_sha256, .actual_sha256 = "", .show_failed = true };
     };
     if (!result.passed()) {
+        if (wasInterrupted()) return null;
         return .{ .example = example.name, .expected_sha256 = example.shown_sha256, .actual_sha256 = "", .show_failed = true };
     }
     const shown = readFile(allocator, shown_path, max_json_len) catch {
@@ -3747,6 +3820,7 @@ fn agentWorstCases(doc: *agent.Doc, allocator: Allocator, target: []const u8, pa
 fn outcomeExit(outcome: []const u8) u8 {
     if (commandIs(outcome, "passed")) return 0;
     if (commandIs(outcome, nothing_to_check)) return verdicts.nothing_exit;
+    if (wasInterrupted() and (commandIs(outcome, "inconclusive") or commandIs(outcome, "infrastructure_error"))) return interrupted_exit;
     if (commandIs(outcome, "infrastructure_error")) return 2;
     return 1;
 }
@@ -4248,11 +4322,11 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         // The reason, such as an invalid goal inventory, is in the child's
         // output, which is all the log holds so far.
         if (!agent.enabled and try logSize(log_path) <= 16 * 1024) printLog(log_path, allocator) catch {};
-        report.outcome = "infrastructure_error";
-        report.error_message = prepared.evidence.error_message;
+        report.outcome = if (wasInterrupted()) "inconclusive" else "infrastructure_error";
+        report.error_message = if (wasInterrupted()) interrupted_reason else prepared.evidence.error_message;
         report.exploration = .{ .status = "skipped", .skipped_reason = "example_preparation_failed" };
         try saveReport(allocator, report, report_dir);
-        return 2;
+        return outcomeExit(report.outcome);
     }
     const examples = prepared.examples;
     validateExamples(examples) catch |err| {
@@ -4526,7 +4600,7 @@ fn runInput(allocator: Allocator, executable: []const u8, target: []const u8, op
         try writeFile(allocator, input_path, bytes);
         const argv = [_][]const u8{ executable, "__quality-worker", input_path, shown_path, "show" };
         const result = try runChild(allocator, &argv, log_path, inputDeadline(options.timeout_ms));
-        if (!result.passed()) return 1;
+        if (!result.passed()) return if (wasInterrupted()) interrupted_exit else 1;
         writeFd(1, try readFile(allocator, shown_path, max_json_len));
         writeFd(1, "\n");
         return 0;
@@ -5042,6 +5116,7 @@ const Engine = struct {
             self.held = true;
             return null;
         }
+        if (end.interrupted) endInterrupted();
         if (end.cause == .stopped) fail("the minimizer was stopped: something outside ended the process that ran an input");
         const kind = end.kind orelse "unknown";
         const rule = if (commandIs(kind, "trace_violation")) try self.brokenRule(path) else null;
@@ -5352,7 +5427,8 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
         for (args, 1..) |*arg, i| arg.* = std.mem.span(argv[i]);
         invocation = if (from_recording) |source| source.invocation else args;
     }
-    if (commandIs(command, "retain")) std.c._exit(retain(allocator, argc, argv, executable) catch |err| failError(err));
+    installInterrupt();
+    if (commandIs(command, "retain")) finish(retain(allocator, argc, argv, executable));
     if (commandIs(command, "examples")) {
         if (argc != 2) fail("examples takes no arguments");
         const report_dir = createReportDirectory(allocator, null) catch |err| failError(err);
@@ -5381,9 +5457,9 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     var options = parseOptions(allocator, argc, argv) catch |err| failError(err);
     options.require_budget_exceeded = require_budget_exceeded;
     recorded_memory_limit = options.memory_limit;
-    if (commandIs(command, "minimize") or commandIs(command, "reduce-corpus")) std.c._exit(findingCommand(allocator, executable, options) catch |err| failError(err));
-    if (commandIs(options.command, "run") or commandIs(options.command, "check") or commandIs(options.command, "accept") or commandIs(options.command, "explore")) std.c._exit(checkAndExplore(allocator, executable, target_name, options, adapter) catch |err| failError(err));
-    if (commandIs(options.command, "replay") or commandIs(options.command, "measure") or commandIs(options.command, "show")) std.c._exit(runInputCommand(allocator, executable, target_name, options, adapter) catch |err| failError(err));
+    if (commandIs(command, "minimize") or commandIs(command, "reduce-corpus")) finish(findingCommand(allocator, executable, options));
+    if (commandIs(options.command, "run") or commandIs(options.command, "check") or commandIs(options.command, "accept") or commandIs(options.command, "explore")) finish(checkAndExplore(allocator, executable, target_name, options, adapter));
+    if (commandIs(options.command, "replay") or commandIs(options.command, "measure") or commandIs(options.command, "show")) finish(runInputCommand(allocator, executable, target_name, options, adapter));
     return false;
 }
 
