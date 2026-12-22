@@ -21,12 +21,37 @@ DashboardOffers := [].{
 		other => Err(UnknownOutcome("action ${other}"))
 	}
 
-	## How often to run a command before its exit code counts. Timing a workload
-	## on a busy machine can end without a verdict, and timing it again settles
-	## it. A finding that was not recorded is never noise, and everything else
-	## gives the same answer every time.
-	attempts : Command -> U64
-	attempts = |command| if (command.action == "rerun" and command.outcome == "finding" and Script.starts_with(command.page, "bench_")) 3 else 1
+	## What makes a command different to a shell and to the program: the shell,
+	## the action and how it must end, the kind of check, the options, and what
+	## its text needs quoting for. Names, ids and paths of one shape differ
+	## only in letters.
+	shape : Command -> Str
+	shape = |command| {
+		words = command.text.split_on(" ")
+		options = words.keep_if(|word| word.contains("--")).map(|word| (word.split_first("=").map_ok(|p| p.before) ?? word).replace_each("'", "").replace_each("\"", ""))
+		traits = [
+			("quote", command.text.contains("''") or command.text.contains("'\\''")),
+			("double", command.text.contains("\"")),
+			("unicode", command.text.to_utf8().any(|byte| byte >= 128)),
+			# A quoted word that goes on after a space.
+			("space", words.any(|word| word.contains("'--") and !Script.ends_with(word, "'"))),
+		]
+		Str.join_with([command.shell, command.action, command.outcome, command.page.split_on(" ").first() ?? ""].concat(options).concat(traits.keep_if(|(_, present)| present).map(|(name, _)| name)), " ")
+	}
+
+	## The first command of each shape.
+	one_of_each_shape : List(Command) -> List(Command)
+	one_of_each_shape = |commands| commands.fold(
+		{ seen: [], kept: [] },
+		|state, command| {
+			own = DashboardOffers.shape(command)
+			if state.seen.contains(own) {
+				state
+			} else {
+				{ seen: state.seen.append(own), kept: state.kept.append(command) }
+			}
+		},
+	).kept
 
 	## A script that runs the text as someone would who pasted it, and ends
 	## with its exit code.
@@ -100,8 +125,29 @@ expect DashboardOffers.expected_exit(offer("sh", "rerun", "error")) == Ok(2)
 ## expected_exit refuses to guess.
 expect DashboardOffers.expected_exit(offer("sh", "replay", "unknown")) == Err(UnknownOutcome("unknown"))
 
-## attempts repeats only the timing of a workload.
-expect DashboardOffers.attempts(offer("sh", "rerun", "finding")) == 1 and DashboardOffers.attempts({ ..offer("sh", "rerun", "finding"), page: "bench_workload \"b\"" }) == 3 and DashboardOffers.attempts({ ..offer("sh", "rerun", "verified"), page: "bench_workload \"b\"" }) == 1
+## one_of_each_shape drops a command that differs only in a name.
+expect {
+	of = |text| { ..offer("sh", "show", "finding"), text }
+	DashboardOffers.one_of_each_shape([of("x show '--target=a b' --witness=1"), of("x show '--target=c d' --witness=2")]).len() == 1
+}
+
+## one_of_each_shape keeps a command that needs other quotes, has other
+## options, ends differently or is for another shell.
+expect {
+	of = |text| { ..offer("sh", "show", "finding"), text }
+	different = [
+		of("x show --target=a"),
+		of("x show '--target=a b'"),
+		of("x show '--target=a'\\''s b'"),
+		of("x show '--target=a \"b\"'"),
+		of("x show '--target=ä b'"),
+		of("x show '--target=a b' --witness=1"),
+		{ ..of("x show --target=a"), outcome: "passed" },
+		{ ..of("x show --target=a"), shell: "powershell" },
+		{ ..of("x show --target=a"), page: "fuzz \"a\"" },
+	]
+	DashboardOffers.one_of_each_shape(different) == different
+}
 
 ## script leaves the command as it was offered.
 expect DashboardOffers.script(offer("sh", "show", "passed")).source == "x --target='a b'\n"

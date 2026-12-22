@@ -6,7 +6,7 @@
 // opens a saved report; measurements run on a copy of the recording. OUTPUT_DIR gets
 // `findings.json`, `offered.json` with the commands and snippets the dashboard
 // offers, and `screenshots/` for a person to look at. Nothing compares the
-// pictures. Exits 1 when a check fails and 2 when the test itself cannot run.
+// pictures. With ONLY=motion it checks only what moves between checks. Exits 1 when a check fails and 2 when the test itself cannot run.
 import { spawn } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -351,6 +351,9 @@ async function check_offers(server, target, path, clipboard) {
   for (const command of commands) {
     const failed = await outcome_of(server, target, command);
     if (failed === null) fail(at, "commands", `"${command.label}" is about ${command.subject_kind} ${command.subject_id}, which is not recorded`);
+    // Only one command of each shape is run later, so each must name its subject.
+    const plain = command.text.replaceAll("'\\''", "'").replaceAll("''", "'");
+    if (!plain.includes(target.name) && !plain.includes(`--finding=${command.subject_id}`)) fail(at, "commands", `"${command.label}" names neither the check nor finding ${command.subject_id}: ${command.text}`);
     offered.commands.push({ page: at, shell: command.shell, action: command.action, outcome: failed ?? "unknown", text: command.text });
   }
   for (const { label, text, where: from } of clipboard) {
