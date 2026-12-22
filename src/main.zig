@@ -886,6 +886,11 @@ var last_failure: ?[]const u8 = null;
 fn finishRocFailure() noreturn {
     if (crash_probe.inChild()) crash_probe.childUnexpectedFailure();
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
+    // No command has begun: the program is wrong, and no input is to blame.
+    if (held_target == null) {
+        writeErr("roc-star: the program crashed while it made its target, so nothing was checked\n");
+        std.c._exit(2);
+    }
     perf.flushWitnesses();
     if (bench_command.current_case) |name| {
         // A bench case runs in a process of its own; the bench marks the
