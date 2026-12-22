@@ -253,9 +253,9 @@ Flame := [].{
 		selfs = $self
 		totals = $total
 		fns
-		.map_with_index(|f, i| { fn: f, self: selfs.get(i) ?? 0, total: totals.get(i) ?? 0 })
-		.keep_if(|h| h.total > 0)
-		.sort_with(|a, b| Flame.descending(a.self, b.self))
+			.map_with_index(|f, i| { fn: f, self: selfs.get(i) ?? 0, total: totals.get(i) ?? 0 })
+			.keep_if(|h| h.total > 0)
+			.sort_with(|a, b| Flame.descending(a.self, b.self))
 	}
 }
 

@@ -21,7 +21,17 @@ Outcome := [].{
 	## gives a general one.
 	of : { kind : Str, status : Str, trust : Str, extent : Str, reason : Str } -> Outcome.Reading
 	of = |r| {
-		say = |badge, tone, general| { badge, tone, sentence: Outcome.stop(if r.reason.is_empty() { general } else { r.reason }) }
+		say = |badge, tone, general| {
+			badge,
+			tone,
+			sentence: Outcome.stop(
+				if r.reason.is_empty() {
+					general
+				} else {
+					r.reason
+				},
+			),
+		}
 		match r.status {
 			"pending" => { badge: "Waiting", tone: Neutral, sentence: "This check has not started." }
 			"running" => { badge: "Running", tone: Neutral, sentence: "This check is still running." }
@@ -124,7 +134,11 @@ Outcome := [].{
 	stop : Str -> Str
 	stop = |raw| {
 		text = raw.trim()
-		if text.is_empty() or [".", "!", "?", "…"].any(|end| text.ends_with(end)) { text } else { "${text}." }
+		if text.is_empty() or [".", "!", "?", "…"].any(|end| text.ends_with(end)) {
+			text
+		} else {
+			"${text}."
+		}
 	}
 
 	kind_name : Str -> Str
@@ -148,7 +162,11 @@ Outcome := [].{
 	kind_of = |data, row| {
 		id = Decode.text(row, "target_id")
 		is_trace = Decode.rows(data, "notes").any(|n| Decode.text(n, "code") == "trace_target" and (Decode.text(n, "target_id") == id or Decode.text(n, "target_id").is_empty()))
-		if is_trace and Decode.text(row, "kind") == "fuzz" { "trace_replay" } else { Decode.text(row, "kind") }
+		if is_trace and Decode.text(row, "kind") == "fuzz" {
+			"trace_replay"
+		} else {
+			Decode.text(row, "kind")
+		}
 	}
 
 	## The reading for one row of `targets`, on the overview or its own page.
@@ -167,7 +185,11 @@ Outcome := [].{
 		match Decode.text(row, "kind") {
 			"model_explore" => {
 				recorded = Decode.text(Decode.first(data, "run"), "extent")
-				if recorded.is_empty() { Decode.text(assurance, "model_extent") } else { recorded }
+				if recorded.is_empty() {
+					Decode.text(assurance, "model_extent")
+				} else {
+					recorded
+				}
 			}
 			"solve" => {
 				claims = Decode.rows(data, "claims")
@@ -196,7 +218,15 @@ Outcome := [].{
 			}
 			"fuzz" => {
 				tried = Decode.uint(assurance, "fuzz_attempted")
-				if Outcome.kind_of(data, row) != "fuzz" { "" } else if tried == 0 { "ExamplesOnly" } else if Decode.uint(assurance, "fuzz_accepted") == 0 { "NoneKept" } else { "" }
+				if Outcome.kind_of(data, row) != "fuzz" {
+					""
+				} else if tried == 0 {
+					"ExamplesOnly"
+				} else if Decode.uint(assurance, "fuzz_accepted") == 0 {
+					"NoneKept"
+				} else {
+					""
+				}
 			}
 			_ => ""
 		}
@@ -213,14 +243,24 @@ Outcome := [].{
 	reason_of : Decode.Slice, Decode.Row -> Str
 	reason_of = |data, row| {
 		recorded = Decode.text(row, "failure_reason")
-		if !recorded.is_empty() { return recorded }
+		if !recorded.is_empty() {
+			return recorded
+		}
 		status = Decode.text(row, "status")
-		from_rows = if ["finding", "error", "inconclusive"].contains(status) { Outcome.reason_from_rows(data) } else { "" }
-		if !from_rows.is_empty() { return from_rows }
+		from_rows = if ["finding", "error", "inconclusive"].contains(status) {
+			Outcome.reason_from_rows(data)
+		} else {
+			""
+		}
+		if !from_rows.is_empty() {
+			return from_rows
+		}
 		line = Outcome.plain_line(Decode.text(row, "summary_line"))
 		id = Decode.text(row, "target_id")
 		if ["finding", "error", "inconclusive"].contains(status) {
-			if !line.is_empty() { return line }
+			if !line.is_empty() {
+				return line
+			}
 			assurance = Decode.assurance_for(data, id)
 			total = Decode.uint(assurance, "fuzz_goals_total")
 			reached = Decode.uint(assurance, "fuzz_goals_reached")
@@ -228,7 +268,9 @@ Outcome := [].{
 				return "${Fmt.plural(total - reached, "required situation was", "required situations were")} never reached"
 			}
 			finding = Decode.first(data, "findings")
-			if !finding.is_empty() { return Outcome.finding_reason(finding) }
+			if !finding.is_empty() {
+				return Outcome.finding_reason(finding)
+			}
 			repair = Decode.rows(data, "repairs").find_first(|r| Decode.text(r, "target_id") == id) ?? []
 			Outcome.code(Decode.text(repair, "failure_mode"))
 		} else {
@@ -268,7 +310,11 @@ Outcome := [].{
 			name = Decode.text(broken, "name")
 			trace = Decode.rows(data, "traces").keep_if(|r| Decode.text(r, "trace_purpose") != "goal_witness")
 			steps = trace.len().max(1) - 1
-			after = if steps == 0 { "in a starting state" } else { "after ${Fmt.plural(steps, "step", "steps")}" }
+			after = if steps == 0 {
+				"in a starting state"
+			} else {
+				"after ${Fmt.plural(steps, "step", "steps")}"
+			}
 			if !name.is_empty() {
 				return match Decode.text(broken, "verdict") {
 					"unfulfilled" => "Rule `${name}` can be put off forever"
@@ -283,17 +329,23 @@ Outcome := [].{
 			if verdict == "Crashed" {
 				last_step = trace.last() ?? []
 				event = Decode.text(last_step, "event_name")
-				return if event.is_empty() { "The model crashed ${after}" } else { "The model crashed on event `${event}` ${after}" }
+				return if event.is_empty() {
+					"The model crashed ${after}"
+				} else {
+					"The model crashed on event `${event}` ${after}"
+				}
 			}
 			if verdict == "Holds" and Decode.text(run, "extent") == "Conditional" {
 				return "No rule was broken, but the search relies on an assumption that was not checked"
 			}
 			return Outcome.code(verdict)
 		}
-		wrong = Decode.rows(data, "claims").find_first(|c| {
-			words = Outcome.claim_words(c)
-			words.tone == Bad
-		})
+		wrong = Decode.rows(data, "claims").find_first(
+			|c| {
+				words = Outcome.claim_words(c)
+				words.tone == Bad
+			},
+		)
 		unsettled = Decode.rows(data, "claims").find_first(|c| Outcome.claim_words(c).tone == Caution)
 		match (wrong, unsettled) {
 			(Ok(c), _) => return Outcome.claim_reason(c, Decode.rows(data, "variables"))
@@ -309,20 +361,38 @@ Outcome := [].{
 			return Outcome.trace_rule(failed_rule, Outcome.example_name(data, failed_rule))
 		}
 		finding = Decode.first(data, "findings")
-		if !finding.is_empty() { return if Outcome.bare(finding) { "" } else { Outcome.finding_reason(finding) } }
+		if !finding.is_empty() {
+			return if Outcome.bare(finding) {
+				""
+			} else {
+				Outcome.finding_reason(finding)
+			}
+		}
 		example = Decode.rows(data, "examples").find_first(|e| Decode.text(e, "outcome") == "failed") ?? []
 		if !example.is_empty() {
 			why = Outcome.code(Decode.text(example, "finding_kind"))
-			return if why.is_empty() { "Example `${Decode.text(example, "name")}` failed" } else { "Example `${Decode.text(example, "name")}` failed. ${why}" }
+			return if why.is_empty() {
+				"Example `${Decode.text(example, "name")}` failed"
+			} else {
+				"Example `${Decode.text(example, "name")}` failed. ${why}"
+			}
 		}
 		goal = Decode.rows(data, "goals").find_first(|g| Decode.text(g, "reached") == "0") ?? []
-		if !goal.is_empty() { "Goal `${Outcome.goal_name(Decode.text(goal, "name"))}` was not reached" } else { "" }
+		if !goal.is_empty() {
+			"Goal `${Outcome.goal_name(Decode.text(goal, "name"))}` was not reached"
+		} else {
+			""
+		}
 	}
 
 	example_name : Decode.Slice, Decode.Row -> Str
 	example_name = |data, row| {
 		id = Decode.text(row, "example_id")
-		if id.is_empty() { "" } else { Decode.text(Decode.rows(data, "examples").find_first(|e| Decode.text(e, "example_id") == id) ?? [], "name") }
+		if id.is_empty() {
+			""
+		} else {
+			Decode.text(Decode.rows(data, "examples").find_first(|e| Decode.text(e, "example_id") == id) ?? [], "name")
+		}
 	}
 
 	goal_name : Str -> Str
@@ -344,13 +414,26 @@ Outcome := [].{
 		metric = Decode.text(finding, "budget_metric")
 		if !expected.is_empty() {
 			actual = Decode.text(finding, "contract_actual")
-			return "A crash with `${expected}` was expected, but ${if actual.is_empty() { "there was no crash" } else { "the crash was `${actual}`" }}"
+			return "A crash with `${expected}` was expected, but ${
+				if actual.is_empty() {
+					"there was no crash"
+				} else {
+					"the crash was `${actual}`"
+				}
+			}"
 		}
 		if !metric.is_empty() {
-			amount = |key| match Decode.number(finding, key) { Ok(n) => Fmt.metric_value(n, metric), Err(_) => "an amount that was not recorded" }
+			amount = |key| match Decode.number(finding, key) {
+				Ok(n) => Fmt.metric_value(n, metric)
+				Err(_) => "an amount that was not recorded"
+			}
 			return "An input went over its budget for `${Fmt.metric_label(metric)}`: it used ${amount("budget_value")} and ${amount("budget_limit")} is allowed"
 		}
-		if Outcome.bare(finding) { Outcome.code(kind_code) } else { Outcome.plain_line(message) }
+		if Outcome.bare(finding) {
+			Outcome.code(kind_code)
+		} else {
+			Outcome.plain_line(message)
+		}
 	}
 
 	expect Outcome.finding_reason([("finding_kind", "roc_crash"), ("message", "Example contract failed"), ("contract_expected", "boom")]) == "A crash with `boom` was expected, but there was no crash"
@@ -361,14 +444,28 @@ Outcome := [].{
 		name = Decode.text(claim, "name")
 		inputs = variables.keep_if(|v| Decode.text(v, "claim_id") == id and ["", "0"].contains(Decode.text(v, "solution_index")))
 		shown = Str.join_with(inputs.take_first(4).map(Outcome.assignment), ", ")
-		at = if shown.is_empty() { "" } else { " for ${shown}${if inputs.len() > 4 { " and ${(inputs.len() - 4).to_str()} more" } else { "" }}" }
+		at = if shown.is_empty() {
+			""
+		} else {
+			" for ${shown}${
+				if inputs.len() > 4 {
+					" and ${(inputs.len() - 4).to_str()} more"
+				} else {
+					""
+				}
+			}"
+		}
 		match Decode.text(claim, "verdict") {
 			"Refuted" => "`${name}` is false${at}"
 			"Crashes" => "`${name}` crashes or overflows${at}"
 			"Found" => "`${name}` has a solution${at}, but none was expected"
 			_ => {
 				why = Outcome.claim_sentence(claim)
-				if why.is_empty() { "" } else { "`${name}`: ${why}" }
+				if why.is_empty() {
+					""
+				} else {
+					"`${name}`: ${why}"
+				}
 			}
 		}
 	}
@@ -376,10 +473,18 @@ Outcome := [].{
 	assignment : Decode.Row -> Str
 	assignment = |v| {
 		value = if Decode.text(v, "sort") == "flag" {
-			if Decode.text(v, "value_u64") == "1" { "True" } else { "False" }
+			if Decode.text(v, "value_u64") == "1" {
+				"True"
+			} else {
+				"False"
+			}
 		} else {
 			signed = Decode.text(v, "signed_i64")
-			if Decode.text(v, "range_lo").starts_with("-") and !signed.is_empty() { signed } else { Decode.text(v, "value_u64") }
+			if Decode.text(v, "range_lo").starts_with("-") and !signed.is_empty() {
+				signed
+			} else {
+				Decode.text(v, "value_u64")
+			}
 		}
 		"${Decode.text(v, "name")} = ${value}"
 	}
@@ -505,9 +610,21 @@ Outcome := [].{
 			"Refuted" => { text: "False", tone: Bad }
 			"Crashes" => { text: "Crashes or overflows", tone: Bad }
 			"Vacuous" => { text: "No input meets its conditions", tone: Bad }
-			"Found" => if expected == "Unsatisfiable" { { text: "Unexpected solution", tone: Bad } } else { { text: "Solution found", tone: Good } }
-			"None" => if expected == "Satisfiable" { { text: "No solution, but one was expected", tone: Bad } } else { { text: "No solution exists", tone: Good } }
-			"Listed" => if Outcome.list_cut(c) { { text: "List cut at its limit", tone: Caution } } else { { text: "All solutions listed", tone: Good } }
+			"Found" => if expected == "Unsatisfiable" {
+				{ text: "Unexpected solution", tone: Bad }
+			} else {
+				{ text: "Solution found", tone: Good }
+			}
+			"None" => if expected == "Satisfiable" {
+				{ text: "No solution, but one was expected", tone: Bad }
+			} else {
+				{ text: "No solution exists", tone: Good }
+			}
+			"Listed" => if Outcome.list_cut(c) {
+				{ text: "List cut at its limit", tone: Caution }
+			} else {
+				{ text: "All solutions listed", tone: Good }
+			}
 			"GaveUp" => { text: "No answer", tone: Caution }
 			"Incomplete" => { text: "Conditions not fully checked", tone: Caution }
 			"Disabled" => { text: "Not checked", tone: Caution }
@@ -524,9 +641,21 @@ Outcome := [].{
 		} else {
 			"No input in the declared ranges breaks the claim"
 		}
-		"Found" => if Decode.text(c, "expect_mode") == "Unsatisfiable" { Outcome.code("Found") } else { "The solver found the solution below" }
-		"None" => if Decode.text(c, "expect_mode") == "Satisfiable" { Outcome.code("None") } else { "No input in the declared ranges is a solution" }
-		"Listed" => if Outcome.list_cut(c) { "The list stopped at its limit, so there may be more solutions" } else { "The list holds every solution in the declared ranges" }
+		"Found" => if Decode.text(c, "expect_mode") == "Unsatisfiable" {
+			Outcome.code("Found")
+		} else {
+			"The solver found the solution below"
+		}
+		"None" => if Decode.text(c, "expect_mode") == "Satisfiable" {
+			Outcome.code("None")
+		} else {
+			"No input in the declared ranges is a solution"
+		}
+		"Listed" => if Outcome.list_cut(c) {
+			"The list stopped at its limit, so there may be more solutions"
+		} else {
+			"The list holds every solution in the declared ranges"
+		}
 		"" => ""
 		other => Outcome.code(other)
 	}
@@ -568,7 +697,11 @@ Outcome := [].{
 			"Crashed" | "roc_crash" => "Crashed"
 			other => Outcome.finding_kind(other)
 		}
-		if how.is_empty() or rule.is_empty() { how } else { "${how}: `${rule}`" }
+		if how.is_empty() or rule.is_empty() {
+			how
+		} else {
+			"${how}: `${rule}`"
+		}
 	}
 
 	## Which limit ended a search.
@@ -582,7 +715,11 @@ Outcome := [].{
 	}
 
 	region : Str -> Str
-	region = |raw| if raw == "$property" { "Whole check" } else { raw }
+	region = |raw| if raw == "$property" {
+		"Whole check"
+	} else {
+		raw
+	}
 
 	## Which inputs a memory reading describes.
 	scope : Str -> Str
@@ -600,8 +737,16 @@ Outcome := [].{
 		a = Decode.text(r, "arg_a")
 		b = Decode.text(r, "arg_b")
 		expected = Decode.text(r, "expected_count")
-		saw = |key| if Decode.text(r, key).is_empty() { "an unrecorded number of times" } else { Outcome.times(Decode.uint(r, key)) }
-		place = if example.is_empty() { "" } else { "In example `${example}`, " }
+		saw = |key| if Decode.text(r, key).is_empty() {
+			"an unrecorded number of times"
+		} else {
+			Outcome.times(Decode.uint(r, key))
+		}
+		place = if example.is_empty() {
+			""
+		} else {
+			"In example `${example}`, "
+		}
 		rule = match Decode.text(r, "rule_kind") {
 			"before" => "`${a}` must come before `${b}`"
 			"count" => "`${a}` must happen ${Outcome.times(U64.from_str(expected) ?? 0)}"
@@ -646,23 +791,74 @@ Outcome := [].{
 		id = Decode.text(row, "target_id")
 		a = Decode.assurance_for(data, id)
 		status = Decode.text(row, "status")
-		when_ = |yes, text| if yes { [text] } else { [] }
+		when_ = |yes, text| if yes {
+			[text]
+		} else {
+			[]
+		}
 		count = |key| Decode.uint(a, key)
 		own = match Outcome.kind_of(data, row) {
 			"model_explore" => {
 				run = Decode.first(data, "run")
 				reached = Decode.text(run, "max_depth_reached")
 				cap = Outcome.limit(Decode.text(a, "bounded_reason"))
-				at = if reached.is_empty() { "" } else { " ${Fmt.plural(Decode.uint(run, "max_depth_reached"), "step", "steps")} from the start" }
+				at = if reached.is_empty() {
+					""
+				} else {
+					" ${Fmt.plural(Decode.uint(run, "max_depth_reached"), "step", "steps")} from the start"
+				}
 				states = Decode.uint(a, "total_states")
 				proof = Decode.text(a, "model_mode").starts_with("symbolic")
 				missed = Decode.rows(data, "rules").keep_if(|r| ["unchecked"].contains(Decode.text(r, "verdict")) and !(proof and Decode.text(r, "rule_kind").ends_with("sometimes"))).map(|r| "`${Decode.text(r, "name")}`")
 				goals = count("goals_total")
 				[
-					when_(Outcome.extent_of(data, row) == "Bounded", "Anything beyond${if at.is_empty() { " the search limit" } else { at }}. The search reached ${if cap.is_empty() { "a limit" } else { cap }}${if states > 0 { " after ${Fmt.plural(states, "state", "states")}" } else { "" }}."),
-					when_(Outcome.extent_of(data, row) == "Conditional", if Decode.text(a, "dedup_mode") == "Fingerprint128" { "Whether two different states shared a 128-bit fingerprint. If they did, one was skipped." } else { "The assumption the search used to skip states." }),
+					when_(
+						Outcome.extent_of(data, row) == "Bounded",
+						"Anything beyond${
+							if at.is_empty() {
+								" the search limit"
+							} else {
+								at
+							}
+						}. The search reached ${
+							if cap.is_empty() {
+								"a limit"
+							} else {
+								cap
+							}
+						}${
+							if states > 0 {
+								" after ${Fmt.plural(states, "state", "states")}"
+							} else {
+								""
+							}
+						}.",
+					),
+					when_(
+						Outcome.extent_of(data, row) == "Conditional",
+						if Decode.text(a, "dedup_mode") == "Fingerprint128" {
+							"Whether two different states shared a 128-bit fingerprint. If they did, one was skipped."
+						} else {
+							"The assumption the search used to skip states."
+						},
+					),
 					when_(["finding", "error"].contains(status) and Decode.text(run, "extent") != "Exhausted" and !run.is_empty(), "States beyond the failure. The search stopped when it found one."),
-					when_(!missed.is_empty(), "${Str.join_with(missed.take_first(6), ", ")}${if missed.len() > 6 { " and ${(missed.len() - 6).to_str()} more" } else { "" }}: the search stopped before it could check ${if missed.len() == 1 { "this rule" } else { "these rules" }}."),
+					when_(
+						!missed.is_empty(),
+						"${Str.join_with(missed.take_first(6), ", ")}${
+							if missed.len() > 6 {
+								" and ${(missed.len() - 6).to_str()} more"
+							} else {
+								""
+							}
+						}: the search stopped before it could check ${
+							if missed.len() == 1 {
+								"this rule"
+							} else {
+								"these rules"
+							}
+						}.",
+					),
 					when_(Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == "symbolic_goals_unchecked") or (goals > 0 and Decode.text(a, "evidence_summary").contains("goals unchecked")), "The model's goals. A proof checks them only when `check_goals` asks for it."),
 					when_(count("dead_events") > 0, "${Fmt.plural(count("dead_events"), "event was", "events were")} never possible, so what they do was not checked."),
 				].join()
@@ -681,9 +877,25 @@ Outcome := [].{
 				tried = count("fuzz_attempted")
 				goals = Decode.rows(data, "goals").keep_if(|g| Decode.text(g, "reached") == "0").map(|g| "`${Outcome.goal_name(Decode.text(g, "name"))}`")
 				[
-					when_(tried == 0 and !["pending", "running"].contains(status), if ["finding", "error"].contains(status) { "Random inputs. The check stopped before it tried any." } else { "Random inputs. Only the declared examples ran." }),
+					when_(
+						tried == 0 and !["pending", "running"].contains(status),
+						if ["finding", "error"].contains(status) {
+							"Random inputs. The check stopped before it tried any."
+						} else {
+							"Random inputs. Only the declared examples ran."
+						},
+					),
 					when_(tried > 0, "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}."),
-					when_(!goals.is_empty(), "${Str.join_with(goals.take_first(6), ", ")}: no passing input reached ${if goals.len() == 1 { "this goal" } else { "these goals" }}."),
+					when_(
+						!goals.is_empty(),
+						"${Str.join_with(goals.take_first(6), ", ")}: no passing input reached ${
+							if goals.len() == 1 {
+								"this goal"
+							} else {
+								"these goals"
+							}
+						}.",
+					),
 					when_(goals.is_empty() and count("fuzz_goals_total") > count("fuzz_goals_reached"), "${Fmt.plural(count("fuzz_goals_total").max(count("fuzz_goals_reached")) - count("fuzz_goals_reached"), "goal", "goals")} no passing input reached."),
 				].join()
 			}
@@ -700,7 +912,11 @@ Outcome := [].{
 			.keep_if(|n| Decode.text(n, "target_id") == id and Outcome.is_gap(n) and !["empty_mutant_inventory", "probabilistic_state_dedup", "symbolic_goals_unchecked", "model_crash_recovered", "walk_crash_recovered"].contains(Decode.text(n, "code")))
 			.map(|n| Outcome.stop(Decode.text(n, "message")))
 		listed = own.concat(notes.keep_if(|n| !n.is_empty()))
-		if status == "error" and listed.is_empty() { ["Whatever this check had left to do when it stopped."] } else { listed }
+		if status == "error" and listed.is_empty() {
+			["Whatever this check had left to do when it stopped."]
+		} else {
+			listed
+		}
 	}
 }
 
@@ -732,21 +948,29 @@ expect {
 
 ## Every status a host records, for a check whose evidence is not complete.
 ## None of them may look like a pass.
-expect ["pending", "running", "finding", "error", "inconclusive", "passed_bounded", "", "brand_new"].all(|status| {
-	r = Outcome.of({ kind: "fuzz", status, trust: "full", extent: "", reason: "" })
-	r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove") and !r.sentence.is_empty()
-})
+expect ["pending", "running", "finding", "error", "inconclusive", "passed_bounded", "", "brand_new"].all(
+	|status| {
+		r = Outcome.of({ kind: "fuzz", status, trust: "full", extent: "", reason: "" })
+		r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove") and !r.sentence.is_empty()
+	},
+)
 
-expect ["caveat", "degraded", "", "brand_new"].all(|trust| ["solve", "model_explore", "fuzz", "fuzz_mutants", "profile", "bench_workload"].all(|kind| {
-	r = Outcome.of({ kind, status: "verified", trust, extent: "Proved", reason: "" })
-	r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove")
-}))
+expect ["caveat", "degraded", "", "brand_new"].all(
+	|trust| ["solve", "model_explore", "fuzz", "fuzz_mutants", "profile", "bench_workload"].all(
+		|kind| {
+			r = Outcome.of({ kind, status: "verified", trust, extent: "Proved", reason: "" })
+			r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove")
+		},
+	),
+)
 
 ## The host marks these verified with full trust. The extent still limits them.
-expect [("model_explore", "Bounded"), ("model_explore", "Conditional"), ("model_explore", ""), ("model_explore", "Inconclusive"), ("solve", "ListCut"), ("solve", "ProvedUnchecked"), ("solve", ""), ("fuzz", "ExamplesOnly"), ("fuzz", "NoneKept"), ("new_kind", "Exhausted")].all(|(kind, extent)| {
-	r = Outcome.of({ kind, status: "verified", trust: "full", extent, reason: "" })
-	r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove")
-})
+expect [("model_explore", "Bounded"), ("model_explore", "Conditional"), ("model_explore", ""), ("model_explore", "Inconclusive"), ("solve", "ListCut"), ("solve", "ProvedUnchecked"), ("solve", ""), ("fuzz", "ExamplesOnly"), ("fuzz", "NoneKept"), ("new_kind", "Exhausted")].all(
+	|(kind, extent)| {
+		r = Outcome.of({ kind, status: "verified", trust: "full", extent, reason: "" })
+		r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove")
+	},
+)
 
 expect Outcome.of({ kind: "brand_new", status: "verified", trust: "full", extent: "", reason: "" }) == Outcome.unrecorded
 expect Outcome.of({ kind: "solve", status: "verified", trust: "full", extent: "Proved", reason: "" }).badge == "Proved"
