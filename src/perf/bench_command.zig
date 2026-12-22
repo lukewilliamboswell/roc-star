@@ -1895,7 +1895,7 @@ fn analyse(arena: std.mem.Allocator, table: *model.Table, w: *Workload) !void {
     };
     if (w.kind == .workload and w.growth.items.len == 0) {
         var listed: std.ArrayList(u8) = .empty;
-        for (cases, 0..) |c, i| try listed.print(arena, "{s}{d}{s}", .{ if (i == 0) "" else ", ", c.size orelse 0, if (c.failed != null) " (failed)" else "" });
+        for (cases, 0..) |c, i| try listed.print(arena, "{s}{d}{s}", .{ if (i == 0) "" else ", ", c.size orelse 0, if (c.failed == null) "" else if (c.unfinished) " (not judged)" else " (failed)" });
         try w.notes.append(arena, try std.fmt.allocPrint(arena, "growth is not fitted: it needs at least three measured sizes above 1 spanning a factor of four ({s}: {s})", .{ w.axis, listed.items }));
     }
     var floored: std.ArrayList(u8) = .empty;
@@ -4021,17 +4021,23 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         over_count += 1;
         over.print(arena, "{s}{s} ({s} grow {s} against {s}; max_growth {s})", .{ if (over.items.len == 0) "" else "; ", w.name, judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, w.plan.max_growth.?.words(arena) }) catch {};
     }
-    const unfinished = for (failed_cases.items) |fc| {
-        if (!fc.c.unfinished) break false;
-    } else failed_cases.items.len > 0;
-    if (unfinished and over_count == 0) {
+    // Only a case whose own code failed is a failure.
+    var broken: usize = 0;
+    var first_broken: ?usize = null;
+    for (failed_cases.items, 0..) |fc, i| if (!fc.c.unfinished) {
+        broken += 1;
+        if (first_broken == null) first_broken = i;
+    };
+    const unjudged = failed_cases.items.len - broken;
+    if (first_broken) |at| {
+        const first = failed_cases.items[at];
+        doc.p("verdict: FAIL (exit {d}): {d} case{s} failed", .{ ctx.exit_code, broken, if (broken == 1) "" else "s" });
+        if (over_count > 0) {
+            doc.p("; {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ over_count, declared, over.items });
+        } else doc.p(" (first: {s} / {s}: {s})\n", .{ first.w.name, sizeLabel(arena, first.c), first.message });
+    } else if (unjudged > 0 and over_count == 0) {
         const first = failed_cases.items[0];
-        doc.p("verdict: INCONCLUSIVE (exit {d}): {d} case{s} not judged (first: {s} / {s}: {s})\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", first.w.name, sizeLabel(arena, first.c), first.message });
-    } else if (failed_cases.items.len > 0 and over_count > 0) {
-        doc.p("verdict: FAIL (exit {d}): {d} case{s} failed; {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", over_count, declared, over.items });
-    } else if (failed_cases.items.len > 0) {
-        const first_fail = failed_cases.items[0];
-        doc.p("verdict: FAIL (exit {d}): {d} case{s} failed (first: {s} / {s}: {s})\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", first_fail.w.name, sizeLabel(arena, first_fail.c), first_fail.message });
+        doc.p("verdict: INCONCLUSIVE (exit {d}): {d} case{s} not judged (first: {s} / {s}: {s})\n", .{ ctx.exit_code, unjudged, if (unjudged == 1) "" else "s", first.w.name, sizeLabel(arena, first.c), first.message });
     } else if (over_count > 0) {
         doc.p("verdict: FAIL (exit {d}): {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ ctx.exit_code, over_count, declared, over.items });
     }
@@ -4810,7 +4816,7 @@ fn noFit(arena: std.mem.Allocator, xs: []const f64, ys: []const f64, cases: []co
         if (m == 0) return .{ .why = try std.fmt.allocPrint(arena, "a run is shorter than one tick of the {d:.0} ns clock at {d} of its sizes, and too few sizes are left: {s}", .{ clock_tick_ns, free, longer_runs }) };
         return .{ .why = try std.fmt.allocPrint(arena, "a run costs no more than an empty one at {d} of its sizes, and too few sizes are left: {s}", .{ free, longer_runs }) };
     }
-    if (failed > 0) return .{ .why = try std.fmt.allocPrint(arena, "{d} of its cases failed, and too few are left: a fit needs three sizes above 1 spanning a factor of four", .{failed}) };
+    if (failed > 0) return .{ .why = try std.fmt.allocPrint(arena, "{d} of its cases gave no measurements, and too few are left: a fit needs three sizes above 1 spanning a factor of four", .{failed}) };
     return .{ .why = "too few cases along it: a fit needs three sizes above 1 spanning a factor of four", .never = sizes < 3 or most < 4 * least };
 }
 
