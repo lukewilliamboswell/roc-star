@@ -1012,6 +1012,15 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         const at = @intFromBool(all);
         sums[at] += bin.object.get("count").?.integer;
         bins[at] += 1;
+        // These times are whole numbers, so a narrower bin would be empty
+        // only because no time can be in it.
+        var ends: [2]f64 = undefined;
+        for (&ends, [_][]const u8{ "lo", "hi" }) |*end, key| end.* = switch (bin.object.get(key).?) {
+            .integer => |n| @floatFromInt(n),
+            .float => |n| n,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expect(ends[1] - ends[0] >= 0.999);
     }
     try std.testing.expectEqual([_]i64{ 3999, 4000 }, sums);
     try std.testing.expectEqual(@as(usize, 12), bins[0]);
