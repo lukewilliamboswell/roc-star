@@ -292,6 +292,7 @@ jobs:
           blueprint run test-behaviours
           blueprint run test-commands
           blueprint run test-models
+          blueprint run test-leaks
 
   # Rebuilding must give the files the host embeds, so a change under report/app
   # cannot merge without them.
@@ -508,6 +509,8 @@ jobs:
           roc scripts/test_commands.roc
           # Models that test nothing must say so.
           roc scripts/test_models.roc
+          # The host must report what an input leaves allocated.
+          roc scripts/test_leaks.roc
           # What each command promises, on programs with a known answer.
           roc scripts/test_behaviours.roc
           roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc
