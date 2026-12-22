@@ -708,54 +708,6 @@ Model := [].{
 		"${said}${idle}${unseen}"
 	}
 
-	explain_verdict : Report(event) -> Str
-	explain_verdict = |report| {
-		states = report.states.to_str()
-		depth = report.depth.to_str()
-		steps = report.steps.to_str()
-		total = (report.reached.len() + report.unreached.len()).to_str()
-		missed = "${report.unreached.len().to_str()} of ${total}"
-		exhausted = "The search ran out of new states: ${states} visited, the farthest ${depth} events from the start, with ${steps} steps checked."
-		bounded = "The depth limit stopped the search: ${states} states visited, ${steps} steps checked, and the frontier left unexpanded."
-		bounded_states = "The state budget stopped the search: ${states} states visited, ${steps} steps checked, and depth ${depth} incomplete."
-		stopped = "The search stopped there (states visited: ${states}, steps checked: ${steps})."
-		match report.verdict {
-			KeyCollision({ trace }) => "Invalid reduction. Different states share a key after ${trace.len().to_str()} events. Use full-state keys."
-			Holds(Conditional) => "No failure in the reduced search of ${states} states. Validate the reduction against an exact search."
-			Unreached({ extent: Conditional, .. }) => "Goals missed in the reduced search: ${quoted(report.unreached)}. Check reachability with an exact search."
-			Vacuous({ reason: NoStep }) => "Vacuous: no event is enabled in `init`, so no step was taken and nothing was tested. Check `init` and `enabled`."
-			Vacuous({ reason: NeverTriggered(rules) }) => "Vacuous: no reachable state meets the trigger of ${quoted(rules)}, so nothing had to follow. Correct the trigger, or make the machine reach it. ${exhausted}"
-			Holds(Exhausted) => "Holds for every reachable state. ${exhausted} Goals reached: ${total} of ${total}."
-			Holds(Bounded) => match report.bounded_reason {
-				States => "Holds up to ${states} states visited (depth ${depth} incomplete), and nothing is known beyond that. ${bounded_states} Goals reached: ${total} of ${total}."
-				_ => "Holds within ${depth} events of the start, and nothing is known beyond that. ${bounded} Goals reached: ${total} of ${total}."
-			}
-			Unreached({ rule: _, extent: Exhausted }) => "No rule fails in any reachable state, and ${missed} goals can never be reached: ${quoted(report.unreached)}. ${exhausted}"
-			Unreached({ rule: _, extent: Bounded }) => match report.bounded_reason {
-				States => "No rule fails in ${states} states visited (depth ${depth} incomplete), and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded_states}"
-				_ => "No rule fails within ${depth} events of the start, and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded}"
-			}
-			Violated({ rule, trace }) => "Violated: \"${rule}\" fails at the end of a trace of length ${trace.len().to_str()}, and no shorter trace breaks an `always` rule. Rules broken there: ${quoted(report.blamed)}. ${stopped}"
-			Deadlock({ rule, trace }) => "Deadlock: a trace of length ${trace.len().to_str()} leaves the machine at rest where \"${rule}\" forbids it, and no shorter trace breaks any rule. ${stopped}"
-			Stranded({ rule, trace }) => "Stranded: a trace of length ${trace.len().to_str()} leads to a state from which \"${rule}\" can never be met, and no shorter trace leads to such a state. Every state reachable from there was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
-			Unfulfilled({ rule, stem, cycle }) => if cycle.is_empty() {
-				"Unfulfilled: a trace of length ${stem.len().to_str()} halts without fulfilling \"${rule}\". Every state along it was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
-			} else {
-				"Unfulfilled: a fair run follows a stem of length ${stem.len().to_str()} and repeats a cycle of length ${cycle.len().to_str()} without fulfilling \"${rule}\". Every state in the cycle was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
-			}
-			PorUnsound({ kind, trace, first: _, second: _ }) => {
-				reason = match kind {
-					KeyCollision => "cannot be validated with a key that merges distinct states"
-					Reflexive => "marked an enabled event independent of itself"
-					Asymmetric => "gave asymmetric answers for an enabled event pair"
-					DisablesPeer => "marked an enabled pair independent even though one disables the other"
-					NonCommuting => "marked an enabled pair independent even though the resulting states or keys do not commute"
-				}
-				"PorUnsound: the `independent` predicate ${reason} after a trace of length ${trace.len().to_str()}. ${stopped}"
-			}
-		}
-	}
-
 	## What happened along one path.
 	##
 	## `trace` holds the events actually taken, `state` is where the path
@@ -5697,6 +5649,55 @@ every_broken = |rules, subject| {
 		}
 	}
 	$broken
+}
+
+## What the verdict of a report means, without the notes `explain` adds.
+explain_verdict : Model.Report(event) -> Str
+explain_verdict = |report| {
+	states = report.states.to_str()
+	depth = report.depth.to_str()
+	steps = report.steps.to_str()
+	total = (report.reached.len() + report.unreached.len()).to_str()
+	missed = "${report.unreached.len().to_str()} of ${total}"
+	exhausted = "The search ran out of new states: ${states} visited, the farthest ${depth} events from the start, with ${steps} steps checked."
+	bounded = "The depth limit stopped the search: ${states} states visited, ${steps} steps checked, and the frontier left unexpanded."
+	bounded_states = "The state budget stopped the search: ${states} states visited, ${steps} steps checked, and depth ${depth} incomplete."
+	stopped = "The search stopped there (states visited: ${states}, steps checked: ${steps})."
+	match report.verdict {
+		KeyCollision({ trace }) => "Invalid reduction. Different states share a key after ${trace.len().to_str()} events. Use full-state keys."
+		Holds(Conditional) => "No failure in the reduced search of ${states} states. Validate the reduction against an exact search."
+		Unreached({ extent: Conditional, .. }) => "Goals missed in the reduced search: ${quoted(report.unreached)}. Check reachability with an exact search."
+		Vacuous({ reason: NoStep }) => "Vacuous: no event is enabled in `init`, so no step was taken and nothing was tested. Check `init` and `enabled`."
+		Vacuous({ reason: NeverTriggered(rules) }) => "Vacuous: no reachable state meets the trigger of ${quoted(rules)}, so nothing had to follow. Correct the trigger, or make the machine reach it. ${exhausted}"
+		Holds(Exhausted) => "Holds for every reachable state. ${exhausted} Goals reached: ${total} of ${total}."
+		Holds(Bounded) => match report.bounded_reason {
+			States => "Holds up to ${states} states visited (depth ${depth} incomplete), and nothing is known beyond that. ${bounded_states} Goals reached: ${total} of ${total}."
+			_ => "Holds within ${depth} events of the start, and nothing is known beyond that. ${bounded} Goals reached: ${total} of ${total}."
+		}
+		Unreached({ rule: _, extent: Exhausted }) => "No rule fails in any reachable state, and ${missed} goals can never be reached: ${quoted(report.unreached)}. ${exhausted}"
+		Unreached({ rule: _, extent: Bounded }) => match report.bounded_reason {
+			States => "No rule fails in ${states} states visited (depth ${depth} incomplete), and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded_states}"
+			_ => "No rule fails within ${depth} events of the start, and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded}"
+		}
+		Violated({ rule, trace }) => "Violated: \"${rule}\" fails at the end of a trace of length ${trace.len().to_str()}, and no shorter trace breaks an `always` rule. Rules broken there: ${quoted(report.blamed)}. ${stopped}"
+		Deadlock({ rule, trace }) => "Deadlock: a trace of length ${trace.len().to_str()} leaves the machine at rest where \"${rule}\" forbids it, and no shorter trace breaks any rule. ${stopped}"
+		Stranded({ rule, trace }) => "Stranded: a trace of length ${trace.len().to_str()} leads to a state from which \"${rule}\" can never be met, and no shorter trace leads to such a state. Every state reachable from there was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
+		Unfulfilled({ rule, stem, cycle }) => if cycle.is_empty() {
+			"Unfulfilled: a trace of length ${stem.len().to_str()} halts without fulfilling \"${rule}\". Every state along it was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
+		} else {
+			"Unfulfilled: a fair run follows a stem of length ${stem.len().to_str()} and repeats a cycle of length ${cycle.len().to_str()} without fulfilling \"${rule}\". Every state in the cycle was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
+		}
+		PorUnsound({ kind, trace, first: _, second: _ }) => {
+			reason = match kind {
+				KeyCollision => "cannot be validated with a key that merges distinct states"
+				Reflexive => "marked an enabled event independent of itself"
+				Asymmetric => "gave asymmetric answers for an enabled event pair"
+				DisablesPeer => "marked an enabled pair independent even though one disables the other"
+				NonCommuting => "marked an enabled pair independent even though the resulting states or keys do not commute"
+			}
+			"PorUnsound: the `independent` predicate ${reason} after a trace of length ${trace.len().to_str()}. ${stopped}"
+		}
+	}
 }
 
 ## Rule names as they read in a sentence: quoted, with commas between.

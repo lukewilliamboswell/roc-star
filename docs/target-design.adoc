@@ -253,10 +253,11 @@ Two helpers check property and witness strength across edits:
   in both `--agent` output and the SQLite report. Each mutant runs its declared
   examples, the baseline's examples and the saved inputs, and a `--fuzz` build then
   searches for `seconds_per_mutant`. A mutant that none of these ran is
-  `NotTried`: it has neither survived nor been killed, and there is no score. An
-  example that uses up its processor time with the mutant kills it. An input that
-  the search found and that does so leaves the mutant `Inconclusive`, because it
-  has not run without the mutant.
+  `NotTried`: it has neither survived nor been killed, and there is no score. A
+  mutant is killed only by an input that passes without it. When the input fails
+  without the mutant too, the suite reports a finding in the property itself and
+  leaves the mutant `Inconclusive`. A mutant is also `Inconclusive` when it uses
+  up its processor time on an input that did not run without it.
 `Fuzz.saved` (`shown_sha256`):: Accepts an optional `shown_sha256` printed by
   `retain`. `check` compares it against the freshly rendered witness to detect
   silent codec or generator drift.

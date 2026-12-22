@@ -54,7 +54,7 @@ Use the https://lukewilliamboswell.github.io/roc-automation/documentation.html#w
 Install https://nixos.org/download[Nix] and the release of
 https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] named
 in the platform URL at the top of `Blueprint.roc`. For example, run
-`nix profile install github:lukewilliamboswell/roc-blueprint/0.15.0`
+`nix profile install github:lukewilliamboswell/roc-blueprint/0.16.0`
 or verify the prebuilt binary against its published SHA-256. Windows uses
 no Nix: see xref:development.adoc#run-tasks-on-windows[Run tasks on Windows].
 
@@ -95,7 +95,7 @@ and `rm` from the machine. `check-glue` also needs `gh`. Blueprint fetches
 Roc, Zig, `roc-docs`, `roc-policy` and `release-package` by the digests in
 `Blueprint.lock`.
 
-Blueprint 0.15.0 copies a fetched program into a task's `PATH` on Windows
+Blueprint 0.16.0 copies a fetched program into a task's `PATH` on Windows
 without the files beside it, so the fetched `zig` cannot find its standard
 library: `zig version` and `zig fmt` work, and compiling fails with `unable to
 find zig installation directory`. On Windows today:
@@ -409,8 +409,10 @@ arguments. `src/fuzzer_command.cpp` takes the place of those functions on every
 target: it starts the program directly, so any path and target name works, and
 makes a merge fail when its worker stopped before the last input. The upstream
 source stays as published: the build renames its functions with a define.
-`minimize` and `reduce-corpus` do not use these loops; `src/quality_runner.zig`
-repeats the steps itself and checks each result.
+`minimize` and `reduce-corpus` do not use these loops. `src/minimize.zig` lists
+the smaller inputs that `minimize` tries, and `src/quality_runner.zig` checks each
+that fails in a process of its own. It also repeats the merge steps for
+`reduce-corpus`.
 
 Roc's compare and switch instrumentation still supplies value feedback.
 
@@ -625,7 +627,7 @@ stages always run. The `skips` list is the record
 of what is switched off now.
 
 [#behaviour-tests]
-==== Test what a command promises
+=== Test what a command promises
 
 `test-behaviours` checks what a user sees: the verdict, the exit status, the
 output, the files and the recording of a command. `tests/behaviours.json` holds

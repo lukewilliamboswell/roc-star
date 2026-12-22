@@ -32,12 +32,12 @@ main! = |_args| {
 			zig.run!(["build-exe", "-target", target, OsStr.from_str("-femit-bin=${Path.display(binary)}"), Path.to_os_str(object)].concat(inputs.map(|name| OsStr.from_str("${folder}/${name}"))).concat(libraries))?
 			Path.write_utf8!(Path.join(temporary, "input"), "a")?
 			program = Script.command(Path.to_os_str(binary))
-			for (name, leaks) in [("frees", Bool.False), ("keeps", Bool.True), ("swaps", Bool.True)] {
+			for (name, leaks) in [("frees", ""), ("keeps", "allocation(s) with "), ("swaps", " more byte(s) stayed allocated after this input")] {
 				for (arguments, code) in [(["check"], 1), (["replay", "input"], 1), (["raw", "-runs=5"], 77)] {
 					expect_leak!(program, temporary, ["--target=${name}"].concat(arguments), leaks, code)?
 				}
 				# Without the check nothing is wrong with any of them.
-				expect_leak!(program, temporary, ["--target=${name}", "check", "--no-detect-leaks"], Bool.False, 0)?
+				expect_leak!(program, temporary, ["--target=${name}", "check", "--no-detect-leaks"], "", 0)?
 			}
 			Ok({})
 		},
@@ -45,11 +45,12 @@ main! = |_args| {
 	Script.pass!("The host reported what an input left allocated, and nothing else.")
 }
 
+## `leaks` is what the report must say, or empty when nothing leaked.
 expect_leak! = |program, directory, arguments, leaks, code| {
 	output = program.output!(arguments.map(OsStr.from_str), directory)?
 	printed = Str.from_utf8_lossy(output.stdout_bytes.concat(output.stderr_bytes))
-	wanted = if (leaks) code else 0
-	if output.status == Exited(wanted) and printed.contains("[roc-star leak]") == leaks {
+	wanted = if (leaks.is_empty()) 0 else code
+	if output.status == Exited(wanted) and printed.contains("[roc-star leak]") != leaks.is_empty() and printed.contains(leaks) {
 		Ok({})
 	} else {
 		Err(WrongAboutALeak({ arguments, leaks, status: output.status, printed }))

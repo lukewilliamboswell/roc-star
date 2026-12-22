@@ -20,10 +20,19 @@ ApiDocs := [].{
 			for section in sections {
 				body = Str.split_on(section, "</article>").first().map_err(|_| MalformedEntry(module_name, Path.display(path)))?
 				if !body.contains("class=\"entry-doc\"") {
-					return Err(UndocumentedPublicEntry(module_name, Path.display(path)))
+					return Err(UndocumentedPublicEntry(entry_name(section), Path.display(path)))
 				}
 			}
 		}
 		Ok({})
 	}
 }
+
+## The `id` of an entry, such as `Model.explain`.
+entry_name = |section| match Str.split_on(section, "id=\"").get(1) {
+	Ok(rest) => Str.split_on(rest, "\"").first() ?? "an entry without an id"
+	Err(_) => "an entry without an id"
+}
+
+expect entry_name("entry-value\" id=\"Model.explain\">\n<div class=\"x\">") == "Model.explain"
+expect entry_name("entry-value\">") == "an entry without an id"

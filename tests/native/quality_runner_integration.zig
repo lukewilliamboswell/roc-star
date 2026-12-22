@@ -770,18 +770,27 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expectEqualStrings("one", try suite.read("minimum.bin"));
     try std.testing.expectEqualStrings("one", try suite.read("run/example-0.bin"));
     const minimize_steps = try engineSteps(allocator, try suite.read("minimize-report/run.log"));
-    // The input on its own, then one search.
+    // The input on its own, then one search, which ends by itself.
     try std.testing.expectEqual(@as(usize, 2), minimize_steps.len);
     for (minimize_steps) |arguments| try expectArgument(arguments, "-timeout=10");
-    try expectArgument(minimize_steps[1], "-max_total_time=1");
-    try suite.command(&.{ "minimize", "run/example-0.bin", "minimum-runs.bin", "--runs=3", "--report-dir=minimize-runs-report" }, "minimize-smaller", 0);
-    try std.testing.expectEqualStrings("o", try suite.read("minimum-runs.bin"));
-    // three bytes, search, two bytes, search, one byte, search
-    const runs_steps = try engineSteps(allocator, try suite.read("minimize-runs-report/run.log"));
-    try std.testing.expectEqual(@as(usize, 6), runs_steps.len);
-    for ([_]usize{ 1, 3, 5 }) |step| {
-        try expectArgument(runs_steps[step], "-max_total_time=60");
-        try expectArgument(runs_steps[step], "-runs=3");
+    try expectContains(try suite.read("minimize-report/run.log"), "no smaller input in a complete pass");
+    const smaller = try suite.console("minimize-smaller", &.{ "minimize", "run/example-0.bin", "minimum-smaller.bin" }, "minimize-smaller", 0);
+    try expectContains(smaller, "no smaller input: there is none to try");
+    try std.testing.expectEqual(@as(usize, 1), (try suite.read("minimum-smaller.bin")).len);
+    // Each other end is told apart, and is no complete pass.
+    for ([_]struct { []const u8, []const u8, []const u8, u8 }{
+        // Mode, limit, words, exit status.
+        .{ "", "--runs=3", "stopped after 3 inputs (--runs)", 0 },
+        .{ "minimize-slow", "--time=1", "stopped at the time limit; a longer --time may find a smaller one", 0 },
+        .{ "minimize-stopped", "--time=60", "got no verdict, so a smaller one may fail: something outside stopped", 0 },
+        .{ "minimize-interrupted", "--time=60", "interrupted; a complete search may find a smaller one", 130 },
+    }) |case| {
+        const said = try suite.console(try std.fmt.allocPrint(allocator, "minimize-end-{s}", .{case[0]}), &.{ "minimize", "run/example-0.bin", "minimum-end.bin", case[1] }, case[0], case[3]);
+        try expectContains(said, case[2]);
+        try std.testing.expect(std.mem.indexOf(u8, said, "complete pass") == null);
+        // What was found before is kept.
+        const kept = try suite.read("minimum-end.bin");
+        try std.testing.expectEqual(@as(usize, if (case[0].len == 0) 3 else 2), kept.len);
     }
     const passes = try suite.console("minimize-passes", &.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1" }, "minimize-passes", 1);
     try expectContains(passes, "the input did not fail when it was run again");
@@ -791,12 +800,12 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(broken, "EngineDidNotRunTheInput");
     // An input that fails only within a search is not a smaller failure.
     try suite.command(&.{ "minimize", "run/example-0.bin", "minimum-stable.bin", "--time=1" }, "minimize-unstable", 0);
-    try std.testing.expectEqualStrings("on", try suite.read("minimum-stable.bin"));
+    try std.testing.expectEqual(@as(usize, 2), (try suite.read("minimum-stable.bin")).len);
     // Arguments reach every step whole, whatever is in the paths.
     try std.Io.Dir.cwd().createDirPath(init.io, try suite.path("a folder & more"));
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try suite.path("a folder & more/an input"), .data = "one" });
     try suite.command(&.{ "minimize", "a folder & more/an input", "a folder & more/an output", "--time=5" }, "minimize-smaller", 0);
-    try std.testing.expectEqualStrings("o", try suite.read("a folder & more/an output"));
+    try std.testing.expectEqual(@as(usize, 1), (try suite.read("a folder & more/an output")).len);
     try suite.command(&.{ "minimize", "run/example-0.bin", "run/../run/example-0.bin", "--time=1" }, "", 2);
     try suite.command(&.{ "minimize", "run/example-0.bin", "run/missing-parent/../example-0.bin", "--time=1" }, "", 2);
     const original_path = try allocator.dupeSentinel(u8, try suite.path("run/example-0.bin"), 0);

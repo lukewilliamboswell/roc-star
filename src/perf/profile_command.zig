@@ -578,6 +578,8 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
             .edges = if (instrumented) edges else null,
         };
     }
+    var accepted: usize = 0;
+    for (rows) |row| accepted += @intFromBool(row.accepted);
     if (!counters.available) for (rows) |*row| {
         row.instructions = null;
         row.cycles = null;
@@ -819,7 +821,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     }) catch |err| fail("cannot build profile: {s}", .{@errorName(err)});
     cpu_weights.deinit(gpa);
     stack_sizes.deinit(gpa);
-    last_summary = .{ .inputs = workload.len, .metrics_ns = metrics_ns, .cpu_runs = cpu_runs, .samples = stats.samples, .outside = stats.outside, .allocs = totals.allocs, .bytes = totals.bytes, .peak = alloc_profile.peakBytes(), .matches = matches };
+    last_summary = .{ .inputs = workload.len, .accepted = accepted, .metrics_ns = metrics_ns, .cpu_runs = cpu_runs, .samples = stats.samples, .outside = stats.outside, .allocs = totals.allocs, .bytes = totals.bytes, .peak = alloc_profile.peakBytes(), .matches = matches };
     return .{ .json = json, .rows = rows };
 }
 
@@ -945,8 +947,33 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
     return .{ .rooted = rooted, .lr_used = lr_used, .slot_used = slot_used, .in_trace_hooks = in_trace_hooks, .depth_total = depth_total, .in_boundary = in_boundary, .unwind_stats = cpu_unwind_stats, .stack_sizes = stack_sizes };
 }
 
-const Summary = struct { inputs: usize = 0, metrics_ns: u64 = 0, cpu_runs: u64 = 0, samples: u64 = 0, outside: u64 = 0, allocs: u64 = 0, bytes: u64 = 0, peak: u64 = 0, matches: bool = true };
+const Summary = struct { inputs: usize = 0, accepted: usize = 0, metrics_ns: u64 = 0, cpu_runs: u64 = 0, samples: u64 = 0, outside: u64 = 0, allocs: u64 = 0, bytes: u64 = 0, peak: u64 = 0, matches: bool = true };
 var last_summary: Summary = .{};
+
+/// Why the profile of a target has nothing to measure.
+pub const no_input = "it has no example or saved input to profile; add an example to `examples`, or search for inputs with `run` in a `--fuzz` build";
+
+/// End a profile that has no input. A target that nobody recorded an input for
+/// has nothing to check. Paths that were given and hold none are another
+/// matter: a campaign searched there and kept nothing, or a name is wrong.
+fn endWithoutInput(arena: std.mem.Allocator, options: *const Options) noreturn {
+    const given = options.paths.items.len != 0;
+    if (suite_wire.active()) {
+        if (given) writeFd(2, verdicts.worker_mark ++ "Not profiled: the campaign before it kept no input\n");
+        suite_wire.emit(.profile_report, .{ .notes = &[_][]const u8{"No saved inputs or declared examples are available for profiling."} });
+        suite_wire.emit(.verdict, @as(u8, if (given) 1 else 6));
+        std.c._exit(if (given) 1 else verdicts.nothing_exit);
+    }
+    if (given) fail("no inputs: the target declares no examples, and the given paths have no files", .{});
+    const nothing = [_]verdicts.Nothing{.{ .target = host.target_name, .reason = no_input }};
+    const text = verdicts.formatNothing(arena, &nothing) catch fail("out of memory", .{});
+    if (agent.enabled) {
+        var doc = agent.Doc.init(arena);
+        doc.p("# roc-star profile: {s}\nverdict: nothing_to_check (exit {d}): {s}", .{ host.target_name, verdicts.nothing_exit, text });
+        doc.emit();
+    } else verdicts.say(text);
+    std.c._exit(verdicts.nothing_exit);
+}
 
 /// Read the workload: the target's examples, then each path (a directory's
 /// files sorted by name), else `.roc-star/corpus` when it exists.
@@ -965,15 +992,7 @@ fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]co
         for (options.paths.items) |path| addPath(arena, &items, path) catch |err| fail("cannot read {s}: {s}", .{ path, @errorName(err) });
         source.* = std.mem.join(arena, " ", options.paths.items) catch "paths";
     }
-    if (items.items.len == 0) {
-        const message = "No saved inputs or declared examples are available for profiling.";
-        if (suite_wire.active()) {
-            suite_wire.emit(.profile_report, .{ .notes = &[_][]const u8{message} });
-            suite_wire.emit(.verdict, @as(u8, 1));
-            std.c._exit(1);
-        }
-        fail("no inputs: the target declares no examples and no corpus was given", .{});
-    }
+    if (items.items.len == 0) endWithoutInput(arena, options);
     return items.items;
 }
 
@@ -1056,6 +1075,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     if (suite_wire.active()) {
         for (workload) |item| suite_wire.emitWitness(item.bytes, show(arena, item.bytes));
         suite_wire.emitRaw(.profile_report, json);
+        if (last_summary.accepted == 0) {
+            // The costs of refusing an input say nothing about the target.
+            writeFd(2, verdicts.worker_mark ++ "The target rejected every input that was profiled\n");
+            suite_wire.emit(.verdict, @as(u8, 1));
+            std.c._exit(1);
+        }
         std.c._exit(0);
     }
 

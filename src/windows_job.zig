@@ -136,10 +136,12 @@ pub fn poll(self: *Job, gpa: Allocator) void {
     const child = if (self.child) |*c| c else return;
     self.read(gpa) catch return self.kill(gpa);
     const handle = child.id.?;
-    self.timed_out = native.nowNs() >= self.deadline_ns;
+    const waited = native.WaitForSingleObject(handle, 0);
     self.over_limit = self.memory_limit != 0 and star_rss(handle) > self.memory_limit;
+    // A process that has ended is not late for being noticed late.
+    self.timed_out = waited != 0 and native.nowNs() >= self.deadline_ns;
     if (self.timed_out or self.over_limit or self.cancelled) return self.kill(gpa);
-    switch (native.WaitForSingleObject(handle, 0)) {
+    switch (waited) {
         0 => {
             self.read(gpa) catch return self.kill(gpa);
             var raw_code: u32 = 1;

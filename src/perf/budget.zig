@@ -102,11 +102,11 @@ pub fn value(b: Budget, costs: metrics.Costs, length: usize) f64 {
 
 pub const Violation = struct { budget: Budget, measured: f64, length: usize, runs: u32 };
 
-/// Extra headroom a noisy metric must exceed its budget by. libFuzzer's crash
-/// minimizer drives an input to the edge of its budget; inside its search
-/// steps a candidate must clear the budget by this fraction, so the fresh
+/// Extra headroom a noisy metric must exceed its budget by. The search
+/// of `minimize` drives an input to the edge of its budget; inside it
+/// a candidate must clear the budget by this fraction, so the fresh
 /// process that verifies the result (judged without it) agrees. Set from
-/// `-minimize_crash_internal_step=1`; see search.zig `configure`.
+/// the argument of a search; see search.zig `configure`.
 pub var noisy_margin: f64 = 0;
 
 pub fn check(costs: metrics.Costs, length: usize) ?Violation {
