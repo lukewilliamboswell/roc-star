@@ -245,7 +245,7 @@ FuzzView := [].{
 										"bench-segment",
 										[
 											Html.button(
-												"Smallest input",
+												"Smaller input",
 												[
 													Engine.attr_s(
 														"aria-pressed",

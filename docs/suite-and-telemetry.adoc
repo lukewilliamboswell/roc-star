@@ -479,7 +479,9 @@ your program: `interrupted` (Ctrl-C), `deadline` (`--timeout`), `signal` (anothe
 program killed the worker) or `host` (roc-star could not run or record it).
 
 `targets.status` is `nothing_to_check` for a target without a recorded input,
-such as a property without examples in a build without `--fuzz`. The suite lists
+such as a property without examples in a build without `--fuzz`, or a profile
+that has no input to measure. A profile whose inputs were all rejected, or whose
+campaign kept none, is `inconclusive`. The suite lists
 it as not run, with the reason, and never among the passed.
 
 While a suite runs, `run_meta.status` is `running`. If the suite was killed, it

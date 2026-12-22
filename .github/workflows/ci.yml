@@ -29,6 +29,7 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev
@@ -51,6 +52,7 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev
@@ -77,6 +79,7 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: formal
@@ -134,6 +137,7 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev
@@ -193,6 +197,7 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev
@@ -249,6 +254,8 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
+          sha256-aarch64-darwin: e32a3639434ef05faf5963f7b9d28ce42d9687af93c58cf11fc99b6dc60ce758 # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev
@@ -310,6 +317,7 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev
@@ -345,6 +353,8 @@ jobs:
         if: runner.os != 'Windows'
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
+          sha256-aarch64-darwin: e32a3639434ef05faf5963f7b9d28ce42d9687af93c58cf11fc99b6dc60ce758 # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev

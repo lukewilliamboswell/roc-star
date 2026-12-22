@@ -13,7 +13,7 @@
 //! * `TARGET cost PATH...`: measure saved inputs in-process.
 //!
 //! Options reach every process of a campaign (supervisor, exploration worker,
-//! single-input workers, libFuzzer's minimizer re-executions) through the
+//! single-input workers, the searches of `minimize`) through the
 //! `ROC_STAR_PERF` environment variable; see `configure`.
 
 const std = @import("std");
@@ -370,8 +370,8 @@ pub fn hadKeepCost() bool {
     return had_keep_cost;
 }
 
-/// The engine's argument for one attempt to make a failing input smaller.
-const minimize_step = "-minimize_crash_internal_step=1";
+/// The argument of a worker that looks for a smaller failing input.
+const minimize_step = @import("../minimize.zig").argument;
 
 /// Remove performance options from argv and remember them for every child
 /// process. A process started without them inherits the parent's through
@@ -387,12 +387,12 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
         // `raw` passes native flags through untouched.
         if (i == 1 and std.mem.eql(u8, arg, "raw")) {
             for (i..count) |rest| {
-                if (std.mem.eql(u8, std.mem.span(argv.*[rest]), minimize_step)) budget.noisy_margin = 0.01;
+                if (std.mem.startsWith(u8, std.mem.span(argv.*[rest]), minimize_step)) budget.noisy_margin = 0.01;
             }
             output = count;
             break;
         }
-        if (std.mem.eql(u8, arg, minimize_step)) budget.noisy_margin = 0.01;
+        if (std.mem.startsWith(u8, arg, minimize_step)) budget.noisy_margin = 0.01;
         if (parseOption(arg)) {
             found = true;
             forward(arg);
@@ -494,7 +494,7 @@ pub fn enforce(input: []const u8, costs: Costs) void {
 
 /// `minimize INPUT OUTPUT --keep-cost=METRIC[:PERCENT]`: turn "still at
 /// least PERCENT of the original cost" into a budget the minimizer's
-/// re-executions fail on, so libFuzzer's crash minimizer shrinks the input
+/// re-executions fail on, so the search for a smaller input goes on
 /// while keeping it expensive. Runs in the supervisor before dispatch.
 pub fn isBudgetFlagFor(arg: []const u8, metric: Metric, per_byte: bool) bool {
     if (!std.mem.startsWith(u8, arg, "--max-")) return false;
@@ -600,7 +600,7 @@ test "an attempt to make an input smaller is judged with the margin after `raw` 
     defer budget.noisy_margin = 0;
     for ([_]bool{ false, true }) |native_mode| {
         budget.noisy_margin = 0;
-        var args = [_][*:0]u8{ @constCast("target"), @constCast("raw"), @constCast("-timeout=1"), @constCast(minimize_step) };
+        var args = [_][*:0]u8{ @constCast("target"), @constCast("raw"), @constCast("-timeout=1"), @constCast(minimize_step ++ "file") };
         if (!native_mode) args[1] = @constCast("-runs=1");
         var argc: c_int = args.len;
         var argv: [*][*:0]u8 = &args;

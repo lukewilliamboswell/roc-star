@@ -362,12 +362,13 @@ pub const Job = if (native.windows) @import("../windows_job.zig") else struct {
         if (self.pid == 0 or self.status != null) return;
         drain(gpa, &self.out_fd, &self.out, self.out_cap);
         drain(gpa, &self.progress_fd, &self.progress, 1 << 16);
-        if (nowNs() > self.deadline_ns and !self.timed_out) {
+        var status: c_int = 0;
+        const r = std.c.waitpid(self.pid, &status, std.c.W.NOHANG);
+        // A process that has ended is not late for being noticed late.
+        if (r == 0 and nowNs() > self.deadline_ns and !self.timed_out) {
             self.timed_out = true;
             _ = std.c.kill(-self.pid, .KILL);
         }
-        var status: c_int = 0;
-        const r = std.c.waitpid(self.pid, &status, std.c.W.NOHANG);
         if (r == self.pid) {
             // Its group (a bench child's own per-case children) goes too.
             _ = std.c.kill(-self.pid, .KILL);
