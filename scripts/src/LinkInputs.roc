@@ -61,7 +61,7 @@ LinkInputs := [].{
 		"scripts/native-deps.json",
 		"src/macos_compat/sys/syscall.h",
 		"src/macos_fuzzer_ext_functions.cpp",
-		"src/windows_fuzzer_command.cpp",
+		"src/fuzzer_command.cpp",
 	]
 	fingerprint! = |root| {
 		var $entries = []
@@ -86,7 +86,7 @@ LinkInputs := [].{
 		"scripts/src/Project.roc",
 		"src/macos_compat/**",
 		"src/macos_fuzzer_ext_functions.cpp",
-		"src/windows_fuzzer_command.cpp",
+		"src/fuzzer_command.cpp",
 	]
 
 	## Whether anything in the recipe differs between `base` and the checkout.

@@ -170,7 +170,7 @@ try {
         $idx = 0
         foreach ($src in $sources) {
             $obj = Join-Path $fuzzerObjDir "fuzzer-$idx.o"
-            # src/windows_fuzzer_command.cpp takes the place of these functions.
+            # src/fuzzer_command.cpp takes the place of these functions.
             $renamed = @(if ($src.Name -eq 'FuzzerUtilWindows.cpp') { '-DExecuteCommand=ExecuteCommandInShell' })
             # Clear the random Zig temporary path in CodeView even with -g0.
             & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -std=c++17 -O2 -g0 '-object-file-name=' @renamed `
@@ -179,11 +179,11 @@ try {
             $fuzzerObjs += $obj
             $idx++
         }
-        $adapterObj = Join-Path $fuzzerObjDir 'windows_fuzzer_command.o'
+        $adapterObj = Join-Path $fuzzerObjDir 'fuzzer_command.o'
         & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -std=c++17 -O2 -g0 '-object-file-name=' `
             -fno-omit-frame-pointer -w -I (Join-Path $work $sourceRel) `
-            -c "$root\src\windows_fuzzer_command.cpp" -o $adapterObj
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot compile src/windows_fuzzer_command.cpp.' }
+            -c "$root\src\fuzzer_command.cpp" -o $adapterObj
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot compile src/fuzzer_command.cpp.' }
         $fuzzerObjs += $adapterObj
         $libfuzzerOut = Join-Path $target 'libfuzzer.lib'
         if (Test-Path $libfuzzerOut) { Remove-Item -Force $libfuzzerOut }
