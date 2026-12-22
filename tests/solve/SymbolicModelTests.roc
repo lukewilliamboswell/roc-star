@@ -1524,7 +1524,7 @@ expect bounded_run({ ..stopping([dead_clear]), rules: [Model.always("at most one
 
 ## A proof about a machine that cannot leave `init` tests nothing, so both
 ## induction engines say `Vacuous`. When some action can happen there, they name
-## the ones that they do not know to happen in any run.
+## the ones that no short run was found to take.
 expect {
 	up = Model.symbolic_action(Reset, |s| s.eq(0), |_| Solve.Uint.from_u8(1))
 	# Two is allowed by the rule below, and no run reaches it.
@@ -1534,32 +1534,78 @@ expect {
 		guard: |s, _| s.gte(least),
 		step: |s, _| s,
 	})
+	on = |from, to| Model.symbolic_action(Reset, |s| s.eq(from), |_| Solve.Uint.from_u8(to))
+	# Each state wants its own number, and a run is only ever in the first.
+	picky = Model.symbolic_action_with({
+		event: Solve.map(Solve.u8, |d| Inc(d)),
+		guard: |s, ev| match ev {
+			Inc(d) => Solve.any([s.eq(1).both(d.eq(7)), s.eq(2).both(d.eq(9))])
+			Reset => Solve.truth(Bool.False)
+		},
+		step: |s, _| s,
+	})
 	proofs = |actions, dead_guards| {
 		machine = tiny_machine(actions, [Model.always("at most two", |s| s.lte(2))])
 		one = match if (dead_guards == Named) Model.prove_inductive(machine, {}) else Model.prove_inductive(machine, { vacuity: Ignore }) {
 			Ok(Vacuous({ reason: NoStep, .. })) => "vacuous"
 			Ok(VacuousAction({ action_index, .. })) => "dead ${action_index.to_str()}"
-			Ok(Proved({ reach_unchecked, .. })) => Str.inspect(reach_unchecked)
+			Ok(Proved({ not_reached, looked_within, .. })) => if (not_reached.is_empty()) "all reached" else "${Str.inspect(not_reached)} ${Str.inspect(looked_within)}"
 			_ => "other"
 		}
 		many = match if (dead_guards == Named) Model.prove_k_inductive(machine, { max_k: 2 }) else Model.prove_k_inductive(machine, { max_k: 2, vacuity: Ignore }) {
 			Ok(Vacuous({ reason: NoStep, .. })) => "vacuous"
 			Ok(VacuousAction({ action_index, .. })) => "dead ${action_index.to_str()}"
-			Ok(Proved({ reach_unchecked, .. })) => Str.inspect(reach_unchecked)
+			Ok(Proved({ not_reached, looked_within, .. })) => if (not_reached.is_empty()) "all reached" else "${Str.inspect(not_reached)} ${Str.inspect(looked_within)}"
 			_ => "other"
 		}
 		(one, many)
 	}
 	both = |said| (said, said)
 
-	proofs([up], Named) == both("[]")
-		and proofs([up, apart], Named) == both("[1]")
-		and proofs([up, parameterized(0)], Named) == both("[]")
-		and proofs([up, parameterized(1)], Named) == both("[1]")
+	proofs([up], Named) == both("all reached")
+		and proofs([up, apart], Named) == both("[1] AllSteps")
+		and proofs([on(0, 1), on(1, 2), apart], Named) == both("all reached")
+		and proofs([up, picky, apart], Named) == both("[2] Steps(4)")
+		and proofs([up, parameterized(0)], Named) == both("all reached")
+		and proofs([up, parameterized(1)], Named) == both("all reached")
+		and proofs([up, on(1, 2), apart], Named) == both("all reached")
+		and proofs([up, picky], Named) == both("all reached")
 		and proofs([], Named) == both("vacuous")
 		and proofs([apart], Named) == both("vacuous")
 		and proofs([apart, parameterized(1)], Named) == both("vacuous")
 		and proofs([up, parameterized(3)], Named) == both("dead 1")
-		and proofs([up, parameterized(3)], Skipped) == both("[1]")
+		and proofs([up, parameterized(1)], Skipped) == both("all reached")
+		and proofs([up, parameterized(3)], Skipped) == both("[1] Steps(4)")
 		and proofs([parameterized(3)], Skipped) == both("vacuous")
+}
+
+## A count that runs for longer than the search follows says how far it looked,
+## and a goal's witness counts as a run that takes the action.
+expect {
+	tick = Model.symbolic_action(Reset, |s| s.lt(100), |s| s + 1)
+	capped = Model.always("at most a hundred", |s| s.lte(100))
+	late = tiny_machine([tick, Model.symbolic_action(Reset, |s| s.eq(70), |s| s)], [capped])
+	at_six = Model.symbolic_action_with({
+		event: Solve.map(Solve.u8, |d| Inc(d)),
+		guard: |s, _| s.eq(6),
+		step: |s, _| s,
+	})
+	near = tiny_machine(
+		[tick, at_six],
+		[
+			capped,
+			Model.step_sometimes(
+				"counts from six",
+				|{ before: _, event, after: _ }| match event {
+					Inc(_) => Solve.truth(Bool.True)
+					Reset => Solve.truth(Bool.False)
+				},
+			),
+		],
+	)
+	said = |found| match found {
+		Ok(Proved({ not_reached, looked_within, .. })) => if (not_reached.is_empty()) "all reached" else "${Str.inspect(not_reached)} ${Str.inspect(looked_within)}"
+		_ => "other"
+	}
+	said(Model.prove_inductive(late, {})) == "[1] Steps(64)" and said(Model.prove_inductive(near, { vacuity: Ignore, check_goals: CheckWithin(7) })) == "all reached" and said(Model.prove_inductive(near, { vacuity: Ignore })) == "[1] Steps(4)"
 }
