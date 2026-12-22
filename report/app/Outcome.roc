@@ -334,7 +334,10 @@ Outcome := [].{
 			extent,
 			# These two extents have a sentence that already names the limit.
 			reason: if reason.is_empty() and passed and ["caveat", "degraded"].contains(trust) and !["ExamplesOnly", "NoneKept"].contains(extent) {
-				Outcome.leading_limit(data, row)
+				# One build limits every profile of a run in the same way, so say
+				# first what this one measured.
+				measured = if (kind == "profile") Outcome.how_much(data, kind) else ""
+				Str.join_with([measured, Outcome.leading_limit(data, row)].drop_if(Str.is_empty), ". ")
 			} else if reason.is_empty() and status == "error" {
 				Outcome.stop_cause(Decode.text(row, "stopped_by"))
 			} else if reason.is_empty() and passed and trust == "full" {
@@ -1692,6 +1695,7 @@ expect {
 	instrumented = "Fuzzing instrumentation was on, so times and CPU figures are higher than normal."
 	failed = [("target_id", "24"), ("kind", "bench_workload"), ("status", "finding"), ("trust_level", "caveat"), ("failure_reason", "too slow")]
 	Outcome.target(data, row).sentence == instrumented
+		and Outcome.target(data.append(("inputs", [[("probe_seq", "0")], [("probe_seq", "0")]])), [("target_id", "24"), ("kind", "profile"), ("status", "verified"), ("trust_level", "caveat")]).sentence == "It measured 2 saved inputs. ${instrumented}"
 		and Outcome.limits(data, row).map(|l| l.text) == [instrumented, "Only 58% of the CPU samples have a stack.", "Hardware counters were unavailable."]
 		and Outcome.limit_beside_failure(data, failed) == instrumented
 		and Outcome.limit_beside_failure(data, row).is_empty()
