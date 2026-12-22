@@ -33,8 +33,8 @@ The most useful campaign limits are:
 |`--time=N` |Stop after `N` seconds; `0` is unbounded. |Defaults to `60`.
 |`--runs=N` |Stop after `N` attempted inputs. |Useful for repeatable CI checks.
 |`--max-input-size=N` |Limit corpus input bytes, including framing, for entropy and encoded values. |Start small and raise only when needed.
-|`--timeout=N` |Treat one input taking longer than `N` seconds as a failure. |A few seconds for a normally fast target.
-|`--memory-limit=N` |Stop when the process exceeds this many MiB. |Set from the expected working set.
+|`--timeout=N` |Treat one input that uses more than `N` seconds of processor time as a failure. |A few seconds for a normally fast target.
+|`--memory-limit=N` |Fail an input that takes the process over this many MiB. |Set from the expected working set.
 |`--dictionary=FILE` |Add important byte tokens to mutations. |Useful for text or binary formats.
 |`--seed=N` |Select the engine's random seed. |Useful for repeating a campaign with the same runner build and configuration.
 |`--print-final-stats` |Print final execution and resource counters. |Useful in CI and smoke tests.
@@ -138,7 +138,7 @@ roc-star treats all of the following as failures or non-passing outcomes:
 
 * explicit Roc `crash` and failed `expect` calls inside the property or code
   under test;
-* per-input timeouts (`--timeout`) and process memory-limit or out-of-memory
+* an input that uses more processor time than `--timeout` allows, and process memory-limit or out-of-memory
   failures (`--memory-limit`);
 * memory leaks caught by the invocation leak check (unless `--no-detect-leaks`
   is set);
@@ -152,9 +152,30 @@ roc-star treats all of the following as failures or non-passing outcomes:
 * growth-ceiling failures (`--max-growth` during exploration, or `max_growth`
   on a `Bench` workload); and
 * `inconclusive` runs: exploration with zero accepted inputs, exploration
-  without coverage feedback (a build without `--fuzz`), or a campaign that fails
+  without coverage feedback (a build without `--fuzz`), a `--max-growth` limit
+  that the search found too few sizes of input to judge, or a campaign that fails
   to reach every declared xref:observations.adoc#grade-goals[goal] (unless
   `--allow-unreached-goals` is passed).
+
+A run that is cut short is `inconclusive` too, and never a finding: a campaign
+whose time ends while it still reads the saved corpus, or one that another
+program or the system stops. Linux kills a process that uses up the machine's
+memory in this way. The report keeps the input that was running as a lead;
+`replay` it to see whether it fails on its own. A failure of
+roc-star itself, such as a full disk, has the outcome `infrastructure_error` and
+exit status `2`.
+
+`--timeout` limits the processor time that one input uses, not the time that
+passes. A busy machine therefore cannot make an input fail, and an endless loop
+fails on any machine. An input that waits instead of working, such as one in a
+deadlock, uses no processor time. roc-star gives it up after ten times the
+limit, and at least ten seconds. The outcome is then `inconclusive`, because a
+machine that gives the input no time looks the same. The message says how much
+time passed and how much the input used.
+
+libFuzzer blames the input that runs when it sees that a campaign has passed its
+memory limit. roc-star runs that input once more, on its own: the outcome is a
+finding if the input passes the limit again, and `inconclusive` if not.
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,
@@ -233,12 +254,16 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET raw [LIBFUZZER_ARG...]` |Pass flags directly to the embedded libFuzzer engine; see xref:internals.adoc#use-the-libfuzzer-interface[Use the libFuzzer interface].
 |===
 
+A word that is not a command is refused with exit status `2`. So are the
+commands for one property, such as `check` and `run`, in a suite that has no
+fuzz property: use `suite` there.
+
 [#read-the-verdict]
 === Verdict lines
 
 `check`, `run`, `replay` and `validate` print one line on standard output,
-`NAME: VERDICT`. The verdict is `passed`, `failed`, `inconclusive`, `error` or
-`skipped`; `validate` prints one line for each recording. Any verdict but
+`NAME: VERDICT`. The verdict is `passed`, `failed`, `inconclusive` or
+`error`; `validate` prints one line for each recording. Any verdict but
 `passed` is followed by the reason and, when the input is known, by the input as
 the target's `show` prints it:
 
@@ -248,6 +273,22 @@ stack-push-pop: failed
   pop did not undo push
   input: { initial: [], pushed: 7 }
 ----
+
+A target without a recorded input has nothing to check, so it gets no verdict.
+Such a target declares no example and has no baseline, or is a `Bench` workload,
+which has no property. When this holds for every selected target, `check` says so,
+and what would give each something to check:
+
+[source,text]
+----
+NIL targets to check
+  stack: it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`
+----
+
+The exit status is `0`, because nothing failed, but it is not a pass. In
+`report.json` the `outcome` is `nothing_to_check`, so a script can tell the two
+apart. When a suite has one property and some workloads, the property decides the
+verdict, and one more line names the others: `NIL to check: sort, parse`.
 
 These lines hold no paths, times or numbers of attempts, so a script or a test can compare
 them exactly. Everything else goes to standard error, including the saved input
@@ -286,11 +327,11 @@ file in `.roc-star/minimized/` unless you name an `OUTPUT`, and `retain` writes 
 |Option |Meaning
 |`--time=N` |Campaign budget in seconds; default `60` (`0` is unbounded for `run` and `explore`).
 |`--runs=N` |Stop exploration after `N` attempted executions (also sets repeat count for `cost`).
-|`--timeout=N` |Per-invocation deadline in seconds; default `10` (for `suite`, sets the per-target deadline).
+|`--timeout=N` |Processor time that one input may use, in seconds; default `10`. For `suite`, the time on the clock that each target may take.
 |`--max-input-size=N` |Bound corpus input bytes, from 1 byte through 2 MiB.
-|`--memory-limit=N` |Process RSS limit in MiB.
-|`--dictionary=FILE` |Mutation token dictionary file.
-|`--seed=N` |Exploration random seed; keep witness bytes for reproduction.
+|`--memory-limit=N` |The most memory the process may use, in MiB; `0` is no limit. A campaign has a limit of `2048` without it. `check`, `accept`, `replay` and `measure` take it too, for each input.
+|`--dictionary=FILE` |Mutation token dictionary file, for `run` and `explore`.
+|`--seed=N` |Exploration random seed, for `run` and `explore`; keep witness bytes for reproduction.
 |`--report-dir=DIR` |Absent or empty directory for the complete quality report. `validate` refuses a directory that holds anything; without the option it makes a new directory under `.roc-star/reports/` and prints its path.
 |`--baseline=PATH` |Override `<declared-target-name>_baseline.json` in the working directory.
 |`--profile=NAME` |Select the named baseline profile (default: `default`).
@@ -299,7 +340,7 @@ file in `.roc-star/minimized/` unless you name an `OUTPUT`, and `retain` writes 
 |`--format=MODE` |`validate` only: `auto` (default; `*.itf.json` selects `itf`), `sqlite`, or `itf`. Do not mix `.itf.json` and SQLite sources in one invocation.
 |`--crash-probes=MODE` |Crash-contract isolation: `auto` (default; `fork` on POSIX, `reexec` on Windows), `fork`, or `reexec` (also `ROC_STAR_CRASH_PROBE_MODE`); see xref:target-design.adoc#verify-expected-crashes[Verify expected crashes].
 |`--max-crash-probes=N` |Maximum crash probes per input (default `64`, max `256`).
-|`--crash-probe-timeout-ms=MS` |Per-probe timeout in milliseconds (default `2000`, max `600000`).
+|`--crash-probe-timeout-ms=MS` |Time from a crash probe until it crashes, in milliseconds (default `2000`, max `600000`).
 |`--require-crash-probes` |Exit `2` when passed to `explore` or `run` (crash probes execute only in `check`, `replay`, and `suite`).
 |`--query=SQL` |`validate` only: the same statement on the command line.
 |`--integrity=SQL` |`validate` only: for a database without `trace_integrity`, one `SELECT` that returns one row with the columns `lost` and `ended`, and optionally `records`.
@@ -326,7 +367,7 @@ property members), and `minimize`:
 |`--cost-feedback=off` |Record the worst inputs without steering mutations by cost (`on` is the default when maximizing).
 |`--max-METRIC=N`, `--max-METRIC-per-byte=N` |Fail any kept input whose cost exceeds `N`, replacing any declared `Target.with_budget` limit on the same metric for this run.
 |`--per-byte-floor=N` |Minimum byte divisor used for per-byte costs so tiny inputs are not dominated by fixed overhead (default: `32`).
-|`--max-growth=METRIC:EXPONENT` |Fail exploration if the worst input across input sizes grows faster than `size^EXPONENT`.
+|`--max-growth=METRIC:EXPONENT` |Fail exploration if the worst input across input sizes grows faster than `size^EXPONENT`. Exploration that cannot judge the limit is `inconclusive`. Only `run`, `explore`, and `suite` accept it.
 |`--keep-cost=METRIC[:PERCENT]` |`minimize` only: shrink a cost witness while retaining at least `PERCENT` (default `90`) of its original cost.
 |===
 
@@ -346,7 +387,7 @@ workload- and sampler-specific flags such as `--sizes`, `--max-size`,
 |`--port=N` |TCP port for `serve` or `--serve`; 0 picks a free one.
 |`--no-open` |Print the `http://127.0.0.1:...` URL without launching a browser.
 |`--sentinel` |`suite` only: report how much the speed of the machine changed between the first and the last round of each benchmark.
-|`--shrink-findings` |`suite` on a `--fuzz` build: attempt to minimize captured campaign findings and keep smaller witnesses that reproduce the same finding kind.
+|`--shrink-findings` |`suite` on a `--fuzz` build: attempt to minimize captured campaign findings and keep smaller witnesses that fail for the same reason.
 |`--source-dir=DIR` |Add a root directory for `.roc` source lookup in Bench and Profile views (repeatable).
 |===
 
@@ -359,10 +400,22 @@ for the report format, and
 xref:observations.adoc#allocation-ratchets[Hold allocations under a baseline]
 for `--baseline`, `--profile`, and `--allow-increase`.
 
+`minimize` looks for the smallest input that fails for the same reason as the
+one you give it. Two failures have the same reason when they are of the same
+kind and break the same thing: the same metric over its budget, the same trace
+rule, or the same check of a helper such as `Model.walk_target` or
+`Fuzz.differential_target`. For a `crash` or an `expect` in your own code,
+roc-star compares the messages and ignores numbers, quoted text, and values in
+brackets, so a message may show the input. That comparison is a guess: two bugs
+that crash with the same words look like one, and one bug that crashes with
+different words looks like two. When a smaller input fails for what looks like
+another reason, `minimize` prints both messages and keeps that input beside the
+result as `OUTPUT.other`.
+
 `minimize` and `reduce-corpus` accept `--time`, `--runs`, `--timeout`, and
 `--report-dir`. They default to a 60-second budget and require a positive
 `--time`; unbounded exploration remains available with `run --time=0` or
 `explore --time=0`. A successful `minimize` writes the best witness found,
-including the unchanged original if no smaller input reproduces; a failed
+including the unchanged original if no smaller input reproduces it; a failed
 minimization preserves any existing output file. `reduce-corpus` requires an
 absent or empty output directory that does not overlap the input directory.

@@ -28,7 +28,7 @@ import src/SuiteServer
 import src/TargetSuites
 import src/WeaverCli
 
-Operation : [All, Bench, Build, Check, Fuzz, Seed, Serve, Test]
+Operation : [All, Bench, Build, Check, Fuzz, Seed, Serve, Test, Verdicts]
 
 RawCase : { expected_failure : Bool, name : Str, path : Str, seed_hex : Str, skip_fuzz : Bool, skip_seed : Bool }
 
@@ -86,6 +86,9 @@ main! = |raw_args| {
 				run_quiet!(settings.verbose, roc, ["build", "--debug", Path.to_os_str(Path.join(suite_root, "tests/targets/fixtures/findings/main.roc")), OsStr.from_str("--output=${Path.display(slow)}")], 0)?
 				return killed_suite_step!(slow, work)
 			}
+			if cli_options.operation == Verdicts {
+				return verdict_step!(settings.verbose, roc, suite_root, work)
+			}
 			if cli_options.operation == Bench {
 				bench_seed_crash_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchSeedCrash.roc"), work)?
 				return bench_growth_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchGrowth.roc"), work)
@@ -106,6 +109,7 @@ main! = |raw_args| {
 					_ = repository_file!(fixture_root, "tests/targets/fixtures/findings/main.roc")?
 					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
 					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
+					verdict_step!(settings.verbose, roc, fixture_root, work)?
 					killed_suite_step!(Path.join(work, "suite-report/findings"), work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
 					solve_verdicts_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/solveVerdicts.roc")?, work)?
@@ -123,7 +127,7 @@ cli_parser = Cli.assert_valid(
 		{
 			suite_root: Opt.single({ short: "", long: "suite-root", help: "Root containing examples and tests/targets.json. [default: .]", type: "path", parser: CliValues.path, default: Value(Path.utf8(".")) }),
 			max_total_time: Opt.u64({ short: "", long: "max-total-time", help: "Seconds allocated to each fuzz target. [default: 5]", default: Value(5) }),
-			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, bench, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
+			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, bench, verdicts, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
 			path_prefixes: Opt.str_list({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/; repeat for several. A prefix that no target has is an error." }),
@@ -141,7 +145,7 @@ cli_parser = Cli.assert_valid(
 )
 
 parse_operation : _ -> Try(Operation, [InvalidNumStr, InvalidValue(Str), InvalidUtf8])
-parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, serve, or all")
+parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, serve, verdicts, or all")
 
 operation_from_str = |value|
 	match value {
@@ -153,6 +157,7 @@ operation_from_str = |value|
 		"serve" => Ok(Serve)
 		"bench" => Ok(Bench)
 		"test" => Ok(Test)
+		"verdicts" => Ok(Verdicts)
 		other => Err(UnknownOperation(other))
 	}
 
@@ -291,6 +296,7 @@ stages_for = |operation|
 		Fuzz => [Build, Fuzz]
 		Bench => []
 		Serve => []
+		Verdicts => []
 		All => [Check, Test, Build, Seed, Measure, Quality, Fuzz]
 	}
 
@@ -444,11 +450,11 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 		}
 		if stage == Quality or stage == Fuzz {
 			report_path = Path.join(Path.join(directory, name), "report.json")
-			report : { target : Str, outcome : Str }
+			report : { target : Str, outcome : Str, examples : List({ name : Str }) }
 			report = Json.parse(Path.read_utf8!(report_path)?)?
 			wanted = match stated {
 				Ok(stated_report) => stated_report.outcome
-				Err(_) => if (expected == 0) "passed" else "finding"
+				Err(_) => if (expected != 0) "finding" else if (stage == Quality and report.examples.is_empty()) "nothing_to_check" else "passed"
 			}
 			if report.target != name or report.outcome != wanted {
 				return Err(StepFailed("suite selected the wrong property or report identity"))
@@ -731,7 +737,7 @@ bench_step! = |verbose, roc, fixture, work| {
 	cleared = Script.sealed_command!(Path.to_os_str(binary), [])?
 	output = cleared.output!([], directory)?
 	stdout = Str.from_utf8_lossy(output.stdout_bytes)
-	if output.status != Exited(0) or !stdout.contains("skipped") or !stdout.contains("bench") {
+	if output.status != Exited(0) or !stdout.contains("NIL targets to check") or !stdout.contains("bench") {
 		return Err(StepFailed("standalone bench target failed on no-arg invocation\n${tail(output)}"))
 	}
 	measured = cleared.output!(["bench", "--max-size=2000", "--time=0.2", "--min-time=0.1", "--cpu-time=0.2", "--fail-on=none"], directory)?
@@ -740,6 +746,116 @@ bench_step! = |verbose, roc, fixture, work| {
 	}
 	Script.pass!("A standalone workload ran without arguments and measured a short sweep.")
 }
+
+## Commands whose verdict or refusal must be exactly right: a run that was not
+## judged is never a pass, and a failure keeps its own name. Each entry says
+## how the command must exit and what it must and must not print.
+verdict_step! = |verbose, roc, root, work| {
+	directory = Path.join(work, "verdicts")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "suite")
+	run_quiet!(verbose, roc, ["build", "--fuzz", Path.to_os_str(repository_file!(root, "tests/targets/fixtures/verdicts.roc")?), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	workload = Path.join(directory, "workload")
+	run_quiet!(verbose, roc, ["build", Path.to_os_str(repository_file!(root, "examples/dedupeContacts/main.roc")?), OsStr.from_str("--output=${Path.display(workload)}")], 0)?
+	Path.write_bytes!(Path.join(directory, "many"), List.repeat('A', 40))?
+	Path.write_bytes!(Path.join(directory, "steps"), List.repeat(0, 40))?
+	Path.write_bytes!(Path.join(directory, "large"), ['M'])?
+	Path.write_bytes!(Path.join(directory, "endless"), ['L'])?
+	Path.create_all!(Path.join(directory, "endless-corpus"))?
+	Path.write_bytes!(Path.join(directory, "endless-corpus/endless"), ['L'])?
+	Path.create_all!(Path.join(directory, "large-corpus"))?
+	Path.write_bytes!(Path.join(directory, "large-corpus/large"), ['M'])?
+	Path.write_utf8!(Path.join(directory, "words"), "\"good\"\nbad\n")?
+	suite = Script.sealed_command!(Path.to_os_str(binary), [])?
+	bench = Script.sealed_command!(Path.to_os_str(workload), [])?
+	var $others = []
+	for path in ["tests/targets/fixtures/unrecorded.roc", "tests/targets/bench/jsonBench.roc"] {
+		other = Path.join(directory, "other-${$others.len().to_str()}")
+		run_quiet!(verbose, roc, ["build", Path.to_os_str(repository_file!(root, path)?), OsStr.from_str("--output=${Path.display(other)}")], 0)?
+		$others = $others.append(Script.sealed_command!(Path.to_os_str(other), ["TEMP", "TMP", "TMPDIR"])?)
+	}
+	unrecorded = $others.get(0)?
+	mixed = $others.get(1)?
+	var $wrong = []
+	for expected in verdict_table {
+		command = match expected.program {
+			Suite => suite
+			Workload => bench
+			Unrecorded => unrecorded
+			Mixed => mixed
+		}
+		output = command.output!(expected.args.map(OsStr.from_str), directory)?
+		printed = Str.from_utf8_lossy(output.stdout_bytes.concat(output.stderr_bytes))
+		if output.status != Exited(expected.exit) or !expected.says.all(|text| printed.contains(text)) or expected.never.any(|text| printed.contains(text)) {
+			$wrong = $wrong.append("`${Str.join_with(expected.args, " ")}` must exit with ${expected.exit.to_str()} and say ${Str.inspect(expected.says)}, and never ${Str.inspect(expected.never)}\n${tail(output)}")
+		}
+	}
+	# Shrinking keeps the failure it was given, whatever values its message
+	# shows, and the smallest input is known for each target.
+	for (name, length) in [("two-bugs", 8), ("shows-input", 3), ("shows-number", 3), ("borrowed-words", 1), ("walk", 3), ("differential", 4)] {
+		smallest = Path.read_bytes!(Path.join(directory, "${name}.min"))?
+		if smallest.len() != length {
+			$wrong = $wrong.append("the smallest input of ${name} has ${smallest.len().to_str()} bytes, expected ${length.to_str()}")
+		}
+	}
+	for name in ["walk", "differential"] {
+		log = Path.read_utf8!(Path.join(directory, "${name}-report/run.log"))?
+		if !log.contains("[roc-star failed check]") {
+			$wrong = $wrong.append("the platform did not name the check of ${name} that failed")
+		}
+	}
+	if !$wrong.is_empty() {
+		return Err(StepFailed(Str.join_with($wrong, "\n\n")))
+	}
+	Script.pass!("Each command gave the verdict that its run earned.")
+}
+
+Verdict : { program : [Suite, Workload, Unrecorded, Mixed], args : List(Str), exit : I32, says : List(Str), never : List(Str) }
+
+verdict_table : List(Verdict)
+verdict_table = [
+	{ program: Suite, args: ["chekc"], exit: 2, says: ["chekc"], never: [": passed"] },
+	{ program: Workload, args: ["chekc"], exit: 2, says: ["chekc"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--max-growth=alloc-bytes:1.5"], exit: 1, says: ["large: inconclusive"], never: [": passed"] },
+	{ program: Suite, args: ["--target=two-bugs", "minimize", "many", "two-bugs.min", "--time=10"], exit: 0, says: ["this failure: BUG ONE", "the other: BUG TWO"], never: [] },
+	{ program: Suite, args: ["--target=shows-input", "minimize", "many", "shows-input.min", "--time=2"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=shows-number", "minimize", "many", "shows-number.min", "--time=2"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=borrowed-words", "minimize", "many", "borrowed-words.min", "--time=2"], exit: 0, says: ["(1 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=walk", "minimize", "steps", "walk.min", "--time=2", "--report-dir=walk-report"], exit: 0, says: ["(3 of 40 bytes)"], never: ["another reason"] },
+	{ program: Suite, args: ["--target=differential", "minimize", "many", "differential.min", "--time=2", "--report-dir=differential-report"], exit: 0, says: ["(4 of 40 bytes)"], never: ["another reason"] },
+	# Without a recorded input nothing was checked, which is no pass.
+	{ program: Unrecorded, args: ["--target=unrecorded", "check"], exit: 0, says: ["NIL targets to check", "unrecorded: it declares no example"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["NIL targets to check", "recording: it declares no recording"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=sort", "check"], exit: 0, says: ["NIL targets to check", "sort: it is a bench workload"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=unrecorded", "check", "--agent"], exit: 0, says: ["verdict: nothing_to_check (exit 0)"], never: ["passed", "verified", "trust: full"] },
+	{ program: Unrecorded, args: ["--target=absent", "check"], exit: 2, says: ["unknown fuzz target name"], never: ["NIL"] },
+	{ program: Unrecorded, args: ["--target=recorded", "check"], exit: 0, says: ["recorded: passed"], never: ["NIL"] },
+	{ program: Mixed, args: ["check"], exit: 0, says: ["json-round-trip: passed", "NIL to check: encode and parse numbers, "], never: ["NIL targets"] },
+	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--db=mixed.sqlite"], exit: 0, says: ["] fuzz recorded: 1 example only", "[not run] fuzz unrecorded: it declares no example", "[not run] fuzz recording: it declares no recording"], never: ["NIL targets"] },
+	{ program: Unrecorded, args: ["report", "mixed.sqlite", "--agent"], exit: 0, says: ["3 target(s) (1 verified, 0 bounded, 0 improved, 0 finding, 0 inconclusive, 0 error, 2 not run)"], never: ["trust: full"] },
+	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--target=unrecorded", "--db=nothing.sqlite"], exit: 0, says: ["NIL targets to check"], never: ["passed", "verified"] },
+	# An input that never ends is slow every time.
+	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
+	{ program: Suite, args: ["--target=endless", "replay", "endless", "--timeout=1"], exit: 1, says: ["endless: failed", "used more processor time than the limit"], never: [": passed"] },
+	{ program: Suite, args: ["--target=endless", "raw", "-timeout=1", "-runs=0", "endless-corpus"], exit: 77, says: ["[roc-star time limit] used", "Test unit written to"], never: ["libFuzzer: timeout"] },
+	# A memory limit holds for one input too, so an input that broke it can be
+	# replayed under it, and passes without it.
+	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=60", "--report-dir=large-run"], exit: 1, says: ["large: failed", "used more memory than the limit", "--memory-limit=60"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=60", "--agent"], exit: 1, says: ["(oom)"], never: ["verdict: passed"] },
+	{ program: Suite, args: ["--target=large", "replay", "large"], exit: 0, says: ["large: passed"], never: [] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=1"], exit: 2, says: ["--memory-limit cannot be kept"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "show", "large", "--memory-limit=60"], exit: 2, says: ["--memory-limit applies only to"], never: [] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--seed=1"], exit: 2, says: ["--seed applies only to run and explore"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "check", "--dictionary=words"], exit: 2, says: ["--dictionary applies only to run and explore"], never: [": passed"] },
+	# libFuzzer would read these as other values, or not at all.
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--memory-limit=2g"], exit: 2, says: ["--memory-limit needs a whole number"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--seed=4294967297"], exit: 2, says: ["--seed needs a whole number"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=4294967297"], exit: 2, says: ["--runs needs a whole number"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--dictionary=missing"], exit: 2, says: ["cannot read the dictionary missing"], never: [": passed"] },
+	{ program: Suite, args: ["--target=large", "run", "--runs=1", "--dictionary=words"], exit: 2, says: ["line 2 of the dictionary words"], never: [": passed"] },
+	{ program: Suite, args: ["suite", "--memory-limit=2g"], exit: 2, says: ["--memory-limit needs a whole number"], never: [] },
+	{ program: Suite, args: ["--target=borrowed-words", "replay", "many", "--agent"], exit: 1, says: ["roc_crash"], never: ["performance_budget", "oom", "timeout"] },
+]
 
 ## One seed of three crashes at every size. `bench`, its report for an agent,
 ## bench.json and the suite all fail and name the seed and its message.
@@ -796,6 +912,13 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 	# The error of a time is what its rounds differ by.
 	if !quadratic.workloads.all(|w| w.cases.all(|c| c.rounds.len() > 1 and c.cpu_ns_error > 0 and c.rounds.fold(0, |sum, round| sum + round.runs) == c.runs)) {
 		return Err(StepFailed("the timed runs of a case are not spread over rounds: ${Str.inspect(quadratic)}"))
+	}
+
+	# A case stopped by the clock is not judged, and nothing failed.
+	late = plain.output!(["bench", "linear", "--no-cpu", "--timeout=0.001", "--agent"].concat(short), directory)?
+	late_text = Str.from_utf8_lossy(late.stdout_bytes)
+	if late.status != Exited(1) or !late_text.contains("verdict: INCONCLUSIVE (exit 1)") or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") {
+		return Err(StepFailed("a case over its deadline was called a failure\n${tail(late)}"))
 	}
 
 	# Neither three sizes nor a --fuzz build settles a time.
@@ -1089,6 +1212,10 @@ quality_step! = |roc, item, work, stated| {
 	if checked.status != Exited(outcome_code(wanted.outcome)) {
 		return Err(StepFailed("declared examples did not end ${wanted.outcome}\n${tail(checked)}"))
 	}
+	# A target without an example has nothing to check, and only such a target.
+	if listed.stdout_bytes.is_empty() != Str.from_utf8_lossy(checked.stdout_bytes).contains("NIL targets to check") {
+		return Err(StepFailed("the check does not say whether it checked an example\n${tail(checked)}"))
+	}
 	if !wanted.goals.is_empty() {
 		require_report!(Path.join(directory, "unbaselined/report.json"), wanted)?
 	}
@@ -1141,6 +1268,9 @@ quality_step! = |roc, item, work, stated| {
 		coverage_feedback!(roc, item, work, directory)?
 		guide_commands!(executable, directory)?
 		engine_merge!(executable, directory)?
+	}
+	if item.name == "engineBoundary" {
+		engine_boundary!(executable, directory)?
 	}
 	if item.name == "starCounters" {
 		cleared = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?
@@ -1205,6 +1335,47 @@ engine_workers! = |built, directory| {
 		}
 	}
 	Ok({})
+}
+
+## The ways an input can end at the host's boundary with the engine, one input
+## each: every command tells the same story about it, and none loses the input.
+engine_boundary! = |executable, directory| {
+	expect! = |args, code, says| {
+		output = executable.output!(args, directory)?
+		stated = "${Str.from_utf8_lossy(output.stdout_bytes)}${Str.from_utf8_lossy(output.stderr_bytes)}"
+		if output.status == Exited(code) and stated.contains(says) {
+			Ok({})
+		} else {
+			Err(StepFailed("`${Str.join_with(args.map(OsStr.display), " ")}` did not end with ${code.to_str()} and say `${says}`\n${stated}"))
+		}
+	}
+	for name in ["r", "f", "l", "d", "h"] {
+		Path.create_all!(Path.join(directory, "inputs/${name}"))?
+		Path.write_utf8!(Path.join(directory, "inputs/${name}/input"), name)?
+	}
+	# A rejected input breaks no trace rule, not even `forbidden!`. The same
+	# events in a kept input do.
+	expect!(["explore", "inputs/r", "--runs=1", "--report-dir=explored-r"], 0, "engine-boundary: passed")?
+	expect!(["replay", "inputs/r/input"], 1, "The target rejected the input")?
+	expect!(["explore", "inputs/f", "--runs=1", "--report-dir=explored-f"], 1, "trace rule failed")?
+	expect!(["replay", "inputs/f/input"], 1, "`wrote` must not happen")?
+	# The time before a crash probe is not the probe's: a re-executed child has
+	# to repeat it.
+	expect!(["replay", "inputs/l/input", "--crash-probes=reexec", "--crash-probe-timeout-ms=500", "--timeout=60"], 0, "engine-boundary: passed")?
+	# A stack overflow leaves the input behind, and is a native crash.
+	expect!(["explore", "inputs/d", "--runs=1", "--report-dir=explored-d"], 1, "deadly signal")?
+	if !Path.read_utf8!(Path.join(directory, "explored-d/report.json"))?.contains("\"finding_kind\":\"native_crash\"") {
+		return Err(StepFailed("`explore` did not report a stack overflow as a native crash"))
+	}
+	expect!(["replay", "inputs/d/input"], 1, "stopped by a native crash")?
+	overflowed = executable.output!(["raw", "inputs/d", "-runs=1", "-artifact_prefix=raw-"], directory)?
+	saved = Path.list!(directory)?.keep_if(|path| Path.display(path).contains("raw-crash-"))
+	if overflowed.status == Exited(0) or saved.len() != 1 {
+		return Err(StepFailed("`raw` lost the input that overflowed the stack\n${tail(overflowed)}"))
+	}
+	# A size that no machine has is a mistake in the program.
+	expect!(["explore", "inputs/h", "--runs=1", "--report-dir=explored-h"], 1, "bytes in one allocation")?
+	expect!(["replay", "inputs/h/input"], 1, "bytes in one allocation")
 }
 
 ## Encode RFZ v1 BoundedItem payloads and verify live host decode rejection semantics.

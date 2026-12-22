@@ -39,7 +39,7 @@ in xref:suite-and-telemetry.adoc#inspect-a-suite-report[suite reports].
 
 A *campaign goal* is a named milestone that at least one kept input must reach
 across the campaign, combining declared examples, the starting corpus, and
-exploration. While a trace rule is judged on *every* input, a goal is judged
+exploration. While a trace rule is judged on each kept input, a goal is judged
 once over the whole campaign:
 
 [source,roc]
@@ -67,7 +67,10 @@ property, either through `Star.mark!` or when a `Star.measure!` region of that
 name completes. Because a goal mark is an ordinary event,
 xref:observations.adoc#declare-logical-trace-rules[trace rules] apply to it in its region. Only a
 *kept* input counts: an input that marks a goal and then returns `Fuzz.reject`,
-or fails, reaches nothing.
+or fails, reaches nothing. In the same way a rejected input breaks no trace
+rule, `Star.forbidden!` included: it lies outside the domain that the rules
+speak about. Use `crash` or `expect` for something that must not happen even
+in an input you reject.
 
 Goal names must be unique, nonempty, and at most 128 bytes (the event-name
 limit), with at most 1024 goals per target. A target that breaks these rules
@@ -310,6 +313,9 @@ belongs to its immediate parent.
   every `b`.
 * `Count(event, n)` requires `event` to occur exactly `n` times.
 * `Forbidden(event)` requires `event` to occur zero times.
+
+A broken rule fails a kept input only. An input that returns `Fuzz.reject`
+breaks none, whatever it marked.
 
 Rules are checked online even if bounded diagnostic capture fills up, so
 capture truncation never turns an invalid trace into a passing one and never
