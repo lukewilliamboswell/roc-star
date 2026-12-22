@@ -1,7 +1,9 @@
 //! Verify the recording of tests/dashboard/checks.roc, whose failures are known.
 //! Every rule is checked before it exits, so one run lists all that is wrong.
-//! Exits 3, having checked nothing, when the machine was too busy to time a
-//! workload: the recording says so itself, and is no evidence either way.
+//! No fact depends on how busy the machine is. A growth limit is judged only
+//! where instructions are counted. A time of this --fuzz build is never judged,
+//! and then the recording must say so. How a limit is judged and shown is
+//! tested on made-up measurements, in src/perf and report/app/specs.
 const std = @import("std");
 const report_db = @import("report_db");
 
@@ -69,7 +71,6 @@ const rules = blk: {
         status("profile", "tidy is stable", "verified"),
         status("profile", "the parser's crash", "error"),
         status("bench_workload", "count marks", "verified"),
-        status("bench_workload", "rescan marks", "finding"),
         rule("targets", "failures without a reason", "SELECT group_concat(kind || ' \"' || name || '\"', ', ') FROM targets WHERE status IN ('finding','error') AND coalesce(trim(failure_reason),'')=''", null),
         rule("targets", "checks that did not fail and have a reason", "SELECT group_concat(kind || ' \"' || name || '\"', ', ') FROM targets WHERE status IN ('verified','improved') AND failure_reason IS NOT NULL", null),
         rule("targets", "reasons that only name a file or a stage", "SELECT group_concat(kind || ' \"' || name || '\"', ', ') FROM targets WHERE failure_reason IN ('finding','error') OR failure_reason LIKE 'Report:%' OR failure_reason LIKE 'bench: measuring%' OR failure_reason LIKE 'Example %failed'", null),
@@ -80,7 +81,6 @@ const rules = blk: {
         reason("fuzz", "search finds the magic", "found the magic number"),
         reason("fuzz", "the wrong crash", "expected a name"),
         reason("fuzz", "tidy within one allocation", "alloc"),
-        reason("bench_workload", "rescan marks", "quadratic"),
 
         // Solving.
         rule("solve \"twice a half is no larger\"", "verdict", of("solve_claims", "verdict", "twice a half is no larger", ""), "Proved"),
@@ -122,8 +122,6 @@ const rules = blk: {
         rule("fuzz \"tidy within one allocation\"", "budget_value is over the limit", of("fuzz_findings", "budget_value>1", "tidy within one allocation", ""), "1"),
 
         // Workloads.
-        rule("bench_workload \"count marks\"", "its limit is judged and kept", of("bench_growth_fits", "max_growth_judged || '/' || x.max_growth_over", "count marks", " AND x.max_growth_declared='Linear' AND x.max_growth_judged=1"), "1/0"),
-        rule("bench_workload \"rescan marks\"", "its limit is judged and exceeded", of("bench_growth_fits", "max_growth_judged || '/' || x.max_growth_over", "rescan marks", " AND x.max_growth_declared='Linear' AND x.max_growth_judged=1"), "1/1"),
         rule("bench_workload \"tidy two sizes\"", "a row says its limit was not judged", "SELECT count(*)>0 FROM bench_growth_fits JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND max_growth_declared='Linear' AND max_growth_judged=0", "1"),
         rule("bench_workload \"tidy two sizes\"", "a caveat says its limit was not judged", "SELECT count(*)>0 FROM notes n JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND n.code='max_growth_not_judged' AND n.severity='caveat'", "1"),
         rule("bench_workload \"tidy two sizes\"", "it has full trust", "SELECT trust_level='full' FROM targets WHERE name='tidy two sizes'", "0"),
@@ -142,18 +140,48 @@ const rules = blk: {
     };
 };
 
+/// Where instructions are counted, the limits are judged on them.
+const counted = blk: {
+    @setEvalBranchQuota(1_000_000);
+    break :blk [_]Rule{
+        status("bench_workload", "rescan marks", "finding"),
+        reason("bench_workload", "rescan marks", "quadratic"),
+        limit("count marks", "its limit is judged and kept", "1/0"),
+        limit("rescan marks", "its limit is judged and exceeded", "1/1"),
+    };
+};
+
+/// Where only time is known, no limit is judged and none may look kept.
+const timed = blk: {
+    @setEvalBranchQuota(1_000_000);
+    break :blk [_]Rule{
+        status("bench_workload", "rescan marks", "verified"),
+        limit("count marks", "its limit is not judged on the time of a --fuzz build", "0/0"),
+        limit("rescan marks", "its limit is not judged on the time of a --fuzz build", "0/0"),
+        unjudged("count marks"),
+        unjudged("rescan marks"),
+    };
+};
+
+fn limit(comptime name: []const u8, about: []const u8, expected: []const u8) Rule {
+    return rule("bench_workload \"" ++ name ++ "\"", about, of("bench_growth_fits", "max_growth_judged || '/' || x.max_growth_over", name, " AND x.max_growth_declared='Linear' AND x.metric=(SELECT headline_metric FROM run_meta)"), expected);
+}
+
+/// The caveat gives the build as the reason, and the target has no full trust.
+fn unjudged(comptime name: []const u8) Rule {
+    return rule("bench_workload \"" ++ name ++ "\"", "a caveat says that the --fuzz build is why its limit was not judged", "SELECT count(*)>0 FROM notes n JOIN targets t USING(target_id) WHERE t.name='" ++ name ++ "' AND t.trust_level<>'full' AND n.code='max_growth_not_judged' AND n.severity='caveat' AND n.message LIKE '%fuzz%'", "1");
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 2) return error.ExpectedOneRecording;
     const db = try Database.openReadOnly(args[1]);
     defer db.close();
-    if (try value(arena, db, "SELECT group_concat(t.name || ': ' || f.unsettled_reason, '; ') FROM bench_growth_fits f JOIN targets t USING(target_id) WHERE t.name IN ('count marks','rescan marks') AND f.unsettled_reason LIKE '%its runs vary%'")) |busy| {
-        std.debug.print("the machine was too busy to time the workloads: {s}\n", .{busy});
-        std.process.exit(3);
-    }
+    const headline = try value(arena, db, "SELECT headline_metric FROM run_meta") orelse return error.NoHeadlineMetric;
+    const limits: []const Rule = if (std.mem.eql(u8, headline, "instructions")) &counted else &timed;
     var failed: usize = 0;
-    for (rules) |r| {
+    for (try std.mem.concat(arena, Rule, &.{ &rules, limits })) |r| {
         const actual = value(arena, db, r.sql) catch |err| {
             failed += 1;
             std.debug.print("FAIL {s}: {s}: {s}\n", .{ r.target, r.about, if (err == error.NoRow) "nothing is recorded" else db.message() });

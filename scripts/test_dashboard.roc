@@ -29,6 +29,10 @@ import src/WeaverCli
 ## Every stage runs even when an earlier one fails, so one run lists all that
 ## is wrong. The recording, `findings.json` and the screenshots stay in
 ## `.test-cache/dashboard`.
+##
+## `--keep-recording` and `--keep-executable` use what an earlier run left
+## there, to save time while working on the dashboard or on this test. Such a
+## run says so at the start and at the end, and CI refuses it.
 main! = |raw_args| {
 	options = match WeaverCli.parse!(cli_parser, raw_args)? {
 		Run(parsed) => parsed
@@ -36,15 +40,34 @@ main! = |raw_args| {
 	}
 	root = Project.root!()?
 	work = Path.join(root, ".test-cache/dashboard")
-	if Path.is_dir!(work)? {
-		Path.delete_all!(work)?
+	kept = [("executable", options.keep_executable), ("recording", options.keep_recording)].keep_if(|(_, keep)| keep).map(|(name, _)| name)
+	if !kept.is_empty() {
+		if !Script.env_str_or!("CI", "")?.is_empty() {
+			return Script.fail!("CI must build and record for itself: remove --keep-executable and --keep-recording")
+		}
+		Script.info!("KEPT", "the ${Str.join_with(kept, " and the ")} of an earlier run: this run does not check the current host")?
 	}
-	# The space is on purpose: offered commands must quote the program's path.
-	directory = Path.join(work, "my app")
+	# The space and the letter outside ASCII are on purpose: offered commands
+	# must quote the program's path.
+	directory = Path.join(work, "my äpp")
+	executable = Path.join(directory, program_name!("checks")?)
+	recording = Path.join(work, "recording.sqlite")
+	if options.keep_executable {
+		Script.require_file!(executable)?
+	}
+	if options.keep_recording {
+		Script.require_file!(recording)?
+	}
+	for path in (if (kept.is_empty()) [work] else [Path.join(work, "run"), Path.join(work, "report")]) {
+		if Path.is_dir!(path)? {
+			Path.delete_all!(path)?
+		}
+	}
 	Path.create_all!(directory)?
 	Path.copy_dir_with!(Path.join(root, "tests/dashboard"), directory, { symlinks: Follow, destination: Merge })?
 	fixture = Path.join(directory, "checks.roc")
 	match options.bundle {
+		_ if options.keep_executable => set_platform!(fixture, "../../../platform/main.roc")?
 		Ok(given) => {
 			bundle = Path.absolute!(given)?
 			Script.require_file!(bundle)?
@@ -63,12 +86,14 @@ main! = |raw_args| {
 			build!(directory, |child| child.wait!().map_err(|err| BuildWaitFailed(err)))?
 		}
 	}
-	executable = Path.join(directory, program_name!("checks")?)
-	recording = Path.join(work, "recording.sqlite")
 	var $failed = []
 
 	verifier = build_verifier!(root, work)?
-	facts = record!(directory, executable, recording, verifier, 3)?
+	facts = if options.keep_recording {
+		{ suite: Bool.True, recording: verify!(verifier, recording)? }
+	} else {
+		record!(directory, executable, recording, verifier)?
+	}
 	if !facts.suite {
 		$failed = $failed.append("suite")
 	}
@@ -103,6 +128,7 @@ main! = |raw_args| {
 		}
 	}
 	match $failed {
+		[] if !kept.is_empty() => Script.pass!("What was checked is right, but the ${Str.join_with(kept, " and the ")} came from an earlier run. Run again without the --keep options before you rely on it.")
 		[] => Script.pass!("The recording, the dashboard and what it offers are right.")
 		names => Script.fail!("these stages failed: ${Str.join_with(names, ", ")}. Their output and screenshots are in ${Path.display(work)}.")
 	}
@@ -136,9 +162,8 @@ build_verifier! = |root, work| {
 	Ok(verifier)
 }
 
-## Record the suite and check the rows. The verifier ends with 3 when the
-## machine was too busy to time the workloads, and then the suite runs again.
-record! = |directory, executable, recording, verifier, turns| {
+## Record the suite and check the rows.
+record! = |directory, executable, recording, verifier| {
 	Script.info!("RUN", "every check of the fixture")?
 	if Path.is_file!(recording)? {
 		Path.delete!(recording)?
@@ -151,13 +176,12 @@ record! = |directory, executable, recording, verifier, turns| {
 		Stdout.line!("FAIL suite: expected exit code 2, got ${Str.inspect(output.status)}")?
 	}
 	Script.require_file!(recording)?
+	Ok({ suite, recording: verify!(verifier, recording)? })
+}
+
+verify! = |verifier, recording| {
 	Script.info!("RUN", "the facts in the recording")?
-	code = Script.exit_code!(Script.command(Path.to_os_str(verifier)).cmd([Path.to_os_str(recording)]))?
-	if code == 3 and turns > 1 {
-		record!(directory, executable, recording, verifier, turns - 1)
-	} else {
-		Ok({ suite, recording: code == 0 })
-	}
+	Ok(Script.exit_code!(Script.command(Path.to_os_str(verifier)).cmd([Path.to_os_str(recording)]))? == 0)
 }
 
 ## The recorded steps of a worker that entered twice must be refused, naming
@@ -174,9 +198,12 @@ validate! = |directory, executable, recording| {
 	}
 }
 
-## Run each command unchanged, from an empty directory of its own.
-run_commands! = |work, commands| {
-	Script.info!("RUN", "${commands.len().to_str()} offered commands")?
+## Run one command of each shape unchanged, in each of its shells and from an
+## empty directory of its own. `tests/dashboard/browser.mjs` has checked that
+## every command names a check, input or finding of the recording.
+run_commands! = |work, offered| {
+	commands = DashboardOffers.one_of_each_shape(offered)
+	Script.info!("RUN", "${commands.len().to_str()} commands, one of each shape among the ${offered.len().to_str()} offered")?
 	var $powershells = []
 	for name in ["powershell", "pwsh"] {
 		if Cmd.check_available!(name) {
@@ -201,15 +228,8 @@ run_commands! = |work, commands| {
 			file = Path.join(work, "run/${$count.to_str()}-${script.name}")
 			Path.write_utf8!(file, script.source)?
 			invocation = Script.command(OsStr.from_str(shell)).cmd(DashboardOffers.arguments(shell, Path.display(file)).map(OsStr.from_str)).cwd(empty).timeout(minutes(5))
-			wanted_exit = DashboardOffers.expected_exit(command)
-			var $ended = run_once!(invocation)
-			var $left = DashboardOffers.attempts(command) - 1
-			while $left > 0 and wanted_exit.map_ok(|code| $ended.code == Ok(code)) != Ok(Bool.True) {
-				$ended = run_once!(invocation)
-				$left = $left - 1
-			}
-			ended = $ended
-			match wanted_exit {
+			ended = run_once!(invocation)
+			match DashboardOffers.expected_exit(command) {
 				Ok(code) if ended.code == Ok(code) => {}
 				wanted => {
 					$wrong = $wrong + 1
@@ -281,6 +301,8 @@ cli_parser = Cli.assert_valid(
 		{
 			bundle: Opt.maybe({ short: "", long: "bundle", help: "Build the fixture against this platform bundle instead of the working tree.", type: "path", parser: CliValues.path }),
 			chrome: Opt.maybe({ short: "", long: "chrome", help: "Chrome or Chromium to use. [default: $CHROME, or the usual places]", type: "path", parser: CliValues.path }),
+			keep_executable: Opt.flag({ short: "", long: "keep-executable", help: "For development: use the executable of an earlier run instead of building one." }),
+			keep_recording: Opt.flag({ short: "", long: "keep-recording", help: "For development: use the recording of an earlier run instead of recording the suite." }),
 			skip_browser: Opt.flag({ short: "", long: "skip-browser", help: "Check the recording and trace validation, and stop." }),
 		}.Cli,
 		{ name: "test-dashboard", version: "development", authors: [], description: "Record a suite with known failures and check the dashboard it gives.", text_style: Plain },
