@@ -45,9 +45,9 @@ import Contacts
 target = Bench.workload({
 	name: "remove duplicate contacts",
 	# Each size is double the last. A cost that doubles too is linear; one
-	# that goes up four times is quadratic. Use at least three sizes, and make
+	# that goes up four times is quadratic. Use at least five sizes, and make
 	# the largest one big enough to take a millisecond or more.
-	cases: [500, 1000, 2000, 4000, 8000],
+	cases: [250, 500, 1000, 2000, 4000, 8000, 16000],
 	# Building the input is not part of the measurement.
 	setup: address_book,
 	run: Contacts.dedupe,

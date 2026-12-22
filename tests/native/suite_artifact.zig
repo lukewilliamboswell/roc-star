@@ -124,7 +124,7 @@ fn checkReasons(db: Database) !void {
         .{ "allocation budget exceeded", "fuzz", "`alloc-bytes` is %, over its budget of 100" },
         .{ "marks out of order", "fuzz", "Trace rule: `open` must come before `close`" },
         .{ "property crashes", "profile", "Not profiled: an input crashed with \"expected an odd length, got 2\"" },
-        .{ "growth over its limit", "bench_workload", "% grows % with size%, over the declared Linear limit" },
+        .{ "growth over its limit", "bench_workload", "% grows % with size%, over the declared Linear limit%" },
         .{ "largest size crashes", "bench_workload", "Case `size 1000` failed: too large" },
     }) |case| {
         const stmt = try prepare(db, "SELECT failure_reason,failure_reason LIKE ?3 FROM targets WHERE name=?1 AND kind=?2");
@@ -173,6 +173,18 @@ fn checkProfileFindings(db: Database) !void {
     try expectInt(db, "SELECT count(*)>0 FROM frames WHERE module='Engine' AND name='Engine.positions'", 1);
     try expectInt(db, "SELECT count(*)>0 FROM frames WHERE module='main' AND kind='roc'", 1);
     try expectInt(db, "SELECT count(*) FROM frames WHERE kind='roc' AND module NOT IN ('main','Engine')", 0);
+    // Both sides have a main.roc. The platform's calls its other modules and
+    // is never called by them, in stacks of allocations and of time alike.
+    try expectInt(db, "SELECT count(DISTINCT series) FROM profile_weights WHERE series IN ('cpu','alloc_bytes')", 2);
+    try expectInt(db,
+        \\SELECT count(*) FROM stacks s, json_each(s.frame_ids_json) outer_call, json_each(s.frame_ids_json) inner_call
+        \\ JOIN frames o ON o.frame_id=outer_call.value JOIN frames i ON i.frame_id=inner_call.value
+        \\ WHERE outer_call.key<inner_call.key AND o.module IN ('Target','Fuzz','Star','Bench') AND i.module='main' AND i.kind='platform'
+    , 0);
+    try expectInt(db, "SELECT count(*) FROM frames WHERE module='main' AND kind<>'platform' AND (name LIKE 'roc_star_%' OR name LIKE '%_for_host' OR name LIKE '%_for_host!')", 0);
+    try expectInt(db, "SELECT count(*)>0 FROM frames WHERE module='main' AND kind='platform'", 1);
+    // Code whose file is not known has neither a file nor a line.
+    try expectInt(db, "SELECT count(*) FROM frames WHERE kind='unknown' AND (module<>'' OR line<>0)", 0);
     try expectInt(db, "SELECT count(*) FROM frames WHERE module IN ('Bench','Star','Target','Fuzz') AND kind<>'platform'", 0);
     try expectInt(db, "SELECT count(*) FROM frames WHERE module='main' AND (name LIKE 'roc_star_%' OR name LIKE '%_for_host%') AND kind<>'platform'", 0);
 }

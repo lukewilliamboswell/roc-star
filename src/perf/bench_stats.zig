@@ -454,6 +454,13 @@ fn leastSquares(xs: []const f64, ys: []const f64) ?Ls {
 /// tolerance through the best fit's reduced chi-square instead.
 pub const noise_floor = 0.002;
 
+/// Relative noise a caller adds to a time: how far medians of the same case
+/// differ between processes, which the spread of the runs in one process does
+/// not show. In 15 launches of 59 unchanged cases on a shared machine the
+/// medians varied by 2% at the least and 7% typically (one standard deviation),
+/// while the runs of one launch put the error of its median at 0.25%.
+pub const time_noise = 0.02;
+
 /// How much worse than the best fit (in chi-square) a shape may fit and
 /// still be accepted: about two standard errors.
 const tolerance = 4.0;
@@ -509,6 +516,46 @@ fn chi2Of(p: Points, g: []const f64, a: f64, b: f64) f64 {
 }
 
 const max_points = 64;
+
+/// A value measured in rounds, and its relative standard error.
+pub const Estimate = struct { value: f64 = 0, err: f64 = 0 };
+
+/// What the rounds of one case were seen to differ by (one standard
+/// deviation), for a sweep in which no case has two.
+const unseen_spread = 0.1;
+
+/// Each case's estimate from its rounds, which are sorted: their median. A few
+/// rounds of one case say little about how much rounds differ, so all cases of
+/// the sweep do; a case whose own rounds differ by more has its own error.
+pub fn fromRounds(cases: []const []f64, estimates: []Estimate) void {
+    var squares: f64 = 0;
+    var freedom: f64 = 0;
+    for (cases, estimates) |rounds, *e| {
+        e.* = .{};
+        if (rounds.len == 0) continue;
+        std.mem.sort(f64, rounds, {}, std.sort.asc(f64));
+        e.value = (rounds[rounds.len / 2] + rounds[(rounds.len - 1) / 2]) / 2;
+        if (rounds.len < 2 or rounds[0] <= 0) continue;
+        e.err = spreadOf(rounds);
+        const free: f64 = @floatFromInt(rounds.len - 1);
+        squares += e.err * e.err * free;
+        freedom += free;
+    }
+    const shared = if (freedom > 0) @sqrt(squares / freedom) else unseen_spread;
+    for (cases, estimates) |rounds, *e| if (rounds.len > 0) {
+        // 1.2533: a median is that much less certain than a mean.
+        e.err = 1.2533 * @max(shared, e.err) / @sqrt(@as(f64, @floatFromInt(rounds.len)));
+    };
+}
+
+/// The standard deviation of positive values, relative to them.
+pub fn spreadOf(values: []const f64) f64 {
+    var mean: f64 = 0;
+    for (values) |v| mean += @log(v) / @as(f64, @floatFromInt(values.len));
+    var squares: f64 = 0;
+    for (values) |v| squares += (@log(v) - mean) * (@log(v) - mean);
+    return @sqrt(squares / @as(f64, @floatFromInt(values.len - 1)));
+}
 
 /// Fit cost against size, assuming `noise_floor` relative noise per point.
 pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {

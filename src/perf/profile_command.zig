@@ -422,8 +422,12 @@ pub fn openSession(arena: std.mem.Allocator, options: *const Options) *Session {
     // call sites), else the unwind tables. `roc_star_run` is Roc-generated,
     // so its prologue tells whether Roc's code keeps a chain at all.
     s.unwinder = unwind.Unwinder.init(gpa, image, .{ 0, 0 });
-    if (native.windows) capture.setWindowsEntry(@intFromPtr(&abi.roc_star_run), gpa);
-    s.entry_start = functionStart(&s.unwinder, @intFromPtr(&abi.roc_star_run));
+    var entry = @intFromPtr(&abi.roc_star_run);
+    if (native.windows) {
+        entry = capture.jumpTarget(entry);
+        capture.setWindowsEntry(entry, gpa);
+    }
+    s.entry_start = functionStart(&s.unwinder, entry);
     const boundary = s.unwinder.functionOf(@intFromPtr(&invoke));
     s.boundary_bounds = boundary orelse .{ 0, 0 };
     s.boundary_start = if (boundary) |bounds| bounds[0] else null;
@@ -685,7 +689,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     const expected_samples = @as(f64, @floatFromInt(cpu_wall)) / 1e3 / @as(f64, @floatFromInt(interval_us));
     note(&notes, arena, "cpu: {s} timer delivered {d} signals ({d:.0} Hz) against {d:.0} expected at the requested rate", .{ @tagName(settings.timer), all_signals, @as(f64, @floatFromInt(all_signals)) * 1e9 / @as(f64, @floatFromInt(cpu_wall)), expected_samples });
     if (native.windows) {
-        note(&notes, arena, "unwind: Windows x64 runtime function tables, {d} CPU samples and {d} allocation stacks short of the host boundary", .{ stats.incomplete, totals.incomplete_stacks });
+        note(&notes, arena, "unwind: Windows x64 runtime function tables, and the code itself for functions without one, {d} CPU samples and {d} allocation stacks short of the host boundary", .{ stats.incomplete, totals.incomplete_stacks });
     } else if (use_tables) {
         std.mem.sort(u32, stack_sizes.items, {}, std.sort.asc(u32));
         const sizes = stack_sizes.items;

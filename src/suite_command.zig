@@ -304,7 +304,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\--timeout sets the total deadline per target.
             \\--certify requests LRAT proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
-            \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
+            \\--sentinel reports how much the speed of the machine changed during each benchmark.
             \\--shrink-findings requests a short minimization of captured fuzz failures.
             \\--agent prints one compact Markdown repair report on stdout (also ROC_STAR_AGENT=1).
             \\
@@ -1941,6 +1941,9 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
             if (options.sentinel) try args.append(a, "--drift-sentinel");
+            // Recording stacks can take longer than the runs. It must not use
+            // up the time that the measurements need.
+            if (options.timeout) |timeout| try args.append(a, try std.fmt.allocPrint(a, "--profile-time={d}", .{@as(f64, @floatFromInt(timeout)) / 2000}));
             if (options.probe) |probe| if (probe.sizes) |sizes| {
                 try args.append(a, try std.fmt.allocPrint(a, "--sizes={s}", .{sizes}));
             };

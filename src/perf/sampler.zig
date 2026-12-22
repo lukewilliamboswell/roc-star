@@ -70,10 +70,17 @@ pub const Stats = struct {
     no_context: u64 = 0,
     /// Samples deeper than `max_frames`, whose middle frames are left out.
     elided: u64 = 0,
+    /// Samples whose walk stopped at `unwind.max_walk` frames, on Windows;
+    /// elsewhere the unwinder counts them.
+    too_deep: u64 = 0,
     /// Return addresses recorded.
     frames: u64 = 0,
     max_stack_bytes: u64 = 0,
     max_depth: u64 = 0,
+    /// Time the measured thread was ready to run but had no CPU, in ns. Known
+    /// on Windows only: its sampler sees a waiting thread as well as a running
+    /// one, so no missed sample tells.
+    waited_ns: u64 = 0,
     /// Time spent inside the handler, in `tickerNow` units.
     handler_ticks: u64 = 0,
 };
@@ -294,8 +301,9 @@ fn ticker(_: ?*anyopaque) callconv(.c) ?*anyopaque {
 
 extern fn star_start_sampler(us: u32, callback: *const @TypeOf(windowsSample), inside: *const bool, boundary: *const usize) c_int;
 extern fn star_stop_sampler() void;
+extern fn star_sampler_times(waited: *u64, paused: *u64) void;
 
-fn windowsSample(pc: usize, depth: usize, frames: [*]const usize, len: usize, complete: c_int) callconv(.c) void {
+fn windowsSample(pc: usize, depth: usize, frames: [*]const usize, len: usize, walked: usize, complete: c_int) callconv(.c) void {
     stats.ticks += 1;
     if (pc == 0) {
         stats.outside += 1;
@@ -306,15 +314,17 @@ fn windowsSample(pc: usize, depth: usize, frames: [*]const usize, len: usize, co
         return;
     }
     const slot = words[used..];
-    slot[0] = len | (if (complete != 0) header_complete else 0);
+    slot[0] = len | (if (complete != 0) header_complete else 0) | (if (walked > len) header_elided else 0);
     slot[1] = pc;
     slot[2] = depth;
     @memcpy(slot[tables_header_words..][0..len], frames[0..len]);
     used += tables_header_words + len;
     stats.frames += len;
     if (complete == 0) stats.incomplete += 1;
+    if (complete == 0 and walked == unwind.max_walk) stats.too_deep += 1;
+    if (walked > len) stats.elided += 1;
     stats.max_stack_bytes = @max(stats.max_stack_bytes, depth);
-    stats.max_depth = @max(stats.max_depth, len);
+    stats.max_depth = @max(stats.max_depth, walked);
     _ = @atomicRmw(u64, &stats.samples, .Add, 1, .monotonic);
 }
 
@@ -338,7 +348,11 @@ pub fn start(interval_us: u32, requested: Mode) !void {
 }
 
 pub fn stop() void {
-    if (native.windows) return star_stop_sampler();
+    if (native.windows) {
+        star_stop_sampler();
+        star_sampler_times(&stats.waited_ns, &stats.handler_ticks);
+        return;
+    }
     if (mode == .ticker) {
         @atomicStore(bool, &ticker_running, false, .release);
         _ = std.c.pthread_join(ticker_thread, null);

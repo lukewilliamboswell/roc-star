@@ -304,13 +304,35 @@ fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     return try growth(a, try copy(a, over, 0), try copy(a, over, 1), try copy(a, over, 3), try copy(a, over, 2));
 }
 
+/// `failed` is what the case's process left: where it was, its message, and
+/// how it ended. After a crash's own message, the end adds nothing.
 pub fn benchCase(a: Allocator, label: []const u8, failed: []const u8) ![]const u8 {
-    return try print(a, "Case `{s}` failed: {s}", .{ label, plain(a, failed) });
+    const in_setup = std.mem.startsWith(u8, failed, "in setup: ");
+    var message = failed;
+    for ([_][]const u8{ "in setup: ", "in run: " }) |where| {
+        if (std.mem.startsWith(u8, message, where)) message = message[where.len..];
+    }
+    if (std.mem.startsWith(u8, message, "[roc crashed] ") or std.mem.startsWith(u8, message, "[roc expect failed] ")) {
+        if (std.mem.endsWith(u8, message, ")")) if (std.mem.lastIndexOf(u8, message, " (")) |end| {
+            message = message[0..end];
+        };
+    }
+    return try print(a, "Case `{s}` failed{s}: {s}", .{ label, if (in_setup) " in setup" else "", plain(a, message) });
 }
 
-/// `class` is the fitted growth of `metric` along `axis`.
+test "a crashed benchmark case is told in the crash's own words" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("Case `size 9` failed: too large", try benchCase(a, "size 9", "in run: [roc crashed] too large (exited with status 1)"));
+    try std.testing.expectEqualStrings("Case `size 9` failed in setup: no (more) room", try benchCase(a, "size 9", "in setup: [roc crashed] no (more) room (exit code 1)"));
+    try std.testing.expectEqualStrings("Case `size 9` failed: timed out after 5 s (--timeout)", try benchCase(a, "size 9", "timed out after 5 s (--timeout)"));
+}
+
+/// `class` is the fitted growth of `metric` along `axis`. Since 0.12 the time
+/// is CPU time, and before it was wall time.
 pub fn growth(a: Allocator, metric: []const u8, class: []const u8, axis: []const u8, limit: []const u8) ![]const u8 {
-    const subject = if (is(metric, "ns")) "Wall time" else if (is(metric, "instructions")) "The instruction count" else try print(a, "`{s}`", .{metric});
+    const subject = if (is(metric, "ns")) "Time" else if (is(metric, "instructions")) "The instruction count" else try print(a, "`{s}`", .{metric});
     return try print(a, "{s} grows {s}, over the declared {s} limit", .{ subject, try growthWords(a, class, axis), limit });
 }
 
@@ -399,7 +421,7 @@ test "reasons hold no marks or error names" {
     try std.testing.expectEqualStrings("cannot read log", plain(a, "CannotReadLog"));
     try std.testing.expectEqualStrings("Target exceeded its deadline", plain(a, "Target exceeded its deadline"));
     try std.testing.expectEqualStrings("too large", plain(a, "[roc crashed] too large\n[roc-star bench] the case that failed"));
-    try std.testing.expectEqualStrings("Wall time grows quadratically with size (n^2.03), over the declared Linear limit", try growth(a, "ns", "n^2.03 (quadratic)", "size", "Linear"));
+    try std.testing.expectEqualStrings("Time grows quadratically with size (n^2.03), over the declared Linear limit", try growth(a, "ns", "n^2.03 (quadratic)", "size", "Linear"));
     for ([_][2][]const u8{
         .{ "linear", "linearly with size" },
         .{ "n log n", "as n log n with size" },
