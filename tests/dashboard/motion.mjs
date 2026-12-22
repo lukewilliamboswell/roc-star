@@ -23,7 +23,7 @@ const recorder = `(() => {
       motion.frames.push({
         at: Math.round(now - motion.start), y: Math.round(scrollY), width: Math.round(document.body.getBoundingClientRect().width), height: document.documentElement.scrollHeight,
         nav: seen(find("nav.suite-navigation")), bar: seen(find("nav.suite-navigation")) ? box(find("nav.suite-navigation")).concat(find("nav.suite-navigation").offsetHeight) : null,
-        next: seen(next) ? box(next)[0] : null, position: find(".suite-pager")?.innerText.replace(/[^0-9a-z ]/g, "").trim() ?? "",
+        next: seen(next) ? box(next)[0] : null, position: find(".suite-pager")?.innerText.match(/\\d+ of \\d+/)?.[0] ?? "",
         title: seen(find("[data-testid=suite-target-title]")) ? find("[data-testid=suite-target-title]").textContent : "",
         content: seen(evidence) && evidence.innerText.trim() !== "", waiting: !!find("[data-testid=suite-waiting]") || /Loading/.test(main?.innerText ?? ""),
         said: find("[data-testid=suite-waiting]") ? seen(find("[data-testid=suite-waiting] p")) : /Loading/.test(main?.innerText ?? ""),

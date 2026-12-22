@@ -102,22 +102,22 @@ CheckPage := [].{
 					],
 				),
 				CheckPage.detail_section(props.data, details, props.kept.tab),
-				Engine.element(
-					"details",
-					[Engine.class("check-share"), Engine.test_id("check-share")],
-					[
-						Engine.element("summary", [], [Engine.text("Summary for a bug report")]),
-						CheckPage.fresh(
-							props.data,
-							|| CheckPage.snippet({
+				CheckPage.fresh(
+					props.data,
+					|| Engine.element(
+						"details",
+						[Engine.class("check-share"), Engine.test_id("check-share")],
+						[
+							Engine.element("summary", [], [Engine.text("Summary for a bug report")]),
+							CheckPage.snippet({
 								id: "summary",
 								title: "What the summary holds",
 								copy: "Copy report summary",
 								note: "It has no access token, file path, input or source. Read the names before you share it.",
 								text: props.data.map2(props.row, CheckPage.summary),
 							}),
-						),
-					],
+						],
+					),
 				),
 			],
 		)

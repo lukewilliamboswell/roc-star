@@ -204,6 +204,16 @@ async function copied() {
   return found;
 }
 
+/** Whether a text gives the recorded reason of a failure. The page says two
+    reasons in words of its own, and must keep each figure and message. */
+function gives_reason(text, reason) {
+  if (plain(text).includes(plain(reason))) return true;
+  const budget = reason.match(/^`\w+` is (\d+), over its budget of (\d+)/);
+  if (budget) return plain(text).includes(`used ${budget[1]} `) && plain(text).includes(`budget was ${budget[2]}`);
+  const stopped = reason.match(/^Not profiled: an input crashed with (".*")/s);
+  return !!stopped && plain(text).includes(plain(`Profiling stopped when an input crashed with ${stopped[1]}`));
+}
+
 /** Facts from SQLite that the first tab of a check must show. */
 async function check_facts(server, target, { first, all, badges, states }) {
   const { sql } = server;
@@ -211,7 +221,7 @@ async function check_facts(server, target, { first, all, badges, states }) {
   const has = (text, what, seen = first) => { if (!plain(seen).includes(plain(text))) fail(at, "fact", `${what} is recorded as "${clean(text)}" and is not on the page`); };
   const never = (pattern, why, seen = all) => { const match = seen.match(pattern); if (match) fail(at, "verdict", `the page says "${match[0]}", but ${why}`); };
   if (["finding", "error"].includes(target.status)) {
-    if (target.failure_reason) has(target.failure_reason, "the reason");
+    if (target.failure_reason) { if (!gives_reason(first, target.failure_reason)) has(target.failure_reason, "the reason"); }
     else fail(at, "fact", "the recording has no reason for this failure");
   }
   const id = target.target_id;
@@ -268,7 +278,9 @@ async function check_links(server, target) {
 /** A page names every limit its recording holds, and never denies one. */
 async function check_limits(server, target) {
   const at = `${target.kind} "${target.name}"`;
-  const measured = measured_kinds.includes(target.kind);
+  // A profile that stopped before its first input has no figure to distort.
+  const [{ inputs }] = await server.sql(`SELECT count(*) AS inputs FROM profile_inputs WHERE target_id=${target.target_id}`);
+  const measured = measured_kinds.includes(target.kind) && (target.kind !== "profile" || inputs > 0);
   const said = plain(await evaluate(`document.querySelector("[data-testid=check-unchecked]")?.innerText ?? ""`));
   const [run] = await server.sql("SELECT instrumented FROM run_meta");
   // The page says these in words of its own.
@@ -301,7 +313,7 @@ async function check_overview(server, when) {
     const row = rows[target.target_id];
     if (!row) { fail(at, "fact", `no row for ${target.kind} "${target.name}"`); continue; }
     if (!row.includes(target.name)) fail(at, "fact", `the row for target ${target.target_id} does not name "${target.name}"`);
-    if (["finding", "error"].includes(target.status) && !(target.failure_reason && plain(row).includes(plain(target.failure_reason)))) fail(at, "fact", `the row for ${target.kind} "${target.name}" does not say why it failed: "${row}"`);
+    if (["finding", "error"].includes(target.status) && !(target.failure_reason && gives_reason(row, target.failure_reason))) fail(at, "fact", `the row for ${target.kind} "${target.name}" does not say why it failed: "${row}"`);
     if (target.kind === "profile") {
       const [{ inputs }] = await server.sql(`SELECT count(*) AS inputs FROM profile_inputs WHERE target_id=${target.target_id} AND probe_seq=0`);
       const said = row.match(/(\d[\d,]*) inputs?\b/);
