@@ -21,6 +21,7 @@ import src/Files
 import src/Integrity
 import src/Project
 import src/ReportAssets
+import src/SbomPackages
 import src/Script
 import src/WeaverCli
 
@@ -45,6 +46,9 @@ main! = |raw_args| {
 		Err(SignalsReleaseMismatch(found)) => return Script.fail!("report/app/main.roc names ${found}, but the runtime files are pinned to roc-signals ${ReportAssets.signals_version}: change both together, in scripts/src/ReportAssets.roc")
 	}
 	roc = Script.roc!()?
+	# What the app is built from ships inside the host, dependencies included.
+	tree = Str.from_utf8_lossy(roc.capture!(["deps", "main.roc"], source, [])?)
+	SbomPackages.check(SbomPackages.load!(root)?, SbomPackages.listed(tree), "contains")?
 	# `roc build` still writes a module when the app has errors, so check first.
 	in_app!(roc, source, ["check", "main.roc"])?
 	if !options.skip_tests {

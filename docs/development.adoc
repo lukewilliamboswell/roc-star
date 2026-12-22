@@ -200,6 +200,13 @@ as its `download`, its SHA-256 and license, and a `dependsOn` relationship from
 `Subject` with scope `runtime`. The supply-chain check refuses a URL without
 one. `THIRD_PARTY_LICENSES.md` lists only what the bundle contains or links, and
 editing it changes the linker-input fingerprint.
+Update a dashboard package:: The packages `report/app/main.roc` names, and their
+own dependencies, are compiled into the module the host embeds. Give each one a
+reviewed component in `sbom/composition.json` in the same way, with a `contains`
+relationship from `Subject`. The supply-chain check refuses a package the header
+names without one, and `check-report` refuses any other in the tree `roc deps`
+prints. For roc-signals, change the version and digests in
+`scripts/src/ReportAssets.roc` too.
 Keep the SBOM composition current:: `sbom/composition.json` gives every input
 `Blueprint.roc` declares (each source, tool, fetched program on each system,
 script package and task) a disposition. A new task, tool or system needs an
