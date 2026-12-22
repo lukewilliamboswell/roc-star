@@ -3317,6 +3317,181 @@ ProveAndCheckInternal(input, v, out) : {
 	valid : input -> Bool,
 }
 
+# -- What a term skips -------------------------------------------------------
+#
+# A term runs only what it needs. The branch of an `if` that is not taken, and
+# the elements of a table that are not read, may crash without anybody
+# noticing. Compiled Roc computes a value where it is bound and builds a whole
+# list before it reads one element, so the same function can crash there.
+
+is_truth_term : Term, List(Term) -> Bool
+is_truth_term = |term, defs| match term {
+	Truth(_) | Flag(_) | Overflows(_, _, _) | Compare(_, _, _) | SignedOverflows(_, _, _) | SignedCompare(_, _, _) | Not(_) | All(_) | Any(_) | Implies(_, _) | Same(_, _) => Bool.True
+	Choose(_, a, _) => is_truth_term(a, defs)
+	Shared(_, inner) => is_truth_term(inner, defs)
+	Given(inner_defs, body) => is_truth_term(body, inner_defs)
+	Ref(id) => match defs.get(id) {
+		Ok(def) => is_truth_term(def, defs.take_first(id))
+		Err(_) => Bool.False
+	}
+	_ => Bool.False
+}
+
+# True for every value of the term, and a crash where the term crashes.
+touching : Term, List(Term) -> Term
+touching = |term, defs| if is_truth_term(term, defs) {
+	Same(term, term)
+} else {
+	Compare(Eq, term, term)
+}
+
+# The operands that always run, and those that run only when chosen.
+operands : Term -> { always : List(Term), chosen : List(Term) }
+operands = |term| match term {
+	Choose(c, a, b) => { always: [c], chosen: [a, b] }
+	Select(items, idx) => { always: [idx], chosen: items }
+	SelectOr(items, idx, fallback) => { always: [idx], chosen: items.append(fallback) }
+	Update(items, idx, val, _) => { always: [idx], chosen: items.append(val) }
+	Implies(a, b) => { always: [a], chosen: [b] }
+	All(items) | Any(items) => { always: items.take_first(1), chosen: items.drop_first(1) }
+	_ => { always: Term.operation(term).args, chosen: [] }
+}
+
+# Can running the term crash, as far as its operators tell? `marks` answers for
+# the definitions.
+may_crash : Term, List(Bool) -> Bool
+may_crash = |term, marks| match term {
+	Arith(Plus, _, _) | Arith(Minus, _, _) | Arith(Times, _, _) | Arith(Div, _, _) | Arith(Rem, _, _) => Bool.True
+	Resize(Checked, _, _) | Signed(_, _, _) | SignedResize(_, _) | SignedDiv(_, _, _) | Select(_, _) => Bool.True
+	Ref(id) => marks.get(id) ?? Bool.False
+	_ => operands(term).always.any(|part| may_crash(part, marks))
+}
+
+max_skipped_parts : U64
+max_skipped_parts = 8
+
+SkippedParts : { parts : List(Term), visited : List(U64) }
+
+# Up to `max_skipped_parts` operands that may be skipped and may crash.
+# `Everywhere` also looks behind `and`, `or` and `implies`, which are how a
+# claim guards its own arithmetic.
+collect_skipped : Term, List(Term), List(Bool), [Everywhere, InValues], SkippedParts -> SkippedParts
+collect_skipped = |term, defs, marks, where_, state| if state.parts.len() >= max_skipped_parts {
+	state
+} else {
+	match term {
+		Ref(id) => if state.visited.contains(id) {
+			state
+		} else {
+			match defs.get(id) {
+				Ok(def) => collect_skipped(def, defs, marks, where_, { ..state, visited: state.visited.append(id) })
+				Err(_) => state
+			}
+		}
+		_ => {
+			{ always, chosen } = operands(term)
+			guard = match term {
+				Implies(_, _) | All(_) | Any(_) => Bool.True
+				_ => Bool.False
+			}
+			var $state = state
+			for part in chosen {
+				if (where_ == Everywhere or !guard) and $state.parts.len() < max_skipped_parts and may_crash(part, marks) and !$state.parts.contains(part) {
+					$state = { ..$state, parts: $state.parts.append(part) }
+				}
+			}
+			for part in always.concat(chosen) {
+				$state = collect_skipped(part, defs, marks, where_, $state)
+			}
+			$state
+		}
+	}
+}
+
+split_definitions : Term -> (List(Term), Term)
+split_definitions = |term| match term {
+	Given(defs, body) => (defs, body)
+	_ => ([], term)
+}
+
+skipped_parts : List(Term), Term, [Everywhere, InValues] -> List(Term)
+skipped_parts = |defs, body, where_| {
+	var $marks = []
+	for def in defs {
+		$marks = $marks.append(may_crash(def, $marks))
+	}
+	collect_skipped(body, defs, $marks, where_, { parts: [], visited: [] }).parts
+}
+
+# Values that meet the premise and on which the part crashes.
+crashing_part : List(Engine.Decl), List(Term), Term, Term, U64 -> Try(List(U64), [NoSuchValues])
+crashing_part = |decls, defs, premise, part, budget| {
+	compiled = Engine.compile(decls, under_definitions(defs, Implies(premise, touching(part, defs)))) ? |_| NoSuchValues
+	answer = Engine.one_within(compiled, Failing, [], budget) ? |_| NoSuchValues
+	match answer {
+		Values(values) => if Term.holds(under_definitions(defs, premise), values) == Ok(Bool.True) {
+			Ok(values)
+		} else {
+			Err(NoSuchValues)
+		}
+		_ => Err(NoSuchValues)
+	}
+}
+
+# The search for inputs worth trying is an extra, so it gets a small budget.
+probe_budget : U64
+probe_budget = 2_000
+
+# A proved claim that skips a crash says so, with values where it happens.
+skipped_note : Engine.Compiled, Str -> List(WorkerNotePayload)
+skipped_note = |compiled, name| {
+	(defs, body) = split_definitions(compiled.term)
+	parts = skipped_parts(defs, body, InValues)
+	if parts.is_empty() {
+		return []
+	}
+	paths = collect_premise_paths(compiled.term).paths
+	premise = match paths {
+		[] => Truth(Bool.True)
+		_ => Any(paths.map(|path| All(path.map(|p| p.term))))
+	}
+	for part in parts {
+		match crashing_part(compiled.decls, defs, premise, part, probe_budget) {
+			Ok(values) => return [
+				{
+					severity: "info",
+					code: "solve_skipped_crash",
+					trust_level: "full",
+					message: "'${name}' skips a part that would crash on the inputs ${Str.join_with(values.map(U64.to_str), ", ")}. The proof does not cover that part. A compiled function that computes it before choosing crashes there.",
+				},
+			]
+			Err(NoSuchValues) => {}
+		}
+	}
+	[]
+}
+
+# Corners of the declared ranges: every variable at its lowest, every one at
+# its highest, and each of the first four at one end with the rest at the
+# other.
+corners : List(Engine.Decl) -> List(List(U64))
+corners = |decls| {
+	lowest = decls.map(|d| d.lo)
+	highest = decls.map(|d| d.hi)
+	var $out = [lowest, highest]
+	for i in range_u64(0, U64.min(decls.len(), 4)) {
+		for values in [
+			lowest.map_with_index(|value, at| if at == i (highest.get(at) ?? value) else value),
+			highest.map_with_index(|value, at| if at == i (lowest.get(at) ?? value) else value),
+		] {
+			if !$out.contains(values) {
+				$out = $out.append(values)
+			}
+		}
+	}
+	$out
+}
+
 # Term.shared is idempotent. A nested pair of Shared nodes can only be
 # constructed here, never by calling .shared() on an unrelated equal term.
 mark_output : Term -> Term
@@ -3355,7 +3530,23 @@ prove_and_check_with = |config| {
 		given_pair: Pair(premise, bound_claim),
 		required_symbolic: Required(shared_sym),
 	})
-	proof_target = Solve.group(proof_name, [proof_spec])
+	proof_target = Solve.group(
+		proof_name,
+		[
+			match config.seed {
+				Seeded(_) => proof_spec
+				Unseeded => with_note(
+					proof_spec,
+					{
+						severity: "info",
+						code: "solve_pair_without_seed",
+						trust_level: "full",
+						message: "'${check_name}' has no `seed`, so it cannot try the ends of the ranges or the inputs on which '${proof_name}' skips a crash. Its inputs come from its own examples and generator. Set `seed: Seeded(...)`.",
+					},
+				)
+			},
+		],
+	)
 	examples = match config.seed {
 		Unseeded => config.examples
 		Seeded(lower) => {
@@ -3363,23 +3554,66 @@ prove_and_check_with = |config| {
 			given = premise
 			budget = config.budget
 			label = config.name
-			seeded = Fuzz.example({
-				name: "${label}-witness",
-				revision: "1",
-				make: || {
-					match validate_bound_claim(vars, shared_sym, bound_claim) {
-						Err(prob) => crash "Solve.prove_and_check: bound claim validation failed (${Str.inspect(prob)}) for \"${label}\""
-						Ok({}) => {}
+			decls = d.source.decls
+			frozen_given = frozen.given
+			witness_input = || {
+				match validate_bound_claim(vars, shared_sym, bound_claim) {
+					Err(prob) => crash "Solve.prove_and_check: bound claim validation failed (${Str.inspect(prob)}) for \"${label}\""
+					Ok({}) => {}
+				}
+				match Solve.find_within(vars, |v| given(v).both(bound_claim(v)), budget) {
+					Ok(Found(witness)) => lower(witness)
+					Ok(None) => crash "Solve.prove_and_check: no witness satisfies given and claim for \"${label}\""
+					Ok(GaveUp(eff)) => crash "Solve.prove_and_check: witness search gave up after ${eff.conflicts.to_str()} conflicts for \"${label}\""
+					Err(prob) => crash "Solve.prove_and_check: witness search failed (${Str.inspect(prob)}) for \"${label}\""
+				}
+			}
+			seeded = Fuzz.example({ name: "${label}-witness", revision: "1", make: witness_input })
+			# The ends of the ranges, each moved to the nearest values that
+			# meet `given`.
+			at_ends = corners(decls).map_with_index(
+				|corner, i| Fuzz.example({
+					name: "${label}-boundary-${(i + 1).to_str()}",
+					revision: "1",
+					make: || {
+						fits = match frozen_given {
+							Ok(term) => Term.holds(term, corner) == Ok(Bool.True)
+							Err(_) => Bool.False
+						}
+						if fits {
+							lower(fill(vars, corner))
+						} else {
+							match Solve.find_near_within(vars, given, corner, probe_budget) {
+								Ok(Found(near)) => lower(near)
+								_ => witness_input()
+							}
+						}
+					},
+				}),
+			)
+			# Inputs on which something that the term skips would crash.
+			paired = Term.elaborate(Implies(claim_term(g), touching(Term.shared(raw), [])))
+			skipping = match paired {
+				Ok(whole) => {
+					(defs, body) = split_definitions(whole)
+					match body {
+						Implies(met, touched) => skipped_parts(defs, touched, Everywhere).map(|part| (defs, met, part))
+						_ => []
 					}
-					match Solve.find_within(vars, |v| given(v).both(bound_claim(v)), budget) {
-						Ok(Found(witness)) => lower(witness)
-						Ok(None) => crash "Solve.prove_and_check: no witness satisfies given and claim for \"${label}\""
-						Ok(GaveUp(eff)) => crash "Solve.prove_and_check: witness search gave up after ${eff.conflicts.to_str()} conflicts for \"${label}\""
-						Err(prob) => crash "Solve.prove_and_check: witness search failed (${Str.inspect(prob)}) for \"${label}\""
-					}
-				},
-			})
-			config.examples.append(seeded)
+				}
+				Err(_) => []
+			}
+			at_skips = skipping.map_with_index(
+				|(defs, met, part), i| Fuzz.example({
+					name: "${label}-skipped-${(i + 1).to_str()}",
+					revision: "1",
+					make: || match crashing_part(decls, defs, met, part, probe_budget) {
+						Ok(values) => lower(fill(vars, values))
+						Err(NoSuchValues) => witness_input()
+					},
+				}),
+			)
+			config.examples.append(seeded).concat(at_ends).concat(at_skips)
 		}
 	}
 	check_target = cross_check_target_with({
@@ -3691,6 +3925,11 @@ conditional_bridge = |Solve.ClaimSpec.(spec)| {
 		trust_level: "caveat",
 		message: "Bridge '${spec.name}' applies only to linked pairs. Enable Total(witness) to check coverage of the previous frontier.",
 	}
+	with_note(Solve.ClaimSpec.(spec), note)
+}
+
+with_note : Solve.ClaimSpec, WorkerNotePayload -> Solve.ClaimSpec
+with_note = |Solve.ClaimSpec.(spec), note| {
 	Solve.ClaimSpec.(
 		{
 			name: spec.name,
@@ -4226,9 +4465,15 @@ run_claim! = |config, index, certify_override| {
 						Ok(items) => Telemetry.array(items.map(Telemetry.string))
 						Err(NoDropped) => "null"
 					}
+					# A budget did not run out here, so the reason must not say so.
+					unsettled = if result.verdict == "GaveUp" and result.notes.any(|note| note.code == proof_too_large_code) {
+						[("error_message", Telemetry.string("its proof is larger than the checker accepts, and a certificate was asked for"))]
+					} else {
+						[]
+					}
 					Telemetry.row!(
 						7,
-						fields.concat([
+						fields.concat(unsettled).concat([
 							("verdict", Telemetry.string(result.verdict)),
 							("certified", Telemetry.boolean(result.certified)),
 							("certify_requested", Telemetry.boolean(result.certify_requested)),
@@ -4303,10 +4548,13 @@ auto_certify_skipped_conflicts_note = |name, conflicts| {
 	message: "Skipped automatic Binary LRAT certification for '${name}' (${conflicts.to_str()} conflicts exceeds Auto limit ${Solve.auto_certify_max_conflicts.to_str()}); set certify: Always or pass --certify to force certification.",
 }
 
+proof_too_large_code : Str
+proof_too_large_code = "solve_certify_proof_too_large"
+
 proof_too_large_note : Str -> WorkerNotePayload
 proof_too_large_note = |name| {
 	severity: "info",
-	code: "solve_certify_proof_too_large",
+	code: proof_too_large_code,
 	trust_level: "full",
 	message: "The Binary LRAT proof for '${name}' is larger than the checker accepts, so the answer is not certified.",
 }
@@ -4334,7 +4582,7 @@ proof_notes = |solved, compiled, auto_skipped, name, clauses| {
 	if folds_to_true(compiled) {
 		$notes = $notes.append(folded_note(name))
 	}
-	$notes
+	$notes.concat(skipped_note(compiled, name))
 }
 
 # An open question: the budget ran out, or a certificate was asked for and the
