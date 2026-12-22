@@ -211,7 +211,7 @@ WitnessView := [].{
 					[
 						"A byte that cannot be printed is written as \\x and two hex digits.",
 						if cut_ {
-							"Only the first ${pairs.len().to_str()} bytes are shown. The raw input has all ${Fmt.grouped(count)}."
+							"Only the first ${pairs.len().to_str()} bytes are shown. The stored input has all ${Fmt.grouped(count)}."
 						} else {
 							""
 						},
@@ -393,7 +393,7 @@ WitnessView := [].{
 				Engine.when(has_text, || WitnessView.copy_text("Copy text", look.map(|l| l.text)), || Engine.text("")),
 				Engine.when(
 					row.map2(look, |r, l| !l.hex.is_empty() and l.hex.count_utf8_bytes() == Decode.uint(r, "byte_len") * 2),
-					|| WitnessView.copy_text("Copy hex", look.map(|l| l.hex)),
+					|| WitnessView.copy_text("Copy stored hex", look.map(|l| l.hex)),
 					|| Engine.text(""),
 				),
 				save,
@@ -460,7 +460,7 @@ WitnessView := [].{
 						|mode|
 							if mode == "save" {
 								Html.button(
-									"Save the raw input",
+									"Save the stored input",
 									[],
 									state.update_by(
 										id.lift(),
@@ -475,7 +475,7 @@ WitnessView := [].{
 									if mode == "retry" {
 										"Try the download again"
 									} else {
-										"Download the raw input"
+										"Download the stored input"
 									},
 									[],
 									state.update(|r| { ..r, serial: r.serial + 1 }),

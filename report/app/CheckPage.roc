@@ -93,13 +93,17 @@ CheckPage := [].{
 						CheckPage.related(links, props.token, props.kept.ahead),
 					],
 				),
-				Engine.element(
-					"section",
-					[Engine.class("check-section"), Engine.test_id("check-unchecked")],
-					[
-						Html.h2("What was not checked", ""),
-						CheckPage.gap_list(gaps),
-					],
+				Engine.when(
+					gaps.map(|xs| !xs.is_empty()),
+					|| Engine.element(
+						"section",
+						[Engine.class("check-section"), Engine.test_id("check-unchecked")],
+						[
+							Html.h2("What was not checked", ""),
+							CheckPage.gap_list(gaps),
+						],
+					),
+					|| Engine.text(""),
 				),
 				CheckPage.detail_section(props.data, details, props.kept.tab),
 				CheckPage.fresh(
@@ -113,7 +117,7 @@ CheckPage := [].{
 								id: "summary",
 								title: "What the summary holds",
 								copy: "Copy report summary",
-								note: "It has no access token, file path, input or source. Read the names before you share it.",
+								note: "It leaves out the access token, the saved input and the source code. Look for private details in the names and notes before you share it.",
 								text: props.data.map2(props.row, CheckPage.summary),
 							}),
 						],
@@ -202,16 +206,12 @@ CheckPage := [].{
 	}
 
 	gap_list : Signal(ctx, List(Str)) -> Elem(ctx)
-	gap_list = |gaps| Engine.when(
-		gaps.map(|xs| xs.is_empty()),
-		|| Html.p("The recording lists nothing that was left out.", ""),
-		|| Engine.element(
-			"ul",
-			[Engine.class("check-list")],
-			[
-				Engine.each(gaps.map(|xs| Engine.Rows.by_position(xs)), |gap| Engine.element("li", [], [CheckPage.rich(gap.item())])),
-			],
-		),
+	gap_list = |gaps| Engine.element(
+		"ul",
+		[Engine.class("check-list")],
+		[
+			Engine.each(gaps.map(|xs| Engine.Rows.by_position(xs)), |gap| Engine.element("li", [], [CheckPage.rich(gap.item())])),
+		],
 	)
 
 	## Sentences mark a name from the user's code with backticks.
