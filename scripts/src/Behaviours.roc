@@ -57,13 +57,13 @@ Behaviours := [].{
 		state : Try(List(RecordedFact), [Missing]),
 		files : Try(List(FileFact), [Missing]),
 		requests : Try(List(Request), [Missing]),
-		not_on : Try({ windows : Str }, [Missing]),
-		known_defect : Try({ waits_for : Str, shows : Str }, [Missing]),
+		not_on : Try({ windows : Try(Str, [Missing]), linux : Try(Str, [Missing]), macos : Try(Str, [Missing]) }, [Missing]),
+		known_defect : Try({ issue : U64, waits_for : Str, shows : Str }, [Missing]),
 	}
 
 	Program : { name : Str, source : Str, options : List(Str), budget_ms : U64 }
 
-	Table : { schema : U64, budget_ms : U64, programs : List(Program), rows : List(Row), without_row : List({ id : Str, promise : Str, because : Str }) }
+	Table : { schema : U64, budget_ms : U64, programs : List(Program), rows : List(Row), without_row : List({ id : Str, promise : Str, because : Str, untested : Try(Str, [Missing]) }) }
 
 	load! : Path => Try(Table, _)
 	load! = |root| {
@@ -92,6 +92,29 @@ Behaviours := [].{
 		"passes" => other == "fails" or other == "not judged"
 		"fails" => other == "passes"
 		_ => other == "passes" or other == "fails"
+	}
+
+	## Whether another program beside it could change what the row shows: it
+	## measures time or memory, or something happens to it at a moment.
+	runs_alone : Row -> Bool
+	runs_alone = |row| {
+		setups = (row.setup ?? []).map(|step| step.run ?? [])
+		limits = ["--time", "--timeout", "--query-timeout", "--memory-limit", "--max-ns", "--max-growth=ns", "--crash-probe-timeout"]
+		row.event != Err(Missing) or [row.run].concat(setups).any(|run| run.any(|word| ["bench", "profile", "--only=profile", "--only=bench"].contains(word) or limits.any(|limit| word.starts_with(limit))))
+	}
+
+	## Share the rows among `workers`, each to the one with the least to do so
+	## far, the longest rows first.
+	shares : List(Row), U64 -> List(List(Str))
+	shares = |rows, workers| {
+		longest_first = rows.sort_with(|a, b| if (a.budget_ms > b.budget_ms) Before else if (a.budget_ms < b.budget_ms) After else Same)
+		var $shares = List.repeat({ names: [], total: 0 }, U64.max(workers, 1))
+		for row in longest_first {
+			least = $shares.fold(U64.highest, |found, share| U64.min(found, share.total))
+			at = $shares.find_first_index(|share| share.total == least) ?? 0
+			$shares = $shares.map_with_index(|share, index| if (index == at) { names: share.names.append(Behaviours.name(row)), total: share.total + row.budget_ms } else share)
+		}
+		$shares.map(|share| share.names).keep_if(|names| !names.is_empty())
 	}
 
 	## A row that no option can make shorter says why, and is still bounded.
@@ -126,6 +149,9 @@ Behaviours := [].{
 				}
 				Err(Fits) => {}
 			}
+			if row.verdict == "refuses" and row.exit == 0 {
+				$found = $found.append("${this}: a command that refuses does not exit with 0")
+			}
 			if !table.programs.any(|program| program.name == row.program) {
 				$found = $found.append("${this}: no program is called ${row.program}")
 			}
@@ -137,8 +163,7 @@ Behaviours := [].{
 				$found = $found.append("${this}: no twin has the opposite verdict")
 			}
 		}
-		total = table.rows.fold(0, |sum, row| sum + row.budget_ms) + table.programs.fold(0, |sum, program| sum + program.budget_ms)
-		if (total > table.budget_ms) $found.append("the rows and programs may take ${total.to_str()} ms, and the table ${table.budget_ms.to_str()} ms") else $found
+		$found
 	}
 }
 
@@ -185,15 +210,20 @@ expect problems_of([passes]) == ["A-01 good: no twin has the opposite verdict"]
 expect problems_of([a_row("A-01", "bad", "fails"), a_row("A-01", "open", "not judged")]) == ["A-01 bad: no twin has the opposite verdict"]
 
 # A twin of another promise counts only when it is named.
-expect problems_of([a_row("A-02", "bad", "fails"), passes, a_row("A-01", "bad", "fails")]) == ["A-02 bad: no twin has the opposite verdict", "the rows and programs may take 6000 ms, and the table 5000 ms"]
+expect problems_of([a_row("A-02", "bad", "fails"), passes, a_row("A-01", "bad", "fails")]) == ["A-02 bad: no twin has the opposite verdict"]
 
 expect problems_of([{ ..a_row("A-02", "bad", "fails"), twin: Ok("A-01 good") }, { ..passes, twin: Ok("A-02 bad") }]) == []
 
 expect problems_of([a_row("A-01", "", "does"), a_row("A-01", "", "does")]) == ["A-01 : two rows have this name", "A-01 : two rows have this name"]
 
-expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_ms: 11_000 }]) == ["A-01 slow: a row over 10 seconds needs `slow_because`", "A-01 slow: no program is called none", "the rows and programs may take 14000 ms, and the table 5000 ms"]
+expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_ms: 11_000 }]) == ["A-01 slow: a row over 10 seconds needs `slow_because`", "A-01 slow: no program is called none"]
 
 expect problems_of([a_row("A-01", "odd", "maybe")]) == ["A-01 odd: unknown verdict maybe"]
+
+# Without this a refusal that reads as a pass would need no twin.
+expect problems_of([a_row("A-01", "asked", "refuses")]) == ["A-01 asked: a command that refuses does not exit with 0"]
+
+expect problems_of([{ ..a_row("A-01", "asked", "refuses"), exit: 2 }]) == []
 
 budget_problem_of : U64, Try(Str, [Missing]) -> Try(Str, [Fits])
 budget_problem_of = |budget_ms, slow_because| Behaviours.budget_problem({ ..passes, budget_ms, slow_because })
@@ -210,8 +240,13 @@ expect budget_problem_of(11_000, Ok(" ")) == Ok("`slow_because` gives no reason"
 
 expect budget_problem_of(1000, Ok("no option ends it sooner")) == Ok("`slow_because` is only for a row over 10 seconds")
 
-# A slow row counts in the total like any other.
-expect problems_of([{ ..a_row("A-01", "slow", "does"), budget_ms: 11_000, slow_because: Ok("no option ends it sooner") }]) == ["the rows and programs may take 14000 ms, and the table 5000 ms"]
+expect Behaviours.shares([a_row("A", "1", "does"), { ..a_row("A", "2", "does"), budget_ms: 2500 }, a_row("A", "3", "does"), a_row("A", "4", "does")], 2) == [["A 2"], ["A 1", "A 3", "A 4"]]
+
+expect Behaviours.shares([passes], 2) == [["A-01 good"]]
+
+expect [["bench"], ["run", "--time=5"], ["suite", "--timeout=2"], ["cost", "in", "--max-ns=1"]].all(|run| Behaviours.runs_alone({ ..passes, run }))
+
+expect !Behaviours.runs_alone({ ..passes, run: ["run", "--runs=5"] })
 
 # The table of this commit keeps the rules, before anything is built.
 expect match Behaviours.parse(written) {

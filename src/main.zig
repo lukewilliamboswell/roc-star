@@ -886,6 +886,11 @@ var last_failure: ?[]const u8 = null;
 fn finishRocFailure() noreturn {
     if (crash_probe.inChild()) crash_probe.childUnexpectedFailure();
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
+    // No command has begun: the program is wrong, and no input is to blame.
+    if (held_target == null) {
+        writeErr("roc-star: the program crashed while it made its target, so nothing was checked\n");
+        std.c._exit(2);
+    }
     perf.flushWitnesses();
     if (bench_command.current_case) |name| {
         // A bench case runs in a process of its own; the bench marks the
@@ -1600,6 +1605,7 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
         argv.*[i - 1] = tmp;
     }
     bench_command.run(count, argv.*, .{
+        .hold = &benchHold,
         .target_count = &benchTargetCount,
         .name = &benchName,
         .kind = &benchKind,
@@ -1609,6 +1615,22 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
         .reset = &profileReset,
         .make_input = &makeInput,
     });
+}
+
+/// What Roc held before the case began, and what the case may hold.
+var bench_held_before: u64 = 0;
+var bench_limit: u64 = 0;
+
+fn benchHold(bytes: u64) void {
+    bench_held_before = physical_live_bytes;
+    bench_limit = bytes;
+    memory_limit.stopAt(physical_live_bytes, physical_live_bytes +| bytes, &benchOverLimit);
+}
+
+fn benchOverLimit(held: u64) void {
+    var buffer: [200]u8 = undefined;
+    writeErr(std.fmt.bufPrint(&buffer, memory_limit.mark ++ "Roc held {d} bytes at once for this case, its input included, over the limit of {d} bytes (--memory-limit)\n", .{ held - bench_held_before, bench_limit }) catch unreachable);
+    finishRocFailure();
 }
 
 /// The Bench workloads among the selected targets. They have no property, so a
@@ -2028,10 +2050,7 @@ fn refuseUnknownCommand(argc: c_int, argv: [*][*:0]u8) void {
     if (argc < 2) return;
     const command = std.mem.span(argv[1]);
     if (std.mem.startsWith(u8, command, "-") or std.mem.startsWith(u8, command, "__")) return;
-    for ([_][]const u8{
-        "run",      "check",         "accept",  "explore", "examples", "show",  "replay", "validate", "measure", "retain",
-        "minimize", "reduce-corpus", "profile", "cost",    "bench",    "suite", "report", "serve",    "raw",     "help",
-    }) |known| if (std.mem.eql(u8, command, known)) return;
+    for (commands.target_commands) |one| if (std.mem.eql(u8, command, one)) return;
     writeErr("roc-star: unknown command ");
     writeErr(command);
     writeErr("; TARGET --help lists the commands\n");

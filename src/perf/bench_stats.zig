@@ -559,6 +559,27 @@ pub fn spreadOf(values: []const f64) f64 {
     return @sqrt(squares / @as(f64, @floatFromInt(values.len - 1)));
 }
 
+/// The fewest different sizes above 1 that show how a cost grows, and how many
+/// times the smallest the largest must be. Every growth of a benchmark needs
+/// them.
+pub const min_sizes = 4;
+pub const min_span = 4;
+
+/// Whether these sizes, of which those up to 1 do not count, are enough to
+/// measure a growth.
+pub fn enoughSizes(sizes: []const f64) bool {
+    var distinct: usize = 0;
+    var least = std.math.inf(f64);
+    var most: f64 = 0;
+    for (sizes, 0..) |size, i| {
+        if (size <= 1) continue;
+        least = @min(least, size);
+        most = @max(most, size);
+        distinct += @intFromBool(std.mem.indexOfScalar(f64, sizes[0..i], size) == null);
+    }
+    return distinct >= min_sizes and most >= min_span * least;
+}
+
 /// Fit cost against size, assuming `noise_floor` relative noise per point.
 pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {
     return fitWithNoise(sizes, costs, null);
@@ -566,9 +587,17 @@ pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {
 
 /// Fit cost against size. `noise` is each point's relative standard error
 /// (the spread of its runs, or the sampling error of a profile share), to
-/// which `noise_floor` is added. Needs three points with positive size
-/// spanning a factor of four; a point with no cost is left out.
+/// which `noise_floor` is added. Null without `enoughSizes`; a point with no
+/// cost is left out.
 pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
+    var measured: [max_points]f64 = undefined;
+    var count: usize = 0;
+    for (sizes, costs) |size, cost| {
+        if (size <= 1 or cost <= 0 or !std.math.isFinite(cost) or count == max_points) continue;
+        measured[count] = size;
+        count += 1;
+    }
+    if (!enoughSizes(measured[0..count])) return null;
     var full = fitOnce(sizes, costs, noise) orelse return null;
     // Shapes beyond the polynomials are whole verdicts on their own.
     if (full.low == .exponential or full.low == .irregular or (full.low == .exponential_or_worse and full.power >= max_power - 0.01)) return full;
@@ -585,7 +614,7 @@ pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64)
         if (sz <= 1 or c <= 0) continue;
         if (smallest == null or sz < sizes[smallest.?]) smallest = i;
     }
-    if (full.points < 4 or sizes.len > max_points) return full;
+    if (sizes.len > max_points) return full;
     var ts: [max_points]f64 = undefined;
     var tc: [max_points]f64 = undefined;
     var tn: [max_points]f64 = undefined;
@@ -627,7 +656,6 @@ fn stepOf(sizes: []const f64, costs: []const f64, g: Growth) ?[2]f64 {
         ys[k] = c;
         k += 1;
     }
-    if (k < 3) return null;
     // Sizes arrive sorted from the bench; sort anyway (insertion sort).
     for (1..k) |i| {
         var j = i;
@@ -651,6 +679,8 @@ fn stepOf(sizes: []const f64, costs: []const f64, g: Growth) ?[2]f64 {
     return .{ ns[at], ns[at + 1] };
 }
 
+/// `fitWithNoise` also asks this without the smallest size, so it takes one
+/// size fewer than `min_sizes`.
 fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
     var ns: [max_points]f64 = undefined;
     var ys: [max_points]f64 = undefined;
@@ -676,7 +706,7 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
             max_cost = c;
         }
     }
-    if (k < 3 or max_size < 4 * min_size) return null;
+    if (k < min_sizes - 1 or max_size < min_span * min_size) return null;
     const loglog = leastSquares(lx[0..k], ly[0..k]) orelse return null;
     const p: Points = .{ .n = ns[0..k], .y = ys[0..k], .w = ws[0..k] };
     var g: [max_points]f64 = undefined;
@@ -1235,4 +1265,23 @@ test "bootstrap intervals preserve odd and even median distributions" {
         try std.testing.expect(ci[1] > 510 and ci[1] < 550);
         try std.testing.expectEqual(ci, bootstrapMedian(ordered));
     }
+}
+
+test "a growth takes four different sizes, the largest four times the smallest" {
+    for ([_]struct { []const f64, bool }{
+        .{ &.{ 1000, 4000 }, false },
+        .{ &.{ 1000, 2000, 4000 }, false },
+        .{ &.{ 1000, 2000, 3000, 4000 }, true },
+        .{ &.{ 1000, 2000, 3000, 3900 }, false },
+        .{ &.{ 1000, 1000, 2000, 4000 }, false },
+        .{ &.{ 1, 2, 4, 8 }, false },
+        .{ &.{ 1, 2, 4, 8, 16 }, true },
+        .{ &.{}, false },
+    }) |case| {
+        const sizes, const enough = case;
+        try std.testing.expectEqual(enough, enoughSizes(sizes));
+        try std.testing.expectEqual(enough, fit(sizes, sizes) != null);
+    }
+    // A size without a cost was not measured.
+    try std.testing.expectEqual(null, fit(&.{ 1000, 2000, 4000, 8000 }, &.{ 10, 0, 40, 80 }));
 }

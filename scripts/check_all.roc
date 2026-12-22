@@ -10,6 +10,7 @@ import src/Script
 import src/Files
 
 main! = |_args| {
+	check_promises!()?
 	stable = Script.roc_stable!()?
 	roc = Script.roc!()?
 	check_tooling!(stable)?
@@ -18,6 +19,13 @@ main! = |_args| {
 	check_fuzz_targets!()?
 	check_worktree!()?
 	Script.pass!("Repository checks completed successfully.")
+}
+
+## This is first, and needs no linker input: it takes seconds, and no other
+## failure can hide it.
+check_promises! = || {
+	Script.info!("CHECK", "Looking for what users rely on and no behaviour test names")?
+	Script.command("zig").run!(["run", "src/promises.zig", "-lc"])
 }
 
 check_tooling! = |stable| {
