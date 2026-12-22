@@ -209,7 +209,7 @@ export async function check_overview_motion({ server, page, look, until, settle,
   await settle();
   const places = "JSON.stringify([...document.querySelectorAll('nav.suite-navigation, .suite-lens-tabs .tab')].map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top + scrollY), Math.round(r.width)]; }))";
   const start = await evaluate(places);
-  for (const name of ["By module", "Query with SQL", "Checks"]) {
+  for (const name of ["By module", "Query with SQL", "Targets"]) {
     await evaluate(`[...document.querySelectorAll(".suite-lens-tabs .tab")].find((e) => e.textContent === ${JSON.stringify(name)}).click()`);
     await settle();
     const now = await evaluate(places);

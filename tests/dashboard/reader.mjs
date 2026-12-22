@@ -209,7 +209,7 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
       await open(server, target);
       const main = await evaluate("document.querySelector('main').innerText");
       const passed = main.match(/^.*\b(?:Passed|Proved|within)\b.*$/m)?.[0];
-      if (passes && !/The check without a fault\s+Passed/.test(main)) fail(here, "baseline", "the recorded baseline passed, and the page does not say so");
+      if (passes && !/The original target\s+Passed/.test(main)) fail(here, "baseline", "the recorded baseline passed, and the page does not say so");
       if (!passes && passed) fail(here, "baseline", `no baseline was recorded, and the page says "${passed}"`);
       if (!passes && !/Not run|No result/.test(await evaluate("document.querySelector('[data-testid=check-badge]')?.innerText ?? ''"))) fail(here, "baseline", "the badge does not say that there is no result");
     }

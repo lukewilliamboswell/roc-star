@@ -6,7 +6,7 @@
     (stub-http "probes" :url "/api/probes?target=21" :status 200 :body "{\"live\":[],\"probes\":[]}")
     (run-effect 3)
     (expect-visible (text "538 ns ÷ 20 stored bytes = 26.9 ns"))
-    (expect-text (test-id "witness-size") "Stored as 20 bytes. The text below is the value that the check made from them.")
+    (expect-text (test-id "witness-size") "Stored as 20 bytes. The text below is the value that the target made from them.")
     (expect-absent (text "Per byte") :never-drawn)
     (click (text "Stacks & source"))
     (expect-text (test-id "profile-coverage") "The build had fuzzing instrumentation, and this series leaves out the samples inside it. 62.2% of all CPU samples reached the Roc entry point. Function shares are lower bounds. The rate for this series alone was not recorded.")

@@ -348,7 +348,7 @@ CheckPage := [].{
 		|| Html.div(
 			"check-related",
 			[
-				Html.h3("Checks of the same thing", ""),
+				Html.h3("Related targets", ""),
 				Engine.element(
 					"ul",
 					[Engine.class("check-list")],
@@ -388,19 +388,19 @@ CheckPage := [].{
 	link_words = |l| {
 		what = match l.link_kind {
 			"solve_to_fuzz" => if l.direction == "outgoing" {
-				"fuzz check that also tries the solver's examples"
+				"fuzz target that also tries the solver's examples"
 			} else {
-				"proof whose examples this check tries"
+				"proof whose examples this target tries"
 			}
 			"model_to_fuzz" => if l.direction == "outgoing" {
-				"fuzz check that follows the same model"
+				"fuzz target that follows the same model"
 			} else {
-				"model this check follows"
+				"model this target follows"
 			}
 			"mutants_to_spec" => if l.direction == "incoming" {
-				"tests this check with deliberate faults"
+				"tests this target with deliberate faults"
 			} else {
-				"check these mutants test"
+				"target these mutants test"
 			}
 			"symbolic_to_model" => if l.direction == "incoming" {
 				"proof about the same model"
@@ -408,14 +408,14 @@ CheckPage := [].{
 				"model this proof is about"
 			}
 			"fuzz_to_profile" => if l.direction == "outgoing" {
-				"profile of this check's inputs"
+				"profile of this target's inputs"
 			} else {
-				"fuzz check the inputs come from"
+				"fuzz target the inputs come from"
 			}
 			"fuzz_to_bench" => if l.direction == "outgoing" {
-				"benchmark of this check's inputs"
+				"benchmark of this target's inputs"
 			} else {
-				"fuzz check the inputs come from"
+				"fuzz target the inputs come from"
 			}
 			_ => Outcome.kind_name(l.peer_kind)
 		}
@@ -543,7 +543,7 @@ CheckPage := [].{
 						),
 						|| Engine.text(""),
 					),
-					Engine.when(all.map(|rs| rs.is_empty()), || Html.p("This recording has no command for this check.", "muted"), || Engine.text("")),
+					Engine.when(all.map(|rs| rs.is_empty()), || Html.p("This recording has no command for this target.", "muted"), || Engine.text("")),
 					Html.p_s(
 						held.map(
 							|s| if s.blocked {
@@ -692,7 +692,7 @@ CheckPage := [].{
 		gaps = Outcome.limits(data, row).map(|l| l.text).drop_if(|text| text.contains("/") or text.contains("\\"))
 		Str.join_with(
 			[
-				line("Check", Decode.text(row, "name")),
+				line("Target", Decode.text(row, "name")),
 				line("Kind", Outcome.kind_name(Outcome.kind_of(data, row))),
 				line("Result", Outcome.target(data, row).badge),
 				line("Page", (link.split_first("?").map_ok(|p| p.before)) ?? link),
@@ -716,7 +716,7 @@ CheckPage := [].{
 			("findings", [[("target_id", "2"), ("message", "bad input 77"), ("finding_kind", "roc_crash")]]),
 		]
 		text = CheckPage.summary(data, [("target_id", "2"), ("name", "parser"), ("kind", "fuzz"), ("status", "finding")])
-		text.starts_with("Check: parser\nKind: ") and text.contains("Result: Failed\nPage: ") and !text.contains("me\\") and !text.contains("token") and !text.contains("77")
+		text.starts_with("Target: parser\nKind: ") and text.contains("Result: Failed\nPage: ") and !text.contains("me\\") and !text.contains("token") and !text.contains("77")
 	}
 
 	## A short row of figures with plain labels.

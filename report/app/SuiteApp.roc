@@ -555,7 +555,7 @@ SuiteApp := [].{
 		)
 		heading = p.page.map(
 			|page| if SuiteApp.is_check(page) {
-				"This check could not be shown"
+				"This target could not be shown"
 			} else {
 				"This report could not be shown"
 			},
@@ -643,7 +643,7 @@ SuiteApp := [].{
 				"toolbar",
 				[
 					Engine.when(retry, || Html.button("Try again", [Engine.test_id("suite-retry")], Engine.handle(|_| [cells.refresh.update(|n| n + 1)])), || Engine.text("")),
-					Engine.when(token.map(|t| !t.is_empty()), || Engine.element("a", [Engine.attr_s("href", token.map(|t| Route.link(Suite, t)))], [Engine.text("All checks")]), || Engine.text("")),
+					Engine.when(token.map(|t| !t.is_empty()), || Engine.element("a", [Engine.attr_s("href", token.map(|t| Route.link(Suite, t)))], [Engine.text("All targets")]), || Engine.text("")),
 				],
 			),
 		],
@@ -765,7 +765,7 @@ SuiteApp := [].{
 				Present(value)
 			},
 		)
-		title = p.row.map(|r| "${p.label} check: ${SuiteApp.target_label(r)}")
+		title = p.row.map(|r| "${p.label} target: ${SuiteApp.target_label(r)}")
 		Engine.element(
 			"a",
 			[
@@ -777,7 +777,7 @@ SuiteApp := [].{
 					p.row.map2(
 						title,
 						|r, text| if r.is_empty() {
-							"No ${p.label.with_ascii_lowercased()} check"
+							"No ${p.label.with_ascii_lowercased()} target"
 						} else {
 							text
 						},

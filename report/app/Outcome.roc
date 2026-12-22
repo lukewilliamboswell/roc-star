@@ -17,8 +17,9 @@ Outcome := [].{
 	## all follow from it, so a word on a row is a word in the filter.
 	## `Partial` passed with part of its evidence missing. `NoRecording` is a
 	## trace target without a recording, and `Nil` any other check that had
-	## nothing to check. `NoResult` is for a run that nobody can place.
-	Group : [Failed, Inconclusive, Stopped, Partial, Running, Pending, NoResult, NotRun, NoRecording, Nil, Limited, Passed, Unrecorded]
+	## nothing to check. `Measured` recorded costs and judged no claim, so it is
+	## never counted as passed. `NoResult` is for a run that nobody can place.
+	Group : [Failed, Inconclusive, Stopped, Partial, Running, Pending, NoResult, NotRun, NoRecording, Nil, Limited, Passed, Measured, Unrecorded]
 
 	## Whether the run can still add results. A recording marked as running may
 	## belong to a run that was killed. When the server cannot tell, `Open`
@@ -43,7 +44,11 @@ Outcome := [].{
 	of = |r| {
 		say = |badge, tone, general| {
 			is: match tone {
-				Good => Passed
+				Good => if Outcome.measures(r.kind) {
+					Measured
+				} else {
+					Passed
+				}
 				Caution => Limited
 				Bad => Failed
 				Neutral => Unrecorded
@@ -59,22 +64,22 @@ Outcome := [].{
 			),
 		}
 		match r.status {
-			"pending" => { is: NoResult, badge: "No result", tone: Neutral, sentence: "This check has not started. ${Outcome.open_run}" }
-			"running" => { is: NoResult, badge: "No result", tone: Neutral, sentence: "This check has not finished. ${Outcome.open_run}" }
-			"waiting" => { is: Pending, badge: "Pending", tone: Neutral, sentence: "This check has not started yet." }
-			"going" => { is: Running, badge: "Running", tone: Neutral, sentence: "This check is running now." }
-			"not_run" => { is: NotRun, badge: "Not run", tone: Caution, sentence: "The run ended before this check did, so it has no result." }
-			"finding" => say("Failed", Bad, "This check failed. The recording does not say why")
+			"pending" => { is: NoResult, badge: "No result", tone: Neutral, sentence: "This target has not started. ${Outcome.open_run}" }
+			"running" => { is: NoResult, badge: "No result", tone: Neutral, sentence: "This target has not finished. ${Outcome.open_run}" }
+			"waiting" => { is: Pending, badge: "Pending", tone: Neutral, sentence: "This target has not started yet." }
+			"going" => { is: Running, badge: "Running", tone: Neutral, sentence: "This target is running now." }
+			"not_run" => { is: NotRun, badge: "Not run", tone: Caution, sentence: "The run ended before this target did, so it has no result." }
+			"finding" => say("Failed", Bad, "This target failed. The recording does not say why")
 			"error" => {
 				is: Stopped,
 				badge: "Stopped early",
 				tone: Bad,
 				sentence: if r.reason.is_empty() {
-					"This check did not finish, and the recording does not say why."
+					"This target did not finish, and the recording does not say why."
 				} else if ["did not run", "not run", "did not finish", "not started", "stopped when"].any(|text| r.reason.contains(text)) {
 					Outcome.stop(r.reason)
 				} else {
-					Outcome.stop("This check did not finish: ${r.reason}")
+					Outcome.stop("This target did not finish: ${r.reason}")
 				},
 			}
 			"nothing_to_check" => if r.kind == "trace_replay" {
@@ -82,7 +87,7 @@ Outcome := [].{
 			} else {
 				{ ..say("NIL targets to check", Caution, "This target had nothing to check, so nothing is known about it"), is: Nil }
 			}
-			"inconclusive" => { ..say("Inconclusive", Caution, "This check ended without an answer"), is: Inconclusive }
+			"inconclusive" => { ..say("Inconclusive", Caution, "This target ended without an answer"), is: Inconclusive }
 			"passed_bounded" => say("Checked in part", Caution, "No failure was found in the part that was checked. The rest was not checked")
 			"verified" | "improved" => match r.trust {
 				"degraded" => { ..say("Evidence incomplete", Caution, "No failure was recorded, but part of the evidence is missing"), is: Partial }
@@ -93,7 +98,7 @@ Outcome := [].{
 				} else if Outcome.measures(r.kind) {
 					say("Measured with limits", Caution, "The measurements were recorded, with a limit that the recording does not name")
 				} else {
-					say("Checked with limits", Caution, "No failure was found, but the check has a limit that the recording does not name")
+					say("Checked with limits", Caution, "No failure was found, but the target has a limit that the recording does not name")
 				}
 				"full" => Outcome.complete(r.kind, r.extent, say)
 				_ => Outcome.unrecorded
@@ -133,7 +138,7 @@ Outcome := [].{
 	}
 
 	unrecorded : Outcome.Reading
-	unrecorded = { is: Unrecorded, badge: "Not recorded", tone: Neutral, sentence: "The recording does not say how this check ended." }
+	unrecorded = { is: Unrecorded, badge: "Not recorded", tone: Neutral, sentence: "The recording does not say how this target ended." }
 
 	measures : Str -> Bool
 	measures = |kind| ["bench_workload", "bench_scenario", "profile"].contains(kind)
@@ -169,8 +174,27 @@ Outcome := [].{
 		"bench_workload" => "Benchmark"
 		"bench_scenario" => "Benchmark scenario"
 		"profile" => "Profile"
-		_ => "Check"
+		_ => "Target"
 	}
+
+	# ---------------------------------------------------------------- numbers
+
+	## The number of a target in this recording. It is the recorded id, so it
+	## stays the same in every order and under every filter.
+	number : Decode.Row -> Str
+	number = |row| {
+		id = Decode.text(row, "target_id")
+		if id.count_utf8_bytes() == 1 {
+			"0${id}"
+		} else {
+			id
+		}
+	}
+
+	numbered : Decode.Row -> Str
+	numbered = |row| "Target ${Outcome.number(row)}"
+
+	expect ["7", "12", "104"].map(|id| Outcome.numbered([("target_id", id)])) == ["Target 07", "Target 12", "Target 104"]
 
 	# ---------------------------------------------------------------- rows
 
@@ -897,7 +921,7 @@ Outcome := [].{
 
 	region : Str -> Str
 	region = |raw| if raw == "$property" {
-		"Whole check"
+		"Whole target"
 	} else {
 		raw
 	}
@@ -1248,7 +1272,7 @@ Outcome := [].{
 					when_(
 						tried == 0 and !["pending", "running"].contains(status),
 						if ["finding", "error"].contains(status) {
-							"Random inputs. The check stopped before it tried any."
+							"Random inputs. The target stopped before it tried any."
 						} else {
 							"Random inputs. Only the declared examples ran."
 						},
@@ -1269,7 +1293,7 @@ Outcome := [].{
 			}
 			"model_mutants" | "fuzz_mutants" => [
 				when_(Decode.text(row, "summary_line").starts_with("Baseline failed"), "Any of the deliberate faults. None was run."),
-				when_(count("total_mutants") == 0 and !a.is_empty() and !Decode.text(row, "summary_line").starts_with("Baseline failed"), "Everything. No mutants are declared, so nothing tests whether the check can fail."),
+				when_(count("total_mutants") == 0 and !a.is_empty() and !Decode.text(row, "summary_line").starts_with("Baseline failed"), "Everything. No mutants are declared, so nothing tests whether the target can fail."),
 				when_(count("timeouts") > 0, "${Fmt.plural(count("timeouts"), "mutant", "mutants")} that reached the time limit."),
 				when_(count("bounded_misses") > 0, "${Fmt.plural(count("bounded_misses"), "mutant", "mutants")} beyond the search limit."),
 			].join()
@@ -1294,7 +1318,7 @@ Outcome := [].{
 				if Decode.text(row, "kind") == "profile" and Decode.text(row, "failure_reason").starts_with("Not profiled: an input crashed") and Decode.rows(data, "inputs").is_empty() {
 					"The input crashed before the profiler recorded any costs."
 				} else {
-					"Whatever this check had left to do when it stopped."
+					"Whatever this target had left to do when it stopped."
 				},
 				"",
 			)
@@ -1368,7 +1392,7 @@ Outcome := [].{
 		}
 		named = run.concat(listed).any(|l| l.weight != Scope) or Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == "solve_redundant_given")
 		if marked and !named {
-			[Outcome.sentence_limit(Incomplete, "The recording marks this check as limited, but does not say why.")]
+			[Outcome.sentence_limit(Incomplete, "The recording marks this target as limited, but does not say why.")]
 		} else {
 			[]
 		}
@@ -1407,7 +1431,7 @@ expect Outcome.target([("assurance", [[("target_id", "4"), ("fuzz_attempted", "9
 ## evidence/apps/tmo.sqlite target 1: a check that hung checked nothing.
 expect {
 	row = [("target_id", "1"), ("kind", "model_explore"), ("status", "error"), ("summary_line", "Target exceeded its deadline")]
-	Outcome.unchecked([], row) == ["Whatever this check had left to do when it stopped."] and Outcome.target([], row).sentence == "This check did not finish: it reached its time limit."
+	Outcome.unchecked([], row) == ["Whatever this target had left to do when it stopped."] and Outcome.target([], row).sentence == "This target did not finish: it reached its time limit."
 }
 
 ## What stopped a check from outside is never a pass, whatever else was saved.
@@ -1416,7 +1440,7 @@ expect {
 	["verified", "improved", "passed_bounded", "error"].all(
 		|status| read(status, "interrupted").badge == "Not run" and ["deadline", "signal", "host", "brand_new"].all(|cause| read(status, cause).badge == "Stopped early"),
 	)
-		and read("error", "deadline").sentence == "This check did not finish: it reached its time limit."
+		and read("error", "deadline").sentence == "This target did not finish: it reached its time limit."
 		and read("finding", "signal").badge == "Failed"
 }
 
@@ -1455,7 +1479,7 @@ expect {
 	row = [("target_id", "19"), ("kind", "profile"), ("status", "error"), ("trust_level", "degraded"), ("failure_reason", "Not profiled: an input crashed with \"LET needs a name\"")]
 	Outcome.target([], row).sentence == "Profiling stopped when an input crashed with \"LET needs a name\"."
 		and Outcome.unchecked([], row) == ["The input crashed before the profiler recorded any costs."]
-		and Outcome.unchecked([("inputs", [[("input_id", "1")]])], row) == ["Whatever this check had left to do when it stopped."]
+		and Outcome.unchecked([("inputs", [[("input_id", "1")]])], row) == ["Whatever this target had left to do when it stopped."]
 }
 
 ## Every status a host records, for a check whose evidence is not complete.
@@ -1488,7 +1512,7 @@ expect Outcome.of({ kind: "brand_new", status: "verified", trust: "full", extent
 expect Outcome.of({ kind: "solve", status: "verified", trust: "full", extent: "Proved", reason: "" }).badge == "Proved"
 expect Outcome.of({ kind: "solve", status: "verified", trust: "full", extent: "Answered", reason: "" }).badge == "Answered"
 expect Outcome.of({ kind: "fuzz", status: "finding", trust: "full", extent: "", reason: "row changed after split and join" }) == { is: Failed, badge: "Failed", tone: Bad, sentence: "row changed after split and join." }
-expect Outcome.of({ kind: "fuzz", status: "error", trust: "degraded", extent: "", reason: "roc-star: BadPathName" }).sentence == "This check did not finish: roc-star: BadPathName."
+expect Outcome.of({ kind: "fuzz", status: "error", trust: "degraded", extent: "", reason: "roc-star: BadPathName" }).sentence == "This target did not finish: roc-star: BadPathName."
 
 ## Rows as roc-star 0.11.0 recorded them: evidence/apps/solve.sqlite targets 3 and 4.
 expect {
@@ -1515,7 +1539,7 @@ expect ["unchecked", "bounded", "conditional", "vacuous", "unreached_bounded", "
 expect Outcome.rule_verdict({ verdict: "unreached", extent: "Bounded" }).text == "Not reached in the part checked"
 
 ## The codes from the issue are never shown as they are.
-expect Outcome.baseline("unbaselined").text == "No baseline saved" and Outcome.region("$property") == "Whole check"
+expect Outcome.baseline("unbaselined").text == "No baseline saved" and Outcome.region("$property") == "Whole target"
 expect Outcome.mutant([("outcome", "")]) == { text: "Not run", tone: Caution }
 expect Outcome.mutant_reason([("kill_kind", "GoalUnreached"), ("primary_rule", "reaches five")]) == "Missed a goal: `reaches five`"
 

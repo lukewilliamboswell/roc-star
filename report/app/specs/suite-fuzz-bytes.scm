@@ -10,5 +10,5 @@
     (expect-clipboard "524f4321010000000000")
     (expect-text (test-id "fuzz-finding-origin") "The declared example seed crashed before random testing began.")
     (expect-visible (text "Other commands (3)"))
-    (expect-text (test-id "check-summary") "Check: search finds the magic\nKind: Fuzz\nResult: Failed\nPage: #/fuzz/12\nSystem: windows x86_64\nNot checked:\n- Random inputs. The check stopped before it tried any.")
+    (expect-text (test-id "check-summary") "Target: search finds the magic\nKind: Fuzz\nResult: Failed\nPage: #/fuzz/12\nSystem: windows x86_64\nNot checked:\n- Random inputs. The target stopped before it tried any.")
   ))

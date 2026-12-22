@@ -35,7 +35,7 @@ ModelView := [].{
 			),
 			evidence: [
 				Engine.when(failures.map(|xs| !xs.is_empty()), || CheckPage.fresh(data, || ModelView.trace_panel(options, chosen, trace, run, active)), || Engine.text("")),
-				Engine.when(data.map(|d| Decode.missing(d, ["rules"]).is_empty() and Decode.rows(d, "rules").is_empty()), || Html.p("No rule or goal was recorded for this check.", "check-note"), || Engine.text("")),
+				Engine.when(data.map(|d| Decode.missing(d, ["rules"]).is_empty() and Decode.rows(d, "rules").is_empty()), || Html.p("No rule or goal was recorded for this target.", "check-note"), || Engine.text("")),
 				Engine.when(
 					rules.map(|rs| !rs.is_empty()),
 					|| CheckPage.fresh(
@@ -61,7 +61,7 @@ ModelView := [].{
 					id: "roc",
 					title: "Keep this path as a test",
 					copy: "Copy test template",
-					note: "Replace your_machine with the machine this check explores, and put the test in the same file. It fails until the rule holds along this path.",
+					note: "Replace your_machine with the machine this target explores, and put the test in the same file. It fails until the rule holds along this path.",
 					text: data.map2(chosen, ModelView.replay_snippet),
 				}),
 			],
@@ -673,7 +673,7 @@ ModelView := [].{
 				match Decode.text(run, "dedup_mode") {
 					"Exact" => "By comparing whole states"
 					"Fingerprint128" => "By a 128-bit fingerprint"
-					"KeyOnly" | "Key-only" => "By the key the check supplies"
+					"KeyOnly" | "Key-only" => "By the key the target supplies"
 					_ => ""
 				},
 			),
@@ -689,7 +689,7 @@ ModelView := [].{
 				"Skipping equivalent event orders",
 				match Decode.text(run, "por_mode") {
 					"active" => "On"
-					"auto_disabled" => "Turned off for this check"
+					"auto_disabled" => "Turned off for this target"
 					"disabled" => "Off"
 					_ => ""
 				},
@@ -847,7 +847,7 @@ ModelView := [].{
 					|d| {
 						c = Decode.first(d, "companion")
 						[
-							("Fuzz check", Decode.text(c, "name")),
+							("Fuzz target", Decode.text(c, "name")),
 							("Typical path length", ModelView.figure(c, "trace_len_p50")),
 							("Longest path", ModelView.figure(c, "trace_len_max")),
 							("Inputs outside the model", ModelView.figure(c, "outside_rejects")),
