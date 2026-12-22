@@ -868,6 +868,8 @@ desktop and phone widths and in both themes, and measures twice on one server;
 checks the SQL page on a phone, with `tests/dashboard/sql.mjs`;
 . steps through every check and compares positions on each frame with
 `tests/dashboard/motion.mjs`;
+. goes from a row to its evidence and back with the keyboard, and checks what
+the focus and the tabs keep in sight, with `tests/dashboard/keys.mjs`;
 . checks what the page of a target says to do about a failure, its links to
 other targets, the focus after a button, and that the stack graph stays in
 place through its controls, with `tests/dashboard/panes.mjs`;
