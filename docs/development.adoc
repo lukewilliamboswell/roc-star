@@ -515,8 +515,10 @@ together with the host.
 
 == Validation
 
-Every bug fix and significant new behavior should include an automated test at
-the narrowest useful layer. Changes to public behavior also update the relevant
+A change that adds or alters something a user relies on comes with a check of
+that promise; see
+xref:development.adoc#behaviour-tests[Test what a command promises]. Every bug
+fix comes with a test that fails without the fix. Changes to public behavior also update the relevant
 examples, interface documentation, or report schema. A pull request should
 explain the behavior changed and the validation performed.
 
@@ -535,7 +537,7 @@ blueprint run test-examples -- --example csvExport
 ----
 
 `blueprint run check` needs no native inputs, so it builds no program against
-the host: it formats, tests the scripts,
+the host: it looks for promises without a check, formats, tests the scripts,
 runs the pin and supply-chain checks, the native allocation/trace engine and
 supervisor lifecycle suite, type-checks the platform and runs its
 `expect` tests from `platform/main.roc`, runs the compiler rejection contracts
@@ -629,6 +631,32 @@ of what is switched off now.
 [#behaviour-tests]
 === Test what a command promises
 
+A user relies on the commands, options, metrics, exit statuses, verdicts and
+status words, on the kinds of target, and on each platform function that makes
+a target. `tests/behaviours.json` must name each of them. When you add one,
+`check` fails within seconds and says what is missing. To add the promise:
+
+. Write a row that uses it. A command, an option and an exit status count as
+  named when a row runs them. Put anything else in the row's `names`, for
+  example `"names": ["Fuzz.from_bytes", "status:improved"]`.
+. Give a verdict its twin: the same check on something that must have the
+  opposite answer.
+. Run the row, and see it fail without your change.
+
+A unit test is enough when a user cannot cause the case, or when only noise or
+a fault of the system shows it. Then add the promise to `without_row` with its
+`names` and `tests`. Each test is a `file` and the `name` of its `test` or Roc
+definition, or the `row` that covers it; the name must exist. A promise that
+nothing tests has `untested` with the reason instead, and every run prints how
+many there are.
+
+`blueprint run check-promises` makes only this comparison. It reads the option
+strings, enumerations and type annotations in the source, so renaming or
+moving code needs no change to the table. It cannot see the wording of a
+message, the fields of a report, the verdict words of `Model` and `Solve`,
+environment variables, or an exit status that has no name in the source, and it
+does not run the tests that it finds. Look for those in review.
+
 `test-behaviours` checks what a user sees: the verdict, the exit status, the
 output, the files and the recording of a command. `tests/behaviours.json` holds
 one row for each promise. A row names one of the programs in
@@ -670,10 +698,9 @@ sides. No row runs twice. `setup` prepares files,
 recordings and baselines, and `event` kills a worker or interrupts the program
 once it has printed a text.
 
-Mark a promise that does not hold yet with `known_defect`: what it waits for,
-and a text that the mismatch contains. The run fails when the row fails in
-another way, and also when it passes, so remove the mark with the fix. The list
-`without_row` names each promise that has no row, and why it needs none.
+Mark a promise that does not hold yet with `known_defect`: the number of its
+`issue`, what it waits for, and a text that the mismatch contains. The run fails when the row fails in
+another way, and also when it passes, so remove the mark with the fix.
 
 [source,sh]
 ----
