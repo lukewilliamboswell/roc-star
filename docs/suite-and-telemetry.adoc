@@ -238,8 +238,9 @@ Common `suite` options:
 `--certify`:: Force independent Binary LRAT proof checking for every `Solve` and
 symbolic `Model` claim in the suite, including proofs above the default
 `certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
-`--sentinel`:: Remeasure the smallest benchmark case at the end of a sweep to
-check for machine timing drift.
+`--sentinel`:: Remeasure the smallest benchmark case of at least 100 clock ticks
+three times at the end of a sweep. The suite reports a timing drift when all
+three differ from the first measurement by more than 5% in the same direction.
 `--source-dir=DIR`:: Add a source lookup root for the `Bench` and `Profile`
 source views.
 `--crash-probes=MODE`:: Control supervised crash-contract isolation (`auto`,
