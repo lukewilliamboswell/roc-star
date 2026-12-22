@@ -23,6 +23,7 @@ const suite = @import("suite_command.zig");
 const suite_wire = @import("suite_wire.zig");
 const trace_validate = @import("trace_validate.zig");
 const crash_probe = @import("crash_probe.zig");
+const crash_stack = @import("crash_stack.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -100,6 +101,16 @@ fn outOfMemory() noreturn {
     finishRocFailure();
 }
 
+fn impossibleAllocation(length: usize) noreturn {
+    var buffer: [160]u8 = undefined;
+    const said = std.fmt.bufPrint(&buffer, "the program asked for {d} bytes in one allocation, more than any process can address", .{length}) catch unreachable;
+    if (standalone_evidence != null) last_failure = std.heap.c_allocator.dupe(u8, said) catch null;
+    writeErr("[roc crashed] ");
+    writeErr(said);
+    writeErr("\n");
+    finishRocFailure();
+}
+
 fn hostAlloc(_: *abi.RocHost, length: usize, alignment: usize) callconv(.c) *anyopaque {
     return roc_alloc(length, alignment);
 }
@@ -157,6 +168,7 @@ fn heldTarget() *abi.Target {
 }
 
 fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
+    if (!bookkeeping.addressable(length)) impossibleAllocation(length);
     const metadata = bookkeeping.pack(length, internal) catch |err| invalidMetric(err);
     const actual_alignment = @max(alignment, @alignOf(usize));
     const header_len = actual_alignment;
@@ -540,6 +552,14 @@ fn crashProbeFailInput(msg: []const u8) noreturn {
     finishRocFailure();
 }
 
+/// The probe could not run, which says nothing about the program under test.
+fn crashProbeHostError(msg: []const u8) noreturn {
+    writeErr("roc-star: ");
+    writeErr(msg);
+    writeErr("\n");
+    std.c._exit(2);
+}
+
 /// Star.crash_probe_enter! (hosted): Str, Str => U8.
 fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 {
     var tag_buf: [crash_probe.max_tag_bytes]u8 = undefined;
@@ -574,6 +594,7 @@ fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 
             .current_input = &crashProbeCurrentInput,
             .on_goal_matched = &crashProbeGoalMatched,
             .on_fail_input = &crashProbeFailInput,
+            .on_host_error = &crashProbeHostError,
         },
     );
 }
@@ -1038,9 +1059,15 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
 }
 
 /// One call into Roc, measured when a budget or search asked for costs.
+/// Exploration, replay and every saved input run through here, so they agree
+/// that a rejected input breaks no trace rule.
 fn runInput(input: []const u8) perf.Measured {
-    if (!perf.enabled) return .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
-    return perf.measuredRun(makeInput(input));
+    const measured: perf.Measured = if (perf.enabled)
+        perf.measuredRun(makeInput(input))
+    else
+        .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
+    if (measured.status != 0) engine.reject();
+    return measured;
 }
 
 fn perfRunRoc(list: abi.RocListWith(u8, false)) u8 {
@@ -2063,6 +2090,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.
+    crash_stack.reserve();
     loadGoals();
     quality.healthGoalInventory(goal_tracker.count);
     coverage.register();
