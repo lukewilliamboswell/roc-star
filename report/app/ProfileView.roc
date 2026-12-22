@@ -29,9 +29,12 @@ ProfileView := [].{
 				document = data.lift()
 				token = token_.lift()
 				items = document.map(|d| Decode.rows(d, "inputs"))
-				visible = items.map2(chosen.signal(), ProfileView.only)
+				subject = document.map(Decode.subject)
+				# Inputs chosen in another profile are not in this one.
+				picked = chosen.signal().map2(items, |ids, rows| ids.keep_if(|id| rows.any(|r| Decode.text(r, "input_id") == id)))
+				visible = items.map2(picked, ProfileView.only)
 				selection = SliceUi.selected(visible, "input_id", input)
-				probe_inputs = { selection, visible, all: chosen.signal().map(|ids| ids.is_empty()) }.Engine.Signal.map(
+				probe_inputs = { selection, visible, all: picked.map(|ids| ids.is_empty()) }.Engine.Signal.map(
 					|r| (
 						if r.all {
 							[r.selection]
@@ -50,9 +53,16 @@ ProfileView := [].{
 					evidence_title: Engine.const("Where the time and memory went"),
 					evidence: [
 						Engine.state(
-							"Inputs",
+							{ of: "", name: "Inputs" },
 							|lens| {
-								shown = lens.signal()
+								shown = lens.signal().map2(
+									subject.lift(),
+									|l, id| if l.of == id {
+										l.name
+									} else {
+										"Inputs"
+									},
+								)
 								Html.div(
 									"suite-lenses",
 									[
@@ -82,7 +92,7 @@ ProfileView := [].{
 															),
 														),
 													],
-													lens.update(|_| label),
+													lens.update_by(subject.lift(), |_, of| { of, name: label }),
 												),
 											),
 										),
@@ -90,7 +100,7 @@ ProfileView := [].{
 											shown,
 											ProfileView.tabs,
 											|pane| if pane == "Inputs" {
-												ProfileView.inputs({ token: token.lift(), items: items.lift(), visible: visible.lift(), selection: selection.lift(), chosen: chosen.lift(), input })
+												ProfileView.inputs({ token: token.lift(), items: items.lift(), visible: visible.lift(), selection: selection.lift(), chosen: chosen.lift(), picked: picked.lift(), document: document.lift(), input })
 											} else {
 												ProfileView.stacks(document.lift(), token.lift(), source.state(), focus)
 											},
@@ -119,6 +129,8 @@ ProfileView := [].{
 		visible : Signal(ctx, List(Decode.Row)),
 		selection : Signal(ctx, Decode.Row),
 		chosen : Engine.State(ctx, List(Str)),
+		picked : Signal(ctx, List(Str)),
+		document : Signal(ctx, Decode.Slice),
 		input : Engine.Cell(st, Str),
 	}
 
@@ -147,7 +159,7 @@ ProfileView := [].{
 						],
 					),
 					Html.p_s(p.selection.map(ProfileView.input_summary), [Engine.class("check-note")]),
-					WitnessView.preview(p.token, p.selection.map(|r| Decode.text(r, "witness_id"))),
+					WitnessView.preview(p.document, p.token, p.selection.map(|r| Decode.text(r, "witness_id"))),
 					Engine.when(p.visible.map(|rs| rs.len() > 1), || SliceUi.pick(p.visible.map(|rs| rs.map(|r| r.append(("choice", ProfileView.input_name(r))))), "input_id", "choice", "Saved input", p.input), || Engine.text("")),
 				],
 			),
@@ -157,20 +169,29 @@ ProfileView := [].{
 	cost_plot : ProfileView.Inputs(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	cost_plot = |p| Engine.state(
-		{ scale: "Per byte", metric: "ns_median" },
+		{ of: "", scale: "Per byte", metric: "ns_median" },
 		|look| {
+			now = look.signal().map2(
+				p.document.lift().map(Decode.subject),
+				|s, id| if s.of == id {
+					s
+				} else {
+					{ of: id, scale: "Per byte", metric: "ns_median" }
+				},
+			)
+			picked = p.picked.lift()
 			items = p.items.lift()
 			chosen = p.chosen.lift()
 			offered = items.map(ProfileView.available_metrics)
 			metric = offered.map2(
-				look.signal(),
+				now,
 				|ms, s| if ms.contains(s.metric) {
 					s.metric
 				} else {
 					ms.first() ?? "ns_median"
 				},
 			)
-			frame = { items, scale: look.signal().map(|s| s.scale), metric, id: p.selection.lift().map(|r| Decode.text(r, "input_id")) }.Engine.Signal.map(|v| ProfileView.scatter(v.items, v.scale, v.metric, v.id))
+			frame = { items, scale: now.map(|s| s.scale), metric, id: p.selection.lift().map(|r| Decode.text(r, "input_id")) }.Engine.Signal.map(|v| ProfileView.scatter(v.items, v.scale, v.metric, v.id))
 			Html.section(
 				"Input cost",
 				"suite-panel suite-input-cost",
@@ -190,8 +211,9 @@ ProfileView := [].{
 											offered.map(|xs| Engine.Rows.distinct(xs, |k| k)),
 											{ key: |k| k, label: Fmt.metric_label },
 											[],
-											look.set_value(
-												|st, ev| match ev {
+											look.set_value_by(
+												now,
+												|_, st, ev| match ev {
 													Chose(k) => { ..st, metric: k }
 													NotOffered => st
 												},
@@ -206,7 +228,7 @@ ProfileView := [].{
 												name,
 												[
 													Engine.class_s(
-														look.signal().map(
+														now.map(
 															|st| if st.scale == name {
 																"active"
 															} else {
@@ -216,7 +238,7 @@ ProfileView := [].{
 													),
 													Engine.attr_s(
 														"aria-pressed",
-														look.signal().map(
+														now.map(
 															|st| if st.scale == name {
 																"true"
 															} else {
@@ -225,7 +247,7 @@ ProfileView := [].{
 														),
 													),
 												],
-												look.update(|st| { ..st, scale: name }),
+												look.update_by(now, |_, st| { ..st, scale: name }),
 											),
 										),
 									),
@@ -236,11 +258,11 @@ ProfileView := [].{
 					ChartFrame.brushed("profile-inputs", "Input cost by size", frame, chosen, |id| [p.input.set(id)]),
 					Html.p("Select a point to see its input. Drag across several to profile only those again.", "check-note"),
 					Engine.when(
-						chosen.signal().map(|ids| !ids.is_empty()),
+						picked.map(|ids| !ids.is_empty()),
 						|| Html.div(
 							"toolbar",
 							[
-								Html.span_s(chosen.signal().map(|ids| "${Fmt.plural(ids.len(), "input", "inputs")} chosen"), [Engine.class("muted")]),
+								Html.span_s(picked.map(|ids| "${Fmt.plural(ids.len(), "input", "inputs")} chosen"), [Engine.class("muted")]),
 								Html.button("Choose all inputs", [], chosen.update(|_| [])),
 							],
 						),

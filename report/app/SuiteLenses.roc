@@ -11,6 +11,10 @@ SuiteLenses := [].{
 	strip : {
 		label : Str,
 		group : Str,
+
+		## What the tabs belong to. The focus does not follow a tab that changes
+		## because another check is shown.
+		of : Signal(ctx, Str),
 		tabs : List(SuiteLenses.Tab(ctx)),
 		current : Signal(ctx, Str),
 		click : (Str -> Engine.HandlerOf(ctx, Engine.Click)),
@@ -20,7 +24,7 @@ SuiteLenses := [].{
 		"",
 		[
 			# Focus follows the chosen tab, so a second arrow press moves on.
-			Engine.watch_changes(props.current, |id| [Engine.command(Focus("tab-${props.group}-${id}"))], Engine.ignore({})),
+			Engine.remount_on(props.of, || Engine.watch_changes(props.current, |id| [Engine.command(Focus("tab-${props.group}-${id}"))], Engine.ignore({}))),
 			Html.div_attrs(
 				[
 					Engine.class("tabs"),

@@ -1,6 +1,5 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
-import Api
 import CheckPage
 import Decode
 import Fmt
@@ -10,13 +9,6 @@ import SliceUi
 import WitnessView
 
 MutantsView := [].{
-	State : [Waiting, Failed(Str), Done({ rows : List(Decode.Row), cut : Bool })]
-
-	query : U64 -> Str
-	query = |id| "SELECT m.slot, m.name, m.outcome, m.kill_kind, m.primary_rule, m.phase, m.states_visited, m.steps_checked, m.duration_ms, m.witness_id, m.witness_text, m.error_message, s.baseline_ok, s.baseline_status, s.baseline_duration_ms, s.total_mutants, s.seconds_per_mutant, coalesce(s.target_id, '') AS summary FROM targets t LEFT JOIN mutant_summaries s ON s.target_id = t.target_id LEFT JOIN mutant_results m ON m.target_id = t.target_id WHERE t.target_id = ${id.to_str()} ORDER BY m.slot"
-
-	to_rows : Decode.Sql -> List(Decode.Row)
-	to_rows = |sql| sql.rows.map(|cells| sql.columns.map_with_index(|name, i| (name, cells.get(i) ?? "")))
 
 	## Those the check let through first, then those without an answer.
 	ordered : List(Decode.Row) -> List(Decode.Row)
@@ -129,162 +121,84 @@ MutantsView := [].{
 		_ => ""
 	}
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, row, token, revision, active, kept| Engine.when(
-		row.map(|r| r.is_empty()),
-		|| Html.div(
-			"suite-problem",
-			[
-				Engine.element("h1", [Engine.test_id("suite-problem")], [Engine.text("This page could not be shown")]),
-				Engine.element("p", [Engine.attr("role", "alert")], [Engine.text(Api.not_found)]),
+	view = |data, token, active, kept| {
+		rows = data.map(|d| Decode.rows(d, "mutants"))
+		mutants = rows.map(MutantsView.ordered)
+		with_input = mutants.map(|ms| ms.keep_if(|m| !Decode.text(m, "witness_id").is_empty()))
+		chosen = SliceUi.selected(with_input, "slot", active)
+		CheckPage.body({
+			data,
+			row: data.map(|d| Decode.first(d, "target")),
+			token,
+			evidence_title: Engine.const("Which faults the check caught"),
+			evidence: [
+				Html.p("Each mutant is the same code with one deliberate fault. A check that is good enough fails on every one of them.", "check-note"),
+				CheckPage.facts(rows.map(MutantsView.facts)),
+				Engine.when(
+					mutants.map(|ms| !ms.is_empty()),
+					|| CheckPage.fresh(
+						data,
+						|| ReportTable.typed(
+							Called("Mutants"),
+							[
+								ReportTable.words("Fault", |m| Decode.text(m, "name")),
+								ReportTable.result("Result", Outcome.mutant),
+								ReportTable.remarks("How", MutantsView.how),
+								ReportTable.quietly(ReportTable.code("Input or path", |m| Fmt.clip(Decode.text(m, "witness_text").replace_each("\n", " "), 60))),
+							],
+							mutants,
+							"",
+						),
+					),
+					|| Engine.text(""),
+				),
 			],
-		),
-		|| Engine.state(
-			Waiting,
-			|panel| {
-				# A live run adds results, so ask again whenever the suite is refreshed.
-				request = { id: row.map(|r| Decode.uint(r, "target_id")), token, revision }.Engine.Signal.lift()
-				state = panel.signal()
-				doc = data.lift()
-				target = row.lift()
-				key = token.lift()
-				loaded = state.map(
-					|s| match s {
-						Done(d) => d
-						_ => { rows: [], cut: False }
-					},
-				)
-				rows = loaded.map(|d| d.rows)
-				mutants = rows.map(MutantsView.ordered)
-				with_input = mutants.map(|ms| ms.keep_if(|m| !Decode.text(m, "witness_id").is_empty()))
-				chosen = SliceUi.selected(with_input, "slot", active)
-				Html.div(
-					"",
-					[
-						Engine.keep_current(
-							request,
-							|r| [Api.post_sql(r.token, MutantsView.query(r.id))],
-							panel.on_result(
-								|_, _, answer| match Api.answer(answer).map_ok(Decode.sql) {
-									Ok(Ok(sql)) => Done({ rows: MutantsView.to_rows(sql), cut: sql.truncated })
-									Ok(Err(why)) => Failed(why)
-									Err(why) => Failed(why)
+			subjects: Engine.const([]),
+			next: [Html.p_s(rows.map(MutantsView.advice), [])],
+			details: [
+				{
+					id: "inputs",
+					label: "Inputs that caught a fault",
+					hidden: with_input.map(|ms| ms.is_empty()),
+					body: || Html.div(
+						"",
+						[
+							SliceUi.pick(with_input, "slot", "choice", "Mutant", active),
+							WitnessView.view(data, token, chosen.map(|m| Decode.text(m, "witness_id"))),
+						],
+					),
+				},
+				{
+					id: "work",
+					label: "Work per mutant",
+					hidden: mutants.map(|ms| ms.is_empty()),
+					body: || ReportTable.typed(
+						Called("Work per mutant"),
+						[
+							ReportTable.words("Fault", |m| Decode.text(m, "name")),
+							ReportTable.words("Ended while", |m| MutantsView.phase(Decode.text(m, "phase"))),
+							ReportTable.number("States", |m| MutantsView.figure(m, "states_visited")),
+							ReportTable.number("Steps or inputs", |m| MutantsView.figure(m, "steps_checked")),
+							ReportTable.number(
+								"Time",
+								|m| match Decode.number(m, "duration_ms") {
+									Ok(ms) => CheckPage.duration(ms)
+									Err(_) => ""
 								},
 							),
-						),
-						CheckPage.body({
-							data: doc,
-							row: target,
-							token: key,
-							evidence_title: Engine.const("Which faults the check caught"),
-							evidence: [
-								Html.p("Each mutant is the same code with one deliberate fault. A check that is good enough fails on every one of them.", "check-note"),
-								Engine.switch(
-									state.map(
-										|s| match s {
-											Waiting => "wait"
-											Failed(_) => "bad"
-											Done(_) => "done"
-										},
-									),
-									["wait", "bad", "done"],
-									|mode| match mode {
-										"wait" => Html.p("Loading…", "muted")
-										"bad" => Html.p_s(
-											state.map(
-												|s| match s {
-													Failed(why) => "The results could not be read. ${why}"
-													_ => ""
-												},
-											),
-											[Engine.class("banner error"), Engine.attr("role", "alert")],
-										)
-										_ => Html.div(
-											"",
-											[
-												Engine.when(loaded.map(|d| d.cut), || Html.p("The list is too long to show in full. Use Query with SQL to read the rest.", "banner warn"), || Engine.text("")),
-												CheckPage.facts(rows.map(MutantsView.facts)),
-												Engine.when(
-													mutants.map(|ms| !ms.is_empty()),
-													|| ReportTable.typed(
-														Called("Mutants"),
-														[
-															ReportTable.words("Fault", |m| Decode.text(m, "name")),
-															ReportTable.result("Result", Outcome.mutant),
-															ReportTable.remarks("How", MutantsView.how),
-															ReportTable.quietly(ReportTable.code("Input or path", |m| Fmt.clip(Decode.text(m, "witness_text").replace_each("\n", " "), 60))),
-														],
-														mutants,
-														"",
-													),
-													|| Engine.text(""),
-												),
-											],
-										)
-									},
-								),
-							],
-							subjects: Engine.const([]),
-							next: [
-								Html.p_s(
-									rows.map2(
-										loaded,
-										|rs, d| if d.cut {
-											""
-										} else {
-											MutantsView.advice(rs)
-										},
-									),
-									[],
-								),
-							],
-							details: [
-								{
-									id: "inputs",
-									label: "Inputs that caught a fault",
-									hidden: with_input.map(|ms| ms.is_empty()),
-									body: || Html.div(
-										"",
-										[
-											SliceUi.pick(with_input, "slot", "choice", "Mutant", active),
-											WitnessView.view(key, chosen.map(|m| Decode.text(m, "witness_id"))),
-										],
-									),
-								},
-								{
-									id: "work",
-									label: "Work per mutant",
-									hidden: mutants.map(|ms| ms.is_empty()),
-									body: || ReportTable.typed(
-										Called("Work per mutant"),
-										[
-											ReportTable.words("Fault", |m| Decode.text(m, "name")),
-											ReportTable.words("Ended while", |m| MutantsView.phase(Decode.text(m, "phase"))),
-											ReportTable.number("States", |m| MutantsView.figure(m, "states_visited")),
-											ReportTable.number("Steps or inputs", |m| MutantsView.figure(m, "steps_checked")),
-											ReportTable.number(
-												"Time",
-												|m| match Decode.number(m, "duration_ms") {
-													Ok(ms) => CheckPage.duration(ms)
-													Err(_) => ""
-												},
-											),
-										],
-										mutants,
-										"",
-									),
-								},
-							],
-							kept,
-						}),
-					],
-				)
-			},
-		),
-	)
+						],
+						mutants,
+						"",
+					),
+				},
+			],
+			kept,
+		})
+	}
 
-	## What to do about these results. Nothing is said before they arrive.
+	## What to do about these results.
 	advice : List(Decode.Row) -> Str
 	advice = |rows| {
 		real = MutantsView.ordered(rows)

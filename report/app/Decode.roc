@@ -39,6 +39,10 @@ Decode := [].{
 	## Sections this page needs that the server did not send. The server sends
 	## every section, empty when the recording has no such data, so an absent
 	## one is a fault to show and never the same as "none".
+	## Which address an answer is for. `Api.from` writes it.
+	subject : Decode.Slice -> Str
+	subject = |data| Decode.text(Decode.first(data, "answer_for"), "path")
+
 	missing : Decode.Slice, List(Str) -> List(Str)
 	missing = |data, keys| keys.keep_if(|key| data.find_first(|(k, _)| k == key).is_err())
 
@@ -86,49 +90,6 @@ Decode := [].{
 
 	## The links of one check. The answer for the whole run, which mutants use,
 	## has every link once and leaves the other end to be looked up.
-	links_of : Decode.Slice, Decode.Row -> List(Decode.RelatedLink)
-	links_of = |data, row| {
-		if Decode.missing(data, ["related_links"]).is_empty() {
-			return Decode.related_links(data)
-		}
-		id = Decode.text(row, "target_id")
-		Decode.rows(data, "evidence_links").keep_if(|l| [Decode.text(l, "from_target_id"), Decode.text(l, "to_target_id")].contains(id)).map(
-			|l| {
-				outgoing = Decode.text(l, "from_target_id") == id
-				peer_id = Decode.text(
-					l,
-					if outgoing {
-						"to_target_id"
-					} else {
-						"from_target_id"
-					},
-				)
-				peer = Decode.rows(data, "targets").find_first(|t| Decode.text(t, "target_id") == peer_id) ?? []
-				{
-					link_id: Decode.text(l, "link_id"),
-					link_kind: Decode.text(l, "link_kind"),
-					direction: if outgoing {
-						"outgoing"
-					} else {
-						"incoming"
-					},
-					note: Decode.text(l, "note"),
-					peer_target_id: Decode.uint(peer, "target_id"),
-					peer_name: Decode.text(peer, "name"),
-					peer_kind: Decode.text(peer, "kind"),
-					peer_status: Decode.text(peer, "status"),
-					peer_trust_level: Decode.text(peer, "trust_level"),
-					peer_mutation_score_pct: Err(Missing),
-				}
-			},
-		)
-	}
-
-	expect {
-		data = [("targets", [[("target_id", "4"), ("name", "lock"), ("kind", "model_explore")]]), ("evidence_links", [[("link_id", "1"), ("from_target_id", "8"), ("to_target_id", "4"), ("link_kind", "mutants_to_spec")], [("link_id", "2"), ("from_target_id", "3"), ("to_target_id", "4")]])]
-		Decode.links_of(data, [("target_id", "8")]).map(|l| (l.direction, l.peer_name)) == [("outgoing", "lock")]
-	}
-
 	describe : Scan.Problem -> Str
 	describe = |Bad(at, why)| "Invalid response at byte ${at.to_str()}. ${why}."
 

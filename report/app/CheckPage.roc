@@ -37,9 +37,16 @@ CheckPage := [].{
 		kept : CheckPage.Kept(st),
 	}
 
-	## What outlives a page: the selected detail tab, whose id is part of the
-	## address, and the shell the reader chose for commands.
-	Kept(st) : { tab : Engine.Cell(st, Str), shell : Engine.Cell(st, Str) }
+	## What outlives a check: the selected detail tab, whose id is part of the
+	## address, the shell the reader chose for commands, and the address of
+	## the check to load ahead.
+	Kept(st) : { tab : Engine.Cell(st, Str), shell : Engine.Cell(st, Str), ahead : Engine.Cell(st, Str) }
+
+	## A part with state of its own, such as the place in a long table or a
+	## note that something was copied. The view stays from one check to the
+	## next of the same kind, and this part starts again.
+	fresh : Signal(ctx, Decode.Slice), (() -> Elem(ctx)) -> Elem(ctx)
+	fresh = |data, part| Engine.remount_on(data.map(Decode.subject), part)
 
 	## Use as `CheckPage.body({ .. })` below `CheckPage.header`.
 	body : CheckPage.Body(ctx, st) -> Elem(ctx)
@@ -48,7 +55,7 @@ CheckPage := [].{
 		gaps = props.data.map2(props.row, |d, r| Outcome.limits(d, r).map(|l| l.text))
 		commands = props.data.map2(props.subjects, CheckPage.commands_for)
 		notes = props.data.map(|d| Decode.rows(d, "notes").keep_if(|n| !Decode.text(n, "target_id").is_empty() and !Outcome.is_gap(n) and !["trace_target", "empty_mutant_inventory"].contains(Decode.text(n, "code"))))
-		links = props.data.map2(props.row, Decode.links_of)
+		links = props.data.map(Decode.related_links)
 		details = props.details.append({
 			id: "notes",
 			label: "Notes",
@@ -77,10 +84,9 @@ CheckPage := [].{
 					[Engine.class("check-section"), Engine.test_id("check-next")],
 					[
 						Html.h2("What to do next", ""),
-						# The list of the whole run, which mutants use, has no commands.
-						Engine.when(props.data.map(|d| Decode.missing(d, ["commands"]).is_empty()), || CheckPage.command_list(commands, props.kept.shell, "Commands"), || Engine.text("")),
-						Html.div("check-next-more", props.next),
-						CheckPage.related(links, props.token),
+						CheckPage.fresh(props.data, || CheckPage.command_list(commands, props.kept.shell, "Commands")),
+						CheckPage.fresh(props.data, || Html.div("check-next-more", props.next)),
+						CheckPage.related(links, props.token, props.kept.ahead),
 					],
 				),
 				Engine.element(
@@ -91,7 +97,7 @@ CheckPage := [].{
 						CheckPage.gap_list(gaps),
 					],
 				),
-				CheckPage.detail_section(details, props.kept.tab),
+				CheckPage.detail_section(props.data, details, props.kept.tab),
 			],
 		)
 	}
@@ -104,7 +110,8 @@ CheckPage := [].{
 		limit = data.map2(row, Outcome.limit_beside_failure)
 		Engine.element(
 			"header",
-			[Engine.class("check-header")],
+			# The arrows keep the focus, so say what they led to.
+			[Engine.class("check-header"), Engine.attr("aria-live", "polite")],
 			[
 				Html.p_s(data.map2(row, CheckPage.kind_line), [Engine.class("suite-kind")]),
 				Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
@@ -207,9 +214,9 @@ CheckPage := [].{
 	expect CheckPage.parts("Rule `a b` is broken.") == [{ text: "Rule ", code: False }, { text: "a b", code: True }, { text: " is broken.", code: False }]
 	expect CheckPage.parts("an odd ` mark") == [{ text: "an odd ` mark", code: False }]
 
-	detail_section : List(CheckPage.Detail(ctx)), Engine.Cell(st, Str) -> Elem(ctx)
+	detail_section : Signal(ctx, Decode.Slice), List(CheckPage.Detail(ctx)), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	detail_section = |details, tab| {
+	detail_section = |data, details, tab| {
 		visible = details.fold(
 			Engine.const([]),
 			|acc, d| acc.map2(
@@ -242,6 +249,7 @@ CheckPage := [].{
 						|| SuiteLenses.strip({
 							label: "Details",
 							group: "details",
+							of: data.map(Decode.subject),
 							tabs: details.map(|d| { id: d.id, label: d.label, hidden: d.hidden }),
 							current,
 							click: |id| Engine.handle(|_| [tab.set(id)]),
@@ -268,7 +276,7 @@ CheckPage := [].{
 								current,
 								details.map(|d| d.id).append(""),
 								|id| match details.find_first(|d| d.id == id) {
-									Ok(d) => (d.body)()
+									Ok(d) => CheckPage.fresh(data, d.body)
 									Err(_) => Engine.text("")
 								},
 							),
@@ -280,8 +288,9 @@ CheckPage := [].{
 		)
 	}
 
-	related : Signal(ctx, List(Decode.RelatedLink)), Signal(ctx, Str) -> Elem(ctx)
-	related = |links, token| Engine.when(
+	related : Signal(ctx, List(Decode.RelatedLink)), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	related = |links, token, ahead| Engine.when(
 		links.map(|xs| !xs.is_empty()),
 		|| Html.div(
 			"check-related",
@@ -304,11 +313,12 @@ CheckPage := [].{
 							),
 							|entry| {
 								link = entry.item()
+								href = link.map2(token.lift_row(), |l, key| Route.link(Route.target(l.peer_kind, l.peer_target_id), key))
 								Engine.element(
 									"li",
 									[],
 									[
-										Engine.element("a", [Engine.attr_s("href", link.map2(token.lift_row(), |l, key| Route.link(Route.target(l.peer_kind, l.peer_target_id), key)))], [Engine.text_s(link.map(|l| l.peer_name))]),
+										Engine.element("a", [Engine.attr_s("href", href), Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)]))], [Engine.text_s(link.map(|l| l.peer_name))]),
 										Engine.text_s(link.map(|l| " · ${CheckPage.link_words(l)}")),
 									],
 								)

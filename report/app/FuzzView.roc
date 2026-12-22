@@ -49,7 +49,7 @@ FuzzView := [].{
 					|| Engine.text(""),
 				),
 				CheckPage.facts(data.map(FuzzView.tried)),
-				Engine.when(data.map(|d| !Decode.rows(d, "goals").is_empty()), || FuzzView.goal_table(data), || Engine.text("")),
+				Engine.when(data.map(|d| !Decode.rows(d, "goals").is_empty()), || CheckPage.fresh(data, || FuzzView.goal_table(data)), || Engine.text("")),
 			],
 			subjects: data.map2(
 				finding,
@@ -185,86 +185,89 @@ FuzzView := [].{
 				|| Engine.text(""),
 			),
 			CheckPage.facts(finding.map(FuzzView.comparison)),
-			Engine.state(
-				False,
-				|original| {
-					row = finding.lift()
-					both = row.map(
-						|r| {
-							a = Decode.text(r, "witness_id")
-							b = Decode.text(r, "minimized_witness_id")
-							!a.is_empty() and !b.is_empty() and a != b
-						},
-					)
-					shown = row.map2(original.signal(), FuzzView.finding_witness)
-					Html.div(
-						"",
-						[
-							Engine.when(
-								both,
-								|| Html.div(
-									"bench-segment",
-									[
-										Html.button(
-											"Smallest input",
-											[
-												Engine.attr_s(
-													"aria-pressed",
-													original.signal().map(
-														|o| if o {
-															"false"
-														} else {
-															"true"
-														},
+			CheckPage.fresh(
+				data,
+				|| Engine.state(
+					False,
+					|original| {
+						row = finding.lift()
+						both = row.map(
+							|r| {
+								a = Decode.text(r, "witness_id")
+								b = Decode.text(r, "minimized_witness_id")
+								!a.is_empty() and !b.is_empty() and a != b
+							},
+						)
+						shown = row.map2(original.signal(), FuzzView.finding_witness)
+						Html.div(
+							"",
+							[
+								Engine.when(
+									both,
+									|| Html.div(
+										"bench-segment",
+										[
+											Html.button(
+												"Smallest input",
+												[
+													Engine.attr_s(
+														"aria-pressed",
+														original.signal().map(
+															|o| if o {
+																"false"
+															} else {
+																"true"
+															},
+														),
 													),
-												),
-												Engine.class_s(
-													original.signal().map(
-														|o| if o {
-															""
-														} else {
-															"active"
-														},
+													Engine.class_s(
+														original.signal().map(
+															|o| if o {
+																""
+															} else {
+																"active"
+															},
+														),
 													),
-												),
-											],
-											original.update(|_| False),
-										),
-										Html.button(
-											"Input as found",
-											[
-												Engine.attr_s(
-													"aria-pressed",
-													original.signal().map(
-														|o| if o {
-															"true"
-														} else {
-															"false"
-														},
+												],
+												original.update(|_| False),
+											),
+											Html.button(
+												"Input as found",
+												[
+													Engine.attr_s(
+														"aria-pressed",
+														original.signal().map(
+															|o| if o {
+																"true"
+															} else {
+																"false"
+															},
+														),
 													),
-												),
-												Engine.class_s(
-													original.signal().map(
-														|o| if o {
-															"active"
-														} else {
-															""
-														},
+													Engine.class_s(
+														original.signal().map(
+															|o| if o {
+																"active"
+															} else {
+																""
+															},
+														),
 													),
-												),
-											],
-											original.update(|_| True),
-										),
-									],
+												],
+												original.update(|_| True),
+											),
+										],
+									),
+									|| Engine.text(""),
 								),
-								|| Engine.text(""),
-							),
-							Html.p_s(row.map(FuzzView.reduction), [Engine.class("check-note")]),
-							WitnessView.view(token.lift(), shown),
-							Engine.when(shown.map(|id| id.is_empty()), || Html.p_s(row.map(FuzzView.no_input), [Engine.test_id("fuzz-no-input")]), || Engine.text("")),
-						],
-					)
-				},
+								Html.p_s(row.map(FuzzView.reduction), [Engine.class("check-note")]),
+								WitnessView.view(data.lift(), token.lift(), shown),
+								Engine.when(shown.map(|id| id.is_empty()), || Html.p_s(row.map(FuzzView.no_input), [Engine.test_id("fuzz-no-input")]), || Engine.text("")),
+							],
+						)
+					},
+				),
 			),
 			Engine.when(
 				finding.map(|f| !["", "[]"].contains(Decode.text(f, "breadcrumbs_json"))),
@@ -415,7 +418,7 @@ FuzzView := [].{
 		|| Html.div(
 			"check-saved",
 			[
-				WitnessView.view(token, id),
+				WitnessView.view(data, token, id),
 				CheckPage.command_list({ data, id, metric }.Engine.Signal.map(|v| Decode.rows(v.data, "commands").keep_if(|c|
 					Decode.text(c, "subject_kind") == kind and Decode.text(c, "witness_id") == v.id and (v.metric.is_empty() or Decode.text(c, "metric") == v.metric))), shell, "Commands for this input"),
 			],

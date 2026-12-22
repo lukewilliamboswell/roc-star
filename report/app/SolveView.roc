@@ -62,15 +62,18 @@ SolveView := [].{
 			evidence: [
 				Engine.when(
 					claims.map(|cs| cs.len() > 1),
-					|| ReportTable.typed(
-						Titled("All claims"),
-						[
-							ReportTable.words("Claim", |c| Decode.text(c, "name")),
-							ReportTable.words("Asked", |c| SolveView.asked(Decode.text(c, "query_kind"))),
-							ReportTable.result("Answer", Outcome.claim_words),
-						],
-						claims,
-						"",
+					|| CheckPage.fresh(
+						data,
+						|| ReportTable.typed(
+							Titled("All claims"),
+							[
+								ReportTable.words("Claim", |c| Decode.text(c, "name")),
+								ReportTable.words("Asked", |c| SolveView.asked(Decode.text(c, "query_kind"))),
+								ReportTable.result("Answer", Outcome.claim_words),
+							],
+							claims,
+							"",
+						),
 					),
 					|| Engine.text(""),
 				),

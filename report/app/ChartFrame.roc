@@ -842,7 +842,8 @@ ChartFrame := [].{
 
 	## `cursor` is the point being read: under the pointer, or reached by key.
 	## `steps` counts the moves made with keys.
-	Held : { width : U64, steps : U64, cursor : [Resting, Reading(U64)], drag : [Still, From(ChartFrame.Position, ChartFrame.Position)] }
+	## `measured` is false until the browser has said how wide the frame is.
+	Held : { width : U64, measured : Bool, steps : U64, cursor : [Resting, Reading(U64)], drag : [Still, From(ChartFrame.Position, ChartFrame.Position)] }
 
 	## The context of a chart's own handlers: the caller's, then the held
 	## width and cursor, then the drawn picture.
@@ -1089,7 +1090,7 @@ ChartFrame := [].{
 	mount : Str, Str, Signal(ctx, ChartFrame.Frame), (Signal(ChartFrame.Inner(ctx), ChartFrame.Drawn), Engine.State(ChartFrame.Inner(ctx), ChartFrame.Held), Signal(ChartFrame.Inner(ctx), Str) -> List(Engine.Attr(ChartFrame.Inner(ctx)))) -> Elem(ctx)
 	mount = |uid, title, frame, handlers| {
 		start : ChartFrame.Held
-		start = { width: 640, steps: 0, cursor: Resting, drag: Still }
+		start = { width: 640, measured: False, steps: 0, cursor: Resting, drag: Still }
 		Engine.state(
 			start,
 			|state| {
@@ -1138,18 +1139,27 @@ ChartFrame := [].{
 								Html.div_attrs(
 									[
 										Engine.class_s(
-											drawn.map(
-												|d| if d.height > 440 {
-													"chart-scroll tall"
-												} else {
-													"chart-scroll"
+											drawn.map2(
+												held.signal(),
+												|d, h| {
+													# Its first width is a guess, which must not show or add a scroll bar.
+													ready = if h.measured {
+														""
+													} else {
+														" unmeasured"
+													}
+													if d.height > 440 {
+														"chart-scroll tall${ready}"
+													} else {
+														"chart-scroll${ready}"
+													}
 												},
 											),
 										),
 										Html.on_size(
 											held.set_value(
 												|h, size| if size.width > 60 {
-													{ ..h, width: size.width.to_u64() }
+													{ ..h, width: size.width.to_u64(), measured: True }
 												} else {
 													h
 												},

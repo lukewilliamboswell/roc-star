@@ -19,7 +19,8 @@ BenchSuiteView := [].{
 	scenario_lenses = ["Summary & memory", "Measurement health", "Where time goes"]
 	series_choices = [("cpu", "CPU"), ("alloc_bytes", "Requested bytes"), ("allocs", "Allocation calls")]
 
-	Settings : { lens : Str, metric : Str, scale : Chart.Scale, slice : (Str, Str), series : Str }
+	## `of` is the check these were chosen for. They mean nothing for another.
+	Settings : { of : Str, lens : Str, metric : Str, scale : Chart.Scale, slice : (Str, Str), series : Str }
 
 	case_x : Decode.Row -> F64
 	case_x = |r| Decode.number(r, "x_value") ?? (Decode.number(r, "size_value") ?? 0)
@@ -55,11 +56,19 @@ BenchSuiteView := [].{
 		case_metrics = SliceUi.selected_rows(data, selected, "metrics", "case_id")
 		is_scenario = data.map(|d| Decode.text(Decode.first(d, "target"), "kind") == "bench_scenario")
 		settings : BenchSuiteView.Settings
-		settings = { lens: "Scaling", metric: "", scale: NormalizedPerX, slice: ("", ""), series: "cpu" }
+		settings = { of: "", lens: "Scaling", metric: "", scale: NormalizedPerX, slice: ("", ""), series: "cpu" }
 		analysis = Engine.state(
 			settings,
 			|controls| {
 				d = data.lift()
+				own = controls.signal().map2(
+					d.map(Decode.subject),
+					|s, id| if s.of == id {
+						s
+					} else {
+						{ ..settings, of: id }
+					},
+				)
 				case_ = selected.lift()
 				metric_rows = case_metrics.lift()
 				all_cases = cases.lift()
@@ -76,7 +85,7 @@ BenchSuiteView := [].{
 					},
 				)
 				lens = lenses.map2(
-					controls.signal(),
+					own,
 					|known, s| if known.contains(s.lens) {
 						s.lens
 					} else {
@@ -84,7 +93,7 @@ BenchSuiteView := [].{
 					},
 				)
 				keys = d.map(|doc| unique(Decode.rows(doc, "metrics").map(|r| Decode.text(r, "metric"))))
-				metric = { keys, data: d, wanted: controls.signal().map(|s| s.metric) }.Engine.Signal.map(
+				metric = { keys, data: d, wanted: own.map(|s| s.metric) }.Engine.Signal.map(
 					|v| {
 						headline = Decode.text(Decode.first(v.data, "run_meta"), "headline_metric")
 						# The cost that the top of the page is about comes first.
@@ -97,14 +106,15 @@ BenchSuiteView := [].{
 					keys.map(|xs| Engine.Rows.distinct(xs, |v| v)),
 					{ key: |v| v, label: friendly },
 					[],
-					controls.set_value(
-						|s, event| match event {
+					controls.set_value_by(
+						own,
+						|_, s, event| match event {
 							Chose(wanted) => { ..s, metric: wanted }
 							NotOffered => s
 						},
 					),
 				)
-				series = controls.signal().map(|s| s.series)
+				series = own.map(|s| s.series)
 				series_control = Html.div(
 					"bench-segment",
 					BenchSuiteView.series_choices.map(
@@ -121,12 +131,12 @@ BenchSuiteView := [].{
 									),
 								),
 							],
-							controls.update(|s| { ..s, series: id }),
+							controls.update_by(own, |_, s| { ..s, series: id }),
 						),
 					),
 				)
 				allowed = params.map2(
-					controls.signal(),
+					own,
 					|rows, s| if s.slice.0.is_empty() {
 						[]
 					} else {
@@ -159,7 +169,7 @@ BenchSuiteView := [].{
 														),
 													),
 												],
-												controls.update(|s| { ..s, lens: name }),
+												controls.update_by(own, |_, s| { ..s, lens: name }),
 											),
 											|| Engine.text(""),
 										),
@@ -247,7 +257,7 @@ BenchSuiteView := [].{
 																			label,
 																			[
 																				Engine.class_s(
-																					controls.signal().map(
+																					own.map(
 																						|s| if s.scale == scale {
 																							"active"
 																						} else {
@@ -256,7 +266,7 @@ BenchSuiteView := [].{
 																					),
 																				),
 																			],
-																			controls.update(|s| { ..s, scale }),
+																			controls.update_by(own, |_, s| { ..s, scale }),
 																		),
 																	),
 																),
@@ -265,7 +275,7 @@ BenchSuiteView := [].{
 													],
 												),
 												Html.p_s(
-													controls.signal().map(
+													own.map(
 														|s| if s.scale == NormalizedPerX {
 															"A flat line means the cost grows in proportion to the size. Select a point to choose that case."
 														} else if s.scale == Log10 {
@@ -277,17 +287,17 @@ BenchSuiteView := [].{
 													[Engine.class("check-note")],
 												),
 												Engine.when(
-													controls.signal().map(|s| !s.slice.0.is_empty()),
+													own.map(|s| !s.slice.0.is_empty()),
 													|| Html.div(
 														"toolbar",
 														[
-															Html.p_s(controls.signal().map(|s| "Sliced to ${s.slice.0} = ${s.slice.1}"), [Engine.class("muted")]),
-															Html.button("Clear parameter slice", [], controls.update(|s| { ..s, slice: ("", "") })),
+															Html.p_s(own.map(|s| "Sliced to ${s.slice.0} = ${s.slice.1}"), [Engine.class("muted")]),
+															Html.button("Clear parameter slice", [], controls.update_by(own, |_, s| { ..s, slice: ("", "") })),
 														],
 													),
 													|| Engine.text(""),
 												),
-												BenchSuiteView.scaling(d, metric, controls.signal().map(|s| s.scale), allowed, chosen, active),
+												BenchSuiteView.scaling(d, metric, own.map(|s| s.scale), allowed, chosen, active),
 											],
 										),
 										Html.div(
@@ -310,7 +320,7 @@ BenchSuiteView := [].{
 												),
 												Engine.when(
 													axes.map(|known| known.len() >= 2),
-													|| BenchSuiteView.parameters(d, axes, metric, chosen, active, controls),
+													|| CheckPage.fresh(d, || BenchSuiteView.parameters(d, axes, metric, chosen, active, controls, own)),
 													|| BenchSuiteView.case_list(d, all_cases, chosen, metric, active),
 												),
 											],
@@ -812,9 +822,9 @@ BenchSuiteView := [].{
 		),
 	)
 
-	parameters : Signal(ctx, Decode.Slice), Signal(ctx, List(Str)), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.State(ctx, BenchSuiteView.Settings) -> Elem(ctx)
+	parameters : Signal(ctx, Decode.Slice), Signal(ctx, List(Str)), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.State(ctx, BenchSuiteView.Settings), Signal(ctx, BenchSuiteView.Settings) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	parameters = |data, axes, metric, selected, active, settings| Engine.state(
+	parameters = |data, axes, metric, selected, active, settings, own| Engine.state(
 		{ x: "", y: "" },
 		|axes_chosen| {
 			options = axes.lift()
@@ -882,7 +892,7 @@ BenchSuiteView := [].{
 					),
 					Html.select(
 						Engine.const("Show row in Scaling"),
-						settings.lift().signal().map2(
+						own.lift().map2(
 							y,
 							|s, axis| if s.slice.0 == axis {
 								s.slice.1
@@ -901,14 +911,14 @@ BenchSuiteView := [].{
 						},
 						[],
 						settings.lift().set_value_by(
-							y,
-							|s, axis, event| match event {
+							{ y, now: own.lift() }.Engine.Signal.map(|v| v),
+							|_, held, event| match event {
 								Chose(value) => if value.is_empty() {
-									{ ..s, slice: ("", "") }
+									{ ..held.now, slice: ("", "") }
 								} else {
-									{ ..s, lens: "Scaling", slice: (axis, value) }
+									{ ..held.now, lens: "Scaling", slice: (held.y, value) }
 								}
-								NotOffered => s
+								NotOffered => held.now
 							},
 						),
 					),

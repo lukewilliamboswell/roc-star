@@ -88,10 +88,12 @@ Route := [].{
 		url == "#/profile/3?token=k&probe=9&case=4&tab=search" and Route.selection(Route.parse(url), "tab") == "search"
 	}
 
+	## The state of the whole run and the list of its checks.
+	run_api = "/api/suite"
+
 	api : Route.Location -> Str
 	api = |loc| match loc.page {
-		Mutants(_) => "/api/suite"
-		Modules | Sql => "/api/suite"
+		Suite | Modules | Sql | Unknown => Route.run_api
 		_ => {
 			id = Route.probe_id(loc)
 			path_ = "/api${Route.path(loc.page)}"

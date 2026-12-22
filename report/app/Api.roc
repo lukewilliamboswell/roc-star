@@ -53,6 +53,14 @@ Api := [].{
 		Err(why) => Failed(why)
 	}
 
+	## The same, with the address it answers. A view that stays from one check
+	## to the next tells them apart by it.
+	from : Str, Try(Engine.Response, Engine.HttpFailure) -> Api.Load
+	from = |path, result| match Api.loaded(result) {
+		Loaded(data) => Loaded(data.append(("answer_for", [[("path", path)]])))
+		other => other
+	}
+
 	contents : Api.Load -> Decode.Slice
 	contents = |state| match state {
 		Loaded(data) => data
