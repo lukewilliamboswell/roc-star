@@ -103,8 +103,9 @@ SuiteApp := [].{
 				entry = { path: r.path, token: r.token, revision: r.revision, content: Api.loaded(result) }
 				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
 			})),
-			# Leave the address as opened until something on the page changes.
-			Engine.watch_changes(address, |url| [Engine.command(Engine.replace(url))], Engine.ignore({})),
+			# A choice replaces the address of its own page. Moving to another page
+			# is left to the link, so that the browser keeps a history entry.
+			Engine.remount_on(page.map(Route.path), || Engine.watch_changes(address, |url| [Engine.command(Engine.replace(url))], Engine.ignore({}))),
 			Engine.watch_changes(cells.theme.signal(), |theme| [Engine.command(Engine.storage_set(Local, { key: SuiteApp.theme_key, value: theme }))], Engine.ignore({})),
 			Engine.watch(title, |text| [Engine.command(Engine.title(text))], Engine.ignore({})),
 			# A new page starts at its content, not at the top bar.
