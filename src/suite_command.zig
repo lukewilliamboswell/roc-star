@@ -4736,6 +4736,27 @@ test "a failed target says why, and one that did not run never blames its rows" 
     try std.testing.expect(std.mem.indexOf(u8, footer, "\n    Rule `one lock` is broken\n") != null);
 }
 
+test "an input is given as a signed number where its claim reads one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testSuiteDbPath(dir, "signed.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status,summary_line) VALUES (1,1,'plain','solve','finding','finding'),(2,2,'signed','solve','finding','finding');
+        \\INSERT INTO solve_claims(claim_id,target_id,name,query_kind,verdict,conflict_budget) VALUES (1,1,'small','prove','Refuted',1),(2,2,'warm','prove','Refuted',1);
+        \\INSERT INTO solve_variables(claim_id,solution_index,var_order,name,sort,width_bits,range_lo,range_hi,value_u64,signed_i64) VALUES
+        \\ (1,0,0,'x','number',8,'0','255','200',-56),(2,0,0,'x','number',8,'0','255','200',-56);
+        \\INSERT INTO solve_eval_nodes(claim_id,solution_index,node_id,label,op_name,defined,is_fault_origin) VALUES (1,0,0,'less','less',1,0),(2,0,0,'signed less','signed_less',1,0);
+    );
+    try std.testing.expectEqualStrings("Claim `small` is false for x = 200", (try failureReason(a, database, 1)).?);
+    try std.testing.expectEqualStrings("Claim `warm` is false for x = 200 (-56 if signed)", (try failureReason(a, database, 2)).?);
+}
+
 test "a worker's reason beats its progress lines" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
