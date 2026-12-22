@@ -17,8 +17,8 @@ app [target] { star: platform "../../platform/main.roc" }
 # which shows where its time goes. The part of each line that matters is:
 #
 #     [verified] solve three-shares-add-up: 1/1 proved
-#     [verified] fuzz any-split-is-fair: 100% accepted
-#     [verified] profile any-split-is-fair: verified
+#     [verified] fuzz any-split-is-fair
+#     [verified/caveat] profile any-split-is-fair: verified
 #     [verified/caveat] bench_workload split-between-many: verified
 #
 # The caveat is that `--fuzz` slows the code down. Build with `--debug` for
@@ -28,11 +28,15 @@ app [target] { star: platform "../../platform/main.roc" }
 #
 #     share = |total, people, _person| total // people
 #
-# The test in that file still passes. Build again, and the proof and the
-# property both find a bill whose shares do not add up to it:
+# The test in that file still passes. Build again, and give the new report a
+# name of its own, because `suite` does not write over an old one:
+#
+#     ./main suite --db=bug.sqlite --time=5
+#
+# The proof and the property both find a bill whose shares do not add up to it:
 #
 #     [finding] solve three-shares-add-up: 0/1 proved
-#     [finding] fuzz any-split-is-fair: 1 example only
+#     [finding] fuzz any-split-is-fair
 #     [error] profile any-split-is-fair: [roc crashed] the shares add up to 999, not 1000
 #     [verified/caveat] bench_workload split-between-many: verified
 #
