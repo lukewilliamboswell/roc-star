@@ -62,13 +62,17 @@ main! = |args| {
 			}
 			var $wrong = []
 			var $count = 0.U64
+			var $skipped = 0.U64
 			for row in rows {
 				$count = $count + 1
 				directory = Path.join(temporary, "row ${$count.to_str()}")
 				Path.create_all!(directory)?
 				name = Behaviours.name(row)
 				match skipped!(row)? {
-					Ok(reason) => Script.info!("SKIP", "${name}: ${reason}")?
+					Ok(reason) => {
+						$skipped = $skipped + 1
+						Script.info!("SKIP", "${name}: ${reason}")?
+					}
 					Err(Runs) => {
 						row_started = Monotonic.now!()
 						mismatches = check!(row, root, Path.join(programs, "${row.program}.exe"), directory)?
@@ -85,9 +89,10 @@ main! = |args| {
 				}
 			}
 			if options.selected.is_empty() {
-				Script.info!("NOTE", "${table.without_row.len().to_str()} promises have no row; `without_row` in tests/behaviours.json says why")?
+				untested = table.without_row.count_if(|entry| entry.untested != Err(Missing))
+				Script.info!("NOTE", "${table.without_row.len().to_str()} promises have no row, and ${untested.to_str()} of them no test at all; `without_row` in tests/behaviours.json says why")?
 			}
-			Script.info!("TIME", "${$count.to_str()} rows in ${seconds(Monotonic.elapsed!(started))}, builds included")?
+			Script.info!("TIME", "${($count - $skipped).to_str()} rows checked and ${$skipped.to_str()} skipped on this system, in ${seconds(Monotonic.elapsed!(started))}, builds included")?
 			if ($wrong.is_empty()) Script.pass!("The commands keep their promises.") else Err(PromisesNotKept($wrong))
 		},
 	)
@@ -98,17 +103,23 @@ seconds = |duration| {
 	"${(tenths // 10).to_str()}.${(tenths % 10).to_str()} s"
 }
 
-skipped! = |row|
-	match row.not_on {
-		Ok({ windows }) if Project.host_target!()? == X64Mingw => Ok(Ok(windows))
-		_ => Ok(Err(Runs))
+skipped! = |row| {
+	reason = match row.not_on {
+		Ok({ windows, linux, macos }) => match Project.host_target!()? {
+			X64Mingw => windows
+			Arm64Mac => macos
+			_ => linux
+		}
+		Err(Missing) => Err(Missing)
 	}
+	Ok(reason.map_err(|_| Runs))
+}
 
 ## A known defect must show itself in the way that its mark describes, so that
 ## another failure does not hide behind it.
 verdict = |row, mismatches|
 	match row.known_defect {
-		Ok({ waits_for, shows }) =>
+		Ok({ waits_for, shows, .. }) =>
 			if mismatches.is_empty() {
 				Wrong(["this holds now: remove `known_defect` (${waits_for}) from the row"])
 			} else if mismatches.any(|line| line.contains(shows)) {

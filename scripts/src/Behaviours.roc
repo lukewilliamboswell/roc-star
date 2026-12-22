@@ -57,13 +57,13 @@ Behaviours := [].{
 		state : Try(List(RecordedFact), [Missing]),
 		files : Try(List(FileFact), [Missing]),
 		requests : Try(List(Request), [Missing]),
-		not_on : Try({ windows : Str }, [Missing]),
-		known_defect : Try({ waits_for : Str, shows : Str }, [Missing]),
+		not_on : Try({ windows : Try(Str, [Missing]), linux : Try(Str, [Missing]), macos : Try(Str, [Missing]) }, [Missing]),
+		known_defect : Try({ issue : U64, waits_for : Str, shows : Str }, [Missing]),
 	}
 
 	Program : { name : Str, source : Str, options : List(Str), budget_ms : U64 }
 
-	Table : { schema : U64, budget_ms : U64, programs : List(Program), rows : List(Row), without_row : List({ id : Str, promise : Str, because : Str }) }
+	Table : { schema : U64, budget_ms : U64, programs : List(Program), rows : List(Row), without_row : List({ id : Str, promise : Str, because : Str, untested : Try(Str, [Missing]) }) }
 
 	load! : Path => Try(Table, _)
 	load! = |root| {
@@ -125,6 +125,9 @@ Behaviours := [].{
 					$found = $found.append("${this}: ${problem}")
 				}
 				Err(Fits) => {}
+			}
+			if row.verdict == "refuses" and row.exit == 0 {
+				$found = $found.append("${this}: a command that refuses does not exit with 0")
 			}
 			if !table.programs.any(|program| program.name == row.program) {
 				$found = $found.append("${this}: no program is called ${row.program}")
@@ -194,6 +197,11 @@ expect problems_of([a_row("A-01", "", "does"), a_row("A-01", "", "does")]) == ["
 expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_ms: 11_000 }]) == ["A-01 slow: a row over 10 seconds needs `slow_because`", "A-01 slow: no program is called none", "the rows and programs may take 14000 ms, and the table 5000 ms"]
 
 expect problems_of([a_row("A-01", "odd", "maybe")]) == ["A-01 odd: unknown verdict maybe"]
+
+# Without this a refusal that reads as a pass would need no twin.
+expect problems_of([a_row("A-01", "asked", "refuses")]) == ["A-01 asked: a command that refuses does not exit with 0"]
+
+expect problems_of([{ ..a_row("A-01", "asked", "refuses"), exit: 2 }]) == []
 
 budget_problem_of : U64, Try(Str, [Missing]) -> Try(Str, [Fits])
 budget_problem_of = |budget_ms, slow_because| Behaviours.budget_problem({ ..passes, budget_ms, slow_because })
