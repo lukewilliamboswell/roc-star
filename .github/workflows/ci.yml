@@ -365,6 +365,9 @@ jobs:
           roc build --fuzz --output=out/ci/list.exe examples/listConcatLength.roc
           ./out/ci/list.exe check
           ./out/ci/list.exe run --time=1 --report-dir=out/ci/list_rep
+          # Coverage feedback must work: this finds planted bugs and goal
+          # witnesses in a fixed number of attempts, and reduces a corpus.
+          roc scripts/test_targets.roc --operation=seed --target=coverageGuided --target=qualityGoals --target=qualityLifetimes
           roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc
           $uDir = "out/ci/path with spaces/café_日本語"
           New-Item -ItemType Directory -Force $uDir | Out-Null

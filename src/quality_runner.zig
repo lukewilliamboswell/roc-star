@@ -149,6 +149,10 @@ pub const Health = extern struct {
     unmatched_mark_count: u64 = 0,
     unmatched_mark_lengths: [64]u8 = @splat(0),
     unmatched_marks: [64][max_goal_name_bytes]u8 = undefined,
+    /// Program counters in the executable, and how many of them libFuzzer was
+    /// seen to read when its first input started (see coverage.zig).
+    coverage_built: u64 = 0,
+    coverage_read: u64 = 0,
 };
 
 pub const ModelSnapshot = struct {
@@ -237,6 +241,13 @@ pub fn healthUnmatchedMark(label: []const u8) void {
 /// Where the exploration worker keeps the first input that reaches each goal.
 pub fn setGoalDirectory(path: []const u8) void {
     goal_directory = path;
+}
+
+/// Called once, at the exploration worker's first input.
+pub fn healthCoverage(built: usize, read: usize) void {
+    const health = worker_health orelse return;
+    health.coverage_built = built;
+    health.coverage_read = read;
 }
 
 pub fn healthGoalInventory(count: usize) void {
@@ -942,6 +953,17 @@ fn checkedNothing(report: Report) bool {
     return recorded_input and report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
 }
 
+/// Why a campaign that found nothing is no evidence, when libFuzzer could not
+/// see which code its inputs reached. Null when it could, and when a campaign
+/// found something, which stands however it was found.
+fn missingFeedback(status: []const u8, health: *const Health) ?[]const u8 {
+    if (commandIs(status, "finding") or @atomicLoad(u64, &health.attempted, .acquire) == 0 or health.coverage_read != 0) return null;
+    return if (health.coverage_built == 0)
+        "exploration ran without coverage feedback, so it only tried random inputs; build the target with `roc build --fuzz`"
+    else
+        "exploration ran without coverage feedback, so it only tried random inputs: libFuzzer did not read the coverage counters of this `--fuzz` build; this is a defect in roc-star, please report it";
+}
+
 /// Budgets and worst-case search options (src/perf/search.zig), forwarded to
 /// every supervised child like the target selector.
 pub fn setPerformanceArguments(arguments: []const []const u8) void {
@@ -1325,6 +1347,9 @@ const GoalTally = struct {
 const ExplorationReport = struct {
     status: []const u8 = "not_requested",
     skipped_reason: ?[]const u8 = null,
+    /// How many of the program's coverage counters guided the search. A
+    /// campaign that ran with 0 is never `passed`.
+    coverage_counters: u64 = 0,
     attempted: u64 = 0,
     accepted: u64 = 0,
     rejected: u64 = 0,
@@ -1388,6 +1413,8 @@ const ExplorationDiagnostics = struct {
     unmatched_marks: []const []const u8 = &.{},
     walk_snapshot: ?ModelSnapshot = null,
     raw_breadcrumbs: ?[]const u8 = null,
+    /// Set when the campaign ran blind (see `missingFeedback`).
+    missing_feedback: ?[]const u8 = null,
 };
 
 const ReportDiagnostics = struct {
@@ -2101,6 +2128,9 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         .log = log_span,
     };
     report.status = if (!termination.passed()) "finding" else if (report.accepted == 0) "inconclusive" else "passed";
+    report.coverage_counters = health.coverage_read;
+    const blind = missingFeedback(report.status, health);
+    if (blind != null) report.status = "inconclusive";
     // The worker counted inputs it kept, so the tally stands however it ended.
     // An inventory of another size means it never reached its first input.
     if (health.goal_count == tally.goals.len) for (tally.goals, 0..) |goal, index| {
@@ -2171,6 +2201,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         }
     }
     if (diag_out) |out| {
+        out.missing_feedback = blind;
         const decode_rej = @min(report.rejected, @atomicLoad(u64, &health.decode_rejected, .acquire));
         out.decode_rejected = decode_rej;
         out.property_rejected = report.rejected - decode_rej;
@@ -2205,6 +2236,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
     if (report.goals.declared != 0) try message.print(allocator, "; {s} {d} of {d} goals", .{ if (commandIs(report.goals.status, "not_graded")) "this input reached" else "reached", report.goals.reached, report.goals.declared });
     try message.append(allocator, '\n');
     if (recorded_input and report.examples.len == 0 and commandIs(report.outcome, "inconclusive")) try message.print(allocator, "Inconclusive: {s}\n", .{no_recording_message});
+    if (diag.exploration.missing_feedback) |why| try message.print(allocator, "Inconclusive: {s}\n", .{why});
     for (diag.examples) |ex| {
         if (ex.shown_mismatch) |drift| {
             if (drift.show_failed) {
@@ -2297,6 +2329,7 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     try baselineConsole(allocator, report, &baseline);
     const baseline_section = if (baseline.items.len == 0) "" else try std.fmt.allocPrint(allocator, "\n## Allocation baseline\n\n```\n{s}```\n", .{baseline.items});
     var diag_section: std.ArrayList(u8) = .empty;
+    if (diag.exploration.missing_feedback) |why| try diag_section.print(allocator, "\nInconclusive (`no_coverage_feedback`): {s}.\n", .{why});
     if (diag.exploration.decode_rejected != 0 or diag.exploration.property_rejected != 0 or diag.exploration.model_outside != 0) {
         try diag_section.print(allocator, "\nRejection breakdown: decode={d}, property={d}, model_outside={d}.\n", .{ diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
     }
@@ -2412,6 +2445,7 @@ fn explorationPlateau(report: Report, diag: ExplorationDiagnostics) bool {
 }
 
 fn emitSuiteDiagnosticNotes(allocator: Allocator, report: Report, diag: ReportDiagnostics) void {
+    if (diag.exploration.missing_feedback) |why| suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "no_coverage_feedback", .trust_level = "degraded", .message = why });
     for (diag.examples, 0..) |ex, idx| {
         const name = if (idx < report.examples.len) report.examples[idx].name else "example";
         if (ex.shown_mismatch) |drift| {
@@ -2974,6 +3008,8 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
     } else if (commandIs(report.outcome, "inconclusive")) {
         if (recorded_input and report.examples.len == 0) {
             doc.p(": {s}", .{no_recording_message});
+        } else if (diag.exploration.missing_feedback) |why| {
+            doc.p(": {s}", .{why});
         } else if (exploring and report.exploration.accepted == 0) {
             doc.raw(": exploration kept no input, so nothing was tested");
         } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
@@ -2981,7 +3017,9 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         doc.p(": {s}", .{message});
     }
     doc.raw("\n");
-    if (drift_count > 0 or high_reject or outside_storm or !report.exploration.breadcrumb_complete) {
+    if (diag.exploration.missing_feedback != null) {
+        doc.raw("trust: degraded (no_coverage_feedback)\n");
+    } else if (drift_count > 0 or high_reject or outside_storm or !report.exploration.breadcrumb_complete) {
         doc.raw("trust: caveat (");
         var first_cav = true;
         if (drift_count > 0) {
@@ -3362,6 +3400,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         report.exploration = try exploration(allocator, executable, report_dir, log_path, options, examples, tally, adapter, &report_diag.exploration);
         report.goals = try tally.report(allocator, goals_required);
         if (!commandIs(report.exploration.status, "passed")) report.outcome = if (commandIs(report.exploration.status, "inconclusive")) "inconclusive" else "finding";
+        if (report_diag.exploration.missing_feedback) |reason| report.error_message = reason;
     }
     if (checkedNothing(report)) {
         report.outcome = "inconclusive";

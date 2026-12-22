@@ -39,8 +39,9 @@ supervisor still writes the report if a child crashes or exceeds its deadline.
 Defaults are 60 seconds of exploration, a 10-second per-input deadline, and
 invocation leak checking. `check` runs declared examples and baseline checks
 without exploration; `explore` runs the search independently. Exploration with
-zero accepted executions is `inconclusive` and exits unsuccessfully, and so is
-a campaign that leaves a xref:observations.adoc#grade-goals[declared goal]
+zero accepted executions is `inconclusive` and exits unsuccessfully. So is a
+campaign without coverage feedback, which a build without `--fuzz` never has,
+and one that leaves a xref:observations.adoc#grade-goals[declared goal]
 unreached. Commit accepted baselines after review; CI runs `check` or `run` and
 never calls `accept` automatically.
 

@@ -306,6 +306,7 @@ pub fn main(init: std.process.Init) !void {
     try expectString(run, "baseline_status", "matched");
     const campaign = try field(run, "exploration");
     try expectString(campaign, "status", "passed");
+    try std.testing.expectEqual(@as(i64, 40), (try field(campaign, "coverage_counters")).integer);
     try std.testing.expectEqual(@as(i64, 1), (try field(campaign, "accepted")).integer);
     try std.testing.expectEqualStrings("one", try suite.read(".roc-star/corpus/7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed"));
     try std.testing.expectEqualStrings("two", try suite.read(".roc-star/corpus/3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"));
@@ -352,6 +353,24 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expectEqual(@as(i64, 1), (try field(rejected_campaign, "attempted")).integer);
     try std.testing.expectEqual(@as(i64, 0), (try field(rejected_campaign, "accepted")).integer);
     try std.testing.expectEqual(@as(i64, 1), (try field(rejected_campaign, "rejected")).integer);
+    // A campaign that libFuzzer could not guide is no evidence that a property
+    // holds: it never passes, and it says which build would be guided.
+    inline for (.{ "no-counters", "unread-counters" }) |mode| {
+        const blind = try suite.run(mode, &.{ "run", "--runs=5" }, mode, 1);
+        try expectString(blind, "outcome", "inconclusive");
+        const search = try field(blind, "exploration");
+        try expectString(search, "status", "inconclusive");
+        try std.testing.expectEqual(@as(i64, 1), (try field(search, "accepted")).integer);
+        try std.testing.expectEqual(@as(i64, 0), (try field(search, "coverage_counters")).integer);
+        try expectContains((try field(blind, "error_message")).string, "without coverage feedback");
+        const said = try suite.console(mode ++ "-console", &.{ "explore", "--runs=5" }, mode, 1);
+        try expectContains(said, if (std.mem.eql(u8, mode, "no-counters")) "build the target with `roc build --fuzz`" else "libFuzzer did not read the coverage counters");
+        const told = try suite.console(mode ++ "-agent", &.{ "explore", "--runs=5", "--agent" }, mode, 1);
+        try expectContains(told, "verdict: inconclusive (exit 1): exploration ran without coverage feedback");
+        try expectContains(told, "trust: degraded (no_coverage_feedback)");
+    }
+    // What a blind campaign finds is still a finding.
+    try expectString(try suite.run("unread-crash", &.{ "explore", "--runs=5" }, "unread-crash", 1), "outcome", "finding");
     const crashed = try suite.run("explore-crash", &.{ "explore", "--runs=5" }, "explore-crash", 1);
     try expectString(crashed, "outcome", "finding");
     try std.testing.expect((try field(try field(crashed, "exploration"), "original_trace_input_matches")).bool);
