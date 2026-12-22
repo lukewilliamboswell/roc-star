@@ -1072,7 +1072,7 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
     const measured = runInput(input);
     const status = measured.status;
     if (quality.workerLeakDetection() and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
-        reportLeak(physical_live_allocs -| live_before);
+        reportLeak(physical_live_allocs -| live_before, physical_live_bytes -| bytes_before);
     }
     if (status == 0) perf.enforce(input, measured.costs);
     quality.healthFinishStatus(status);
@@ -2266,7 +2266,7 @@ fn testInput(input: []const u8) c_int {
     const measured = runInput(input);
     const status = measured.status;
     if (leak_detection_enabled and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
-        reportLeak(physical_live_allocs -| live_before);
+        reportLeak(physical_live_allocs -| live_before, physical_live_bytes -| bytes_before);
     }
     quality.healthFinishStatus(status);
     if (!engine.complete() or (status == 0 and engine.region_count == 0)) {
@@ -2294,14 +2294,19 @@ fn testInput(input: []const u8) c_int {
     return if (status == 0) 0 else -1;
 }
 
-fn reportLeak(leaked: u64) void {
-    var buffer: [128]u8 = undefined;
-    const message = std.fmt.bufPrint(
-        &buffer,
-        "[roc-star leak] {d} allocation(s) from this input were never freed\n",
-        .{leaked},
-    ) catch "[roc-star leak] allocations from this input were never freed\n";
-    writeErr(message);
+/// An input can leave as many allocations as before, and larger ones.
+fn leakMessage(buffer: *[160]u8, allocations: u64, bytes: u64) []const u8 {
+    return (if (allocations == 0)
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} more byte(s) stayed allocated after this input, in as many allocations as before it\n", .{bytes})
+    else if (bytes == 0)
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} allocation(s) from this input were never freed\n", .{allocations})
+    else
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} allocation(s) with {d} byte(s) from this input were never freed\n", .{ allocations, bytes })) catch unreachable;
+}
+
+fn reportLeak(allocations: u64, bytes: u64) void {
+    var buffer: [160]u8 = undefined;
+    writeErr(leakMessage(&buffer, allocations, bytes));
     finishRocFailure();
 }
 
