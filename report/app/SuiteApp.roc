@@ -406,7 +406,7 @@ SuiteApp := [].{
 							|own| {
 								run = whole.lift().lift().lift().lift()
 								Engine.derive(
-									{ at: at.lift(), own, run }.Engine.Signal.map(|v| SuiteApp.current_target(SuiteApp.nearest(v.own.load, Api.contents(v.run.load)), v.at)),
+									{ at: at.lift(), own, run }.Engine.Signal.map(|v| SuiteApp.with_peers(v.own.load, Api.contents(v.run.load), v.at)),
 									|here| SuiteApp.report(cells, shortcut, { run_answer: run.lift().map(|k| k.load), token: run.lift().map(|k| k.token), lists: lists.lift().lift().lift(), at: at.lift().lift(), answer: own.lift().map(|k| k.load), here }),
 								)
 							},
@@ -432,6 +432,27 @@ SuiteApp := [].{
 
 	Lists : { inventory : List(Decode.Row), all : List(Decode.Row), shown : List(Decode.Row) }
 
+	## The target on screen with the others that its page can lead to.
+	Shown : { row : Decode.Row, peers : List(Decode.Row) }
+
+	with_peers : Api.Load, Decode.Slice, Route.Location -> SuiteApp.Shown
+	with_peers = |own, run, at| {
+		row = SuiteApp.current_target(SuiteApp.nearest(own, run), at)
+		(id, name) = (Decode.text(row, "target_id"), Decode.text(row, "name"))
+		linked = Decode.related_links(Api.contents(own)).map(|l| l.peer_target_id.to_str())
+		peers = if row.is_empty() {
+			[]
+		} else {
+			Decode.rows(run, "targets").keep_if(
+				|r| {
+					other = Decode.text(r, "target_id")
+					other != id and (linked.contains(other) or Decode.text(r, "name") == name)
+				},
+			)
+		}
+		{ row, peers }
+	}
+
 	lists_of : SuiteApp.Kept, SuiteView.Panel -> SuiteApp.Lists
 	lists_of = |whole, s| {
 		run = Api.contents(whole.load)
@@ -447,12 +468,14 @@ SuiteApp := [].{
 		_ => run
 	}
 
-	Seen(ctx) : { run_answer : Signal(ctx, Api.Load), token : Signal(ctx, Str), lists : Signal(ctx, SuiteApp.Lists), at : Signal(ctx, Route.Location), answer : Signal(ctx, Api.Load), here : Signal(ctx, Decode.Row) }
+	Seen(ctx) : { run_answer : Signal(ctx, Api.Load), token : Signal(ctx, Str), lists : Signal(ctx, SuiteApp.Lists), at : Signal(ctx, Route.Location), answer : Signal(ctx, Api.Load), here : Signal(ctx, SuiteApp.Shown) }
 
 	report : SuiteApp.Cells(st), Str, SuiteApp.Seen(ctx) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st), ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	report = |cells, shortcut, seen_by_all| {
-		{ run_answer, token, lists, at, answer, here } = seen_by_all
+		{ run_answer, token, lists, at, answer, .. } = seen_by_all
+		here = seen_by_all.here.map(|s| s.row)
+		peers = seen_by_all.here.map(|s| s.peers)
 		location = cells.location.signal()
 		cache = cells.cache.signal()
 		panel = cells.panel.signal()
@@ -626,7 +649,7 @@ SuiteApp := [].{
 				Engine.watch_changes(cells.shell.signal(), |shell| [Engine.command(Engine.storage_set(Local, { key: SuiteApp.shell_key, value: shell }))], Engine.ignore({})),
 				Engine.watch(title, |text| [Engine.command(Engine.title(text))], Engine.ignore({})),
 				SuiteApp.navigation(location, run, mode, cells),
-				SuiteApp.main_area({ token, location, at, run_answer, run, inventory, all, shown, answer, about, here, stale, mode, shortcut, cells }),
+				SuiteApp.main_area({ token, location, at, run_answer, run, inventory, all, shown, answer, about, here, peers, stale, mode, shortcut, cells }),
 				# After the menus, which take the focus back when they close.
 				Engine.watch_changes(cells.moves.signal(), SuiteApp.arrival, Engine.ignore({})),
 				Engine.watch_changes(
@@ -738,6 +761,7 @@ SuiteApp := [].{
 		answer : Signal(ctx, Api.Load),
 		about : Signal(ctx, Decode.Slice),
 		here : Signal(ctx, Decode.Row),
+		peers : Signal(ctx, List(Decode.Row)),
 		stale : Signal(ctx, Str),
 		mode : Signal(ctx, Str),
 		shortcut : Str,
@@ -875,7 +899,13 @@ SuiteApp := [].{
 				Loaded(_) => name
 			},
 		)
-		document = answer.map(Api.contents)
+		document = answer.map2(
+			p.peers,
+			|a, others| match a {
+				Loaded(data) => data.append(("peers", others))
+				_ => []
+			},
+		)
 		beside = mode.map(|m| m == "split")
 		Engine.element(
 			"section",

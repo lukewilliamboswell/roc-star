@@ -1,8 +1,10 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
+import BenchPlots
 import Chart
 import CheckPage
 import Decode
+import DrawFlame
 import DrawFuzz
 import Fmt
 import Outcome
@@ -13,15 +15,44 @@ import WitnessView
 FuzzView := [].{
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, active, witness, kept| {
+	view = |document, access, active, witness, kept| Engine.state(
+		# The failure whose larger, first input the reader asked for.
+		"",
+		|asked| {
+			data = document.lift()
+			found = data.map(|d| Decode.rows(d, "findings").map(|f| f.append(("choice", FuzzView.finding_label(f)))))
+			finding = SliceUi.selected(found, "finding_id", active)
+			key = data.map2(finding, |d, f| "${Decode.subject(d)}/${Decode.text(f, "finding_id")}")
+			original = asked.signal().map2(key, |a, k| !a.is_empty() and a == k)
+			choose = Html.div(
+				"bench-segment",
+				[
+					DrawFlame.toggle("Smaller input", "", original.map(|o| !o), Engine.const(False), asked.update(|_| "")),
+					DrawFlame.toggle("Input as found", "", original, Engine.const(False), asked.update_by(key, |_, k| k)),
+				],
+			)
+			FuzzView.laid_out({ data, token: access.lift(), active, witness, kept, original, choose })
+		},
+	)
+
+	laid_out : { data : Signal(ctx, Decode.Slice), token : Signal(ctx, Str), active : Engine.Cell(st, Str), witness : Engine.Cell(st, Str), kept : CheckPage.Kept(st), original : Signal(ctx, Bool), choose : Elem(ctx) } -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	laid_out = |{ data, token, active, witness, kept, original, choose }| {
 		findings = data.map(|d| Decode.rows(d, "findings").map(|f| f.append(("choice", FuzzView.finding_label(f)))))
 		finding = SliceUi.selected(findings, "finding_id", active)
+		shown = finding.map2(original, FuzzView.finding_witness)
+		cells = data.map2(shown, |d, id| WitnessView.cells(WitnessView.sent(d, id)))
+		calls = finding.map(FuzzView.call_marks)
+		pictured = cells.map2(calls, |cs, c| !cs.is_empty() or !c.is_empty())
 		CheckPage.body({
 			data,
 			row: data.map(|d| Decode.first(d, "target")),
 			token,
-			evidence_title: data.map(
-				|d| if !Decode.rows(d, "findings").is_empty() {
+			evidence_title: data.map2(
+				finding,
+				|d, f| if !FuzzView.call_marks(f).is_empty() {
+					"${Decode.text(f, "budget_value")} ${BenchPlots.in_sentence(Decode.text(f, "budget_metric"))}"
+				} else if !Decode.rows(d, "findings").is_empty() {
 					"The failing input"
 				} else if FuzzView.is_trace_target(d) and Decode.rows(d, "examples").is_empty() {
 					"What a recording would decide"
@@ -31,8 +62,19 @@ FuzzView := [].{
 					"What was tried"
 				},
 			),
+			has_figure: pictured,
+			caption: { finding, cells, calls }.Engine.Signal.map(
+				|v| if v.calls.is_empty() {
+					Fmt.plural(v.cells.len(), "byte", "bytes")
+				} else {
+					"Budget ${Decode.text(v.finding, "budget_limit")}"
+				},
+			),
+			figure: [
+				Engine.when(calls.map(|c| !c.is_empty()), || FuzzView.squares(calls), || WitnessView.byte_cells(cells)),
+			],
 			evidence: [
-				Engine.when(findings.map(|fs| !fs.is_empty()), || FuzzView.failure(data, findings, finding, token, active), || Engine.text("")),
+				Engine.when(findings.map(|fs| !fs.is_empty()), || FuzzView.failure({ data, findings, finding, token, active, shown, pictured, choose }), || Engine.text("")),
 				Engine.when(
 					data.map(|d| !FuzzView.broken_rules(d).is_empty()),
 					|| Html.div(
@@ -61,7 +103,7 @@ FuzzView := [].{
 					[{ kind: "finding", id: Decode.text(f, "finding_id") }]
 				},
 			),
-			advice: data.map(FuzzView.advice),
+			advice: { data, finding, shown }.Engine.Signal.map(|v| if (v.finding.is_empty()) FuzzView.advice(v.data) else FuzzView.decide(v.finding, WitnessView.sent(v.data, v.shown))),
 			next: [],
 			details: [
 				{ id: "progress", label: "Progress", hidden: data.map(|d| Decode.rows(d, "progress").is_empty()), body: || FuzzView.progress(data, token, witness, kept.shell) },
@@ -134,6 +176,53 @@ FuzzView := [].{
 		FuzzView.advice(page("nothing_to_check")).contains("`validate DATABASE.sqlite --target='the lock' --query-file=QUERY.sql`") and FuzzView.advice(page("finding")).is_empty()
 	}
 
+	## What to decide about a failure and the input that caused it.
+	decide : Decode.Row, Decode.Row -> Str
+	decide = |f, input| {
+		text = WitnessView.shown(input).text
+		at = if text.is_empty() or text.contains("\n") or text.contains("`") or text.count_utf8_bytes() > 40 {
+			"this input"
+		} else {
+			"`${text}`"
+		}
+		(used, allowed) = (Decode.number(f, "budget_value"), Decode.number(f, "budget_limit"))
+		metric = Decode.text(f, "budget_metric")
+		if !Decode.text(f, "contract_expected").is_empty() {
+			return if Decode.text(f, "contract_actual").is_empty() {
+				"Decide whether ${at} must still crash. If it no longer has to, remove the expected crash."
+			} else {
+				"Compare the two messages. Decide which one is right before you change the expected text."
+			}
+		}
+		match (used, allowed) {
+			(Ok(u), Ok(a)) if !metric.is_empty() and u > a => return if Fmt.field_unit(metric).is_empty() and BenchPlots.is_exact(metric) {
+				"Decide whether ${at} needs ${Fmt.metric_value(u, metric)} ${BenchPlots.in_sentence(metric)}. Look at where they are made before you raise the budget of ${Fmt.metric_value(a, metric)}."
+			} else {
+				"Look at what makes the ${BenchPlots.in_sentence(metric)} of ${at} ${Fmt.metric_value(u, metric)}, before you raise the budget of ${Fmt.metric_value(a, metric)}."
+			}
+			_ => {}
+		}
+		match Decode.text(f, "finding_kind") {
+			"roc_crash" => "Decide what the code must do with ${at} instead of crashing. If the crash is right, declare it as expected."
+			"assertion" => "Decide which one is wrong for ${at}: the expectation or the code."
+			"leak" => "Look for memory that is still held after ${at} has run."
+			"timeout" => "Look for work that does not end for ${at}, before you raise the time limit."
+			"oom" => "Look for memory that grows without a bound for ${at}, before you raise the memory limit."
+			"trace_violation" => "Compare the recorded events with the broken rule. Decide which one is wrong."
+			"native_crash" => "The process crashed outside the checks of Roc. Run ${at} in a debugger to see where."
+			"infrastructure_error" => "Mend what the message names first. The input was not judged."
+			_ => ""
+		}
+	}
+
+	expect {
+		let_ = [("byte_len", "3"), ("hex_preview", "4c4554"), ("shown_text", "LET")]
+		crash_ = [("finding_kind", "roc_crash")]
+		FuzzView.decide(crash_, let_).contains("must do with `LET` instead") and FuzzView.decide(crash_, []).contains("with this input instead")
+			and FuzzView.decide(crash_.concat([("contract_expected", "a"), ("contract_actual", "b")]), let_).starts_with("Compare the two messages.")
+			and FuzzView.decide([("finding_kind", "performance_budget"), ("budget_metric", "allocs"), ("budget_value", "15"), ("budget_limit", "1")], let_).starts_with("Decide whether `LET` needs 15 allocation calls.")
+	}
+
 	is_trace_target : Decode.Slice -> Bool
 	is_trace_target = |data| Decode.rows(data, "notes").any(|n| Decode.text(n, "code") == "trace_target")
 
@@ -203,10 +292,10 @@ FuzzView := [].{
 
 	# ------------------------------------------------------------- failure
 
-	failure : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	failure : { data : Signal(ctx, Decode.Slice), findings : Signal(ctx, List(Decode.Row)), finding : Signal(ctx, Decode.Row), token : Signal(ctx, Str), active : Engine.Cell(st, Str), shown : Signal(ctx, Str), pictured : Signal(ctx, Bool), choose : Elem(ctx) } -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	failure = |data, findings, finding, token, active| Html.div(
-		"",
+	failure = |{ data, findings, finding, token, active, shown, pictured, choose }| Html.div(
+		"suite-lenses",
 		[
 			Engine.when(
 				findings.map(|fs| fs.len() > 1),
@@ -219,96 +308,23 @@ FuzzView := [].{
 				),
 				|| Engine.text(""),
 			),
-			CheckPage.facts(finding.map(FuzzView.comparison)),
-			Engine.when(
-				data.map2(finding, |d, f| !FuzzView.origin(d, f).is_empty()),
-				|| Engine.element("p", [Engine.test_id("fuzz-finding-origin")], [CheckPage.rich(data.map2(finding, FuzzView.origin))]),
-				|| Engine.text(""),
+			Html.div(
+				"check-rows",
+				[
+					CheckPage.facts(data.map2(finding, |d, f| FuzzView.comparison(f).concat(FuzzView.origin(d, f)))),
+					CheckPage.fresh(
+						data,
+						|| Engine.when(
+							pictured,
+							|| WitnessView.below_picture(data, token, shown),
+							|| WitnessView.view(data, token, shown),
+						),
+					),
+				],
 			),
-			CheckPage.fresh(
-				data,
-				|| Engine.state(
-					False,
-					|original| {
-						row = finding.lift()
-						both = row.map(
-							|r| {
-								a = Decode.text(r, "witness_id")
-								b = Decode.text(r, "minimized_witness_id")
-								!a.is_empty() and !b.is_empty() and a != b
-							},
-						)
-						shown = row.map2(original.signal(), FuzzView.finding_witness)
-						Html.div(
-							"",
-							[
-								Engine.when(
-									both,
-									|| Html.div(
-										"bench-segment",
-										[
-											Html.button(
-												"Smaller input",
-												[
-													Engine.attr_s(
-														"aria-pressed",
-														original.signal().map(
-															|o| if o {
-																"false"
-															} else {
-																"true"
-															},
-														),
-													),
-													Engine.class_s(
-														original.signal().map(
-															|o| if o {
-																""
-															} else {
-																"active"
-															},
-														),
-													),
-												],
-												original.update(|_| False),
-											),
-											Html.button(
-												"Input as found",
-												[
-													Engine.attr_s(
-														"aria-pressed",
-														original.signal().map(
-															|o| if o {
-																"true"
-															} else {
-																"false"
-															},
-														),
-													),
-													Engine.class_s(
-														original.signal().map(
-															|o| if o {
-																"active"
-															} else {
-																""
-															},
-														),
-													),
-												],
-												original.update(|_| True),
-											),
-										],
-									),
-									|| Engine.text(""),
-								),
-								Html.p_s(row.map(FuzzView.reduction), [Engine.class("check-note")]),
-								WitnessView.view(data.lift(), token.lift(), shown),
-								Engine.when(shown.map(|id| id.is_empty()), || Html.p_s(row.map(FuzzView.no_input), [Engine.test_id("fuzz-no-input")]), || Engine.text("")),
-							],
-						)
-					},
-				),
-			),
+			Engine.when(finding.map(FuzzView.has_two_inputs), || choose, || Engine.text("")),
+			Html.p_s(finding.map(FuzzView.reduction), [Engine.class("check-note")]),
+			Engine.when(shown.map(|id| id.is_empty()), || Html.p_s(finding.map(FuzzView.no_input), [Engine.test_id("fuzz-no-input")]), || Engine.text("")),
 			Engine.when(
 				finding.map(|f| !["", "[]"].contains(Decode.text(f, "breadcrumbs_json"))),
 				|| Html.div(
@@ -330,37 +346,57 @@ FuzzView := [].{
 		],
 	)
 
-	## Which declared example failed. A failure without one says nothing: only
-	## an example's own record names it.
-	origin : Decode.Slice, Decode.Row -> Str
-	origin = |data, f| {
-		witness = Decode.text(f, "witness_id")
-		match Decode.rows(data, "examples").find_first(|e| !witness.is_empty() and Decode.text(e, "witness_id") == witness and ["failed", "trace_violation"].contains(Decode.text(e, "outcome"))) {
-			Err(_) => ""
-			Ok(e) => {
-				verb = if Decode.text(f, "finding_kind") == "roc_crash" {
-					"crashed"
-				} else {
-					"failed"
-				}
-				before = if Decode.uint(Decode.first(data, "assurance"), "fuzz_attempted") == 0 {
-					" before random testing began"
-				} else {
-					""
-				}
-				"The declared example `${Decode.text(e, "name")}` ${verb}${before}."
-			}
+	has_two_inputs : Decode.Row -> Bool
+	has_two_inputs = |f| {
+		(a, b) = (Decode.text(f, "witness_id"), Decode.text(f, "minimized_witness_id"))
+		!a.is_empty() and !b.is_empty() and a != b
+	}
+
+	## A square for each call against a budget of calls, True for each that is
+	## over it. None for a cost that is no count, or for more than fit.
+	call_marks : Decode.Row -> List(Bool)
+	call_marks = |f| {
+		metric = Decode.text(f, "budget_metric")
+		match (Decode.uint_opt(f, "budget_value"), Decode.uint_opt(f, "budget_limit")) {
+			(Ok(used), Ok(allowed)) if ["allocs", "reallocs", "deallocs", "short_lived_allocs"].contains(metric) and used <= 60 =>
+				List.repeat({}, used).map_with_index(|_, i| i >= allowed)
+			_ => []
 		}
 	}
 
 	expect {
-		example = |outcome| [("name", "seed"), ("witness_id", "3"), ("outcome", outcome)]
-		page = |outcome, tried_| [("examples", [example(outcome)]), ("assurance", [[("fuzz_attempted", tried_)]])]
-		crash_ = [("witness_id", "3"), ("finding_kind", "roc_crash")]
-		FuzzView.origin(page("failed", "0"), crash_) == "The declared example `seed` crashed before random testing began."
-			and FuzzView.origin(page("failed", "9"), [("witness_id", "3"), ("finding_kind", "budget")]) == "The declared example `seed` failed."
-			and FuzzView.origin(page("passed", "0"), crash_).is_empty()
-			and FuzzView.origin(page("failed", "0"), [("witness_id", "4")]).is_empty()
+		used = |metric, n| FuzzView.call_marks([("budget_metric", metric), ("budget_value", n), ("budget_limit", "1")])
+		used("allocs", "3") == [False, True, True] and used("alloc_bytes", "3").is_empty() and used("allocs", "61").is_empty()
+	}
+
+	squares : Signal(ctx, List(Bool)) -> Elem(ctx)
+	squares = |calls_| Html.div(
+		"proof-calls",
+		[
+			Engine.element(
+				"div",
+				[Engine.attr("aria-hidden", "true")],
+				[Engine.each(calls_.map(Engine.Rows.by_position), |call| Html.span_s(Engine.const(""), [Engine.class_s(call.item().map(|over| if (over) "over" else ""))]))],
+			),
+			Html.p("One square for each. A filled square is over the budget.", "check-note"),
+		],
+	)
+
+	## Which declared example failed. A failure without one says nothing: only
+	## an example's own record names it.
+	origin : Decode.Slice, Decode.Row -> List((Str, Str))
+	origin = |data, f| {
+		witness = Decode.text(f, "witness_id")
+		match Decode.rows(data, "examples").find_first(|e| !witness.is_empty() and Decode.text(e, "witness_id") == witness and ["failed", "trace_violation"].contains(Decode.text(e, "outcome"))) {
+			Err(_) => []
+			Ok(e) => [("Declared example", Decode.text(e, "name"))]
+		}
+	}
+
+	expect {
+		page = |outcome| [("examples", [[("name", "seed"), ("witness_id", "3"), ("outcome", outcome)]])]
+		FuzzView.origin(page("failed"), [("witness_id", "3")]) == [("Declared example", "seed")]
+			and FuzzView.origin(page("passed"), [("witness_id", "3")]).is_empty() and FuzzView.origin(page("failed"), [("witness_id", "4")]).is_empty()
 	}
 
 	no_input : Decode.Row -> Str
@@ -398,9 +434,9 @@ FuzzView := [].{
 			[]
 		} else {
 			[
-				("Expected crash", expected),
+				("Expected", expected),
 				(
-					"What happened",
+					"Received",
 					if actual.is_empty() {
 						"It did not crash"
 					} else {
@@ -412,13 +448,18 @@ FuzzView := [].{
 		budget = if metric.is_empty() {
 			[]
 		} else {
-			[(Fmt.metric_label(metric), value("budget_value")), ("Budget", value("budget_limit"))]
+			match (Decode.number(f, "budget_value"), Decode.number(f, "budget_limit")) {
+				# The squares show the other two.
+				(Ok(used), Ok(allowed)) if !FuzzView.call_marks(f).is_empty() and used > allowed => [("Over budget", Fmt.metric_value(used - allowed, metric))]
+				_ => [(Fmt.metric_label(metric), value("budget_value")), ("Budget", value("budget_limit"))]
+			}
 		}
 		contract.concat(budget)
 	}
 
-	expect FuzzView.comparison([("budget_metric", "allocs"), ("budget_limit", "1"), ("budget_value", "15")]) == [(Fmt.metric_label("allocs"), "15"), ("Budget", "1")]
-	expect FuzzView.comparison([("contract_expected", "division by zero"), ("contract_actual", "")]) == [("Expected crash", "division by zero"), ("What happened", "It did not crash")]
+	expect FuzzView.comparison([("budget_metric", "allocs"), ("budget_limit", "1"), ("budget_value", "15")]) == [("Over budget", "14")]
+	expect FuzzView.comparison([("budget_metric", "allocs"), ("budget_limit", "100"), ("budget_value", "150")]) == [(Fmt.metric_label("allocs"), "150"), ("Budget", "100")]
+	expect FuzzView.comparison([("contract_expected", "division by zero"), ("contract_actual", "")]) == [("Expected", "division by zero"), ("Received", "It did not crash")]
 	expect FuzzView.comparison([("finding_kind", "roc_crash"), ("message", "bang")]).is_empty()
 
 	reduction : Decode.Row -> Str
@@ -451,7 +492,7 @@ FuzzView := [].{
 			"0" => if Decode.uint(g, "hit_inputs") > 0 {
 				{ text: "Reached only by a failing input", tone: Caution }
 			} else match Decode.text(g, "tried") {
-				"unplayed" => { text: "Not evaluated", tone: Caution }
+				"unplayed" => { text: "Not evaluated", tone: Neutral }
 				"none" => { text: "Not checked", tone: Caution }
 				"going" => { text: "Not reached yet", tone: Neutral }
 				"stopped" => { text: "Not reached before the target stopped", tone: Caution }

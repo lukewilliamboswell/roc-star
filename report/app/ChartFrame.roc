@@ -486,15 +486,15 @@ ChartFrame := [].{
 	symbol : F64, F64, ChartFrame.Symbol, Str -> Str
 	symbol = |x, y, kind, color| {
 		at = |dx, dy| "${ChartFrame.px(x + dx)} ${ChartFrame.px(y + dy)}"
-		filled = " fill=\"${color}\" stroke=\"var(--panel)\" stroke-width=\"1\"/>"
+		filled = " fill=\"${color}\" stroke=\"var(--surface, var(--panel))\" stroke-width=\"1\"/>"
 		match kind {
 			Dot => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"4\"${filled}"
 			Square => "<rect x=\"${ChartFrame.px(x - 4)}\" y=\"${ChartFrame.px(y - 4)}\" width=\"8\" height=\"8\" rx=\"1\"${filled}"
 			Diamond => "<path d=\"M ${at(0, -5.5)} L ${at(5.5, 0)} L ${at(0, 5.5)} L ${at(-5.5, 0)} Z\"${filled}"
 			Triangle => "<path d=\"M ${at(0, -5)} L ${at(5, 4)} L ${at(-5, 4)} Z\"${filled}"
 			Ring => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"7\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.8\"/>"
-			Hollow => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"4\" fill=\"var(--panel)\" stroke=\"${color}\" stroke-width=\"2\"/>"
-			Speck => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"2.4\" fill=\"var(--panel)\" stroke=\"${color}\" stroke-width=\"1.3\"/>"
+			Hollow => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"4\" fill=\"var(--surface, var(--panel))\" stroke=\"${color}\" stroke-width=\"2\"/>"
+			Speck => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"2.4\" fill=\"var(--surface, var(--panel))\" stroke=\"${color}\" stroke-width=\"1.3\"/>"
 			Cross => "<path d=\"M ${at(-4, -4)} L ${at(4, 4)} M ${at(-4, 4)} L ${at(4, -4)}\" stroke=\"${color}\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>"
 			Line => "<path d=\"M ${at(-8, 0)} L ${at(8, 0)}\" stroke=\"${color}\" stroke-width=\"2\"/>"
 			Dashed => "<path d=\"M ${at(-8, 0)} L ${at(8, 0)}\" stroke=\"${color}\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/>"
@@ -674,7 +674,7 @@ ChartFrame := [].{
 						thick = ((sx(b.x + b.step) - sx(b.x)).abs() - 2).min(28).max(2)
 						y0 = sy(b.from)
 						y1 = sy(b.to)
-						under("<rect x=\"${ChartFrame.px(sx(b.x) - thick / 2)}\" y=\"${ChartFrame.px(y0.min(y1))}\" width=\"${ChartFrame.px(thick)}\" height=\"${ChartFrame.px((y0 - y1).abs().max(1))}\" fill=\"${b.color}\" stroke=\"var(--panel)\" stroke-width=\"1\"/>")
+						under("<rect x=\"${ChartFrame.px(sx(b.x) - thick / 2)}\" y=\"${ChartFrame.px(y0.min(y1))}\" width=\"${ChartFrame.px(thick)}\" height=\"${ChartFrame.px((y0 - y1).abs().max(1))}\" fill=\"${b.color}\" stroke=\"var(--surface, var(--panel))\" stroke-width=\"1\"/>")
 					}
 					Reach(b) => {
 						x0 = sx(b.from)

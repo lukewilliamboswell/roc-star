@@ -308,15 +308,75 @@ BenchSuiteView := [].{
 					"How the cost grows"
 				},
 			),
-			evidence: [analysis],
+			has_figure: Engine.const(True),
+			caption: data.map2(is_scenario, |d, fixed| if (fixed) "" else Fmt.plural(Decode.rows(d, "cases").keep_if(|c| Decode.uint(c, "probe_seq") == 0).len(), "case", "cases")),
+			figure: [analysis],
+			evidence: [],
 			subjects: Engine.const([]),
-			advice: data.map(GrowthLimit.advice),
+			advice: data.map(BenchSuiteView.advice),
 			next: [probe],
 			details: [
 				{ id: "case", label: "Every figure for the selected case", hidden: case_metrics.map(|rs| rs.is_empty()), body: || BenchSuiteView.measurements(case_metrics) },
 				{ id: "growth", label: "How the growth was estimated", hidden: data.map(|d| Decode.rows(d, "growth").is_empty()), body: || BenchSuiteView.fits(data) },
 			],
 		})
+	}
+
+	## The narrowest function of the code under test that holds most of a CPU
+	## cost at the largest size. What it calls in the standard library is
+	## counted in it.
+	Held : { name : Str, place : Str, share : F64 }
+
+	holder : Decode.Slice, Str -> Try(BenchSuiteView.Held, [NoneStandsOut])
+	holder = |data, metric| {
+		share = |r| Decode.number(r, "share_largest") ?? 0
+		own = if ["ns", "cpu_ns", "instructions", "cycles"].contains(metric) {
+			Decode.rows(data, "functions").keep_if(|r| Decode.text(r, "series") == "cpu" and Decode.text(r, "kind") == "roc" and share(r) >= 0.5)
+		} else {
+			[]
+		}
+		narrow = own.fold(
+			[],
+			|best, r| if best.is_empty() or share(r) < share(best) {
+				r
+			} else {
+				best
+			},
+		)
+		if narrow.is_empty() {
+			return Err(NoneStandsOut)
+		}
+		line = Decode.text(narrow, "line")
+		Ok({
+			name: Fmt.pretty_fn(Decode.text(narrow, "name")),
+			place: if line.is_empty() {
+				""
+			} else {
+				" (${Decode.text(narrow, "module")}, line ${line})"
+			},
+			share: share(narrow),
+		})
+	}
+
+	## What to do about a cost over its limit, or what would settle one.
+	advice : Decode.Slice -> Str
+	advice = |data| {
+		metric = BenchSuiteView.over_limit(data)
+		if metric.is_empty() {
+			GrowthLimit.advice(data)
+		} else match BenchSuiteView.holder(data, metric) {
+			Ok(f) => "Look for work in `${f.name}`${f.place} that is repeated as the size grows."
+			Err(NoneStandsOut) => "Look for work that is repeated as the size grows."
+		}
+	}
+
+	expect {
+		fn_ = |name, kind, share| [("series", "cpu"), ("name", name), ("module", "Engine"), ("line", "44"), ("kind", kind), ("share_largest", share)]
+		page = |rows| [("growth", [[("metric", "cpu_ns"), ("max_growth_declared", "Linear"), ("max_growth_judged", "1"), ("max_growth_over", "1")]]), ("functions", rows)]
+		named = page([fn_("Engine.main", "roc", "1"), fn_("Engine.rescans", "roc", "0.9"), fn_("Builtin.List.fold", "builtin", "0.8"), fn_("Engine.rest", "roc", "0.1")])
+		BenchSuiteView.advice(named) == "Look for work in `Engine.rescans` (Engine, line 44) that is repeated as the size grows."
+			and BenchSuiteView.advice(page([fn_("Engine.main", "roc", "0.2")])) == "Look for work that is repeated as the size grows."
+			and BenchSuiteView.holder(named, "allocs").is_err()
 	}
 
 	median_of : List(Decode.Row), Str -> Try(F64, [Missing])
@@ -755,8 +815,6 @@ BenchSuiteView := [].{
 		fit = BenchPlots.growth_for(data, metric)
 		class = Decode.text(fit, "class")
 		why = Decode.text(fit, "unsettled_reason")
-		top = Outcome.target(data, Decode.first(data, "target")).sentence
-		told = |name| top.contains("declared ${name} limit") or top.contains("declared limit of ${name}")
 		instrumented = Decode.text(Decode.first(data, "run_meta"), "instrumented") == "1" and metric.ends_with("ns")
 		growth = if instrumented and class != "unsettled" {
 			"In this instrumented run, ${BenchSuiteView.in_sentence(metric)} looks ${class}"
@@ -770,7 +828,9 @@ BenchSuiteView := [].{
 		}
 		own = match BenchPlots.verdict(data, fit) {
 			_ if class.is_empty() => ""
-			Exceeds(name) if told(name) => ""
+			Exceeds(name) if BenchSuiteView.top_names(data, name) => ""
+			# The top of the page says the growth itself.
+			_ if Outcome.target(data, Decode.first(data, "target")).sentence.contains("Measured growth: ${class}.") and metric == Decode.text(Decode.first(data, "run_meta"), "headline_metric") => ""
 			# The next line says what this leaves open, and the details say why.
 			NotJudged(_) => if class == "unsettled" {
 				""
@@ -781,6 +841,12 @@ BenchSuiteView := [].{
 			_ => "${growth}."
 		}
 		Str.join_with([own, BenchSuiteView.steeper(data, metric)].drop_if(Str.is_empty), " ")
+	}
+
+	top_names : Decode.Slice, Str -> Bool
+	top_names = |data, limit| {
+		top = Outcome.target(data, Decode.first(data, "target")).sentence
+		top.contains("declared ${limit} limit") or top.contains("declared limit of ${limit}")
 	}
 
 	in_sentence : Str -> Str
@@ -800,7 +866,15 @@ BenchSuiteView := [].{
 				Err(_) => ""
 			}
 			Within(limit) => "${name} is within the declared ${limit} limit."
-			Exceeds(limit) => "${name} is over the declared ${limit} limit."
+			# Where the top of the page says it, say what holds the cost.
+			Exceeds(limit) => if BenchSuiteView.top_names(data, limit) {
+				match BenchSuiteView.holder(data, metric) {
+					Ok(f) => "At the largest size, ${Fmt.share(f.share)} of the CPU samples are in `${f.name}` or in what it calls."
+					Err(NoneStandsOut) => ""
+				}
+			} else {
+				"${name} is over the declared ${limit} limit."
+			}
 			NotJudged(_) => GrowthLimit.beside_plot(data, fit)
 		}
 	}
@@ -854,7 +928,7 @@ BenchSuiteView := [].{
 		if worst.is_empty() {
 			""
 		} else {
-			"${friendly(Decode.text(worst, "metric"))} growth is steeper: ${Decode.text(worst, "class")}."
+			"${friendly(Decode.text(worst, "metric"))} growth is steeper than that of ${BenchPlots.in_sentence(metric)}: ${Decode.text(worst, "class")}."
 		}
 	}
 
@@ -1527,7 +1601,7 @@ expect {
 	page = growth_page("full", limit)
 	failed = page.drop_if(|(key, _)| key == "target").append(("target", [[("target_id", "1"), ("kind", "bench_workload"), ("status", "finding"), ("failure_reason", "Wall time grows quadratically with size (n^1.91), over the declared Linear limit")]]))
 	line = BenchSuiteView.growth_line(failed, "ns")
-	line == "Requested bytes growth is steeper: n^2.05 (quadratic)."
+	line == "Requested bytes growth is steeper than that of wall time: n^2.05 (quadratic)."
 		and BenchSuiteView.growth_line(page, "ns").starts_with("Wall time growth: n^1.91 (quadratic).")
 		and BenchSuiteView.limit_line(page, "ns") == "Wall time is over the declared Linear limit."
 		and BenchSuiteView.growth_line(failed, "alloc_bytes") == "Requested bytes growth: n^2.05 (quadratic)."
@@ -1549,11 +1623,11 @@ expect {
 		and BenchSuiteView.growth_line(fuzzed, "alloc_bytes").starts_with("Requested bytes growth: ")
 }
 
-## A limit that was not judged leaves the measured growth to say, once.
+## The top of the page has said the growth of the cost with the open limit.
 expect {
 	page = growth_page("full", [("max_growth_declared", "Linear"), ("max_growth_over", "0"), ("max_growth_judged", "0")])
 	told = page.drop_if(|(key, _)| key == "target").append(("target", [[("target_id", "1"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "caveat")]])).append(("notes", [[("note_id", "1"), ("target_id", "1"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The declared Linear limit was not judged against size: a --fuzz build distorts time.")]]))
-	BenchSuiteView.growth_line(told, "ns") == "Wall time growth: n^1.91 (quadratic). Requested bytes growth is steeper: n^2.05 (quadratic)."
+	BenchSuiteView.growth_line(told, "ns") == "Requested bytes growth is steeper than that of wall time: n^2.05 (quadratic)."
 }
 
 ## The growth that is ruled out is said beside the plot and in the full

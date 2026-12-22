@@ -13,10 +13,20 @@ WitnessView := [].{
 	## One saved input. The answer for the check holds those it is likely to
 	## show; any other is asked for when it is chosen.
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-	view = |data, token, id| WitnessView.render(data, token, id, False)
+	view = |data, token, id| WitnessView.render(data, token, id, Whole)
 
 	preview : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-	preview = |data, token, id| WitnessView.render(data, token, id, True)
+	preview = |data, token, id| WitnessView.render(data, token, id, Preview)
+
+	## The input as rows of figures, for a page that draws its bytes above.
+	below_picture : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
+	below_picture = |data, token, id| WitnessView.render(data, token, id, Rows)
+
+	Look : [Whole, Preview, Rows]
+
+	## The saved input `id`, where the answer for the check holds it.
+	sent : Decode.Slice, Str -> Decode.Row
+	sent = |data, id| Decode.rows(data, "witnesses").find_first(|r| Decode.text(r, "witness_id") == id) ?? []
 
 	format_bigint_value : Str -> Str
 	format_bigint_value = |raw| {
@@ -167,13 +177,17 @@ WitnessView := [].{
 
 	Cell : { hex : Str, text : Str }
 
-	## The bytes of a short input that is no plain text: those of the value, or
+	## The bytes of a short input: those of the value, or
 	## the saved ones where they are the value. None where a byte was lost.
 	cells : Decode.Row -> List(WitnessView.Cell)
 	cells = |r| {
 		look = WitnessView.shown(r)
 		told = Decode.text(r, "shown_text")
-		bytes = if look.bytes.is_empty() or told.contains("�") {
+		bytes = if told.contains("�") {
+			[]
+		} else if !look.text.is_empty() {
+			look.text.to_utf8()
+		} else if look.bytes.is_empty() {
 			[]
 		} else if look.size.starts_with("Stored as") {
 			told.to_utf8()
@@ -204,7 +218,8 @@ WitnessView := [].{
 			and row("2", "ff41", "").map(|c| c.hex) == ["ff", "41"]
 			and row("34", "52465a01", "a\u(1)�").is_empty()
 			and row("9", "00ff", "").is_empty()
-			and row("3", "4c4554", "LET").is_empty()
+			and row("3", "4c4554", "LET").map(|c| c.text) == ["L", "E", "T"]
+			and row("20", "52465a01", "LET").len() == 3
 			and row("99", "52465a01", Str.repeat("\u(1)", 33)).is_empty()
 	}
 
@@ -214,9 +229,8 @@ WitnessView := [].{
 	byte_cells = |list| Engine.when(
 		list.map(|xs| !xs.is_empty()),
 		|| Html.div(
-			"proof-bits",
+			"proof-bits refuted",
 			[
-				Html.p_s(list.map(|xs| "${Fmt.plural(xs.len(), "byte", "bytes")} in hex, with the printable character below"), [Engine.class("check-note"), Engine.test_id("witness-bytes")]),
 				Engine.element(
 					"div",
 					[Engine.attr("aria-hidden", "true")],
@@ -230,6 +244,7 @@ WitnessView := [].{
 						),
 					],
 				),
+				Html.p("Hex above, printable text below.", "check-note"),
 			],
 		),
 		|| Engine.text(""),
@@ -370,25 +385,25 @@ WitnessView := [].{
 		),
 	)
 
-	render : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Bool -> Elem(ctx)
-	render = |data, token, id, compact| {
-		sent = data.map2(id, |d, n| Decode.rows(d, "witnesses").find_first(|r| Decode.text(r, "witness_id") == n) ?? [])
+	render : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), WitnessView.Look -> Elem(ctx)
+	render = |data, token, id, how| {
+		found = data.map2(id, WitnessView.sent)
 		Engine.when(
 			id.map(|n| !n.is_empty()),
 			|| Engine.remount_on(
 				id,
 				|| Engine.when(
-					sent.map(|r| !r.is_empty()),
-					|| WitnessView.input(sent, token, id, compact),
-					|| Api.slice(token, id.map(|n| "/api/witness/${n}"), |answer| WitnessView.input(answer.map(|d| Decode.first(d, "witness")), token.lift(), id.lift(), compact)),
+					found.map(|r| !r.is_empty()),
+					|| WitnessView.input(found, token, id, how),
+					|| Api.slice(token, id.map(|n| "/api/witness/${n}"), |answer| WitnessView.input(answer.map(|d| Decode.first(d, "witness")), token.lift(), id.lift(), how)),
 				),
 			),
 			|| Engine.text(""),
 		)
 	}
 
-	input : Signal(ctx, Decode.Row), Signal(ctx, Str), Signal(ctx, Str), Bool -> Elem(ctx)
-	input = |found, token, id, compact| {
+	input : Signal(ctx, Decode.Row), Signal(ctx, Str), Signal(ctx, Str), WitnessView.Look -> Elem(ctx)
+	input = |found, token, id, how| {
 		row = found.map(
 			|r| {
 				size_txt = match Decode.number(r, "byte_len") {
@@ -450,7 +465,9 @@ WitnessView := [].{
 					),
 				],
 			),
-			|| Html.div(
+			|| if how == Rows {
+				WitnessView.figures(look)
+			} else Html.div(
 				"",
 				[
 					Engine.element(
@@ -459,7 +476,6 @@ WitnessView := [].{
 						[Engine.element("strong", [], [Engine.text_s(look.map(|l| l.size))]), Engine.text_s(look.map(|l| if (l.note.is_empty()) "" else ". ${l.note}"))],
 					),
 					excerpt,
-					WitnessView.byte_cells(row.map(WitnessView.cells)),
 				],
 			),
 		)
@@ -484,12 +500,49 @@ WitnessView := [].{
 				details,
 			],
 		)
-		if compact {
+		if how == Rows {
+			Html.div(
+				"suite-witness-preview",
+				[
+					trace_view,
+					Engine.element("details", [], [Engine.element("summary", [], [Engine.text("Copy or save the input")]), copies, details]),
+				],
+			)
+		} else if how != Whole {
 			Html.div("suite-witness-preview", [trace_view, copies, bytes_block])
 		} else {
 			Html.div("suite-panel suite-witness-preview", [trace_view, copies, bytes_block])
 		}
 	}
+
+	figures : Signal(ctx, WitnessView.Shown) -> Elem(ctx)
+	figures = |look| Html.div(
+		"",
+		[
+			Engine.element(
+				"dl",
+				[Engine.class("check-facts")],
+				[
+					Html.div(
+						"",
+						[
+							Engine.element("dt", [], [Engine.text("Input")]),
+							Engine.element("dd", [Engine.class("mono"), Engine.test_id("witness-text")], [Engine.text_s(look.map(|l| if (l.text.is_empty()) l.bytes else l.text))]),
+						],
+					),
+					Html.div(
+						"",
+						[
+							Engine.element("dt", [], [Engine.text("Stored size")]),
+							Engine.element("dd", [Engine.test_id("witness-size")], [Engine.text_s(look.map(|l| l.size.drop_prefix("Stored as ")))]),
+						],
+					),
+				],
+			),
+			# The bytes are drawn above, so only how the text writes them is new.
+			Html.p_s(look.map(|l| if (l.bytes.is_empty()) "" else "A byte that cannot be printed is written as \\x and two hex digits."), [Engine.class("check-note")]),
+		],
+	)
 
 	Download : [Waiting, Failed, Ready(File)]
 

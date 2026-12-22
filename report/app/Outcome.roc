@@ -84,7 +84,7 @@ Outcome := [].{
 				},
 			}
 			"nothing_to_check" => if r.kind == "trace_replay" {
-				{ ..say("No recording to replay", Caution, "The examples of this target hold no recording, so nothing was replayed"), is: NoRecording }
+				{ ..say("No recording to replay", Neutral, "The examples of this target hold no recording, so nothing was replayed"), is: NoRecording }
 			} else {
 				{ ..say("NIL targets to check", Caution, "This target had nothing to check, so nothing is known about it"), is: Nil }
 			}
@@ -420,20 +420,20 @@ Outcome := [].{
 	## rows show, then explain the recorded code.
 	reason_of : Decode.Slice, Decode.Row -> Str
 	reason_of = |data, row| {
-		recorded = Outcome.told(Decode.text(row, "failure_reason"))
+		recorded = Outcome.told(Outcome.timed(data, row, Decode.text(row, "failure_reason")))
 		why_stopped = Outcome.stopped_at(data, row)
 		if !why_stopped.is_empty() {
 			missed = (recorded.split_first(", and the search did not cover").map_ok(|p| p.before)) ?? recorded
 			return "${why_stopped}. ${missed}"
-		}
-		if !recorded.is_empty() {
-			return recorded
 		}
 		status = Decode.text(row, "status")
 		sizes = Decode.rows(data, "notes").find_first(|n| Decode.text(n, "code") == "max_growth_cannot_be_checked" and Decode.text(n, "target_id") == Decode.text(row, "target_id")) ?? []
 		if status == "inconclusive" and !sizes.is_empty() {
 			short = GrowthLimit.short(data, Decode.text(row, "target_id"))
 			return if (short.is_empty()) Decode.text(sizes, "message") else short
+		}
+		if !recorded.is_empty() {
+			return recorded
 		}
 		from_rows = if ["finding", "error", "inconclusive"].contains(status) {
 			Outcome.reason_from_rows(data)
@@ -499,10 +499,36 @@ Outcome := [].{
 	## The reason that roc-star recorded, in the words of the report where the
 	## record is a formula.
 	told : Str -> Str
-	told = |recorded| if recorded.starts_with("Not profiled: an input crashed with") {
+	told = |recorded| if recorded.starts_with("This target declares no recording;") {
+		# What to do about it is under "What to do next".
+		"This target declares no recording"
+	} else if recorded.starts_with("Not profiled: an input crashed with") {
 		recorded.replace_first("Not profiled: an input", "Profiling stopped when an input")
 	} else {
 		Outcome.over_budget(recorded) ?? recorded
+	}
+
+	## roc-star writes "Time grows" for each of its clocks. The fit that broke
+	## the limit names the one that was compared.
+	timed : Decode.Slice, Decode.Row, Str -> Str
+	timed = |data, row, reason| match reason.split_first("Time grows ") {
+		Ok({ before: "", after }) => {
+			own = |r| ["", Decode.text(row, "target_id")].contains(Decode.text(r, "target_id"))
+			over = Decode.rows(data, "growth").concat(Decode.rows(data, "bench_limits")).find_first(|r| own(r) and Decode.text(r, "max_growth_over") == "1") ?? []
+			if over.is_empty() {
+				reason
+			} else {
+				"${Fmt.metric_label(Decode.text(over, "metric"))} grows ${after}"
+			}
+		}
+		_ => reason
+	}
+
+	expect {
+		row = [("target_id", "7")]
+		page = |key, metric| [(key, [[("target_id", "7"), ("metric", metric), ("max_growth_over", "1")]])]
+		said = |data| Outcome.timed(data, row, "Time grows quadratically with size, over the declared Linear limit")
+		said(page("growth", "cpu_ns")).starts_with("CPU time grows quadratically") and said(page("bench_limits", "ns")).starts_with("Wall time grows") and said([]).starts_with("Time grows")
 	}
 
 	## "`allocs` is 15, over its budget of 1".
@@ -1109,7 +1135,7 @@ Outcome := [].{
 	machine_limits = |row| {
 		validity = Decode.object_text(Decode.text(row, "validity_json"))
 		busy = if ["1", "true"].contains(Decode.text(validity, "machine_busy")) {
-			[Outcome.sentence_limit(Distorted, "Other programs used the processor during the measurement, so times are less certain.")]
+			[Outcome.sentence_limit(Distorted, "The machine looked busy during the measurement, so times are less certain.")]
 		} else {
 			[]
 		}
@@ -1240,14 +1266,14 @@ Outcome := [].{
 	own_limits : Decode.Slice, Decode.Row -> List(Outcome.Limit)
 	own_limits = |data, row| {
 		match Outcome.status_of(data, row) {
-			"not_run" => return [Outcome.sentence_limit(Incomplete, "The whole check. The run ended before it did.")]
+			"not_run" => return [Outcome.sentence_limit(Incomplete, "The whole target. The run ended before it did.")]
 			"nothing_to_check" => return [
 				Outcome.sentence_limit(
 					Incomplete,
 					if Outcome.kind_of(data, row) == "trace_replay" {
-						"The whole check. Its goals can be judged only with a recording."
+						"The whole target. Its goals can be judged only with a recording."
 					} else {
-						"The whole check. There was nothing recorded for it to check."
+						"The whole target. There was nothing recorded for it to check."
 					},
 				),
 			]
@@ -1269,6 +1295,7 @@ Outcome := [].{
 		noted = |yes, text| weigh(yes, Incomplete, text, text)
 		beyond = |yes, text| weigh(yes, Scope, text, text)
 		count = |key| Decode.uint(a, key)
+		notes_here = |wanted| Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == wanted)
 		fingerprints = Decode.text(a, "dedup_mode") == "Fingerprint128"
 		own = match Outcome.kind_of(data, row) {
 			"model_explore" => {
@@ -1348,9 +1375,10 @@ Outcome := [].{
 			"fuzz" => {
 				tried = count("fuzz_attempted")
 				goals = Decode.rows(data, "goals").keep_if(|g| Decode.text(g, "reached") == "0").map(|g| "`${Outcome.goal_name(Decode.text(g, "name"))}`")
+				told_by_note = notes_here("fuzz_build_required")
 				[
 					when_(
-						tried == 0 and !["pending", "running"].contains(status),
+						tried == 0 and !["pending", "running"].contains(status) and !told_by_note,
 						if ["finding", "error"].contains(status) {
 							"Random inputs. The target stopped before it tried any."
 						} else {
