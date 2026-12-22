@@ -1929,7 +1929,9 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
         var index: usize = 2;
         while (index < original_count) : (index += 1) {
             const arg = std.mem.span(original[index]);
-            if (std.mem.startsWith(u8, arg, "-rss_limit_mb=")) {
+            if (std.mem.startsWith(u8, arg, quality.minimize.argument)) {
+                quality.minimize.assign(arg[quality.minimize.argument.len..]) catch selectionError("cannot open the shared state of a search");
+            } else if (std.mem.startsWith(u8, arg, "-rss_limit_mb=")) {
                 if (inherited_memory == null) memory = original[index] + 14;
             } else if (inherited == null and std.mem.startsWith(u8, arg, "-timeout=")) {
                 pushTimeLimit(&count, arg[9..]);
@@ -2240,8 +2242,17 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     if (coverage.probe.observe()) |read| quality.healthCoverage(coverage.built(), read);
     initHost();
     const input: []const u8 = if (size == 0) &.{} else data.?[0..size];
-    current_input_ptr = data;
-    current_input_len = size;
+    if (quality.minimize.work(input, &judgeCandidate)) return 0;
+    return testInput(input);
+}
+
+fn judgeCandidate(input: []const u8) void {
+    _ = testInput(input);
+}
+
+fn testInput(input: []const u8) c_int {
+    current_input_ptr = input.ptr;
+    current_input_len = input.len;
     // A completed iteration must free everything it allocated, including the
     // input list built below. Sampling the balance here rather than inside the
     // target keeps this honest for every target, pure ones included, without

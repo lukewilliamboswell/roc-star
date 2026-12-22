@@ -28,6 +28,8 @@ test {
     _ = @import("suite_trace.zig");
     _ = @import("trace_validate.zig");
     _ = @import("verdict.zig");
+    _ = @import("exit_cause.zig");
+    _ = @import("minimize.zig");
     _ = @import("crash_probe.zig");
     if (!@import("native.zig").windows) _ = @import("c_malloc.zig");
     _ = @import("coverage.zig");
