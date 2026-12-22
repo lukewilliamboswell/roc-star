@@ -1854,7 +1854,8 @@ fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?[]co
     var refusal: ?[]const u8 = null;
     var told: ?[]const u8 = null;
     while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
+        // An indented line is the program's own text.
+        const line = std.mem.trimEnd(u8, raw, " \t\r");
         if (line.len == 0 or line.len > 1024 or !std.unicode.utf8ValidateSlice(line)) continue;
         fallback = line;
         if (std.mem.startsWith(u8, line, verdicts.worker_mark)) told = line[verdicts.worker_mark.len..];
