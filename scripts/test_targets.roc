@@ -766,7 +766,7 @@ verdict_step! = |verbose, roc, root, work| {
 	Path.create_all!(Path.join(directory, "large-corpus"))?
 	Path.write_bytes!(Path.join(directory, "large-corpus/large"), ['M'])?
 	Path.write_utf8!(Path.join(directory, "words"), "\"good\"\nbad\n")?
-	suite = Script.sealed_command!(Path.to_os_str(binary), [])?
+	suite = Script.sealed_command!(Path.to_os_str(binary), ["TEMP", "TMP", "TMPDIR"])?
 	bench = Script.sealed_command!(Path.to_os_str(workload), [])?
 	var $others = []
 	for path in ["tests/targets/fixtures/unrecorded.roc", "tests/targets/bench/jsonBench.roc"] {
@@ -832,7 +832,9 @@ verdict_table = [
 	{ program: Unrecorded, args: ["--target=recorded", "check"], exit: 0, says: ["recorded: passed"], never: ["NIL"] },
 	{ program: Mixed, args: ["check"], exit: 0, says: ["json-round-trip: passed", "NIL to check: encode and parse numbers, "], never: ["NIL targets"] },
 	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--db=mixed.sqlite"], exit: 0, says: ["] fuzz recorded: 1 example only", "[not run] fuzz unrecorded: it declares no example", "[not run] fuzz recording: it declares no recording"], never: ["NIL targets"] },
-	{ program: Unrecorded, args: ["report", "mixed.sqlite", "--agent"], exit: 0, says: ["3 target(s) (1 verified, 0 bounded, 0 improved, 0 finding, 0 inconclusive, 0 error, 2 not run)"], never: ["trust: full"] },
+	{ program: Unrecorded, args: ["report", "mixed.sqlite", "--agent"], exit: 0, says: ["4 target(s) (1 verified, 0 bounded, 0 improved, 0 finding, 0 inconclusive, 0 error, 3 not run)"], never: ["trust: full"] },
+	# A mutant that nothing tried has not survived.
+	{ program: Unrecorded, args: ["suite", "--target=faults", "--db=faults.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] fuzz_mutants faults: no example or saved input tried its mutants"], never: ["finding", "noticed", "killed"] },
 	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--target=unrecorded", "--db=nothing.sqlite"], exit: 0, says: ["NIL targets to check"], never: ["passed", "verified"] },
 	# An input that never ends is slow every time.
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
