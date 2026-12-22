@@ -46,7 +46,9 @@ Report := [].{
 	}
 
 	## The summary printed after the last step: each failure with its detail,
-	## each skip with its note, the counts and total time, and the slowest steps.
+	## each skip with its note, the counts and total time, the time of each
+	## stage, and the slowest steps. Stages add up to more than the total time
+	## when steps ran side by side.
 	summary : List(Step), U64, Bool -> List(Str)
 	summary = |steps, total_millis, colored| {
 		var $lines = []
@@ -78,7 +80,13 @@ Report := [].{
 		}
 		passed = steps.len() - failed.len() - skipped.len()
 		$lines = $lines.append("").append("Summary: ${passed.to_str()} passed, ${failed.len().to_str()} failed, ${skipped.len().to_str()} skipped in ${Report.millis(total_millis)}")
-		slowest = steps.keep_if(|step| !is_skip(step.outcome)).sort_with(|a, b| if (a.millis > b.millis) Before else if (a.millis < b.millis) After else Same).take_first(3)
+		ran = steps.keep_if(|step| !is_skip(step.outcome))
+		stages = ran.fold([], |names, step| if (names.contains(step.stage)) names else names.append(step.stage))
+		if stages.len() > 1 {
+			spent = |stage| ran.keep_if(|step| step.stage == stage).fold(0.U64, |sum, step| sum + step.millis)
+			$lines = $lines.append("Stages: ${Str.join_with(stages.map(|stage| "${stage} ${Report.millis(spent(stage))}"), ", ")}")
+		}
+		slowest = ran.sort_with(|a, b| if (a.millis > b.millis) Before else if (a.millis < b.millis) After else Same).take_first(3)
 		if !slowest.is_empty() {
 			$lines = $lines.append("Slowest: ${Str.join_with(slowest.map(|step| "${step.stage} ${step.name} ${Report.millis(step.millis)}"), ", ")}")
 		}
@@ -148,7 +156,7 @@ expect {
 	Str.contains(text, " SKIP ") and Str.contains(text, "hangs (https://example.com/1)") and Str.contains(text, "[12/20]")
 }
 
-## Report.summary aggregates pass, fail, skip counts, failure details, and slowest steps.
+## Report.summary aggregates pass, fail, skip counts, failure details, stage times, and slowest steps.
 expect {
 	steps = [
 		{ stage: "check", name: "a", outcome: Pass, millis: 12 },
@@ -160,5 +168,6 @@ expect {
 		and lines.contains("  build a: `roc build` exited with code 1")
 		and lines.contains("    first line")
 		and lines.contains("  seed b: why (https://example.com/2)")
+		and lines.contains("Stages: check 12ms, build 1_204ms")
 		and lines.contains("Slowest: build a 1_204ms, check a 12ms")
 }
