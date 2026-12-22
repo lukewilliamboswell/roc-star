@@ -936,6 +936,9 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
         const count: usize = @intCast(got);
         const bytes = buffer[0 .. kept + count];
         const markers = .{
+            // libFuzzer's own line for a fault. Weakest: a Roc crash in `raw`
+            // ends in an abort, which libFuzzer reports with it too.
+            .{ "ERROR: libFuzzer: deadly signal", "native_crash" },
             .{ "[roc-star invalid observation]", "invalid_observation" },
             .{ "[roc-star observation failure]", "invalid_observation" },
             .{ "[roc-star trace violation]", "trace_violation" },
