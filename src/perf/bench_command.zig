@@ -5388,6 +5388,29 @@ fn driftOf(arena: std.mem.Allocator, cases: []const Case) !?f64 {
     return if (@abs(mean) > 3 * stderr_of_mean) @exp(mean) - 1 else 0;
 }
 
+test "a machine that looked busy is reported, with every reason, and its times are not judged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const before = .{ busy, busy_measurements };
+    defer busy, busy_measurements = before;
+    const time: GrowthRow = .{ .metric = "ns", .fit = undefined };
+    for ([_]struct { spread: f64, signals: u64, waited_ns: u64, says: []const u8 }{
+        .{ .spread = 0.02, .signals = 2000, .waited_ns = 0, .says = "" },
+        .{ .spread = 0.3, .signals = 2000, .waited_ns = 0, .says = "times of the same case vary by 30%" },
+        .{ .spread = 0.02, .signals = 1000, .waited_ns = 0, .says = "only 50% of the sampling signals sent were taken" },
+        .{ .spread = 0.02, .signals = 2000, .waited_ns = 500_000_000, .says = "waited for a CPU 50% of the time" },
+    }) |made_up| {
+        var cases = [_]Case{.{ .label = "", .size = 1, .bytes = &.{}, .cpu_wall_ns = std.time.ns_per_s }};
+        cases[0].summary[0] = .{ .median = 1000, .mad = 1000 * made_up.spread };
+        cases[0].unwind = .{ .signals = made_up.signals, .ticks = 2000, .waited_ns = made_up.waited_ns };
+        busy = busyWords(arena, &.{.{ .index = 0, .name = "w", .kind = .workload, .cases = &cases }});
+        try std.testing.expectEqual(made_up.says.len > 0, busy != null);
+        try std.testing.expectEqual(made_up.says.len > 0, time.unsettled());
+        if (busy) |words| try std.testing.expect(std.mem.indexOf(u8, words, made_up.says) != null);
+    }
+}
+
 test "a change of speed is reported only beyond its own error" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

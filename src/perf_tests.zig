@@ -24,6 +24,7 @@ test {
     _ = @import("report_db.zig");
     _ = @import("suite_ingest.zig");
     _ = @import("suite_command.zig");
+    _ = @import("suite_compare.zig");
     _ = @import("suite_advice.zig");
     _ = @import("suite_reasons.zig");
     _ = @import("suite_trace.zig");

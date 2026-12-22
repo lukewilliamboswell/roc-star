@@ -6,7 +6,7 @@ app [target] { star: platform "../../platform/main.roc" }
 # An address book import must keep one contact for each email address. With the
 # ten contacts of a test, any way of doing that is instant. With a customer's
 # hundred thousand, a slow way takes a quarter of a minute. This runs the
-# function at five sizes, works out how its cost grows, and compares that with
+# function at seven sizes, works out how its cost grows, and compares that with
 # the growth declared below.
 #
 # Run these from this directory:

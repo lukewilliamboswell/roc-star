@@ -36,7 +36,7 @@ The most useful campaign limits are:
 |`--timeout=N` |Treat one input that uses more than `N` seconds of processor time as a failure. |A few seconds for a normally fast target.
 |`--memory-limit=N` |Fail an input that holds more than this many MiB, and stop when the process does. |Set from the expected working set.
 |`--dictionary=FILE` |Add important byte tokens to mutations. |Useful for text or binary formats.
-|`--seed=N` |Select the engine's random seed. |Useful for repeating a campaign with the same runner build and configuration.
+|`--seed=N` |Select the engine's random seed. |Vary it to search differently. It does not make a campaign repeat exactly.
 |`--print-final-stats` |Print final execution and resource counters. |Useful in CI and smoke tests.
 |===
 
@@ -48,10 +48,10 @@ limits in property preconditions and return `Fuzz.reject`; see
 xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately].
 
 Do not confuse the campaign `--seed` with a saved *witness* (a single input
-file that reproduces a failure or reaches a goal). Different engine builds,
-coverage layouts, or configurations can produce different mutation sequences
-from the same `--seed`. Always reproduce a failure with its saved witness and
-`replay`, not with the campaign seed alone.
+file that reproduces a failure or reaches a goal). The same `--seed` can produce
+different mutation sequences, even with the same program and `--runs`. Always
+reproduce a failure with its saved witness and `replay`, not with the campaign
+seed.
 
 The captured `run.log` records libFuzzer's compact status lines:
 
@@ -244,7 +244,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET show INPUT` |Display the decoded human-readable representative of a saved input.
 |`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace. `INPUT` can be xref:#run-a-command-on-a-recorded-input[an input in a suite recording], also for `show`, `retain` and `minimize`.
 |`TARGET validate SOURCE... [--format=MODE] [--query-file=FILE.sql]` |Check recordings from SQLite databases or Quint ADR-015 `.itf.json` trace files against a trace target; see xref:traces.adoc#check-recorded-runs[Check recorded runs against a model]. A trace target refuses `run`, `explore`, `minimize`, `reduce-corpus` and raw libFuzzer mode with exit status 2.
-|`TARGET check --certify --health=PATH` |(Standalone `Model` explore or `Solve` target.) Run `check` or `run` with optional `--certify` (`ROC_STAR_SOLVE_CERTIFY=1`) and `--health=PATH` (`ROC_STAR_HEALTH_PATH`).
+|`TARGET check --certify` |(Standalone `Model` explore or `Solve` target.) Run `check` or `run` with optional `--certify` (`ROC_STAR_SOLVE_CERTIFY=1`).
 |`TARGET measure INPUT` |Print one input's named allocation observations as JSON.
 |`TARGET retain INPUT --name NAME --output DIR` |Copy original witness bytes into `DIR` and print a `Fuzz.saved` source declaration.
 |`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing failure or cost witness within the campaign budget.
@@ -254,6 +254,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET cost [PATH...] [--runs=N]` |Measure the performance cost of saved inputs (defaults to `.roc-star/worst`).
 |`TARGET suite [OPTIONS]` |Run a `Star.suite` in series (Solve, Model, Fuzz, Profile, Bench) and store all evidence in one SQLite database; see xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
 |`TARGET report RESULTS.sqlite [--agent] [--format=FORMAT] [--target=NAME]` |Render a saved `roc-star-db/1` or `roc-star-db/2` suite database (`FORMAT` is `json` or `md`) for an agent or script without re-running targets; see xref:suite-and-telemetry.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
+|`TARGET report NEW.sqlite --against=OLD.sqlite [--fail-on=loss]` |List what a suite no longer checks compared with an earlier recording; see xref:suite-and-telemetry.adoc#compare-two-recordings[See what a suite no longer checks].
 |`TARGET serve RESULTS.sqlite [--port=N] [--no-open]` |Serve a saved SQLite suite report over `127.0.0.1` in a browser.
 |`TARGET raw [LIBFUZZER_ARG...]` |Pass flags directly to the embedded libFuzzer engine; see xref:internals.adoc#use-the-libfuzzer-interface[Use the libFuzzer interface].
 |===
@@ -288,6 +289,8 @@ and what would give each something to check:
 NIL targets to check
   stack: This target declares no example and has no baseline; add an example to `examples`, or search for failures with `run`
 ----
+
+For a trace target alone the first line is `No recording to replay`.
 
 The exit status is `0`, because nothing failed, but it is not a pass. In
 `report.json` the `outcome` is `nothing_to_check`, so a script can tell the two

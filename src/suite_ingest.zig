@@ -108,7 +108,7 @@ pub const State = struct {
                     "solve_claims",
                     "target_id,wall_ns,certified,certify_requested,vacuous",
                     .{ target, wall_ns orelse 0, certified, certify_requested, vacuous },
-                    "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message proof_steps unsat_core_json dropped_hypotheses_json vacuity_status necessity_status expect_mode diagnostic_json",
+                    "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message proof_steps unsat_core_json dropped_hypotheses_json ranges_json vacuity_status necessity_status expect_mode diagnostic_json",
                     parsed,
                 );
                 try self.claims.putNoClobber(gpa, index, d.lastInsertRowId());

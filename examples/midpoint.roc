@@ -12,7 +12,7 @@ app [target] { star: platform "../platform/main.roc" }
 # Run these from this directory:
 #
 #     roc test midpoint.roc                the proof, in a moment
-#     roc build --fuzz midpoint.roc
+#     roc build --fuzz --debug midpoint.roc
 #     ./midpoint suite --time=10 --db=midpoint.sqlite
 #                                          the proof, and the compiled code
 #

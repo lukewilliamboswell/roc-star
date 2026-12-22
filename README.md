@@ -136,7 +136,7 @@ cd examples/undoHistory
 roc test main.roc
 
 cd ../invoiceSuite
-roc build --fuzz main.roc
+roc build --fuzz --debug main.roc
 ./main suite --db=report.sqlite --time=5
 ./main serve report.sqlite
 ```

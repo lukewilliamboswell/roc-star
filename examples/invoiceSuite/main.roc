@@ -9,7 +9,7 @@ app [target] { star: platform "../../platform/main.roc" }
 #
 # Run these from this directory:
 #
-#     roc build --fuzz main.roc                    about half a minute
+#     roc build --fuzz --debug main.roc            about half a minute
 #     ./main suite --db=invoice.sqlite --time=5
 #     ./main serve invoice.sqlite
 #
@@ -21,8 +21,8 @@ app [target] { star: platform "../../platform/main.roc" }
 #     [verified/caveat] profile any-split-is-fair: verified
 #     [verified/caveat] bench_workload split-between-many: verified
 #
-# The caveat is that `--fuzz` slows the code down. Build with `--debug` for
-# times you can trust, and the suite then checks only the example below.
+# The caveat is that `--fuzz` slows the code down. Build with `--debug` alone
+# for times you can trust, and the suite then checks only the example below.
 #
 # To see it catch a bug, open Invoice.roc and round every share down by itself:
 #
