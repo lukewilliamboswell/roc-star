@@ -871,9 +871,12 @@ checks the SQL page on a phone, with `tests/dashboard/sql.mjs`;
 . checks what the page of a target says to do about a failure, its links to
 other targets, the focus after a button, and that the stack graph stays in
 place through its controls, with `tests/dashboard/panes.mjs`;
+. checks which inputs the page of a proof says break a claim, against every
+byte, and its drawings of bits, with `tests/dashboard/proof.mjs`;
 . runs one offered command of each shape, in each of its shells and from an
 empty directory, with searches limited to five seconds as in the recording; and
-. compiles every Roc snippet they offer.
+. compiles every Roc snippet they offer, and runs the tests offered for a claim
+with a function that passes and one that does not.
 
 `--bundle PATH` builds against a platform bundle, as CI does, and
 `--skip-browser` stops after the third step. While you work on the dashboard or

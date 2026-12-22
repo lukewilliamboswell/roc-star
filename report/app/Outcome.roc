@@ -744,7 +744,7 @@ Outcome := [].{
 	claim_reason = |claim, variables| {
 		id = Decode.text(claim, "claim_id")
 		name = Decode.text(claim, "name")
-		inputs = variables.keep_if(|v| Decode.text(v, "claim_id") == id and ["", "0"].contains(Decode.text(v, "solution_index")))
+		inputs = variables.keep_if(|v| Decode.text(v, "claim_id") == id and ["", "0"].contains(Decode.text(v, "solution_index")) and !Decode.text(v, "value_u64").is_empty())
 		shown = Str.join_with(inputs.take_first(4).map(Outcome.assignment), ", ")
 		at = if shown.is_empty() {
 			""
@@ -782,7 +782,9 @@ Outcome := [].{
 			}
 		} else {
 			signed = Decode.text(v, "signed_i64")
-			if Decode.text(v, "range_lo").starts_with("-") and !signed.is_empty() {
+			if Decode.text(v, "value_u64").is_empty() {
+				"not recorded"
+			} else if Decode.text(v, "range_lo").starts_with("-") and !signed.is_empty() {
 				signed
 			} else {
 				Decode.text(v, "value_u64")
@@ -1413,7 +1415,7 @@ Outcome := [].{
 				when_(count("necessity_skipped_claims") > 0, "Whether every condition of ${Fmt.plural(count("necessity_skipped_claims"), "claim", "claims")} is needed."),
 				when_(Decode.rows(data, "claims").any(|c| ["GaveUp"].contains(Decode.text(c, "verdict"))), "${Fmt.plural(Decode.rows(data, "claims").keep_if(|c| Decode.text(c, "verdict") == "GaveUp").len(), "claim", "claims")} the solver gave up on at its work limit."),
 				when_(count("certifiable_claims") > count("certified_claims"), "${Fmt.plural(count("certifiable_claims").max(count("certified_claims")) - count("certified_claims"), "proof", "proofs")} by the independent proof checker."),
-				beyond(True, "Inputs outside the declared ranges."),
+				beyond(!Outcome.ranges_hold_all(data), "Inputs outside the declared ranges."),
 			].join()
 			"fuzz" => {
 				tried = count("fuzz_attempted")
@@ -1514,6 +1516,38 @@ Outcome := [].{
 				{ weight: Incomplete, text, says, shared: text, figure: "" }
 			},
 		)
+	}
+
+	## Whether every input of every claim could take every value of its width.
+	## The width is recorded with an answer, so a claim that has no answer to
+	## show does not say.
+	ranges_hold_all : Decode.Slice -> Bool
+	ranges_hold_all = |data| {
+		claims = Decode.rows(data, "claims")
+		highest = |width| U64.highest // ((0.U64).until(64 - width).fold(1, |power, _| power * 2))
+		full = |v| {
+			width = Decode.uint(v, "width_bits")
+			in_full = width > 0 and width <= 64 and Decode.text(v, "range_lo") == "0" and Decode.text(v, "range_hi") == highest(width).to_str()
+			in_full or Decode.text(v, "sort") == "flag"
+		}
+		!claims.is_empty() and claims.all(
+			|c| {
+				inputs = Decode.rows(data, "variables").keep_if(|v| Decode.text(v, "claim_id") == Decode.text(c, "claim_id"))
+				!inputs.is_empty() and inputs.all(full)
+			},
+		)
+	}
+
+	## A byte that can be any byte has no input outside its range.
+	expect {
+		row = [("target_id", "3"), ("kind", "solve"), ("status", "finding"), ("trust_level", "full")]
+		input = |hi| ("variables", [[("claim_id", "9"), ("sort", "number"), ("width_bits", "8"), ("range_lo", "0"), ("range_hi", hi)]])
+		claims = |ids| ("claims", ids.map(|id| [("claim_id", id), ("verdict", "Refuted")]))
+		outside = ["Inputs outside the declared ranges."]
+		Outcome.unchecked([claims(["9"]), input("255")], row).is_empty()
+			and Outcome.unchecked([claims(["9"]), input("254")], row) == outside
+			and Outcome.unchecked([claims(["9", "8"]), input("255")], row) == outside
+			and Outcome.unchecked([claims(["9"])], row) == outside
 	}
 
 	## `enumeration_limit` is a flag. It is not a number of lists or solutions.

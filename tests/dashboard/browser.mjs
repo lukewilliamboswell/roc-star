@@ -7,7 +7,8 @@
 // `findings.json`, `offered.json` with the commands and snippets the dashboard
 // offers, and `screenshots/` for a person to look at. Nothing compares the
 // pictures. With ONLY=motion it checks only what moves between checks,
-// and with ONLY=panes only what the page of a target says and leads to. Exits 1 when a check fails and 2 when the test itself cannot run.
+// with ONLY=panes only what the page of a target says and leads to, and with
+// ONLY=proof only the page of a proof. Exits 1 when a check fails and 2 when the test itself cannot run.
 import { spawn } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -19,6 +20,7 @@ import { check_motion, check_overview_motion } from "./motion.mjs";
 import { reader } from "./reader.mjs";
 import { sql_page } from "./sql.mjs";
 import { check_panes } from "./panes.mjs";
+import { check_proof } from "./proof.mjs";
 import { check_shell } from "./shell.mjs";
 
 const [executable, recording, output, chrome] = process.argv.slice(2);
@@ -246,7 +248,8 @@ async function check_facts(server, target, { first, all, badges, states }) {
       has(claim.name, "a claim", all);
       if (!["Proved"].includes(claim.verdict)) never(/\b(?:Proved|Passed)\b/, `the verdict of "${claim.name}" is ${claim.verdict}`, badges);
     }
-    for (const { name, value_u64 } of await sql(`SELECT v.name, v.value_u64 FROM solve_variables v JOIN solve_claims c USING(claim_id) WHERE c.target_id=${id} AND c.verdict='Refuted'`)) has(value_u64, `the value of ${name}`);
+    // The page opens on the first claim that failed. proof.mjs opens the others.
+    for (const { name, value_u64 } of await sql(`SELECT v.name, v.value_u64 FROM solve_variables v JOIN solve_claims c USING(claim_id) WHERE c.claim_id=(SELECT min(claim_id) FROM solve_claims WHERE target_id=${id} AND verdict='Refuted')`)) has(value_u64, `the value of ${name}`);
   } else if (target.kind === "model_explore") {
     const [run] = await sql(`SELECT * FROM model_runs WHERE target_id=${id}`);
     for (const rule of await sql(`SELECT * FROM model_rules WHERE target_id=${id}`)) has(rule.name, "a rule", rule.blamed ? first : all);
@@ -531,12 +534,17 @@ try {
     await check_panes({ server, targets, page, look, until, settle, fail, views, at: tools.at });
     throw "stop";
   }
+  if (process.env.ONLY === "proof") {
+    await check_proof({ server, targets, page, look, until, settle, fail, views, at: tools.at });
+    throw "stop";
+  }
   const { moves, preloaded } = await check_motion(tools);
   console.log(`Paged through every check: ${moves} moves, ${preloaded} without a request for the check.`);
   await check_overview_motion(tools);
   await read.check_focus(server, targets);
   await check_shell({ server, targets, page, look, until, settle, fail, route_of, views, at: tools.at });
   await check_panes({ server, targets, page, look, until, settle, fail, views, at: tools.at });
+  await check_proof({ server, targets, page, look, until, settle, fail, views, at: tools.at });
   console.log(`Read the charts of ${await read.check_chart_keys(server, targets)} kinds of check with the keyboard, and jumped to ${await read.check_line_jumps(server, targets)} source lines.`);
   await read.check_stopped_run({ executable: resolve(executable), output: resolve(output), serve });
   const queries = sql_page({ page, until, settle, fail, at: tools.at, look, wide: views[0] });

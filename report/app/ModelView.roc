@@ -76,7 +76,7 @@ ModelView := [].{
 					id: "roc",
 					title: "Keep this path as a test",
 					copy: "Copy test template",
-					note: "Replace your_machine with the machine this target explores, and put the test in the same file. It fails until the rule holds along this path.",
+					note: Engine.const("Replace `your_machine` with the machine this target explores, and put the test in the same file. It fails until the rule holds along this path."),
 					text: data.map2(chosen, ModelView.replay_snippet),
 				}),
 			],
