@@ -23,6 +23,8 @@ import Chart
 import ChartFrame
 import Route
 import Decode
+import Outcome
+import CheckPage
 import SuiteView
 import ReportTable
 import SqlView
@@ -43,7 +45,6 @@ import DrawFlame
 import BenchSuiteView
 import SuiteApp
 import ProbeView
-import MeasurePage
 
 main : Engine.Program
 main = ReportApp.program

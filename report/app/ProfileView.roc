@@ -5,7 +5,7 @@ import ChartFrame
 import Decode
 import DrawFlame
 import Fmt
-import MeasurePage
+import CheckPage
 import ProbeView
 import ReportTable
 import SliceUi
@@ -18,9 +18,9 @@ ProfileView := [].{
 	col = ReportTable.column
 	tabs = ["Inputs", "Stacks & source"]
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token_, probe, input, source, focus| {
+	view = |data, token_, probe, input, source, focus, tab| {
 		everything : List(Str)
 		everything = []
 		Engine.state(
@@ -42,8 +42,10 @@ ProfileView := [].{
 				)
 				target = document.map(|d| Decode.first(d, "target"))
 				functions = document.map(ProfileView.app_functions)
-				MeasurePage.body({
+				CheckPage.body({
 					data: document,
+					token,
+					tab,
 					row: target,
 					evidence_title: Engine.const("Where the time and memory went"),
 					evidence: [

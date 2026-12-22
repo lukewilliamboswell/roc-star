@@ -31,7 +31,7 @@ Outcome := [].{
 				tone: Bad,
 				sentence: if r.reason.is_empty() {
 					"This check did not finish, and the recording does not say why."
-				} else if ["did not run", "did not finish", "not started"].any(|text| r.reason.contains(text)) {
+				} else if ["did not run", "not run", "did not finish", "not started"].any(|text| r.reason.contains(text)) {
 					Outcome.stop(r.reason)
 				} else {
 					Outcome.stop("This check did not finish: ${r.reason}")
@@ -43,6 +43,8 @@ Outcome := [].{
 				"degraded" => say("Evidence incomplete", Caution, "No failure was recorded, but part of the evidence is missing")
 				"caveat" => if r.extent == "ExamplesOnly" {
 					say("Examples only", Caution, "The declared examples passed. No other input was tried")
+				} else if r.extent == "NoneKept" {
+					say("Examples only", Caution, "The declared examples passed. Every random input was rejected, so none was checked")
 				} else if Outcome.measures(r.kind) {
 					say("Measured with limits", Caution, "The measurements were recorded, with limits that affect how far to trust them")
 				} else {
@@ -74,6 +76,8 @@ Outcome := [].{
 		}
 		"fuzz" => if extent == "ExamplesOnly" {
 			say("Examples only", Caution, "The declared examples passed. No other input was tried")
+		} else if extent == "NoneKept" {
+			say("Examples only", Caution, "The declared examples passed. Every random input was rejected, so none was checked")
 		} else {
 			say("Passed", Good, "No tried input failed. Fuzzing tries many inputs, not all of them")
 		}
@@ -126,7 +130,7 @@ Outcome := [].{
 	kind_name : Str -> Str
 	kind_name = |kind| match kind {
 		"solve" => "Proof"
-		"model_explore" => "State machine"
+		"model_explore" => "Model"
 		"model_mutants" => "Model mutants"
 		"fuzz" => "Fuzz"
 		"trace_replay" => "Trace"
@@ -192,7 +196,7 @@ Outcome := [].{
 			}
 			"fuzz" => {
 				tried = Decode.uint(assurance, "fuzz_attempted")
-				if tried == 0 and Outcome.kind_of(data, row) == "fuzz" { "ExamplesOnly" } else { "" }
+				if Outcome.kind_of(data, row) != "fuzz" { "" } else if tried == 0 { "ExamplesOnly" } else if Decode.uint(assurance, "fuzz_accepted") == 0 { "NoneKept" } else { "" }
 			}
 			_ => ""
 		}
@@ -223,6 +227,8 @@ Outcome := [].{
 			if status == "inconclusive" and total > reached {
 				return "${Fmt.plural(total - reached, "required situation was", "required situations were")} never reached"
 			}
+			finding = Decode.first(data, "findings")
+			if !finding.is_empty() { return Outcome.finding_reason(finding) }
 			repair = Decode.rows(data, "repairs").find_first(|r| Decode.text(r, "target_id") == id) ?? []
 			Outcome.code(Decode.text(repair, "failure_mode"))
 		} else {
@@ -234,10 +240,21 @@ Outcome := [].{
 	plain_line : Str -> Str
 	plain_line = |raw| {
 		line = raw.trim()
-		if line.starts_with("Report: ") or ["passed", "verified", "improved", "finding", "error", "inconclusive", "passed_bounded", "Mutant target declared zero mutants."].contains(line) {
+		if line.starts_with("Report: ") or ["passed", "verified", "improved", "finding", "error", "inconclusive", "passed_bounded"].contains(line) {
 			""
+		} else if line == "Mutant target declared zero mutants." {
+			"No mutants are declared, so nothing was tested"
 		} else if line.starts_with("Baseline failed") {
-			"the original code did not pass its own check, so its mutants were not run"
+			"The original code did not pass its own check, so its mutants were not run"
+		} else if line.starts_with("bench: measuring ") {
+			""
+		} else if line == "Target exceeded its deadline" {
+			"it reached its time limit"
+		} else if line.contains(" mutants killed") {
+			match ((line.split_first(" mutants killed").map_ok(|p| p.before)) ?? "").split_on("/") {
+				[caught, total] => "${caught} of ${total} deliberate faults were caught"
+				_ => ""
+			}
 		} else {
 			line.replace_each("[roc crashed] ", "").replace_each("[roc expect failed] ", "")
 		}
@@ -283,12 +300,16 @@ Outcome := [].{
 			(Err(_), Ok(c)) => return Outcome.claim_reason(c, [])
 			_ => {}
 		}
+		grown = Decode.rows(data, "growth").find_first(|r| Decode.text(r, "max_growth_over") == "1") ?? []
+		if !grown.is_empty() {
+			return "${Fmt.metric_label(Decode.text(grown, "metric"))} grows faster than its declared limit of ${Decode.text(grown, "max_growth_declared")}. Measured growth: ${Decode.text(grown, "class")}"
+		}
 		failed_rule = Decode.rows(data, "trace_rules").find_first(|r| Decode.text(r, "passed") == "0") ?? []
 		if !failed_rule.is_empty() {
 			return Outcome.trace_rule(failed_rule, Outcome.example_name(data, failed_rule))
 		}
 		finding = Decode.first(data, "findings")
-		if !finding.is_empty() { return Outcome.finding_reason(finding) }
+		if !finding.is_empty() { return if Outcome.bare(finding) { "" } else { Outcome.finding_reason(finding) } }
 		example = Decode.rows(data, "examples").find_first(|e| Decode.text(e, "outcome") == "failed") ?? []
 		if !example.is_empty() {
 			why = Outcome.code(Decode.text(example, "finding_kind"))
@@ -307,13 +328,32 @@ Outcome := [].{
 	goal_name : Str -> Str
 	goal_name = |raw| raw.replace_each("crash:", "")
 
+	## A finding whose message only repeats its code.
+	bare : Decode.Row -> Bool
+	bare = |finding| {
+		message = Decode.text(finding, "message")
+		message.is_empty() or message == Decode.text(finding, "finding_kind")
+	}
+
 	## The first line of what a failing input reported.
 	finding_reason : Decode.Row -> Str
 	finding_reason = |finding| {
 		message = Decode.text(finding, "message")
 		kind_code = Decode.text(finding, "finding_kind")
-		if message.is_empty() or message == kind_code { Outcome.code(kind_code) } else { Outcome.plain_line(message) }
+		expected = Decode.text(finding, "contract_expected")
+		metric = Decode.text(finding, "budget_metric")
+		if !expected.is_empty() {
+			actual = Decode.text(finding, "contract_actual")
+			return "A crash with `${expected}` was expected, but ${if actual.is_empty() { "there was no crash" } else { "the crash was `${actual}`" }}"
+		}
+		if !metric.is_empty() {
+			amount = |key| match Decode.number(finding, key) { Ok(n) => Fmt.metric_value(n, metric), Err(_) => "an amount that was not recorded" }
+			return "An input went over its budget for `${Fmt.metric_label(metric)}`: it used ${amount("budget_value")} and ${amount("budget_limit")} is allowed"
+		}
+		if Outcome.bare(finding) { Outcome.code(kind_code) } else { Outcome.plain_line(message) }
 	}
+
+	expect Outcome.finding_reason([("finding_kind", "roc_crash"), ("message", "Example contract failed"), ("contract_expected", "boom")]) == "A crash with `boom` was expected, but there was no crash"
 
 	claim_reason : Decode.Row, List(Decode.Row) -> Str
 	claim_reason = |claim, variables| {
@@ -375,7 +415,7 @@ Outcome := [].{
 		"InvalidProof" => "The solver's proof failed an independent check. This is a fault in roc-star, not in your code"
 		"Disagreement" => "The solver's answer did not hold when run with real values. This is a fault in roc-star, not in your code"
 		"Problem" => "The claim could not be given to the solver"
-		"roc_crash" => "An input made the code crash"
+		"roc_crash" => "The code crashed or failed on an input"
 		"assertion" => "An expect failed"
 		"leak" => "Memory was not freed"
 		"timeout" => "An input did not finish within the time limit"
@@ -421,9 +461,6 @@ Outcome := [].{
 		"step_sometimes" => "Must be taken at least once"
 		_ => "Not recorded"
 	}
-
-	is_goal : Str -> Bool
-	is_goal = |raw| ["sometimes", "step_sometimes"].contains(raw)
 
 	## `held` counts only after a full search. Recordings before 0.12 wrote it
 	## for a bounded search too, so the extent decides.
@@ -594,6 +631,14 @@ Outcome := [].{
 		_ => "${Fmt.grouped(n)} times"
 	}
 
+	## Whether a note weakens the result. The others belong under Details.
+	is_gap : Decode.Row -> Bool
+	is_gap = |note| !["", "info"].contains(Decode.text(note, "severity")) and Decode.text(note, "code") != "solve_redundant_given"
+
+	## Notes about the whole run, such as missing hardware counters.
+	run_gaps : Decode.Slice -> List(Str)
+	run_gaps = |data| Decode.rows(data, "notes").keep_if(|n| Decode.text(n, "target_id").is_empty() and Outcome.is_gap(n)).map(|n| Outcome.stop(Decode.text(n, "message")))
+
 	## What this recording did not check, one sentence each. The overview and
 	## the check page show the same list.
 	unchecked : Decode.Slice, Decode.Row -> List(Str)
@@ -610,14 +655,15 @@ Outcome := [].{
 				cap = Outcome.limit(Decode.text(a, "bounded_reason"))
 				at = if reached.is_empty() { "" } else { " ${Fmt.plural(Decode.uint(run, "max_depth_reached"), "step", "steps")} from the start" }
 				states = Decode.uint(a, "total_states")
-				missed = Decode.rows(data, "rules").keep_if(|r| ["unchecked"].contains(Decode.text(r, "verdict"))).map(|r| "`${Decode.text(r, "name")}`")
+				proof = Decode.text(a, "model_mode").starts_with("symbolic")
+				missed = Decode.rows(data, "rules").keep_if(|r| ["unchecked"].contains(Decode.text(r, "verdict")) and !(proof and Decode.text(r, "rule_kind").ends_with("sometimes"))).map(|r| "`${Decode.text(r, "name")}`")
 				goals = count("goals_total")
 				[
 					when_(Outcome.extent_of(data, row) == "Bounded", "Anything beyond${if at.is_empty() { " the search limit" } else { at }}. The search reached ${if cap.is_empty() { "a limit" } else { cap }}${if states > 0 { " after ${Fmt.plural(states, "state", "states")}" } else { "" }}."),
 					when_(Outcome.extent_of(data, row) == "Conditional", if Decode.text(a, "dedup_mode") == "Fingerprint128" { "Whether two different states shared a 128-bit fingerprint. If they did, one was skipped." } else { "The assumption the search used to skip states." }),
 					when_(["finding", "error"].contains(status) and Decode.text(run, "extent") != "Exhausted" and !run.is_empty(), "States beyond the failure. The search stopped when it found one."),
 					when_(!missed.is_empty(), "${Str.join_with(missed.take_first(6), ", ")}${if missed.len() > 6 { " and ${(missed.len() - 6).to_str()} more" } else { "" }}: the search stopped before it could check ${if missed.len() == 1 { "this rule" } else { "these rules" }}."),
-					when_(missed.is_empty() and goals > 0 and Decode.text(a, "evidence_summary").contains("goals unchecked"), "The model's goals. This proof does not check them."),
+					when_(Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code") == "symbolic_goals_unchecked") or (goals > 0 and Decode.text(a, "evidence_summary").contains("goals unchecked")), "The model's goals. A proof checks them only when `check_goals` asks for it."),
 					when_(count("dead_events") > 0, "${Fmt.plural(count("dead_events"), "event was", "events were")} never possible, so what they do was not checked."),
 				].join()
 			}
@@ -628,7 +674,7 @@ Outcome := [].{
 				when_(count("enumeration_limit") > 0, "Solutions past the limit of ${Fmt.plural(count("enumeration_limit"), "list", "lists")}."),
 				when_(count("necessity_skipped_claims") > 0, "Whether every condition of ${Fmt.plural(count("necessity_skipped_claims"), "claim", "claims")} is needed."),
 				when_(Decode.rows(data, "claims").any(|c| ["GaveUp"].contains(Decode.text(c, "verdict"))), "${Fmt.plural(Decode.rows(data, "claims").keep_if(|c| Decode.text(c, "verdict") == "GaveUp").len(), "claim", "claims")} the solver gave up on at its work limit."),
-				when_(count("certifiable_claims") > count("certified_claims"), "${Fmt.plural(count("certifiable_claims") - count("certified_claims"), "proof", "proofs")} by the independent proof checker."),
+				when_(count("certifiable_claims") > count("certified_claims"), "${Fmt.plural(count("certifiable_claims").max(count("certified_claims")) - count("certified_claims"), "proof", "proofs")} by the independent proof checker."),
 				["Inputs outside the declared ranges."],
 			].join()
 			"fuzz" => {
@@ -638,11 +684,12 @@ Outcome := [].{
 					when_(tried == 0 and !["pending", "running"].contains(status), if ["finding", "error"].contains(status) { "Random inputs. The check stopped before it tried any." } else { "Random inputs. Only the declared examples ran." }),
 					when_(tried > 0, "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}."),
 					when_(!goals.is_empty(), "${Str.join_with(goals.take_first(6), ", ")}: no passing input reached ${if goals.len() == 1 { "this goal" } else { "these goals" }}."),
-					when_(goals.is_empty() and count("fuzz_goals_total") > count("fuzz_goals_reached"), "${Fmt.plural(count("fuzz_goals_total") - count("fuzz_goals_reached"), "goal", "goals")} no passing input reached."),
+					when_(goals.is_empty() and count("fuzz_goals_total") > count("fuzz_goals_reached"), "${Fmt.plural(count("fuzz_goals_total").max(count("fuzz_goals_reached")) - count("fuzz_goals_reached"), "goal", "goals")} no passing input reached."),
 				].join()
 			}
 			"model_mutants" | "fuzz_mutants" => [
-				when_(count("total_mutants") == 0, "Everything. No mutants are declared, so nothing tests whether the check can fail."),
+				when_(Decode.text(row, "summary_line").starts_with("Baseline failed"), "Any of the deliberate faults. None was run."),
+				when_(count("total_mutants") == 0 and !a.is_empty() and !Decode.text(row, "summary_line").starts_with("Baseline failed"), "Everything. No mutants are declared, so nothing tests whether the check can fail."),
 				when_(count("timeouts") > 0, "${Fmt.plural(count("timeouts"), "mutant", "mutants")} that reached the time limit."),
 				when_(count("bounded_misses") > 0, "${Fmt.plural(count("bounded_misses"), "mutant", "mutants")} beyond the search limit."),
 			].join()
@@ -650,10 +697,37 @@ Outcome := [].{
 		}
 		# A caveat note says what weakens the result, in roc-star's own words.
 		notes = Decode.rows(data, "notes")
-			.keep_if(|n| Decode.text(n, "target_id") == id and !["", "info"].contains(Decode.text(n, "severity")) and !["empty_mutant_inventory"].contains(Decode.text(n, "code")))
+			.keep_if(|n| Decode.text(n, "target_id") == id and Outcome.is_gap(n) and !["empty_mutant_inventory", "probabilistic_state_dedup", "symbolic_goals_unchecked", "model_crash_recovered", "walk_crash_recovered"].contains(Decode.text(n, "code")))
 			.map(|n| Outcome.stop(Decode.text(n, "message")))
-		own.concat(notes.keep_if(|n| !n.is_empty()))
+		listed = own.concat(notes.keep_if(|n| !n.is_empty()))
+		if status == "error" and listed.is_empty() { ["Whatever this check had left to do when it stopped."] } else { listed }
 	}
+}
+
+## visual/fail.sqlite target 6: the finding holds only its code, and the
+## check's own line says more. The overview and the page must agree.
+expect {
+	row = [("target_id", "6"), ("kind", "fuzz"), ("status", "finding"), ("trust_level", "full"), ("summary_line", "row changed after split and join")]
+	page = [("findings", [[("finding_kind", "roc_crash"), ("message", "roc_crash")]])]
+	Outcome.target(page, row).sentence == Outcome.target([], row).sentence
+}
+
+## evidence/apps/mutants.sqlite targets 1 and 4.
+expect Outcome.plain_line("3/5 mutants killed (1 errored)") == "3 of 5 deliberate faults were caught"
+expect Outcome.unchecked([], [("target_id", "4"), ("kind", "model_mutants"), ("status", "error"), ("summary_line", "Baseline failed or incomplete (Violated), skipped 1 mutants")]) == ["Any of the deliberate faults. None was run."]
+
+## A recording that counts more certified claims than certifiable ones, or more
+## reached goals than goals, is still readable.
+expect Outcome.unchecked([("assurance", [[("target_id", "1"), ("certified_claims", "1")]])], [("target_id", "1"), ("kind", "solve"), ("status", "verified")]) == ["Inputs outside the declared ranges."]
+expect Outcome.unchecked([("assurance", [[("target_id", "1"), ("fuzz_attempted", "2"), ("fuzz_accepted", "2"), ("fuzz_goals_reached", "1")]])], [("target_id", "1"), ("kind", "fuzz"), ("status", "verified")]) == ["Inputs the campaign did not try. It tried 2 and kept 2."]
+
+## evidence/apps/fuzz.sqlite target 4: a campaign that rejected every input.
+expect Outcome.target([("assurance", [[("target_id", "4"), ("fuzz_attempted", "900"), ("fuzz_accepted", "0")]])], [("target_id", "4"), ("kind", "fuzz"), ("status", "verified"), ("trust_level", "full")]).badge == "Examples only"
+
+## evidence/apps/tmo.sqlite target 1: a check that hung checked nothing.
+expect {
+	row = [("target_id", "1"), ("kind", "model_explore"), ("status", "error"), ("summary_line", "Target exceeded its deadline")]
+	Outcome.unchecked([], row) == ["Whatever this check had left to do when it stopped."] and Outcome.target([], row).sentence == "This check did not finish: it reached its time limit."
 }
 
 ## Every status a host records, for a check whose evidence is not complete.
@@ -669,7 +743,7 @@ expect ["caveat", "degraded", "", "brand_new"].all(|trust| ["solve", "model_expl
 }))
 
 ## The host marks these verified with full trust. The extent still limits them.
-expect [("model_explore", "Bounded"), ("model_explore", "Conditional"), ("model_explore", ""), ("model_explore", "Inconclusive"), ("solve", "ListCut"), ("solve", "ProvedUnchecked"), ("solve", ""), ("fuzz", "ExamplesOnly"), ("new_kind", "Exhausted")].all(|(kind, extent)| {
+expect [("model_explore", "Bounded"), ("model_explore", "Conditional"), ("model_explore", ""), ("model_explore", "Inconclusive"), ("solve", "ListCut"), ("solve", "ProvedUnchecked"), ("solve", ""), ("fuzz", "ExamplesOnly"), ("fuzz", "NoneKept"), ("new_kind", "Exhausted")].all(|(kind, extent)| {
 	r = Outcome.of({ kind, status: "verified", trust: "full", extent, reason: "" })
 	r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove")
 })
@@ -729,3 +803,12 @@ expect Outcome.trace_rule([("rule_kind", "count"), ("arg_a", "open"), ("expected
 
 ## A temporary path is never a reason.
 expect Outcome.plain_line("Report: roc-star-suite-1357d1/5/report.json").is_empty()
+
+## A benchmark over its limit says what grew. Its own last line is only progress.
+expect {
+	row = [("target_id", "1"), ("kind", "bench_workload"), ("status", "finding"), ("trust_level", "full"), ("summary_line", "bench: measuring hungry (6 cases)")]
+	growth = [("metric", "ns"), ("class", "quadratic"), ("max_growth_declared", "Constant"), ("max_growth_judged", "1"), ("max_growth_over", "1")]
+	reading = Outcome.target([("growth", [growth])], row)
+	recorded = Outcome.target([("growth", [growth])], row.append(("failure_reason", "Wall time grows as n^2, above Constant")))
+	reading.sentence == "Wall time grows faster than its declared limit of Constant. Measured growth: quadratic." and !Outcome.target([], row).sentence.contains("measuring") and recorded.sentence == "Wall time grows as n^2, above Constant."
+}

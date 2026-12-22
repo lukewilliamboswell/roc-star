@@ -2,6 +2,7 @@ import Decode
 import Chart
 import ChartFrame
 import Fmt
+import Outcome
 
 DrawFuzz := [].{
 
@@ -22,7 +23,7 @@ DrawFuzz := [].{
 			},
 		)
 		if observed.is_empty() {
-			return ChartFrame.none("No coverage samples.")
+			return ChartFrame.none("No coverage was recorded.")
 		}
 		end = Decode.number(ticks.last() ?? [], "elapsed_ms") ?? 0
 		high = observed.fold(0.F64, |most, (_, edges)| most.max(edges))
@@ -47,9 +48,9 @@ DrawFuzz := [].{
 		)
 		{
 			..ChartFrame.blank,
-			about: "Coverage rose to ${Fmt.compact(high)} edges in ${DrawFuzz.seconds(end)}. ${Fmt.plural(reached.len(), "goal was", "goals were")} reached.",
+			about: "The inputs reached ${Fmt.compact(high)} branches in ${DrawFuzz.seconds(end)}. ${Fmt.plural(reached.len(), "goal was", "goals were")} reached.",
 			x: { ..ChartFrame.axis("Time", "ns", [0, DrawFuzz.ms(end.max(1))].concat(reached.map(|g| DrawFuzz.ms(g.at)))), pad: False },
-			y: ChartFrame.counts("Coverage edges", [high]),
+			y: ChartFrame.counts("Branches", [high]),
 			marks: [Area(path.concat([(last_x, 0), (first_x, 0)]), "var(--c0)", 0.12), Poly(path, ChartFrame.line("var(--c0)", 2))].concat(
 				if path.len() == 1 {
 					path.map(|(x, y)| Sign(x, y, Dot, "var(--c0)"))
@@ -75,7 +76,7 @@ DrawFuzz := [].{
 			keys: if reached.is_empty() {
 				[]
 			} else {
-				[{ label: "Coverage", symbol: Line, color: "var(--c0)" }, { label: "Goal first reached", symbol: Diamond, color: "var(--ok)" }]
+				[{ label: "Branches reached", symbol: Line, color: "var(--c0)" }, { label: "Goal first reached", symbol: Diamond, color: "var(--ok)" }]
 			},
 		}
 	}
@@ -86,7 +87,7 @@ DrawFuzz := [].{
 	rejections : List(Decode.Row) -> Chart.Layout
 	rejections = |ticks| {
 		if ticks.is_empty() {
-			return ChartFrame.none("No throughput samples.")
+			return ChartFrame.none("No progress was recorded.")
 		}
 		last = Decode.uint(ticks.last() ?? [], "elapsed_ms").max(1)
 		segments = ticks.map_with_index(
@@ -134,7 +135,7 @@ DrawFuzz := [].{
 					marks: stack.out,
 					hit: {
 						id: "",
-						label: "${DrawFuzz.seconds(start)} to ${DrawFuzz.seconds(elapsed)} · ${Fmt.plural(attempts, "attempt", "attempts")} · ${fraction(acc)}% accepted · ${fraction(prop)}% property rejects · ${fraction(dec)}% decode rejects",
+						label: "${DrawFuzz.seconds(start)} to ${DrawFuzz.seconds(elapsed)} · ${Fmt.plural(attempts, "input", "inputs")} · ${fraction(acc)}% kept · ${fraction(prop)}% rejected by the check · ${fraction(dec)}% did not decode",
 						x: (x0 + x1) / 2,
 						y: 50,
 						reach: Within({ x0, x1, y0: 0, y1: 100 }),
@@ -145,12 +146,23 @@ DrawFuzz := [].{
 		final = ticks.last() ?? []
 		{
 			..ChartFrame.blank,
-			about: "${Fmt.grouped(Decode.uint(final, "accepted"))} of ${Fmt.plural(Decode.uint(final, "attempted"), "attempted input", "attempted inputs")} were accepted.",
+			about: "${Fmt.grouped(Decode.uint(final, "accepted"))} of ${Fmt.plural(Decode.uint(final, "attempted"), "input", "inputs")} were kept.",
 			height: 120,
 			x: { ..ChartFrame.axis("Time", "ns", [0, DrawFuzz.ms(last.to_f64())]), pad: False },
 			y: { ..ChartFrame.axis("Share of inputs", "%", [0, 100]), pad: False },
 			marks: segments.fold([], |out, s| out.concat(s.marks)),
 			hits: segments.map(|s| s.hit),
+			keys: [
+				{ label: "Kept", symbol: Fill, color: "var(--ok)" },
+				{ label: "Rejected by the check", symbol: Fill, color: "var(--warnc)" },
+				{ label: "Did not decode", symbol: Fill, color: "var(--bad)" },
+			].concat(
+				if DrawFuzz.has_unclassified(ticks) {
+					[{ label: "Not recorded", symbol: Fill, color: "var(--muted)" }]
+				} else {
+					[]
+				},
+			),
 		}
 	}
 
@@ -162,83 +174,6 @@ DrawFuzz := [].{
 			attempts > classified
 		},
 	)
-
-	goals : List(Decode.Row), Str -> Chart.Layout
-	goals = |rows, selected_witness| {
-		if rows.is_empty() {
-			return ChartFrame.none("No goals were declared.")
-		}
-		sorted = rows.sort_with(
-			|a, b| {
-				ha = Decode.uint(a, "hit_inputs")
-				hb = Decode.uint(b, "hit_inputs")
-				if ha < hb {
-					Before
-				} else if ha > hb {
-					After
-				} else {
-					Same
-				}
-			},
-		)
-		items = sorted.map_with_index(
-			|r, i| {
-				hits = Decode.uint(r, "hit_inputs")
-				name = Decode.text(r, "name")
-				shown_name = match name.split_first("crash:") {
-					Ok({ before, after }) if before.is_empty() and !after.is_empty() => "${after} (crash)"
-					_ => name
-				}
-				src = Decode.text(r, "first_source")
-				# A log axis has no zero: goals never reached stand left of 1.
-				x = if hits == 0 {
-					0.5
-				} else {
-					hits.to_f64()
-				}
-				y = 0 - i.to_f64()
-				count = if hits == 0 {
-					"Never reached"
-				} else {
-					Fmt.plural(hits, "input", "inputs")
-				}
-				{
-					name: shown_name,
-					x,
-					marks: if hits == 0 {
-						[Sign(x, y, Cross, "var(--bad)"), Note(x, y, count, "var(--bad)")]
-					} else {
-						[Poly([(0.5, y), (x, y)], ChartFrame.line("var(--c0)", 2)), Sign(x, y, Dot, "var(--c0)"), Note(x, y, count, "var(--muted)")]
-					},
-					hit: {
-						id: Decode.text(r, "witness_id"),
-						label: "${shown_name} · ${count}${
-							if src.is_empty() {
-								""
-							} else {
-								" · first in ${src}"
-							}
-						}",
-						x,
-						y,
-						reach: Within({ x0: 0.5, x1: 1000000000000, y0: y + 0.5, y1: y - 0.5 }),
-					},
-				}
-			},
-		)
-		most = items.fold(1.F64, |m, item| m.max(item.x))
-		never = sorted.count_if(|r| Decode.uint(r, "hit_inputs") == 0)
-		{
-			..ChartFrame.blank,
-			about: "${Fmt.plural(rows.len(), "goal", "goals")}, rarest first. ${Fmt.grouped(never)} never reached.",
-			height: 30 * items.len(),
-			x: { ..ChartFrame.axis("Inputs that reached the goal", "", [0.4, most * 4]), log: True, whole: True, pad: False },
-			y: ChartFrame.down("", items.map(|item| item.name)),
-			marks: items.fold([], |out, item| out.concat(item.marks)),
-			hits: items.map(|item| item.hit),
-			selected: selected_witness,
-		}
-	}
 
 	region_depth : List(Decode.Row), Decode.Row -> U64
 	region_depth = |all, row| {
@@ -252,97 +187,68 @@ DrawFuzz := [].{
 		$depth
 	}
 
-	scope_label : Str -> Str
-	scope_label = |kind| match kind {
-		"p50" => "median input"
-		"p95" => "95th percentile input"
-		"max" => "largest input"
-		"" => ""
-		other => other.replace_each("_", " ")
-	}
+	## The longest bar of a set, so that bars can be compared with each other.
+	region_scale : List(Decode.Row) -> F64
+	region_scale = |rows| rows.fold(1.F64, |most, r| most.max(Decode.number(r, "peak_live_bytes") ?? 0).max(Decode.number(r, "baseline_peak_live_bytes") ?? 0))
 
-	## One region against its own baseline. Every bar is drawn as a share of
-	## its baseline, which is the tick at the same place in each row, so a bar
-	## past the tick has grown. Without a baseline there is nothing to compare
-	## and no bar is drawn.
-	region_bullet : Decode.Row, U64 -> Str
-	region_bullet = |r, depth| {
-		scope = DrawFuzz.scope_label(Decode.text(r, "scope_kind"))
+	## One region's memory on a track that `scale` bytes fill, with a line at
+	## its baseline.
+	region_bullet : Decode.Row, U64, F64 -> Str
+	region_bullet = |r, depth, scale| {
 		name = "${
 			if depth == 0 {
 				""
 			} else {
 				"↳ "
 			}
-		}${Decode.text(r, "name")}"
+		}${Outcome.region(Decode.text(r, "name"))}"
 		value = Decode.number(r, "peak_live_bytes")
 		baseline = Decode.number(r, "baseline_peak_live_bytes")
+		percent = |n| Fmt.fixed((n / scale.max(1) * 100).min(100), 1)
+		track = |now, over, mark| "<span class=\"chart-bullet-track\" aria-hidden=\"true\"><i class=\"${
+			if over {
+				"over"
+			} else {
+				""
+			}
+		}\" style=\"width:${percent(now)}%\"></i>${mark}</span>"
 		(note, bar) = match (value, baseline) {
-			(Ok(now), Ok(base)) => {
-				# The baseline tick stands at 60% of the track.
-				width = if base > 0 {
-					(now / base * 60).min(100)
-				} else if now > 0 {
-					100
-				} else {
-					0
-				}
-				over = now > base
-				text = if now == base {
+			(Ok(now), Ok(base)) => (
+				if now == base {
 					"${Fmt.unit(now, "bytes")}, the same as the baseline"
 				} else {
 					"${Fmt.unit(now, "bytes")}, ${
-						if over {
+						if now > base {
 							"above"
 						} else {
 							"below"
 						}
-					} the ${Fmt.unit(base, "bytes")} baseline${
-						if base > 0 {
-							" (${Fmt.fixed(now / base, 2)}×)"
-						} else {
-							""
-						}
-					}"
-				}
-				(
-					text,
-					"<span class=\"chart-bullet-track\" aria-hidden=\"true\"><i class=\"${
-						if over {
-							"over"
-						} else {
-							""
-						}
-					}\" style=\"width:${Fmt.fixed(width, 1)}%\"></i><b></b></span>",
-				)
-			}
-			(Ok(now), Err(_)) => ("${Fmt.unit(now, "bytes")}, no baseline recorded", "")
-			_ => ("Peak live memory not recorded", "")
+					} the ${Fmt.unit(base, "bytes")} baseline"
+				},
+				track(now, now > base, "<b style=\"left:${percent(base)}%\"></b>"),
+			)
+			(Ok(now), Err(_)) => ("${Fmt.unit(now, "bytes")}, no baseline", track(now, False, ""))
+			_ => ("Memory not recorded", "")
 		}
-		"<div class=\"chart-bullet\" style=\"padding-left:${(depth * 18).to_str()}px\"><span class=\"chart-bullet-name\">${Fmt.xml(name)}${
-			if scope.is_empty() {
-				""
-			} else {
-				" <small>${Fmt.xml(scope)}</small>"
-			}
-		}</span><span class=\"chart-bullet-note\">${Fmt.xml(note)}</span>${bar}</div>"
+		"<div class=\"chart-bullet\"><span class=\"chart-bullet-name\" style=\"padding-left:${(depth * 18).to_str()}px\">${Fmt.xml(name)}</span><span class=\"chart-bullet-note\">${Fmt.xml(note)}</span>${bar}</div>"
 	}
 
-	region : Decode.Row -> Str
-	region = |r| DrawFuzz.region_bullet(r, 0)
+	## Events the diagram has room for.
+	lane_limit : U64
+	lane_limit = 60
 
 	trace_swimlane : List(Decode.Row) -> Chart.Layout
 	trace_swimlane = |events| {
-		shown = events.take_first(60)
+		shown = events.take_first(DrawFuzz.lane_limit)
 		if shown.is_empty() {
 			return ChartFrame.none("No trace events were recorded.")
 		}
 		lane_of = |r| {
 			name = Decode.text(r, "region_name")
 			if name.is_empty() {
-				"Global"
+				"No region"
 			} else {
-				name
+				Outcome.region(name)
 			}
 		}
 		lanes = shown.fold(
@@ -353,14 +259,10 @@ DrawFuzz := [].{
 				acc.append(lane_of(r))
 			},
 		)
-		key_of = |kind| if kind.contains("fail") or kind.contains("error") {
-			{ label: "Failure", symbol: Cross, color: "var(--bad)" }
-		} else if kind.contains("enter") or kind.contains("start") {
-			{ label: "Region entered", symbol: Triangle, color: "var(--ok)" }
-		} else if kind.contains("exit") or kind.contains("end") {
-			{ label: "Region left", symbol: Square, color: "var(--c1)" }
-		} else {
-			{ label: "Event", symbol: Dot, color: "var(--c0)" }
+		key_of = |kind| match kind {
+			"begin" => { label: "Region begins", symbol: Triangle, color: "var(--ok)" }
+			"end" => { label: "Region ends", symbol: Square, color: "var(--c1)" }
+			_ => { label: "Mark", symbol: Dot, color: "var(--c0)" }
 		}
 		dots = shown.map_with_index(
 			|r, i| {
@@ -368,7 +270,7 @@ DrawFuzz := [].{
 				x = (i + 1).to_f64()
 				y = 0 - (lanes.find_first_index(|lane| lane == lane_of(r)) ?? 0).to_f64()
 				key = key_of(kind)
-				{ key, mark: Sign(x, y, key.symbol, key.color), hit: { id: "", label: "Step ${Decode.text(r, "seq")} · ${lane_of(r)} · ${kind}: ${Decode.text(r, "name")}", x, y, reach: Near } }
+				{ key, mark: Sign(x, y, key.symbol, key.color), hit: { id: "", label: "Step ${Decode.text(r, "seq")} · ${lane_of(r)} · ${key.label}: ${Outcome.region(Decode.text(r, "name"))}", x, y, reach: Near } }
 			},
 		)
 		{
@@ -398,23 +300,20 @@ DrawFuzz := [].{
 }
 
 regions = [
-	[("name", "decode"), ("scope_kind", "p50"), ("peak_live_bytes", "50"), ("baseline_peak_live_bytes", "100")],
-	[("name", "decode"), ("scope_kind", "max"), ("peak_live_bytes", "150"), ("baseline_peak_live_bytes", "100")],
+	[("name", "decode"), ("peak_live_bytes", "50"), ("baseline_peak_live_bytes", "100")],
+	[("name", "decode"), ("peak_live_bytes", "150"), ("baseline_peak_live_bytes", "100")],
 ]
 
-## Bars of different ratios have different lengths, and the scope of each row
-## is named. They were all drawn full width.
+## Every bar uses one scale, so bars can be compared. They were all full width.
 expect {
-	svgs = regions.map(DrawFuzz.region)
-	svgs.map(|s| s.contains("width:30.0%")) == [True, False] and svgs.map(|s| s.contains("width:90.0%")) == [False, True] and svgs.map(|s| s.contains("median input")) == [True, False]
+	bars = regions.map(|r| DrawFuzz.region_bullet(r, 0, DrawFuzz.region_scale(regions)))
+	bars.map(|s| s.contains("width:33.3%")) == [True, False] and bars.map(|s| s.contains("class=\"over\" style=\"width:100.0%")) == [False, True] and bars.all(|s| s.contains("left:66.7%"))
 }
 
-expect !DrawFuzz.region([("name", "decode"), ("peak_live_bytes", "50")]).contains("chart-bullet-track")
+expect DrawFuzz.region_bullet([("name", "decode"), ("peak_live_bytes", "50")], 0, 100).contains("no baseline")
 
 ## A goal's marker is on the curve and can be selected; samples only read out.
 expect {
 	frame = DrawFuzz.coverage([[("elapsed_ms", "10"), ("cov_edges", "17")], [("elapsed_ms", "20"), ("cov_edges", "18")]], [[("name", "full"), ("first_elapsed_ms", "15"), ("witness_id", "9")]])
 	frame.hits.map(|h| (h.id, h.y)) == [("9", 17), ("", 17), ("", 18)] and frame.y.whole
 }
-
-expect DrawFuzz.goals([[("name", "a"), ("hit_inputs", "0"), ("witness_id", "")]], "").about.contains("1 never reached")

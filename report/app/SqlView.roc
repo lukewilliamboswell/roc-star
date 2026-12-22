@@ -13,9 +13,9 @@ SqlView := [].{
 	presets = [
 		{ label: "Suite overview", sql: SqlView.overview },
 		{ label: "Evidence summary", sql: "SELECT name, status, trust_level, evidence_summary\nFROM v_assurance_summary ORDER BY seq_order" },
-		{ label: "Failures to fix", sql: "SELECT target_name, status, repair_class, failure_mode, summary_line\nFROM v_repair_queue ORDER BY priority, seq_order" },
+		{ label: "Failures to fix", sql: "SELECT target_name, status, repair_class, failure_mode, summary_line\nFROM v_repair_queue\nWHERE status IN ('finding', 'error', 'inconclusive')\nORDER BY priority, seq_order" },
 		{ label: "Mutation scores", sql: "SELECT target_name, baseline_ok, total_mutants, killed_mutants, survived_mutants, mutation_score_pct\nFROM v_spec_mutation_score ORDER BY mutation_score_pct, target_id" },
-		{ label: "CPU speed & IPC health", sql: "SELECT target_id, case_id, label, x_value, run_idx, ns, instructions, cycles, ipc, effective_ghz\nFROM v_bench_run_health ORDER BY case_id, run_idx" },
+		{ label: "CPU speed by run", sql: "SELECT target_id, case_id, label, x_value, run_idx, ns, instructions, cycles, ipc, effective_ghz\nFROM v_bench_run_health ORDER BY case_id, run_idx" },
 		{ label: "Bench case summary", sql: "SELECT target_id, case_id, label, x_value, runs, metric, median, iqr, ci_low, ci_high\nFROM v_bench_case_summary ORDER BY case_id, metric" },
 		{ label: "Missed fuzz goals", sql: "SELECT target_name, goal_name, hit_inputs\nFROM v_fuzz_goal_gaps WHERE required = 1 AND reached = 0\nORDER BY target_name, goal_name" },
 		{ label: "Proof solver usage", sql: "SELECT target_name, claim_name, verdict, clauses, conflicts, conflict_budget, budget_pct\nFROM v_solve_pressure ORDER BY budget_pct DESC, claim_id" },
@@ -155,7 +155,7 @@ SqlView := [].{
 												),
 												[Engine.class("muted"), Engine.attr("role", "status")],
 											),
-											Engine.when(rows.map(|d| d.truncated), || Html.p("Results truncated. Select fewer columns or narrow the rows with WHERE.", "banner warn"), || Engine.text("")),
+											Engine.when(rows.map(|d| d.truncated), || Html.p("Only part of the result is shown. Select fewer columns or narrow the rows with WHERE.", "banner warn"), || Engine.text("")),
 											ReportTable.dynamic(rows.map(|d| d.columns), rows.map(|d| d.rows), "No rows matched this query.", SqlView.cell),
 										],
 									)

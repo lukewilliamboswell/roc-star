@@ -5,11 +5,11 @@ import Fmt
 
 DrawModel := [].{
 
-	## New states, revisits and self-loops at each search depth, stacked.
+	## The steps checked at each distance from the start, by where they led.
 	frontier : List(Decode.Row), Decode.Row -> Chart.Layout
 	frontier = |depth, run| {
 		if depth.is_empty() {
-			return ChartFrame.none("No frontier counts recorded.")
+			return ChartFrame.none("No state counts were recorded.")
 		}
 		series = [("new_states", "var(--c0)"), ("revisited_transitions", "var(--muted)"), ("self_loops", "var(--warnc)")]
 		columns = depth.map(
@@ -33,9 +33,9 @@ DrawModel := [].{
 					marks: stack.out,
 					hit: {
 						id: "",
-						label: "Depth ${Decode.text(row, "depth")} · ${Fmt.plural(Decode.uint(row, "new_states"), "new state", "new states")} · ${Fmt.grouped(Decode.uint(row, "revisited_transitions"))} revisited · ${Fmt.plural(Decode.uint(row, "self_loops"), "self-loop", "self-loops")}${
+						label: "${Decode.text(row, "depth")} from the start · ${Fmt.plural(Decode.uint(row, "new_states"), "new state", "new states")} · ${Fmt.grouped(Decode.uint(row, "revisited_transitions"))} led to a state seen before · ${Fmt.grouped(Decode.uint(row, "self_loops"))} changed nothing${
 							if deadlocks > 0 {
-								" · ${Fmt.plural(deadlocks, "deadlock", "deadlocks")}"
+								" · ${Fmt.plural(deadlocks, "state", "states")} with no further events"
 							} else {
 								""
 							}
@@ -49,21 +49,21 @@ DrawModel := [].{
 		)
 		end = columns.fold(0.F64, |most, c| most.max(c.at))
 		horizon = match Decode.text(run, "extent") {
-			"Exhausted" => [RuleX(end + 0.55, "All states reached", "var(--ok)")]
-			"Bounded" => [RuleX(end + 0.55, "Depth limit", "var(--warnc)")]
+			"Exhausted" => [RuleX(end + 0.55, "No new states after this", "var(--ok)")]
+			"Bounded" => [RuleX(end + 0.55, "Search stopped here", "var(--warnc)")]
 			_ => []
 		}
 		{
 			..ChartFrame.blank,
-			about: "${Fmt.plural(depth.fold(0.U64, |n, r| n + Decode.uint(r, "new_states")), "state", "states")} found over ${Fmt.plural(depth.len(), "depth", "depths")}.",
-			x: { ..ChartFrame.axis("Search depth", "", [columns.fold(end, |least, c| least.min(c.at)) - 0.6, end + 0.6]), whole: True, pad: False },
-			y: ChartFrame.counts("States and transitions", columns.map(|c| c.top)),
+			about: "${Fmt.plural(depth.fold(0.U64, |n, r| n + Decode.uint(r, "new_states")), "state", "states")} found, by the number of steps from the start.",
+			x: { ..ChartFrame.axis("Steps from the start", "", [columns.fold(end, |least, c| least.min(c.at)) - 0.6, end + 0.6]), whole: True, pad: False },
+			y: ChartFrame.counts("Steps checked", columns.map(|c| c.top)),
 			marks: horizon.concat(columns.fold([], |out, c| out.concat(c.marks))),
 			hits: columns.map(|c| c.hit),
 			keys: [
 				{ label: "New states", symbol: Fill, color: "var(--c0)" },
-				{ label: "Revisited", symbol: Fill, color: "var(--muted)" },
-				{ label: "Self-loops", symbol: Fill, color: "var(--warnc)" },
+				{ label: "Seen before", symbol: Fill, color: "var(--muted)" },
+				{ label: "No change", symbol: Fill, color: "var(--warnc)" },
 			],
 		}
 	}

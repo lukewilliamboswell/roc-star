@@ -7,7 +7,7 @@ import Chart
 import Decode
 import DrawFlame
 import Fmt
-import MeasurePage
+import CheckPage
 import ReportTable
 import SliceUi
 import SourcePane
@@ -39,9 +39,9 @@ BenchSuiteView := [].{
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	selected_case = |cases, active| cases.map2(active.signal(), |rs, id| rs.find_first(|r| Decode.text(r, "case_id") == id) ?? BenchSuiteView.default_case(rs))
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Elem(ctx) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Elem(ctx) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, base, token, active, compare, focus, probe| {
+	view = |data, base, token, active, compare, focus, tab, probe| {
 		cases = data.map(|d| Decode.rows(d, "cases"))
 		selected = BenchSuiteView.selected_case(cases, active)
 		case_metrics = SliceUi.selected_rows(data, selected, "metrics", "case_id")
@@ -151,8 +151,10 @@ BenchSuiteView := [].{
 				}),
 			])
 		})
-		MeasurePage.body({
+		CheckPage.body({
 			data,
+			token,
+			tab,
 			row: data.map(|d| Decode.first(d, "target")),
 			evidence_title: is_scenario.map(|fixed| if fixed { "What the scenario cost" } else { "How the cost grows" }),
 			evidence: [analysis],
