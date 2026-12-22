@@ -214,7 +214,14 @@ CheckPage := [].{
 			|out, (piece, code)| if piece.is_empty() {
 				out
 			} else if code {
-				out.append({ text: piece, look: "suite-code" })
+				out.append({
+					text: piece,
+					look: if piece.starts_with("--") {
+						"suite-code suite-flag"
+					} else {
+						"suite-code"
+					},
+				})
 			} else {
 				out.concat(CheckPage.flags(piece))
 			},
@@ -256,6 +263,7 @@ CheckPage := [].{
 	)
 
 	expect CheckPage.parts("Rule `a b` is broken.") == [{ text: "Rule ", look: "" }, { text: "a b", look: "suite-code" }, { text: " is broken.", look: "" }]
+	expect CheckPage.parts("`--fuzz`") == [{ text: "--fuzz", look: "suite-code suite-flag" }]
 	expect CheckPage.parts("an odd ` mark") == [{ text: "an odd ` mark", look: "" }]
 	expect CheckPage.parts("a --fuzz build") == [{ text: "a", look: "" }, { text: " ", look: "" }, { text: "--fuzz", look: "suite-flag" }, { text: " build", look: "" }]
 

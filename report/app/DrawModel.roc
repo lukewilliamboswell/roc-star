@@ -63,7 +63,7 @@ DrawModel := [].{
 				}
 			}. A state counts once, at its shortest distance.",
 			x: { ..ChartFrame.axis("Steps from the start", "", [columns.fold(end, |least, c| least.min(c.at)) - 0.6, end + 0.6]), whole: True, pad: False },
-			y: ChartFrame.counts("New states", columns.map(|c| c.top)),
+			y: ChartFrame.counts("New states", columns.map(|c| c.top * 1.15)),
 			marks: horizon.concat(columns.keep_if(|c| c.top > 0).map(|c| Column({ x: c.at, from: 0, to: c.top, step: 1, color: if (c.at == 0) "var(--muted)" else "var(--c0)" }))),
 			hits: columns.map(|c| c.hit),
 			keys: [

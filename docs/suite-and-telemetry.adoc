@@ -272,12 +272,12 @@ the terminal, start it with `nohup`.
 
 Open the browser report with `TARGET serve results.sqlite`:
 
-* The overview says how many checks need attention, then lists each check with
-  its result and the reason for it. *What was not checked* lists in one place
-  what the run left out, such as states beyond a search limit or a premise
-  nobody checked, and links the checks that share a limit. *About this run* has
-  the time, the command, the version of roc-star and the time each check took.
-* In *Checks*, search for a check or module, and filter by kind and result. The
+* The overview counts the results, then lists the checks that need attention
+  first, each with the reason. *Limits across all checks* names what the run
+  left out and links the checks that share a limit. *Run details* has the time, the command, the
+  version of roc-star and the slowest checks.
+* In *Checks*, search for a check or module, and filter by kind and result. Each
+  result in the filter has the word and the count that the list uses. The
   headline still describes the entire run. *Reset filters* shows every check
   again. *By module* shows which kinds of check each module has.
 * While a suite runs, the checks stay in the order of the run and new results
@@ -292,15 +292,16 @@ Open the browser report with `TARGET serve results.sqlite`:
 * For a state machine, *Transitions* draws the states and the events
   between them for up to 60 states and 180 transitions. The table lists every
   transition at any size.
-* *What to do next* has the commands for this recording. Choose *PowerShell* or
+* *What to do next* has the most useful command for this recording; *Other
+  commands* has the rest. Choose *PowerShell* or
   *Bash* when both are offered; the browser remembers the choice. It also links
   the checks of the same thing. For a broken rule or a refuted claim it can also
-  offer a Roc `expect`. Replace `your_machine` or `your_claim` with the name in
+  offer a test template. Replace `your_machine` or `your_claim` with the name in
   your code, and the test fails until the fault is fixed.
 * The address keeps the open tab, so you can bookmark or reload it. It also
   holds the access key of this server, so do not share it.
-* Use *Query with SQL* to inspect the saved rows. Select *Failures to fix* or
-  *Missed fuzz goals* to run a preset immediately. To run an edited `SELECT`,
+* Use *Query with SQL* to inspect the saved rows. Select *Checks needing
+  attention* or *Goals not reached* to run a preset immediately. To run an edited `SELECT`,
   choose *Run query*, press Command+Enter on macOS, or press Ctrl+Enter on
   Linux or Windows. *Restore last query* recovers the SQL that produced the
   current table.
@@ -318,17 +319,33 @@ The words describe how much was shown:
 |The check did everything it set out to do and found no failure. A fuzz check
 still tries only some of the possible inputs.
 
-|Checked in part, Checked with limits, Examples only
-|No failure was found, but part of the work was not done. Read *What was not
-checked*.
+|Failed
+|The check found a failure. The page starts with the evidence.
 
-|No answer, Did not finish
-|The check gave no result. It is not a pass.
+|Inconclusive
+|The check ended without an answer, for example at a search limit with a goal not
+reached. It is not a pass.
+
+|Stopped early
+|The check did not finish. It is not a pass.
+
+|Evidence incomplete
+|No failure was recorded, but part of the evidence is missing.
+
+|Checked in part, Checked with limits, Measured with limits, Examples only
+|No failure was found, but part of the work was not done or a limit applies. Read
+*What was not checked*. The filter calls all of these *With limits*.
+
+|No recording to replay
+|A trace target has no recording among its examples, so nothing was replayed.
+
+|NIL targets to check
+|The check had nothing to check. It is not a pass.
 
 |Not run
 |The run was over before this check had a result. It is not a pass.
 
-|No result yet
+|Running, Pending
 |The suite still runs, and this check is running or waiting.
 
 |No result
