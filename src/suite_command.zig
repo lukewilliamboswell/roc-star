@@ -113,7 +113,7 @@ const Options = struct {
     }
 };
 
-const Status = enum {
+pub const Status = enum {
     verified,
     passed_bounded,
     improved,
@@ -123,7 +123,7 @@ const Status = enum {
     /// Its worker had no recorded input to check. Nothing is known about it.
     nothing_to_check,
 
-    fn exitCode(status: Status) u8 {
+    pub fn exitCode(status: Status) u8 {
         return switch (status) {
             .verified, .passed_bounded, .improved => 0,
             .inconclusive, .finding => 1,
@@ -570,7 +570,7 @@ fn verdictExit(verdict: u8) ?u8 {
 
 /// What ended a member from outside, before it was judged. Such an end says
 /// nothing about the user's program. `targets.stopped_by` keeps it.
-const StopCause = enum { interrupted, deadline, signal, host };
+pub const StopCause = enum { interrupted, deadline, signal, host };
 
 const Result = struct {
     status: Status,
@@ -1310,7 +1310,7 @@ const MutantRow = struct {
     error_message: ?[]const u8 = null,
 };
 
-const MutationOutcome = enum { Killed, KilledByCrash, Survived, BoundedMiss, TimedOut, InvalidReduction, Inconclusive, NotTried, Error };
+pub const MutationOutcome = enum { Killed, KilledByCrash, Survived, BoundedMiss, TimedOut, InvalidReduction, Inconclusive, NotTried, Error };
 
 // A breadcrumb shows how far a worker got. Only a Roc failure diagnostic
 // and the matching exit status establish that the worker crashed in Roc.
@@ -3607,6 +3607,8 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             "bench_case_failed"
         else if (over)
             "max_growth_exceeded"
+        else if (caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
+            "max_growth_cannot_be_checked"
         else if (t.machine_busy)
             "machine_busy"
         else if (t.sentinel_drift != null and @abs(t.sentinel_drift.?) > 0.05)
@@ -3621,6 +3623,8 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             "spec_or_invariant_defect"
         else if (std.mem.eql(u8, t.status, "finding"))
             "code_defect"
+        else if (caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
+            "spec_or_invariant_defect"
         else
             "resource_or_horizon_ceiling";
         return;

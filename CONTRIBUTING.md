@@ -6,9 +6,11 @@ the toolchain, native inputs, ABI glue, validation, documentation, packaging,
 release candidates, stable releases, and design constraints.
 
 Use issues for ordinary bugs and design discussion, and pull requests for
-changes. Explain the affected behavior, the change, and its validation. Add an
-automated test for bug fixes and significant new behavior, and update public
-examples or interface documentation when behavior changes. Follow
+changes. A change that adds or alters something a user relies on needs a check
+of that promise in `tests/behaviours.json`, and a bug fix needs a test that
+fails without it: see
+[Test what a command promises](docs/development.adoc#behaviour-tests). Update
+public examples or interface documentation when behavior changes. Follow
 [SECURITY.md](SECURITY.md) for suspected vulnerabilities.
 
 Install Nix and the Blueprint version named in [Blueprint.roc](Blueprint.roc).

@@ -99,6 +99,14 @@ roc-star then prints.
   the limit. A workload near its limit may now be reported as not judged:
   measure larger sizes or for longer. The report then says which growth is ruled
   out all the same, for example `n^1.3` or more.
+* A workload with `max_growth` needs at least four different sizes above 1, the
+  largest at least four times the smallest. With fewer, or with no cases, `bench` exits with `1`
+  and a suite is `inconclusive`, because the limit can never be checked. The
+  message suggests sizes. Declare five, since a limit on time takes five to
+  fail.
+* `bench --memory-limit` now counts the bytes that Roc holds, at each allocation,
+  and no longer samples the memory of the process. A case with a short peak over
+  the limit fails now.
 * Recordings from 0.11.0 open in this release. Details they do not hold are
   shown as not recorded.
 
