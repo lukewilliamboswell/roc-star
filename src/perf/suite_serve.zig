@@ -630,9 +630,17 @@ const State = struct {
     probe_id: i64 = 0,
     probe_target: i64 = 0,
     scratch: ?[]const u8 = null,
+    /// Whether the recording can hold a new measurement, once that was asked.
+    takes_measurements: ?bool = null,
+
+    fn takesMeasurements(self: *State, database: db.Database) !bool {
+        if (self.takes_measurements == null) self.takes_measurements = try database.takesMeasurements();
+        return self.takes_measurements.?;
+    }
 
     fn start(self: *State, arena: std.mem.Allocator, database: db.Database, api: []const u8, body: []const u8) !serve.Response {
         const executable = self.executable orelse return error.ArchiveOnly;
+        if (!try self.takesMeasurements(database)) return error.OlderRecording;
         if (self.probe_id != 0 or !try runFinished(database)) return error.Busy;
         const req = std.json.parseFromSliceLeaky(ProbeRequest, arena, body, .{}) catch return error.BadProbe;
         const is_profile = eql(u8, api, "profile");
@@ -693,7 +701,7 @@ const State = struct {
     }
 
     fn list(self: *State, arena: std.mem.Allocator, database: db.Database, req: serve.Request) !serve.Response {
-        const enabled = self.executable != null;
+        const enabled = self.executable != null and try self.takesMeasurements(database);
         const ready = try runFinished(database);
         const target_id = parseId(serve.queryParam(arena, req.query, "target") orelse "") orelse return error.BadId;
         var out: std.Io.Writer.Allocating = .init(arena);
@@ -709,6 +717,7 @@ const State = struct {
     fn probeError(arena: std.mem.Allocator, err: anyerror) serve.Response {
         return switch (err) {
             error.ArchiveOnly => serve.errorJson(arena, 409, "Run the suite with --serve to take new measurements."),
+            error.OlderRecording => serve.errorJson(arena, 409, "An older version made this recording, and it cannot hold a new measurement. Run the suite again."),
             error.Busy => serve.errorJson(arena, 409, "Wait for the current suite or probe to finish."),
             error.BadProbe, error.BadId => serve.errorJson(arena, 400, "Supply a target ID and valid probe inputs."),
             error.NotFound => serve.errorJson(arena, 404, "No matching target, witness or probe."),
@@ -1115,6 +1124,25 @@ test "one server measures again after a measurement" {
         try std.testing.expect(try stmt.step() == .row);
         try std.testing.expectEqual(@as(i64, 0), stmt.column(0).integer);
     }
+}
+
+test "a recording of an older version is not measured again" {
+    var suite: TestSuite = try .init();
+    defer suite.deinit();
+    const arena = suite.arena.allocator();
+    {
+        const writer = try db.Database.openProbeWriter(suite.path);
+        defer writer.close();
+        try writer.exec("ALTER TABLE bench_cases DROP COLUMN cpu_ns");
+    }
+    var state: State = .{ .path = suite.path, .executable = "never started", .source = .{ .database_path = suite.path } };
+    const list: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "target=1", .keep_alive = true };
+    try std.testing.expect(std.mem.indexOf(u8, State.handle(&state, arena, "probes", list).body, "\"enabled\":0") != null);
+    const post: serve.Request = .{ .method = "POST", .path = "", .target = "", .query = "", .keep_alive = true, .body = "{\"target_id\":1}" };
+    const refused = State.handle(&state, arena, "bench/runs", post);
+    try std.testing.expectEqual(@as(u16, 409), refused.status);
+    try std.testing.expect(std.mem.indexOf(u8, refused.body, "An older version made this recording") != null);
+    try std.testing.expectEqual(@as(i64, 0), state.probe_id);
 }
 
 test "a request waits for a measurement that holds the database" {

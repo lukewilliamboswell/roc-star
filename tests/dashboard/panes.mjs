@@ -152,7 +152,7 @@ export async function check_panes({ server, targets, page, look, until, settle, 
     const press = (name) => evaluate(`(() => { const b = [...document.querySelectorAll(".suite-pane button")].find((b) => b.textContent.trim() === ${JSON.stringify(name)}); if (!b || b.disabled) return false; b.click(); return true; })()`);
     const search = (text) => evaluate(`(() => { const i = document.querySelector(".chart-search"); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
     const zoom = async () => {
-      const at = await evaluate(`(() => { const all = [...document.querySelectorAll("${graph} rect")].map((e) => e.getBoundingClientRect()); const w = Math.max(...all.map((r) => r.width)); const r = all.find((r) => r.width < w * 0.9 && r.width > 12 && r.top > 0 && r.bottom < innerHeight); return r && { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      const at = await evaluate(`(() => { const all = [...document.querySelectorAll("${graph} rect")].map((e) => e.getBoundingClientRect()); const w = Math.max(...all.map((r) => r.width)); const r = all.find((r) => r.width < w * 0.9 && r.width > 12 && r.top > 0 && r.bottom < innerHeight && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("${graph}")); return r && { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
       if (!at) return false;
       for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
       return true;
@@ -175,6 +175,24 @@ export async function check_panes({ server, targets, page, look, until, settle, 
       const tops = await evaluate("[Math.min(...__tops), Math.max(...__tops)]");
       if (tops[1] - tops[0] > 1) fail(here, "stays in place", `the top of the graph moved between ${tops[0]} and ${tops[1]} px`);
     }
+  }
+
+  // How strong a tint is depends on what was measured. At its strongest, 40%,
+  // the text on it must be readable in both themes.
+  for (const view of views) {
+    step(`the tints of a stack graph (${view.name})`);
+    await look(view);
+    const weak = await evaluate(`(() => {
+      const box = document.createElement("i");
+      document.querySelector(".flame-room").append(box);
+      const read = (colour) => { box.style.color = colour; const [r, g, b] = getComputedStyle(box).color.match(/[\\d.]+/g).map(Number); return getComputedStyle(box).color.startsWith("color(") ? [r, g, b] : [r / 255, g / 255, b / 255]; };
+      const light = (colour) => { const [r, g, b] = read(colour).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+      const ink = light("var(--ink)");
+      const found = ["--c0", "--c1", "--c2", "--warnc", "--bad", "--muted"].filter((hue) => { const under = light("color-mix(in srgb, var(" + hue + ") 40%, var(--surface, var(--panel)))"); return (Math.max(ink, under) + 0.05) / (Math.min(ink, under) + 0.05) < 4.5; });
+      box.remove();
+      return found.join();
+    })()`);
+    holds("colours too strong for text", weak, "");
   }
 
   step("What to do next on a phone");
