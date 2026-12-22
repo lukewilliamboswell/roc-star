@@ -64,7 +64,7 @@ Outcome := [].{
 					Outcome.stop("This check did not finish: ${r.reason}")
 				},
 			}
-			"nothing_to_check" => say("Nothing to check", Caution, "This target had nothing to check, so nothing is known about it")
+			"nothing_to_check" => say("NIL targets to check", Caution, "This target had nothing to check, so nothing is known about it")
 			"inconclusive" => say("No answer", Caution, "This check ended without an answer")
 			"passed_bounded" => say("Checked in part", Caution, "No failure was found in the part that was checked. The rest was not checked")
 			"verified" | "improved" => match r.trust {
@@ -135,7 +135,8 @@ Outcome := [].{
 	group : { status : Str, reading : Outcome.Reading } -> Outcome.Group
 	group = |r| match r.status {
 		"pending" | "running" | "waiting" | "going" => Unfinished
-		"not_run" => NotRun
+		# A check that had nothing to check did not check anything.
+		"not_run" | "nothing_to_check" => NotRun
 		"finding" | "error" | "inconclusive" => Attention
 		_ => if r.reading.badge == "Evidence incomplete" {
 			Attention
@@ -1040,6 +1041,7 @@ Outcome := [].{
 	own_limits = |data, row| {
 		match Outcome.status_of(data, row) {
 			"not_run" => return [Outcome.sentence_limit(Incomplete, "The whole check. The run ended before it did.")]
+			"nothing_to_check" => return [Outcome.sentence_limit(Incomplete, "The whole check. There was nothing recorded for it to check.")]
 			"waiting" | "going" => return [Outcome.sentence_limit(Incomplete, "Whatever has no result yet. The run is still going.")]
 			"pending" | "running" => return [Outcome.sentence_limit(Incomplete, "Whatever has no result yet. ${Outcome.open_run}")]
 			_ => {}
@@ -1250,6 +1252,16 @@ expect {
 	)
 		and read("error", "deadline").sentence == "This check did not finish: it reached its time limit."
 		and read("finding", "signal").badge == "Failed"
+}
+
+## A check that had nothing to check was not run, and did not end early.
+expect {
+	row = [("target_id", "1"), ("kind", "fuzz"), ("status", "nothing_to_check"), ("trust_level", "full")]
+	data = [("run_meta", [[("status", "verified")]]), ("targets", [row])]
+	reading = Outcome.target(data, row)
+	reading.badge == "NIL targets to check"
+		and Outcome.group({ status: Outcome.status_of(data, row), reading }) == NotRun
+		and Outcome.limits(data, row).len() == 1
 }
 
 ## Every status a host records, for a check whose evidence is not complete.

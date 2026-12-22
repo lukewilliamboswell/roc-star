@@ -122,6 +122,7 @@ FuzzView := [].{
 		"rejected" => { text: "Not used by the check", tone: Neutral }
 		"failed" => { text: "Failed", tone: Bad }
 		"trace_violation" => { text: "Broke a trace rule", tone: Bad }
+		"undecided" => { text: "Not decided", tone: Caution }
 		"stopped" => { text: "Stopped before it ended", tone: Neutral }
 		"error" => { text: "Could not run", tone: Neutral }
 		_ => { text: "Not recorded", tone: Neutral }
