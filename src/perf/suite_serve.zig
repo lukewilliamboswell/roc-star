@@ -8,6 +8,9 @@ const Query = struct {
     key: []const u8,
     statement: [:0]const u8,
     requires_table: ?[]const u8 = null,
+    /// A column that recordings from older releases lack. Without it, the
+    /// fallback statement runs.
+    requires_column: ?struct { table: []const u8, name: []const u8 } = null,
     fallback_statement: ?[:0]const u8 = null,
 };
 const eql = std.mem.eql;
@@ -52,7 +55,8 @@ const overview = [_]Query{
     glyph("bench_points", "SELECT b.target_id,b.case_id,b.case_index,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric WHERE b.probe_seq=0 AND b.in_fit=1", "case_index,case_id"),
     glyph("fuzz_points", "SELECT target_id,tick_idx,elapsed_ms,accepted,goals_reached FROM fuzz_progress_ticks", "tick_idx"),
     glyph("model_points", "SELECT target_id,depth,new_states FROM model_depth_frontier", "depth"),
-    glyph("profile_points", "SELECT target_id,input_id,byte_len,ns_median FROM profile_inputs", "byte_len,input_id"),
+    glyph("profile_points", "SELECT target_id,input_id,byte_len,ns_median FROM profile_inputs WHERE probe_seq=0", "byte_len,input_id"),
+    .{ .key = "profile_summary", .statement = "SELECT target_id,count(*) AS inputs,min(ns_median) AS ns_min,max(ns_median) AS ns_max FROM profile_inputs WHERE probe_seq=0 GROUP BY target_id ORDER BY target_id" },
     glyph("solve_points", "SELECT target_id,claim_id,conflicts,conflict_budget FROM solve_claims", "claim_id"),
 };
 
@@ -77,7 +81,7 @@ const related_links: Query = .{
     \\       CASE
     \\           WHEN peer.kind IN ('model_mutants','fuzz_mutants') THEN coalesce(
     \\               ms.mutation_score_pct,
-    \\               CASE WHEN coalesce(ms.total_mutants,0)>0 THEN ROUND(100.0*ms.killed_mutants/ms.total_mutants,2) END
+    \\               CASE WHEN ms.baseline_ok=1 AND ms.total_mutants>0 THEN ROUND(100.0*ms.killed_mutants/ms.total_mutants,2) END
     \\           )
     \\           ELSE NULL
     \\       END AS peer_mutation_score_pct
@@ -108,6 +112,20 @@ const related_links: Query = .{
     ,
 };
 
+/// The source rows of one target, with an empty reason for recordings made
+/// before reasons were stored.
+fn sources(comptime where: []const u8) Query {
+    const select = "SELECT source_id,module,path,mtime_mismatch,";
+    // A file that matches the build comes before one that does not.
+    const order = " ORDER BY mtime_mismatch,(CASE WHEN path LIKE 'platform/%' OR path LIKE '%/platform/%' THEN 1 ELSE 0 END),path";
+    return .{
+        .key = "sources",
+        .statement = select ++ "mismatch_reason FROM source_files WHERE " ++ where ++ order,
+        .requires_column = .{ .table = "source_files", .name = "mismatch_reason" },
+        .fallback_statement = select ++ "NULL AS mismatch_reason FROM source_files WHERE " ++ where ++ order,
+    };
+}
+
 const bench = [_]Query{
     scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
     forCases("params", "bench_case_params", "case_id,param_name"),
@@ -117,7 +135,7 @@ const bench = [_]Query{
     .{ .key = "alloc_sites", .statement = "SELECT a.*,f.name,f.module,f.line,f.kind,CASE WHEN json_array_length(st.frame_ids_json)>=2 THEN (SELECT cf.name||CASE WHEN cf.line>0 THEN ':'||cf.line ELSE '' END FROM frames cf WHERE cf.frame_id=json_extract(st.frame_ids_json,'$[#-2]')) ELSE '' END AS caller_name FROM bench_alloc_sites a LEFT JOIN frames f USING(frame_id) LEFT JOIN stacks st ON st.stack_id=a.stack_id WHERE a.target_id=?1 ORDER BY a.site_id" },
     .{ .key = "function_cases", .statement = "SELECT w.* FROM bench_function_case_weights w JOIN bench_cases USING(case_id) WHERE target_id=?1 ORDER BY case_index,series,frame_id", .requires_table = "bench_function_case_weights" },
     .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT frame_id FROM bench_function_growth WHERE target_id=?1 UNION SELECT frame_id FROM bench_alloc_sites WHERE target_id=?1) ORDER BY frame_id" },
-    .{ .key = "sources", .statement = "SELECT source_id,module,path,mtime_mismatch FROM source_files WHERE module IN (SELECT f.module FROM bench_function_growth g JOIN frames f USING(frame_id) WHERE g.target_id=?1 UNION SELECT f.module FROM bench_alloc_sites g JOIN frames f USING(frame_id) WHERE g.target_id=?1) ORDER BY (CASE WHEN path LIKE 'platform/%' OR path LIKE '%/platform/%' THEN 1 ELSE 0 END), path" },
+    sources("module IN (SELECT f.module FROM bench_function_growth g JOIN frames f USING(frame_id) WHERE g.target_id=?1 UNION SELECT f.module FROM bench_alloc_sites g JOIN frames f USING(frame_id) WHERE g.target_id=?1)"),
 };
 const fuzz = [_]Query{
     scoped_assurance,
@@ -159,7 +177,7 @@ const profile = [_]Query{
     scoped("weights", "profile_weights", "series,stack_id"),
     scoped("lines", "profile_coverage_lines", "source_id,line"),
     scoped("functions", "profile_coverage_functions", "frame_id"),
-    .{ .key = "sources", .statement = "SELECT source_id,path,module,mtime_mismatch FROM source_files WHERE source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1) ORDER BY path" },
+    sources("source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1)"),
     .{ .key = "stacks", .statement = "SELECT * FROM stacks WHERE stack_id IN (SELECT stack_id FROM profile_weights WHERE target_id=?1) ORDER BY stack_id" },
     .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT p.frame_id FROM profile_coverage_functions p WHERE p.target_id=?1 UNION SELECT j.value FROM profile_weights p JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j WHERE p.target_id=?1) ORDER BY frame_id" },
 };
@@ -169,7 +187,7 @@ const profile_probe = [_]Query{
     .{ .key = "weights", .statement = "SELECT * FROM profile_weights WHERE target_id=?1 AND probe_seq=?2 ORDER BY series,stack_id" },
     .{ .key = "lines", .statement = "SELECT * FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2 ORDER BY source_id,line" },
     .{ .key = "functions", .statement = "SELECT * FROM profile_coverage_functions WHERE target_id=?1 AND probe_seq=?2 ORDER BY frame_id" },
-    .{ .key = "sources", .statement = "SELECT source_id,path,module,mtime_mismatch FROM source_files WHERE source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2) ORDER BY path" },
+    sources("source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2)"),
     .{ .key = "stacks", .statement = "SELECT * FROM stacks WHERE stack_id IN (SELECT stack_id FROM profile_weights WHERE target_id=?1 AND probe_seq=?2) ORDER BY stack_id" },
     .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT p.frame_id FROM profile_coverage_functions p WHERE p.target_id=?1 AND p.probe_seq=?2 UNION SELECT j.value FROM profile_weights p JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j WHERE p.target_id=?1 AND p.probe_seq=?2) ORDER BY frame_id" },
 };
@@ -260,6 +278,13 @@ const Params = struct { target_id: i64 = 0, case_id: i64 = 0, diff_case: i64 = 0
 
 fn queryRows(database: db.Database, out: *std.Io.Writer.Allocating, j: *std.json.Stringify, query: Query, params: Params, count: u8) !usize {
     var sql = query.statement;
+    if (query.requires_column) |column| {
+        const check = try database.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name=?");
+        defer check.finalize();
+        try check.bindText(1, column.table);
+        try check.bindText(2, column.name);
+        if (try check.step() != .row) sql = query.fallback_statement.?;
+    }
     if (query.requires_table) |table| {
         const check = try database.prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=?");
         defer check.finalize();
@@ -830,4 +855,86 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     try std.testing.expectEqual(@as(i64, 6), decoded.value.object.get("rows").?.array.items[0].array.items[0].integer);
     sql.body = "DELETE FROM targets";
     try std.testing.expectEqual(@as(u16, 400), State.handle(&state, reply, "sql", sql).status);
+}
+
+fn rowsOf(value: std.json.Value, key: []const u8) []const std.json.Value {
+    return value.object.get(key).?.array.items;
+}
+
+test "the overview summarises every original profile input, and never a repeat" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var reply_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer reply_arena.deinit();
+    const arena = reply_arena.allocator();
+    const path = try std.fmt.allocPrintSentinel(arena, ".zig-cache/tmp/{s}/overview.sqlite", .{dir.sub_path}, 0);
+    const writer = try db.Database.create(path);
+    defer writer.close();
+    var state: State = .{ .path = path };
+    const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
+
+    // Every section is present and empty before anything is recorded.
+    const empty = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "suite", get).body, .{});
+    for (overview) |query| try std.testing.expect(empty.object.get(query.key).? == .array);
+    try std.testing.expectEqual(@as(usize, 0), rowsOf(empty, "profile_summary").len);
+
+    // More inputs than the chart draws, with the extremes where sampling
+    // skips them.
+    try writer.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'p','profile','verified');
+        \\INSERT INTO witnesses(witness_id,sha256,byte_len,raw_bytes) VALUES (1,'w',1,x'00');
+        \\WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+        \\INSERT INTO profile_inputs(target_id,name,source_kind,witness_id,byte_len,accepted,ns_min,ns_median,ns_iqr,allocs,alloc_bytes,peak_live_bytes)
+        \\SELECT 1,'i'||i,'example',1,i,1,1,CASE i WHEN 2 THEN 5.5 WHEN 3 THEN 9000.5 ELSE 100+i END,0,0,0,0 FROM n;
+    );
+    for (0..2) |round| {
+        const suite = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "suite", get).body, .{});
+        const summary = rowsOf(suite, "profile_summary");
+        try std.testing.expectEqual(@as(usize, 1), summary.len);
+        const query = try writer.prepare("SELECT count(*),min(ns_median),max(ns_median) FROM profile_inputs WHERE target_id=1 AND probe_seq=0");
+        defer query.finalize();
+        _ = try query.step();
+        try std.testing.expectEqual(query.column(0).integer, summary[0].object.get("inputs").?.integer);
+        try std.testing.expectEqual(query.column(1).real, summary[0].object.get("ns_min").?.float);
+        try std.testing.expectEqual(query.column(2).real, summary[0].object.get("ns_max").?.float);
+        const points = rowsOf(suite, "profile_points");
+        try std.testing.expect(points.len < 100);
+        for (points) |point| try std.testing.expectEqual(@as(i64, 100), point.object.get("total").?.integer);
+        if (round == 0) try writer.exec(
+            \\INSERT INTO profile_inputs(target_id,probe_seq,name,source_kind,witness_id,byte_len,accepted,ns_min,ns_median,ns_iqr,allocs,alloc_bytes,peak_live_bytes)
+            \\VALUES (1,1,'i2','example',1,2,1,1,1,0,0,0,0),(1,1,'i3','example',1,3,1,1,99999,0,0,0,0);
+        );
+    }
+    // A profile's detail keeps the original run and each repeat apart.
+    for ([_][]const u8{ "", "probe=1" }, [_]usize{ 100, 2 }, [_]i64{ 0, 1 }) |query, count, sequence| {
+        var req = get;
+        req.query = query;
+        const detail = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", req).body, .{});
+        const inputs = rowsOf(detail, "inputs");
+        try std.testing.expectEqual(count, inputs.len);
+        for (inputs) |input| try std.testing.expectEqual(sequence, input.object.get("probe_seq").?.integer);
+    }
+}
+
+test "sources carry the reason a file was refused, and recordings without one still open" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var reply_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer reply_arena.deinit();
+    const arena = reply_arena.allocator();
+    const path = try std.fmt.allocPrintSentinel(arena, ".zig-cache/tmp/{s}/sources.sqlite", .{dir.sub_path}, 0);
+    const writer = try db.Database.create(path);
+    defer writer.close();
+    try writer.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'p','profile','verified');
+        \\INSERT INTO source_files(source_id,module,path,sha256,content,mtime_mismatch,mismatch_reason) VALUES (1,'main','other/main.roc','x','',1,'declares nothing the build has');
+        \\INSERT INTO profile_coverage_lines(target_id,source_id,line,hits) VALUES (1,1,7,1);
+    );
+    var state: State = .{ .path = path };
+    const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
+    const now = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
+    try std.testing.expectEqualStrings("declares nothing the build has", rowsOf(now, "sources")[0].object.get("mismatch_reason").?.string);
+    try writer.exec("ALTER TABLE source_files DROP COLUMN mismatch_reason");
+    const before = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
+    try std.testing.expect(rowsOf(before, "sources")[0].object.get("mismatch_reason").? == .null);
 }

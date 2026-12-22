@@ -57,6 +57,9 @@ CREATE TABLE targets (
         CHECK (status IN ('pending', 'running', 'verified', 'passed_bounded', 'improved', 'inconclusive', 'finding', 'error')),
     trust_level TEXT CHECK (trust_level IN ('full', 'caveat', 'degraded')),
     summary_line TEXT,
+    -- One plain sentence saying what failed or why the target did not run.
+    -- NULL when nothing failed.
+    failure_reason TEXT,
     started_ms INTEGER,
     duration_ms INTEGER,
     config_json TEXT,
@@ -114,6 +117,9 @@ CREATE TABLE source_files (
     sha256 TEXT NOT NULL,
     mtime_mismatch INTEGER NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
+    -- Why this file cannot stand for the module's source. NULL when the file
+    -- matches the build.
+    mismatch_reason TEXT,
     UNIQUE (module, path, sha256)
 );
 
@@ -241,6 +247,9 @@ CREATE TABLE bench_growth_fits (
     unsettled_reason TEXT,
     step_from REAL,
     step_to REAL,
+    -- Set only on the fit of the headline metric, the one held to the limit.
+    -- `max_growth_judged` is 0 when that limit could not be judged, and
+    -- `unsettled_reason` says why. Without a declared limit it means nothing.
     max_growth_declared TEXT,
     max_growth_over INTEGER NOT NULL DEFAULT 0,
     max_growth_judged INTEGER NOT NULL DEFAULT 1
@@ -410,7 +419,14 @@ CREATE TABLE fuzz_findings (
     breadcrumbs_json TEXT,
     input_captured INTEGER NOT NULL DEFAULT 1,
     trace_complete INTEGER NOT NULL DEFAULT 1,
-    dropped_trace_events INTEGER NOT NULL DEFAULT 0
+    dropped_trace_events INTEGER NOT NULL DEFAULT 0,
+    -- What a failed crash contract wanted and what the app crashed with.
+    contract_expected TEXT,
+    contract_actual TEXT,
+    -- The declared budget a performance finding is over.
+    budget_metric TEXT,
+    budget_limit REAL,
+    budget_value REAL
 );
 
 CREATE TABLE fuzz_worst_frontier (
@@ -505,6 +521,10 @@ CREATE TABLE model_trace_steps (
     enabled_events_json TEXT NOT NULL,
     disabled_events_json TEXT NOT NULL,
     rules_triggered_json TEXT NOT NULL,
+    -- 'after' when the two event lists belong to state_after_json. NULL when
+    -- they belong to state_before_json. Both lists are empty when the run did
+    -- not record them.
+    enabled_state TEXT CHECK (enabled_state IS NULL OR enabled_state = 'after'),
     PRIMARY KEY (trace_id, step_idx)
 );
 
@@ -749,17 +769,19 @@ FROM trace;
 
 CREATE VIEW v_suite_overview AS
 SELECT t.target_id, t.seq_order, t.name, t.kind, t.module_hint, t.status, t.trust_level,
-       t.started_ms, t.duration_ms, t.summary_line
+       t.started_ms, t.duration_ms, t.summary_line, t.failure_reason
 FROM targets t
 ORDER BY t.seq_order;
 
+-- The recorded runs. Those of later probes are in bench_run_samples.
 CREATE VIEW v_bench_run_health AS
 SELECT c.target_id, c.case_id, c.label, c.x_value, s.run_idx,
        s.ns, s.instructions, s.cycles,
        CASE WHEN s.cycles > 0 THEN ROUND(s.instructions / s.cycles, 3) END AS ipc,
        CASE WHEN s.ns > 0 THEN ROUND(s.cycles / s.ns, 3) END AS effective_ghz
 FROM bench_run_samples s
-JOIN bench_cases c ON c.case_id = s.case_id;
+JOIN bench_cases c ON c.case_id = s.case_id
+WHERE c.probe_seq = 0;
 
 CREATE VIEW v_bench_case_summary AS
 SELECT c.target_id, c.case_id, c.probe_seq, c.case_index, c.label, c.x_value, c.runs,
@@ -794,16 +816,20 @@ SELECT m.mutant_id, m.target_id, m.slot, m.name AS mutant_name, m.name,
        m.phase, m.witness_id, m.witness_text, m.error_message
 FROM mutant_results m;
 
+-- A score needs a baseline that passes: without one no mutant was tried, and
+-- `mutation_score_pct` is NULL. `baseline_ok` is NULL when it did not finish.
 CREATE VIEW v_spec_mutation_score AS
 SELECT t.target_id, t.name AS target_name, t.kind,
-       coalesce(s.baseline_ok, 1) AS baseline_ok,
+       s.baseline_ok,
        coalesce(s.total_mutants, count(m.mutant_id)) AS total_mutants,
        coalesce(s.killed_mutants, coalesce(sum(CASE WHEN m.outcome IN ('Killed', 'KilledByCrash') THEN 1 ELSE 0 END), 0)) AS killed_mutants,
        coalesce(s.survived_mutants, coalesce(sum(CASE WHEN m.outcome = 'Survived' THEN 1 ELSE 0 END), 0)) AS survived_mutants,
        coalesce(s.crashed_mutants, coalesce(sum(CASE WHEN m.outcome = 'KilledByCrash' THEN 1 ELSE 0 END), 0)) AS crashed_mutants,
+       coalesce(s.errored_mutants, coalesce(sum(CASE WHEN m.outcome = 'Error' THEN 1 ELSE 0 END), 0)) AS errored_mutants,
        coalesce(
            s.mutation_score_pct,
            CASE
+               WHEN coalesce(s.baseline_ok, 0) = 0 THEN NULL
                WHEN coalesce(s.total_mutants, count(m.mutant_id)) = 0 THEN NULL
                ELSE ROUND(100.0 * coalesce(s.killed_mutants, sum(CASE WHEN m.outcome IN ('Killed', 'KilledByCrash') THEN 1 ELSE 0 END)) / coalesce(s.total_mutants, count(m.mutant_id)), 2)
            END
@@ -853,7 +879,9 @@ SELECT m.target_id, t.name AS target_name, t.status, m.mode, m.verdict, m.extent
        m.depth_limit, m.max_depth_reached, m.total_states, m.total_steps,
        m.outside_rejects,
        (SELECT json_group_array(r.name) FROM model_rules r WHERE r.target_id = m.target_id AND r.blamed = 1) AS blamed_rules_json,
-       (SELECT json_group_array(r.name) FROM model_rules r WHERE r.target_id = m.target_id AND r.verdict = 'unreached') AS unreached_rules_json,
+       (SELECT json_group_array(r.name) FROM model_rules r WHERE r.target_id = m.target_id AND r.verdict IN ('unreached', 'unreached_bounded')) AS unreached_rules_json,
+       -- The search did not cover every state, so it decides nothing about these.
+       (SELECT json_group_array(r.name) FROM model_rules r WHERE r.target_id = m.target_id AND r.verdict IN ('bounded', 'conditional', 'unreached_bounded', 'unchecked')) AS undecided_rules_json,
        (SELECT json_group_array(e.event_name) FROM model_events e WHERE e.target_id = m.target_id AND e.times_enabled = 0) AS dead_events_json,
        (SELECT max(s.step_idx) FROM model_trace_steps s WHERE s.target_id = m.target_id AND s.trace_purpose IN ('counterexample', 'crash_trace', 'lasso_stem', 'lasso_cycle')) AS shortest_counterexample_len
 FROM model_runs m
@@ -881,6 +909,7 @@ CREATE VIEW v_bench_health AS
 SELECT t.target_id, t.name AS target_name, t.kind, t.status, t.trust_level,
        (SELECT count(*) FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage IS NOT NULL) AS failed_cases,
        (SELECT max(g.max_growth_over) FROM bench_growth_fits g WHERE g.target_id = t.target_id) AS max_growth_over,
+       EXISTS (SELECT 1 FROM bench_growth_fits g WHERE g.target_id = t.target_id AND g.max_growth_declared IS NOT NULL AND g.max_growth_judged = 0) AS max_growth_not_judged,
        (SELECT max(CASE WHEN g.unsettled_reason IS NOT NULL THEN 1 ELSE 0 END) FROM bench_growth_fits g WHERE g.target_id = t.target_id) AS has_unsettled_fit,
        (SELECT group_concat(DISTINCT g.unsettled_reason) FROM bench_growth_fits g WHERE g.target_id = t.target_id AND g.unsettled_reason IS NOT NULL) AS unsettled_reasons,
        json_extract(t.validity_json, '$.machine_busy') AS machine_busy,
@@ -945,7 +974,9 @@ SELECT CASE t.status
                SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict = 'GaveUp'
            ) THEN 'resource_or_horizon_ceiling'
            WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' AND EXISTS (
-               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.extent = 'Bounded'
+               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.extent IN ('Bounded', 'Conditional')
+           ) OR t.kind = 'model_explore' AND t.status = 'inconclusive' AND EXISTS (
+               SELECT 1 FROM model_rules r WHERE r.target_id = t.target_id AND r.verdict = 'unreached_bounded'
            ) THEN 'search_or_generator_blind_spot'
            WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' THEN 'spec_or_invariant_defect'
            WHEN t.kind = 'model_explore' AND t.status = 'passed_bounded' THEN 'resource_or_horizon_ceiling'
@@ -975,6 +1006,9 @@ SELECT CASE t.status
                SELECT 1 FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage = 'setup'
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind IN ('bench_workload', 'bench_scenario') AND t.status = 'finding' THEN 'code_defect'
+           WHEN t.status NOT IN ('error', 'finding') AND EXISTS (
+               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'stacks_incomplete'
+           ) THEN 'artifact_or_environment_drift'
            WHEN t.kind IN ('bench_workload', 'bench_scenario') THEN 'resource_or_horizon_ceiling'
            WHEN EXISTS (
                SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('fuzz_build_required', 'solve_certify_budget_exceeded')
@@ -984,6 +1018,9 @@ SELECT CASE t.status
            ELSE 'code_defect'
        END AS repair_class,
        CASE
+           WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
+               SELECT 1 FROM mutant_summaries ms WHERE ms.target_id = t.target_id AND ms.baseline_ok = 0
+           ) THEN 'baseline_failed'
            WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
                SELECT 1 FROM v_spec_mutation_score ms WHERE ms.target_id = t.target_id AND ms.survived_mutants > 0
            ) THEN 'survived_mutants'
@@ -1006,9 +1043,13 @@ SELECT CASE t.status
            WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
                SELECT 1 FROM bench_growth_fits g WHERE g.target_id = t.target_id AND g.max_growth_over = 1
            ) THEN 'max_growth_exceeded'
+           WHEN t.status NOT IN ('error', 'finding') THEN coalesce(
+               (SELECT n.code FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('max_growth_not_judged', 'stacks_incomplete') ORDER BY n.code LIMIT 1),
+               t.status
+           )
            ELSE t.status
        END AS failure_mode,
-       t.summary_line
+       t.summary_line, t.failure_reason
 FROM targets t
 WHERE t.status IN ('error', 'finding', 'inconclusive', 'passed_bounded')
    OR t.trust_level IN ('caveat', 'degraded')
@@ -1025,11 +1066,14 @@ WITH base AS (
            t.status,
            t.trust_level,
            t.summary_line,
+           t.failure_reason,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id) AS claim_count,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.verdict = 'Refuted') AS refuted_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict = 'Listed' AND json_extract(c.diagnostic_json, '$.exhausted') = 0)) AS cut_off_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.verdict IN ('Proved', 'None') AND c.vacuous = 0) AS certifiable_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.verdict = 'Proved') AS proved_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.query_kind IN ('prove', 'prove_when')) AS prove_claims,
-           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict IN ('Proved', 'Found', 'Listed') OR (c.verdict = 'None' AND coalesce(c.expect_mode, '') <> 'Satisfiable')) AND c.vacuous = 0) AS ok_claims,
+           (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND (c.verdict IN ('Proved', 'Found', 'Listed') OR (c.verdict = 'None' AND coalesce(c.expect_mode, '') <> 'Satisfiable')) AND c.vacuous = 0 AND NOT coalesce((c.verdict = 'Listed' AND json_extract(c.diagnostic_json, '$.exhausted') = 0), 0)) AS ok_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.certified = 1 AND c.verdict IN ('Proved','None') AND c.vacuous = 0) AS certified_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.certify_requested = 1) AS certify_requested_claims,
            (SELECT count(*) FROM solve_claims c WHERE c.target_id = t.target_id AND c.vacuity_status IN ('checked_witnessed', 'checked_sat')) AS vacuity_checked_claims,
@@ -1091,10 +1135,12 @@ WITH base AS (
            CASE WHEN t.kind = 'fuzz' THEN (SELECT count(*) FROM fuzz_trace_rules tr WHERE tr.target_id = t.target_id) ELSE NULL END AS fuzz_trace_rules_total,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.total_mutants ELSE NULL END AS total_mutants,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.killed_mutants ELSE NULL END AS killed_mutants,
+           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.baseline_ok ELSE NULL END AS baseline_ok,
+           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.errored_mutants ELSE NULL END AS errored_mutants,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.survived_mutants ELSE NULL END AS survived_mutants,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN coalesce(
                ms.mutation_score_pct,
-               CASE WHEN coalesce(ms.total_mutants, 0) > 0 THEN ROUND(100.0 * ms.killed_mutants / ms.total_mutants, 2) END
+               CASE WHEN ms.baseline_ok = 1 AND ms.total_mutants > 0 THEN ROUND(100.0 * ms.killed_mutants / ms.total_mutants, 2) END
            ) ELSE NULL END AS mutation_score_pct,
            CASE
                WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN coalesce(
@@ -1162,7 +1208,7 @@ joined AS (
            pf.status AS paired_fuzz_status,
            coalesce(
                pms.mutation_score_pct,
-               CASE WHEN coalesce(pms.total_mutants, 0) > 0 THEN ROUND(100.0 * pms.killed_mutants / pms.total_mutants, 2) END
+               CASE WHEN pms.baseline_ok = 1 AND pms.total_mutants > 0 THEN ROUND(100.0 * pms.killed_mutants / pms.total_mutants, 2) END
            ) AS paired_mutation_score_pct
     FROM base b
     LEFT JOIN targets pf ON pf.target_id = b.paired_fuzz_id
@@ -1174,7 +1220,10 @@ SELECT j.target_id,
        j.kind,
        j.status,
        j.trust_level,
+       j.failure_reason,
        j.claim_count,
+       j.refuted_claims,
+       j.cut_off_claims,
        j.certifiable_claims,
        j.certified_claims,
        j.certify_requested_claims,
@@ -1221,6 +1270,8 @@ SELECT j.target_id,
        j.total_mutants,
        j.killed_mutants,
        j.survived_mutants,
+       j.errored_mutants,
+       j.baseline_ok,
        j.mutation_score_pct,
        j.paired_target_id,
        j.paired_fuzz_id,
@@ -1237,9 +1288,10 @@ SELECT j.target_id,
                        WHEN j.kind = 'solve' THEN
                            CASE
                                WHEN j.claim_count > 0 AND (j.prove_claims > 0 OR j.proved_claims > 0) THEN ' · ' || j.proved_claims || '/' || j.claim_count || ' proved'
-                               WHEN j.claim_count > 0 THEN ' · ' || j.ok_claims || '/' || j.claim_count || ' passed'
+                               WHEN j.claim_count > j.cut_off_claims THEN ' · ' || j.ok_claims || '/' || j.claim_count || ' passed'
                                ELSE ''
                            END ||
+                           CASE WHEN j.refuted_claims > 0 THEN ' · ' || j.refuted_claims || ' refuted' ELSE '' END ||
                            CASE
                                WHEN j.certifiable_claims > 0 AND j.certified_claims >= j.certifiable_claims THEN ' · DRUP certified'
                                WHEN j.certifiable_claims > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.certifiable_claims || ' DRUP certified'
@@ -1247,7 +1299,7 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE WHEN j.conditional_bridge THEN ' · conditional bridge' ELSE '' END ||
-                           CASE WHEN j.enumeration_limit THEN ' · enumeration limit reached' ELSE '' END ||
+                           CASE WHEN j.enumeration_limit OR j.cut_off_claims > 0 THEN ' · enumeration limit reached' ELSE '' END ||
                            CASE WHEN j.vacuous_claims > 0 THEN ' · vacuous' ELSE '' END ||
                            CASE WHEN j.disabled_claims > 0 THEN ' · disabled premise' ELSE '' END ||
                            CASE WHEN j.vacuity_incomplete_claims > 0 OR j.capped THEN ' · vacuity incomplete' ELSE '' END ||
@@ -1266,7 +1318,7 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.paired_fuzz_id IS NOT NULL AND j.paired_fuzz_status IN ('verified', 'improved', 'passed_bounded') THEN ' · paired fuzz passed'
+                               WHEN j.paired_fuzz_id IS NOT NULL AND j.paired_fuzz_status IN ('verified', 'improved') THEN ' · paired fuzz passed'
                                WHEN j.paired_fuzz_id IS NOT NULL THEN ' · paired fuzz ' || coalesce(j.paired_fuzz_status, 'paired')
                                ELSE ''
                            END ||
@@ -1344,10 +1396,12 @@ SELECT j.target_id,
                            END
                        WHEN j.kind IN ('model_mutants', 'fuzz_mutants') THEN
                            CASE
+                               WHEN j.baseline_ok = 0 THEN ' · baseline does not pass, no mutant tried'
                                WHEN j.total_mutants IS NOT NULL THEN
                                    ' · ' || j.killed_mutants || '/' || j.total_mutants || ' killed' ||
                                    CASE WHEN j.mutation_score_pct IS NOT NULL THEN ' (' || CAST(j.mutation_score_pct AS INTEGER) || '%)' ELSE '' END ||
                                    CASE WHEN j.survived_mutants > 0 THEN ' · ' || j.survived_mutants || ' survived' ELSE '' END ||
+                                   CASE WHEN j.errored_mutants > 0 THEN ' · ' || j.errored_mutants || ' errored' ELSE '' END ||
                                    CASE WHEN j.timeouts > 0 THEN ' · ' || j.timeouts || ' timed out' ELSE '' END ||
                                    CASE WHEN j.invalid_reductions > 0 THEN ' · ' || j.invalid_reductions || ' invalid reductions' ELSE '' END ||
                                    CASE WHEN j.bounded_misses > 0 THEN ' · ' || j.bounded_misses || ' bounded misses' ELSE '' END

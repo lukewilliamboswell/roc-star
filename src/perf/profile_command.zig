@@ -802,11 +802,19 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         .instrumented = instrumented,
         .notes = notes.items,
         .source_dirs = s.source_dirs,
+        .complete = .{
+            .cpu = if (settings.cpu and s.entry_start != null) reaching(rooted, stats.samples + stats.dropped) else null,
+            .alloc = if (settings.allocs) reaching(totals.allocs -| totals.incomplete_stacks, totals.allocs) else null,
+        },
     }) catch |err| fail("cannot build profile: {s}", .{@errorName(err)});
     cpu_weights.deinit(gpa);
     stack_sizes.deinit(gpa);
     last_summary = .{ .inputs = workload.len, .metrics_ns = metrics_ns, .cpu_runs = cpu_runs, .samples = stats.samples, .outside = stats.outside, .allocs = totals.allocs, .bytes = totals.bytes, .peak = alloc_profile.peakBytes(), .matches = matches };
     return .{ .json = json, .rows = rows };
+}
+
+fn reaching(complete: u64, all: u64) ?f64 {
+    return if (all == 0) null else @as(f64, @floatFromInt(@min(complete, all))) / @as(f64, @floatFromInt(all));
 }
 
 pub const Folded = struct {
