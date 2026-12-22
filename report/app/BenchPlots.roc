@@ -237,6 +237,13 @@ BenchPlots := [].{
 			NoLimit => ""
 			Within(name) | Exceeds(name) | NotJudged(name) => name
 		}
+		# The area under a limit says that the cost may be there. A limit that was
+		# not judged says nothing about the cost, so it is only a line.
+		judged = match BenchPlots.verdict(data, fit) {
+			NotJudged(_) => False
+			_ => True
+		}
+		limit_color = if (judged) "var(--c2)" else "var(--muted)"
 		limit = match anchor {
 			Ok((ax, ay)) => curve(|x| BenchPlots.ceiling(declared, ax, ay, x))
 			Err(_) => []
@@ -244,7 +251,8 @@ BenchPlots := [].{
 		limit_marks = if limit.len() > 1 {
 			(first_x, _) = limit.first() ?? (0, 0)
 			(last_x, _) = limit.last() ?? (0, 0)
-			[Area(limit.concat([(last_x, 0), (first_x, 0)]), "var(--c2)", 0.1), Poly(limit, ChartFrame.dashed("var(--c2)", 2))]
+			within = if (judged) [Area(limit.concat([(last_x, 0), (first_x, 0)]), limit_color, 0.1)] else []
+			within.append(Poly(limit, ChartFrame.dashed(limit_color, 2)))
 		} else {
 			[]
 		}
@@ -383,7 +391,13 @@ BenchPlots := [].{
 					if limit_marks.is_empty() {
 						[]
 					} else {
-						[{ label: "Declared limit: ${declared}", symbol: Dashed, color: "var(--c2)" }]
+						[
+							{
+								label: "Declared limit: ${declared}${if (judged) "" else ", not judged"}",
+								symbol: Dashed,
+								color: limit_color,
+							},
+						]
 					},
 				),
 		}
@@ -948,6 +962,21 @@ expect {
 		},
 	)
 	notes == ["O(n)", "O(n²)"]
+}
+
+## Only a limit that was judged is drawn as an area that the cost may fill.
+expect {
+	drawn = |judged_| {
+		frame = BenchPlots.scaling(repeated.append(("growth", [[("metric", "ns"), ("max_growth_declared", "Linear"), ("max_growth_judged", judged_), ("max_growth_over", "0")]])), "ns", Linear, [], "")
+		areas = frame.marks.keep_if(
+			|m| match m {
+				Area(_, _, _) => True
+				_ => False
+			},
+		)
+		(areas.len(), frame.keys.last().map_ok(|k| k.label) ?? "")
+	}
+	drawn("1") == (1, "Declared limit: Linear") and drawn("0") == (0, "Declared limit: Linear, not judged")
 }
 
 ## A failed case is drawn as the cross that the legend names.

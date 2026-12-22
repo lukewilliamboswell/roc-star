@@ -1402,6 +1402,18 @@ expect {
 	BenchSuiteView.growth_line(told, "ns") == "Wall time growth: n^1.91 (quadratic). Requested bytes growth is steeper: n^2.05 (quadratic)."
 }
 
+## The growth that is ruled out is said once, and is no pass.
+expect {
+	bound = "growth of n^1.3 or more is ruled out at these sizes"
+	why = "between linear and n log n, and ${bound}, so the measured sizes do not settle it"
+	page = growth_page("full", [("max_growth_declared", "Linear"), ("max_growth_over", "0"), ("max_growth_judged", "0"), ("growth_ruled_out", "1.3"), ("unsettled_reason", why)])
+	target = [("target_id", "1"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "caveat")]
+	told = page.drop_if(|(key, _)| key == "target").append(("target", [target])).append(("notes", [[("note_id", "1"), ("target_id", "1"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The declared Linear limit was not judged against size: ${why}.")]]))
+	top = Outcome.target(told, target)
+	top.tone != Good and top.sentence.contains(bound) and !BenchSuiteView.growth_line(told, "ns").contains("ruled out")
+		and BenchSuiteView.growth_line(page, "ns").contains(bound)
+}
+
 expect BenchSuiteView.format_measure(Ok(5762757), "cpu_ns") == BenchSuiteView.format_measure(Ok(5762757), "ns")
 
 expect BenchSuiteView.stack_note([("unwind_samples", "10"), ("unwind_rooted", "5"), ("unwind_dropped", "0")]) == "Only 50.0% of the samples have a whole stack, so the shares of functions are lower bounds."

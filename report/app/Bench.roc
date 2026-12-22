@@ -298,11 +298,36 @@ Bench := [].{
 		} else if key == "findings" {
 			Scan.strs(src, at).map_ok(|r| { value: { ..w, findings: r.value }, at: r.at })
 		} else if key == "notes" {
-			Scan.strs(src, at).map_ok(|r| { value: { ..w, notes: r.value }, at: r.at })
+			Scan.strs(src, at).map_ok(|r| { value: { ..w, notes: w.notes.concat(r.value) }, at: r.at })
+		} else if key == "max_growth" {
+			# A limit that was not judged is no pass, so the report says why, in
+			# the host's words, and which growth is ruled out all the same.
+			Scan.object(src, at, { judged: True, note: "" }, Bench.limit_field).map_ok(
+				|r| {
+					value: if r.value.judged or r.value.note.is_empty() {
+						w
+					} else {
+						{ ..w, notes: w.notes.append(r.value.note) }
+					},
+					at: r.at,
+				},
+			)
 		} else if key == "stacks" {
 			Scan.object(src, at, w.stacks, Bench.stacks_field).map_ok(|r| { value: { ..w, stacks: r.value }, at: r.at })
 		} else {
 			Bench.skip_as(w, src, at)
+		}
+
+	limit_field : { judged : Bool, note : Str }, Str, List(U8), U64 -> Profile.Step({ judged : Bool, note : Str })
+	limit_field = |x, key, src, at|
+		if Scan.is_null(src, at) {
+			Bench.skip_as(x, src, at)
+		} else if key == "judged" {
+			Scan.bool(src, at).map_ok(|r| { value: { ..x, judged: r.value }, at: r.at })
+		} else if key == "note" {
+			Scan.str(src, at).map_ok(|r| { value: { ..x, note: r.value }, at: r.at })
+		} else {
+			Bench.skip_as(x, src, at)
 		}
 
 	stacks_field : Bench.Stacks, Str, List(U8), U64 -> Profile.Step(Bench.Stacks)
@@ -552,6 +577,17 @@ expect {
 		and (w.functions.first() ?? Bench.empty_function).decl_inferred
 		and Bench.source_path(m, "app") == "src/app.roc"
 		and w.notes == ["n"]
+}
+
+## Only a limit that was not judged leaves a note, before the workload's own.
+expect {
+	notes = |limit| {
+		doc = "{\"schema\":\"roc-star-bench/0\",\"workloads\":[{\"name\":\"w\",\"max_growth\":${limit},\"notes\":[\"n\"]}]}"
+		(Bench.decode(doc.to_utf8()) ?? Bench.empty).workloads.first().map_ok(|w| w.notes) ?? []
+	}
+	notes("{\"declared\":\"Linear\",\"over\":false,\"judged\":false,\"axis\":\"size\",\"growth_ruled_out\":1.3,\"note\":\"max_growth Linear is not judged: growth of n^1.3 or more is ruled out\"}") == ["max_growth Linear is not judged: growth of n^1.3 or more is ruled out", "n"]
+		and notes("{\"declared\":\"Linear\",\"over\":false,\"judged\":true,\"note\":\"within max_growth Linear\"}") == ["n"]
+		and notes("null") == ["n"]
 }
 
 expect Bench.decode("{\"schema\":".to_utf8()).is_err()
