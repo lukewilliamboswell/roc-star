@@ -30,6 +30,7 @@ const not_offered = [_][]const u8{
     "--artifact-dir",
     "--drift-sentinel",
     "--goal-dir",
+    "--health",
     "--mutant",
     "--print-final-stats",
     "--probe-frame",

@@ -4470,6 +4470,42 @@
       "budget_ms": 600
     },
     {
+      "id": "SOL-13",
+      "case": "option",
+      "promise": "A `Model` or `Solve` target refuses an option it does not have.",
+      "why": "An option that is accepted and does nothing misleads.",
+      "verdict": "refuses",
+      "program": "entries",
+      "budget_ms": 300,
+      "run": [
+        "--target=find_target: good",
+        "check",
+        "--health=out"
+      ],
+      "exit": 2,
+      "prints": [
+        "does not take `--health=out`"
+      ]
+    },
+    {
+      "id": "SOL-13",
+      "case": "word",
+      "promise": "A `Model` or `Solve` target refuses a word after `check`.",
+      "why": "An input that is accepted and not used misleads.",
+      "verdict": "refuses",
+      "program": "entries",
+      "budget_ms": 300,
+      "run": [
+        "--target=find_target: good",
+        "check",
+        "input"
+      ],
+      "exit": 2,
+      "prints": [
+        "does not take `input`"
+      ]
+    },
+    {
       "id": "BEN-11",
       "promise": "What `setup` allocates and takes is not counted.",
       "why": "A costly setup would hide what is measured.",
@@ -5066,15 +5102,6 @@
         "--cost-feedback"
       ],
       "untested": "A test would compare two searches, and both may find the same inputs."
-    },
-    {
-      "id": "SOL-13",
-      "promise": "`check --health=PATH` of a `Model` or `Solve` target writes its health to PATH.",
-      "because": "A row would mark a known defect, and that needs an issue.",
-      "names": [
-        "--health"
-      ],
-      "untested": "It fails for every path that a user can give: the host opens only a file that it made itself."
     }
   ]
 }

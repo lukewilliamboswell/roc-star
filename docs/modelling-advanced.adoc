@@ -296,8 +296,7 @@ step = Model.symbolic_step(
 ----
 
 Both `Model` and `Solve` suite targets can also be invoked standalone with
-`check` or `run` and optional `--certify` or `--health=PATH` (matching
-`ROC_STAR_SOLVE_CERTIFY=1` and `ROC_STAR_HEALTH_PATH`).
+`check` or `run` and optional `--certify` (or `ROC_STAR_SOLVE_CERTIFY=1`).
 
 For a parameterized action (`symbolic_action_with`) in an `at_rest` check,
 use full-width event declarations and supply
