@@ -28,6 +28,37 @@ __declspec(allocate(".SCOVP$A")) const unsigned __int64 __start___sancov_pcs = 0
 __declspec(allocate(".SCOVP$Z")) const unsigned __int64 __stop___sancov_pcs = 0;
 __declspec(thread) size_t __sancov_lowest_stack;
 
+// An application manifest that makes UTF-8 the process's ANSI code page. The
+// host is UTF-8 throughout, and libFuzzer opens files and lists corpora with
+// the ANSI calls: without this a path with a letter outside ASCII, such as a
+// user name, reaches the two in different encodings and the engine refuses to
+// start. The linker takes a program's resources from its .rsrc section; this
+// is a directory with one entry at each level: RT_MANIFEST, 1, language neutral.
+__asm__(
+    ".section .rsrc,\"dr\"\n"
+    ".balign 4\n"
+    "star_resources:\n"
+    ".long 0, 0, 0, 0x10000, 24, 0x80000000 + star_manifest_names - star_resources\n"
+    "star_manifest_names:\n"
+    ".long 0, 0, 0, 0x10000, 1, 0x80000000 + star_manifest_languages - star_resources\n"
+    "star_manifest_languages:\n"
+    ".long 0, 0, 0, 0x10000, 0, star_manifest_entry - star_resources\n"
+    "star_manifest_entry:\n"
+    ".rva star_manifest\n"
+    ".long star_manifest_end - star_manifest, 0, 0\n"
+    "star_manifest:\n"
+    ".ascii \""
+    "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>"
+    "<trustInfo xmlns='urn:schemas-microsoft-com:asm.v3'><security><requestedPrivileges>"
+    "<requestedExecutionLevel level='asInvoker' uiAccess='false'/>"
+    "</requestedPrivileges></security></trustInfo>"
+    "<application xmlns='urn:schemas-microsoft-com:asm.v3'><windowsSettings>"
+    "<activeCodePage xmlns='http://schemas.microsoft.com/SMI/2019/WindowsSettings'>UTF-8</activeCodePage>"
+    "</windowsSettings></application></assembly>\"\n"
+    "star_manifest_end:\n"
+    ".balign 4\n"
+    ".text\n");
+
 static wchar_t *utf8_to_wide(const char *s) {
     if (!s) return NULL;
     int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
