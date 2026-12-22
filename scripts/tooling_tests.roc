@@ -14,11 +14,14 @@ import src/ApiCoverage
 import src/ReleaseExamples
 import src/LinkInputs
 import src/Archive
+import src/DashboardOffers
 import src/Glue
 import src/Integrity
 import src/LibrarySource
 import src/RocSource
+import src/SbomPackages
 import src/Report
+import src/ReportAssets
 import src/SkipNotes
 import src/Tooling
 
