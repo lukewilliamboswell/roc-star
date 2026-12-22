@@ -267,7 +267,8 @@ fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const row = try d.prepare(
         \\SELECT baseline_ok,baseline_status,survived_mutants,errored_mutants,total_mutants,
         \\ (SELECT name FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='Survived' ORDER BY slot LIMIT 1),
-        \\ (SELECT error_message FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='Error' ORDER BY slot LIMIT 1)
+        \\ (SELECT error_message FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='Error' ORDER BY slot LIMIT 1),
+        \\ (SELECT count(*) FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='NotTried')
         \\FROM mutant_summaries s WHERE target_id=?1
     );
     defer row.finalize();
@@ -278,8 +279,9 @@ fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const survived = row.column(2).integer;
     if (survived == 1) return try print(a, "No check noticed the mutant `{s}`", .{try copy(a, row, 5)});
     if (survived > 1) return try print(a, "No check noticed {d} of {d} mutants, the first `{s}`", .{ survived, total, try copy(a, row, 5) });
-    const errored = row.column(3).integer;
-    if (errored == 0) return null;
+    const not_tried = row.column(7).integer;
+    const errored = row.column(3).integer - not_tried;
+    if (errored == 0) return if (not_tried == 0) null else try print(a, "{d} of {d} mutants were not tried: they declare no example and there is no saved input; add an example, or build with `--fuzz` to search for one", .{ not_tried, total });
     const why = plain(a, try copy(a, row, 6));
     return try print(a, "{d} of {d} mutants did not run to the end{s}{s}", .{ errored, total, if (why.len > 0) ": " else "", why });
 }

@@ -250,7 +250,13 @@ Two helpers check property and witness strength across edits:
 
 `Fuzz.mutants_target`:: Runs seeded property mutants in isolated subprocesses
   after confirming the baseline passes, reporting killed versus survived mutants
-  in both `--agent` output and the SQLite report.
+  in both `--agent` output and the SQLite report. Each mutant runs its declared
+  examples, the baseline's examples and the saved inputs, and a `--fuzz` build then
+  searches for `seconds_per_mutant`. A mutant that none of these ran is
+  `NotTried`: it has neither survived nor been killed, and there is no score. An
+  example that uses up its processor time with the mutant kills it. An input that
+  the search found and that does so leaves the mutant `Inconclusive`, because it
+  has not run without the mutant.
 `Fuzz.saved` (`shown_sha256`):: Accepts an optional `shown_sha256` printed by
   `retain`. `check` compares it against the freshly rendered witness to detect
   silent codec or generator drift.

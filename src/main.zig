@@ -1403,6 +1403,8 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
                 certify = true;
             } else if (std.mem.startsWith(u8, arg, "--health=")) {
                 if (arg.len > 9) health_path = arg[9..];
+            } else if (suite_worker and std.mem.startsWith(u8, arg, "--time-limit=")) {
+                time_limit.set(std.fmt.parseUnsigned(u64, arg[13..], 10) catch selectionError("invalid time limit"));
             } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
                 return;
             } else if (!std.mem.startsWith(u8, arg, "-")) {
@@ -1428,7 +1430,9 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
         standalone_evidence = .{ .arena = arena.allocator() };
         suite_wire.observer = &observeStandalone;
     }
+    time_limit.begin();
     const status = abi.roc_star_run(heldTarget(), selected_target, if (certify) makeInput(&.{1}) else makeInput(&.{}));
+    time_limit.end();
     finishVerification(status);
 }
 
