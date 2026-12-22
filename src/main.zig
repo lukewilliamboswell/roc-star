@@ -96,6 +96,16 @@ fn outOfMemory() noreturn {
     finishRocFailure();
 }
 
+fn impossibleAllocation(length: usize) noreturn {
+    var buffer: [160]u8 = undefined;
+    const said = std.fmt.bufPrint(&buffer, "the program asked for {d} bytes in one allocation, more than any process can address", .{length}) catch unreachable;
+    if (standalone_evidence != null) last_failure = std.heap.c_allocator.dupe(u8, said) catch null;
+    writeErr("[roc crashed] ");
+    writeErr(said);
+    writeErr("\n");
+    finishRocFailure();
+}
+
 fn hostAlloc(_: *abi.RocHost, length: usize, alignment: usize) callconv(.c) *anyopaque {
     return roc_alloc(length, alignment);
 }
@@ -153,6 +163,7 @@ fn heldTarget() *abi.Target {
 }
 
 fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
+    if (!bookkeeping.addressable(length)) impossibleAllocation(length);
     const metadata = bookkeeping.pack(length, internal) catch |err| invalidMetric(err);
     const actual_alignment = @max(alignment, @alignOf(usize));
     const header_len = actual_alignment;
