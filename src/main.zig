@@ -1015,9 +1015,15 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
 }
 
 /// One call into Roc, measured when a budget or search asked for costs.
+/// Exploration, replay and every saved input run through here, so they agree
+/// that a rejected input breaks no trace rule.
 fn runInput(input: []const u8) perf.Measured {
-    if (!perf.enabled) return .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
-    return perf.measuredRun(makeInput(input));
+    const measured: perf.Measured = if (perf.enabled)
+        perf.measuredRun(makeInput(input))
+    else
+        .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
+    if (measured.status != 0) engine.reject();
+    return measured;
 }
 
 fn perfRunRoc(list: abi.RocListWith(u8, false)) u8 {

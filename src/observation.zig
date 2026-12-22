@@ -474,6 +474,13 @@ pub const Engine = struct {
         try self.register(.forbidden, label, "", 0);
     }
 
+    /// The target rejected this input, so it is outside the domain the rules
+    /// speak about: none of them is judged, `forbidden` included.
+    pub fn reject(self: *Engine) void {
+        self.rule_count = 0;
+        self.trace_rules_passed = self.trace_rules_valid;
+    }
+
     pub fn complete(self: *const Engine) bool {
         return self.depth == 0 and self.metric_valid;
     }
@@ -982,4 +989,24 @@ test "only one whole JSON value is an event's value" {
     @memset(deep[max_value_depth + 1 ..], ']');
     try std.testing.expect(wellFormedValue(deep[1 .. deep.len - 1]));
     try std.testing.expect(!wellFormedValue(&deep));
+}
+
+test "a rejected input breaks no rule" {
+    const allocator = std.testing.allocator;
+    var engine: Engine = .{};
+    engine.reset(0, 0);
+    const property = try engine.start("$property");
+    try engine.count("done", 1);
+    try engine.before("open", "done");
+    try engine.forbidden("write");
+    try engine.mark("write");
+    _ = try engine.finish(property);
+    try std.testing.expect(!engine.trace_rules_passed);
+    engine.reject();
+    try std.testing.expect(engine.trace_rules_passed);
+    try std.testing.expect(engine.complete());
+    const trace = try engine.traceJson(allocator);
+    defer allocator.free(trace);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"rules\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"passed\":false") == null);
 }
