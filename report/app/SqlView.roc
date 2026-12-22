@@ -357,19 +357,32 @@ SqlView := [].{
 	}
 
 	## The cases a grouped result lists, as "1 size 2048".
-	cases : Decode.SqlResult(Decode.SqlCell) -> List((Str, Str))
-	cases = |d| {
+	## Several targets can have a case of one size, so each names its target.
+	cases : Decode.SqlResult(Decode.SqlCell), List(Decode.Row) -> List((Str, Str))
+	cases = |d, inventory| {
+		names = Dict.from_list(inventory.map(|t| (Decode.text(t, "target_id"), "${Outcome.numbered(t)} · ${Decode.text(t, "name")} · ")))
 		at = |name| d.columns.find_first_index(|c| c == name)
 		match (at("case_id"), at("label"), at("runs"), at("metric")) {
 			(Ok(id), Ok(label), Ok(_), Err(_)) => d.rows.fold(
 				[],
 				|out, row| match (row.get(id), row.get(label)) {
-					(Ok(Value(key)), Ok(Value(text))) => out.append((key, "Case ${key}: ${text}"))
+					(Ok(Value(key)), Ok(Value(text))) => {
+						owner = match at("target_id").map_ok(|i| row.get(i)) {
+							Ok(Ok(Value(target))) => names.get(target) ?? ""
+							_ => ""
+						}
+						out.append((key, "${owner}${text} (case ${key})"))
+					}
 					_ => out
 				},
 			)
 			_ => []
 		}
+	}
+
+	expect {
+		result = { columns: ["target_id", "case_id", "label", "runs"], rows: [[Value("7"), Value("12"), Value("size 4096"), Value("3")]], elapsed_ms: 1, truncated: False }
+		SqlView.cases(result, [[("target_id", "7"), ("name", "count")]]) == [("12", "Target 07 · count · size 4096 (case 12)")]
 	}
 
 	truth : Bool -> Str
@@ -572,9 +585,9 @@ SqlView := [].{
 						Html.p_s(state.map2(saved, |s, all| if (s.serial > 0) (all.find_first(|p| p.sql == s.execute).map_ok(|p| p.note) ?? "") else ""), [Engine.class("check-note"), Engine.test_id("suite-sql-note")]),
 						Html.p_s(done.map(SqlView.advice), [Engine.class("banner warn"), Engine.test_id("suite-sql-cut")]),
 						Engine.when(
-							done.map(|d| !SqlView.cases(d).is_empty()),
+							done.map(|d| !SqlView.cases(d, []).is_empty()),
 							|| {
-								listed = done.map(SqlView.cases)
+								listed = done.map2(data, |d, whole| SqlView.cases(d, Decode.rows(whole, "targets")))
 								chosen = listed.map2(
 									state,
 									|all, s| if all.any(|(id, _)| id == s.case) {
