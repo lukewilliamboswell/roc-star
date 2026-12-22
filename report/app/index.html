@@ -639,6 +639,9 @@
       .flame-room .chart-scroll { scrollbar-gutter: stable; }
       .later-graph { min-height: 28rem; }
       .later-source { min-height: 40rem; }
+      /* How deep the stacks go is known only when they are drawn. What stands
+         below a part that is still to come is not shown until it has its place. */
+      .suite-pane :is(.later-graph, .later-source, :is(div, section):has(.later-graph, .later-source)) ~ * { visibility: hidden; }
       .chart-stage { position: relative; touch-action: pan-x pan-y; user-select: none; }
       .chart-stage[tabindex] { cursor: pointer; }
       .chart-stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }

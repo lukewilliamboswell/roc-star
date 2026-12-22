@@ -577,7 +577,7 @@ ProfileView := [].{
 
 	## The graph and the source each take a good part of a tenth of a second in a
 	## large profile. The page answers first, and each is made in a turn of its
-	## own, the graph before what stands below it. Its place is kept for it.
+	## own, the graph before what stands below it, which is not shown until then.
 	stacks : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	stacks = |document, token, source, focus| Engine.remount_on(
