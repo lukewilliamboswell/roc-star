@@ -274,6 +274,8 @@ async function check_limits(server, target) {
   const notes = await server.sql(`SELECT code, message FROM notes WHERE severity<>'info' AND (target_id=${target.target_id}${measured ? " OR target_id IS NULL" : ""})`);
   for (const { code, message } of notes) if (!reworded.includes(code) && !said.includes(plain(message))) fail(at, "limit", `the recording says "${message}" and the page does not`);
   if (measured && run.instrumented && !said.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
+  const top = await evaluate(`document.querySelector("main")?.innerText ?? ""`);
+  if ((target.status === "nothing_to_check") !== top.includes("NIL targets to check")) fail(at, "outcome", `the recorded status is ${target.status}, and the page says something else about having nothing to check`);
   if ((notes.length || target.trust_level !== "full" || (measured && run.instrumented)) && said.includes("lists nothing")) fail(at, "limit", "the page says that nothing was left out, and the recording holds a limit");
   if (target.trust_level === "caveat" && /does not (?:name|say why)/.test(said)) fail(at, "limit", "the page says that no reason is recorded, and there is one");
 }
