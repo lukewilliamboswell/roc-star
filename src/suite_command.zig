@@ -315,12 +315,13 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         \\UPDATE run_meta SET started_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now'), status='running',
         \\command=?1, executable=?2, os=?3, arch=?4, abi=?5, instrumented=?6, page_size=?7,
         \\headline_metric=?8, counter_backend=?9, counter_scope=?10, counter_verified=?11,
-        \\counter_overhead_insns=?12, clock_source=?13, clock_tick_ns=?14, realloc_always_copies=1
+        \\counter_overhead_insns=?12, clock_source=?13, clock_tick_ns=?14, realloc_always_copies=1,
+        \\lowering_policy=?15
         \\WHERE id=1
     , .{
         command.items,                              exe,                                                        @tagName(builtin.os.tag),                                                                                                                    @tagName(builtin.cpu.arch),                                                               @tagName(builtin.abi),
         @as(i64, @intFromBool(host.instrumented)),  if (pageSize()) |page| @as(?i64, @intCast(page)) else null, if (counters.available) "instructions" else "ns",                                                                                            if (linux_counter) "perf_event_open" else if (mac_counter) "proc_pid_rusage" else "none", if (linux_counter) "thread_user_only" else if (mac_counter) "process_user_kernel" else "none",
-        @as(i64, @intFromBool(counters.available)), @as(i64, @intCast(counters.overhead.instructions)),         if (native.windows) "QueryPerformanceCounter" else if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),
+        @as(i64, @intFromBool(counters.available)), @as(i64, @intCast(counters.overhead.instructions)),         if (native.windows) "QueryPerformanceCounter" else if (builtin.os.tag == .macos) "mach_absolute_time" else "clock_gettime(CLOCK_MONOTONIC)", profile.clockTickNs(),                                                                    if (std.c.getenv("ROC_STAR_POLICY")) |policy| std.mem.span(policy) else "lss-speed",
     });
     try environment.save(a, io, database);
     if (!counters.available) {

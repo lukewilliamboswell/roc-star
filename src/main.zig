@@ -5,6 +5,8 @@ const native = @import("native.zig");
 const abi = @import("roc_platform_abi.zig");
 const observation = @import("observation.zig");
 const quality = @import("quality_runner.zig");
+const commands = @import("commands.zig");
+const recorded_commands = @import("recorded_commands.zig");
 const bookkeeping = @import("allocation_bookkeeping.zig");
 const goals = @import("goals.zig");
 const alloc_profile = @import("perf/alloc_profile.zig");
@@ -1188,12 +1190,22 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
     } else if (std.mem.eql(u8, command, "report")) {
         suite.reportSaved(@intCast(argc.*), argv.*);
     } else if (std.mem.eql(u8, command, "serve")) {
+        recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, false);
     } else if (std.mem.eql(u8, command, "__suite_live")) {
+        recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, true);
     } else if (std.mem.eql(u8, command, "__suite_probe")) {
         suite.probeCli(@intCast(argc.*), argv.*);
     }
+}
+
+fn hasTarget(wanted: []const u8) bool {
+    initHost();
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    for (0..@intCast(benchTargetCount())) |i| if (std.mem.eql(u8, benchName(arena.allocator(), i), wanted)) return true;
+    return false;
 }
 
 fn dispatchCrashProbe(argc: c_int, argv: [*][*:0]u8) void {
