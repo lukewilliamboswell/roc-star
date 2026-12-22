@@ -101,6 +101,7 @@ find zig installation directory`. On Windows today:
 
 * `check-supply-chain`, `compiler-contracts`, `check-glue`, `docs`,
   `check-docs` and `site` work, and so does `blueprint shell`.
+* `check-report` works.
 * `test-targets` runs once `scripts\build_windows.ps1` has built the host
   with the Zig on `PATH`; see
   xref:development.adoc#generate-platform-inputs[Generate platform inputs].
@@ -588,7 +589,10 @@ host bindings and compares them with the committed file. One builder
 cross-compiles all three hosts around the locked inputs and assembles a
 single bundle. Linux and macOS runners download that bundle and run every
 case against it. Windows CI builds from source and runs native tests, Roc
-tests and representative targets. `CI required` aggregates these jobs.
+tests and representative targets. One job rebuilds the dashboard and compares
+the embedded files. Another runs `test-dashboard` against the bundle on Linux
+and Windows, and on macOS without the browser, and uploads the screenshots and
+findings. `CI required` aggregates these jobs.
 `release.yml`:: Do these exact bytes work? On a pull request it is a dry run
 under the version `0.0.1-dryrun`: it builds the bundle, the examples archive,
 the SBOM, the documentation archive and the release notes, and tests the
@@ -653,6 +657,56 @@ Compiler builtin oracles now live in `roc-lang/roc` under
 A multi-file example must live in its own directory with `main.roc` as
 its app root; the test driver enforces this so editor tooling can
 discover the project naturally.
+
+[#dashboard]
+== Dashboard
+
+The dashboard is a Roc application under `report/app`. The host embeds the
+files built from it, which are committed under `src/perf/assets`.
+
+[source,sh]
+----
+blueprint run check-report               # run its tests and compare the embedded files
+blueprint run check-report -- --update   # write the rebuilt files
+blueprint run test-dashboard             # record known failures and open every page
+----
+
+On Windows, run `roc scripts/test_dashboard.roc` with Zig on `PATH` in place of
+the last task.
+
+After changing `report/app`, run `check-report` with `--update`, commit
+`src/perf/assets` and rebuild the host. `--tests-only` stops after the expects
+and the interaction specs in `report/app/specs`, and `--skip-tests` leaves them
+out. The browser runtime comes from the roc-signals release that
+`report/app/main.roc` names, checked against the digests in
+`scripts/src/ReportAssets.roc`. The comparison is of uncompressed bytes.
+
+=== Test the dashboard on a recording
+
+`test-dashboard` needs a built host, Node.js 22 and Chrome or Chromium.
+Blueprint supplies Node.js on Linux and macOS. Name the browser with
+`--chrome PATH` or `CHROME` when it is not in the usual place. The task:
+
+. builds and records `tests/dashboard/checks.roc`, a suite with one known
+failure of every kind;
+. checks the recording with `tests/native/dashboard_artifact.zig`;
+. checks a recorded run that breaks its model with `validate`;
+. opens every page and tab in Chrome with `tests/dashboard/browser.mjs`, at
+desktop and phone widths and in both themes, and measures twice on one server;
+. runs every command the pages offer, unchanged, from an empty directory; and
+. compiles every Roc snippet they offer.
+
+`--bundle PATH` builds against a platform bundle, as CI does, and
+`--skip-browser` stops after the third step. Each failure names the page, the
+check and the rule. `.test-cache/dashboard` keeps the recording,
+`report/findings.json` with every place a rule fails, and
+`report/screenshots`. No test compares the screenshots: look at them when you
+change a page.
+
+When you add a kind of check or a verdict, add a target with that failure to
+`tests/dashboard/checks.roc` and its expected facts to
+`dashboard_artifact.zig`. When you add a rule to `tests/dashboard/audit.mjs`, add
+a defect it must find to `tests/dashboard/defects.html`.
 
 [#release-bundle]
 == Release bundle
