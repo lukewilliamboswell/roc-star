@@ -530,7 +530,7 @@ executable_path = |work, item| Path.join(Path.join(work, "executables"), item.na
 
 run_step! = |stage, settings, roc, item, work|
 	match stage {
-		Seed | Measure | Quality | Fuzz if !TargetSuites.members(settings.suites, item.name).is_empty() => suite_step!(stage, item, work, settings.outcomes, TargetSuites.members(settings.suites, item.name).map(|member| (member.name, if (member.expected_failure) 1 else 0)))
+		Seed | Measure | Quality | Fuzz if !TargetSuites.members(settings.suites, item.name).is_empty() => suite_step!(stage, roc, item, work, settings.outcomes, TargetSuites.members(settings.suites, item.name).map(|member| (member.name, if (member.expected_failure) 1 else 0)))
 		Check => run_quiet!(settings.verbose, roc, ["check", Path.to_os_str(item.path)], 0)
 		Test => run_quiet!(settings.verbose, roc, ["test", Path.to_os_str(item.path)], 0)
 		Build => {
@@ -557,7 +557,7 @@ run_step! = |stage, settings, roc, item, work|
 
 ## A single binary keeps heterogeneous properties, examples, baselines and
 ## failures independent across both supervised and raw engine invocations.
-suite_step! = |stage, item, work, outcomes, members| {
+suite_step! = |stage, roc, item, work, outcomes, members| {
 	selected_members : List((Str, I32))
 	selected_members = members
 	# Each case has its own directory: two suites may name a member alike.
@@ -565,6 +565,11 @@ suite_step! = |stage, item, work, outcomes, members| {
 	directory = Path.join(Path.join(Path.join(work, "suites"), item.name), stage_name(stage))
 	Path.create_all!(directory)?
 	executable = Script.command(Path.to_os_str(executable_path(work, item)))
+	plain = Path.join(directory, "suite-plain")
+	both_ways = stage == Measure and measured_both_ways.contains(item.name)
+	if both_ways {
+		run_quiet!(Bool.False, roc, ["build", Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(plain)}")], 0)?
+	}
 	for (name, failure_code) in selected_members {
 		selector = OsStr.from_str("--target=${name}")
 		stated = match expected_for(outcomes, "${item.name}/${name}") {
@@ -586,6 +591,12 @@ suite_step! = |stage, item, work, outcomes, members| {
 		output = executable.output!(args, directory)?
 		if output.status != Exited(expected) {
 			return Err(StepFailed("suite ${name} ${stage_name(stage)} failed\n${tail(output)}"))
+		}
+		if both_ways {
+			from_plain = Script.command(Path.to_os_str(plain)).output!(args, directory)?
+			if from_plain.status != output.status or from_plain.stdout_bytes != output.stdout_bytes {
+				return Err(StepFailed("suite allocation observations differ when built without --fuzz\ninstrumented: ${tail(output)}\nordinary: ${tail(from_plain)}"))
+			}
 		}
 		if stage == Quality or stage == Fuzz {
 			report_path = Path.join(Path.join(directory, name), "report.json")
@@ -1279,10 +1290,10 @@ tail = |output| {
 	Str.join_with(lines.drop_first(if (lines.len() > 30) lines.len() - 30 else 0), "\n")
 }
 
-## Cases with an example, goals and named regions, built with and without
-## `--fuzz` to compare what each build measures.
+## Cases with an example, goals, named regions and several members, built with
+## and without `--fuzz` to compare what each build measures.
 measured_both_ways : List(Str)
-measured_both_ways = ["qualityInputs", "qualityGoals", "starCounters"]
+measured_both_ways = ["qualityInputs", "qualityGoals", "starCounters", "qualitySuite"]
 
 ## Measure the actual property, requiring a completed observation inventory.
 ## Instrumented and ordinary builds must observe the same allocator statistics,
