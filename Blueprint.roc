@@ -94,7 +94,7 @@ config = [
 	# Run commands on small programs with a known answer, and check what each
 	# promise in tests/behaviours.json says a user sees.
 	Task("test-behaviours", [Use("dev"), Run(["roc-stable", "scripts/test_behaviours.roc"])]),
-	# Run one command of each shape that a recording offers, in each shell.
+	# Run the commands that roc-star offers, in each shell.
 	Task("test-commands", [Use("dev"), Run(["roc-stable", "scripts/test_commands.roc"])]),
 	# Models and recordings that test nothing must say so.
 	Task("test-models", [Use("dev"), Run(["roc-stable", "scripts/test_models.roc"])]),
