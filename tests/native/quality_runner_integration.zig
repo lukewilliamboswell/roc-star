@@ -364,6 +364,8 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(changed_agent, "verdict: baseline_changed (exit 1): 1 example needs acceptance");
     try expectContains(changed_agent, "- `first`: revision 2, accepted 1\n");
     try expectContains(changed_agent, "- record ceilings for them: `TARGET accept --agent`\n");
+    // A failure of roc-star itself is named only when there is one.
+    try std.testing.expect(std.mem.indexOf(u8, changed_agent, "infrastructure error") == null);
 
     // `accept` lowers ceilings and records changed examples by itself, and
     // refuses to raise one without --allow-increase.
@@ -538,6 +540,10 @@ pub fn main(init: std.process.Init) !void {
         const told = try suite.console(try std.fmt.allocPrint(allocator, "{s}-agent", .{case[0]}), &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, case[0], 1);
         try expectContains(told, "verdict: inconclusive (exit 1): the growth limit on allocs was not judged");
     }
+    // `check` cannot judge a growth limit. That takes away a pass, and never a
+    // failure that an example showed.
+    try expectString(try suite.run("growth-check", &.{ "check", "--max-growth=allocs:1" }, "", 1), "outcome", "inconclusive");
+    try expectString(try suite.run("growth-check-failing", &.{ "check", "--max-growth=allocs:1" }, "assertion", 1), "outcome", "finding");
     // Many inputs break a growth limit together, so no replay is offered.
     const grown = try suite.console("growth-exceeded", &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, "growth-exceeded", 1);
     try expectContains(grown, "- reproduce: many inputs broke this limit together");
