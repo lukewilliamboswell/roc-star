@@ -132,6 +132,22 @@ fn sources(comptime where: []const u8) Query {
     };
 }
 
+/// The text of the files that a profile is likely to show first comes with it,
+/// so that it does not appear late: those of the reader's own code where most
+/// of the CPU samples ended. The page asks for any other one by its id.
+fn firstSources(comptime probe: []const u8) Query {
+    return .{ .key = "source_texts", .statement =
+    \\WITH own AS (
+    \\ SELECT w.weight,(SELECT f.module FROM json_each(s.frame_ids_json) j JOIN frames f ON f.frame_id=j.value
+    \\  WHERE f.kind='roc' ORDER BY j.key DESC LIMIT 1) AS module
+    \\ FROM profile_weights w JOIN stacks s USING(stack_id) WHERE w.target_id=?1 AND w.series LIKE 'cpu%'
+    ++ probe ++
+        \\), cost AS (SELECT module,sum(weight) AS weight FROM own WHERE module IS NOT NULL GROUP BY module)
+        \\SELECT s.* FROM source_files s LEFT JOIN cost USING(module)
+        \\ WHERE length(s.content)<=262144 AND s.source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1
+    ++ probe ++ ") ORDER BY (s.path LIKE 'platform/%' OR s.path LIKE '%/platform/%' OR s.path LIKE 'stdlib/%'),coalesce(cost.weight,0) DESC,s.mtime_mismatch,s.path LIMIT 2" };
+}
+
 const bench = [_]Query{
     scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
     forCases("params", "bench_case_params", "case_id,param_name"),
@@ -197,6 +213,7 @@ const profile = [_]Query{
     scoped("lines", "profile_coverage_lines", "source_id,line"),
     scoped("functions", "profile_coverage_functions", "frame_id"),
     sources("source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1)"),
+    firstSources(""),
     .{ .key = "stacks", .statement = "SELECT * FROM stacks WHERE stack_id IN (SELECT stack_id FROM profile_weights WHERE target_id=?1) ORDER BY stack_id" },
     .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT p.frame_id FROM profile_coverage_functions p WHERE p.target_id=?1 UNION SELECT j.value FROM profile_weights p JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j WHERE p.target_id=?1) ORDER BY frame_id" },
 };
@@ -208,6 +225,7 @@ const profile_probe = [_]Query{
     .{ .key = "lines", .statement = "SELECT * FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2 ORDER BY source_id,line" },
     .{ .key = "functions", .statement = "SELECT * FROM profile_coverage_functions WHERE target_id=?1 AND probe_seq=?2 ORDER BY frame_id" },
     sources("source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2)"),
+    firstSources(" AND probe_seq=?2"),
     .{ .key = "stacks", .statement = "SELECT * FROM stacks WHERE stack_id IN (SELECT stack_id FROM profile_weights WHERE target_id=?1 AND probe_seq=?2) ORDER BY stack_id" },
     .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT p.frame_id FROM profile_coverage_functions p WHERE p.target_id=?1 AND p.probe_seq=?2 UNION SELECT j.value FROM profile_weights p JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j WHERE p.target_id=?1 AND p.probe_seq=?2) ORDER BY frame_id" },
 };
@@ -1193,6 +1211,7 @@ test "sources carry the reason a file was refused, and recordings without one st
     const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
     const now = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
     try std.testing.expectEqualStrings("declares nothing the build has", rowsOf(now, "sources")[0].object.get("mismatch_reason").?.string);
+    try std.testing.expectEqual(1, rowsOf(now, "source_texts")[0].object.get("source_id").?.integer);
     try writer.exec("ALTER TABLE source_files DROP COLUMN mismatch_reason; ALTER TABLE source_files DROP COLUMN verified");
     const before = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
     try std.testing.expect(rowsOf(before, "sources")[0].object.get("mismatch_reason").? == .null);

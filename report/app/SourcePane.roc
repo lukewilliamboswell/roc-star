@@ -471,7 +471,7 @@ SourcePane := [].{
 										),
 									],
 								),
-								SourcePane.view({ uid: p.uid, token: p.token.lift().lift().lift(), source: place.map(|s| s.id), gutter: costs, focus: place.map(|s| s.line), subject: place.map(|s| s.subject) }),
+								SourcePane.view({ uid: p.uid, data: p.data.lift().lift().lift(), token: p.token.lift().lift().lift(), source: place.map(|s| s.id), gutter: costs, focus: place.map(|s| s.line), subject: place.map(|s| s.subject) }),
 							],
 						)
 					},
@@ -511,21 +511,32 @@ SourcePane := [].{
 		}
 	}
 
+	## The text of a file that came with the target, or nothing.
+	sent : Decode.Slice, Str -> Decode.Row
+	sent = |data, id| Decode.rows(data, "source_texts").find_first(|r| Decode.text(r, "source_id") == id) ?? []
+
 	## The file with id `source`, read when it is shown. `focus` is a line to
 	## open at, or 0. `subject` says what is shown, such as a function's name.
-	view : { uid : Str, token : Signal(ctx, Str), source : Signal(ctx, Str), gutter : Signal(ctx, SourcePane.Gutter), focus : Signal(ctx, U64), subject : Signal(ctx, Str) } -> Elem(ctx)
+	view : { uid : Str, data : Signal(ctx, Decode.Slice), token : Signal(ctx, Str), source : Signal(ctx, Str), gutter : Signal(ctx, SourcePane.Gutter), focus : Signal(ctx, U64), subject : Signal(ctx, Str) } -> Elem(ctx)
 	view = |props| Engine.when(
 		props.source.map(|id| !id.is_empty()),
 		|| Engine.remount_on(
 			props.source,
-			|| Api.slice(
-				props.token,
-				props.source.map(|id| "/api/source/${id}"),
-				|body| {
-					file = body.map(|b| Decode.first(b, "source"))
-					SourcePane.pane(props.uid, file, props.gutter.lift(), props.focus.lift(), props.subject.lift())
-				},
-			),
+			|| {
+				held = props.data.map2(props.source, SourcePane.sent)
+				Engine.when(
+					held.map(|file| !file.is_empty()),
+					|| SourcePane.pane(props.uid, held, props.gutter, props.focus, props.subject),
+					|| Api.slice(
+						props.token,
+						props.source.map(|id| "/api/source/${id}"),
+						|body| {
+							file = body.map(|b| Decode.first(b, "source"))
+							SourcePane.pane(props.uid, file, props.gutter.lift(), props.focus.lift(), props.subject.lift())
+						},
+					),
+				)
+			},
 		),
 		|| Html.p("No source was recorded for this function.", "muted"),
 	)
