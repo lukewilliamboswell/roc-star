@@ -28,7 +28,7 @@ import src/SuiteServer
 import src/TargetSuites
 import src/WeaverCli
 
-Operation : [All, Build, Check, Fuzz, Seed, Serve, Test, Verdicts]
+Operation : [All, Bench, Build, Check, Fuzz, Seed, Serve, Test, Verdicts]
 
 RawCase : { expected_failure : Bool, name : Str, path : Str, seed_hex : Str, skip_fuzz : Bool, skip_seed : Bool }
 
@@ -89,6 +89,10 @@ main! = |raw_args| {
 			if cli_options.operation == Verdicts {
 				return verdict_step!(settings.verbose, roc, suite_root, work)
 			}
+			if cli_options.operation == Bench {
+				bench_seed_crash_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchSeedCrash.roc"), work)?
+				return bench_growth_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchGrowth.roc"), work)
+			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
 			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
 				fixture_root = match cli_options.platform_url {
@@ -109,6 +113,8 @@ main! = |raw_args| {
 					killed_suite_step!(Path.join(work, "suite-report/findings"), work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
 					solve_verdicts_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/solveVerdicts.roc")?, work)?
+					bench_seed_crash_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchSeedCrash.roc")?, work)?
+					bench_growth_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchGrowth.roc")?, work)?
 				}
 			}
 			Ok({})
@@ -121,7 +127,7 @@ cli_parser = Cli.assert_valid(
 		{
 			suite_root: Opt.single({ short: "", long: "suite-root", help: "Root containing examples and tests/targets.json. [default: .]", type: "path", parser: CliValues.path, default: Value(Path.utf8(".")) }),
 			max_total_time: Opt.u64({ short: "", long: "max-total-time", help: "Seconds allocated to each fuzz target. [default: 5]", default: Value(5) }),
-			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, verdicts, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
+			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, bench, verdicts, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
 			path_prefixes: Opt.str_list({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/; repeat for several. A prefix that no target has is an error." }),
@@ -149,6 +155,7 @@ operation_from_str = |value|
 		"fuzz" => Ok(Fuzz)
 		"seed" => Ok(Seed)
 		"serve" => Ok(Serve)
+		"bench" => Ok(Bench)
 		"test" => Ok(Test)
 		"verdicts" => Ok(Verdicts)
 		other => Err(UnknownOperation(other))
@@ -287,6 +294,7 @@ stages_for = |operation|
 		Build => [Build]
 		Seed => [Build, Seed, Measure, Quality]
 		Fuzz => [Build, Fuzz]
+		Bench => []
 		Serve => []
 		Verdicts => []
 		All => [Check, Test, Build, Seed, Measure, Quality, Fuzz]
@@ -442,11 +450,11 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 		}
 		if stage == Quality or stage == Fuzz {
 			report_path = Path.join(Path.join(directory, name), "report.json")
-			report : { target : Str, outcome : Str }
+			report : { target : Str, outcome : Str, examples : List({ name : Str }) }
 			report = Json.parse(Path.read_utf8!(report_path)?)?
 			wanted = match stated {
 				Ok(stated_report) => stated_report.outcome
-				Err(_) => if (expected == 0) "passed" else "finding"
+				Err(_) => if (expected != 0) "finding" else if (stage == Quality and report.examples.is_empty()) "nothing_to_check" else "passed"
 			}
 			if report.target != name or report.outcome != wanted {
 				return Err(StepFailed("suite selected the wrong property or report identity"))
@@ -849,6 +857,130 @@ verdict_table = [
 	{ program: Suite, args: ["--target=borrowed-words", "replay", "many", "--agent"], exit: 1, says: ["roc_crash"], never: ["performance_budget", "oom", "timeout"] },
 ]
 
+## One seed of three crashes at every size. `bench`, its report for an agent,
+## bench.json and the suite all fail and name the seed and its message.
+bench_seed_crash_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "bench-seed-crash")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "workload")
+	run_quiet!(verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	program = Script.command(Path.to_os_str(binary))
+	short = ["--time=0.05", "--min-time=0.02", "--no-cpu"]
+	for { arguments, wanted } in [
+		{ arguments: ["bench"].concat(short), wanted: "1 of 3 instances failed: seed 2: in run: [roc crashed] seed two always crashes" },
+		{ arguments: ["bench", "--agent"].concat(short), wanted: "verdict: FAIL (exit 1)" },
+		{ arguments: ["suite", "--only=bench", "--db=crash.sqlite", "--agent"], wanted: "seed two always crashes" },
+	] {
+		output = program.output!(arguments, directory)?
+		if output.status != Exited(1) or !Str.from_utf8_lossy(output.stdout_bytes).contains(wanted) {
+			return Err(StepFailed("${Str.join_with(arguments.map(OsStr.display), " ")} did not fail for the crashed seed\n${tail(output)}"))
+		}
+	}
+	report : { workloads : List({ cases : List({ failed : Str }) }) }
+	report = Json.parse(Path.read_utf8!(Path.join(directory, ".roc-star/bench/bench.json"))?)?
+	if !report.workloads.all(|workload| workload.cases.all(|c| c.failed.contains("seed 2"))) {
+		return Err(StepFailed("bench.json does not name the crashed seed: ${Str.inspect(report)}"))
+	}
+	Script.pass!("A benchmark with one crashed seed failed everywhere it is reported.")
+}
+
+## A declared growth limit: linear code never fails its own, and quadratic code
+## always does.
+bench_growth_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "bench-growth")
+	Path.create_all!(directory)?
+	build! = |name, arguments| {
+		binary = Path.join(directory, name)
+		run_quiet!(verbose, roc, ["build"].concat(arguments).concat([Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")]), 0)?
+		Ok(Script.command(Path.to_os_str(binary)))
+	}
+	report! = |{}| Path.read_utf8!(Path.join(directory, ".roc-star/bench/bench.json"))
+	short = ["--time=0.2", "--min-time=0.1", "--cpu-time=0.2"]
+	plain = build!("plain", ["--debug"])?
+
+	linear = plain.output!(["bench", "linear", "--no-cpu"].concat(short), directory)?
+	if linear.status != Exited(0) {
+		return Err(StepFailed("linear code failed its linear limit\n${tail(linear)}"))
+	}
+
+	failing = plain.output!(["bench", "quadratic", "--no-cpu", "--fail-on=max-growth,super-linear"].concat(short), directory)?
+	quadratic : GrowthReport
+	quadratic = Json.parse(report!({})?)?
+	if failing.status != Exited(1) or !Str.from_utf8_lossy(failing.stdout_bytes).contains("--fail-on=super-linear: quadratic: ") or !quadratic.workloads.all(|w| w.max_growth.judged and w.max_growth.over and !w.max_growth.note.is_empty()) {
+		return Err(StepFailed("quadratic code did not fail its linear limit\n${tail(failing)}"))
+	}
+	# The error of a time is what its rounds differ by.
+	if !quadratic.workloads.all(|w| w.cases.all(|c| c.rounds.len() > 1 and c.cpu_ns_error > 0 and c.rounds.fold(0, |sum, round| sum + round.runs) == c.runs)) {
+		return Err(StepFailed("the timed runs of a case are not spread over rounds: ${Str.inspect(quadratic)}"))
+	}
+
+	# A case stopped by the clock is not judged, and nothing failed.
+	late = plain.output!(["bench", "linear", "--no-cpu", "--timeout=0.001", "--agent"].concat(short), directory)?
+	late_text = Str.from_utf8_lossy(late.stdout_bytes)
+	if late.status != Exited(1) or !late_text.contains("verdict: INCONCLUSIVE (exit 1)") or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") {
+		return Err(StepFailed("a case over its deadline was called a failure\n${tail(late)}"))
+	}
+
+	# Neither three sizes nor a --fuzz build settles a time.
+	if quadratic.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns")) {
+		three = plain.output!(["bench", "quadratic on three sizes", "--no-cpu"].concat(short), directory)?
+		three_sizes : GrowthReport
+		three_sizes = Json.parse(report!({})?)?
+		three_text = Str.from_utf8_lossy(three.stdout_bytes)
+		if three.status != Exited(0) or !three_text.contains("is not judged") or !three_sizes.workloads.all(|w| !w.max_growth.judged) {
+			return Err(StepFailed("three sizes settled a limit on time\n${tail(three)}"))
+		}
+		fuzz = build!("fuzz", ["--fuzz"])?
+		distorted = fuzz.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
+		if distorted.status != Exited(0) or !Str.from_utf8_lossy(distorted.stdout_bytes).contains("a --fuzz build distorts time") {
+			return Err(StepFailed("a --fuzz build judged a limit on time\n${tail(distorted)}"))
+		}
+	}
+
+	# A limit that cannot be judged says why.
+	unusual = plain.output!(["bench", "instant", "sizes without a type", "fractions", "--no-cpu"].concat(short), directory)?
+	sizes : { workloads : List({ name : Str, axes : List({ metric : Str }), cases : List({ label : Str }), max_growth : { judged : Bool, note : Str } }) }
+	sizes = Json.parse(report!({})?)?
+	says = |name, words| sizes.workloads.any(|w| w.name == name and !w.max_growth.judged and w.max_growth.note.contains(words))
+	whole = sizes.workloads.any(|w| w.name == "sizes without a type" and w.cases.map(|c| c.label) == ["size 1024", "size 4096", "size 16384", "size 32768", "size 65536"] and !w.max_growth.note.contains("cannot"))
+	unusual_text = Str.from_utf8_lossy(unusual.stdout_bytes)
+	if !whole or !says("fractions", "sizes must be whole numbers") or !unusual_text.contains("WARNING: fractions: max_growth Constant cannot be judged on these cases") {
+		return Err(StepFailed("sizes were not read as the numbers they are: ${Str.inspect(sizes)}\n${tail(unusual)}"))
+	}
+	if sizes.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns")) and !says("instant", " clock: give it larger sizes") {
+		return Err(StepFailed("a run shorter than a clock tick gave another reason: ${Str.inspect(sizes)}"))
+	}
+
+	# Stacks deeper than a sample keeps are whole at both ends.
+	# They grow as their input does, and fail no limit on growth.
+	deep = plain.output!(["bench", "deep", "--fail-on=super-linear"].concat(short), directory)?
+	deep_report : { workloads : List({ cases : List({ unwind : { max_depth : U64, rooted : U64, samples : U64 } }) }) }
+	deep_report = Json.parse(report!({})?)?
+	stacks = deep_report.workloads.fold([], |cases, w| cases.concat(w.cases)).map(|c| c.unwind)
+	if deep.status != Exited(0) or !stacks.any(|unwind| unwind.max_depth > 3000) or !stacks.all(|unwind| unwind.rooted * 100 >= unwind.samples * 95) {
+		return Err(StepFailed("deep stacks did not reach the entry point: ${Str.inspect(stacks)}\n${tail(deep)}"))
+	}
+
+	# The second run is of the same program: no change of time is claimed.
+	_ = plain.output!(["bench", "linear", "--agent", "--no-cpu", "--output=again"].concat(short), directory)?
+	again = plain.output!(["bench", "linear", "--agent", "--no-cpu", "--output=again"].concat(short), directory)?
+	text = Str.from_utf8_lossy(again.stdout_bytes)
+	if again.status != Exited(0) or !text.contains("(not judged)") or text.contains("x more)") or text.contains("x less)") {
+		return Err(StepFailed("bench --agent claimed a change between two runs of one program\n${tail(again)}"))
+	}
+	Script.pass!("Growth limits, deep stacks and the change since the previous run claimed only what was measured.")
+}
+
+GrowthReport : {
+	workloads : List(
+		{
+			axes : List({ metric : Str }),
+			cases : List({ runs : U64, cpu_ns_error : F64, rounds : List({ runs : U64 }) }),
+			max_growth : { judged : Bool, over : Bool, note : Str },
+		},
+	),
+}
+
 ## Verify --policy, ROC_STAR_POLICY, suite worker inheritance, raw passthrough, and invalid policy errors.
 lowering_policy_checks! = |executable, directory| {
 	policy_dir = Path.join(directory, "policy-checks")
@@ -1079,6 +1211,10 @@ quality_step! = |roc, item, work, stated| {
 	checked = executable.output!(["check", "--report-dir=unbaselined"], directory)?
 	if checked.status != Exited(outcome_code(wanted.outcome)) {
 		return Err(StepFailed("declared examples did not end ${wanted.outcome}\n${tail(checked)}"))
+	}
+	# A target without an example has nothing to check, and only such a target.
+	if listed.stdout_bytes.is_empty() != Str.from_utf8_lossy(checked.stdout_bytes).contains("NIL targets to check") {
+		return Err(StepFailed("the check does not say whether it checked an example\n${tail(checked)}"))
 	}
 	if !wanted.goals.is_empty() {
 		require_report!(Path.join(directory, "unbaselined/report.json"), wanted)?

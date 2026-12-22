@@ -873,6 +873,7 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, probe_seq: i64, report
         if (try stmt.step() != .row) continue;
         const id = stmt.column(0).integer;
         stored_id.* = id;
+        if (str(get(c, "profile_missing"))) |why| try addCaveat(d, target, "profile_missing", try std.fmt.allocPrint(a, "At {s}, {s}. The times and counts there are complete.", .{ label, why }));
         try d.run("UPDATE bench_cases SET x_value=?,axis_name=?,axis_source=?,in_fit=?,at_floor=?,seed_spread_json=? WHERE case_id=?", .{ number(get(c, "x")), axis_name, axis_source, boolean(get(c, "in_fit")), boolean(get(c, "at_floor")), try asSql(a, get(c, "instances")), id });
         try benchParams(d, id, get(c, "sizes"), true);
         try saveWeights(d, "bench_profile_weights", "case_id", id, probe_seq, assets.stacks, get(c, "profiles"));
@@ -942,10 +943,15 @@ fn saveCeiling(a: Allocator, d: db.Database, target: i64, axis_name: []const u8,
         try saveGrowth(a, d, target, name, ceiling, axis, axis);
     }
     const declared = str(get(ceiling, "declared")) orelse return;
-    if (axes.len == 0 and !main_saved) try d.run(
-        "INSERT INTO bench_growth_fits(target_id,axis_name,slice_at_json,metric,points,class,max_growth_declared,max_growth_judged,unsettled_reason) VALUES (?1,?2,'null',?3,0,'unsettled',?4,0,'no axis to fit')",
-        .{ target, axis_name, headline, declared },
-    );
+    if (axes.len == 0 and !main_saved) {
+        // "max_growth Linear cannot be judged on these cases: WHY"
+        const note = str(get(ceiling, "note")) orelse "";
+        const why = if (std.mem.indexOf(u8, note, ": ")) |at| note[at + 2 ..] else "no axis to fit";
+        try d.run(
+            "INSERT INTO bench_growth_fits(target_id,axis_name,slice_at_json,metric,points,class,max_growth_declared,max_growth_judged,unsettled_reason) VALUES (?1,?2,'null',?3,0,'unsettled',?4,0,?5)",
+            .{ target, axis_name, headline, declared, why },
+        );
+    }
     const unjudged = try d.prepare("SELECT axis_name,unsettled_reason FROM bench_growth_fits WHERE target_id=?1 AND max_growth_declared IS NOT NULL AND max_growth_judged=0 ORDER BY fit_id LIMIT 1");
     defer unjudged.finalize();
     try unjudged.bindInt(1, target);

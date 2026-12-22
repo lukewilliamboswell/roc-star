@@ -39,6 +39,7 @@ pub extern "kernel32" fn GetProcessId(*anyopaque) callconv(.winapi) u32;
 extern "kernel32" fn PeekNamedPipe(*anyopaque, ?*anyopaque, u32, ?*u32, ?*u32, ?*u32) callconv(.winapi) c_int;
 extern "kernel32" fn QueryPerformanceFrequency(*u64) callconv(.winapi) c_int;
 extern "kernel32" fn QueryPerformanceCounter(*u64) callconv(.winapi) c_int;
+extern "kernel32" fn QueryThreadCycleTime(isize, *u64) callconv(.winapi) c_int;
 
 pub const isatty = if (windows) _isatty else std.c.isatty;
 pub const getpid = if (windows) _getpid else std.c.getpid;
@@ -67,6 +68,35 @@ pub fn frequency() u64 {
     var hz: u64 = undefined;
     if (QueryPerformanceFrequency(&hz) == 0) unreachable;
     return hz;
+}
+
+/// CPU time charged to the calling thread, in units of `threadUnitNs`. It
+/// stands still while the thread waits or another program has its CPU.
+pub fn threadTime() u64 {
+    if (windows) {
+        const current_thread: isize = -2;
+        var cycles: u64 = 0;
+        return if (QueryThreadCycleTime(current_thread, &cycles) != 0) cycles else 0;
+    }
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// The length of a unit of `threadTime`. Windows counts at a fixed rate that
+/// it does not name; the most counted in a stretch of time is of a stretch in
+/// which nothing else had the CPU.
+pub fn threadUnitNs() f64 {
+    if (!windows) return 1;
+    var most: f64 = 0;
+    for (0..20) |_| {
+        const t0 = nowNs();
+        const c0 = threadTime();
+        while (nowNs() - t0 < 200_000) {}
+        const c1 = threadTime();
+        most = @max(most, @as(f64, @floatFromInt(c1 -| c0)) / @as(f64, @floatFromInt(nowNs() - t0)));
+    }
+    return if (most > 0) 1 / most else 0;
 }
 
 pub fn nowNs() u64 {

@@ -30,7 +30,7 @@ idle_models! = |temporary| {
 	binary = build!(temporary, "tests/targets/fixtures/idleModels.roc", "idle-models")?
 	no_step = "No step was taken, so no rule was tested"
 	dead_guard = "An action can never happen: no state that the rules allow satisfies its guard"
-	unchecked = "Not checked: whether a run from `init` ever takes action 1 (Wrap)."
+	not_reached = "No run from `init` ever takes action 1 (Wrap): every state that a run can reach was visited."
 	beyond_byte = "A state of the walk enables 257 events, and a byte can choose only the first 256 of them."
 	for (name, code, stdout, also) in [
 		("tested", 0, "tested: passed\n", ""),
@@ -46,12 +46,14 @@ idle_models! = |temporary| {
 		("proof-tested", 0, "proof-tested: passed\n", ""),
 		("proof-no-action", 1, "proof-no-action: inconclusive\n  ${no_step}\n", ""),
 		("proof-no-step", 1, "proof-no-step: inconclusive\n  ${no_step}\n", ""),
-		("proof-unreached-guard", 0, "proof-unreached-guard: passed\n", unchecked),
+		("proof-unreached-guard", 0, "proof-unreached-guard: passed\n", not_reached),
+		("proof-chain", 0, "proof-chain: passed\n", ""),
 		("proof-dead-guard", 1, "proof-dead-guard: failed\n  ${dead_guard}\n", ""),
 		("k-proof-tested", 0, "k-proof-tested: passed\n", ""),
 		("k-proof-no-action", 1, "k-proof-no-action: inconclusive\n  ${no_step}\n", ""),
 		("k-proof-no-step", 1, "k-proof-no-step: inconclusive\n  ${no_step}\n", ""),
-		("k-proof-unreached-guard", 0, "k-proof-unreached-guard: passed\n", unchecked),
+		("k-proof-unreached-guard", 0, "k-proof-unreached-guard: passed\n", not_reached),
+		("k-proof-chain", 0, "k-proof-chain: passed\n", ""),
 		("k-proof-dead-guard", 1, "k-proof-dead-guard: failed\n  ${dead_guard}\n", ""),
 		("walk-256", 0, "walk-256: passed\n", ""),
 		("walk-257", 0, "walk-257: passed\n", "Limit: ${beyond_byte}"),
@@ -59,11 +61,11 @@ idle_models! = |temporary| {
 		output = binary.output!([OsStr.from_str("--target=${name}"), "check"], temporary)?
 		require!(name, output, code, [stdout], [also])?
 	}
-	for name in ["proof-tested", "k-proof-tested", "walk-256"] {
+	for name in ["proof-tested", "proof-chain", "k-proof-tested", "k-proof-chain", "walk-256"] {
 		full = binary.output!([OsStr.from_str("--target=${name}"), "check", "--agent"], temporary)?
 		require!("an agent's report of ${name}", full, 0, [], [])?
 		said = "${Str.from_utf8_lossy(full.stdout_bytes)}${Str.from_utf8_lossy(full.stderr_bytes)}"
-		if said.contains("Not checked: ") or said.contains(" can choose only the first 256") {
+		if said.contains("No run from `init`") or said.contains(" can choose only the first 256") {
 			return Err(CheckFailed("${name} has nothing left out, but says so:\n${said}"))
 		}
 	}
@@ -95,7 +97,7 @@ idle_models! = |temporary| {
 			"[inconclusive] model_mutants idle-mutant: 0/1 killed",
 			"[inconclusive] model_mutants idle-baseline: baseline does not pass",
 			"can stop for good after Send, Ack",
-			unchecked,
+			not_reached,
 			beyond_byte,
 		],
 	)?
@@ -108,7 +110,7 @@ idle_models! = |temporary| {
 		[
 			"\"code\": \"no_step_taken\"",
 			"\"code\": \"trigger_never_held\"",
-			"\"code\": \"action_reach_unchecked\"",
+			"\"code\": \"action_not_reached\"",
 			"\"code\": \"walk_events_beyond_byte\"",
 			"\"verdict\": \"Vacuous\"",
 			"\"verdict\": \"vacuous\"",
