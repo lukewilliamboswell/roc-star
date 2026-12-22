@@ -129,10 +129,6 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         const summary_path = try std.fs.path.join(allocator, &.{ worker_output_directory.?, "summary.md" });
         try std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), summary_path);
     }
-    if (modeIs("explore-memory") and std.mem.eql(u8, input, "original entropy")) {
-        writeErr("[roc-star memory limit] used 99 MiB, over the limit of 64 MiB\n");
-        std.c._exit(1);
-    }
     quality.time_limit.begin();
     defer quality.time_limit.end();
     if (modeIs("blocked") and first) sleepSeconds(60);
@@ -276,10 +272,9 @@ pub fn main(init: std.process.Init) !void {
             writeErr("[roc-star budget exceeded] growth of allocs: 2.00 (r2 0.99) claimed at most 1.00\n");
             std.c._exit(77);
         }
-        // The engine blames the input that runs when it looks at the memory.
-        if (modeIs("explore-memory") or modeIs("explore-memory-once")) {
-            writeErr("==1== ERROR: libFuzzer: out-of-memory (used: 99Mb; limit: 64Mb)\n");
-            std.c._exit(71);
+        if (modeIs("explore-memory") or modeIs("explore-memory-unclear")) {
+            writeErr(if (modeIs("explore-memory")) "[roc-star memory limit] one input held 99 MiB, over the limit of 64 MiB\n" else "[roc-star memory unclear] process 99 MiB, input 3 MiB, limit 64 MiB\n");
+            std.c._exit(77);
         }
         if (modeIs("explore-stopped")) stopFromOutside();
         if (modeIs("explore-host-error")) {

@@ -1016,9 +1016,10 @@ const host_signs = [_][2][]const u8{
 const engine_signs = [_][2][]const u8{
     // A Roc crash in `raw` ends in an abort, which libFuzzer reports so too.
     .{ "ERROR: libFuzzer: deadly signal", "native_crash" },
-    .{ "ERROR: libFuzzer: out-of-memory", "oom" },
 };
-/// libFuzzer goes by the clock, so its own limit proves nothing about an input.
+/// libFuzzer goes by the clock, and by the memory of the whole process, so its
+/// own limits prove nothing about an input.
+const engine_memory = "ERROR: libFuzzer: out-of-memory";
 const engine_timeout = "ERROR: libFuzzer: timeout after ";
 
 /// What libFuzzer said on this line, after the process id it starts with.
@@ -1039,6 +1040,9 @@ const LogSigns = struct {
     corpus_read: bool = false,
     /// The input was given up before it had used its time.
     held: ?time_limit.Progress = null,
+    /// The process passed the memory limit, and no input is known to have.
+    memory: ?memory_limit.Unclear = null,
+    engine_memory: bool = false,
 
     fn read(self: *LogSigns, line: []const u8) void {
         if (engineLine(line)) |said| {
@@ -1047,11 +1051,13 @@ const LogSigns = struct {
                 const seconds = std.fmt.parseInt(u64, after[0 .. std.mem.indexOfScalar(u8, after, ' ') orelse after.len], 10) catch 0;
                 self.held = .{ .cpu_ms = time_limit.unknown, .wall_ms = seconds *| 1000 };
             };
-            for (engine_signs, [_]usize{ 1, 20 }) |sign, strength| if (std.mem.startsWith(u8, said, sign[0])) self.note(sign[1], strength);
+            if (std.mem.startsWith(u8, said, engine_memory)) self.engine_memory = true;
+            for (engine_signs, [_]usize{1}) |sign, strength| if (std.mem.startsWith(u8, said, sign[0])) self.note(sign[1], strength);
             return;
         }
         if (std.mem.startsWith(u8, line, "#") and std.mem.indexOf(u8, line, "\tINITED ") != null) self.corpus_read = true;
         if (time_limit.readHeld(line)) |used| self.held = used;
+        if (memory_limit.readUnclear(line)) |used| self.memory = used;
         for (host_signs, 2..) |sign, strength| if (std.mem.startsWith(u8, line, sign[0])) self.note(sign[1], strength);
     }
 
@@ -1111,7 +1117,7 @@ const ChildEnd = struct {
     fn of(termination: ChildResult, signs: LogSigns) ChildEnd {
         if (termination.passed()) return .{ .cause = .passed, .signs = signs };
         // What the engine says while it writes such an input down is no failure.
-        if (signs.held != null) return .{ .cause = .stopped, .signs = signs };
+        if (signs.held != null or signs.memory != null or signs.engine_memory) return .{ .cause = .stopped, .signs = signs };
         // A failure that was written down stands, whatever ended the process.
         if (signs.kind) |kind| return .{ .cause = .failed, .kind = kind, .signs = signs };
         // The process judges its input itself (time_limit.zig), long before the
@@ -1129,6 +1135,8 @@ const ChildEnd = struct {
     /// Why a run that was stopped has no verdict.
     fn why(self: ChildEnd, allocator: Allocator) []const u8 {
         if (self.signs.held) |used| return time_limit.why(allocator, used) catch stopped_reason;
+        if (self.signs.memory) |used| return memory_limit.why(allocator, used) catch stopped_reason;
+        if (self.signs.engine_memory) return "libFuzzer stopped the run at its own memory limit, which counts the whole process, so no input is known to be at fault";
         if (self.timed_out) return "the run did not end in time, and how much processor time it used is not known, so it is not known to be slow";
         return stopped_reason;
     }
@@ -1186,8 +1194,7 @@ test "only a line of the host or of libFuzzer names a failure" {
         .{ "==x== ERROR: libFuzzer: timeout after 1 seconds", null },
         .{ "==12== ERROR: libFuzzer: timeout after 1 seconds", null },
         .{ time_limit.mark ++ "used 1020 ms of processor time, over the limit of 1000 ms", "timeout" },
-        .{ "==12== ERROR: libFuzzer: out-of-memory (used: 65Mb; limit: 64Mb)", "oom" },
-        .{ "==12== ERROR: libFuzzer: out-of-memory (malloc(99))", "oom" },
+        .{ memory_limit.mark ++ "one input held 65 MiB, over the limit of 64 MiB", "oom" },
         .{ "==12== ERROR: libFuzzer: deadly signal", "native_crash" },
         .{ "[roc-star out of memory] 9 bytes", "oom" },
         .{ "[roc crashed] out of memory", "roc_crash" },
@@ -1226,7 +1233,7 @@ test "a child that something else stopped is no finding" {
     }
     // Neither is one that was given up before it had used its time, whatever
     // libFuzzer says while it writes the input down.
-    for ([_][]const u8{ time_limit.held_mark ++ "after 10000 ms, 3 ms of processor time", "==1== ERROR: libFuzzer: timeout after 10 seconds" }) |line| {
+    for ([_][]const u8{ time_limit.held_mark ++ "after 10000 ms, 3 ms of processor time", "==1== ERROR: libFuzzer: timeout after 10 seconds", memory_limit.unclear_mark ++ "process 90 MiB, input 3 MiB, limit 60 MiB", "==1== ERROR: libFuzzer: out-of-memory (used: 65Mb; limit: 64Mb)" }) |line| {
         var signs: LogSigns = .{};
         signs.read(line);
         signs.read("==1== ERROR: libFuzzer: deadly signal");
@@ -1441,39 +1448,6 @@ fn judge(ending: Ending) Judgement {
     if (ending.accepted == 0) return .{ .outcome = .inconclusive };
     if (ending.growth) |why| return .{ .outcome = .inconclusive, .reason = why };
     return .{ .outcome = .passed };
-}
-
-/// A campaign that passed its memory limit blames the input that ran when the
-/// engine looked, though the inputs before it may have used the memory. That
-/// input is a finding only if it passes the limit in a process of its own.
-/// `again` is how that run ended, or null if the input was too large to be
-/// captured.
-fn judgeMemory(again: ?ChildEnd) Judgement {
-    const end = again orelse return .{ .outcome = .inconclusive, .reason = "the campaign passed its memory limit, and the input that was running is too large to be run on its own" };
-    return switch (end.cause) {
-        .stopped => .{ .outcome = .inconclusive, .reason = stopped_reason },
-        .host => .{ .outcome = .infrastructure_error },
-        .failed => .{ .outcome = .finding, .kind = end.kind },
-        .passed => .{ .outcome = .inconclusive, .reason = "the campaign passed its memory limit, and the input that was running did not do so on its own; an input before it may have used the memory, or many together" },
-    };
-}
-
-test "a memory failure is a finding only of an input that fails on its own" {
-    const Case = struct { ?ChildEnd, []const u8, ?[]const u8 };
-    for ([_]Case{
-        .{ .{ .cause = .failed, .kind = "oom" }, "finding", "oom" },
-        // What it does on its own is what it does, whatever hid it before.
-        .{ .{ .cause = .failed, .kind = "roc_crash" }, "finding", "roc_crash" },
-        .{ .{ .cause = .passed }, "inconclusive", null },
-        .{ .{ .cause = .stopped }, "inconclusive", null },
-        .{ .{ .cause = .host }, "infrastructure_error", null },
-        .{ null, "inconclusive", null },
-    }) |case| {
-        const judged = judgeMemory(case[0]);
-        try std.testing.expectEqualStrings(case[1], @tagName(judged.outcome));
-        try std.testing.expectEqualDeep(case[2], judged.kind);
-        try std.testing.expectEqual(judged.outcome == .inconclusive, judged.reason != null);
-    }
 }
 
 /// Budgets and worst-case search options (src/perf/search.zig), forwarded to
@@ -2449,9 +2423,9 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
         std.c._exit(0);
     }
     if (!commandIs(mode, "run")) fail("invalid worker mode");
-    if (argc == 10 and !memory_limit.watch(std.fmt.parseUnsigned(u64, std.mem.span(argv[9]), 10) catch fail("invalid worker protocol"))) fail("--memory-limit cannot be kept: this program needs more than that before it reads an input, or this system does not say how much a program uses");
+    if (argc == 10) memory_limit.set(std.fmt.parseUnsigned(u64, std.mem.span(argv[9]), 10) catch fail("invalid worker protocol"));
+    if (!memory_limit.canBeKept()) fail("--memory-limit cannot be kept: this program needs more than that before it reads an input, or this system does not say how much a program uses");
     const result = adapter.run_one(allocator, input, capture) catch |err| failError(err);
-    memory_limit.enforce();
     const observations = std.json.parseFromSlice(std.json.Value, allocator, result.observations_json, .{}) catch |err| failError(err);
     const diagnostic = if (result.diagnostics_json) |bytes| (std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| failError(err)).value else null;
     const wire = WorkerWire{
@@ -2834,7 +2808,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
     report.coverage_counters = health.coverage_read;
     const blind = missingFeedback(health);
     const campaign_end = try ChildEnd.read(allocator, log_path, log_span, termination);
-    var judged = judge(.{
+    const judged = judge(.{
         .end = campaign_end,
         .timed_out = termination.timed_out,
         .attempted = report.attempted,
@@ -2884,27 +2858,6 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         report.original_input_sha256 = try allocator.dupe(u8, &std.fmt.bytesToHex(health.input_sha256, .lower));
         report.original_input_complete = health.input_sequence % 2 == 0 and health.input_captured == health.input_length;
     }
-    if (judged.kind) |kind| if (commandIs(kind, "oom")) {
-        const start = try logSize(log_path);
-        var again: ?ChildEnd = null;
-        var ended: ChildResult = .{};
-        if (report.original_input_complete) {
-            const result_path = try std.fs.path.join(allocator, &.{ report_dir, "repeated.json" });
-            const repeat_path = try std.fs.path.join(allocator, &.{ report_dir, "repeated.shared" });
-            const repeated = try mapHealth(allocator, repeat_path, .ordinary);
-            defer repeated.unmap();
-            ended = try runChild(allocator, &.{ executable, "__quality-worker", report.original_input.?, result_path, "run", "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", try milliseconds(allocator, options.timeout_ms), repeat_path, try std.fmt.allocPrint(allocator, "{d}", .{options.memory_limit orelse default_memory_limit}) }, log_path, inputDeadline(options.timeout_ms));
-            again = try ChildEnd.read(allocator, log_path, .{ .offset = start, .length = (try logSize(log_path)) - start }, ended);
-        }
-        judged = judgeMemory(again);
-        report.status = judged.status();
-        report.finding_kind = judged.kind;
-        // The run on its own is what a replay shows, so its words count.
-        if (again) |end| if (end.cause == .host or end.cause == .failed) {
-            report.log = .{ .offset = start, .length = (try logSize(log_path)) - start };
-            report.termination = ended;
-        };
-    };
     if (health.breadcrumb_length != 0) {
         const count: usize = @intCast(@min(health.breadcrumb_length, health.breadcrumb.len));
         const raw = health.breadcrumb[0..count];
