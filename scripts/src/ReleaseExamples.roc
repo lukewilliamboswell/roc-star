@@ -33,7 +33,7 @@ ReleaseExamples := [].{
 		}
 		var $names = []
 		for item in inventory.cases {
-			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/targets/") or Script.starts_with(item.path, "tests/trace/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
+			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
 				return Err(InvalidTargetInventory)
 			}
 			if item.seed_hex.to_utf8().len() % 2 != 0 or !Integrity.is_hex(item.seed_hex, item.seed_hex.to_utf8().len()) {
@@ -117,7 +117,7 @@ ReleaseExamples := [].{
 					}
 				}
 				AutomationIO.json!(Path.join(staging, "release.json"), manifest)?
-				Path.write_utf8!(Path.join(staging, "README.md"), "# roc-star ${manifest.version} examples\n\nThese are the repository's examples at the commit of release ${manifest.version}. Each application depends on that release's platform bundle:\n\n    ${manifest.platform_url}\n\nApplication sources differ only in that dependency, and no example pins a compiler. The archive adds the shared test specification, seeds, and local harness metadata. The release was built and tested with Roc `${manifest.compiler}`.\n\n```sh\nroc build --fuzz examples/jsonRoundTrip.roc\n./examples/jsonRoundTrip run\n```\n")?
+				Path.write_utf8!(Path.join(staging, "README.md"), "# roc-star ${manifest.version} examples\n\nThese are the repository's examples at the commit of release ${manifest.version}. Each application depends on that release's platform bundle:\n\n    ${manifest.platform_url}\n\nApplication sources differ only in that dependency, and no example pins a compiler. Each example's opening comment says what it shows, the commands to run from its own directory, and a bug to try. The archive adds the shared test specification, seeds, and local harness metadata. The release was built and tested with Roc `${manifest.compiler}`.\n\n```sh\ncd examples/csvExport\nroc build --fuzz main.roc\n./main check\n./main run --time=10\n```\n")?
 				_ = ReleaseExamples.validate_release!(staging)?
 				# Retain the local harness metadata inside the canonical examples tree.
 				metadata = "examples/.roc-star"

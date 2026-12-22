@@ -248,7 +248,7 @@ stack-push-pop: failed
   input: { initial: [], pushed: 7 }
 ----
 
-These lines hold no paths, times or counts, so a script or a test can compare
+These lines hold no paths, times or numbers of attempts, so a script or a test can compare
 them exactly. Everything else goes to standard error, including the saved input
 and the commands to run next. With `--agent`, the report replaces both.
 

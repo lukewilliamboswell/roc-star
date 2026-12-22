@@ -18,7 +18,12 @@
 /platform/targets/x64mingw/*.obj
 /platform/targets/*/SHA256SUMS
 /platform/targets/*/NATIVE_LIBRARIES.json
+# What the commands in the examples' comments build and write.
 /examples/**/main
+/examples/midpoint
+/examples/**/*.exe
+/examples/**/*.sqlite
+!/examples/cartTrace/capture.sqlite
 
 # Generated tooling bytecode and release staging.
 __pycache__/

@@ -588,10 +588,12 @@ the SBOM, the documentation archive and the release notes, and tests the
 archive against the bundle on Linux and macOS. `Release required` aggregates it.
 `nightly.yml`:: Does the latest release still work with today's compiler? It
 runs daily; see xref:development.adoc#release-bundle[Release bundle].
-`fuzz.yml`:: Can a longer search find a failing example input? Once a day
-on `trunk`, the job fuzzes each example in `tests/targets.json` for a few
-seconds with the pinned compiler. It runs
-`blueprint run test-targets -- --operation fuzz --campaign-dir DIR --path-prefix examples/`. The corpus
+`fuzz.yml`:: Can a longer search find a failing input? Once a day
+on `trunk`, the job fuzzes the examples, and the property, model and solver
+targets under `tests/`, for a few seconds each with the pinned compiler. It runs
+`blueprint run test-targets -- --operation fuzz --campaign-dir DIR` with a
+`--path-prefix` for each directory. A prefix that matches no target is an
+error, so a moved directory cannot drop out of the search unnoticed. The corpus
 under `DIR/corpus/` carries over between runs through the Actions cache. Each
 target's failing inputs are kept under `DIR/failures/` and uploaded as the
 `fuzz-failures` artifact. Every target runs before the job fails. Reproduce a
@@ -639,8 +641,16 @@ Separately, the runner checks after every input that the target freed
 everything it allocated, and fails the input otherwise. Pass
 `--no-detect-leaks` to a run to turn that off.
 
-The applications under `examples/` are an end-user gallery and should
-prefer `Fuzz.target`, typed generators, and the `.Fuzz` record builder.
+The applications under `examples/` are for somebody who is new to roc-star.
+Keep them few. Each one solves a problem a Roc developer would recognize and
+teaches one thing. Its opening comment says what it shows, gives commands that
+work from its own directory on every platform, names a one-line bug to try with
+the output that bug produces, and says what to change to adapt it. Every
+example is a case in `tests/targets.json`. A test, a benchmark or a malformed
+input belongs under `tests/`: properties of Roc's builtins in
+`tests/targets/properties/`, workloads in `tests/targets/bench/`, and larger
+models, solver targets and recordings in `tests/model/`, `tests/solve/` and
+`tests/trace/`.
 Compiler builtin oracles now live in `roc-lang/roc` under
 `test/builtin-oracles/`.
 A multi-file example must live in its own directory with `main.roc` as

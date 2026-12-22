@@ -362,7 +362,7 @@ jobs:
       - name: Build and run representative Windows targets
         shell: pwsh
         run: |
-          roc build --fuzz --output=out/ci/list.exe examples/listConcatLength.roc
+          roc build --fuzz --output=out/ci/list.exe tests/targets/properties/listConcatLength.roc
           ./out/ci/list.exe check
           ./out/ci/list.exe run --time=1 --report-dir=out/ci/list_rep
           roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc
