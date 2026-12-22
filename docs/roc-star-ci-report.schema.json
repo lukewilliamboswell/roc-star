@@ -376,7 +376,8 @@
             "invalid_metrics",
             "trace_violation",
             "incomplete_observations",
-            "invalid_observations"
+            "invalid_observations",
+            "undecided"
           ]
         },
         "duration_ms": {
@@ -396,6 +397,13 @@
         "metric_valid": {
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "undecided": {
+          "description": "Why a trace target decided nothing about this recording, when `outcome` is `undecided`.",
+          "type": [
+            "string",
             "null"
           ]
         },
