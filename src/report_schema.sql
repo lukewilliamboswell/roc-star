@@ -5,6 +5,10 @@ CREATE TABLE run_meta (
     started_at_utc TEXT NOT NULL,
     finished_at_utc TEXT,
     status TEXT NOT NULL,
+    -- 1: the suite holds a lock on this file until it is done with it.
+    -- A recording that says 'running' and is not locked has lost its suite.
+    -- NULL or no column: not recorded, so a reader cannot tell.
+    writer_lock INTEGER,
     command TEXT NOT NULL,
     git_rev TEXT,
     git_branch TEXT,
@@ -63,6 +67,9 @@ CREATE TABLE targets (
     -- One plain sentence saying what failed or why the target did not run.
     -- NULL when nothing failed.
     failure_reason TEXT,
+    -- What ended the target from outside before it was judged. NULL when its
+    -- own worker ended it. No column: recorded by 0.11 or earlier.
+    stopped_by TEXT CHECK (stopped_by IN ('interrupted', 'deadline', 'signal', 'host')),
     started_ms INTEGER,
     duration_ms INTEGER,
     config_json TEXT,
@@ -776,6 +783,14 @@ SELECT t.target_id, t.seq_order, t.name, t.kind, t.module_hint, t.status, t.trus
 FROM targets t
 ORDER BY t.seq_order;
 
+-- The targets that were not checked: never started, not finished when the
+-- recording was last written, or stopped with the suite. None of them passed.
+CREATE VIEW v_not_run AS
+SELECT t.target_id, t.seq_order, t.name AS target_name, t.kind, t.status, t.stopped_by
+FROM targets t
+WHERE t.status IN ('pending', 'running') OR t.stopped_by = 'interrupted'
+ORDER BY t.seq_order;
+
 -- The recorded runs. Those of later probes are in bench_run_samples.
 CREATE VIEW v_bench_run_health AS
 SELECT c.target_id, c.case_id, c.label, c.x_value, s.run_idx,
@@ -820,7 +835,8 @@ SELECT m.mutant_id, m.target_id, m.slot, m.name AS mutant_name, m.name,
 FROM mutant_results m;
 
 -- A score needs a baseline that passes: without one no mutant was tried, and
--- `mutation_score_pct` is NULL. `baseline_ok` is NULL when it did not finish.
+-- `mutation_score_pct` is NULL. It is NULL too when the suite stopped before
+-- every mutant was tried. `baseline_ok` is NULL when it did not finish.
 CREATE VIEW v_spec_mutation_score AS
 SELECT t.target_id, t.name AS target_name, t.kind,
        s.baseline_ok,
@@ -828,10 +844,13 @@ SELECT t.target_id, t.name AS target_name, t.kind,
        coalesce(s.killed_mutants, coalesce(sum(CASE WHEN m.outcome IN ('Killed', 'KilledByCrash') THEN 1 ELSE 0 END), 0)) AS killed_mutants,
        coalesce(s.survived_mutants, coalesce(sum(CASE WHEN m.outcome = 'Survived' THEN 1 ELSE 0 END), 0)) AS survived_mutants,
        coalesce(s.crashed_mutants, coalesce(sum(CASE WHEN m.outcome = 'KilledByCrash' THEN 1 ELSE 0 END), 0)) AS crashed_mutants,
-       coalesce(s.errored_mutants, coalesce(sum(CASE WHEN m.outcome = 'Error' THEN 1 ELSE 0 END), 0)) AS errored_mutants,
+       coalesce(s.errored_mutants, coalesce(sum(CASE WHEN m.outcome = 'Error' THEN 1 ELSE 0 END), 0))
+           - coalesce(sum(CASE WHEN m.phase = 'skipped' THEN 1 ELSE 0 END), 0) AS errored_mutants,
+       coalesce(sum(CASE WHEN m.phase = 'skipped' THEN 1 ELSE 0 END), 0) AS not_run_mutants,
        coalesce(
            s.mutation_score_pct,
            CASE
+               WHEN sum(CASE WHEN m.phase = 'skipped' THEN 1 ELSE 0 END) > 0 THEN NULL
                WHEN coalesce(s.baseline_ok, 0) = 0 THEN NULL
                WHEN coalesce(s.total_mutants, count(m.mutant_id)) = 0 THEN NULL
                ELSE ROUND(100.0 * coalesce(s.killed_mutants, sum(CASE WHEN m.outcome IN ('Killed', 'KilledByCrash') THEN 1 ELSE 0 END)) / coalesce(s.total_mutants, count(m.mutant_id)), 2)
@@ -929,6 +948,8 @@ SELECT CASE t.status
        END AS priority,
        t.target_id, t.seq_order, t.name AS target_name, t.kind, t.status, t.trust_level,
        CASE
+           WHEN t.stopped_by = 'deadline' THEN 'resource_or_horizon_ceiling'
+           WHEN t.stopped_by IS NOT NULL THEN 'artifact_or_environment_drift'
            WHEN t.kind IN ('solve', 'model_explore') AND (
                EXISTS (
                    SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict IN ('Disagreement', 'InvalidProof')
@@ -1021,6 +1042,7 @@ SELECT CASE t.status
            ELSE 'code_defect'
        END AS repair_class,
        CASE
+           WHEN t.stopped_by IS NOT NULL THEN t.stopped_by
            WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
                SELECT 1 FROM mutant_summaries ms WHERE ms.target_id = t.target_id AND ms.baseline_ok = 0
            ) THEN 'baseline_failed'
@@ -1054,10 +1076,12 @@ SELECT CASE t.status
        END AS failure_mode,
        t.summary_line, t.failure_reason
 FROM targets t
-WHERE t.status IN ('error', 'finding', 'inconclusive', 'passed_bounded')
+-- Those that were not checked are in v_not_run.
+WHERE t.status NOT IN ('pending', 'running') AND t.stopped_by IS NOT 'interrupted' AND (
+   t.status IN ('error', 'finding', 'inconclusive', 'passed_bounded')
    OR t.trust_level IN ('caveat', 'degraded')
    OR EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.severity <> 'info')
-   OR (t.kind = 'model_explore' AND EXISTS (SELECT 1 FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0))
+   OR (t.kind = 'model_explore' AND EXISTS (SELECT 1 FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0)))
 ORDER BY priority ASC, t.seq_order ASC;
 
 CREATE VIEW v_assurance_summary AS
@@ -1139,11 +1163,14 @@ WITH base AS (
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.total_mutants ELSE NULL END AS total_mutants,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.killed_mutants ELSE NULL END AS killed_mutants,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.baseline_ok ELSE NULL END AS baseline_ok,
-           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.errored_mutants ELSE NULL END AS errored_mutants,
+           CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.errored_mutants - (SELECT count(*) FROM mutant_results r WHERE r.target_id = t.target_id AND r.phase = 'skipped') ELSE NULL END AS errored_mutants,
+           (SELECT count(*) FROM mutant_results r WHERE r.target_id = t.target_id AND r.phase = 'skipped') AS not_run_mutants,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN ms.survived_mutants ELSE NULL END AS survived_mutants,
            CASE WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN coalesce(
                ms.mutation_score_pct,
-               CASE WHEN ms.baseline_ok = 1 AND ms.total_mutants > 0 THEN ROUND(100.0 * ms.killed_mutants / ms.total_mutants, 2) END
+               CASE WHEN ms.baseline_ok = 1 AND ms.total_mutants > 0 AND NOT EXISTS (
+                   SELECT 1 FROM mutant_results r WHERE r.target_id = t.target_id AND r.phase = 'skipped'
+               ) THEN ROUND(100.0 * ms.killed_mutants / ms.total_mutants, 2) END
            ) ELSE NULL END AS mutation_score_pct,
            CASE
                WHEN t.kind IN ('model_mutants', 'fuzz_mutants') THEN coalesce(
@@ -1211,7 +1238,9 @@ joined AS (
            pf.status AS paired_fuzz_status,
            coalesce(
                pms.mutation_score_pct,
-               CASE WHEN pms.baseline_ok = 1 AND pms.total_mutants > 0 THEN ROUND(100.0 * pms.killed_mutants / pms.total_mutants, 2) END
+               CASE WHEN pms.baseline_ok = 1 AND pms.total_mutants > 0 AND NOT EXISTS (
+                   SELECT 1 FROM mutant_results r WHERE r.target_id = pms.target_id AND r.phase = 'skipped'
+               ) THEN ROUND(100.0 * pms.killed_mutants / pms.total_mutants, 2) END
            ) AS paired_mutation_score_pct
     FROM base b
     LEFT JOIN targets pf ON pf.target_id = b.paired_fuzz_id
@@ -1405,6 +1434,7 @@ SELECT j.target_id,
                                    CASE WHEN j.mutation_score_pct IS NOT NULL THEN ' (' || CAST(j.mutation_score_pct AS INTEGER) || '%)' ELSE '' END ||
                                    CASE WHEN j.survived_mutants > 0 THEN ' · ' || j.survived_mutants || ' survived' ELSE '' END ||
                                    CASE WHEN j.errored_mutants > 0 THEN ' · ' || j.errored_mutants || ' errored' ELSE '' END ||
+                                   CASE WHEN j.not_run_mutants > 0 THEN ' · ' || j.not_run_mutants || ' not run' ELSE '' END ||
                                    CASE WHEN j.timeouts > 0 THEN ' · ' || j.timeouts || ' timed out' ELSE '' END ||
                                    CASE WHEN j.invalid_reductions > 0 THEN ' · ' || j.invalid_reductions || ' invalid reductions' ELSE '' END ||
                                    CASE WHEN j.bounded_misses > 0 THEN ' · ' || j.bounded_misses || ' bounded misses' ELSE '' END
