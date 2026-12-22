@@ -56,14 +56,27 @@ DashboardOffers := [].{
 	).kept
 
 	## A script that runs the text as someone would who pasted it, and ends
-	## with its exit code.
+	## with its exit code. A search ends after the time the recording gave it,
+	## and not after the minute that is the default: a longer one would check
+	## the search again, and not the command.
 	script : Command -> { name : Str, source : Str }
-	script = |command| if command.shell == "powershell" {
-		# Windows PowerShell reads a file without this mark in the ANSI code page.
-		{ name: "command.ps1", source: "\u(FEFF)${command.text}\nexit $LASTEXITCODE\n" }
-	} else {
-		{ name: "command.sh", source: "${command.text}\n" }
+	script = |command| {
+		text = if ["rerun", "minimize"].contains(command.action) {
+			"${command.text} ${DashboardOffers.search_time}"
+		} else {
+			command.text
+		}
+		if command.shell == "powershell" {
+			# Windows PowerShell reads a file without this mark in the ANSI code page.
+			{ name: "command.ps1", source: "\u(FEFF)${text}\nexit $LASTEXITCODE\n" }
+		} else {
+			{ name: "command.sh", source: "${text}\n" }
+		}
 	}
+
+	## How long the suite of the fixture and the commands search.
+	search_time : Str
+	search_time = "--time=5"
 
 	## The shells to run a command in. The two PowerShells pass quotes to a
 	## program differently, so a quoted command must work in both.
@@ -111,6 +124,10 @@ DashboardOffers := [].{
 
 offer : Str, Str, Str -> DashboardOffers.Command
 offer = |shell, action, outcome| { page: "p", shell, action, outcome, text: "x --target='a b'" }
+
+## script limits only a command that searches, and leaves its text as it is.
+expect DashboardOffers.script(offer("sh", "rerun", "finding")).source == "x --target='a b' --time=5\n"
+	and DashboardOffers.script(offer("sh", "replay", "finding")).source == "x --target='a b'\n"
 
 ## expected_exit wants a replay of a failing input to fail again.
 expect DashboardOffers.expected_exit(offer("sh", "replay", "finding")) == Ok(1)

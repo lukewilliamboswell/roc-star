@@ -747,8 +747,8 @@ failure of every kind;
 desktop and phone widths and in both themes, and measures twice on one server;
 . steps through every check and compares positions on each frame with
 `tests/dashboard/motion.mjs`;
-. runs one offered command of each shape, unchanged, in each of its shells and
-from an empty directory; and
+. runs one offered command of each shape, in each of its shells and from an
+empty directory, with searches limited to five seconds as in the recording; and
 . compiles every Roc snippet they offer.
 
 `--bundle PATH` builds against a platform bundle, as CI does, and
