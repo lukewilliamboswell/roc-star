@@ -458,6 +458,10 @@ and `model_rules.verdict` says so:
 |Nothing broke the rule in the states that were searched. A limit stopped the
 search, or the result depends on a reduction or a state fingerprint.
 
+|`vacuous`
+|The search covered every state and the trigger of this `leads_to` rule held in
+none of them, so the rule was not tested. The target is `inconclusive`.
+
 |`unreached`
 |The search covered every state and none satisfies the goal.
 
