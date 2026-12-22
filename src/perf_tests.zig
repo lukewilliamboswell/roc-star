@@ -8,6 +8,7 @@ test {
     _ = @import("perf/counters.zig");
     _ = @import("perf/capture.zig");
     _ = @import("perf/frames_x64.zig");
+    _ = @import("perf/growth_limit.zig");
     _ = @import("perf/model.zig");
     _ = @import("perf/origins.zig");
     _ = @import("perf/report.zig");
