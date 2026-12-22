@@ -278,10 +278,18 @@ Solve := [].{
 		shl_wrap : Uint, U8 -> Uint
 		shl_wrap = |Uint.(a), count| Uint.(Shift(Left, a, count))
 
-		## Shift right by a fixed count, taken modulo the width as in Roc:
-		## `x.shr_wrap(1)` is `x // 2`.
+		## Shift right by a fixed count, taken modulo the width, filling with
+		## zeros: `x.shr_wrap(1)` is `x // 2`. This is `shr_wrap` on `U8` to
+		## `U64`. On `I8` to `I64` Roc copies the sign bit instead: use
+		## [`shr_signed`](#Solve.Uint.shr_signed) for those.
 		shr_wrap : Uint, U8 -> Uint
 		shr_wrap = |Uint.(a), count| Uint.(Shift(Right, a, count))
+
+		## Shift right by a fixed count, taken modulo the width, copying the
+		## sign bit, as `shr_wrap` does on `I8` to `I64`: 128 in 8 bits is
+		## -128, and shifted right by 1 it is 192, which is -64.
+		shr_signed : Uint, U8 -> Uint
+		shr_signed = |Uint.(a), count| Uint.(Shift(RightSigned, a, count))
 
 		## The same number at another width. Crashes when it does not fit.
 		## Widening first is how to compute with a bit to spare:
@@ -453,8 +461,10 @@ Solve := [].{
 		shl_by : Uint, Uint -> Uint
 		shl_by = |Uint.(a), Uint.(count)| Uint.(ShiftBy(Left, a, count))
 
-		## Logical right shift by a symbolic `count` (taken modulo the width of
-		## `a`, matching Roc `shr_wrap`). `count` may have any width `1..=64`.
+		## Right shift by a symbolic `count` (taken modulo the width of `a`),
+		## filling with zeros, as `shr_wrap` does on `U8` to `U64`. On `I8` to
+		## `I64` Roc copies the sign bit, which this does not. `count` may have
+		## any width `1..=64`.
 		shr_by : Uint, Uint -> Uint
 		shr_by = |Uint.(a), Uint.(count)| Uint.(ShiftBy(Right, a, count))
 

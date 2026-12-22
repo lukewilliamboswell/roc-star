@@ -102,7 +102,7 @@ SolveDsl := [].{
 		BitNot(Expr, Span),
 		LogNot(Expr, Span),
 		BinArith(ArithOp, Expr, Expr, Span),
-		Shift([Left, Right], Expr, U8, Span),
+		Shift([Left, Right, RightSigned], Expr, U8, Span),
 		ShiftBy(ShiftDir, Expr, Expr, Span),
 		Bits(Expr, U8, U8, Span),
 		Concat(Expr, Expr, Span),
@@ -1001,7 +1001,11 @@ SolveDsl := [].{
 						Int(n) => if n > 255 {
 							return Err(fmt_err(cnt_tok.span, "shift count must fit in U8 (0..255)"))
 						} else {
-							$acc = Expr.(Shift(d, $acc, n.to_u8_wrap(), tok.span))
+							shift = match d {
+								Left => Left
+								Right => Right
+							}
+							$acc = Expr.(Shift(shift, $acc, n.to_u8_wrap(), tok.span))
 							$p = $p + 2
 						}
 						_ => return Err(fmt_err(cnt_tok.span, "shift count must be an integer literal 0..255 (use '${fn_hint}(x, count)' for variable shifts)"))
