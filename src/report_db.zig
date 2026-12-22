@@ -1135,7 +1135,7 @@ test "v_repair_queue fixes dead solve branch and classifies new formal-methods d
         \\  (8,'symbolic_inductive','Holds','Proved'),
         \\  (9,'bfs_search','Holds','Exhausted');
         \\INSERT INTO worker_notes(target_id,severity,code,trust_level,message) VALUES
-        \\  (1,'caveat','solve_certify_budget_exceeded','caveat','DRUP replay hit conflict budget'),
+        \\  (1,'caveat','solve_certify_budget_exceeded','caveat','LRAT replay hit conflict budget'),
         \\  (2,'caveat','solve_redundant_given','caveat','Redundant hypothesis'),
         \\  (3,'caveat','solve_disabled_by_truth_false','caveat','Disabled by false premise'),
         \\  (4,'caveat','solve_vacuous_disjunction','caveat','Vacuous disjunction'),
@@ -1237,7 +1237,7 @@ test "v_assurance_summary summarizes all four disciplines and paired links in on
     try std.testing.expectEqual(@as(i64, 3), stmt.column(3).integer);
     try std.testing.expectEqual(@as(f64, 4.0), stmt.column(4).real);
     try std.testing.expectEqualStrings("arith_fuzz", stmt.column(5).text);
-    try std.testing.expectEqualStrings("3/3 proved · DRUP certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget", stmt.column(8).text);
+    try std.testing.expectEqualStrings("3/3 proved · LRAT certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget", stmt.column(8).text);
 
     // 2. Fuzz target
     try std.testing.expectEqual(.row, try stmt.step());
@@ -1254,7 +1254,7 @@ test "v_assurance_summary summarizes all four disciplines and paired links in on
     // 4. Symbolic model_explore target
     try std.testing.expectEqual(.row, try stmt.step());
     try std.testing.expectEqualStrings("ring_sym", stmt.column(0).text);
-    try std.testing.expectEqualStrings("Proved (k=3) · DRUP certified", stmt.column(8).text);
+    try std.testing.expectEqualStrings("Proved (k=3) · LRAT certified", stmt.column(8).text);
 
     // 5. Mutants target
     try std.testing.expectEqual(.row, try stmt.step());
