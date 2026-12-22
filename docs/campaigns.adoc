@@ -299,7 +299,7 @@ file in `.roc-star/minimized/` unless you name an `OUTPUT`, and `retain` writes 
 |`--format=MODE` |`validate` only: `auto` (default; `*.itf.json` selects `itf`), `sqlite`, or `itf`. Do not mix `.itf.json` and SQLite sources in one invocation.
 |`--crash-probes=MODE` |Crash-contract isolation: `auto` (default; `fork` on POSIX, `reexec` on Windows), `fork`, or `reexec` (also `ROC_STAR_CRASH_PROBE_MODE`); see xref:target-design.adoc#verify-expected-crashes[Verify expected crashes].
 |`--max-crash-probes=N` |Maximum crash probes per input (default `64`, max `256`).
-|`--crash-probe-timeout-ms=MS` |Per-probe timeout in milliseconds (default `2000`, max `600000`).
+|`--crash-probe-timeout-ms=MS` |Time from a crash probe until it crashes, in milliseconds (default `2000`, max `600000`).
 |`--require-crash-probes` |Exit `2` when passed to `explore` or `run` (crash probes execute only in `check`, `replay`, and `suite`).
 |`--query=SQL` |`validate` only: the same statement on the command line.
 |`--integrity=SQL` |`validate` only: for a database without `trace_integrity`, one `SELECT` that returns one row with the columns `lost` and `ended`, and optionally `records`.

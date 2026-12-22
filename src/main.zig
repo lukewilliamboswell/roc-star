@@ -536,6 +536,14 @@ fn crashProbeFailInput(msg: []const u8) noreturn {
     finishRocFailure();
 }
 
+/// The probe could not run, which says nothing about the program under test.
+fn crashProbeHostError(msg: []const u8) noreturn {
+    writeErr("roc-star: ");
+    writeErr(msg);
+    writeErr("\n");
+    std.c._exit(2);
+}
+
 /// Star.crash_probe_enter! (hosted): Str, Str => U8.
 fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 {
     var tag_buf: [crash_probe.max_tag_bytes]u8 = undefined;
@@ -570,6 +578,7 @@ fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 
             .current_input = &crashProbeCurrentInput,
             .on_goal_matched = &crashProbeGoalMatched,
             .on_fail_input = &crashProbeFailInput,
+            .on_host_error = &crashProbeHostError,
         },
     );
 }
