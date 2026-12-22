@@ -915,11 +915,14 @@ Solve := [].{
 		member : v -> Claim,
 		equal : v, v -> Claim,
 		successor : Uint, List(v), v -> Claim,
+		settle : v -> Try({ value : v, numbers : List(U64) }, [Malformed]),
 	}
 
 	## Derive membership, equality and successor checks from a declaration.
 	## Check `valid` before using them. A declaration that transforms, duplicates
 	## or drops a free variable cannot describe a structural model domain.
+	## `settle` runs a value that has no free variables, and gives it back made
+	## of plain numbers, which it also lists.
 	domain : Vars(v) -> Domain(v) where [v.Symbolic]
 	domain = |Vars.(declare)| {
 		built = declare(symbolic)
@@ -930,6 +933,10 @@ Solve := [].{
 			member: |v| Claim.(SymbolicShape.member(schema, decls, encode_symbolic(v))),
 			equal: |a, b| Claim.(SymbolicShape.equal(encode_symbolic(a), encode_symbolic(b))),
 			successor: |Uint.(tag), branches, result| Claim.(SymbolicShape.successor(schema, decls, tag, branches.map(encode_symbolic), encode_symbolic(result))),
+			settle: |v| {
+				numbers = SymbolicShape.settle(schema, decls, encode_symbolic(v))?
+				Ok({ value: fill(Vars.(declare), numbers), numbers })
+			},
 		}
 	}
 

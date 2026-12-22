@@ -71,6 +71,13 @@ unreached = Model.symbolic_action(Wrap, |state| state.eq(2), |state| state)
 ## Leaves zero for one and stops there.
 leave = Model.symbolic_action(Send, |state| state.eq(0), |_| Solve.Uint.from_u8(1))
 
+## Each action needs the one before it: zero, one, two, three.
+chain = [
+	leave,
+	Model.symbolic_action(Ack, |state| state.eq(1), |_| Solve.Uint.from_u8(2)),
+	Model.symbolic_action(Wrap, |state| state.eq(2), |_| Solve.Uint.from_u8(3)),
+]
+
 proved = |name, actions| Model.prove_inductive_target({
 	name,
 	machine: counted(actions),
@@ -132,11 +139,13 @@ target = Star.suite([
 	proved("proof-no-action", []),
 	proved("proof-no-step", [unreached]),
 	proved("proof-unreached-guard", [leave, unreached]),
+	proved("proof-chain", chain),
 	proved("proof-dead-guard", [count_up, dead]),
 	proved_by_k("k-proof-tested", [count_up]),
 	proved_by_k("k-proof-no-action", []),
 	proved_by_k("k-proof-no-step", [unreached]),
 	proved_by_k("k-proof-unreached-guard", [leave, unreached]),
+	proved_by_k("k-proof-chain", chain),
 	proved_by_k("k-proof-dead-guard", [count_up, dead]),
 	walked("walk-256", 256),
 	walked("walk-257", 257),
