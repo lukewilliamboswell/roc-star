@@ -691,7 +691,10 @@ SuiteView := [].{
 												Engine.attr_s("aria-label", doc.map2(item, |d, r| "${Decode.text(r, "name")} (${Outcome.kind_name(Outcome.kind_of(d, r))}): ${Outcome.target(d, r).badge}")),
 											],
 											[
-												Engine.element("span", [Engine.class_s(doc.map2(item, |d, r| "suite-dot ${Outcome.tone_class(Outcome.target(d, r).tone)}")), Engine.attr("aria-hidden", "true")], []),
+												Engine.element("span", [Engine.class_s(doc.map2(item, |d, r| {
+													reading = Outcome.target(d, r)
+													"suite-dot ${Outcome.tone_class(reading.tone)} ${Outcome.sign(reading.is)}"
+												})), Engine.attr("aria-hidden", "true")], []),
 												Engine.text_s(item.map(|r| Decode.text(r, "name"))),
 												Html.span_s(doc.map2(item, |d, r| Outcome.target(d, r).badge), [Engine.class("suite-kind")]),
 											],

@@ -222,6 +222,14 @@ function gives_reason(text, reason) {
 
 /** Facts from SQLite that the first tab of a check must show. */
 async function check_facts(server, target, { first, all, badges, states }) {
+  // Sizes that can never judge a limit are a fault of the benchmark, so the top
+  // of the page names them and does not call the code slow.
+  const [unjudged] = await server.sql(`SELECT message FROM notes WHERE target_id=${target.target_id} AND code='max_growth_cannot_be_checked'`);
+  if (unjudged) {
+    const sizes = (await server.sql(`SELECT CAST(x_value AS INTEGER) AS size FROM bench_cases WHERE target_id=${target.target_id} AND probe_seq=0 ORDER BY x_value`)).map((c) => c.size);
+    if (!first.includes("cannot be checked") || !first.includes(`${sizes.length} sizes (${sizes.join(", ")})`)) fail(`${target.kind} "${target.name}"`, "verdict", `the page does not say that ${sizes.length} sizes cannot judge the limit`);
+    if (/grows faster|over the declared/.test(all)) fail(`${target.kind} "${target.name}"`, "verdict", "a limit without a verdict is called exceeded");
+  }
   const { sql } = server;
   const at = `${target.kind} "${target.name}"`;
   const has = (text, what, seen = first) => { if (!plain(seen).includes(plain(text))) fail(at, "fact", `${what} is recorded as "${clean(text)}" and is not on the page`); };

@@ -1637,16 +1637,6 @@ expect {
 		and Outcome.target([run, unjudged], row).sentence == "The Linear limit was not judged."
 }
 
-## Sizes that can never judge a limit are a fault of the benchmark. The page
-## gives the words of the recording, and does not call the code slow.
-expect {
-	said = "max_growth Linear cannot be checked. It has 2 sizes (1024, 4096). Try [256, 512, 1024, 2048, 4096]."
-	row = [("target_id", "2"), ("kind", "bench_workload"), ("status", "inconclusive"), ("trust_level", "caveat")]
-	notes = ("notes", [[("target_id", "2"), ("severity", "caveat"), ("code", "max_growth_cannot_be_checked"), ("message", said)]])
-	reading = Outcome.target([notes], row)
-	reading.badge == "Inconclusive" and reading.sentence == said
-}
-
 expect Outcome.machine_limits([("validity_json", "{\"machine_busy\":true,\"sentinel_drift\":-0.12}")]).len() == 2
 expect Outcome.machine_limits([("validity_json", "{\"machine_busy\":false,\"sentinel_drift\":null}")]).is_empty()
 
