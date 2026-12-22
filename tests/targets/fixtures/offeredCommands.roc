@@ -12,7 +12,7 @@ import pf.Star
 broken = Bool.True
 
 crashing = Fuzz.target_with({
-	name: "it's $HOME & a parser",
+	name: "it's \"$HOME\" & a parser",
 	generator: Fuzz.str,
 	test: |text| {
 		if broken and text.count_utf8_bytes() > 6 {
