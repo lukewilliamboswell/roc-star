@@ -154,8 +154,7 @@ MutantsView := [].{
 					],
 					subjects: Engine.const([]),
 					next: [
-						Engine.when(mutants.map(|ms| ms.any(|m| Decode.text(m, "outcome") == "Survived")), || Html.p("For each fault that was not caught, add a rule, a goal or an expect that fails when the fault is present. If the fault changes nothing that matters, remove the mutant.", ""), || Engine.text("")),
-						Engine.when(rows.map(|rs| MutantsView.baseline(rs.first() ?? []).tone == Bad), || Html.p("Make the check pass without a fault first. The mutants run only after that.", ""), || Engine.text("")),
+						Html.p_s(rows.map2(loaded, |rs, d| if d.cut { "" } else { MutantsView.advice(rs) }), []),
 					],
 					details: [
 						{ id: "inputs", label: "Inputs that caught a fault", hidden: with_input.map(|ms| ms.is_empty()), body: || Html.div("", [
@@ -175,6 +174,31 @@ MutantsView := [].{
 			])
 		}),
 	)
+
+	## What to do about these results. Nothing is said before they arrive.
+	advice : List(Decode.Row) -> Str
+	advice = |rows| {
+		real = MutantsView.ordered(rows)
+		outcome = |names| real.any(|m| names.contains(Decode.text(m, "outcome")))
+		if rows.is_empty() {
+			""
+		} else if MutantsView.baseline(rows.first() ?? []).tone == Bad {
+			"Make the check pass without a fault first. The mutants run only after that."
+		} else if real.is_empty() {
+			"Declare mutants for this check, then run it again. Until then nothing shows whether it can fail."
+		} else if outcome(["Survived"]) {
+			"For each fault that was not caught, add a rule, a goal or an expect that fails when the fault is present. If the fault changes nothing that matters, remove the mutant."
+		} else if real.all(|m| Outcome.mutant(m).tone == Good) and MutantsView.baseline(rows.first() ?? []).tone == Good {
+			"Nothing. The check caught every deliberate fault."
+		} else {
+			"Some faults have no answer yet. Give the check a longer time limit or a larger search limit, then run it again."
+		}
+	}
+
+	expect {
+		m = |outcome| [("slot", "1"), ("outcome", outcome), ("baseline_ok", "1"), ("baseline_status", "Holds")]
+		MutantsView.advice([m("Killed")]).starts_with("Nothing.") and !MutantsView.advice([m("Killed"), m("TimedOut")]).starts_with("Nothing.") and MutantsView.advice([]).is_empty()
+	}
 
 	figure : Decode.Row, Str -> Str
 	figure = |m, key| match Decode.uint_opt(m, key) { Ok(n) => Fmt.grouped(n), Err(_) => "" }
