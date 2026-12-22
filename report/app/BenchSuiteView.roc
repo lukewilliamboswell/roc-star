@@ -806,13 +806,13 @@ BenchSuiteView := [].{
 			),
 		).to_list()
 		(low, high) = (Stats.min(sizes), Stats.max(sizes))
-		more = if sizes.is_empty() or (sizes.len() > 2 and high >= 4 * low) {
+		# Four sizes can be judged. Without hardware counters a time needs five.
+		more = if Decode.rows(data, "notes").any(|n| Decode.text(n, "code") == "max_growth_cannot_be_checked") {
+			"use the sizes that the result names"
+		} else if sizes.is_empty() or (sizes.len() >= 4 and high >= 4 * low) {
 			""
-		} else if sizes.len() == 2 and high >= 4 * low {
-			middle = F64.pow(low * high, 0.5).round_to_u64_try() ?? 0
-			"add a third size, for example ${Fmt.grouped(middle)}"
 		} else {
-			"measure at least three sizes, the largest four times the smallest or more"
+			"measure at least five sizes, the largest four times the smallest or more"
 		}
 		build = if Decode.text(Decode.first(data, "run_meta"), "instrumented") == "1" {
 			"build without `--fuzz`"
@@ -834,10 +834,11 @@ BenchSuiteView := [].{
 			("growth", [[("metric", "ns"), ("class", "quadratic"), ("max_growth_declared", "Linear")].concat(over)]),
 		]
 		said = |instrumented, sizes, over| BenchSuiteView.limit_line(page(instrumented, sizes, over), "ns")
-		said("1", ["1024", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, add a third size, for example ${Fmt.grouped(2048)}, and build without `--fuzz`."
-			and said("1", ["1024", "2048", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, build without `--fuzz`."
-			and said("0", ["1024"], []).contains("at least three sizes")
-			and said("0", ["1024", "2048", "4096"], []) == "The Linear limit was not evaluated."
+		said("1", ["1024", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, measure at least five sizes, the largest four times the smallest or more, and build without `--fuzz`."
+			and said("1", ["512", "1024", "2048", "4096"], []) == "The Linear limit was not evaluated. To judge the growth, build without `--fuzz`."
+			and said("0", ["1024"], []).contains("at least five sizes")
+			and BenchSuiteView.advice(page("0", ["1024", "4096"], []).append(("notes", [[("code", "max_growth_cannot_be_checked")]]))) == "To judge the growth, use the sizes that the result names."
+			and said("0", ["512", "1024", "2048", "4096"], []) == "The Linear limit was not evaluated."
 			# A valid failure keeps its verdict and has no such advice.
 			and said("0", ["1024", "2048", "4096"], [("max_growth_judged", "1"), ("max_growth_over", "1")]) == "It is over the declared Linear limit."
 			and BenchSuiteView.advice(page("1", ["1", "2"], [("max_growth_judged", "1"), ("max_growth_over", "1")])).is_empty()
