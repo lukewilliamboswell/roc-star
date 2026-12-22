@@ -5,7 +5,7 @@
     (run-effect 1)
     (stub-http "saved probes" :url "/api/probes?target=6" :status 200 :body "{\"live\": [{\"enabled\": 1, \"busy\": 0}], \"probes\": []}")
     (run-effect 4)
-    (expect-text (test-id "check-failing") "A related target failed: rows survive, the fuzz target the inputs come from.")
+    (expect-text (test-id "check-failing") "A related target failed: Target 04 · Fuzz · rows survive, the fuzz target the inputs come from.")
     (expect-visible (test-id "profile-ticks"))
 (check (label "short"))
     (check (label "long"))

@@ -28,12 +28,27 @@ ModelView := [].{
 			token,
 			evidence_title: failures.map(
 				|xs| if xs.is_empty() {
-					"What was checked"
+					"New states at each distance from the start"
 				} else {
-					"How it fails"
+					"States and events"
 				},
 			),
+			has_figure: failures.map2(data, |xs, d| if (xs.is_empty()) !Decode.rows(d, "frontier").is_empty() else ModelView.drawn_failure(d).is_ok()),
+			caption: run.map(
+				|r| match Decode.uint_opt(r, "total_states") {
+					Ok(n) => "${Fmt.plural(n, "state", "states")} found"
+					Err(_) => ""
+				},
+			),
+			figure: [
+				Engine.when(
+					failures.map(|xs| !xs.is_empty()),
+					|| CheckPage.fresh(data, || ModelView.failing_graph(data)),
+					|| Chart.view("model-reach", "New states at each distance from the start", data.map2(run, |d, r| DrawModel.frontier(Decode.rows(d, "frontier"), r)), |_| []),
+				),
+			],
 			evidence: [
+				# The same path in words.
 				Engine.when(failures.map(|xs| !xs.is_empty()), || CheckPage.fresh(data, || ModelView.trace_panel(options, chosen, trace, run, active)), || Engine.text("")),
 				Engine.when(data.map(|d| Decode.missing(d, ["rules"]).is_empty() and Decode.rows(d, "rules").is_empty()), || Html.p("No rule or goal was recorded for this target.", "check-note"), || Engine.text("")),
 				Engine.when(
@@ -76,13 +91,110 @@ ModelView := [].{
 		})
 	}
 
+	## The states and events around a failure, where they are few enough to read
+	## without a scroll bar.
+	failing_graph : Signal(ctx, Decode.Slice) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	failing_graph = |data| Chart.view("model-failing", "States and events", data.map(|d| ModelView.drawn_failure(d) ?? DrawStateGraph.graph([])), |_| [])
+
+	drawn_failure : Decode.Slice -> Try(Chart.Layout, [TooLarge])
+	drawn_failure = |d| {
+		frame = DrawStateGraph.failing_graph(Decode.rows(d, "edges"), ModelView.last_step(d))
+		wide = match frame.room {
+			Exactly(n) => n
+			_ => 0
+		}
+		if frame.marks.is_empty() or wide > ModelView.graph_room.width or frame.height > ModelView.graph_room.height {
+			Err(TooLarge)
+		} else {
+			Ok(frame)
+		}
+	}
+
+	graph_room = { width: 760.U64, height: 900.U64 }
+
+	## The last step of the failing path, which the graph marks.
+	last_step : Decode.Slice -> DrawStateGraph.Fault
+	last_step = |data| {
+		first = Decode.rows(data, "traces").find_first(|r| Decode.text(r, "trace_purpose") == "counterexample") ?? []
+		id = Decode.text(first, "trace_id")
+		final = Decode.rows(data, "traces").keep_if(|r| Decode.text(r, "trace_id") == id).last() ?? []
+		if final.is_empty() or Decode.text(Decode.first(data, "run"), "verdict") != "Violated" {
+			DrawStateGraph.no_fault
+		} else {
+			{ from: ModelView.summary(final, "state_before_json"), event: Decode.text(final, "event_name"), to: ModelView.summary(final, "state_after_json"), says: "breaks the rule" }
+		}
+	}
+
+	## What to look at, from how the failing path ends.
+	look_at : Decode.Slice -> Str
+	look_at = |data| {
+		run = Decode.first(data, "run")
+		broken = Decode.rows(data, "rules").find_first(|r| ["violated", "unfulfilled", "stranded", "unreached"].contains(Decode.text(r, "verdict"))) ?? []
+		rule = if broken.is_empty() {
+			"the rule"
+		} else {
+			"`${Decode.text(broken, "name")}`"
+		}
+		id = Decode.text(Decode.rows(data, "traces").find_first(|r| Decode.text(r, "trace_purpose") != "goal_witness") ?? [], "trace_id")
+		final = Decode.rows(data, "traces").keep_if(|r| Decode.text(r, "trace_id") == id).last() ?? []
+		event = Decode.text(final, "event_name")
+		state = |key| {
+			text = ModelView.summary(final, key)
+			if ModelView.unknown_state(text) or text == "<crashed>" or text.count_utf8_bytes() > 90 {
+				""
+			} else {
+				"`${text}`"
+			}
+		}
+		(before, after) = (state("state_before_json"), state("state_after_json"))
+		here = |text| if text.is_empty() {
+			""
+		} else {
+			" in the state ${text}"
+		}
+		match Decode.text(run, "verdict") {
+			"Violated" => if event.is_empty() {
+				"Check the starting states of the model. One of them already breaks ${rule}."
+			} else {
+				"Check what allows `${event}`${here(before)}. This step breaks ${rule}."
+			}
+			"Crashed" => if event.is_empty() {
+				""
+			} else {
+				"Check how the model handles `${event}`${here(before)}. This step crashes."
+			}
+			"Deadlock" => "Decide whether the model may end${here(after)}. No event is possible there."
+			"Unfulfilled" => "Decide which event must leave the steps that repeat. Until one does, ${rule} is put off forever."
+			"Stranded" => "Check `${event}`${here(before)}. After this step ${rule} is out of reach."
+			"KeyCollision" => "Add to the key what differs between the two states at the end of the path."
+			"Unreached" => if Decode.text(run, "extent") == "Bounded" {
+				""
+			} else {
+				"Check which event should lead to ${rule}. The search tried every state and none of them reaches it."
+			}
+			"NotInductive" => "Add to the rule what else is always true of a state. The proof tried a state that the model may never reach."
+			_ => ""
+		}
+	}
+
+	## Every part of the sentence is in the recording.
+	expect {
+		step = |event, before, after| [("trace_id", "1"), ("trace_purpose", "counterexample"), ("event_name", event), ("state_before_json", "\"${before}\""), ("state_after_json", "\"${after}\"")]
+		page = |verdict, last| [("run", [[("verdict", verdict)]]), ("rules", [[("name", "one holds"), ("verdict", "violated")]]), ("traces", [step("", "0", "0"), last])]
+		ModelView.look_at(page("Violated", step("Enter", "1", "2"))) == "Check what allows `Enter` in the state `1`. This step breaks `one holds`."
+			and ModelView.look_at(page("Crashed", step("Enter", "...", "<crashed>"))) == "Check how the model handles `Enter`. This step crashes."
+			and ModelView.look_at(page("Holds", step("Enter", "1", "2"))).is_empty()
+			and ModelView.last_step(page("Violated", step("Enter", "1", "2"))) == { from: "1", event: "Enter", to: "2", says: "breaks the rule" }
+	}
+
 	## A search that stopped at a limit gives the same answer until its limit
 	## or the model changes.
 	advice : Decode.Slice -> Str
 	advice = |data| {
 		row = Decode.first(data, "target")
 		if Outcome.stopped_at(data, row).is_empty() {
-			return ""
+			return ModelView.look_at(data)
 		}
 		option = match Decode.text(Decode.assurance_for(data, Decode.text(row, "target_id")), "bounded_reason") {
 			"max_steps" => "`depth`"

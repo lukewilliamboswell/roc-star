@@ -626,7 +626,7 @@ DrawFlame := [].{
 	## Boxes are tints of the panel, so one ink reads on all of them in both
 	## themes. At most half colour keeps the text at 4.5:1 or better.
 	tint : Str, F64 -> Str
-	tint = |color, percent| "color-mix(in srgb, ${color} ${Fmt.fixed(percent.min(50), 0)}%, var(--panel))"
+	tint = |color, percent| "color-mix(in srgb, ${color} ${Fmt.fixed(percent.min(50), 0)}%, var(--surface, var(--panel)))"
 
 	layout : DrawFlame.Diff, U64, Str, Str, Bool -> Chart.Layout
 	layout = |{ left, right, .. }, zoom, query, selected, diff| {

@@ -120,6 +120,8 @@ SourcePane := [].{
 		has_cpu = r.cpu.total > 0
 		has_bytes = r.bytes.total > 0
 		has_hits = !r.coverage.is_empty()
+		# Some recordings only know that a line ran, not how often.
+		counted = r.coverage.any(|c| c.hits > 0)
 		# A counter can be on another line than the code it counts, so a line
 		# with a cost of its own did run whatever its counter says.
 		costly = |line| r.cpu.lines.contains(line) or r.bytes.lines.contains(line)
@@ -162,9 +164,11 @@ SourcePane := [].{
 					text: if c.hits > 0 {
 						"${Fmt.compact(c.hits.to_f64())}×"
 					} else if costly(c.line) {
-						"ran"
-					} else {
+						if (counted) "ran" else "yes"
+					} else if counted {
 						"0"
+					} else {
+						"no"
 					},
 					heat: 0,
 					missed: idle(c),
@@ -187,7 +191,17 @@ SourcePane := [].{
 		)
 		covered = r.coverage.count_if(|c| !idle(c))
 		{
-			columns: column(has_hits, "hits", "Times run", "How often the line ran in the coverage pass. \"ran\" means it had a cost but no count of its own", "")
+			columns: column(
+				has_hits,
+				"hits",
+				if (counted) "Times run" else "Ran",
+				if counted {
+					"How often the line ran in the coverage pass. \"ran\" means it had a cost but no count of its own"
+				} else {
+					"Whether the line had a cost. How often it ran was not recorded"
+				},
+				"",
+			)
 				.concat(column(has_cpu, "cpu", "CPU self", "Share of CPU samples taken on this line, with the builtins and host code it called", "var(--warnc)"))
 				.concat(column(has_cpu, "within", "CPU inclusive", "Share of CPU samples on this line or in anything it called", "var(--warnc)"))
 				.concat(column(has_bytes, "bytes", "Allocated self", "Bytes this line asked for, with the builtins it called", "var(--c0)")),
@@ -813,5 +827,5 @@ expect {
 ## A line with samples is never reported as one that never ran.
 expect {
 	g = SourcePane.gutter({ cpu: SourcePane.attribute(stacks, "cpu", "main", "roc"), bytes: { lines: Dict.empty(), total: 0 }, coverage: [{ line: 12, hits: 0 }, { line: 30, hits: 0 }] })
-	g.cells.get((12, "hits")).map_ok(|c| (c.text, c.missed)) == Ok(("ran", False)) and g.jumps.last().map_ok(|j| j.line) == Ok(30) and g.note.starts_with("1 of 2")
+	g.cells.get((12, "hits")).map_ok(|c| (c.text, c.missed)) == Ok(("yes", False)) and g.columns.first().map_ok(|c| c.label) == Ok("Ran") and g.jumps.last().map_ok(|j| j.line) == Ok(30) and g.note.starts_with("1 of 2")
 }
