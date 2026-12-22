@@ -23,6 +23,13 @@
     "goals"
   ],
   "properties": {
+    "limits": {
+      "description": "What this target cannot try, however long it runs. Empty when nothing is known to be left out.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "format": {
       "const": "roc-star-quality/2"
     },
@@ -383,10 +390,6 @@
             "error"
           ]
         },
-        "undecided": {
-          "description": "Why a trace target decided nothing about this recording, when the outcome is undecided.",
-          "type": ["string", "null"]
-        },
         "duration_ms": {
           "description": "Elapsed milliseconds for an example run in a suite, when recorded.",
           "type": [
@@ -404,6 +407,13 @@
         "metric_valid": {
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "undecided": {
+          "description": "Why a trace target decided nothing about this recording, when `outcome` is `undecided`.",
+          "type": [
+            "string",
             "null"
           ]
         },

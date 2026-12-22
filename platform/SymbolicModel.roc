@@ -68,8 +68,16 @@ SymbolicModel := [].{
 		Disagreement,
 	]
 
+	## - `Proved`: every rule holds in every reachable state. `reach_unchecked`
+	##   lists the index of each action not known to be possible in `init`.
+	##   Such an action may need other steps first, or may never happen in any
+	##   run: the proof does not say which.
+	## - `Vacuous`: no action can happen in `init`, so no rule was tested.
+	## - `VacuousAction`: no state that satisfies the `always` rules enables
+	##   this action.
 	InductionVerdict(state, event) : [
-		Proved({ actions_checked : U64, effort : Solve.Effort }),
+		Proved({ actions_checked : U64, reach_unchecked : List(U64), effort : Solve.Effort }),
+		Vacuous({ reason : [NoStep], effort : Solve.Effort }),
 		VacuousAction({ action_index : U64, effort : Solve.Effort }),
 		BaseViolated({ rule : Str, state : state }),
 		BaseCrashes({ rule : Str, state : state }),
@@ -98,8 +106,11 @@ SymbolicModel := [].{
 		GaveUp({ depth : U64, phase : [Step, Rest, ConfirmWitness(U64), Vacuity(U64)], effort : Solve.Effort }),
 	]
 
+	## `Proved`, `Vacuous` and `VacuousAction` mean what they mean in
+	## [`InductionVerdict`](#SymbolicModel.InductionVerdict).
 	KInductionVerdict(state, event) : [
-		Proved({ k : U64, effort : Solve.Effort }),
+		Proved({ k : U64, reach_unchecked : List(U64), effort : Solve.Effort }),
+		Vacuous({ reason : [NoStep], effort : Solve.Effort }),
 		VacuousAction({ action_index : U64, effort : Solve.Effort }),
 		Violated({ depth : U64, rule : Str, trace : List(event), states : List(state) }),
 		Deadlock({ depth : U64, rule : Str, trace : List(event), states : List(state) }),
@@ -276,9 +287,7 @@ SymbolicModel := [].{
 		}
 
 		if machine.actions.is_empty() {
-			goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
-			$tracker = goal_res.tracker
-			return Ok({ verdict: Proved({ actions_checked: 0, effort: $tracker.effort }), claims: $tracker.claims, counterexample: NoCounterexample, action_vacuity: [], goals: goal_res.goals })
+			return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, counterexample: NoCounterexample, action_vacuity: [], goals: [] })
 		}
 
 		# 3. Induction step: check each action independently.
@@ -399,12 +408,19 @@ SymbolicModel := [].{
 			}
 		}
 
-		# 6. Optional goal witness synthesis under remaining conflict budget.
+		# 6. A guard that some allowed state satisfies may still hold in no run.
+		first = first_steps(machine, unit_events, $tracker)?
+		$tracker = first.tracker
+		if first.none_possible {
+			return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, counterexample: NoCounterexample, action_vacuity, goals: [] })
+		}
+
+		# 7. Optional goal witness synthesis under remaining conflict budget.
 		goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
 		$tracker = goal_res.tracker
 
 		Ok({
-			verdict: Proved({ actions_checked: $checked, effort: $tracker.effort }),
+			verdict: Proved({ actions_checked: $checked, reach_unchecked: first.unchecked, effort: $tracker.effort }),
 			claims: $tracker.claims,
 			counterexample: NoCounterexample,
 			action_vacuity,
@@ -548,9 +564,7 @@ SymbolicModel := [].{
 		}
 
 		if machine.actions.is_empty() {
-			goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
-			$tracker = goal_res.tracker
-			return Ok({ verdict: Proved({ k: 1, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: goal_res.goals })
+			return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
 		}
 
 		var $k = 1
@@ -1153,10 +1167,15 @@ finish_k_inductive_proved = |machine, unit_events, cfg, k, tracker| {
 			}
 		}
 	}
+	first = first_steps(machine, unit_events, $tracker)?
+	$tracker = first.tracker
+	if first.none_possible {
+		return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity, goals: [] })
+	}
 	goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
 	$tracker = goal_res.tracker
 	Ok({
-		verdict: Proved({ k, effort: $tracker.effort }),
+		verdict: Proved({ k, reach_unchecked: first.unchecked, effort: $tracker.effort }),
 		claims: $tracker.claims,
 		action_vacuity,
 		goals: goal_res.goals,
@@ -1212,6 +1231,52 @@ check_action_vacuity = |machine, unit_events, tracker| {
 		$idx = $idx + 1
 	}
 	Ok({ outcome: AllSatisfiable, results: $results, tracker: $tracker })
+}
+
+## Which actions can happen in `init`. An action that can is part of a run, and
+## when none can there is no run to speak of. For any other action, only a
+## search from `init` could tell whether it ever happens, so it is `unchecked`.
+## So is one that the solver gave up on, which never counts as impossible.
+first_steps : SymbolicModel.Machine(state, event), List([Unit(event), NonUnit]), Tracker -> Try({ none_possible : Bool, unchecked : List(U64), tracker : Tracker }, SymbolicModel.Problem)
+first_steps = |machine, unit_events, tracker| {
+	var $tracker = tracker
+	var $unchecked = []
+	var $none_possible = Bool.True
+	var $idx = 0
+	for act in machine.actions {
+		can_happen = match unit_events.get($idx) {
+			Ok(Unit(ev)) => match (act.guard)(machine.init, ev).eval() {
+				Ok(Bool.True) => Yes
+				Ok(Bool.False) => No
+				Err(_) => Unknown
+			}
+			_ => if exhausted($tracker) {
+				Unknown
+			} else {
+				ran = run_find($tracker, "first_step_action_${$idx.to_str()}", "symbolic_first_step", act.event, |ev| (act.guard)(machine.init, ev))?
+				$tracker = ran.tracker
+				match ran.outcome {
+					Found(_) => Yes
+					None => No
+					GaveUp(_) => Unknown
+				}
+			}
+		}
+		match can_happen {
+			Yes => {
+				$none_possible = Bool.False
+			}
+			No => {
+				$unchecked = $unchecked.append($idx)
+			}
+			Unknown => {
+				$none_possible = Bool.False
+				$unchecked = $unchecked.append($idx)
+			}
+		}
+		$idx = $idx + 1
+	}
+	Ok({ none_possible: $none_possible, unchecked: $unchecked, tracker: $tracker })
 }
 
 ordered_goal_names : SymbolicModel.SortedRules(state, event, Solve.Claim) -> List(Str)

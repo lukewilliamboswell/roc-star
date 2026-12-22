@@ -2059,7 +2059,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
             // An agent's report names it among the findings.
             if (!agent.enabled) {
                 writeProblem(source.problem.?);
-                sayVerdict(allocator, label, .@"error", if (is_itf) "the trace file could not be read" else "the database could not be read");
+                sayVerdict(allocator, label, .@"error", unreadReason(source.*));
             }
             continue;
         };
@@ -2213,6 +2213,14 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
         writeFd(2, summary.items);
     }
     std.c._exit(exit_code);
+}
+
+/// Why a source gave no recording, without the path that its verdict's name
+/// already stands for.
+fn unreadReason(source: Source) []const u8 {
+    const problem = source.problem.?;
+    if (std.mem.startsWith(u8, problem, source.path) and std.mem.startsWith(u8, problem[source.path.len..], ": ")) return problem[source.path.len + 2 ..];
+    return problem;
 }
 
 fn writeProblem(problem: []const u8) void {
