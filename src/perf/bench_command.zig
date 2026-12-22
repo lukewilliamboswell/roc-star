@@ -5152,7 +5152,7 @@ const AxisVerdict = union(enum) {
 };
 
 /// Said of a limit when no growth is.
-const nothing_ruled_out = "no growth is ruled out";
+const nothing_ruled_out = "these measurements cannot rule out any growth rate";
 
 /// Whether the headline cost keeps limit `c` along axis `a`. Everything that
 /// can fail a program for its growth asks this.
@@ -6138,7 +6138,7 @@ test "a limit that is not judged says what is ruled out, and is not kept" {
     try judgeCeiling(arena, &two);
     try std.testing.expectEqual(null, two.ceiling.ruled_out);
     try std.testing.expect(two.axes.items[0].ruled_out != null);
-    try std.testing.expect(std.mem.endsWith(u8, two.ceiling.note, "; width: too few cases along it; no growth is ruled out"));
+    try std.testing.expect(std.mem.endsWith(u8, two.ceiling.note, "; width: too few cases along it; these measurements cannot rule out any growth rate"));
 }
 
 test "a time is not judged on a --fuzz build" {
@@ -6261,7 +6261,7 @@ test "a limit that cannot be judged says which of the reasons it is" {
         try axisGrowths(arena, &w);
         try judgeCeiling(arena, &w);
         try std.testing.expect(!w.ceiling.judged);
-        try std.testing.expectEqualStrings(if (w.ceiling.never) expected else try std.mem.concat(arena, u8, &.{ expected, "; no growth is ruled out" }), w.ceiling.note);
+        try std.testing.expectEqualStrings(if (w.ceiling.never) expected else try std.mem.concat(arena, u8, &.{ expected, "; these measurements cannot rule out any growth rate" }), w.ceiling.note);
         try std.testing.expectEqual(null, w.ceiling.ruled_out);
         try std.testing.expectEqual(std.mem.indexOf(u8, expected, "cannot") != null, w.ceiling.never);
     }
@@ -6332,7 +6332,7 @@ test "a limit that the declared sizes can never check fails the bench, and nothi
         .{ .sizes = &.{ 1, 2, 4, 8 }, .exit = 1, .says = "max_growth Linear cannot be checked. It has 4 sizes (1, 2, 4, 8)" ++ needs ++ ", not counting those up to 1. Try [2, 3, 5, 6, 8]." },
         .{ .sizes = &.{ 0, 1 }, .exit = 1, .says = "max_growth Linear cannot be checked. It has 2 sizes (0, 1)" ++ needs ++ ", not counting those up to 1." },
         .{ .sizes = &.{ 1000, 2000, 3000, 4000 }, .exit = 0, .says = "within max_growth Linear", .timed = "max_growth Linear is not judged: size: " },
-        .{ .sizes = &.{ 1024, 4096 }, .change = .replaced, .exit = 0, .says = "max_growth Linear is not judged: size: it has 2 sizes (1024, 4096)" ++ needs ++ "; no growth is ruled out" },
+        .{ .sizes = &.{ 1024, 4096 }, .change = .replaced, .exit = 0, .says = "max_growth Linear is not judged: size: it has 2 sizes (1024, 4096)" ++ needs ++ "; these measurements cannot rule out any growth rate" },
         // The case fails the bench, and the sizes are not blamed.
         .{ .sizes = &.{ 1000, 2000, 3000, 4000 }, .change = .crashed, .exit = 1, .says = "max_growth Linear is not judged: size: 1 of its cases gave no measurements" },
         .{ .sizes = &.{ 1000, 2000, 3000, 4000 }, .change = .noisy, .exit = 0, .says = "max_growth Linear is not judged: size: " },
