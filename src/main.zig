@@ -1368,7 +1368,7 @@ fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void
         else => "The run ended without saying why",
     };
     verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
-    if (evidence.unjudged_stop) |message| {
+    if (evidence.not_judged) |message| {
         writeErr(message);
         writeErr("\n");
     }
