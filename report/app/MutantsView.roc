@@ -145,16 +145,21 @@ MutantsView := [].{
 					mutants.map(|ms| !ms.is_empty()),
 					|| CheckPage.fresh(
 						data,
-						|| ReportTable.typed(
-							Called("Mutants"),
+						|| Html.div(
+							"suite-fold",
 							[
-								ReportTable.words("Fault", |m| Decode.text(m, "name")),
-								ReportTable.result("Result", Outcome.mutant),
-								ReportTable.remarks("How", MutantsView.how),
-								ReportTable.quietly(ReportTable.code("Input or path", |m| Fmt.clip(Decode.text(m, "witness_text").replace_each("\n", " "), 60))),
+								ReportTable.typed(
+									Called("Mutants"),
+									[
+										ReportTable.words("Fault", |m| Decode.text(m, "name")),
+										ReportTable.result("Result", Outcome.mutant),
+										ReportTable.remarks("How", MutantsView.how),
+										ReportTable.quietly(ReportTable.code("Input or path", |m| Fmt.clip(Decode.text(m, "witness_text").replace_each("\n", " "), 60))),
+									],
+									mutants,
+									"",
+								),
 							],
-							mutants,
-							"",
 						),
 					),
 					|| Engine.text(""),

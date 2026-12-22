@@ -238,6 +238,23 @@
       .suite-report p:empty { display: none; }
       .suite-report a { color: inherit; }
       .suite-report :is(code, .suite-code, .mono) { font-family: var(--mono); font-size: inherit; overflow-wrap: anywhere; }
+      /* What a phone shows in place of a wide table. */
+      .suite-report .narrow-only { display: none; }
+      @container (max-width: 480px) {
+        .suite-report .wide-only { display: none; }
+        .suite-report .narrow-only { display: block; }
+        .suite-fold .suite-table thead { display: none; }
+        .suite-fold .suite-table { min-width: 0; }
+        .suite-fold .suite-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+        .suite-fold .suite-table td { padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+        .suite-fold .suite-table td:first-child { font-weight: var(--strong); }
+        .suite-fold .suite-table td:nth-child(n + 3) { grid-column: 1 / -1; }
+      }
+      .suite-report .check-jump { padding: 6px 0; color: var(--accent); }
+      .check-section { scroll-margin-top: var(--pin); }
+      .bench-metrics > details { padding: 8px 0; border-bottom: 1px solid var(--line); }
+      .bench-metrics small { display: block; padding-left: 16px; color: var(--muted); }
+      .bench-metrics strong { float: right; }
       .proof-bits { margin: 14px 0; }
       .proof-bits p { margin: 0 0 6px; }
       .proof-bits > div { display: flex; flex-wrap: wrap; gap: 4px; }
