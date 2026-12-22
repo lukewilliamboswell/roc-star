@@ -91,6 +91,8 @@ const Module = struct {
 
 pub const Origins = struct {
     modules: std.StringHashMapUnmanaged(Module) = .empty,
+    /// All that the platform declares, by module.
+    table: Table = .empty,
     /// By function index; null for functions of other modules.
     functions: []const ?Origin = &.{},
 
@@ -100,7 +102,7 @@ pub const Origins = struct {
     pub fn ofCode(self: *const Origins, module: []const u8, line: u32, around: ?Origin) Origin {
         const m = self.modules.getPtr(module) orelse return .app;
         if (line != 0 and !m.coversLine(line)) return .app;
-        return around orelse m.only() orelse .unknown;
+        return m.only() orelse around orelse .unknown;
     }
 
     /// The origin of a function whose file the compiler did not record, by its
@@ -110,8 +112,11 @@ pub const Origins = struct {
         const bare = bareName(name);
         if (isEntryPoint(module, bare)) return .platform;
         if (!isDeclarable(name) or std.mem.startsWith(u8, name, "roc__")) return null;
-        const spans = m.declarations.get(bare) orelse return .app;
-        return if (covers(spans, line)) .platform else null;
+        if (m.declarations.get(bare)) |spans| return if (covers(spans, line)) .platform else null;
+        // A function of another module of the platform, with code inlined in it.
+        var others = self.table.valueIterator();
+        while (others.next()) |declarations| if (declarations.contains(bare)) return null;
+        return .app;
     }
 
     /// Whether a function is one of the compiler's builtins, which have the
@@ -166,7 +171,7 @@ fn isDerived(bare: []const u8) bool {
 pub fn find(a: Allocator, functions: []const Function, rows: []const Row) !Origins {
     const table = try a.create(Table);
     table.* = try parse(a, listing);
-    var self: Origins = .{};
+    var self: Origins = .{ .table = table.* };
     const origins = try a.alloc(?Origin, functions.len);
     @memset(origins, null);
     for (functions) |f| {
@@ -542,6 +547,9 @@ test "a line that two main.roc files have never decides whose code it is" {
     try std.testing.expectEqual(Origin.platform, o.ofName("main", "selected", selected).?);
     try std.testing.expectEqual(null, o.ofName("main", "selected", run_line));
     try std.testing.expectEqual(Origin.app, o.ofName("main", "round_trip", run_line).?);
+    try std.testing.expectEqual(null, o.ofName("main", "decode_input_with", run_line));
+    // Fuzz.roc is the platform's alone here, whatever the code in it is part of.
+    try std.testing.expectEqual(Origin.platform, o.ofCode("Fuzz", 0, .app));
     try std.testing.expectEqual(null, o.ofName("main", "main:133#1", plan_line));
     // A platform that is alone but for closures it may have made is not
     // enough: every program has a main.roc of its own.
