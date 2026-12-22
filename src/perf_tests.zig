@@ -24,6 +24,7 @@ test {
     _ = @import("trace_validate.zig");
     _ = @import("verdict.zig");
     _ = @import("crash_probe.zig");
+    if (!@import("native.zig").windows) _ = @import("c_malloc.zig");
     _ = @import("coverage.zig");
     _ = @import("windows_job.zig");
 }
