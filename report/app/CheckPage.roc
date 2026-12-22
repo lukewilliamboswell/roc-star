@@ -182,13 +182,40 @@ CheckPage := [].{
 	)
 
 	## Sentences mark a name from the user's code with backticks.
-	parts : Str -> List({ text : Str, code : Bool })
+	parts : Str -> List({ text : Str, look : Str })
 	parts = |text| {
 		pieces = text.split_on("`")
 		if pieces.len() % 2 == 0 {
-			return [{ text, code: False }]
+			return CheckPage.flags(text)
 		}
-		pieces.map_with_index(|piece, i| { text: piece, code: i % 2 == 1 }).drop_if(|piece| piece.text.is_empty())
+		pieces.map_with_index(|piece, i| (piece, i % 2 == 1)).fold(
+			[],
+			|out, (piece, code)| if piece.is_empty() {
+				out
+			} else if code {
+				out.append({ text: piece, look: "suite-code" })
+			} else {
+				out.concat(CheckPage.flags(piece))
+			},
+		)
+	}
+
+	## An option such as `--fuzz` stays on one line: a browser breaks after `--`.
+	flags : Str -> List({ text : Str, look : Str })
+	flags = |text| {
+		joined = text.split_on(" ").map_with_index(|word, i| if (i == 0) word else " ${word}")
+		joined.fold(
+			[],
+			|out, word| if word.trim().starts_with("--") {
+				lead = if (word.starts_with(" ")) [{ text: " ", look: "" }] else []
+				out.concat(lead).append({ text: word.trim(), look: "suite-flag" })
+			} else {
+				match out.last() {
+					Ok(before) if before.look.is_empty() => out.drop_last(1).append({ text: before.text.concat(word), look: "" })
+					_ => out.append({ text: word, look: "" })
+				}
+			},
+		)
 	}
 
 	rich : Signal(ctx, Str) -> Elem(ctx)
@@ -200,19 +227,16 @@ CheckPage := [].{
 				[
 					Engine.class_s(
 						entry.item().map(
-							|p| if p.code {
-								"suite-code"
-							} else {
-								""
-							},
+							|p| p.look,
 						),
 					),
 				],
 			),
 	)
 
-	expect CheckPage.parts("Rule `a b` is broken.") == [{ text: "Rule ", code: False }, { text: "a b", code: True }, { text: " is broken.", code: False }]
-	expect CheckPage.parts("an odd ` mark") == [{ text: "an odd ` mark", code: False }]
+	expect CheckPage.parts("Rule `a b` is broken.") == [{ text: "Rule ", look: "" }, { text: "a b", look: "suite-code" }, { text: " is broken.", look: "" }]
+	expect CheckPage.parts("an odd ` mark") == [{ text: "an odd ` mark", look: "" }]
+	expect CheckPage.parts("a --fuzz build") == [{ text: "a", look: "" }, { text: " ", look: "" }, { text: "--fuzz", look: "suite-flag" }, { text: " build", look: "" }]
 
 	detail_section : Signal(ctx, Decode.Slice), List(CheckPage.Detail(ctx)), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]

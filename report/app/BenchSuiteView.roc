@@ -362,6 +362,8 @@ BenchSuiteView := [].{
 	format_measure = |value, metric| match value {
 		Ok(n) => if metric == "ns" or metric.ends_with("bytes") {
 			Fmt.unit(n, metric)
+		} else if metric == "cpu_ns" {
+			Fmt.unit(n, "ns")
 		} else if metric == "instructions" {
 			"${Fmt.compact(n)} insns"
 		} else if metric == "cycles" {
@@ -516,6 +518,14 @@ BenchSuiteView := [].{
 					(
 						if Decode.text(run, "counter_backend") == "none" {
 							"Hardware counters unavailable. Times and exact allocation metrics remain available."
+						} else {
+							""
+						}
+					),
+					(
+						# Before 0.12 a bench fitted the growth of time to the wall time.
+						if !BenchPlots.growth_for(v.data, "ns").is_empty() {
+							"CPU time was not recorded. The growth of time is that of the wall time, which other programs can lengthen."
 						} else {
 							""
 						}
@@ -707,8 +717,8 @@ BenchSuiteView := [].{
 	}
 
 	## What the metric's own growth says, and any other cost that grows more.
-	## The top of the page says it for the cost that broke its limit, or whose
-	## limit was not judged, so it is not said again.
+	## The top of the page says it for the cost that broke its limit, so it is
+	## not said again.
 	growth_line : Decode.Slice, Str -> Str
 	growth_line = |data, metric| {
 		fit = BenchPlots.growth_for(data, metric)
@@ -719,7 +729,13 @@ BenchSuiteView := [].{
 		growth = "${friendly(metric)} growth: ${class}"
 		own = match BenchPlots.verdict(data, fit) {
 			_ if class.is_empty() => ""
-			Exceeds(name) | NotJudged(name) if told(name) => ""
+			Exceeds(name) if told(name) => ""
+			# The top says why the limit was not judged, not what was measured.
+			NotJudged(name) if told(name) => if class == "unsettled" {
+				""
+			} else {
+				"${growth}."
+			}
 			Within(name) => "${growth}, within the declared limit of ${name}."
 			Exceeds(name) => "${growth}, over the declared limit of ${name}."
 			NotJudged(name) => "${growth}. It was not judged against the declared limit of ${name}${
@@ -1378,5 +1394,14 @@ expect {
 	page = growth_page("full", [("max_growth_declared", "Linear"), ("max_growth_over", "0"), ("max_growth_judged", "0")])
 	BenchSuiteView.growth_line(page, "ns").contains("not judged against the declared limit of Linear") and !BenchSuiteView.growth_line(page, "alloc_bytes").contains("limit")
 }
+
+## A limit that was not judged leaves the measured growth to say, once.
+expect {
+	page = growth_page("full", [("max_growth_declared", "Linear"), ("max_growth_over", "0"), ("max_growth_judged", "0")])
+	told = page.drop_if(|(key, _)| key == "target").append(("target", [[("target_id", "1"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "caveat")]])).append(("notes", [[("note_id", "1"), ("target_id", "1"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The declared Linear limit was not judged against size: a --fuzz build distorts time.")]]))
+	BenchSuiteView.growth_line(told, "ns") == "Wall time growth: n^1.91 (quadratic). Requested bytes growth is steeper: n^2.05 (quadratic)."
+}
+
+expect BenchSuiteView.format_measure(Ok(5762757), "cpu_ns") == BenchSuiteView.format_measure(Ok(5762757), "ns")
 
 expect BenchSuiteView.stack_note([("unwind_samples", "10"), ("unwind_rooted", "5"), ("unwind_dropped", "0")]) == "Only 50.0% of the samples have a whole stack, so the shares of functions are lower bounds."

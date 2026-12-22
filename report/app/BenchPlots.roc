@@ -201,7 +201,7 @@ BenchPlots := [].{
 		values = placed.fold(
 			[],
 			|out, c| {
-				observed = ["p5", "q1", "median", "q3", "p95"].fold(
+				observed = ["p5", "q1", "median", "q3", "p95"].concat(if (Decode.number(c.metric, "q1").is_ok()) [] else ["ci_low", "ci_high"]).fold(
 					[],
 					|ps, key| match Decode.number(c.metric, key) {
 						Ok(n) => ps.concat(at(c.x, n))
@@ -294,6 +294,9 @@ BenchPlots := [].{
 			}
 		}"
 		unit = Fmt.field_unit(metric)
+		# Room for the range of the growth, but the cases keep half of the height.
+		most = values.fold(0, |top, v| if (v > top) v else top)
+		band_room = band.map(|(_, y)| if (y > most * 2) most * 2 else y)
 		omitted = cases.len() - placed.len()
 		summary = match (line.first(), line.last()) {
 			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${Fmt.compact(x0)} to ${Fmt.unit(y1, unit)} at ${Fmt.compact(x1)}."
@@ -322,7 +325,7 @@ BenchPlots := [].{
 			y: { ..ChartFrame.axis(
 				title,
 				unit,
-				values.concat(
+				values.concat(band_room).concat(
 					if mode == Log10 {
 						[]
 					} else {
@@ -358,6 +361,7 @@ BenchPlots := [].{
 				.concat(present({ label: "Below the measurement floor", symbol: Hollow, color: "var(--c0)" }))
 				.concat(present({ label: "Failed", symbol: Cross, color: "var(--bad)" }))
 				.concat(present({ label: "Middle 50% (thick) and 5% to 95% (thin)", symbol: Range, color: "var(--c0)" }))
+				.concat(present({ label: "95% interval of the CPU time", symbol: Range, color: "var(--c0)" }))
 				.concat(present({ label: "Drift or two cost groups", symbol: Ring, color: "var(--warnc)" }))
 				.concat(present({ label: "One seed's median", symbol: Speck, color: "var(--c1)" }))
 				.concat(
@@ -403,7 +407,13 @@ BenchPlots := [].{
 						}
 						_ => []
 					}
-					spreads = spread("p5", "p95", 1.5).concat(spread("q1", "q3", 5))
+					quartiles = Decode.number(c.metric, "q1").is_ok()
+					# CPU time has one value a round, so its error is all that is known.
+					spreads = if quartiles {
+						spread("p5", "p95", 1.5).concat(spread("q1", "q3", 5))
+					} else {
+						spread("ci_low", "ci_high", 1.5)
+					}
 					unsteady = Decode.text(c.metric, "bimodal") == "1" or (Decode.number(c.metric, "drift_score") ?? 0).abs() > 0.05
 					(kind, shape, color) = if BenchPlots.is_repeat(c.row) {
 						("Repeated measurement, not in the fit", Square, "var(--c2)")
@@ -466,8 +476,10 @@ BenchPlots := [].{
 						keys: [kind].concat(
 							if spreads.is_empty() {
 								[]
-							} else {
+							} else if quartiles {
 								["Middle 50% (thick) and 5% to 95% (thin)"]
+							} else {
+								["95% interval of the CPU time"]
 							},
 						).concat(
 							if unsteady {
