@@ -52,13 +52,20 @@ SolveView := [].{
 			data,
 			row: data.map(|d| Decode.first(d, "target")),
 			token,
-			evidence_title: claim.map(
-				|c| if ["Refuted", "Crashes"].contains(Decode.text(c, "verdict")) {
-					"The input that breaks the claim"
-				} else {
-					"What the solver answered"
+			evidence_title: claim.map2(
+				vars,
+				|c, vs| match vs {
+					[v] => Outcome.assignment(v)
+					_ => if ["Refuted", "Crashes"].contains(Decode.text(c, "verdict")) {
+						"The input that breaks the claim"
+					} else {
+						"What the solver answered"
+					}
 				},
 			),
+			has_figure: vars.map(|vs| !vs.is_empty()),
+			caption: vars.map(SolveView.size_note),
+			figure: [SolveView.input(claims, claim, vars, solutions, nodes, active, active_solution)],
 			evidence: [
 				Engine.when(
 					claims.map(|cs| cs.len() > 1),
@@ -77,10 +84,10 @@ SolveView := [].{
 					),
 					|| Engine.text(""),
 				),
-				Engine.when(claims.map(|cs| cs.is_empty()), || Html.p("No claim was recorded.", ""), || SolveView.answer(claims, claim, vars, solutions, active, active_solution)),
+				Engine.when(claims.map(|cs| cs.is_empty()), || Html.p("No claim was recorded.", ""), || SolveView.answer(claims, claim, vars, active)),
 			],
 			subjects: Engine.const([]),
-			advice: Engine.const(""),
+			advice: { claim, vars, nodes }.Engine.Signal.map(|v| SolveView.decide(v.claim, v.vars, v.nodes)),
 			next: [
 				Engine.when(
 					claim.map(|c| !SolveView.advice(c).is_empty()),
@@ -150,45 +157,63 @@ SolveView := [].{
 		_ => ""
 	}
 
-	answer : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	answer : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	answer = |claims, claim, vars, solutions, active, active_solution| Html.div(
+	answer = |claims, claim, vars, active| Html.div(
 		"suite-lenses",
 		[
-			Engine.when(claims.map(|cs| cs.len() > 1), || SliceUi.pick(claims, "claim_id", "choice", "Show claim", active), || Engine.text("")),
-			# With one claim the top of the page has said this.
-			Engine.when(
-				claims.map(|cs| cs.len() > 1),
-				|| Html.div(
-					"check-result",
-					[
-						Html.span_s(claim.map(|c| Outcome.claim_words(c).text), [Engine.class_s(claim.map(|c| "suite-badge ${Outcome.tone_class(Outcome.claim_words(c).tone)}")), Engine.test_id("solve-verdict")]),
-						Engine.element(
-							"p",
-							[Engine.test_id("solve-sentence")],
-							[
-								CheckPage.rich(
-									claim.map2(
-										vars,
-										|c, vs| {
-											why = Outcome.claim_reason(c, vs)
-											Outcome.stop(
-												if why.is_empty() {
-													Outcome.claim_sentence(c)
-												} else {
-													why
-												},
-											)
-										},
-									),
-								),
-							],
-						),
-					],
-				),
-				|| Engine.text(""),
-			),
+			Engine.when(claims.map2(vars, |cs, vs| cs.len() > 1 and vs.is_empty()), || SolveView.which(claims, claim, vars, active), || Engine.text("")),
 			Engine.when(claim.map(|c| !Decode.text(c, "error_message").is_empty()), || Html.p_s(claim.map(|c| Outcome.plain_line(Decode.text(c, "error_message"))), []), || Engine.text("")),
+			CheckPage.facts(claims.map2(claim, SolveView.behind)),
+		],
+	)
+
+	## The claim to look at, where there is more than one, and its own answer.
+	which : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	which = |claims, claim, vars, active| Html.div(
+		"suite-lenses",
+		[
+			SliceUi.pick(claims, "claim_id", "choice", "Show claim", active),
+			Html.div(
+				"check-result",
+				[
+					Html.span_s(claim.map(|c| Outcome.claim_words(c).text), [Engine.class_s(claim.map(|c| "suite-badge ${Outcome.tone_class(Outcome.claim_words(c).tone)}")), Engine.test_id("solve-verdict")]),
+					Engine.element(
+						"p",
+						[Engine.test_id("solve-sentence")],
+						[
+							CheckPage.rich(
+								claim.map2(
+									vars,
+									|c, vs| {
+										why = Outcome.claim_reason(c, vs)
+										Outcome.stop(
+											if why.is_empty() {
+												Outcome.claim_sentence(c)
+											} else {
+												why
+											},
+										)
+									},
+								),
+							),
+						],
+					),
+				],
+			),
+		],
+	)
+
+	## The recorded input: its bits where they are few, how the claim turns out
+	## for it, and a table where the bits do not say everything.
+	input : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	input = |claims, claim, vars, solutions, nodes, active, active_solution| Html.div(
+		"suite-lenses",
+		[
+			# With one claim the top of the page has said this.
+			Engine.when(claims.map(|cs| cs.len() > 1), || SolveView.which(claims, claim, vars, active), || Engine.text("")),
 			Engine.when(
 				solutions.map(|ss| ss.len() > 1),
 				|| Html.div(
@@ -200,71 +225,172 @@ SolveView := [].{
 				),
 				|| Engine.text(""),
 			),
+			Engine.when(claim.map(|c| Decode.text(c, "verdict") == "Proved"), || Html.p("An input that meets the claim's conditions. It shows that the proof is about something.", "check-note"), || Engine.text("")),
+			Engine.each(vars.map(|rs| Engine.Rows.by_position(if (rs.len() > 2) [] else rs.keep_if(SolveView.has_bits))), |v| SolveView.bit_row(v.item(), claim.lift_row())),
 			Engine.when(
-				vars.map(|rs| !rs.is_empty()),
+				nodes.map(|ns| !SolveView.broken(ns).is_empty()),
 				|| Html.div(
-					"",
+					"proof-false",
 					[
-						Engine.when(claim.map(|c| Decode.text(c, "verdict") == "Proved"), || Html.p("An input that meets the claim's conditions. It shows that the proof is about something.", "check-note"), || Engine.text("")),
-						ReportTable.typed(
-							Called("Values"),
-							[
-								ReportTable.code("Name", |v| Decode.text(v, "name")),
-								ReportTable.code("Value", SolveView.value),
-								ReportTable.quietly(
-									ReportTable.code(
-										"In hex",
-										|v| if Decode.text(v, "sort") == "flag" {
-											""
-										} else {
-											SolveView.hex(Decode.uint(v, "value_u64"), Decode.uint(v, "width_bits").min(64))
-										},
-									),
-								),
-								ReportTable.quietly(
-									ReportTable.code(
-										"Allowed range",
-										|v| if Decode.text(v, "range_lo").is_empty() or Decode.text(v, "sort") == "flag" {
-											""
-										} else {
-											"${Decode.text(v, "range_lo")} to ${Decode.text(v, "range_hi")}"
-										},
-									),
-								),
-								ReportTable.remarks(
-									"Remarks",
-									|v| {
-										tag = Decode.text(v, "boundary_tag")
-										near = Decode.text(v, "near_proposal_u64")
-										Str.join_with(
-											[
-												if tag.is_empty() {
-													""
-												} else {
-													"The ${tag}"
-												},
-												if near.is_empty() {
-													""
-												} else {
-													"The closest to ${near}"
-												},
-											].drop_if(Str.is_empty),
-											". ",
-										)
-									},
-								),
-							],
-							vars,
-							"",
+						Engine.each(
+							nodes.map(|ns| Engine.Rows.by_position(SolveView.broken(ns))),
+							|line| Engine.element("p", [Engine.class("mono"), Engine.test_id("proof-false")], [Engine.text_s(line.item().map(|l| "${l.text} → ")), Engine.element("strong", [], [Engine.text("False")])]),
 						),
 					],
 				),
 				|| Engine.text(""),
 			),
-			Engine.each(vars.map(|rs| Engine.Rows.by_position(if (rs.len() > 2) [] else rs.keep_if(SolveView.has_bits))), |v| SolveView.bit_row(v.item())),
-			CheckPage.facts(claims.map2(claim, SolveView.behind)),
+			Engine.when(
+				vars.map(|vs| !SolveView.bits_say_all(vs)),
+				|| ReportTable.typed(
+					Called("Values"),
+					[
+						ReportTable.code("Name", |v| Decode.text(v, "name")),
+						ReportTable.code("Value", SolveView.value),
+						ReportTable.quietly(ReportTable.code("In hex", SolveView.hex_of)),
+						ReportTable.quietly(ReportTable.code("Allowed range", SolveView.range_of)),
+						ReportTable.remarks("Remarks", SolveView.remark),
+					],
+					vars,
+					"",
+				),
+				|| Engine.text(""),
+			),
 		],
 	)
+
+	hex_of : Decode.Row -> Str
+	hex_of = |v| if Decode.text(v, "sort") == "flag" {
+		""
+	} else {
+		SolveView.hex(Decode.uint(v, "value_u64"), Decode.uint(v, "width_bits").min(64))
+	}
+
+	range_of : Decode.Row -> Str
+	range_of = |v| if Decode.text(v, "range_lo").is_empty() or Decode.text(v, "sort") == "flag" {
+		""
+	} else {
+		"${Decode.text(v, "range_lo")} to ${Decode.text(v, "range_hi")}"
+	}
+
+	remark : Decode.Row -> Str
+	remark = |v| {
+		tag = Decode.text(v, "boundary_tag")
+		near = Decode.text(v, "near_proposal_u64")
+		Str.join_with(
+			[
+				if tag.is_empty() {
+					""
+				} else {
+					"The ${tag}"
+				},
+				if near.is_empty() {
+					""
+				} else {
+					"The closest to ${near}"
+				},
+			].drop_if(Str.is_empty),
+			". ",
+		)
+	}
+
+	## One value drawn bit by bit, with its hex and its range beside it.
+	bits_say_all : List(Decode.Row) -> Bool
+	bits_say_all = |vars| match vars {
+		[v] => SolveView.has_bits(v) and SolveView.remark(v).is_empty()
+		_ => False
+	}
+
+	size_note : List(Decode.Row) -> Str
+	size_note = |vars| match vars {
+		[v] => if Decode.text(v, "sort") == "flag" {
+			""
+		} else {
+			"${SolveView.hex_of(v)} · ${Fmt.plural(Decode.uint(v, "width_bits"), "bit", "bits")}"
+		}
+		_ => Fmt.plural(vars.len(), "value", "values")
+	}
+
+	Compared : { text : Str, equal : Bool, strict : Bool }
+
+	## The comparisons that make the claim false, with their values. A false part
+	## breaks the claim only where every part must hold, so it stops at any other.
+	broken : List(Decode.Row) -> List(SolveView.Compared)
+	broken = |nodes| {
+		is_false = |n| Decode.text(n, "claim_holds") == "0"
+		under = |parent| nodes.keep_if(|n| Decode.text(n, "parent_node_id") == Decode.text(parent, "node_id"))
+		var $open = nodes.keep_if(|n| Decode.text(n, "parent_node_id").is_empty() and is_false(n))
+		var $found = []
+		var $steps = 0.U64
+		while !$open.is_empty() and $steps < 64 {
+			node = $open.first() ?? []
+			$open = $open.drop_first(1)
+			$steps = $steps + 1
+			op = Decode.text(node, "op_name")
+			signed = op.starts_with("signed_")
+			sign = match op.drop_prefix("signed_") {
+				"less" => "<"
+				"less_or_equal" => "<="
+				"equal" => "=="
+				_ => ""
+			}
+			parts = under(node)
+			if ["all", "implies"].contains(op) {
+				$open = $open.concat(parts.keep_if(is_false))
+			} else if !sign.is_empty() {
+				values = parts.map(|n| if (signed and !Decode.text(n, "signed_i64").is_empty()) Decode.text(n, "signed_i64") else Decode.text(n, "value_u64"))
+				match values {
+					[a, b] => if !a.is_empty() and !b.is_empty() {
+						$found = $found.append({ text: "${a} ${sign} ${b}", equal: a == b, strict: sign == "<" })
+					}
+					_ => {}
+				}
+			}
+		}
+		$found.take_first(4)
+	}
+
+	expect {
+		node = |id, parent, op, holds, value_| [("node_id", id), ("parent_node_id", parent), ("op_name", op), ("claim_holds", holds), ("value_u64", value_)]
+		less = |id, parent, holds| [node(id, parent, "less", holds, ""), node("${id}1", id, "variable", "", "200"), node("${id}2", id, "literal", "", "9")]
+		text = |nodes| SolveView.broken(nodes).map(|c| c.text)
+		text(less("1", "", "0")) == ["200 < 9"] and text(less("1", "", "1")).is_empty()
+			and text([node("0", "", "all", "0", "")].concat(less("1", "0", "1")).concat(less("2", "0", "0"))) == ["200 < 9"]
+			# Below a `not` a false part is what makes the claim true.
+			and text([node("0", "", "not", "0", "")].concat(less("1", "0", "0"))).is_empty()
+	}
+
+	## What to decide about the answer to this claim, before running it again.
+	decide : Decode.Row, List(Decode.Row), List(Decode.Row) -> Str
+	decide = |claim, vars, nodes| {
+		at = if vars.is_empty() or vars.len() > 3 {
+			"this input"
+		} else {
+			"`${Str.join_with(vars.map(Outcome.assignment), ", ")}`"
+		}
+		match Decode.text(claim, "verdict") {
+			"Refuted" => match SolveView.broken(nodes) {
+				[c] if c.equal and c.strict => "Both sides are equal at ${at}, and the claim does not allow that. Decide whether it should, or whether this value must never occur."
+				_ => "Decide which one is wrong for ${at}: the claim or the code. Keep the input as a test."
+			}
+			"Crashes" => "Decide whether the code must handle ${at}. If this input never occurs, add a condition to the claim that leaves it out."
+			"Found" if Outcome.claim_words(claim).tone == Bad => "Check whether ${at} is a real solution. If it is not one, the question lacks a condition."
+			"None" if Outcome.claim_words(claim).tone == Bad => "Check the declared ranges and the conditions: together they leave no solution."
+			"Vacuous" => "Check the conditions of the claim for a contradiction. No input meets all of them."
+			"Disabled" => "Remove or correct the condition that is always false. The claim is not checked until then."
+			"GaveUp" => "Make the declared ranges smaller, or split the claim. The same question stops at the same work limit."
+			"InvalidProof" | "Disagreement" => "Report this to roc-star with the summary below. It is not a fault in your code."
+			_ => ""
+		}
+	}
+
+	expect {
+		x = [[("name", "x"), ("sort", "number"), ("value_u64", "200")]]
+		less = |b| [[("node_id", "0"), ("op_name", "less"), ("claim_holds", "0")], [("node_id", "1"), ("parent_node_id", "0"), ("value_u64", "200")], [("node_id", "2"), ("parent_node_id", "0"), ("value_u64", b)]]
+		SolveView.decide([("verdict", "Refuted")], x, less("200")).starts_with("Both sides are equal at `x = 200`")
+			and SolveView.decide([("verdict", "Refuted")], x, less("9")).starts_with("Decide which one is wrong for `x = 200`")
+			and SolveView.decide([("verdict", "Proved")], x, []).is_empty()
+	}
 
 	## A value short enough to draw each of its bits.
 	has_bits : Decode.Row -> Bool
@@ -288,15 +414,14 @@ SolveView := [].{
 	}
 
 	bit_sum : Decode.Row -> Str
-	bit_sum = |v| "${Decode.text(v, "name")} = ${Str.join_with(SolveView.bit_list(v).keep_if(|b| b.on).map(|b| b.weight.to_str()), " + ")}"
+	bit_sum = |v| "${Decode.text(v, "name")} = ${Str.join_with(SolveView.bit_list(v).keep_if(|b| b.on).map(|b| b.weight.to_str()), " + ")} = ${Decode.text(v, "value_u64")}"
 
-	expect SolveView.bit_sum([("name", "x"), ("value_u64", "200"), ("width_bits", "8")]) == "x = 128 + 64 + 8"
+	expect SolveView.bit_sum([("name", "x"), ("value_u64", "200"), ("width_bits", "8")]) == "x = 128 + 64 + 8 = 200"
 
-	bit_row : Signal(ctx, Decode.Row) -> Elem(ctx)
-	bit_row = |v| Html.div(
-		"proof-bits",
+	bit_row : Signal(ctx, Decode.Row), Signal(ctx, Decode.Row) -> Elem(ctx)
+	bit_row = |v, claim| Html.div_attrs(
+		[Engine.class_s(claim.map(|c| if (["Refuted", "Crashes"].contains(Decode.text(c, "verdict"))) "proof-bits proof-value refuted" else "proof-bits proof-value"))],
 		[
-			Engine.element("p", [Engine.class("mono"), Engine.test_id("proof-bits")], [Engine.text_s(v.map(SolveView.bit_sum))]),
 			Engine.element(
 				"div",
 				[Engine.attr("aria-hidden", "true")],
@@ -313,13 +438,21 @@ SolveView := [].{
 					),
 				],
 			),
+			Html.div(
+				"proof-scale",
+				[
+					Engine.element("p", [Engine.class("mono"), Engine.test_id("proof-bits")], [Engine.text_s(v.map(SolveView.bit_sum))]),
+					Html.p_s(v.map(|row| if (SolveView.range_of(row).is_empty()) "" else "Range ${SolveView.range_of(row)}"), [Engine.class("mono")]),
+				],
+			),
 		],
 	)
 
 	## What was asked, and what the answer rests on.
 	behind : List(Decode.Row), Decode.Row -> List((Str, Str))
 	behind = |claims, c| {
-		question = if claims.len() > 1 {
+		# A broken claim answers its question at the top of the page.
+		question = if claims.len() > 1 or Decode.text(c, "verdict") == "Refuted" {
 			""
 		} else {
 			SolveView.asked(Decode.text(c, "query_kind"))

@@ -6,5 +6,5 @@
     (expect-text (test-id "suite-title") "1 target needs attention")
     (expect-text (test-id "suite-run-state") "The run was stopped before every target ran.")
     (expect-visible (text "Not run (2)"))
-    (expect-visible (text "The whole check. The run ended before it did."))
+    (expect-visible (text "The whole target. The run ended before it did."))
   ))

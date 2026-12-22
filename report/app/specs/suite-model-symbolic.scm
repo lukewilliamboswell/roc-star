@@ -7,6 +7,6 @@
     (expect-visible (text "Proved"))
     (expect-visible (text "Not checked"))
     (expect-text (test-id "check-badge") "Checked with limits")
-    (expect-visible (test-id "check-unchecked"))
+    (expect-text (test-id "check-sentence") "Not checked: the model's goals. A proof checks them only when check_goals asks for it.")
     (expect-absent (text "Passed") :never-drawn)
   ))

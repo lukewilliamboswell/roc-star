@@ -23,9 +23,16 @@ CheckPage := [].{
 		row : Signal(ctx, Decode.Row),
 		token : Signal(ctx, Str),
 
-		## The heading that says what the evidence is, and the evidence.
+		## The heading that says what the evidence is, and what follows `figure`.
 		evidence_title : Signal(ctx, Str),
 		evidence : List(Elem(ctx)),
+
+		## The picture of the evidence, on a surface of its own directly below the
+		## result, and its size or scale in a word or two. Without one the heading
+		## is there for a screen reader only.
+		has_figure : Signal(ctx, Bool),
+		caption : Signal(ctx, Str),
+		figure : List(Elem(ctx)),
 
 		## Whose commands to offer. The commands of the whole target always follow.
 		subjects : Signal(ctx, List(CheckPage.Subject)),
@@ -55,10 +62,9 @@ CheckPage := [].{
 	body : CheckPage.Body(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	body = |props| {
-		gaps = props.data.map2(props.row, |d, r| Outcome.limits(d, r).map(|l| l.text))
+		gaps = props.data.map2(props.row, CheckPage.gaps_of)
 		commands = props.data.map2(props.subjects, CheckPage.commands_for)
-		notes = props.data.map(|d| Decode.rows(d, "notes").keep_if(|n| !Decode.text(n, "target_id").is_empty() and !Outcome.is_gap(n) and !["trace_target", "empty_mutant_inventory"].contains(Decode.text(n, "code"))))
-		links = props.data.map(Decode.related_links)
+		notes = props.data.map(|d| Decode.rows(d, "notes").keep_if(|n| !Decode.text(n, "target_id").is_empty() and (!Outcome.is_gap(n) or Decode.text(n, "code").starts_with("max_growth_")) and !["trace_target", "empty_mutant_inventory"].contains(Decode.text(n, "code"))))
 		details = props.details.append({
 			id: "notes",
 			label: "Notes",
@@ -78,19 +84,36 @@ CheckPage := [].{
 					"section",
 					[Engine.class("check-section"), Engine.test_id("check-evidence")],
 					[
-						Engine.element("h2", [], [Engine.text_s(props.evidence_title)]),
+						Engine.when(
+							props.has_figure,
+							|| Html.div(
+								"check-figure",
+								[
+									Html.div(
+										"check-figure-head",
+										[
+											Engine.element("h2", [], [Engine.text_s(props.evidence_title)]),
+											Html.span_s(props.caption, [Engine.class("check-caption"), Engine.test_id("check-caption")]),
+										],
+									),
+									Html.div("check-evidence", props.figure),
+								],
+							),
+							|| Engine.element("h2", [Engine.class("visually-hidden")], [Engine.text_s(props.evidence_title)]),
+						),
 						Html.div("check-evidence", props.evidence),
 					],
 				),
 				Engine.element(
 					"section",
-					[Engine.class("check-section"), Engine.test_id("check-next"), Engine.ref("check-next")],
+					[Engine.class("check-section"), Engine.test_id("check-next"), Engine.ref("check-next"), Engine.attr("tabindex", "-1"), Engine.attr("aria-label", "What to do next")],
 					[
 						Html.h2("What to do next", ""),
 						Engine.when(props.advice.map(|text| !text.is_empty()), || Engine.element("p", [Engine.class("check-advice"), Engine.test_id("check-advice")], [CheckPage.rich(props.advice)]), || Engine.text("")),
 						CheckPage.fresh(props.data, || CheckPage.command_list(commands, props.kept.shell, "Commands")),
 						CheckPage.fresh(props.data, || Html.div("check-next-more", props.next)),
-						CheckPage.related(links, props.token, props.kept.ahead),
+						CheckPage.peer_list(props.data.map(|d| CheckPage.peers_of(d).linked), "Related targets", props.token, props.kept.ahead),
+						CheckPage.peer_list(props.data.map(|d| CheckPage.peers_of(d).named), "", props.token, props.kept.ahead),
 					],
 				),
 				Engine.when(
@@ -165,7 +188,7 @@ CheckPage := [].{
 						"narrow-only",
 						[
 							Html.button("What to do next", [Engine.class("suite-quiet check-jump")], jumps.update(|n| n + 1)),
-							Engine.watch_changes(jumps.signal(), |n| if (n == 0) [] else [Engine.command(Engine.scroll_into_view("check-next", { block: Start, behavior: Instant }))], Engine.ignore({})),
+							Engine.watch_changes(jumps.signal(), |n| if (n == 0) [] else [Engine.command(FocusInPlace("check-next")), Engine.command(Engine.scroll_into_view("check-next", { block: Start, behavior: Instant }))], Engine.ignore({})),
 						],
 					),
 				),
@@ -213,6 +236,20 @@ CheckPage := [].{
 		"${Fmt.fixed(ms / 1000, 1)} s"
 	} else {
 		"${Fmt.fixed(ms / 60000, 1)} min"
+	}
+
+	## What was not checked, without what the top of the page has said. The
+	## whole diagnostic of a growth limit is under Details.
+	gaps_of : Decode.Slice, Decode.Row -> List(Str)
+	gaps_of = |data, row| {
+		id = Decode.text(row, "target_id")
+		top = "${Outcome.target(data, row).sentence} ${Outcome.limit_beside_failure(data, row)}"
+		growth = Decode.rows(data, "notes").keep_if(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code").starts_with("max_growth_")).map(|n| Outcome.note_limit(n).text)
+		# The badge and the sentence say that all of it was left out.
+		if Outcome.status_of(data, row) == "nothing_to_check" {
+			return []
+		}
+		Outcome.limits(data, row).drop_if(|l| (!l.says.is_empty() and top.contains(l.says)) or growth.contains(l.text)).map(|l| l.text)
 	}
 
 	gap_list : Signal(ctx, List(Str)) -> Elem(ctx)
@@ -363,61 +400,112 @@ CheckPage := [].{
 		)
 	}
 
+	## Another target to go on to: one that the recording links to this one, or
+	## one of the same name. A name alone says nothing about what the two share.
+	Peer : { route : Str, id : U64, title : Str, name : Str, note : Str, badge : Str, look : Str }
+
+	peers_of : Decode.Slice -> { linked : List(CheckPage.Peer), named : List(CheckPage.Peer) }
+	peers_of = |data| {
+		own = Decode.text(Decode.first(data, "target"), "name")
+		known = Decode.rows(data, "peers")
+		links = Decode.related_links(data)
+		id_of = |row| Decode.uint(row, "target_id")
+		title = |id, kind| "${Outcome.numbered([("target_id", id.to_str())])} · ${kind}"
+		looks = |reading| "suite-badge ${Outcome.tone_class(reading.tone)} ${Outcome.sign(reading.is)}"
+		{
+			linked: links.map(
+				|l| match known.find_first(|row| id_of(row) == l.peer_target_id) {
+					Ok(row) => {
+						reading = Outcome.target(data, row)
+						{ route: l.peer_kind, id: l.peer_target_id, title: title(l.peer_target_id, Outcome.kind_name(Outcome.kind_of(data, row))), name: l.peer_name, note: CheckPage.link_words({ ..l, peer_status: "" }), badge: reading.badge, look: looks(reading) }
+					}
+					Err(_) => { route: l.peer_kind, id: l.peer_target_id, title: title(l.peer_target_id, Outcome.kind_name(l.peer_kind)), name: l.peer_name, note: CheckPage.link_words(l), badge: "", look: "" }
+				},
+			),
+			named: known.keep_if(|row| Decode.text(row, "name") == own and !links.any(|l| l.peer_target_id == id_of(row))).map(
+				|row| {
+					reading = Outcome.target(data, row)
+					{ route: Decode.text(row, "kind"), id: id_of(row), title: "${title(id_of(row), Outcome.kind_name(Outcome.kind_of(data, row)))} · same name", name: "", note: "", badge: reading.badge, look: looks(reading) }
+				},
+			),
+		}
+	}
+
+	expect {
+		target = |id, kind, name, status| [("target_id", id), ("kind", kind), ("name", name), ("status", status)]
+		link = [("link_kind", "fuzz_to_profile"), ("direction", "outgoing"), ("peer_target_id", "9"), ("peer_name", "a"), ("peer_kind", "profile"), ("peer_status", "error")]
+		page = |peers| CheckPage.peers_of([("target", [target("1", "fuzz", "a", "finding")]), ("related_links", [link]), ("peers", peers)])
+		found = page([target("9", "profile", "a", "error"), target("12", "bench_workload", "a", "finding"), target("13", "solve", "b", "finding")])
+		found.linked.map(|p| (p.title, p.name, p.note, p.badge)) == [("Target 09 · Profile", "a", "profile of this target's inputs", "Stopped early")]
+			# A shared name is offered as that, and not as a relation.
+			and found.named.map(|p| (p.title, p.note, p.badge)) == [("Target 12 · Benchmark · same name", "", "Failed")]
+			and page([]).linked.map(|p| p.note) == ["profile of this target's inputs, stopped early"]
+	}
+
+	peer_link : Signal(ctx, CheckPage.Peer), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	peer_link = |peer, token, ahead| {
+		href = peer.map2(token, |p, key| Route.link(Route.target(p.route, p.id), key))
+		Engine.element(
+			"a",
+			[Engine.attr_s("href", href), Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)]))],
+			[Engine.text_s(peer.map(|p| if (p.name.is_empty()) p.title else "${p.title} · ${p.name}"))],
+		)
+	}
+
 	## The related targets that failed, for the top of the evidence.
 	failing : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	failing = |data, token, ahead| Engine.each(
-		data.map(|d| Engine.Rows.distinct(Decode.related_links(d).keep_if(|l| ["finding", "error"].contains(l.peer_status)), |l| "${l.link_kind}:${l.peer_target_id.to_str()}")),
+		data.map(
+			|d| {
+				peers = CheckPage.peers_of(d).linked
+				failed = Decode.related_links(d).keep_if(|l| ["finding", "error"].contains(l.peer_status))
+				rows = failed.map(|link| { link, peer: peers.find_first(|p| p.id == link.peer_target_id) ?? { route: link.peer_kind, id: link.peer_target_id, title: "", name: link.peer_name, note: "", badge: "", look: "" } })
+				Engine.Rows.distinct(rows, |r| "${r.link.link_kind}:${r.peer.id.to_str()}")
+			},
+		),
 		|entry| {
-			link = entry.item()
-			href = link.map2(token.lift_row(), |l, key| Route.link(Route.target(l.peer_kind, l.peer_target_id), key))
+			link = entry.item().map(|r| r.link)
 			Engine.element(
 				"p",
 				[Engine.class("check-note"), Engine.test_id("check-failing")],
 				[
 					Engine.text_s(link.map(|l| if (l.peer_status == "finding") "A related target failed: " else "A related target stopped early: ")),
-					Engine.element("a", [Engine.attr_s("href", href), Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)]))], [Engine.text_s(link.map(|l| l.peer_name))]),
+					CheckPage.peer_link(entry.item().map(|r| r.peer), token.lift_row(), ahead),
 					Engine.text_s(link.map(|l| ", the ${CheckPage.link_role(l)}.")),
 				],
 			)
 		},
 	)
 
-	related : Signal(ctx, List(Decode.RelatedLink)), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	peer_list : Signal(ctx, List(CheckPage.Peer)), Str, Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	related = |links, token, ahead| Engine.when(
-		links.map(|xs| !xs.is_empty()),
+	peer_list = |peers, heading, token, ahead| Engine.when(
+		peers.map(|xs| !xs.is_empty()),
 		|| Html.div(
 			"check-related",
 			[
-				Html.h3("Related targets", ""),
+				if heading.is_empty() {
+					Engine.text("")
+				} else {
+					Html.h3(heading, "")
+				},
 				Engine.element(
 					"ul",
-					[Engine.class("check-list")],
+					[Engine.class("check-peers")],
 					[
 						Engine.each(
-							links.map(
-								|xs| Engine.Rows.distinct(
-									xs,
-									|l| if l.link_id.is_empty() {
-										"${l.link_kind}:${l.peer_target_id.to_str()}"
-									} else {
-										l.link_id
-									},
-								),
+							peers.map(Engine.Rows.by_position),
+							|entry| Engine.element(
+								"li",
+								[Engine.test_id("check-peer")],
+								[
+									CheckPage.peer_link(entry.item(), token.lift_row(), ahead),
+									Html.span_s(entry.item().map(|p| p.note), [Engine.class("muted")]),
+									Html.span_s(entry.item().map(|p| p.badge), [Engine.class_s(entry.item().map(|p| p.look))]),
+								],
 							),
-							|entry| {
-								link = entry.item()
-								href = link.map2(token.lift_row(), |l, key| Route.link(Route.target(l.peer_kind, l.peer_target_id), key))
-								Engine.element(
-									"li",
-									[],
-									[
-										Engine.element("a", [Engine.attr_s("href", href), Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)]))], [Engine.text_s(link.map(|l| l.peer_name))]),
-										Engine.text_s(link.map(|l| " · ${CheckPage.link_words(l)}")),
-									],
-								)
-							},
 						),
 					],
 				),

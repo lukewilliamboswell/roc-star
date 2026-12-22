@@ -5,5 +5,5 @@
     (run-effect 1)
     (expect-text (test-id "check-badge") "Not run")
     (expect-text (test-id "check-sentence") "The run ended before this target did, so it has no result.")
-    (expect-visible (text "The whole check. The run ended before it did."))
+    (expect-visible (text "The whole target. The run ended before it did."))
   ))

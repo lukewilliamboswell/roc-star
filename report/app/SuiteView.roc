@@ -391,6 +391,17 @@ SuiteView := [].{
 			and SuiteView.bar_width(3430, 34300) == "width:10.00%"
 	}
 
+	## A link outside the list. Names repeat, so the number and the kind are in it.
+	target_link : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str) -> Elem(ctx)
+	target_link = |data, row, token| Engine.element(
+		"a",
+		[Engine.attr_s("href", row.map2(token, SuiteView.target_href))],
+		[
+			Engine.element("span", [Engine.class("visually-hidden")], [Engine.text("Target ")]),
+			Engine.text_s(data.map2(row, |d, r| "${Outcome.number(r)} · ${Decode.text(r, "name")} (${Outcome.kind_name(Outcome.kind_of(d, r))})")),
+		],
+	)
+
 	run_times : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
 	run_times = |data, inventory, token| {
 		found = inventory.map(SuiteView.slowest)
@@ -418,8 +429,7 @@ SuiteView := [].{
 												"span",
 												[],
 												[
-													Engine.element("a", [Engine.attr_s("href", row.map2(token.lift_row(), SuiteView.target_href))], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
-													Engine.text_s(data.lift_row().map2(row, |d, r| " (${Outcome.kind_name(Outcome.kind_of(d, r))})")),
+													SuiteView.target_link(data.lift_row(), row, token.lift_row()),
 												],
 											),
 											Html.span_s(entry.item().map(|t| CheckPage.duration(t.ms)), [Engine.class("suite-duration")]),
@@ -492,20 +502,8 @@ SuiteView := [].{
 															"span",
 															[],
 															[
-																Engine.element("a", [Engine.attr_s("href", row.map2(token.lift_row().lift_row(), SuiteView.target_href))], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
-																Engine.text_s(
-																	check.item().map2(
-																		data.lift_row().lift_row(),
-																		|c, d| {
-																			kind = Outcome.kind_name(Outcome.kind_of(d, c.row))
-																			if c.figure.is_empty() {
-																				" (${kind})"
-																			} else {
-																				" (${kind}, ${c.figure})"
-																			}
-																		},
-																	),
-																),
+																SuiteView.target_link(data.lift_row().lift_row(), row, token.lift_row().lift_row()),
+																Engine.text_s(check.item().map(|c| if (c.figure.is_empty()) "" else " ${c.figure}")),
 															],
 														)
 													},
@@ -713,7 +711,7 @@ SuiteView := [].{
 												Engine.class("suite-matrix-check"),
 												Engine.ref_s(item.map(|r| SuiteView.row_ref(Decode.text(r, "target_id")))),
 												Engine.attr_s("href", item.map2(token.lift_row().lift_row(), SuiteView.target_href)),
-												Engine.attr_s("aria-label", doc.map2(item, |d, r| "${Decode.text(r, "name")} (${Outcome.kind_name(Outcome.kind_of(d, r))}): ${Outcome.target(d, r).badge}")),
+												Engine.attr_s("aria-label", doc.map2(item, SuiteView.mark_label)),
 											],
 											[
 												Engine.element(
@@ -732,7 +730,7 @@ SuiteView := [].{
 													],
 													[],
 												),
-												Engine.text_s(item.map(|r| Decode.text(r, "name"))),
+												Engine.text_s(item.map(|r| "${Outcome.number(r)} · ${Decode.text(r, "name")}")),
 												Html.span_s(doc.map2(item, |d, r| Outcome.target(d, r).badge), [Engine.class("suite-kind")]),
 											],
 										)
@@ -889,16 +887,16 @@ SuiteView := [].{
 
 	## The filters, the order and `asked`: the target a link led to, which is
 	## shown also when the filters leave it out, until one of them changes.
-	Panel : { filter : Str, outcome : Str, query : Str, order : [ByNumber, AttentionFirst], asked : U64 }
+	Panel : { filter : Str, outcome : Str, query : Str, order : [ByNumber, AttentionFirst], asked : U64, resets : U64 }
 
 	initial : SuiteView.Panel
-	initial = { filter: "", outcome: SuiteView.every_result, query: "", order: ByNumber, asked: 0 }
+	initial = { filter: "", outcome: SuiteView.every_result, query: "", order: ByNumber, asked: 0, resets: 0 }
 
 	is_filtered : SuiteView.Panel -> Bool
 	is_filtered = |s| !s.filter.is_empty() or s.outcome != SuiteView.every_result or !s.query.is_empty()
 
 	without_filters : SuiteView.Panel -> SuiteView.Panel
-	without_filters = |s| { ..SuiteView.initial, order: s.order }
+	without_filters = |s| { ..SuiteView.initial, order: s.order, resets: s.resets + 1 }
 
 	## A click on an outcome chooses it, and a second click takes it back. The
 	## kind and the search stay.
@@ -1036,6 +1034,8 @@ SuiteView := [].{
 		Html.div(
 			"suite-check-tools",
 			[
+				# The button that was pressed goes away.
+				Engine.watch_changes(state.map(|s| s.resets), |_| [Engine.command(FocusInPlace("suite-search"))], Engine.ignore({})),
 				Html.select(
 					Engine.const("Filter by kind"),
 					state.map(|s| s.filter),
@@ -1069,6 +1069,7 @@ SuiteView := [].{
 					[
 						Engine.class("suite-search"),
 						Engine.test_id("suite-search"),
+						Engine.ref("suite-search"),
 						Engine.attr("placeholder", "Name, module or result"),
 					],
 					panel.set_value(|s, query| { ..s, query, asked: 0 }),

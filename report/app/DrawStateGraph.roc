@@ -16,7 +16,7 @@ DrawStateGraph := [].{
 	max_states = 60.U64
 	max_edges = 180.U64
 
-	Kind : [Start, AtRest, Stranded, Other]
+	Kind : [Start, AtRest, Stranded, Broken, Other]
 	State : { id : Str, title : Str, depth : U64, kind : DrawStateGraph.Kind }
 
 	## Whether an edge goes back towards the start states. The layout is given
@@ -54,7 +54,8 @@ DrawStateGraph := [].{
 	states = |edges| {
 		sides = edges.fold([], |out, e| out.append(DrawStateGraph.state(e, "from")).append(DrawStateGraph.state(e, "to"))).drop_if(|s| s.id.is_empty())
 		rank = |kind| match kind {
-			Stranded => 3.U64
+			Broken => 4.U64
+			Stranded => 3
 			AtRest => 2
 			Start => 1
 			Other => 0
@@ -169,26 +170,92 @@ DrawStateGraph := [].{
 
 	style : DrawStateGraph.Kind -> { label : Str, fill : Str, line : Str, width : F64, dash : Str }
 	style = |kind| match kind {
+		Broken => { label: "Breaks here", fill: "color-mix(in srgb, var(--bad) 24%, var(--panel))", line: "var(--bad)", width: 4, dash: "" }
 		Start => { label: "Start", fill: "var(--info-bg)", line: "var(--c0)", width: 3, dash: "" }
 		AtRest => { label: "No further events", fill: "var(--ok-bg)", line: "var(--ok)", width: 2, dash: "7 3" }
 		Stranded => { label: "Cannot get out", fill: "var(--warn-bg)", line: "var(--warnc)", width: 2, dash: "2 3" }
 		Other => { label: "State", fill: "var(--panel)", line: "var(--muted)", width: 1.2, dash: "" }
 	}
 
+	## The last step of a failing path, by what its ends and its event are called.
+	Fault : { from : Str, event : Str, to : Str, says : Str }
+
+	no_fault : DrawStateGraph.Fault
+	no_fault = { from: "", event: "", to: "", says: "" }
+
+	## Events of one name between the same two states share an arrow:
+	## `Arrive("ann")` and `Arrive("bo")` are "Arrive ×2".
+	bundled : List(Decode.Row) -> List(Decode.Row)
+	bundled = |rows| {
+		tag = |r| {
+			name = Decode.text(r, "event_name")
+			(name.split_first("(").map_ok(|p| p.before)) ?? name
+		}
+		key = |r| "${Decode.text(r, "from_state_id")}>${Decode.text(r, "to_state_id")}>${tag(r)}"
+		groups = rows.fold(
+			{ order: [], held: Dict.empty() },
+			|acc, r| {
+				k = key(r)
+				match acc.held.get(k) {
+					Ok(list) => { ..acc, held: acc.held.insert(k, list.append(r)) }
+					Err(_) => { order: acc.order.append(k), held: acc.held.insert(k, [r]) }
+				}
+			},
+		)
+		groups.order.map(
+			|k| {
+				list = groups.held.get(k) ?? []
+				first = list.first() ?? []
+				if list.len() < 2 {
+					first
+				} else {
+					sum = list.fold(0.U64, |n, r| n + Decode.uint(r, "transition_count"))
+					own = [
+						("shown_name", "${tag(first)} ×${list.len().to_str()}"),
+						("every_name", Str.join_with(list.map(|r| Decode.text(r, "event_name")), ", ")),
+						("transition_count", sum.to_str()),
+						("on_counterexample", if (list.any(|r| Decode.text(r, "on_counterexample") == "1")) "1" else "0"),
+						("fault", if (list.any(|r| Decode.text(r, "fault") == "1")) "1" else ""),
+					]
+					own.concat(first)
+				}
+			},
+		)
+	}
+
+	event_of : Decode.Row -> Str
+	event_of = |e| {
+		shown = Decode.text(e, "shown_name")
+		if shown.is_empty() {
+			Decode.text(e, "event_name")
+		} else {
+			shown
+		}
+	}
+
 	graph : List(Decode.Row) -> Chart.Layout
-	graph = |rows| {
+	graph = |rows| DrawStateGraph.failing_graph(rows, DrawStateGraph.no_fault)
+
+	## The graph with the step that breaks, if one of the arrows is that step.
+	failing_graph : List(Decode.Row), DrawStateGraph.Fault -> Chart.Layout
+	failing_graph = |recorded, fault| {
+		is_fault = |e| !fault.event.is_empty() and Decode.text(e, "on_counterexample") == "1" and Decode.text(e, "from_label") == fault.from and Decode.text(e, "event_name") == fault.event and Decode.text(e, "to_label") == fault.to
+		rows = DrawStateGraph.bundled(recorded.map(|e| if (is_fault(e)) [("fault", "1")].concat(e) else e))
 		edges = rows.drop_if(|e| Decode.text(e, "from_state_id").is_empty() or Decode.text(e, "to_state_id").is_empty())
-		nodes = DrawStateGraph.states(rows)
+		broken = rows.find_first(|e| Decode.text(e, "fault") == "1").map_ok(|e| Decode.text(e, "to_state_id")) ?? ""
+		nodes = DrawStateGraph.states(rows).map(|n| if (!broken.is_empty() and n.id == broken) { ..n, kind: Broken } else n)
 		if nodes.is_empty() {
 			return ChartFrame.none("No transitions between abstract states were recorded.")
 		}
 		if nodes.len() > DrawStateGraph.max_states or edges.len() > DrawStateGraph.max_edges {
 			return ChartFrame.none("This graph has ${Fmt.plural(nodes.len(), "state", "states")} and ${Fmt.plural(edges.len(), "transition", "transitions")}, too many to draw. The table below lists every transition.")
 		}
-		named = DrawStateGraph.naming(nodes.map(|n| n.title))
+		plain = DrawStateGraph.naming(nodes.map(|n| n.title))
+		# The box says it in words too.
+		named = { ..plain, lines: plain.lines.map_with_index(|lines, i| if (nodes.get(i).map_ok(|n| n.kind) == Ok(Broken)) lines.append(fault.says) else lines) }
 		index = Dict.from_list(nodes.map_with_index(|n, i| (n.id, i)))
 		at = |e, key| index.get(Decode.text(e, key)) ?? 0
-		label_box = |e| { width: ChartFrame.text_px(Decode.text(e, "event_name")) + 10, height: 18 }
+		label_box = |e| { width: ChartFrame.text_px(DrawStateGraph.event_of(e)) + 10, height: 18 }
 		input = {
 			..Layered.default_input,
 			graph: {
@@ -203,7 +270,7 @@ DrawStateGraph := [].{
 			},
 			edge_labels: edges.map_with_index(|e, i| { edge: i, width: label_box(e).width, height: label_box(e).height, placement: Center }),
 		}
-		match Layered.layout(input, { ..Layered.default_settings, layer_gap: 44 }, Layered.default_run) {
+		match Layered.layout(input, { ..Layered.default_settings, layer_gap: 20 }, Layered.default_run) {
 			Err(problems) => ChartFrame.none("This graph could not be laid out: ${Str.join_with(problems.take_first(2).map(Layered.problem_to_str), " ")} The table below lists every transition.")
 			Ok(result) => DrawStateGraph.drawn(nodes, edges, named, result)
 		}
@@ -229,10 +296,14 @@ DrawStateGraph := [].{
 		at = |e, key| index.get(Decode.text(e, key)) ?? 0
 		joins = edges.map_with_index(
 			|e, i| {
-				event = Decode.text(e, "event_name")
+				event = DrawStateGraph.event_of(e)
+				every = Decode.text(e, "every_name")
 				failing = Decode.text(e, "on_counterexample") == "1"
-				color = if failing {
+				breaks = Decode.text(e, "fault") == "1"
+				color = if breaks {
 					"var(--bad)"
+				} else if failing {
+					"var(--c0)"
 				} else {
 					"var(--muted)"
 				}
@@ -247,16 +318,27 @@ DrawStateGraph := [].{
 							route
 						},
 						color,
-						width: if failing {
+						width: if breaks {
+							4
+						} else if failing {
 							2.4
 						} else {
 							1.3
 						},
 					}),
-					text: Caption(anchor.x, y, event, "var(--ink)"),
+					text: Caption(
+						anchor.x,
+						y,
+						event,
+						if breaks {
+							"var(--bad)"
+						} else {
+							"var(--ink)"
+						},
+					),
 					hit: {
 						id: event,
-						label: "${event}: ${Decode.text(e, "from_label")} → ${Decode.text(e, "to_label")}, ${Fmt.plural(Decode.uint(e, "transition_count"), "time", "times")}${
+						label: "${if (every.is_empty()) event else every}: ${Decode.text(e, "from_label")} → ${Decode.text(e, "to_label")}, ${Fmt.plural(Decode.uint(e, "transition_count"), "time", "times")}${
 							if failing {
 								", on the failing path"
 							} else {
@@ -268,11 +350,12 @@ DrawStateGraph := [].{
 						reach: Within({ x0: anchor.x - half, x1: anchor.x + half, y0: y + 9, y1: y - 9 }),
 					},
 					failing,
+					breaks,
 				}
 			},
 		)
 		# Counterexample arrows are drawn last so no other covers them.
-		ordered = joins.keep_if(|j| !j.failing).concat(joins.keep_if(|j| j.failing))
+		ordered = joins.keep_if(|j| !j.failing).concat(joins.keep_if(|j| j.failing and !j.breaks)).concat(joins.keep_if(|j| j.breaks))
 		kinds = [Start, AtRest, Stranded].keep_if(|kind| nodes.any(|n| n.kind == kind)).map(DrawStateGraph.style).map(|look| { label: look.label, symbol: Fill, color: look.line })
 		{
 			..ChartFrame.blank,
@@ -284,11 +367,18 @@ DrawStateGraph := [].{
 			marks: ordered.map(|j| j.way).concat(boxes.map(|b| b.mark)).concat(joins.map(|j| j.text)),
 			hits: boxes.map(|b| b.hit).concat(joins.map(|j| j.hit)),
 			keys: kinds.concat(
-				if joins.any(|j| j.failing) {
-					[{ label: "On the failing path", symbol: Line, color: "var(--bad)" }]
-				} else {
-					[]
-				},
+				[
+					if joins.any(|j| j.failing and !j.breaks) {
+						[{ label: "On the failing path", symbol: Line, color: "var(--c0)" }]
+					} else {
+						[]
+					},
+					if joins.any(|j| j.breaks) {
+						[{ label: "The step that fails", symbol: Line, color: "var(--bad)" }]
+					} else {
+						[]
+					},
+				].join(),
 			),
 			names: named.key,
 		}
@@ -337,6 +427,24 @@ expect {
 	back = ways_of(frame).get(5) ?? []
 	(first, last) = (back.first() ?? (0, 0), back.last() ?? (0, 0))
 	heights.len() == 6 and heights.drop_first(1).all(|y| y < start) and first.1 < last.1
+}
+
+## Two arrivals between the same states share an arrow. The step that breaks
+## the rule has its own look, and so has the state it leads to.
+expect {
+	hot = |r| r.append(("on_counterexample", "1"))
+	rows = [hot(row("0", "Arrive(1)", "1")), row("0", "Arrive(2)", "1"), hot(row("1", "Enter", "2"))]
+	frame = DrawStateGraph.failing_graph(rows, { from: "S1", event: "Enter", to: "S2", says: "breaks the rule" })
+	labels = frame.hits.keep_if(|h| !h.id.is_empty()).map(|h| h.id)
+	colors = frame.marks.fold(
+		[],
+		|out, m| match m {
+			Way(w) => out.append(w.color)
+			_ => out
+		},
+	)
+	labels == ["Arrive ×2", "Enter"] and colors == ["var(--c0)", "var(--bad)"] and boxes_of(frame) == ["S0", "S1", "S2/breaks the rule"]
+		and boxes_of(DrawStateGraph.graph(rows)).last() == Ok("S2")
 }
 
 ## A self-loop has length: it leaves its box and returns.
