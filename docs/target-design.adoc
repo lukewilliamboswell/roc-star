@@ -299,7 +299,10 @@ Crash probes obey a single-threaded execution contract:
   `ROC_STAR_CRASH_PROBE_MODE`). `auto` (the default) uses `fork` on POSIX and
   `reexec` on Windows; `--crash-probes=fork` is rejected on Windows.
 * Bound probes with `--max-crash-probes=N` (default `64`, max `256`) and
-  `--crash-probe-timeout-ms=MS` (default `2000`, max `600000`).
+  `--crash-probe-timeout-ms=MS` (default `2000`, max `600000`). The time counts
+  from the probe. With `reexec` the child first replays the input up to the
+  probe, once for each probe, within what is left of the input's `--timeout`; if
+  that does not suffice, the run says that the probe was not checked.
 * Pass `--require-crash-probes` in CI when you want to prevent silent skips:
   it exits with status `2` if passed to `explore` or `run`, because crash
   probes execute only in `check`, `replay`, and `suite`.

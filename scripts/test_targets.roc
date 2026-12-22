@@ -986,6 +986,9 @@ quality_step! = |roc, item, work, stated| {
 		guide_commands!(executable, directory)?
 		engine_merge!(executable, directory)?
 	}
+	if item.name == "engineBoundary" {
+		engine_boundary!(executable, directory)?
+	}
 	if item.name == "starCounters" {
 		cleared = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?
 		no_arg = cleared.output!([], directory)?
@@ -1049,6 +1052,47 @@ engine_workers! = |built, directory| {
 		}
 	}
 	Ok({})
+}
+
+## The ways an input can end at the host's boundary with the engine, one input
+## each: every command tells the same story about it, and none loses the input.
+engine_boundary! = |executable, directory| {
+	expect! = |args, code, says| {
+		output = executable.output!(args, directory)?
+		stated = "${Str.from_utf8_lossy(output.stdout_bytes)}${Str.from_utf8_lossy(output.stderr_bytes)}"
+		if output.status == Exited(code) and stated.contains(says) {
+			Ok({})
+		} else {
+			Err(StepFailed("`${Str.join_with(args.map(OsStr.display), " ")}` did not end with ${code.to_str()} and say `${says}`\n${stated}"))
+		}
+	}
+	for name in ["r", "f", "l", "d", "h"] {
+		Path.create_all!(Path.join(directory, "inputs/${name}"))?
+		Path.write_utf8!(Path.join(directory, "inputs/${name}/input"), name)?
+	}
+	# A rejected input breaks no trace rule, not even `forbidden!`. The same
+	# events in a kept input do.
+	expect!(["explore", "inputs/r", "--runs=1", "--report-dir=explored-r"], 0, "engine-boundary: passed")?
+	expect!(["replay", "inputs/r/input"], 1, "The target rejected the input")?
+	expect!(["explore", "inputs/f", "--runs=1", "--report-dir=explored-f"], 1, "trace rule failed")?
+	expect!(["replay", "inputs/f/input"], 1, "`wrote` must not happen")?
+	# The time before a crash probe is not the probe's: a re-executed child has
+	# to repeat it.
+	expect!(["replay", "inputs/l/input", "--crash-probes=reexec", "--crash-probe-timeout-ms=500", "--timeout=60"], 0, "engine-boundary: passed")?
+	# A stack overflow leaves the input behind, and is a native crash.
+	expect!(["explore", "inputs/d", "--runs=1", "--report-dir=explored-d"], 1, "deadly signal")?
+	if !Path.read_utf8!(Path.join(directory, "explored-d/report.json"))?.contains("\"finding_kind\":\"native_crash\"") {
+		return Err(StepFailed("`explore` did not report a stack overflow as a native crash"))
+	}
+	expect!(["replay", "inputs/d/input"], 1, "stopped by a native crash")?
+	overflowed = executable.output!(["raw", "inputs/d", "-runs=1", "-artifact_prefix=raw-"], directory)?
+	saved = Path.list!(directory)?.keep_if(|path| Path.display(path).contains("raw-crash-"))
+	if overflowed.status == Exited(0) or saved.len() != 1 {
+		return Err(StepFailed("`raw` lost the input that overflowed the stack\n${tail(overflowed)}"))
+	}
+	# A size that no machine has is a mistake in the program.
+	expect!(["explore", "inputs/h", "--runs=1", "--report-dir=explored-h"], 1, "bytes in one allocation")?
+	expect!(["replay", "inputs/h/input"], 1, "bytes in one allocation")
 }
 
 ## Encode RFZ v1 BoundedItem payloads and verify live host decode rejection semantics.
