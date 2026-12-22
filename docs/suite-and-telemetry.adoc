@@ -268,23 +268,54 @@ results.
 
 Open the browser report with `TARGET serve results.sqlite`:
 
-* Start with *Needs attention*. In *Checks*, search for a target or module and
-  filter by outcome and type. The match count changes as you filter; the
-  headline still describes the entire run. Use *Reset filters* to see every
-  target.
-* Open a check to inspect its evidence. The arrows beside its name step through
-  the full run in execution order. *All checks* returns to your filtered list.
-  *Coverage by module* shows which kinds of checks each module has.
-* For a proof, check the certificate and look for `Vacuous`,
-  `Vacuity incomplete` or `Necessity skipped`. For a state machine, check the
-  search extent and any reduction assumptions, and follow a paired fuzz link to
-  see the inputs it exercised. A fuzz target with findings opens on *Failures*,
-  where you can inspect the saved input, copy its replay command, and compare
-  original and minimized bytes when both were saved.
-* Use *Query data (SQL)* to inspect the saved rows. Select *Repair queue* or
+* The overview says how many checks need attention, when the run was recorded,
+  and with which command and version of roc-star. Each check has its result and
+  the reason for it. *What was not checked* lists in one place what the run left
+  out, such as states beyond a search limit or a premise nobody checked.
+* In *Checks*, search for a check or module, and filter by kind and result. The
+  headline still describes the entire run. *Reset filters* shows every check
+  again. *By module* shows which kinds of check each module has.
+* Open a check to read its page from the top: the result in one sentence, the
+  evidence, what to do next, what was not checked, then details. The arrows
+  beside its name step through the run in the order the checks ran.
+* *What to do next* has the commands for this recording. Choose *PowerShell* or
+  *Bash* when both are offered. For a broken rule or a refuted claim it can also
+  offer a Roc `expect`. Replace `your_machine` or `your_claim` with the name in
+  your code, and the test fails until the fault is fixed.
+* The address keeps the open tab, so you can bookmark or reload it. It also
+  holds the access key of this server, so do not share it.
+* Use *Query with SQL* to inspect the saved rows. Select *Failures to fix* or
   *Missed fuzz goals* to run a preset immediately. To run an edited `SELECT`,
   choose *Run query*, press Command+Enter on macOS, or press Ctrl+Enter on
-  Linux. *Restore last query* recovers the SQL that produced the current table.
+  Linux or Windows. *Restore last query* recovers the SQL that produced the
+  current table.
+
+The words describe how much was shown:
+
+[cols="1,3",options="header"]
+|===
+|Result |Meaning
+
+|Proved
+|A solver proof covers every input in the declared ranges, or every state.
+
+|Passed
+|The check did everything it set out to do and found no failure. A fuzz check
+still tries only some of the possible inputs.
+
+|Checked in part, Checked with limits, Examples only
+|No failure was found, but part of the work was not done. Read *What was not
+checked*.
+
+|No answer, Did not finish
+|The check gave no result. It is not a pass.
+
+|Not recorded
+|The recording does not hold this fact. Older recordings lack some of them.
+|===
+
+A red banner at the top of a page names any section the server did not send.
+Open the recording with the version of roc-star that made it, or a newer one.
 
 Instruction counts use a process-wide hardware counter on macOS and a
 user-space thread counter on Linux; Windows records `no_pmu` and falls back to
@@ -353,7 +384,7 @@ and `props_per_decision`.
 |===
 
 Query these views directly with `sqlite3 -readonly results.sqlite` or inside
-the report's SQL tab:
+the report's *Query with SQL* tab:
 
 [source,sql]
 ----
