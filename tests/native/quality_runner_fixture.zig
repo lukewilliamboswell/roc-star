@@ -31,16 +31,13 @@ fn sleepSeconds(secs: u32) void {
     }
 }
 
-/// Too slow for any limit the first time, and quick from then on.
-fn slowOnce() !void {
-    const seen = std.c.fopen("slow-once.marker", "rb");
-    if (seen) |file| {
-        _ = std.c.fclose(file);
-        return;
-    }
-    const file = std.c.fopen("slow-once.marker", "wb") orelse return error.CannotMarkSlowInput;
-    _ = std.c.fclose(file);
-    sleepSeconds(20);
+/// Compute until `milliseconds` of processor time are used, however long the
+/// machine takes to give them. 0 is for ever.
+fn compute(milliseconds: u64) !void {
+    const started = quality.time_limit.usedHere() orelse return error.NoClock;
+    var turns: u64 = 0;
+    while (milliseconds == 0 or (quality.time_limit.usedHere() orelse return error.NoClock) - started < milliseconds) turns += 1;
+    std.mem.doNotOptimizeAway(turns);
 }
 
 /// End this process as `kill -9` or `taskkill` would.
@@ -136,15 +133,17 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         writeErr("[roc-star memory limit] used 99 MiB, over the limit of 64 MiB\n");
         std.c._exit(1);
     }
-    if (modeIs("explore-hang") and std.mem.eql(u8, input, "original entropy")) sleepSeconds(20);
-    if (modeIs("explore-slow-once") and std.mem.eql(u8, input, "original entropy")) try slowOnce();
+    quality.time_limit.begin();
+    defer quality.time_limit.end();
+    if (modeIs("blocked") and first) sleepSeconds(60);
+    if (modeIs("slow") and std.mem.eql(u8, input, "one")) try compute(700);
     if (modeIs("stopped") and std.mem.eql(u8, input, "one")) stopFromOutside();
     if (modeIs("host-error") and std.mem.eql(u8, input, "one")) {
         writeErr("roc-star: the host could not go on\n");
         std.c._exit(2);
     }
     if (modeIs("crash") and std.mem.eql(u8, input, "one")) std.c.abort();
-    if (modeIs("timeout") and std.mem.eql(u8, input, "one")) sleepSeconds(20);
+    if (modeIs("timeout") and first) try compute(0);
     // Allocation cases: `increase` and `reduction` move the property's
     // allocations, `peak-trade` lowers them and raises the peak, and
     // `regions` adds a measured region.
@@ -256,6 +255,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "__quality-explore")) {
         const storage = quality.sharedObservation(u64).?;
         storage.* = 31;
+        for (args) |argument| if (std.mem.startsWith(u8, argument, "--timeout=")) quality.time_limit.set(try std.fmt.parseInt(u64, argument[10..], 10) * 1000);
         const input = if (modeIs("large-input-crash"))
             try std.Io.Dir.cwd().readFileAlloc(init.io, "large-input.bin", allocator, .limited(2 * 1024 * 1024 + 1))
         else
@@ -293,9 +293,12 @@ pub fn main(init: std.process.Init) !void {
             if (is_windows) Sleep(100) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
             quality.healthFinish(true);
         };
-        if (modeIs("explore-slow-once")) {
+        if (modeIs("explore-loop") or modeIs("explore-blocked") or modeIs("explore-slow")) {
             quality.healthAttempt(input);
-            try slowOnce();
+            quality.time_limit.begin();
+            if (modeIs("explore-blocked")) sleepSeconds(60) else try compute(if (modeIs("explore-slow")) 700 else 0);
+            quality.time_limit.end();
+            quality.healthFinish(true);
         }
         if (modeIs("explore-hang")) {
             const pid_path = env("ROCSTAR_FIXTURE_PID");

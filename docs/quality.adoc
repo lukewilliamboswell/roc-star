@@ -34,10 +34,11 @@ same report. Each declared example executes once in a fresh child process, and
 example preparation also runs in a supervised child so a crashing or
 nonterminating maker cannot terminate the supervisor or accept a partial
 inventory. Exploration reuses one instrumented child for throughput, and the
-supervisor still writes the report if a child crashes or exceeds its deadline.
+supervisor still writes the report if a child crashes or an input uses up its
+time.
 
-Defaults are 60 seconds of exploration, a 10-second per-input deadline, and
-invocation leak checking. `check` runs declared examples and baseline checks
+Defaults are 60 seconds of exploration, 10 seconds of processor time for each
+input, and invocation leak checking. `check` runs declared examples and baseline checks
 without exploration; `explore` runs the search independently. Exploration with
 zero accepted executions is `inconclusive` and exits unsuccessfully. So is a
 campaign without coverage feedback, which a build without `--fuzz` never has,

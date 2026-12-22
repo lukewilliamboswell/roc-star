@@ -33,7 +33,7 @@ The most useful campaign limits are:
 |`--time=N` |Stop after `N` seconds; `0` is unbounded. |Defaults to `60`.
 |`--runs=N` |Stop after `N` attempted inputs. |Useful for repeatable CI checks.
 |`--max-input-size=N` |Limit corpus input bytes, including framing, for entropy and encoded values. |Start small and raise only when needed.
-|`--timeout=N` |Treat one input taking longer than `N` seconds as a failure. |A few seconds for a normally fast target.
+|`--timeout=N` |Treat one input that uses more than `N` seconds of processor time as a failure. |A few seconds for a normally fast target.
 |`--memory-limit=N` |Fail an input that takes the process over this many MiB. |Set from the expected working set.
 |`--dictionary=FILE` |Add important byte tokens to mutations. |Useful for text or binary formats.
 |`--seed=N` |Select the engine's random seed. |Useful for repeating a campaign with the same runner build and configuration.
@@ -138,7 +138,7 @@ roc-star treats all of the following as failures or non-passing outcomes:
 
 * explicit Roc `crash` and failed `expect` calls inside the property or code
   under test;
-* per-input timeouts (`--timeout`) and process memory-limit or out-of-memory
+* an input that uses more processor time than `--timeout` allows, and process memory-limit or out-of-memory
   failures (`--memory-limit`);
 * memory leaks caught by the invocation leak check (unless `--no-detect-leaks`
   is set);
@@ -165,12 +165,17 @@ memory in this way. The report keeps the input that was running as a lead;
 roc-star itself, such as a full disk, has the outcome `infrastructure_error` and
 exit status `2`.
 
-An input that is too slow for `--timeout` during a campaign is run once more, on
-its own, with the same limit. It is a finding if it is too slow again. If it
-finishes, the machine may have been busy, so the campaign is `inconclusive` and
-says so, and offers the input to `replay`. A campaign that passes its memory
-limit is judged in the same way, because libFuzzer blames the input that runs
-when it looks.
+`--timeout` limits the processor time that one input uses, not the time that
+passes. A busy machine therefore cannot make an input fail, and an endless loop
+fails on any machine. An input that waits instead of working, such as one in a
+deadlock, uses no processor time. roc-star gives it up after ten times the
+limit, and at least ten seconds. The outcome is then `inconclusive`, because a
+machine that gives the input no time looks the same. The message says how much
+time passed and how much the input used.
+
+libFuzzer blames the input that runs when it sees that a campaign has passed its
+memory limit. roc-star runs that input once more, on its own: the outcome is a
+finding if the input passes the limit again, and `inconclusive` if not.
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,
@@ -306,7 +311,7 @@ file in `.roc-star/minimized/` unless you name an `OUTPUT`, and `retain` writes 
 |Option |Meaning
 |`--time=N` |Campaign budget in seconds; default `60` (`0` is unbounded for `run` and `explore`).
 |`--runs=N` |Stop exploration after `N` attempted executions (also sets repeat count for `cost`).
-|`--timeout=N` |Per-invocation deadline in seconds; default `10` (for `suite`, sets the per-target deadline).
+|`--timeout=N` |Processor time that one input may use, in seconds; default `10`. For `suite`, the time on the clock that each target may take.
 |`--max-input-size=N` |Bound corpus input bytes, from 1 byte through 2 MiB.
 |`--memory-limit=N` |The most memory the process may use, in MiB; `0` is no limit. A campaign has a limit of `2048` without it. `check`, `accept`, `replay` and `measure` take it too, for each input.
 |`--dictionary=FILE` |Mutation token dictionary file, for `run` and `explore`.

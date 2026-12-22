@@ -13,6 +13,7 @@ pub const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const memory_limit = @import("memory_limit.zig");
 pub const supervision = @import("supervision.zig");
+pub const time_limit = @import("time_limit.zig");
 const verdicts = @import("verdict.zig");
 const suite_reasons = @import("suite_reasons.zig");
 const Allocator = std.mem.Allocator;
@@ -189,6 +190,8 @@ pub const Health = extern struct {
     growth_reported: u64 = 0,
     growth_unjudged_length: u64 = 0,
     growth_unjudged: [160]u8 = @splat(0),
+    /// What the input that runs has used of its `--timeout`.
+    input_used: time_limit.Progress = .{},
 };
 
 pub const ModelSnapshot = struct {
@@ -827,6 +830,7 @@ pub fn attachHealth(path: []const u8) !void {
     if (!native.windows) std.Io.Dir.cwd().deleteFile(io(), path) catch {};
     worker_health = mapping.health;
     worker_regions = mapping.regions;
+    time_limit.progress = &mapping.health.input_used;
 }
 
 /// Detach inherited shared supervisor mappings inside a forked probe child.
@@ -993,14 +997,16 @@ const host_signs = [_][2][]const u8{
     .{ "[roc-star leak]", "leak" },
     .{ "[roc-star out of memory]", "oom" },
     .{ memory_limit.mark, "oom" },
+    .{ time_limit.mark, "timeout" },
 };
 /// After `==PID== `.
 const engine_signs = [_][2][]const u8{
     // A Roc crash in `raw` ends in an abort, which libFuzzer reports so too.
     .{ "ERROR: libFuzzer: deadly signal", "native_crash" },
     .{ "ERROR: libFuzzer: out-of-memory", "oom" },
-    .{ "ERROR: libFuzzer: timeout", "timeout" },
 };
+/// libFuzzer goes by the clock, so its own limit proves nothing about an input.
+const engine_timeout = "ERROR: libFuzzer: timeout after ";
 
 /// What libFuzzer said on this line, after the process id it starts with.
 fn engineLine(line: []const u8) ?[]const u8 {
@@ -1018,14 +1024,21 @@ const LogSigns = struct {
     interrupted: bool = false,
     /// libFuzzer had run the whole saved corpus.
     corpus_read: bool = false,
+    /// The input was given up before it had used its time.
+    held: ?time_limit.Progress = null,
 
     fn read(self: *LogSigns, line: []const u8) void {
         if (engineLine(line)) |said| {
             if (std.mem.startsWith(u8, said, "libFuzzer: run interrupted")) self.interrupted = true;
-            for (engine_signs, [_]usize{ 1, 20, 21 }) |sign, strength| if (std.mem.startsWith(u8, said, sign[0])) self.note(sign[1], strength);
+            if (valueAfter(said, engine_timeout)) |after| if (self.held == null) {
+                const seconds = std.fmt.parseInt(u64, after[0 .. std.mem.indexOfScalar(u8, after, ' ') orelse after.len], 10) catch 0;
+                self.held = .{ .cpu_ms = time_limit.unknown, .wall_ms = seconds *| 1000 };
+            };
+            for (engine_signs, [_]usize{ 1, 20 }) |sign, strength| if (std.mem.startsWith(u8, said, sign[0])) self.note(sign[1], strength);
             return;
         }
         if (std.mem.startsWith(u8, line, "#") and std.mem.indexOf(u8, line, "\tINITED ") != null) self.corpus_read = true;
+        if (time_limit.readHeld(line)) |used| self.held = used;
         for (host_signs, 2..) |sign, strength| if (std.mem.startsWith(u8, line, sign[0])) self.note(sign[1], strength);
     }
 
@@ -1080,12 +1093,17 @@ const ChildEnd = struct {
     },
     kind: ?[]const u8 = null,
     signs: LogSigns = .{},
+    timed_out: bool = false,
 
     fn of(termination: ChildResult, signs: LogSigns) ChildEnd {
         if (termination.passed()) return .{ .cause = .passed, .signs = signs };
-        if (termination.timed_out) return .{ .cause = .failed, .kind = "timeout", .signs = signs };
+        // What the engine says while it writes such an input down is no failure.
+        if (signs.held != null) return .{ .cause = .stopped, .signs = signs };
         // A failure that was written down stands, whatever ended the process.
         if (signs.kind) |kind| return .{ .cause = .failed, .kind = kind, .signs = signs };
+        // The process judges its input itself (time_limit.zig), long before the
+        // supervisor gives up waiting for it.
+        if (termination.timed_out) return .{ .cause = .stopped, .signs = signs, .timed_out = true };
         if (signs.interrupted or stoppedFromOutside(termination)) return .{ .cause = .stopped, .signs = signs };
         if (termination.exit_code == 2) return .{ .cause = .host, .kind = "infrastructure_error", .signs = signs };
         return .{ .cause = .failed, .kind = if (termination.signal != null) "native_crash" else "unknown", .signs = signs };
@@ -1095,12 +1113,19 @@ const ChildEnd = struct {
         return of(termination, if (termination.passed()) .{} else try readSigns(allocator, path, span));
     }
 
+    /// Why a run that was stopped has no verdict.
+    fn why(self: ChildEnd, allocator: Allocator) []const u8 {
+        if (self.signs.held) |used| return time_limit.why(allocator, used) catch stopped_reason;
+        if (self.timed_out) return "the run did not end in time, and how much processor time it used is not known, so it is not known to be slow";
+        return stopped_reason;
+    }
+
     /// The word for a failed run in `ExampleReport.outcome`.
     fn outcome(self: ChildEnd, termination: ChildResult) []const u8 {
         return switch (self.cause) {
             .stopped => "stopped",
             .host => "error",
-            else => if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed",
+            else => if (commandIs(self.kind orelse "", "timeout")) "timeout" else if (termination.signal != null) "crash" else "failed",
         };
     }
 
@@ -1146,7 +1171,8 @@ test "only a line of the host or of libFuzzer names a failure" {
         .{ "  [roc-star leak] printed by the program", null },
         .{ "ERROR: libFuzzer: timeout after 1 seconds", null },
         .{ "==x== ERROR: libFuzzer: timeout after 1 seconds", null },
-        .{ "==12== ERROR: libFuzzer: timeout after 1 seconds", "timeout" },
+        .{ "==12== ERROR: libFuzzer: timeout after 1 seconds", null },
+        .{ time_limit.mark ++ "used 1020 ms of processor time, over the limit of 1000 ms", "timeout" },
         .{ "==12== ERROR: libFuzzer: out-of-memory (used: 65Mb; limit: 64Mb)", "oom" },
         .{ "==12== ERROR: libFuzzer: out-of-memory (malloc(99))", "oom" },
         .{ "==12== ERROR: libFuzzer: deadly signal", "native_crash" },
@@ -1185,6 +1211,18 @@ test "a child that something else stopped is no finding" {
         // What the program did before it was stopped still counts.
         try std.testing.expectEqualStrings("leak", ChildEnd.of(ended, .{ .kind = "leak" }).finding().?);
     }
+    // Neither is one that was given up before it had used its time, whatever
+    // libFuzzer says while it writes the input down.
+    for ([_][]const u8{ time_limit.held_mark ++ "after 10000 ms, 3 ms of processor time", "==1== ERROR: libFuzzer: timeout after 10 seconds" }) |line| {
+        var signs: LogSigns = .{};
+        signs.read(line);
+        signs.read("==1== ERROR: libFuzzer: deadly signal");
+        const end = ChildEnd.of(abort, signs);
+        try std.testing.expectEqual(.stopped, end.cause);
+        try std.testing.expect(!std.mem.eql(u8, end.why(std.testing.failing_allocator), ""));
+    }
+    try std.testing.expectEqual(.stopped, ChildEnd.of(.{ .timed_out = true }, .{}).cause);
+    try std.testing.expectEqualStrings("roc_crash", ChildEnd.of(.{ .timed_out = true }, .{ .kind = "roc_crash" }).finding().?);
     try std.testing.expectEqual(.stopped, ChildEnd.of(.{ .exit_code = 72 }, .{ .interrupted = true }).cause);
     try std.testing.expectEqual(.host, ChildEnd.of(.{ .exit_code = 2 }, .{}).cause);
     try std.testing.expectEqual(null, ChildEnd.of(.{ .exit_code = 2 }, .{}).finding());
@@ -1260,7 +1298,7 @@ test "only a campaign that was judged in full has passed" {
     const whole: Ending = .{ .attempted = 5, .accepted = 3 };
     try std.testing.expectEqual(Judgement{ .outcome = .passed }, judge(whole));
     const failed: ChildEnd = .{ .cause = .failed, .kind = "roc_crash" };
-    const read: ChildEnd = .{ .cause = .failed, .kind = "timeout", .signs = .{ .corpus_read = true } };
+    const read: ChildEnd = .{ .cause = .stopped, .signs = .{ .corpus_read = true } };
     const Outcome = @FieldType(Judgement, "outcome");
     const cases = [_]struct { Ending, Outcome, []const u8, []const u8 }{
         // Nothing ran, or nothing was kept.
@@ -1272,9 +1310,11 @@ test "only a campaign that was judged in full has passed" {
         // Its own time limit ended it.
         .{ .{ .timed_out = true }, .inconclusive, "before the first input", "" },
         .{ .{ .timed_out = true, .attempted = 5, .accepted = 5 }, .inconclusive, "corpus was being read", "" },
-        .{ .{ .timed_out = true, .attempted = 5, .accepted = 4, .input_age_ms = 9_999 }, .inconclusive, "corpus was being read", "" },
         .{ .{ .timed_out = true, .end = read, .attempted = 5, .accepted = 5 }, .inconclusive, "was stopped", "" },
-        .{ .{ .timed_out = true, .end = read, .attempted = 5, .accepted = 4, .input_age_ms = 10_000 }, .finding, "", "timeout" },
+        .{ .{ .timed_out = true, .end = read, .attempted = 5, .accepted = 4, .why = "an input ran" }, .inconclusive, "an input ran", "" },
+        // An input used up its time, or was given up before that.
+        .{ .{ .end = .{ .cause = .failed, .kind = "timeout" }, .attempted = 5, .accepted = 4 }, .finding, "", "timeout" },
+        .{ .{ .end = .{ .cause = .stopped }, .attempted = 5, .accepted = 4, .why = "held up" }, .inconclusive, "held up", "" },
         // Something else ended it, or the host could not go on.
         .{ .{ .end = .{ .cause = .stopped }, .attempted = 5, .accepted = 5 }, .inconclusive, "outside", "" },
         .{ .{ .end = .{ .cause = .host }, .attempted = 5, .accepted = 5 }, .infrastructure_error, "", "" },
@@ -1323,9 +1363,8 @@ const Ending = struct {
     timed_out: bool = false,
     attempted: u64 = 0,
     accepted: u64 = 0,
-    /// How long the last input had been running, if it had not finished.
-    input_age_ms: ?u64 = null,
-    input_limit_ms: u64 = 10_000,
+    /// Why there is no verdict on the input that ran last, if it did not end.
+    why: ?[]const u8 = null,
     /// See `missingFeedback` and `unjudgedGrowth`.
     blind: ?[]const u8 = null,
     growth: ?[]const u8 = null,
@@ -1350,8 +1389,9 @@ const Judgement = struct {
 /// however it was found.
 fn judge(ending: Ending) Judgement {
     if (ending.timed_out) {
-        if (ending.input_age_ms) |age| if (age >= ending.input_limit_ms) return .{ .outcome = .finding, .kind = "timeout" };
-        return .{ .outcome = .inconclusive, .reason = if (ending.attempted == 0)
+        return .{ .outcome = .inconclusive, .reason = if (ending.why) |why|
+            why
+        else if (ending.attempted == 0)
             "the time ran out before the first input ran"
         else if (!ending.end.signs.corpus_read)
             "the time ran out while the saved corpus was being read, so no new input was tried; allow more with `--time`, or make the corpus smaller with `reduce-corpus`"
@@ -1360,7 +1400,7 @@ fn judge(ending: Ending) Judgement {
     }
     switch (ending.end.cause) {
         .passed => {},
-        .stopped => return .{ .outcome = .inconclusive, .reason = stopped_reason },
+        .stopped => return .{ .outcome = .inconclusive, .reason = ending.why orelse stopped_reason },
         .host => return .{ .outcome = .infrastructure_error },
         // libFuzzer leaves with a status of its own when it cannot start.
         .failed => return if (ending.attempted == 0 and std.mem.eql(u8, ending.end.kind orelse "", "unknown"))
@@ -1374,42 +1414,35 @@ fn judge(ending: Ending) Judgement {
     return .{ .outcome = .passed };
 }
 
-/// A failure that depends on the machine, or on the inputs before this one,
-/// is a finding only if the input fails again in a process of its own. `again`
-/// is how that run ended, or null if the input was too large to be captured.
-fn judgeRepeat(kind: []const u8, again: ?ChildEnd) Judgement {
-    const slow = commandIs(kind, "timeout");
-    const end = again orelse return .{ .outcome = .inconclusive, .reason = if (slow)
-        "an input was slow once, and it is too large to be repeated"
-    else
-        "the campaign passed its memory limit, and the input that was running is too large to be repeated" };
-    switch (end.cause) {
-        .stopped => return .{ .outcome = .inconclusive, .reason = stopped_reason },
-        .host => return .{ .outcome = .infrastructure_error },
-        .failed => if (slow or !commandIs(end.kind orelse "unknown", "timeout")) return .{ .outcome = .finding, .kind = end.kind },
-        .passed => if (slow) return .{ .outcome = .inconclusive, .reason = "an input was slow once and passed when it was repeated, so another program may have held it up; replay it to see whether it is slow again" },
-    }
-    return .{ .outcome = .inconclusive, .reason = "the campaign passed its memory limit, and the input that was running did not do so again on its own; an input before it may have used the memory, or many together" };
+/// A campaign that passed its memory limit blames the input that ran when the
+/// engine looked, though the inputs before it may have used the memory. That
+/// input is a finding only if it passes the limit in a process of its own.
+/// `again` is how that run ended, or null if the input was too large to be
+/// captured.
+fn judgeMemory(again: ?ChildEnd) Judgement {
+    const end = again orelse return .{ .outcome = .inconclusive, .reason = "the campaign passed its memory limit, and the input that was running is too large to be run on its own" };
+    return switch (end.cause) {
+        .stopped => .{ .outcome = .inconclusive, .reason = stopped_reason },
+        .host => .{ .outcome = .infrastructure_error },
+        .failed => .{ .outcome = .finding, .kind = end.kind },
+        .passed => .{ .outcome = .inconclusive, .reason = "the campaign passed its memory limit, and the input that was running did not do so on its own; an input before it may have used the memory, or many together" },
+    };
 }
 
-test "a timeout or a memory failure is a finding only when it happens again" {
-    const Case = struct { []const u8, ?ChildEnd, []const u8, ?[]const u8 };
+test "a memory failure is a finding only of an input that fails on its own" {
+    const Case = struct { ?ChildEnd, []const u8, ?[]const u8 };
     for ([_]Case{
-        .{ "timeout", .{ .cause = .failed, .kind = "timeout" }, "finding", "timeout" },
-        .{ "timeout", .{ .cause = .passed }, "inconclusive", null },
-        .{ "timeout", .{ .cause = .stopped }, "inconclusive", null },
-        .{ "timeout", null, "inconclusive", null },
-        .{ "timeout", .{ .cause = .host }, "infrastructure_error", null },
+        .{ .{ .cause = .failed, .kind = "oom" }, "finding", "oom" },
         // What it does on its own is what it does, whatever hid it before.
-        .{ "timeout", .{ .cause = .failed, .kind = "roc_crash" }, "finding", "roc_crash" },
-        .{ "oom", .{ .cause = .failed, .kind = "oom" }, "finding", "oom" },
-        .{ "oom", .{ .cause = .passed }, "inconclusive", null },
-        .{ "oom", .{ .cause = .failed, .kind = "timeout" }, "inconclusive", null },
-        .{ "oom", null, "inconclusive", null },
+        .{ .{ .cause = .failed, .kind = "roc_crash" }, "finding", "roc_crash" },
+        .{ .{ .cause = .passed }, "inconclusive", null },
+        .{ .{ .cause = .stopped }, "inconclusive", null },
+        .{ .{ .cause = .host }, "infrastructure_error", null },
+        .{ null, "inconclusive", null },
     }) |case| {
-        const judged = judgeRepeat(case[0], case[1]);
-        try std.testing.expectEqualStrings(case[2], @tagName(judged.outcome));
-        try std.testing.expectEqualDeep(case[3], judged.kind);
+        const judged = judgeMemory(case[0]);
+        try std.testing.expectEqualStrings(case[1], @tagName(judged.outcome));
+        try std.testing.expectEqualDeep(case[2], judged.kind);
         try std.testing.expectEqual(judged.outcome == .inconclusive, judged.reason != null);
     }
 }
@@ -1460,25 +1493,8 @@ const CoverageProgress = struct {
     peak_rss_mb: ?u64 = null,
     last_tick: ?u64 = null,
     tick_index: u64 = 0,
-    /// The input that ran last, and since when.
-    current_input: u64 = 0,
-    current_since_ms: u64 = 0,
-    seen_ms: u64 = 0,
-
-    /// How long the input that ran last had been running when it was last
-    /// looked at, or null if it had finished.
-    fn inputAge(self: *const CoverageProgress) ?u64 {
-        const finished = @atomicLoad(u64, &self.health.accepted, .acquire) + @atomicLoad(u64, &self.health.rejected, .acquire);
-        return if (self.current_input > finished) self.seen_ms - self.current_since_ms else null;
-    }
 
     fn emit(self: *CoverageProgress, fd: c_int, elapsed_ms: u64, final: bool) void {
-        const attempted = @atomicLoad(u64, &self.health.attempted, .acquire);
-        if (attempted != self.current_input) {
-            self.current_input = attempted;
-            self.current_since_ms = elapsed_ms;
-        }
-        self.seen_ms = elapsed_ms;
         if (!final and self.last_tick != null and elapsed_ms - self.last_tick.? < 1000) return;
         self.last_tick = elapsed_ms;
         self.elapsed_ms = elapsed_ms;
@@ -2031,7 +2047,7 @@ fn checkShownDrift(allocator: Allocator, executable: []const u8, example: Exampl
     if (example.shown_sha256.len == 0) return null;
     const shown_path = std.fmt.allocPrint(allocator, "{s}/example-{d}-shown.txt", .{ report_dir, index }) catch return null;
     const argv = [_][]const u8{ executable, "__quality-worker", input_path, shown_path, "show" };
-    const result = runChild(allocator, &argv, log_path, timeout_ms) catch {
+    const result = runChild(allocator, &argv, log_path, inputDeadline(timeout_ms)) catch {
         return .{ .example = example.name, .expected_sha256 = example.shown_sha256, .actual_sha256 = "", .show_failed = true };
     };
     if (!result.passed()) {
@@ -2058,7 +2074,7 @@ fn runWalkDiagnosticReplay(allocator: Allocator, executable: []const u8, input_p
     defer mapping.unmap();
     var env = childEnviron(allocator, "ROC_STAR_WALK_DIAGNOSTIC", "1") catch return null;
     defer env.deinit();
-    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", "no-leaks", shared_path };
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", "no-leaks", "0", shared_path };
     _ = runChildObservedEnv(allocator, &argv, log_path, timeout_ms, null, &env) catch return null;
     const health = mapping.health;
     if (health.breadcrumb_length == 0 or health.breadcrumb_sequence % 2 != 0) return null;
@@ -2383,8 +2399,9 @@ pub fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]con
 }
 
 fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter) noreturn {
-    if (argc < 5 or argc > 9) fail("invalid worker protocol");
-    if (argc >= 8) attachHealth(std.mem.span(argv[7])) catch |err| failError(err);
+    if (argc < 5 or argc > 10) fail("invalid worker protocol");
+    if (argc >= 8) time_limit.set(std.fmt.parseUnsigned(u64, std.mem.span(argv[7]), 10) catch fail("invalid worker protocol"));
+    if (argc >= 9) attachHealth(std.mem.span(argv[8])) catch |err| failError(err);
     if (argc >= 7) worker_leaks = !commandIs(std.mem.span(argv[6]), "no-leaks");
     const input = readFile(allocator, std.mem.span(argv[2]), max_recording_len) catch |err| failError(err);
     const output = std.mem.span(argv[3]);
@@ -2397,7 +2414,7 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
         std.c._exit(0);
     }
     if (!commandIs(mode, "run")) fail("invalid worker mode");
-    if (argc == 9 and !memory_limit.watch(std.fmt.parseUnsigned(u64, std.mem.span(argv[8]), 10) catch fail("invalid worker protocol"))) fail("--memory-limit cannot be kept: this program needs more than that before it reads an input, or this system does not say how much a program uses");
+    if (argc == 10 and !memory_limit.watch(std.fmt.parseUnsigned(u64, std.mem.span(argv[9]), 10) catch fail("invalid worker protocol"))) fail("--memory-limit cannot be kept: this program needs more than that before it reads an input, or this system does not say how much a program uses");
     const result = adapter.run_one(allocator, input, capture) catch |err| failError(err);
     memory_limit.enforce();
     const observations = std.json.parseFromSlice(std.json.Value, allocator, result.observations_json, .{}) catch |err| failError(err);
@@ -2451,7 +2468,7 @@ pub fn declaredGoals(allocator: Allocator, executable: []const u8, output_path: 
     std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
     const argv = [_][]const u8{ executable, "__quality-goals", output_path };
-    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    const termination = try runChild(allocator, &argv, log_path, time_limit.patience(timeout_ms));
     if (termination.timed_out) return error.GoalInventoryTimeout;
     if (!termination.passed()) return error.GoalInventoryFailed;
     const bytes = try readFile(allocator, output_path, max_json_len);
@@ -2465,7 +2482,8 @@ fn prepareSupervised(allocator: Allocator, executable: []const u8, report_dir: [
     const output = try std.fs.path.join(allocator, &.{ report_dir, "prepared-examples.json" });
     const arguments = [_][]const u8{ executable, "__quality-prepare", output };
     const log_start = try logSize(log_path);
-    const termination = try runChild(allocator, &arguments, log_path, timeout_ms);
+    // A machine under load must not turn this into an error.
+    const termination = try runChild(allocator, &arguments, log_path, time_limit.patience(timeout_ms));
     const span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     const evidence = PreparationReport{ .status = if (termination.passed()) "passed" else "failed", .termination = termination, .finding_kind = try classifyFinding(allocator, log_path, span, termination), .log = span, .error_message = if (termination.timed_out) "ExamplePreparationTimeout" else if (termination.signal != null) "ExamplePreparationCrash" else if (!termination.passed()) "ExamplePreparationFailed" else null };
     if (!termination.passed()) return .{ .evidence = evidence };
@@ -2536,10 +2554,10 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     const mapping = try mapHealth(allocator, shared_path, .ordinary);
     defer mapping.unmap();
     const health = mapping.health;
-    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", if (options.detailed) "detailed" else "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", shared_path, try std.fmt.allocPrint(allocator, "{d}", .{options.memory_limit orelse 0}) };
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", if (options.detailed) "detailed" else "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", try milliseconds(allocator, options.timeout_ms), shared_path, try std.fmt.allocPrint(allocator, "{d}", .{options.memory_limit orelse 0}) };
     const log_start = try logSize(log_path);
     const started = monotonicMilliseconds();
-    const termination = try runChild(allocator, &argv, log_path, options.timeout_ms);
+    const termination = try runChild(allocator, &argv, log_path, inputDeadline(options.timeout_ms));
     emitModelStats(health);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     const end = try ChildEnd.read(allocator, log_path, log_span, termination);
@@ -2647,10 +2665,10 @@ pub fn runSavedInput(allocator: Allocator, executable: []const u8, input_path: [
     // A result left by an earlier worker must never be read as this one's.
     std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
-    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", if (detect_leaks) "leaks" else "no-leaks" };
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", if (detect_leaks) "leaks" else "no-leaks", try milliseconds(allocator, timeout_ms) };
     const log_start = try logSize(log_path);
     const started = monotonicMilliseconds();
-    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    const termination = try runChild(allocator, &argv, log_path, inputDeadline(timeout_ms));
     const span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     const end = try ChildEnd.read(allocator, log_path, span, termination);
     var run = SavedInputRun{
@@ -2659,13 +2677,13 @@ pub fn runSavedInput(allocator: Allocator, executable: []const u8, input_path: [
         .finding_kind = if (end.cause == .stopped) "infrastructure_error" else end.kind,
         .exit_code = termination.exit_code,
         .signal = termination.signal,
-        .timed_out = termination.timed_out,
+        .timed_out = commandIs(end.kind orelse "", "timeout"),
         .duration_ms = monotonicMilliseconds() - started,
         .log_offset = span.offset,
         .log_length = span.length,
     };
     const facts = logFacts(allocator, log_path, span);
-    run.messages = if (end.cause == .stopped) try allocator.dupe([]const u8, &.{stopped_reason}) else if (facts.messages.len != 0) facts.messages else facts.tail;
+    run.messages = if (end.cause == .stopped) try allocator.dupe([]const u8, &.{end.why(allocator)}) else if (facts.messages.len != 0) facts.messages else facts.tail;
     if (!termination.passed()) return run;
     const bytes = readFile(allocator, result_path, max_json_len) catch {
         run.outcome = "incomplete_observations";
@@ -2707,6 +2725,27 @@ fn corpusDigests(allocator: Allocator, corpus: []const u8) ![]const [32]u8 {
 fn containsDigest(digests: []const [32]u8, digest: [32]u8) bool {
     for (digests) |candidate| if (std.mem.eql(u8, &candidate, &digest)) return true;
     return false;
+}
+
+fn milliseconds(allocator: Allocator, count: u64) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{d}", .{count});
+}
+
+/// How long to wait for a worker that holds its one input to `limit` itself.
+fn inputDeadline(limit: u64) u64 {
+    return time_limit.patience(limit) +| 10_000;
+}
+
+/// Why nothing is known about the input that ran when the campaign's time was
+/// up, or null when none ran for long.
+fn cutShort(allocator: Allocator, health: *const Health, limit: u64) !?[]const u8 {
+    if (@atomicLoad(u64, &health.attempted, .acquire) <= @atomicLoad(u64, &health.accepted, .acquire) + @atomicLoad(u64, &health.rejected, .acquire)) return null;
+    const wall = @atomicLoad(u64, &health.input_used.wall_ms, .acquire);
+    if (wall < limit) return null;
+    const cpu = @atomicLoad(u64, &health.input_used.cpu_ms, .acquire);
+    const after = @as(f64, @floatFromInt(wall)) / 1000;
+    if (cpu == time_limit.unknown) return try std.fmt.allocPrint(allocator, "the time ran out while one input had been running for {d:.1} s; replay it to see whether it ends", .{after});
+    return try std.fmt.allocPrint(allocator, "the time ran out while one input had been running for {d:.1} s, of which it got {d:.1} s of processor time; replay it to see whether it ends", .{ after, @as(f64, @floatFromInt(cpu)) / 1000 });
 }
 
 fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const u8, log_path: []const u8, options: Options, examples: []const Example, tally: GoalTally, adapter: Adapter, diag_out: ?*ExplorationDiagnostics) !ExplorationReport {
@@ -2759,13 +2798,13 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
     };
     report.coverage_counters = health.coverage_read;
     const blind = missingFeedback(health);
+    const campaign_end = try ChildEnd.read(allocator, log_path, log_span, termination);
     var judged = judge(.{
-        .end = try ChildEnd.read(allocator, log_path, log_span, termination),
+        .end = campaign_end,
         .timed_out = termination.timed_out,
         .attempted = report.attempted,
         .accepted = report.accepted,
-        .input_age_ms = progress.inputAge(),
-        .input_limit_ms = options.timeout_ms,
+        .why = if (termination.timed_out) try cutShort(allocator, health, options.timeout_ms) else if (campaign_end.cause == .stopped) campaign_end.why(allocator) else null,
         .blind = blind,
         .growth = try unjudgedGrowth(allocator, health),
     });
@@ -2810,7 +2849,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         report.original_input_sha256 = try allocator.dupe(u8, &std.fmt.bytesToHex(health.input_sha256, .lower));
         report.original_input_complete = health.input_sequence % 2 == 0 and health.input_captured == health.input_length;
     }
-    if (judged.kind) |kind| if (commandIs(kind, "timeout") or commandIs(kind, "oom")) {
+    if (judged.kind) |kind| if (commandIs(kind, "oom")) {
         const start = try logSize(log_path);
         var again: ?ChildEnd = null;
         var ended: ChildResult = .{};
@@ -2819,15 +2858,14 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
             const repeat_path = try std.fs.path.join(allocator, &.{ report_dir, "repeated.shared" });
             const repeated = try mapHealth(allocator, repeat_path, .ordinary);
             defer repeated.unmap();
-            ended = try runChild(allocator, &.{ executable, "__quality-worker", report.original_input.?, result_path, "run", "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", repeat_path, try std.fmt.allocPrint(allocator, "{d}", .{options.memory_limit orelse default_memory_limit}) }, log_path, options.timeout_ms);
+            ended = try runChild(allocator, &.{ executable, "__quality-worker", report.original_input.?, result_path, "run", "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", try milliseconds(allocator, options.timeout_ms), repeat_path, try std.fmt.allocPrint(allocator, "{d}", .{options.memory_limit orelse default_memory_limit}) }, log_path, inputDeadline(options.timeout_ms));
             again = try ChildEnd.read(allocator, log_path, .{ .offset = start, .length = (try logSize(log_path)) - start }, ended);
         }
-        judged = judgeRepeat(kind, again);
+        judged = judgeMemory(again);
         report.status = judged.status();
         report.finding_kind = judged.kind;
-        // The run on its own is what a replay shows, so its words count when
-        // it says more than that the input is slow.
-        if (again) |end| if (end.cause == .host or end.cause == .failed and !commandIs(judged.kind orelse "timeout", "timeout")) {
+        // The run on its own is what a replay shows, so its words count.
+        if (again) |end| if (end.cause == .host or end.cause == .failed) {
             report.log = .{ .offset = start, .length = (try logSize(log_path)) - start };
             report.termination = ended;
         };
@@ -4327,7 +4365,7 @@ fn hostFailure(allocator: Allocator, log_path: []const u8, span: LogSpan) ![]con
 fn exampleProblem(allocator: Allocator, log_path: []const u8, examples: []const ExampleReport, outcome: []const u8) !?[]const u8 {
     const wanted = if (commandIs(outcome, "infrastructure_error")) "error" else if (commandIs(outcome, "inconclusive")) "stopped" else return null;
     for (examples) |example| if (commandIs(example.outcome, wanted)) {
-        const why = if (commandIs(wanted, "error")) try hostFailure(allocator, log_path, example.log) else stopped_reason;
+        const why = if (commandIs(wanted, "error")) try hostFailure(allocator, log_path, example.log) else (try ChildEnd.read(allocator, log_path, example.log, example.termination)).why(allocator);
         return if (commandIs(example.revision, "replay")) why else try std.fmt.allocPrint(allocator, "example {s}: {s}", .{ example.name, why });
     };
     return null;
@@ -4441,7 +4479,7 @@ fn runInput(allocator: Allocator, executable: []const u8, target: []const u8, op
         const shown_path = try std.fs.path.join(allocator, &.{ report_dir, "shown.txt" });
         try writeFile(allocator, input_path, bytes);
         const argv = [_][]const u8{ executable, "__quality-worker", input_path, shown_path, "show" };
-        const result = try runChild(allocator, &argv, log_path, options.timeout_ms);
+        const result = try runChild(allocator, &argv, log_path, inputDeadline(options.timeout_ms));
         if (!result.passed()) return 1;
         writeFd(1, try readFile(allocator, shown_path, max_json_len));
         writeFd(1, "\n");
@@ -4637,7 +4675,7 @@ fn printLog(path: []const u8, allocator: Allocator) !void {
 fn verifyBudgetExceeded(allocator: Allocator, executable: []const u8, candidate_path: []const u8, staging: []const u8, timeout_ms: u64) !?[]const u8 {
     const verify_out = try std.fs.path.join(allocator, &.{ staging, "budget-verify.json" });
     const verify_log = try std.fs.path.join(allocator, &.{ staging, "budget-verify.log" });
-    const verify_deadline = try std.math.add(u64, timeout_ms, 5000);
+    const verify_deadline = inputDeadline(timeout_ms);
     const verify_result = try runChild(allocator, &.{ executable, "__quality-worker", candidate_path, verify_out, "run" }, verify_log, verify_deadline);
     const span: LogSpan = .{ .length = try logSize(verify_log) };
     const facts = logFacts(allocator, verify_log, span);
@@ -4730,7 +4768,7 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     finding.failure = engine.failure;
     const kept = smallest orelse {
         finding.exit = 1;
-        finding.error_message = "the input did not fail when it was run again, so there is nothing to minimize";
+        finding.error_message = if (engine.held) "the input was given up before it had used its time, so there is no failure to keep; try again when the machine is less busy" else "the input did not fail when it was run again, so there is nothing to minimize";
         if (agent.enabled) printFindingRun(allocator, finding) else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize failed: {s}\n", .{finding.error_message.?}));
         return 1;
     };
@@ -4920,6 +4958,8 @@ const Engine = struct {
     /// fails in another way.
     failure: ?InputFailure = null,
     other: ?OtherFailure = null,
+    /// An input was given up without a verdict.
+    held: bool = false,
 
     fn remaining(self: *const Engine) u64 {
         return self.budget_ms -| (monotonicMilliseconds() - self.started_ms);
@@ -4949,6 +4989,13 @@ const Engine = struct {
         const log = try readFile(self.allocator, self.log_path, max_merge_len);
         if (std.mem.indexOf(u8, log[@intCast(@min(offset, log.len))..], "Running: ") == null) return error.EngineDidNotRunTheInput;
         const end = try ChildEnd.read(self.allocator, self.log_path, span, result);
+        // Nothing is known about an input that got too little time, so the
+        // search does not follow it.
+        if (end.signs.held != null or end.timed_out) {
+            try self.note("CRASH_MIN: no verdict: {s}\n", .{end.why(self.allocator)});
+            self.held = true;
+            return null;
+        }
         if (end.cause == .stopped) fail("the minimizer was stopped: something outside ended the process that ran an input");
         const kind = end.kind orelse "unknown";
         const rule = if (commandIs(kind, "trace_violation")) try self.brokenRule(path) else null;

@@ -5,6 +5,7 @@ const native = @import("native.zig");
 const abi = @import("roc_platform_abi.zig");
 const observation = @import("observation.zig");
 const memory_limit = @import("memory_limit.zig");
+const time_limit = @import("time_limit.zig");
 const supervision = @import("supervision.zig");
 const quality = @import("quality_runner.zig");
 const commands = @import("commands.zig");
@@ -905,6 +906,17 @@ fn finishRocFailure() noreturn {
     std.c.abort();
 }
 
+/// End a process whose input used up its time or was given up. The thread that
+/// watches calls this while the input still runs.
+fn endAfterTimeLimit() void {
+    if (!standalone_worker) if (sanitizer_death_callback) |callback| {
+        // libFuzzer writes the input down.
+        callback();
+        std.c._exit(77);
+    };
+    std.c._exit(1);
+}
+
 fn makeInput(bytes: []const u8) abi.RocListWith(u8, false) {
     return abi.RocListWith(u8, false).fromSlice(bytes, &roc_host);
 }
@@ -1073,6 +1085,9 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
 /// Exploration, replay and every saved input run through here, so they agree
 /// that a rejected input breaks no trace rule.
 fn runInput(input: []const u8) perf.Measured {
+    // Every command times the same work: this call, with what the host does in it.
+    time_limit.begin();
+    defer time_limit.end();
     const measured: perf.Measured = if (perf.enabled)
         perf.measuredRun(makeInput(input))
     else
@@ -1711,7 +1726,7 @@ fn printHelp() void {
         \\  --report-dir=DIR    write one report and original-run evidence to an empty directory
         \\  --time=SECONDS      campaign budget (default: 60; exploration 0: unbounded)
         \\  --runs=COUNT        bound exploration by executions
-        \\  --timeout=SECONDS   invocation deadline (default: 10)
+        \\  --timeout=SECONDS   processor time one input may use (default: 10)
         \\  --max-input-size=BYTES  input size bound
         \\  --memory-limit=MB   process memory limit
         \\  --dictionary=FILE   mutation tokens
@@ -1752,6 +1767,16 @@ fn pushTranslatedArg(count: *usize, buffer: []u8, native_prefix: []const u8, val
         std.c._exit(2);
     };
     pushArg(count, translated.ptr);
+}
+
+/// Hold each input to `seconds` of processor time, and set libFuzzer's own
+/// limit, which goes by the clock, so far beyond that it decides nothing.
+fn pushTimeLimit(count: *usize, seconds: []const u8) void {
+    const limit = std.fmt.parseUnsigned(u32, seconds, 10) catch selectionError("the time limit needs a whole number of seconds");
+    time_limit.set(@as(u64, limit) * 1000);
+    var buffer: [24]u8 = undefined;
+    const beyond = if (limit == 0) 0 else time_limit.patience(@as(u64, limit) * 1000) / 1000 + 30;
+    pushTranslatedArg(count, &timeout_arg, "-timeout=", std.fmt.bufPrint(&buffer, "{d}", .{beyond}) catch unreachable);
 }
 
 fn pushCommonFuzzArgs(count: *usize, directory: []const u8) void {
@@ -1815,7 +1840,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
                 memory_limit.set(std.fmt.parseUnsigned(u32, arg[15..], 10) catch selectionError("--memory-limit needs a whole number of MiB"));
                 pushTranslatedArg(&count, &memory_limit_arg, "-rss_limit_mb=", arg[15..]);
             } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
-                pushTranslatedArg(&count, &timeout_arg, "-timeout=", arg[10..]);
+                pushTimeLimit(&count, arg[10..]);
             } else if (std.mem.startsWith(u8, arg, "--dictionary=")) {
                 pushTranslatedArg(&count, &dictionary_arg, "-dict=", arg[13..]);
             } else if (std.mem.startsWith(u8, arg, "--seed=")) {
@@ -1856,11 +1881,20 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
         return;
     }
 
-    // Every process the engine starts from here on is one of its own.
+    // Every process the engine starts from here on is one of its own. It gets
+    // the engine's limit as it was changed here, and the host's in this name.
+    const inherited = if (getenv(engine_worker_variable) != null) getenv(engine_limit_variable) else null;
     if (setenv(engine_worker_variable, "1", 1) != 0) selectionError("cannot pass the native mode to workers");
     if (std.mem.eql(u8, command, "raw")) {
         var index: usize = 2;
-        while (index < original_count) : (index += 1) pushArg(&count, original[index]);
+        while (index < original_count) : (index += 1) {
+            const arg = std.mem.span(original[index]);
+            if (inherited == null and std.mem.startsWith(u8, arg, "-timeout=")) {
+                pushTimeLimit(&count, arg[9..]);
+                if (setenv(engine_limit_variable, original[index] + 9, 1) != 0) selectionError("cannot pass the time limit to workers");
+            } else pushArg(&count, original[index]);
+        }
+        if (inherited) |seconds| time_limit.set((std.fmt.parseUnsigned(u64, std.mem.span(seconds), 10) catch 0) * 1000);
         setTranslatedArgs(argc, argv_ptr, count);
         return;
     }
@@ -1871,6 +1905,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
 }
 
 const engine_worker_variable = "ROC_STAR_ENGINE_WORKER";
+const engine_limit_variable = "ROC_STAR_ENGINE_TIMEOUT";
 
 /// libFuzzer starts its workers with the arguments it was given, in which
 /// `raw` is no longer there and a corpus directory may come first. Put `raw`
@@ -2083,6 +2118,7 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     if (native.windows) native.star_utf8_argv(argc, argv);
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
     const serves_suite = argc.* > 1 and std.mem.eql(u8, std.mem.span(argv.*[1]), "__suite_live");
+    time_limit.finish = &endAfterTimeLimit;
     supervision.endWithSupervisor(if (serves_suite) &@import("perf/serve.zig").requestStop else null);
     recogniseEngineWorker(argc, argv);
     agent.configure(argc, argv);
