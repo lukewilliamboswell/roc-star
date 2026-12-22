@@ -402,15 +402,20 @@ DrawFlame := [].{
 							),
 							|| Engine.text(""),
 						),
-						Chart.view(
-							if diff {
-								"suite-flame-diff"
-							} else {
-								"bench-flame"
-							},
-							label,
-							geometry,
-							|id| [selection.set(id)],
+						Html.div(
+							"flame-room",
+							[
+								Chart.view(
+									if diff {
+										"suite-flame-diff"
+									} else {
+										"bench-flame"
+									},
+									label,
+									geometry,
+									|id| [selection.set(id)],
+								),
+							],
 						),
 						Html.p(
 							if diff {
