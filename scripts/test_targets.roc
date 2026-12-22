@@ -81,7 +81,10 @@ main! = |raw_args| {
 				fixture = Path.join(suite_root, "tests/targets/fixtures/suiteVerification.roc")
 				binary = Path.join(work, "suite")
 				run_quiet!(settings.verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
-				return measure_twice_step!(binary, work)
+				measure_twice_step!(binary, work)?
+				slow = Path.join(work, "findings")
+				run_quiet!(settings.verbose, roc, ["build", "--debug", Path.to_os_str(Path.join(suite_root, "tests/targets/fixtures/findings/main.roc")), OsStr.from_str("--output=${Path.display(slow)}")], 0)?
+				return killed_suite_step!(slow, work)
 			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
 			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
@@ -99,6 +102,7 @@ main! = |raw_args| {
 					_ = repository_file!(fixture_root, "tests/targets/fixtures/findings/main.roc")?
 					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
 					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
+					killed_suite_step!(Path.join(work, "suite-report/findings"), work)?
 					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
 					solve_verdicts_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/solveVerdicts.roc")?, work)?
 				}
@@ -649,6 +653,47 @@ settled! = |server| {
 		Sleep.millis!(50)?
 	}
 	Err(StepFailed("the server was still measuring after a minute"))
+}
+
+## A suite that ends before its checks do takes its server with it, and its
+## report lists what was not checked. `binary` needs a suite of many seconds.
+killed_suite_step! = |binary, work| {
+	directory = Path.join(work, "suite-killed")
+	Path.create_all!(directory)?
+	ended_early! = |name, end!, verdict| {
+		# With port 0 the printed address has the port that the system chose.
+		server = SuiteServer.start!(Path.to_os_str(binary), ["suite", OsStr.from_str("--db=${name}.sqlite"), "--serve", "--no-open", "--port=0"], directory)?
+		reached = server.get!("/api/suite")
+		end!(server)?
+		if (reached.map_ok(|reply| reply.status) ?? 0) != 200 {
+			return Err(StepFailed("the server is not at the address it printed: ${Str.inspect(reached)}"))
+		}
+		var $turns = 0.U64
+		while server.get!("/api/suite").is_ok() {
+			if $turns == 100 {
+				return Err(StepFailed("the server of a suite that was ${name} still answers"))
+			}
+			$turns = $turns + 1
+			Sleep.millis!(100)?
+		}
+		output = Script.command(Path.to_os_str(binary)).output!(["report", OsStr.from_str("${name}.sqlite")], directory)?
+		report = Str.from_utf8_lossy(output.stdout_bytes)
+		for expected in [verdict, "\n## Not run\n", " target(s) were not checked"] {
+			if !report.contains(expected) {
+				return Err(StepFailed("the report of a suite that was ${name} does not say `${expected}`\n${report}"))
+			}
+		}
+		if report.contains("(exit 0)") {
+			return Err(StepFailed("a suite that was ${name} passed\n${report}"))
+		}
+		Ok({})
+	}
+	ended_early!("killed", |server| server.kill!(), "\n- the suite ended without finishing: ")?
+	# Nothing here can press Ctrl-C in a console of Windows.
+	if Project.host_target!()? != Project.Target.X64Mingw {
+		ended_early!("interrupted", |server| server.stop!(), "\nverdict: interrupted (exit 130): ")?
+	}
+	Script.pass!("A suite that ended early left no server and passed nothing it did not check.")
 }
 
 ## Verify that a standalone Bench target exits 0 without arguments, and that a

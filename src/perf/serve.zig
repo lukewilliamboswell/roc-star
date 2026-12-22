@@ -40,6 +40,8 @@ const max_body = 256 * 1024;
 const request_timeout_ns = 10 * std.time.ns_per_s;
 /// An idle keep-alive connection is closed after this long.
 const idle_timeout_ns = 60 * std.time.ns_per_s;
+/// How long a client may take nothing of its answer.
+const send_timeout_ns = 5 * std.time.ns_per_s;
 pub const token_header = "x-roc-star-token";
 
 fn writeFd(fd: c_int, bytes: []const u8) void {
@@ -419,6 +421,7 @@ fn restoreChildSignals() void {
     _ = std.c.sigaction(.INT, &dfl, null);
     _ = std.c.sigaction(.TERM, &dfl, null);
     _ = std.c.sigaction(.PIPE, &dfl, null);
+    onHangup(&dfl);
 }
 
 // ---------------------------------------------------------------------------
@@ -436,11 +439,18 @@ fn onSignal(_: std.c.SIG) callconv(.c) void {
     requestStop();
 }
 
-fn requestStop() callconv(.c) void {
+pub fn requestStop() callconv(.c) void {
     if (@atomicRmw(bool, &stop_requested, .Xchg, true, .acq_rel)) {
         killGroups();
         std.c._exit(130);
     }
+}
+
+/// Do `action` when the terminal closes, unless `nohup` asked to ignore that.
+pub fn onHangup(action: *const std.c.Sigaction) void {
+    var old: std.c.Sigaction = undefined;
+    if (std.c.sigaction(.HUP, null, &old) != 0 or old.handler.handler == std.c.SIG.IGN) return;
+    _ = std.c.sigaction(.HUP, action, null);
 }
 
 fn installSignals() void {
@@ -450,7 +460,7 @@ fn installSignals() void {
     // No SA_RESTART: poll returns EINTR and the loop sees the flag.
     _ = std.c.sigaction(.INT, &action, null);
     _ = std.c.sigaction(.TERM, &action, null);
-    _ = std.c.sigaction(.HUP, &action, null);
+    onHangup(&action);
     var ignore: std.c.Sigaction = .{ .handler = .{ .handler = std.c.SIG.IGN }, .mask = undefined, .flags = 0 };
     _ = std.c.sigemptyset(&ignore.mask);
     // A browser closing a connection mid-answer must not kill the target.
@@ -460,6 +470,7 @@ fn installSignals() void {
 const Socket = if (native.windows) isize else c_int;
 const PollFd = if (native.windows) extern struct { fd: Socket, events: i16, revents: i16 } else std.c.pollfd;
 const readable = if (native.windows) 0x0100 else std.c.POLL.IN;
+const writable = if (native.windows) 0x0010 else std.c.POLL.OUT;
 extern fn star_listen(port: u16) Socket;
 extern fn star_accept(listener: Socket) Socket;
 extern fn star_browser(url: [*:0]const u8) c_int;
@@ -467,6 +478,11 @@ extern "ws2_32" fn WSAPoll(fds: [*]PollFd, count: u32, timeout: c_int) callconv(
 extern "ws2_32" fn closesocket(fd: Socket) callconv(.winapi) c_int;
 extern "ws2_32" fn send(fd: Socket, data: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn recv(fd: Socket, data: [*]u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn ioctlsocket(fd: Socket, command: c_long, value: *c_ulong) callconv(.winapi) c_int;
+extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+const winsock = struct {
+    extern "ws2_32" fn getsockname(fd: Socket, name: *std.c.sockaddr.in, len: *c_int) callconv(.winapi) c_int;
+};
 const closeSocket = if (native.windows) closesocket else std.c.close;
 
 fn listenOn(port: u16) ?Socket {
@@ -487,28 +503,53 @@ fn listenOn(port: u16) ?Socket {
     return fd;
 }
 
-fn setTimeouts(fd: Socket) void {
-    if (native.windows) return;
+/// The port that `listener` is bound to, which the system chose if it was
+/// asked for port 0.
+fn boundPort(listener: Socket) ?u16 {
+    var addr: std.c.sockaddr.in = undefined;
+    if (native.windows) {
+        var len: c_int = @sizeOf(std.c.sockaddr.in);
+        if (winsock.getsockname(listener, &addr, &len) != 0) return null;
+    } else {
+        var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
+        if (std.c.getsockname(listener, @ptrCast(&addr), &len) != 0) return null;
+    }
+    return std.mem.bigToNative(u16, addr.port);
+}
+
+/// One loop serves every connection, so none of them may make it wait.
+fn prepareConnection(fd: Socket) bool {
+    if (native.windows) {
+        var on: c_ulong = 1;
+        const nonblocking: c_long = @bitCast(@as(c_ulong, 0x8004667E)); // FIONBIO
+        return ioctlsocket(fd, nonblocking, &on) == 0;
+    }
     _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
-    const tv: std.c.timeval = .{ .sec = 5, .usec = 0 };
-    _ = std.c.setsockopt(fd, SOL_SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
     if (builtin.os.tag.isDarwin()) {
         const one: c_int = 1;
         _ = std.c.setsockopt(fd, SOL_SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     }
+    return true;
 }
 
-fn sendAll(fd: Socket, bytes: []const u8) bool {
-    var left = bytes;
-    while (left.len > 0) {
-        const n = if (native.windows) send(fd, left.ptr, @intCast(@min(left.len, std.math.maxInt(c_int))), 0) else std.c.send(fd, left.ptr, left.len, 0);
-        if (n <= 0) {
-            if (!native.windows and n < 0 and std.c.errno(n) == .INTR) continue;
-            return false;
-        }
-        left = left[@intCast(n)..];
-    }
-    return true;
+const Transfer = union(enum) { bytes: usize, blocked, closed };
+
+fn transferred(n: anytype) Transfer {
+    if (n > 0) return .{ .bytes = @intCast(n) };
+    if (n == 0) return .closed;
+    if (native.windows) return if (WSAGetLastError() == 10035) .blocked else .closed; // WSAEWOULDBLOCK
+    return switch (std.c.errno(n)) {
+        .AGAIN, .INTR => .blocked,
+        else => .closed,
+    };
+}
+
+fn sendSome(fd: Socket, bytes: []const u8) Transfer {
+    return transferred(if (native.windows) send(fd, bytes.ptr, @intCast(@min(bytes.len, 1 << 20)), 0) else std.c.send(fd, bytes.ptr, bytes.len, std.c.MSG.DONTWAIT));
+}
+
+fn receiveSome(fd: Socket, into: []u8) Transfer {
+    return transferred(if (native.windows) recv(fd, into.ptr, @intCast(into.len), 0) else std.c.recv(fd, into.ptr, into.len, std.c.MSG.DONTWAIT));
 }
 
 /// Open `url` in the default browser: `open` on macOS, `xdg-open` elsewhere.
@@ -597,6 +638,41 @@ const Conn = struct {
     last_ns: u64,
     /// Waiting for a `later` answer: the ticket and how to send it.
     waiting: ?struct { ticket: u32, head_only: bool, keep_alive: bool, consumed: usize } = null,
+    /// The answer that the client has not taken yet, from `sent` on. The next
+    /// request is read once it is empty.
+    out: std.ArrayList(u8) = .empty,
+    sent: usize = 0,
+    /// Close the connection after `out`.
+    closing: bool = false,
+
+    fn sending(self: *const Conn) bool {
+        return self.out.items.len > 0;
+    }
+
+    /// Send what the client takes now, without waiting for it. False when the
+    /// connection is of no more use.
+    fn flush(self: *Conn, gpa: std.mem.Allocator, now: u64) bool {
+        while (self.sent < self.out.items.len) {
+            switch (sendSome(self.fd, self.out.items[self.sent..])) {
+                .bytes => |n| {
+                    self.sent += n;
+                    self.last_ns = now;
+                },
+                .blocked => return now -| self.last_ns <= send_timeout_ns,
+                .closed => return false,
+            }
+        }
+        self.out.clearAndFree(gpa);
+        self.sent = 0;
+        if (self.started_ns != 0) self.started_ns = now;
+        return !self.closing;
+    }
+
+    fn deinit(self: *Conn, gpa: std.mem.Allocator) void {
+        _ = closeSocket(self.fd);
+        self.buf.deinit(gpa);
+        self.out.deinit(gpa);
+    }
 };
 
 fn reason(status: u16) []const u8 {
@@ -624,7 +700,9 @@ fn reason(status: u16) []const u8 {
     };
 }
 
-fn respond(conn: *Conn, head_only: bool, keep_alive: bool, r: Response) bool {
+/// Answer on `conn`: queue the response and send what the client takes now.
+/// False when the connection is of no more use.
+fn respond(gpa: std.mem.Allocator, conn: *Conn, head_only: bool, keep_alive: bool, r: Response) bool {
     var head_buf: [1024]u8 = undefined;
     const close = r.close or !keep_alive;
     const head = std.fmt.bufPrint(&head_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\n{s}Connection: {s}\r\n\r\n", .{
@@ -637,9 +715,14 @@ fn respond(conn: *Conn, head_only: bool, keep_alive: bool, r: Response) bool {
         r.extra_headers,
         if (close) "close" else "keep-alive",
     }) catch return false;
-    if (!sendAll(conn.fd, head)) return false;
-    if (!head_only and r.body.len > 0 and !sendAll(conn.fd, r.body)) return false;
-    return !close;
+    const body = if (head_only) "" else r.body;
+    conn.out.ensureUnusedCapacity(gpa, head.len + body.len) catch return false;
+    conn.out.appendSliceAssumeCapacity(head);
+    conn.out.appendSliceAssumeCapacity(body);
+    conn.closing = close;
+    const now = nowNs();
+    conn.last_ns = now;
+    return conn.flush(gpa, now);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -770,7 +853,7 @@ pub fn run(app: App, options: Options) noreturn {
             app.shutdown(app.ctx);
             std.c._exit(2);
         };
-        port = p;
+        port = boundPort(listener) orelse p;
     } else {
         var attempt: u16 = 0;
         while (attempt < port_attempts) : (attempt += 1) {
@@ -811,7 +894,7 @@ pub fn run(app: App, options: Options) noreturn {
         pollfds.clearRetainingCapacity();
         job_fds.clearRetainingCapacity();
         pollfds.append(gpa, .{ .fd = listener, .events = readable, .revents = 0 }) catch break;
-        for (conns.items) |c| pollfds.append(gpa, .{ .fd = c.fd, .events = if (c.waiting == null) readable else 0, .revents = 0 }) catch break;
+        for (conns.items) |c| pollfds.append(gpa, .{ .fd = c.fd, .events = if (c.sending()) writable else if (c.waiting == null) readable else 0, .revents = 0 }) catch break;
         app.fds(app.ctx, &job_fds, gpa);
         for (job_fds.items) |fd| pollfds.append(gpa, .{ .fd = fd, .events = readable, .revents = 0 }) catch break;
         // Wake at least every 100 ms: a child's exit closes its pipes, but a
@@ -830,8 +913,9 @@ pub fn run(app: App, options: Options) noreturn {
                 if (conns.items.len >= max_connections) {
                     _ = closeSocket(fd);
                 } else {
-                    setTimeouts(fd);
-                    conns.append(gpa, .{ .fd = fd, .last_ns = now }) catch {
+                    if (!prepareConnection(fd)) {
+                        _ = closeSocket(fd);
+                    } else conns.append(gpa, .{ .fd = fd, .last_ns = now }) catch {
                         _ = closeSocket(fd);
                     };
                 }
@@ -844,10 +928,12 @@ pub fn run(app: App, options: Options) noreturn {
             const pi = i + 1;
             const c = &conns.items[i];
             var keep = true;
-            if (c.waiting) |w| {
+            if (c.sending()) {
+                keep = c.flush(gpa, now);
+            } else if (c.waiting) |w| {
                 _ = request_arena.reset(.retain_capacity);
                 if (app.later(app.ctx, request_arena.allocator(), w.ticket)) |response| {
-                    keep = respond(c, w.head_only, w.keep_alive, response);
+                    keep = respond(gpa, c, w.head_only, w.keep_alive, response);
                     c.waiting = null;
                     const rest = c.buf.items.len - w.consumed;
                     std.mem.copyForwards(u8, c.buf.items[0..rest], c.buf.items[w.consumed..]);
@@ -856,33 +942,27 @@ pub fn run(app: App, options: Options) noreturn {
                     c.last_ns = nowNs();
                 }
             } else if (pi < pollfds.items.len and pollfds.items[pi].fd == c.fd and pollfds.items[pi].revents != 0) {
-                const got = if (native.windows) recv(c.fd, &chunk, chunk.len, 0) else std.c.recv(c.fd, &chunk, chunk.len, std.c.MSG.DONTWAIT);
-                if (got == 0) {
-                    keep = false;
-                } else if (got < 0) {
-                    if (native.windows) {
-                        keep = false;
-                    } else {
-                        const e = std.c.errno(got);
-                        if (e != .AGAIN and e != .INTR) keep = false;
-                    }
-                } else {
-                    if (c.started_ns == 0) c.started_ns = now;
-                    c.last_ns = now;
-                    c.buf.appendSlice(gpa, chunk[0..@intCast(got)]) catch {
-                        keep = false;
-                    };
+                switch (receiveSome(c.fd, &chunk)) {
+                    .blocked => {},
+                    .closed => keep = false,
+                    .bytes => |got| {
+                        if (c.started_ns == 0) c.started_ns = now;
+                        c.last_ns = now;
+                        c.buf.appendSlice(gpa, chunk[0..got]) catch {
+                            keep = false;
+                        };
+                    },
                 }
             }
             // Answer every complete request in the buffer (pipelining).
-            while (keep and c.waiting == null and c.buf.items.len > 0) {
+            while (keep and c.waiting == null and !c.sending() and c.buf.items.len > 0) {
                 _ = request_arena.reset(.retain_capacity);
                 const arena = request_arena.allocator();
                 switch (parseRequest(c.buf.items)) {
                     .incomplete => break,
                     .bad => |b| {
-                        _ = respond(c, false, false, errorJson(arena, b.status, b.message));
-                        keep = false;
+                        keep = respond(gpa, c, false, false, errorJson(arena, b.status, b.message));
+                        break;
                     },
                     .ok => |ok| {
                         server.requests += 1;
@@ -893,7 +973,7 @@ pub fn run(app: App, options: Options) noreturn {
                             break;
                         }
                         logStatus(ok.request.method, ok.request.path, response.status);
-                        keep = respond(c, head_only, ok.request.keep_alive, response);
+                        keep = respond(gpa, c, head_only, ok.request.keep_alive, response);
                         const rest = c.buf.items.len - ok.consumed;
                         std.mem.copyForwards(u8, c.buf.items[0..rest], c.buf.items[ok.consumed..]);
                         c.buf.items.len = rest;
@@ -902,16 +982,14 @@ pub fn run(app: App, options: Options) noreturn {
                     },
                 }
             }
-            if (keep and c.waiting == null) {
+            if (keep and c.waiting == null and !c.sending()) {
                 const t = nowNs();
                 if (c.started_ns != 0 and t - c.started_ns > request_timeout_ns) {
-                    _ = respond(c, false, false, errorJson(request_arena.allocator(), 408, "request timed out"));
-                    keep = false;
+                    keep = respond(gpa, c, false, false, errorJson(request_arena.allocator(), 408, "request timed out"));
                 } else if (c.started_ns == 0 and t - c.last_ns > idle_timeout_ns) keep = false;
             }
             if (!keep) {
-                _ = closeSocket(c.fd);
-                c.buf.deinit(gpa);
+                c.deinit(gpa);
                 _ = conns.swapRemove(i);
             }
         }
@@ -993,6 +1071,79 @@ test "every /api/ request needs the token" {
     var page = base;
     page.path = "/";
     try std.testing.expectEqual(@as(u16, 200), handle(&s, arena, page).status);
+}
+
+test "a client that does not read its answer makes nobody wait" {
+    const gpa = std.testing.allocator;
+    const client = struct {
+        extern "ws2_32" fn socket(family: c_int, kind: c_int, protocol: c_int) callconv(.winapi) Socket;
+        extern "ws2_32" fn connect(fd: Socket, name: *const std.c.sockaddr.in, len: c_int) callconv(.winapi) c_int;
+    };
+    const listener = listenOn(0) orelse return error.CannotListen;
+    defer _ = closeSocket(listener);
+    // The port that was asked for is 0, and the one to open is another.
+    const port = boundPort(listener).?;
+    try std.testing.expect(port != 0);
+
+    const addr: std.c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f00_0001) };
+    const peer: Socket = if (native.windows) client.socket(AF_INET, SOCK_STREAM, 0) else std.c.socket(AF_INET, SOCK_STREAM, 0);
+    defer _ = closeSocket(peer);
+    try std.testing.expectEqual(@as(c_int, 0), if (native.windows) client.connect(peer, &addr, @sizeOf(std.c.sockaddr.in)) else std.c.connect(peer, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)));
+    const fd = if (native.windows) star_accept(listener) else std.c.accept(listener, null, null);
+    try std.testing.expect(fd >= 0 and prepareConnection(fd));
+    var conn: Conn = .{ .fd = fd, .last_ns = nowNs() };
+    defer conn.deinit(gpa);
+
+    const body = try gpa.alloc(u8, 32 << 20);
+    defer gpa.free(body);
+    for (body, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+    const started = nowNs();
+    try std.testing.expect(respond(gpa, &conn, false, true, .{ .body = body }));
+    try std.testing.expect(nowNs() - started < send_timeout_ns / 2);
+    try std.testing.expect(conn.sending());
+    // It is given up when it takes nothing for too long, and not before.
+    try std.testing.expect(conn.flush(gpa, conn.last_ns + send_timeout_ns));
+    try std.testing.expect(!conn.flush(gpa, conn.last_ns + send_timeout_ns + 1));
+
+    // A client that is only slow gets the whole answer.
+    try std.testing.expect(prepareConnection(peer));
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    var chunk: [1 << 16]u8 = undefined;
+    while (conn.sending() or got.items.len < body.len) {
+        try std.testing.expect(nowNs() - started < 60 * std.time.ns_per_s);
+        try std.testing.expect(conn.flush(gpa, nowNs()));
+        while (true) switch (receiveSome(peer, &chunk)) {
+            .bytes => |n| try got.appendSlice(gpa, chunk[0..n]),
+            .blocked => break,
+            .closed => return error.ConnectionClosed,
+        };
+    }
+    try std.testing.expect(std.mem.endsWith(u8, got.items, body));
+}
+
+test "a hangup that nohup ignores stays ignored" {
+    if (native.windows) return error.SkipZigTest;
+    const now = struct {
+        fn action() std.c.Sigaction {
+            var found: std.c.Sigaction = undefined;
+            _ = std.c.sigaction(.HUP, null, &found);
+            return found;
+        }
+    };
+    const before = now.action();
+    defer _ = std.c.sigaction(.HUP, &before, null);
+    var stop: std.c.Sigaction = .{ .handler = .{ .handler = &onSignal }, .mask = undefined, .flags = 0 };
+    _ = std.c.sigemptyset(&stop.mask);
+    var set = stop;
+    set.handler = .{ .handler = std.c.SIG.IGN };
+    _ = std.c.sigaction(.HUP, &set, null);
+    onHangup(&stop);
+    try std.testing.expectEqual(std.c.SIG.IGN, now.action().handler.handler);
+    set.handler = .{ .handler = std.c.SIG.DFL };
+    _ = std.c.sigaction(.HUP, &set, null);
+    onHangup(&stop);
+    try std.testing.expectEqual(stop.handler.handler, now.action().handler.handler);
 }
 
 test "percent decoding" {

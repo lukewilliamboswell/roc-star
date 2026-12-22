@@ -10,11 +10,13 @@ pub const supported_read_versions = [_][]const u8{ "roc-star-db/1", schema_versi
 pub const Error = error{
     DatabaseExists,
     DatabaseOpen,
+    DatabaseMissing,
     DatabaseBusy,
     DatabaseConstraint,
     DatabaseIo,
     DatabaseCorrupt,
     UnsupportedSchema,
+    NewerSchema,
     Sql,
     InvalidQuery,
     QueryTimeout,
@@ -33,6 +35,8 @@ pub const Value = union(enum) {
 pub const Database = struct {
     handle: *sqlite.Db,
     read_only: bool,
+    /// Whether a suite held its lock on the file just before it was opened.
+    writer_held: ?bool = null,
 
     /// Reserve a new file without replacing a previous suite's results.
     pub fn create(path: [:0]const u8) Error!Database {
@@ -110,8 +114,12 @@ pub const Database = struct {
     }
 
     pub fn openReadOnly(path: [:0]const u8) Error!Database {
-        const db = try open(path, sqlite.open_readonly);
+        // The suite saves its last status before it gives the lock up, so the
+        // lock is looked at before the status is read, never after.
+        const writer_held = WriterLock.held(path);
+        var db = open(path, sqlite.open_readonly) catch |err| return if (err == error.DatabaseOpen and missing(path)) error.DatabaseMissing else err;
         errdefer db.close();
+        db.writer_held = writer_held;
         try db.exec("PRAGMA query_only=ON;");
         const stmt = db.prepare("SELECT schema_version FROM run_meta WHERE id=1") catch |err| switch (err) {
             error.Sql => return error.UnsupportedSchema,
@@ -123,8 +131,32 @@ pub const Database = struct {
         const supported = for (supported_read_versions) |accepted| {
             if (version == .text and std.mem.eql(u8, version.text, accepted)) break true;
         } else false;
-        if (!supported) return error.UnsupportedSchema;
+        if (!supported) return if (version == .text and newerSchema(version.text)) error.NewerSchema else error.UnsupportedSchema;
         return db;
+    }
+
+    fn newerSchema(version: []const u8) bool {
+        const family = "roc-star-db/";
+        if (!std.mem.startsWith(u8, version, family)) return false;
+        const number = std.fmt.parseInt(u32, version[family.len..], 10) catch return false;
+        return number > comptime std.fmt.parseInt(u32, schema_version[family.len..], 10) catch unreachable;
+    }
+
+    fn missing(path: [:0]const u8) bool {
+        std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| return err == error.FileNotFound;
+        return false;
+    }
+
+    /// Whether the suite that writes this recording is gone and left it
+    /// unfinished. Null when the recording cannot say: the run has finished,
+    /// or its suite could not lock the file, or it was made by 0.11 or earlier.
+    pub fn writerGone(self: Database) Error!?bool {
+        const held = self.writer_held orelse return null;
+        // Other systems do not see this one's locks.
+        const stmt = self.prepare("SELECT 1 FROM run_meta WHERE id=1 AND status='running' AND writer_lock=1 AND os=?1") catch |err| return if (err == error.Sql) null else err;
+        defer stmt.finalize();
+        try stmt.bindText(1, @tagName(builtin.os.tag));
+        return if (try stmt.step() == .row) !held else null;
     }
 
     /// Open a database that some other program wrote, for `TARGET validate`.
@@ -433,6 +465,111 @@ pub const Statement = struct {
             else => return .null_value,
         }
     }
+};
+
+/// The lock that a suite holds on its recording until it has saved its last
+/// status. The system gives it up when the suite's process ends, however it
+/// ends. It is on one byte far beyond the end of the file, so that neither
+/// SQLite nor a program that reads or copies the file meets it.
+pub const WriterLock = struct {
+    handle: if (native.windows) std.Io.File else c_int,
+
+    const at: i64 = 1 << 62;
+
+    /// Null when this system or its file system has no such locks: another
+    /// look at the file must see this one.
+    pub fn take(path: [:0]const u8) ?WriterLock {
+        const self: WriterLock = .{ .handle = open(path, true) orelse return null };
+        if (self.lock() and held(path) == true) return self;
+        self.release();
+        return null;
+    }
+
+    pub fn release(self: WriterLock) void {
+        if (native.windows) return self.handle.close(std.Io.Threaded.global_single_threaded.io());
+        // The descriptor stays open: see `seen`.
+        var all = range();
+        all.type = std.c.F.UNLCK;
+        _ = std.c.fcntl(self.handle, ofd.set, &all);
+    }
+
+    fn lock(self: WriterLock) bool {
+        if (native.windows) return windows_lock.set(self.handle.handle, true) == true;
+        var wanted = range();
+        return std.c.fcntl(self.handle, ofd.set, &wanted) == 0;
+    }
+
+    /// Whether a suite holds the lock on `path`; null when that is not known.
+    pub fn held(path: [:0]const u8) ?bool {
+        if (native.windows) {
+            const file = open(path, false) orelse return null;
+            defer file.close(std.Io.Threaded.global_single_threaded.io());
+            // Shared, so that two readers never take each other for the suite.
+            return !(windows_lock.set(file.handle, false) orelse return null);
+        }
+        var found = range();
+        if (std.c.fcntl(seen.descriptor(path) orelse return null, ofd.get, &found) != 0) return null;
+        return found.type != std.c.F.UNLCK;
+    }
+
+    fn open(path: [:0]const u8, write: bool) ?@FieldType(WriterLock, "handle") {
+        if (native.windows) return std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), path, .{ .mode = if (write) .read_write else .read_only }) catch null;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = if (write) .RDWR else .RDONLY, .CLOEXEC = true });
+        return if (fd < 0) null else fd;
+    }
+
+    /// POSIX drops every lock that a process has on a file when the process
+    /// closes any descriptor of that file, and SQLite relies on its own. So
+    /// the descriptor to look with stays open, and is kept for the next look.
+    const seen = struct {
+        var fd: c_int = -1;
+        var inode: std.Io.File.INode = 0;
+
+        fn descriptor(path: [:0]const u8) ?c_int {
+            const now = (std.Io.Dir.cwd().statFile(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch return null).inode;
+            if (fd < 0 or inode != now) {
+                fd = open(path, false) orelse return null;
+                inode = now;
+            }
+            return fd;
+        }
+    };
+
+    /// Locks of an open file, not of a process as those of SQLite are.
+    const ofd = switch (builtin.os.tag) {
+        .linux => struct {
+            const get = 36;
+            const set = 37;
+        },
+        else => struct {
+            const get = 92;
+            const set = 90;
+        },
+    };
+
+    fn range() std.c.Flock {
+        var one = std.mem.zeroes(std.c.Flock);
+        one.type = std.c.F.WRLCK;
+        one.whence = std.c.SEEK.SET;
+        one.start = at;
+        one.len = 1;
+        return one;
+    }
+
+    const windows_lock = struct {
+        const Overlapped = extern struct { internal: usize = 0, internal_high: usize = 0, offset: u32 = 0, offset_high: u32 = at >> 32, event: ?*anyopaque = null };
+        extern "kernel32" fn LockFileEx(*anyopaque, u32, u32, u32, u32, *Overlapped) callconv(.winapi) c_int;
+        extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+
+        /// True when the lock was free and is now held by `file`, until it is
+        /// closed; false when another holds it; null when it cannot be asked.
+        fn set(file: *anyopaque, exclusive: bool) ?bool {
+            var place: Overlapped = .{};
+            const at_once = 1;
+            if (LockFileEx(file, if (exclusive) at_once | 2 else at_once, 0, 1, 0, &place) != 0) return true;
+            return if (GetLastError() == 33) false else null; // ERROR_LOCK_VIOLATION
+        }
+    };
 };
 
 fn check(rc: c_int) Error!void {
@@ -816,7 +953,68 @@ test "openReadOnly accepts both roc-star-db/1 and roc-star-db/2 and rejects unkn
             \\INSERT INTO run_meta (id, schema_version) VALUES (1, 'roc-star-db/99');
         );
     }
-    try std.testing.expectError(error.UnsupportedSchema, Database.openReadOnly(bad_path));
+    try std.testing.expectError(error.NewerSchema, Database.openReadOnly(bad_path));
+}
+
+fn testFile(dir: std.testing.TmpDir, name: []const u8) ![:0]u8 {
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    return std.fs.path.joinZ(std.testing.allocator, &.{ root, name });
+}
+
+test "a recording says that its suite is gone only when it is sure" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testFile(dir, "gone.sqlite");
+    defer std.testing.allocator.free(path);
+    const writer = try Database.create(path);
+    defer writer.close();
+    const Says = struct {
+        fn gone(of: [:0]const u8) !?bool {
+            const reader = try Database.openReadOnly(of);
+            defer reader.close();
+            return reader.writerGone();
+        }
+    };
+    // Nothing was recorded about the suite.
+    try std.testing.expectEqual(null, try Says.gone(path));
+    const lock = WriterLock.take(path) orelse return error.SkipZigTest;
+    try std.testing.expect(WriterLock.take(path) == null);
+    try writer.exec("UPDATE run_meta SET writer_lock=1");
+    try std.testing.expectEqual(false, try Says.gone(path));
+    try std.testing.expectEqual(false, try Says.gone(path));
+    lock.release();
+    try std.testing.expectEqual(true, try Says.gone(path));
+    // The lock of another system cannot be seen from here.
+    try writer.exec("UPDATE run_meta SET os='elsewhere'");
+    try std.testing.expectEqual(null, try Says.gone(path));
+    try writer.run("UPDATE run_meta SET os=?1,status='interrupted'", .{@tagName(builtin.os.tag)});
+    try std.testing.expectEqual(null, try Says.gone(path));
+    // A recording of an earlier release has no such column.
+    try writer.exec("UPDATE run_meta SET status='running'; ALTER TABLE run_meta DROP COLUMN writer_lock;");
+    try std.testing.expectEqual(null, try Says.gone(path));
+}
+
+test "a recording that cannot be read says why" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const absent = try testFile(dir, "absent.sqlite");
+    defer std.testing.allocator.free(absent);
+    try std.testing.expectError(error.DatabaseMissing, Database.openReadOnly(absent));
+    const junk = try testFile(dir, "junk.sqlite");
+    defer std.testing.allocator.free(junk);
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "junk.sqlite", .data = &@as([900]u8, @splat('x')) });
+    try std.testing.expectError(error.DatabaseCorrupt, Database.openReadOnly(junk));
+    for ([_]struct { []const u8, Error }{ .{ "roc-star-db/3", error.NewerSchema }, .{ "roc-star-db/0", error.UnsupportedSchema }, .{ "other/9", error.UnsupportedSchema } }, 0..) |case, i| {
+        var name: [16]u8 = undefined;
+        const path = try testFile(dir, try std.fmt.bufPrint(&name, "v{d}.sqlite", .{i}));
+        defer std.testing.allocator.free(path);
+        const other = try createRawSqlite(path);
+        try other.exec("CREATE TABLE run_meta(id INTEGER, schema_version TEXT)");
+        try other.run("INSERT INTO run_meta VALUES (1,?1)", .{case[0]});
+        other.close();
+        try std.testing.expectError(case[1], Database.openReadOnly(path));
+    }
 }
 
 test "a foreign database opens read-only without the roc-star schema, and only reads compile" {
