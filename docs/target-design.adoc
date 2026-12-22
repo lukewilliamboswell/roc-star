@@ -270,8 +270,10 @@ Two helpers check property and witness strength across edits:
 Treat your first target as a starting point and iterate as you learn from its
 reports. Watch the report's `attempted`, `accepted`, and `rejected` counts: if
 most inputs are rejected, tighten the generator so it constructs valid values
-directly. When you discover an edge case or uncovered code path, add a
-purposeful `Fuzz.example` seed or declare
+directly. A campaign that rejects more than nine of ten inputs is
+`inconclusive`. If the property says what must happen to an invalid input, check
+that and return `Fuzz.keep` instead of rejecting it. When you discover an edge
+case or uncovered code path, add a purposeful `Fuzz.example` seed or declare
 xref:observations.adoc#campaign-goals[campaign goals] to confirm exploration
 reaches it.
 

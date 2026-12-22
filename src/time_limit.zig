@@ -249,19 +249,12 @@ pub fn usedHere() ?u64 {
     return (Clock.ofThisThread().read() orelse return null) / std.time.ns_per_ms;
 }
 
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
-
 fn nap(ms: u32) void {
     if (native.windows) return native.Sleep(ms);
     _ = std.c.nanosleep(&.{ .sec = ms / 1000, .nsec = @as(isize, ms % 1000) * std.time.ns_per_ms }, null);
 }
 
-fn monotonicMs() u64 {
-    if (native.windows) return GetTickCount64();
-    var now: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &now);
-    return @as(u64, @intCast(now.sec)) * 1000 + @as(u64, @intCast(now.nsec)) / std.time.ns_per_ms;
-}
+const monotonicMs = native.nowMs;
 
 test "only processor time makes an input too slow" {
     const cases = [_]struct { u64, u64, Verdict }{

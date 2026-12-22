@@ -172,12 +172,7 @@ fn fatalUsage(message: []const u8) noreturn {
     std.c._exit(2);
 }
 
-fn nowMs() u64 {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ms_per_s + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
-}
+const nowMs = native.nowMs;
 
 fn sleepOneMs() void {
     if (native.windows) {

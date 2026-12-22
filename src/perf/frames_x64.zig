@@ -614,8 +614,11 @@ test "the rest of a function that lies elsewhere is refused" {
 }
 
 const Record = extern struct { start: u32, end: u32, info: u32 };
-extern "ntdll" fn RtlVirtualUnwind(flags: u32, base: usize, pc: usize, record: *const Record, context: *std.os.windows.CONTEXT, data: *?*anyopaque, frame: *u64, pointers: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn GetModuleHandleA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+// Only Windows has these: see `win32` in ../native.zig.
+const win32 = if (@import("builtin").os.tag == .windows) struct {
+    extern "ntdll" fn RtlVirtualUnwind(flags: u32, base: usize, pc: usize, record: *const Record, context: *std.os.windows.CONTEXT, data: *?*anyopaque, frame: *u64, pointers: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetModuleHandleA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+} else struct {};
 
 /// Whether a record describes a whole function that moves rsp by constants
 /// and saves registers by pushing them, as optimised Roc code does.
@@ -648,7 +651,7 @@ test "a step without a record agrees with Windows at every instruction" {
     var refused: usize = 0;
     var compared: usize = 0;
     for ([_][*:0]const u8{ "ntdll.dll", "kernelbase.dll" }) |name| {
-        const base = @intFromPtr(GetModuleHandleA(name) orelse return error.NoModule);
+        const base = @intFromPtr(win32.GetModuleHandleA(name) orelse return error.NoModule);
         const header = base + @as(usize, @as(*const u32, @ptrFromInt(base + 0x3C)).*);
         const directory: *align(4) const [2]u32 = @ptrFromInt(header + 24 + 112 + 3 * 8);
         const records = @as([*]const Record, @ptrFromInt(base + directory[0]))[0 .. directory[1] / @sizeOf(Record)];
@@ -677,7 +680,7 @@ test "a step without a record agrees with Windows at every instruction" {
                 if (table.step(&regs, true, @intFromPtr(stack.ptr) + words * 8) == .stepped) {
                     var data: ?*anyopaque = null;
                     var frame: u64 = 0;
-                    _ = RtlVirtualUnwind(0, base, start + at, record, &context, &data, &frame, null);
+                    _ = win32.RtlVirtualUnwind(0, base, start + at, record, &context, &data, &frame, null);
                     errdefer std.debug.print("{s}+{x}, instruction at +{x}\n", .{ name, record.start, at });
                     try std.testing.expectEqual(native[rip], regs[rip]);
                     try std.testing.expectEqual(native[rsp], regs[rsp]);
