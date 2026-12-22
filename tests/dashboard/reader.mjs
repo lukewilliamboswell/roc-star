@@ -38,6 +38,15 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
     return { values, last };
   };
 
+  // How many charts the recorded rows of a target give. A target can have none:
+  // a search without instrumentation runs only its examples and records no progress.
+  const charts_of = {
+    fuzz: (id) => `SELECT (count(*) > 0) + (count(cov_edges) > 0) AS n FROM fuzz_progress_ticks WHERE target_id=${id}`,
+    profile: (id) => `SELECT count(*) > 0 AS n FROM profile_inputs WHERE target_id=${id}`,
+    bench_workload: (id) => `SELECT count(*) > 0 AS n FROM bench_cases WHERE target_id=${id}`,
+    model_explore: (id) => `SELECT count(*) > 0 AS n FROM model_depth_frontier WHERE target_id=${id}`,
+  };
+
   /** Each chart is reached with Tab and gives every value to the arrow keys. */
   async function check_chart_keys(server, targets) {
     await look(wide);
@@ -47,7 +56,8 @@ export function reader({ page, until, settle, fail, at, route_of, look, wide }) 
       at(`the charts of ${kind} "${name}"`);
       await open(server, target);
       const count = await evaluate(`${shown_charts}.length`);
-      if (count === 0) fail(`${kind} "${name}"`, "chart keys", "no chart takes the keyboard");
+      const [{ n: recorded }] = await server.sql(charts_of[kind](target.target_id));
+      if (count < Number(recorded)) fail(`${kind} "${name}"`, "chart keys", `the recording has rows for ${recorded} charts, and ${count} take the keyboard`);
       for (let i = 0; i < count; i++) {
         const label = await evaluate(`${shown_charts}[${i}].getAttribute("aria-label")`);
         const here = `${kind} "${name}": ${label}`;

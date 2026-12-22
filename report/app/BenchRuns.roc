@@ -524,10 +524,13 @@ expect {
 	close = BenchRuns.binned(data, timing, BenchRuns.middle_of(data))
 	(all, zoomed) = (BenchRuns.distribution(whole, timing), BenchRuns.distribution(close, timing))
 	laid = ChartFrame.draw(all, "", 600)
-	smallest = |frame| frame.marks.fold([], |hs, m| match m {
-		Span(b, _, _) => hs.append(if (frame.y.log) (b.y1 / b.y0) else b.y1)
-		_ => hs
-	})
+	smallest = |frame| frame.marks.fold(
+		[],
+		|hs, m| match m {
+			Span(b, _, _) => hs.append(if (frame.y.log) (b.y1 / b.y0) else b.y1)
+			_ => hs
+		},
+	)
 	all.hits.map(|h| h.label) == ["10 ns to 20 ns · 3,990 runs", "20 ns to 640 ns · 9 runs", "640 ns to 1.3 µs · 1 run"]
 		and all.x.log and all.y.log and smallest(all).all(|h| h >= 2)
 		and laid.svg.contains("Runs (log scale)") and [">1<", ">10<", ">100<", ">1,000<"].all(|n| laid.svg.contains(n))

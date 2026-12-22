@@ -606,10 +606,13 @@ ProfileView := [].{
 											),
 										],
 									),
-									Html.div("", [
-										Html.p_s(document.lift().map2(displayed, ProfileView.sampled), [Engine.class("chart-readout"), Engine.test_id("profile-samples")]),
-										Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")]),
-									]),
+									Html.div(
+										"",
+										[
+											Html.p_s(document.lift().map2(displayed, ProfileView.sampled), [Engine.class("chart-readout"), Engine.test_id("profile-samples")]),
+											Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")]),
+										],
+									),
 									DrawFlame.bench_graph(document.lift(), displayed, focus),
 								],
 							)
