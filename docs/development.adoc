@@ -532,14 +532,16 @@ blueprint run test-targets -- --operation serve
 blueprint run test-examples -- --example csvExport
 ----
 
-`blueprint run check` needs no native inputs: it formats, tests the scripts,
+`blueprint run check` needs no native inputs, so it builds no program against
+the host: it formats, tests the scripts,
 runs the pin and supply-chain checks, the native allocation/trace engine and
 supervisor lifecycle suite, type-checks the platform and runs its
 `expect` tests from `platform/main.roc`, runs the compiler rejection contracts
 in `tests/compiler-contracts.json`, and type-checks every case in
 `tests/targets.json`. After native inputs are prepared, `test-targets`
 provides the focused operations shown above. `serve` measures a workload twice
-through one `suite --serve` process.
+through one `suite --serve` process. `bench`, `verdicts`, `proofs` and
+`reports` are the checks of the repository that belong to no case.
 
 For an application built with `Star.suite`, add a `suites` entry in
 `tests/targets.json` with the case name and its `members`, each containing
@@ -555,16 +557,27 @@ member; `check` and `fuzz` each give the `outcome` (`passed`, `finding` or
 `none_declared`) that the quality and fuzz stages require of `report.json`.
 Seed replay and measurement still follow `expected_failure`.
 
-`test-targets` runs each stage of the operation (check, test, build, seed,
-measure, quality, fuzz) over every selected case and prints one line per step as it
-finishes, with its position, `PASS`, `FAIL` or `SKIP`, and its time in
-milliseconds. A failed step does not stop the run: the case's later stages are
-skipped and every other case carries on. The run ends with each failure and the
-end of its output, each skip with its note, the counts, the total time and the
-slowest steps, and exits non-zero if anything failed. A command's output is
-shown only when its step fails; `--verbose` shows all of it as it runs. Color
-is used only on a terminal and never when `NO_COLOR` is set. `--target NAME`
-and `--path-prefix PREFIX` narrow the selection.
+`test-targets` takes every selected case through the stages of the operation
+(check, test, build, seed, measure, quality, fuzz). When a case ends it prints
+one line per step, with the position of the case, `PASS`, `FAIL` or `SKIP`, and
+the time in milliseconds. A failed step does not stop the run: the case's later
+stages are skipped and every other case carries on. The run ends with each
+failure and the end of its output, each skip with its note, the counts, the
+total time, the time of each stage and the slowest steps, and exits non-zero if
+anything failed. A command's output is shown only when its step fails;
+`--verbose` shows all of it. Color is used only on a terminal and never when
+`NO_COLOR` is set. `--target NAME` and `--path-prefix PREFIX` narrow the
+selection.
+
+Two cases run side by side; `--jobs N` changes that. The checks that measure
+time run alone at the end. A new check that compares times belongs there, in
+`bench` or `reports`.
+
+The `elsewhere` list in `tests/targets.json` names the cases that another check
+already runs, and those that search for faults in Roc's builtins, with the
+reason for each. A run of every case with `--operation all` only runs `roc test`
+on them. `fuzz.yml` searches the ones that can be fuzzed daily, and any other
+selection runs them in full.
 Checked-in examples and test targets use the local platform. The nightly
 compatibility workflow uses the latest release's own archived examples and
 immutable bundle. Validation
@@ -611,6 +624,63 @@ the case's `measure` and `quality` stages; the `check`, `test` and `build`
 stages always run. The `skips` list is the record
 of what is switched off now.
 
+[#behaviour-tests]
+==== Test what a command promises
+
+`test-behaviours` checks what a user sees: the verdict, the exit status, the
+output, the files and the recording of a command. `tests/behaviours.json` holds
+one row for each promise. A row names one of the programs in
+`tests/behaviours/`, which are built once and shared, so add a member to one of
+them instead of a new program:
+
+[source,json]
+----
+{
+  "id": "SUI-04",
+  "case": "within",
+  "promise": "A member that ends before `--timeout` keeps its result.",
+  "why": "What a stopped member did not check must not read as checked.",
+  "verdict": "passes",
+  "program": "battery",
+  "budget_ms": 1000,
+  "run": ["suite", "--db=r.sqlite", "--only=fuzz", "--target=keeps", "--runs=2000", "--timeout=60"],
+  "exit": 0,
+  "state": [{ "db": "r.sqlite", "query": "SELECT status FROM targets", "is": ["verified"] }]
+}
+----
+
+Write the row from the guide, not from what the command does today. The script
+refuses a table that breaks one of these rules:
+
+* `verdict` is `passes`, `fails`, `not judged`, `refuses` or `does`. A row with
+  one of the first three needs a twin with an opposite verdict: another case of
+  the same id, or the row that `twin` names. Otherwise a program that always
+  fails, or never does, would keep the promise.
+* `budget_ms` is at most 10 seconds. A row that no option can make shorter says
+  why in `slow_because`, and may take up to 15 seconds. All rows and builds
+  together stay within the table's `budget_ms`. The budget limits what the table may grow to;
+  a slow machine does not fail a row.
+
+A row must give the same answer on a machine four times slower. End a campaign
+with `--runs` or with its finding, not with `--time`. For a limit, use work that
+never ends, or a limit several times away from what the work needs on both
+sides. No row runs twice. `setup` prepares files,
+recordings and baselines, and `event` kills a worker or interrupts the program
+once it has printed a text.
+
+Mark a promise that does not hold yet with `known_defect`: what it waits for,
+and a text that the mismatch contains. The run fails when the row fails in
+another way, and also when it passes, so remove the mark with the fix. The list
+`without_row` names each promise that has no row, and why it needs none.
+
+[source,sh]
+----
+blueprint run test-behaviours
+blueprint run test-behaviours -- --row=SUI-04 --programs=DIR
+----
+
+`--programs=DIR` keeps the built programs in `DIR` and uses them again.
+
 A file under `trophy-case/repros/` that can run is a case in
 `tests/targets.json`. Deliberate compile-time rejections, including
 `trophy-case/repros/postcheck_panic_on_type_error.roc` and `Solve` DSL
@@ -625,7 +695,9 @@ comparisons, the second proof checker, and the API audit. Another job regenerate
 host bindings and compares them with the committed file. One builder
 cross-compiles all three hosts around the locked inputs and assembles a
 single bundle. Linux and macOS runners download that bundle and run every
-case against it, then try the bug that each example names. Windows CI builds from source and runs native tests, Roc
+case against it, then try the bug that each example names. With the hosts from
+the bundle in the working tree they also run `test-behaviours`, `test-commands`,
+`test-models` and `test-leaks`. Windows CI builds from source and runs native tests, Roc
 tests, representative targets and the same bugs. One job rebuilds the dashboard and compares
 the embedded files. Another runs `test-dashboard` against the bundle on Linux
 and Windows, and on macOS without the browser, and uploads the screenshots and

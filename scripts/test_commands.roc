@@ -11,8 +11,8 @@ import cli.Path
 import src/Project
 import src/Script
 
-## Run every command that a suite recording offers, unchanged and from an empty
-## directory, in each shell of this host.
+## Run one command of each shape that a suite recording offers, unchanged and
+## from an empty directory, in each shell of this host.
 main! = |_args| {
 	zig = Script.command("zig")
 	roc = Script.roc!()?
@@ -39,5 +39,5 @@ main! = |_args| {
 			Script.command(Path.to_os_str(runner)).run!([Path.to_os_str(broken), Path.to_os_str(fixed), roc.program, Path.to_os_str(fixture), Path.to_os_str(plain)])
 		},
 	)?
-	Script.pass!("Every offered command ran unchanged.")
+	Script.pass!("A command of every offered shape ran unchanged.")
 }

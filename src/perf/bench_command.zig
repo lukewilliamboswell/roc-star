@@ -1681,7 +1681,9 @@ fn isAnalysed(kind: symbols.Kind) bool {
 fn isHarness(f: model.FrameKey) bool {
     const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target", "main" };
     if (f.kind != .platform) return false;
-    for (glue) |m| if (std.mem.eql(u8, f.module, m)) return true;
+    // So called where the application has a module of the name.
+    const module = if (std.mem.startsWith(u8, f.module, "platform ")) f.module["platform ".len..] else f.module;
+    for (glue) |m| if (std.mem.eql(u8, module, m)) return true;
     return false;
 }
 
@@ -4303,6 +4305,10 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
     };
     for (model.mismatched.keys(), model.mismatched.values()) |module, refusal| {
         doc.p("- no excerpts from {s}: {s}: {s}\n", .{ module, refusal.path, refusal.reason });
+        limits += 1;
+    }
+    if (if (bench_sources) |map| model.unverifiedNote(arena, map) catch null else null) |note| {
+        doc.p("- {s}\n", .{note});
         limits += 1;
     }
     if (missing.items.len > 0) {

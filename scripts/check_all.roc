@@ -15,8 +15,6 @@ main! = |_args| {
 	check_tooling!(stable)?
 	(Script.roc_stable!()?).run!(["scripts/test_quality.roc"])?
 	check_platform!(roc)?
-	(Script.roc_stable!()?).run!(["scripts/test_commands.roc"])?
-	(Script.roc_stable!()?).run!(["scripts/test_models.roc"])?
 	check_fuzz_targets!()?
 	check_worktree!()?
 	Script.pass!("Repository checks completed successfully.")

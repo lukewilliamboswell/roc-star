@@ -278,6 +278,22 @@ jobs:
       - name: Try the bug that each example names
         run: blueprint run test-examples -- --operation bugs --bundle .test-cache/ci-bundle/*.tar.zst
 
+      # These build programs against the platform in the working tree, which
+      # is the one in the bundle except for its hosts.
+      - name: Put the hosts from the bundle into the working tree
+        run: |
+          mkdir -p .test-cache/unbundled
+          bundle=$(echo "$PWD"/.test-cache/ci-bundle/*.tar.zst)
+          (cd .test-cache/unbundled && roc unbundle "$bundle")
+          cp -R .test-cache/unbundled/*/targets/. platform/targets/
+
+      - name: Check what the commands promise, offer and say of idle models
+        run: |
+          blueprint run test-behaviours
+          blueprint run test-commands
+          blueprint run test-models
+          blueprint run test-leaks
+
   # Rebuilding must give the files the host embeds, so a change under report/app
   # cannot merge without them.
   report:
@@ -493,6 +509,10 @@ jobs:
           roc scripts/test_commands.roc
           # Models that test nothing must say so.
           roc scripts/test_models.roc
+          # The host must report what an input leaves allocated.
+          roc scripts/test_leaks.roc
+          # What each command promises, on programs with a known answer.
+          roc scripts/test_behaviours.roc
           roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc
           $uDir = "out/ci/path with spaces/café_日本語"
           New-Item -ItemType Directory -Force $uDir | Out-Null

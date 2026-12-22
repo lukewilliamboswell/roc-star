@@ -29,6 +29,9 @@ SuiteServer := { child : Cmd.Child, port : U16, token : Str }.{
 
 	post! = |self, path, body| request!(self, "POST", path, body)
 
+	## `get!` with another token, or with none, and with another `Host`.
+	request_as! = |self, token, host, path| send!(self.port, token, host, "GET", path, "")
+
 	## Stop the suite and the server it started. The server is in a process
 	## group of its own on Linux and macOS, so there the suite must end it.
 	stop! = |self|
@@ -69,18 +72,20 @@ split_once = |text, separator|
 	}
 
 ## The status and body of one request, on a connection of its own.
-request! = |server, method, path, body| {
-	conn = Tcp.connect!("127.0.0.1", server.port, { connect_timeout: Duration.seconds(10), io_timeout: Duration.seconds(30) })?
+request! = |server, method, path, body| send!(server.port, Ok(server.token), own_host(server.port), method, path, body)
+
+own_host = |port| "127.0.0.1:${port.to_str()}"
+
+send! = |port, token, host, method, path, body| {
+	conn = Tcp.connect!("127.0.0.1", port, { connect_timeout: Duration.seconds(10), io_timeout: Duration.seconds(30) })?
+	proof = match token {
+		Ok(text) => ["X-Roc-Star-Token: ${text}"]
+		Err(_) => []
+	}
 	head = Str.join_with(
-		[
-			"${method} ${path} HTTP/1.1",
-			"Host: 127.0.0.1:${server.port.to_str()}",
-			"X-Roc-Star-Token: ${server.token}",
-			"Content-Length: ${body.to_utf8().len().to_str()}",
-			"Connection: close",
-			"",
-			"",
-		],
+		["${method} ${path} HTTP/1.1", "Host: ${host}"].concat(proof).concat(
+			["Content-Length: ${body.to_utf8().len().to_str()}", "Connection: close", "", ""],
+		),
 		"\r\n",
 	)
 	conn.write_bytes!(head.concat(body).to_utf8())?
