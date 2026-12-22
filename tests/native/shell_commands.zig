@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // A folder and file name that need quoting too.
     const cwd = std.Io.Dir.cwd();
-    const home = "zig-out-shell-commands";
+    const home = ".tmp/shell-commands";
     const folder = home ++ "/it's a $folder";
     cwd.deleteTree(init.io, home) catch {};
     try cwd.createDirPath(init.io, folder);
