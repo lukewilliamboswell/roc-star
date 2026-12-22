@@ -605,6 +605,60 @@ the case's `measure` and `quality` stages; the `check`, `test` and `build`
 stages always run. The `skips` list is the record
 of what is switched off now.
 
+[#behaviour-tests]
+==== Test what a command promises
+
+`test-behaviours` checks what a user sees: the verdict, the exit status, the
+output, the files and the recording of a command. `tests/behaviours.json` holds
+one row for each promise. A row names one of the programs in
+`tests/behaviours/`, which are built once and shared, so add a member to one of
+them instead of a new program:
+
+[source,json]
+----
+{
+  "id": "SUI-04",
+  "case": "within",
+  "promise": "A member that ends before `--timeout` keeps its result.",
+  "why": "What a stopped member did not check must not read as checked.",
+  "verdict": "passes",
+  "program": "battery",
+  "budget_s": 2,
+  "run": ["suite", "--db=r.sqlite", "--only=fuzz", "--target=keeps", "--runs=2000", "--timeout=60"],
+  "exit": 0,
+  "state": [{ "db": "r.sqlite", "query": "SELECT status FROM targets", "is": ["verified"] }]
+}
+----
+
+Write the row from the guide, not from what the command does today. The script
+refuses a table that breaks one of these rules:
+
+* `verdict` is `passes`, `fails`, `not judged`, `refuses` or `does`. A row with
+  one of the first three needs a twin with an opposite verdict: another case of
+  the same id, or the row that `twin` names. Otherwise a program that always
+  fails, or never does, would keep the promise.
+* `budget_s` is at most 10 seconds, and all rows and builds together stay
+  within the table's `budget_s`. The budget limits what the table may grow to;
+  a slow machine does not fail a row.
+
+End a campaign with `--runs` or with its finding, not with `--time`, wherever the
+promise is not about time. No row runs twice. `setup` prepares files,
+recordings and baselines, and `event` kills a worker or interrupts the program
+once it has printed a text.
+
+Mark a promise that does not hold yet with `known_defect`: what it waits for,
+and a text that the mismatch contains. The run fails when the row fails in
+another way, and also when it passes, so remove the mark with the fix. The list
+`untested` names promises without a row, and each run prints it.
+
+[source,sh]
+----
+blueprint run test-behaviours
+blueprint run test-behaviours -- --row=SUI-04 --programs=DIR
+----
+
+`--programs=DIR` keeps the built programs in `DIR` and uses them again.
+
 A file under `trophy-case/repros/` that can run is a case in
 `tests/targets.json`. Deliberate compile-time rejections, including
 `trophy-case/repros/postcheck_panic_on_type_error.roc` and `Solve` DSL

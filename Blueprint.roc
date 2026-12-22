@@ -90,6 +90,9 @@ config = [
 	# Type the commands that the examples, the READMEs and the getting-started
 	# guide give, and try the bug that each example names.
 	Task("test-examples", [Use("dev"), Run(["roc-stable", "scripts/test_examples.roc"])]),
+	# Run commands on small programs with a known answer, and check what each
+	# promise in tests/behaviours.json says a user sees.
+	Task("test-behaviours", [Use("dev"), Run(["roc-stable", "scripts/test_behaviours.roc"])]),
 	Task("run-target", [Use("dev"), Run(["roc-stable", "scripts/run_target.roc"])]),
 	# The steps of a release, which .github/workflows/release.yml runs in order.
 	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build_bundle.roc"])]),
