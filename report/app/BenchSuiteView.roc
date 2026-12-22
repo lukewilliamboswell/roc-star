@@ -1321,7 +1321,7 @@ BenchSuiteView := [].{
 				Html.h3("What each line cost", ""),
 				Engine.when(
 					data.map(|d| Decode.rows(d, "sources").is_empty()),
-					|| Html.p("No source was recorded for this benchmark.", "muted"),
+					|| Html.p_s(data.map(SourcePane.no_source), [Engine.class("muted"), Engine.test_id("no-source")]),
 					|| Engine.remount_on(
 						request,
 						|| Engine.state(

@@ -522,7 +522,7 @@ ProfileView := [].{
 				),
 				Engine.when(
 					document.map(|d| Decode.rows(d, "sources").is_empty()),
-					|| Html.p("No source was recorded for this profile.", "muted"),
+					|| Html.p_s(document.map(SourcePane.no_source), [Engine.class("muted"), Engine.test_id("no-source")]),
 					|| Html.div(
 						"suite-panel",
 						[
