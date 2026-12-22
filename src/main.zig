@@ -1144,6 +1144,7 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
     const command = std.mem.span(argv.*[1]);
     if (std.mem.eql(u8, command, "__suite_worker")) {
         if (argc.* < 3) selectionError("missing suite worker command");
+        suite.endWithParent(.worker);
         suite_wire.attach() catch selectionError("cannot attach suite telemetry");
         if (setenv("ROC_STAR_SUITE_REPORTER", "1", 1) != 0) selectionError("cannot enable suite telemetry");
         syncZigGlobalEnviron();
@@ -1170,9 +1171,11 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
         recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, false);
     } else if (std.mem.eql(u8, command, "__suite_live")) {
+        suite.endWithParent(.server);
         recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, true);
     } else if (std.mem.eql(u8, command, "__suite_probe")) {
+        suite.endWithParent(.worker);
         suite.probeCli(@intCast(argc.*), argv.*);
     }
 }
