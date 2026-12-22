@@ -12,6 +12,8 @@ test {
     _ = @import("perf/sampler.zig");
     _ = @import("perf/search.zig");
     _ = @import("perf/suite_serve.zig");
+    _ = @import("commands.zig");
+    _ = @import("recorded_commands.zig");
     _ = @import("perf/symbols.zig");
     _ = @import("perf/unwind.zig");
     _ = @import("report_db.zig");
@@ -20,6 +22,7 @@ test {
     _ = @import("suite_reasons.zig");
     _ = @import("suite_trace.zig");
     _ = @import("trace_validate.zig");
+    _ = @import("verdict.zig");
     _ = @import("crash_probe.zig");
     _ = @import("coverage.zig");
     _ = @import("windows_job.zig");

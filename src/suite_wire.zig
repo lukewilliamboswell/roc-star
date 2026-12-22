@@ -98,8 +98,14 @@ fn write(channel: c_int, bytes: []const u8) void {
     }
 }
 
+/// Set by a run outside a suite that reports on its own rows.
+pub var observer: ?*const fn (Tag, []const u8) void = null;
+
 pub fn emitRaw(tag: Tag, payload: []const u8) void {
-    const channel = fd orelse return;
+    const channel = fd orelse {
+        if (observer) |observe| observe(tag, payload);
+        return;
+    };
     if (payload.len > max_payload) std.c._exit(2);
     var header: [header_size]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], @backingInt(tag), .little);
