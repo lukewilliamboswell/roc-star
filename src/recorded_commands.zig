@@ -144,7 +144,8 @@ fn addRow(arena: Allocator, target: Target, row: Row, arguments: []const []const
 
 fn findingRows(arena: Allocator, database: db.Database, target_id: i64, target: Target, out: *std.ArrayList(Row)) !void {
     const query = try database.prepare(
-        \\SELECT finding_id,coalesce(minimized_witness_id,f.witness_id),finding_kind,byte_len,substr(sha256,1,12),message
+        \\SELECT finding_id,coalesce(minimized_witness_id,f.witness_id),finding_kind,byte_len,substr(sha256,1,12),message,
+        \\ (SELECT coalesce(summary_line,'') FROM targets t WHERE t.target_id=f.target_id)
         \\FROM fuzz_findings f JOIN witnesses w ON w.witness_id=coalesce(f.minimized_witness_id,f.witness_id)
         \\WHERE target_id=?1 AND input_captured<>0 ORDER BY finding_id
     );
@@ -155,7 +156,7 @@ fn findingRows(arena: Allocator, database: db.Database, target_id: i64, target: 
         const alone = beyondReplay(query.column(2).text, query.column(5).text) == null;
         if (alone) try input.add(arena, target, .replay, "Replay this failure", out);
         try input.add(arena, target, .show, "Show the failing input", out);
-        if (alone and !target.recorded_runs and query.column(3).integer > 0 and quality.canMinimize(query.column(2).text)) {
+        if (alone and !target.recorded_runs and query.column(3).integer > 0 and quality.canMinimize(query.column(2).text) and !isContract(query.column(5).text, query.column(6).text)) {
             try input.add(arena, target, .minimize, "Find a smaller failing input", out);
         }
         try input.add(arena, target, .retain, "Keep this input as an example", out);
@@ -231,8 +232,16 @@ pub const Finding = struct {
 /// Why replaying one input cannot decide a failure of this kind.
 pub fn beyondReplay(kind: []const u8, message: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, kind, "oom")) return "a replay has no memory limit, so it cannot show that an out-of-memory failure is fixed";
-    if (std.mem.eql(u8, kind, "performance_budget") and std.mem.indexOf(u8, message, "growth of ") != null) return "a growth limit is broken by many inputs together, so one input cannot show that it is fixed";
+    if (std.mem.eql(u8, kind, "performance_budget") and (std.mem.indexOf(u8, message, "growth of ") != null or std.mem.indexOf(u8, message, " grows faster than ") != null)) return "a growth limit is broken by many inputs together, so one input cannot show that it is fixed";
     return null;
+}
+
+/// Whether a crash contract failed. Only `check` and `replay` run the probe
+/// that decides one, so the minimizer cannot see the failure. `summary` is the
+/// target's, which tells it where the finding only names its example.
+fn isContract(message: []const u8, summary: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(message, "crash contract ")) return true;
+    return std.mem.startsWith(u8, message, "Example ") and std.mem.indexOf(u8, summary, "crash contract \"") != null;
 }
 
 const input_folder = ".roc-star/inputs";
@@ -296,7 +305,7 @@ pub fn resolve(arena: Allocator, io: std.Io, arguments: []const []const u8, prog
     if (finding_text) |text| {
         const id = std.fmt.parseInt(i64, text, 10) catch return refuse(arena, "--finding={s} is not a number", .{text});
         const query = try database.prepare(
-            \\SELECT t.name,f.finding_kind,f.message,f.witness_id,f.minimized_witness_id,f.input_captured
+            \\SELECT t.name,f.finding_kind,f.message,f.witness_id,f.minimized_witness_id,f.input_captured,coalesce(t.summary_line,'')
             \\FROM fuzz_findings f JOIN targets t USING(target_id) WHERE finding_id=?1
         );
         defer query.finalize();
@@ -308,6 +317,7 @@ pub fn resolve(arena: Allocator, io: std.Io, arguments: []const []const u8, prog
         const smaller = integer(query.column(4));
         witness = smaller orelse found orelse return refuse(arena, "finding {d} has no saved input", .{id});
         if (smaller != null and found != null and smaller.? != found.?) original = found;
+        if (action == .minimize and isContract(query.column(2).text, query.column(6).text)) return refuse(arena, "finding {d} is a failed crash contract, which only check and replay test, so it cannot be minimized; replay it instead", .{id});
         result.finding = .{ .id = id, .beyond_replay = beyondReplay(query.column(1).text, query.column(2).text) };
         if (target_name) |asked| if (!std.mem.eql(u8, asked, recorded_target.?)) return refuse(arena, "finding {d} is of the target {s}, not {s}", .{ id, recorded_target.?, asked });
     } else {
@@ -473,10 +483,11 @@ const testing = struct {
         try database.exec(
             \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
             \\  (1,1,'it''s "a" $parser','fuzz','finding'),(2,2,'costs','fuzz','finding'),(3,3,'proof','solve','finding'),(4,4,'speed','bench_workload','error');
+            \\UPDATE targets SET summary_line='example low: crash contract "past the end" did not crash' WHERE target_id=2;
             \\INSERT INTO witnesses(witness_id,sha256,byte_len,raw_bytes) VALUES
             \\  (1,'aaaaaaaaaaaaaaaaaaaa',3,x'010203'),(2,'bbbbbbbbbbbbbbbbbbbb',1,x'01'),(3,'cccccccccccccccccccc',0,x'');
             \\INSERT INTO fuzz_findings(finding_id,target_id,finding_kind,message,witness_id,minimized_witness_id,original_bytes) VALUES
-            \\  (1,1,'roc_crash','too long',1,2,3),(2,1,'timeout','slow',1,NULL,3),(3,1,'roc_crash','empty',3,NULL,0),(4,1,'oom','lost',NULL,NULL,0);
+            \\  (1,1,'roc_crash','too long',1,2,3),(2,1,'timeout','slow',1,NULL,3),(3,1,'roc_crash','empty',3,NULL,0),(4,1,'oom','lost',NULL,NULL,0),(5,2,'roc_crash','Example low failed',1,NULL,3);
             \\INSERT INTO fuzz_goals(goal_id,target_id,name,witness_id) VALUES (1,1,'reached',1),(2,1,'never',NULL);
             \\INSERT INTO fuzz_worst_frontier(target_id,metric,size_class_bytes,worst_value,witness_id) VALUES
             \\  (2,'allocs-per-byte',4,2.5,1),(2,'allocs',4,0,1);
@@ -531,6 +542,12 @@ test "a recording offers only commands that can succeed" {
     const costs = try rows(arena, database, 2, context);
     try std.testing.expectEqualStrings("app minimize r.sqlite --witness=1 --target=costs --keep-cost=allocs-per-byte:90", testing.find(costs, .minimize, .frontier, 1, "allocs-per-byte").?.text);
     try std.testing.expect(testing.find(costs, .minimize, .frontier, 1, "allocs") == null);
+
+    // Nor can it run the probe that decides a crash contract.
+    try std.testing.expect(testing.find(costs, .replay, .finding, 5, null) != null);
+    try std.testing.expect(testing.find(costs, .minimize, .finding, 5, null) == null);
+    try std.testing.expect(isContract("Crash contract `x` expected a crash and nothing crashed", ""));
+    try std.testing.expect(!isContract("too long", "crash contract \"x\" did not crash"));
 
     try std.testing.expectEqualStrings("app suite --target=proof --only=solve --certify", (try rows(arena, database, 3, context))[0].text);
     try std.testing.expectEqualStrings("app suite --target=speed --only=bench", (try rows(arena, database, 4, context))[0].text);
@@ -613,6 +630,7 @@ test "a command on a recording becomes the same command on the saved input" {
     for ([_][]const []const u8{
         &.{ "replay", path }, // which input?
         &.{ "replay", path, "--finding=9" },
+        &.{ "minimize", path, "--finding=5" }, // a crash contract
         &.{ "replay", path, "--finding=4" }, // no saved input
         &.{ "replay", path, "--finding=3" }, // damaged: another checksum
         &.{ "replay", path, "--witness=1" }, // which target?
