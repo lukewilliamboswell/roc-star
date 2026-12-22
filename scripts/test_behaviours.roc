@@ -122,7 +122,12 @@ verdict = |row, mismatches|
 ## Every way in which the command did something else than its row says.
 check! = |row, root, executable, directory| {
 	for step in row.setup ?? [] {
-		prepare!(step, root, executable, directory)?
+		match prepare!(step, root, executable, directory) {
+			Ok({}) => {}
+			# The program is under test here too, and the other rows still count.
+			Err(PreparationFailed(arguments, status, printed)) => return Ok(["the setup `${Str.join_with(arguments, " ")}` ended with ${Str.inspect(status)}\n${printed}"])
+			Err(err) => return Err(err)
+		}
 	}
 	outcome = match row.requests {
 		Ok(requests) => serve!(executable, row.run, directory, requests)?
