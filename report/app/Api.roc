@@ -48,7 +48,7 @@ Api := [].{
 
 	loaded : Try(Engine.Response, Engine.HttpFailure) -> Api.Load
 	loaded = |result| match Api.answer(result).map_ok(Decode.slice) {
-		Ok(Ok(data)) => Loaded(data)
+		Ok(Ok(data)) => Loaded(Decode.with_cpu_time(data))
 		Ok(Err(why)) => Failed(why)
 		Err(why) => Failed(why)
 	}

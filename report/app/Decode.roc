@@ -36,6 +36,64 @@ Decode := [].{
 	rows : Decode.Slice, Str -> List(Decode.Row)
 	rows = |data, key| data.find_first(|(k, _)| k == key).map_ok(|(_, list)| list) ?? []
 
+	## Since 0.12 a bench fits the growth of time to the CPU time of each case
+	## and calls that cost `ns`, the name of the wall time of the runs. Here the
+	## two costs have two names, so that no view puts the growth of one beside
+	## the measurements of the other. Older recordings fitted the wall time.
+	with_cpu_time : Decode.Slice -> Decode.Slice
+	with_cpu_time = |data| {
+		timed = Decode.rows(data, "cases").keep_if(|c| (Decode.number(c, "cpu_ns") ?? 0) > 0)
+		if timed.is_empty() {
+			return data
+		}
+		costs = timed.map(
+			|c| {
+				median = Decode.number(c, "cpu_ns") ?? 0
+				# The error is relative: one standard error of the rounds.
+				reach = 1.96 * median * (Decode.number(c, "cpu_ns_error") ?? 0)
+				[
+					("case_id", Decode.text(c, "case_id")),
+					("metric", "cpu_ns"),
+					("n", Decode.text(c, "cpu_rounds")),
+					("median", Decode.text(c, "cpu_ns")),
+					("ci_low", (median - reach).to_str()),
+					("ci_high", (median + reach).to_str()),
+				]
+			},
+		)
+		renamed = |row, column| row.map(
+			|(key, value)| if key == column and value == "ns" {
+				(key, "cpu_ns")
+			} else {
+				(key, value)
+			},
+		)
+		data.map(
+			|(name, found)| match name {
+				"metrics" => (name, costs.concat(found))
+				"growth" => (name, found.map(|r| renamed(r, "metric")))
+				"run_meta" => (name, found.map(|r| renamed(r, "headline_metric")))
+				_ => (name, found)
+			},
+		)
+	}
+
+	expect {
+		named = |data, section, column| Decode.rows(data, section).map(|r| Decode.text(r, column))
+		data = |cpu| [
+			("run_meta", [[("headline_metric", "ns")]]),
+			("cases", [[("case_id", "1"), ("cpu_ns", cpu), ("cpu_ns_error", "0.01"), ("cpu_rounds", "5")]]),
+			("metrics", [[("case_id", "1"), ("metric", "ns"), ("median", "200")]]),
+			("growth", [[("metric", "ns")], [("metric", "alloc_bytes")]]),
+		]
+		new = Decode.with_cpu_time(data("100"))
+		named(new, "growth", "metric") == ["cpu_ns", "alloc_bytes"]
+			and named(new, "metrics", "metric") == ["cpu_ns", "ns"]
+			and named(new, "metrics", "median") == ["100", "200"]
+			and named(new, "run_meta", "headline_metric") == ["cpu_ns"]
+			and Decode.with_cpu_time(data("")) == data("")
+	}
+
 	## Sections this page needs that the server did not send. The server sends
 	## every section, empty when the recording has no such data, so an absent
 	## one is a fault to show and never the same as "none".

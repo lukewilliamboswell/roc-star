@@ -20,7 +20,7 @@ SuiteView := [].{
 			}
 			"Hardware counter · ${Decode.text(meta, "counter_backend")} · ${scope}"
 		} else {
-			"Wall clock · affected by scheduling and system load"
+			"Clock · no instructions were counted"
 		}
 	}
 
