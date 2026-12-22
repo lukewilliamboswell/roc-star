@@ -9,7 +9,7 @@
     (expect-text (test-id "check-advice") "Build without --fuzz, because fuzzing instrumentation changes the times. Measure at least 5 sizes, the largest at least 4 times the smallest. With 4 a time can pass a limit, but not fail it.")
     (expect-text (test-id "bench-provenance") "Elapsed time by the monotonic clock, waits included. Other programs can make it longer. Fuzzing instrumentation makes it higher than normal.")
     (click (text "Measurement health"))
-    (stub-http "runs" :url "/api/bench/4/runs?case=2" :status 200 :body "{\"runs\":[{\"run_idx\":0,\"ns\":100},{\"run_idx\":3,\"ns\":100},{\"run_idx\":6,\"ns\":100}],\"slowest\":[{\"run_idx\":4,\"ns\":900}],\"histogram\":[{\"bin\":0,\"lo\":100,\"hi\":900,\"count\":9}]}")
+    (stub-http "runs" :url "/api/bench/4/runs?case=2" :status 200 :body "{\"runs\":[{\"run_idx\":0,\"ns\":100},{\"run_idx\":3,\"ns\":100},{\"run_idx\":6,\"ns\":100}],\"slowest\":[{\"run_idx\":4,\"ns\":900}],\"histogram\":[{\"part\":\"all\",\"log\":0,\"lo\":100,\"hi\":900,\"count\":9}]}")
     (run-effect 4)
     (expect-text (test-id "bench-runs-shown") "Every 3rd run and the slowest shown · 4 of 9")
     (expect-text (test-id "bench-histogram-scope") "All 9 runs by wall time")

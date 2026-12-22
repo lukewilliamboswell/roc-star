@@ -113,10 +113,11 @@ Chart := [].{
 			""
 		}
 		x_log = scale_ == Log10 or (scale_ == NormalizedPerX and Stats.max(xs) >= Stats.min(xs) * 20)
-		base = if style == Bars {
-			[0]
-		} else {
+		# An amount starts at zero, so a small difference looks small.
+		base = if scale_ == Log10 {
 			[]
+		} else {
+			[0]
 		}
 		bare_x = ChartFrame.axis(x_name.title, x_name.unit, xs)
 		bare_y = ChartFrame.axis("${y_name.title}${per}", y_name.unit, ys.concat(limit.map(|c| c.y)).concat(base))
@@ -217,9 +218,21 @@ Chart := [].{
 
 ## A count axis with a narrow range keeps whole ticks.
 expect {
-	frame = Chart.layout("t", "Run", "Edges", Linear, Dots, [{ x: 1, y: 17, label: "", id: "a", series: 0 }, { x: 2, y: 18, label: "", id: "b", series: 0 }])
-	laid = ChartFrame.lay_axis(frame.y, 5)
+	points = [{ x: 1, y: 17, label: "", id: "a", series: 0 }, { x: 2, y: 18, label: "", id: "b", series: 0 }]
+	frame = Chart.layout("t", "Run", "Edges", Linear, Dots, points)
+	laid = ChartFrame.lay_axis({ ..frame.y, include: [17, 18] }, 5)
 	frame.y.whole and laid.ticks.map(|t| t.label) == ["17", "18"]
+}
+
+## Two costs one percent apart stand at almost one height, as the axis starts at
+## zero. A chart that starts elsewhere says so.
+expect {
+	points = [{ x: 36, y: 1019, label: "", id: "a", series: 0 }, { x: 1214, y: 34000, label: "", id: "b", series: 0 }]
+	frame = Chart.layout("t", "Stored input size (bytes)", "Wall time / byte", NormalizedPerX, Dots, points)
+	laid = ChartFrame.lay_axis(frame.y, 5)
+	close = { ..frame, y: { ..frame.y, include: [28, 28.3] } }
+	said = |f| ChartFrame.draw(f, "", 600).svg.contains("axis does not start at zero")
+	laid.lo == 0 and laid.hi > 28 and !said(frame) and said(close)
 }
 
 ## A zero is a measurement. A scale without a place for it says so below the

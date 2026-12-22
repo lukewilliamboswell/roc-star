@@ -253,8 +253,10 @@
       .suite-report .check-jump { padding: 6px 0; color: var(--accent); }
       .check-section { scroll-margin-top: var(--pin); }
       .bench-metrics > details { padding: 8px 0; border-bottom: 1px solid var(--line); }
-      .bench-metrics small { display: block; padding-left: 16px; color: var(--muted); }
-      .bench-metrics strong { float: right; }
+      .bench-metric-row { display: inline-grid; width: calc(100% - 20px); grid-template-columns: minmax(0, 1fr) 5.5em 9.5em; gap: 0 10px; align-items: baseline; vertical-align: top; }
+      .bench-metric-row > :nth-child(n + 2) { text-align: right; font-variant-numeric: tabular-nums; }
+      .bench-metric-row > :last-child { color: var(--muted); font-size: 12px; }
+      .bench-metric-head { margin-left: 20px; color: var(--muted); font-size: 12px; }
       .proof-bits { margin: 14px 0; }
       .proof-bits p { margin: 0 0 6px; }
       .proof-bits > div { display: flex; flex-wrap: wrap; gap: 4px; }

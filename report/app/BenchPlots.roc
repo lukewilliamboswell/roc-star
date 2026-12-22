@@ -448,7 +448,7 @@ BenchPlots := [].{
 		most = values.fold(0, |top, v| if (v > top) v else top)
 		band_room = band.map(|(_, y)| if (y > most * 2) most * 2 else y)
 		summary = match (line.first(), line.last()) {
-			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${Fmt.compact(x0)} to ${Fmt.unit(y1, unit)} at ${Fmt.compact(x1)}."
+			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${Fmt.unit(x0, "")} to ${Fmt.unit(y1, unit)} at ${Fmt.unit(x1, "")}."
 			_ => "${Fmt.plural(left.drawn, "case", "cases")}."
 		}
 		against = match BenchPlots.verdict(data, fit) {
@@ -476,7 +476,7 @@ BenchPlots := [].{
 				},
 				"",
 				xs,
-			), log: mode != Linear, whole: Chart.is_whole(xs) },
+			), log: mode != Linear, whole: Chart.is_whole(xs), ticks: BenchPlots.size_ticks(xs) },
 			# A cost starts at zero, so a small wobble does not look like growth.
 			y: { ..ChartFrame.axis(
 				title,
@@ -506,7 +506,7 @@ BenchPlots := [].{
 			selected,
 			keys: (
 				if has_line {
-					[{ label: "Case medians", symbol: Line, color: "var(--c0)" }]
+					[{ label: BenchPlots.line_words(fit), symbol: Line, color: "var(--c0)" }]
 				} else {
 					[]
 				}
@@ -541,6 +541,22 @@ BenchPlots := [].{
 						]
 					},
 				),
+		}
+	}
+
+	## The measured sizes themselves, so a point can be read off the axis.
+	size_ticks : List(F64) -> ChartFrame.Ticks
+	size_ticks = |xs| At(Set.from_list(xs).to_list().sort_with(|a, b| if (a < b) Before else if (a > b) After else Same).map(|x| (x, Fmt.unit(x, ""))))
+
+	## The line joins what was measured, and is no fitted curve. How it grows is what the fit found, and
+	## is said only when the fit settled it.
+	line_words : Decode.Row -> Str
+	line_words = |fit| {
+		class = Decode.text(fit, "class")
+		if class.is_empty() or class == "unsettled" {
+			"Case medians"
+		} else {
+			"Case medians, growth fitted as ${class}"
 		}
 	}
 

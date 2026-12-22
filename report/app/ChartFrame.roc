@@ -18,8 +18,10 @@ ChartFrame := [].{
 	Key : { label : Str, symbol : ChartFrame.Symbol, color : Str }
 
 	## `Auto` picks round steps that fit the width. `Named` puts text at given
-	## values, for categories. `Hidden` draws no axis and leaves no margin.
-	Ticks : [Auto, Named(List((F64, Str))), Hidden]
+	## values, for categories. `At` does so for measured values, with a grid line
+	## each, and leaves out those that do not fit. `Hidden` draws no axis and
+	## leaves no margin.
+	Ticks : [Auto, Named(List((F64, Str))), At(List((F64, Str))), Hidden]
 
 	## `include` lists the values the axis must show. `whole` keeps ticks on
 	## whole numbers, for counts. `unit` is `ns`, `bytes`, `%`, a word such as
@@ -349,6 +351,15 @@ ChartFrame := [].{
 
 	Laid : { lo : F64, hi : F64, log : Bool, ticks : List(ChartFrame.Tick), title : Str, shown : Bool }
 
+	## A height reads as an amount. An axis that starts above zero makes a small
+	## difference look large, so its title says that it does.
+	cut_off : ChartFrame.Axis, ChartFrame.Laid -> Str
+	cut_off = |a, laid| if a.ticks == Auto and !laid.log and laid.lo > 0 {
+		" · axis does not start at zero"
+	} else {
+		""
+	}
+
 	## The range and ticks of an axis with room for about `count` labels. `lo`
 	## and `hi` are logarithms on a log axis.
 	lay_axis : ChartFrame.Axis, U64 -> ChartFrame.Laid
@@ -398,7 +409,7 @@ ChartFrame := [].{
 		hi = hi1 + margin
 		(ticks, shown) = match a.ticks {
 			Hidden => ([], False)
-			Named(names) => (names.map(|(value, label)| { value, label }), True)
+			Named(names) | At(names) => (names.map(|(value, label)| { value, label }), True)
 			Auto => (
 				if a.log {
 					ChartFrame.log_ticks(F64.pow(10, low), F64.pow(10, hi), count, a.unit).drop_if(|t| a.whole and t.value < 0.999)
@@ -583,10 +594,10 @@ ChartFrame := [].{
 				if start < held.end + 10 {
 					held
 				} else {
-					tick = if f.x.ticks == Auto {
-						"<path class=\"grid\" d=\"M ${ChartFrame.px(at)} ${ChartFrame.px(top)} V ${ChartFrame.px(top + plot_h)}\"/>"
-					} else {
-						""
+					grid = "<path class=\"grid\" d=\"M ${ChartFrame.px(at)} ${ChartFrame.px(top)} V ${ChartFrame.px(top + plot_h)}\"/>"
+					tick = match f.x.ticks {
+						Auto | At(_) => grid
+						_ => ""
 					}
 					{ out: held.out.append("${tick}<text class=\"tick\" x=\"${ChartFrame.px(start + wide / 2)}\" y=\"${ChartFrame.px(top + plot_h + 17)}\" text-anchor=\"middle\">${Fmt.xml(label)}</text>"), end: start + wide }
 				}
@@ -596,7 +607,7 @@ ChartFrame := [].{
 			if y_axis.title.is_empty() {
 				""
 			} else {
-				"<text class=\"title\" x=\"0\" y=\"12\">${Fmt.xml(y_axis.title)}</text>"
+				"<text class=\"title\" x=\"0\" y=\"12\">${Fmt.xml(y_axis.title)}${ChartFrame.cut_off(f.y, y_axis)}</text>"
 			}
 		}${
 			if x_axis.shown and !x_axis.title.is_empty() {
