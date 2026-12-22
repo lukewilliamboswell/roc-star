@@ -437,6 +437,8 @@ jobs:
       - name: Run native Zig unit and supervisor lifecycle tests
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           zig test -target x86_64-windows-gnu src/allocation_bookkeeping.zig -lc
           zig test -target x86_64-windows-gnu src/observation.zig
           zig test -target x86_64-windows-gnu src/goals.zig
@@ -452,6 +454,8 @@ jobs:
       - name: Run platform, model, and solver expect tests
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           roc check platform/main.roc
           roc test platform/main.roc
           roc test tests/model/main.roc
@@ -466,6 +470,8 @@ jobs:
       - name: Build and run representative Windows targets
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           roc build --fuzz --output=out/ci/list.exe tests/targets/properties/listConcatLength.roc
           ./out/ci/list.exe check
           ./out/ci/list.exe run --time=1 --report-dir=out/ci/list_rep

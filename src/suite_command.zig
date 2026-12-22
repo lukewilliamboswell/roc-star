@@ -249,6 +249,16 @@ fn writeAllFd(fd: c_int, bytes: []const u8) void {
     }
 }
 
+/// What to do about an error that the command line can cause.
+fn advice(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.DatabaseExists => "the recording already exists, and a suite never overwrites one. Name another file with --db=FILE, or delete it first",
+        error.DatabaseOpen => "the file cannot be opened. Check that it exists, that it is a recording, and that its folder can be written to",
+        error.NoMatchingTargets => "no target matches. Check the names given to --target and --only; `list` prints the targets",
+        else => null,
+    };
+}
+
 fn failCmd(cmd: []const u8, exe: []const u8, err: anyerror) noreturn {
     const name = @errorName(err);
     if (agent.enabled) {
@@ -263,6 +273,7 @@ fn failCmd(cmd: []const u8, exe: []const u8, err: anyerror) noreturn {
         doc.section("Findings");
         doc.p("### 1. [artifact_or_environment_drift] {s}: {s}\n", .{ cmd, name });
         doc.p("- diagnosis: command failed before producing a complete report (`{s}`)\n", .{name});
+        if (advice(err)) |text| doc.p("- advice: {s}\n", .{text});
         doc.section("Next commands");
         doc.command("inspect CLI usage", commands.line(a, &.{ exe, cmd, "--help" }));
         doc.emit();
@@ -271,6 +282,10 @@ fn failCmd(cmd: []const u8, exe: []const u8, err: anyerror) noreturn {
     const prefix = if (std.mem.eql(u8, cmd, "report")) "roc-star report: " else if (std.mem.eql(u8, cmd, "serve")) "roc-star serve: " else "roc-star suite: ";
     writeAllFd(2, prefix);
     writeAllFd(2, name);
+    if (advice(err)) |text| {
+        writeAllFd(2, ": ");
+        writeAllFd(2, text);
+    }
     writeAllFd(2, "\n");
     std.c._exit(2);
 }
