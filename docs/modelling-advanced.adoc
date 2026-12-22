@@ -363,8 +363,12 @@ would then skip that action and still report `Proved`. `prove_inductive`,
 `prove_k_inductive` and `bmc` default to `vacuity: Check`. After safety and `at_rest`
 hold, the engine checks that each action's guard is satisfiable under the
 `always` invariants, returning `VacuousAction({ action_index, effort })` if an
-action can never fire. A satisfying assignment can be unreachable from
-`init`. Use a `step_sometimes` goal to request a reachable witness.
+action can never fire. A state that satisfies the guard may still be out of
+reach from `init`. The engines check whether each action can happen in `init`
+itself. If none can, no step was tested and the answer is `Vacuous`. Otherwise
+`Proved` lists every other action in `reach_unchecked`, and the target names
+them in the note `action_reach_unchecked`: the proof does not tell whether a run
+ever takes them. Declare a `step_sometimes` goal to look for such a run.
 Checking each action guard directly avoids false
 positives on deadlock-free `at_rest` rules and finite-diameter `k`-induction
 prefixes. Set `vacuity: Ignore` only if an intentionally dead action is

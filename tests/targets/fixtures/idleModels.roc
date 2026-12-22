@@ -65,6 +65,42 @@ bounded = |name, machine, depth| Model.bmc_target({
 	show_event: |event| Str.inspect(event),
 })
 
+## Two is allowed by the rule and never reached, so this guard holds in no run.
+unreached = Model.symbolic_action(Wrap, |state| state.eq(2), |state| state)
+
+## Leaves zero for one and stops there.
+leave = Model.symbolic_action(Send, |state| state.eq(0), |_| Solve.Uint.from_u8(1))
+
+proved = |name, actions| Model.prove_inductive_target({
+	name,
+	machine: counted(actions),
+	show_state: |state| state.value().to_str(),
+	show_event: |event| Str.inspect(event),
+})
+
+proved_by_k = |name, actions| Model.prove_k_inductive_target({
+	name,
+	machine: counted(actions),
+	max_k: 2,
+	show_state: |state| state.value().to_str(),
+	show_event: |event| Str.inspect(event),
+})
+
+## Any number below `size` can come next. A walk picks each one with a byte.
+pick_one : U64 -> Model.Machine(U64, U64)
+pick_one = |size| {
+	init: 0,
+	enabled: |_| List.repeat(0, size).map_with_index(|_, index| index),
+	step: |_, event| event,
+	rules: [Model.always("below the size", |state| state < size)],
+}
+
+walked = |name, size| Model.walk_target({
+	name,
+	machine: pick_one(size),
+	examples: [Model.walk_example(pick_one(size), { name: "last a byte picks", revision: "1", trace: [255] })],
+})
+
 target = Star.suite([
 	search("tested", { ..exchange, rules: exchange.rules.append(answered) }, 9, [Send, Ack, Wrap]),
 	search("no-step", silent, 9, [Send, Ack, Wrap]),
@@ -92,4 +128,16 @@ target = Star.suite([
 	bounded("bmc-stops-early", counted([count_up]), 9),
 	bounded("bmc-no-step", counted([dead]), 3),
 	bounded("bmc-dead-guard", counted([count_up, dead]), 3),
+	proved("proof-tested", [count_up]),
+	proved("proof-no-action", []),
+	proved("proof-no-step", [unreached]),
+	proved("proof-unreached-guard", [leave, unreached]),
+	proved("proof-dead-guard", [count_up, dead]),
+	proved_by_k("k-proof-tested", [count_up]),
+	proved_by_k("k-proof-no-action", []),
+	proved_by_k("k-proof-no-step", [unreached]),
+	proved_by_k("k-proof-unreached-guard", [leave, unreached]),
+	proved_by_k("k-proof-dead-guard", [count_up, dead]),
+	walked("walk-256", 256),
+	walked("walk-257", 257),
 ])

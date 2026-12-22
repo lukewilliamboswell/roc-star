@@ -724,6 +724,10 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
         replaying = if (encoded.items().len == 0) null else std.heap.c_allocator.dupe(u8, encoded.items()) catch outOfMemory();
         return;
     }
+    if (compact_tag == 31) {
+        quality.healthWalkChoices(tag_number >> 8);
+        return;
+    }
     if ((tag_number >= 1 and tag_number <= 11) or tag_number == 29) {
         suite_wire.emitRaw(@fromBackingInt(@intCast(tag_number)), encoded.items());
         return;
@@ -1405,7 +1409,7 @@ fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void
         else => "The run ended without saying why",
     };
     verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
-    if (evidence.unjudged_stop) |message| {
+    if (evidence.not_judged) |message| {
         writeErr(message);
         writeErr("\n");
     }
