@@ -379,6 +379,7 @@ SolveView := [].{
 			"Vacuous" => "Check the conditions of the claim for a contradiction. No input meets all of them."
 			"Disabled" => "Remove or correct the condition that is always false. The claim is not checked until then."
 			"GaveUp" => "Make the declared ranges smaller, or split the claim. The same question stops at the same work limit."
+			"Listed" if Outcome.list_cut(claim) => "Raise `limit` in this question if you need every solution. The same limit gives the same part of the list."
 			"InvalidProof" | "Disagreement" => "Report this to roc-star with the summary below. It is not a fault in your code."
 			_ => ""
 		}
@@ -390,6 +391,7 @@ SolveView := [].{
 		SolveView.decide([("verdict", "Refuted")], x, less("200")).starts_with("Both sides are equal at `x = 200`")
 			and SolveView.decide([("verdict", "Refuted")], x, less("9")).starts_with("Decide which one is wrong for `x = 200`")
 			and SolveView.decide([("verdict", "Proved")], x, []).is_empty()
+			and SolveView.decide([("verdict", "Listed"), ("query_kind", "enumerate"), ("diagnostic_json", "{\"kind\":\"enumeration\",\"exhausted\":false}")], x, []).contains("`limit`")
 	}
 
 	## A value short enough to draw each of its bits.
