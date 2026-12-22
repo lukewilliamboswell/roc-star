@@ -103,11 +103,36 @@ counter = {
 	rules: [Model.always("stays below three", |state| state < 3)],
 }
 
+## The mutant fails on an example that the property does not pass without it.
+unnoticed = |name, original| Fuzz.mutants_target({
+	name,
+	baseline: Fuzz.from_bytes({ name: "${name}-original", examples: [], test: original }),
+	mutants: [
+		{
+			name: "the mutant",
+			target: Fuzz.from_bytes({
+				name: "${name}-mutant",
+				examples: [Fuzz.saved({ name: "one", revision: "1", bytes: [1] })],
+				test: |_| {
+					crash "both have this bug"
+				},
+			}),
+		},
+	],
+})
+
 target = Star.suite([
 	Fuzz.from_bytes({ name: "two-bugs", examples: [], test: two_bugs }),
 	Fuzz.from_bytes({ name: "shows-input", examples: [], test: shows_input }),
 	Fuzz.from_bytes({ name: "shows-number", examples: [], test: shows_number }),
 	Fuzz.from_bytes({ name: "borrowed-words", examples: [], test: borrowed_words }),
+	unnoticed(
+		"mutant-shares-bug",
+		|_| {
+			crash "both have this bug"
+		},
+	),
+	unnoticed("mutant-rejected-input", |_| 1),
 	Fuzz.from_bytes({ name: "refuses", examples: [Fuzz.saved({ name: "one", revision: "1", bytes: [1] })], test: |_| 1 }),
 	Fuzz.from_bytes({ name: "large", examples: [], test: large }),
 	Fuzz.from_bytes({ name: "endless", examples: [], test: endless }),

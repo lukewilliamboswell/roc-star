@@ -263,7 +263,12 @@ fn afterSteps(a: Allocator, steps: ?i64) ![]const u8 {
     return try print(a, " after {d} {s}", .{ count, if (count == 1) "step" else "steps" });
 }
 
+/// The code of the note that says how the property without a mutant fails.
+pub const original_fails = "mutants_original_fails";
+
 fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
+    // A bug in the program itself comes before what its mutants show.
+    if (try lookup(a, d, "SELECT message FROM worker_notes WHERE target_id=?1 AND code='" ++ original_fails ++ "' LIMIT 1", id)) |message| return message;
     const row = try d.prepare(
         \\SELECT baseline_ok,baseline_status,survived_mutants,errored_mutants,total_mutants,
         \\ (SELECT name FROM mutant_results r WHERE r.target_id=s.target_id AND outcome='Survived' ORDER BY slot LIMIT 1),
