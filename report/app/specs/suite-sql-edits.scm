@@ -1,6 +1,8 @@
 (test "A pending query keeps its own result when the editor changes"
   (setup (initial-location "/#/sql?token=abcd"))
   (steps
+    (stub-http "suite" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"status\":\"completed\"}],\"targets\":[{\"target_id\":1,\"name\":\"Parser\",\"kind\":\"fuzz\",\"status\":\"verified\",\"trust_level\":\"full\"}]}")
+    (run-effect 1)
     (fill (test-id "suite-sql-text") "  ")
     (expect-disabled (test-id "suite-sql-run") true)
     (fill (test-id "suite-sql-text") "SELECT NULL, ''")
@@ -8,7 +10,7 @@
     (stub-http "query" :url "/api/sql" :status 200 :body "{\"columns\":[\"missing\",\"blank\"],\"rows\":[[null,\"\"]],\"elapsed_ms\":3,\"truncated\":false}")
     (click (test-id "suite-sql-run"))
     (fill (test-id "suite-sql-text") "SELECT 0")
-    (run-effect 1)
+    (run-effect 2)
     (expect-visible (text "NULL"))
     (expect-visible (text "''"))
     (expect-visible (text "1 row · 3 ms"))

@@ -110,7 +110,7 @@ SuiteApp := [].{
 			# A new page starts at its content, not at the top bar.
 			Engine.watch_changes(page.map(Route.path), |_| [Engine.command(Focus("suite-main"))], Engine.ignore({})),
 			SuiteApp.navigation(location, answer.map(Api.contents), cells),
-			Engine.element("main", [Engine.class("suite-main"), Engine.ref("suite-main"), Engine.attr("tabindex", "-1")], [
+			Engine.element("main", [Engine.class("suite-main"), Engine.ref("suite-main"), Engine.test_id("suite-main"), Engine.attr("tabindex", "-1")], [
 			Engine.when(page.map(|p| p == Suite or p == Modules), || SuiteApp.welcome(cells.welcome_dismissed), || Engine.text("")),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "mutants", "unknown"], |kind| {
 				if kind == "unknown" {

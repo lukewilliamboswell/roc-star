@@ -28,11 +28,12 @@ ModelView := [].{
 			evidence_title: failures.map(|xs| if xs.is_empty() { "What was checked" } else { "How it fails" }),
 			evidence: [
 				Engine.when(failures.map(|xs| !xs.is_empty()), || ModelView.trace_panel(options, chosen, trace, run, active), || Engine.text("")),
-				ReportTable.typed("Rules and goals", [
+				Engine.when(data.map(|d| Decode.missing(d, ["rules"]).is_empty() and Decode.rows(d, "rules").is_empty()), || Html.p("No rule or goal was recorded for this check.", "check-note"), || Engine.text("")),
+				Engine.when(rules.map(|rs| !rs.is_empty()), || ReportTable.typed("Rules and goals", [
 					ReportTable.words("Name", |r| Decode.text(r, "name")),
 					ReportTable.words("What it says", |r| Outcome.rule_kind(Decode.text(r, "rule_kind"))),
 					ReportTable.result("Result", |r| Outcome.rule_verdict({ verdict: Decode.text(r, "verdict"), extent: Decode.text(r, "extent") })),
-				], rules, "No rule or goal was recorded for this check."),
+				], rules, ""), || Engine.text("")),
 			],
 			subjects: Engine.const([]),
 			next: [
@@ -377,7 +378,7 @@ ModelView := [].{
 			}),
 			("Different states found", n("total_states")),
 			("Steps checked", n("total_steps")),
-			("Furthest from the start", deepest),
+			("Furthest from the start", if Decode.text(run, "mode").ends_with("inductive") { "" } else { deepest }),
 			("Step limit", allowed),
 			("Stopped by", stopped),
 			("Solver steps per proof", n("k_bound")),
