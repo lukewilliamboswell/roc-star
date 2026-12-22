@@ -660,7 +660,7 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 	}
 	report! = |{}| Path.read_utf8!(Path.join(directory, ".roc-star/bench/bench.json"))
 	short = ["--time=0.2", "--min-time=0.1", "--cpu-time=0.2"]
-	plain = build!("plain", [])?
+	plain = build!("plain", ["--debug"])?
 
 	linear = plain.output!(["bench", "linear", "--no-cpu"].concat(short), directory)?
 	if linear.status != Exited(0) {
