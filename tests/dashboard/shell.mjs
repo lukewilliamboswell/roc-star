@@ -128,6 +128,11 @@ export async function check_shell({ server, targets, page, look, until, settle, 
   await until("!!document.querySelector('[data-testid=suite-target-title]')");
   await settle();
   holds("expanded after a reload", [await mode(), await number()], ["full", ids.at(-2)]);
+  await click("[data-testid^=menu-]");
+  // A click of the script does not move the focus, and that of a reader does.
+  await evaluate("document.querySelector('[data-testid^=menu-]').focus()");
+  await press("Escape");
+  holds("Escape in a menu", [await evaluate("!!document.querySelector('.suite-nav-menu.open')"), await mode()], [false, "full"]);
   await press("Escape");
   holds("Escape", [await mode(), await number(), await rows()], ["split", ids.at(-2), ids]);
 

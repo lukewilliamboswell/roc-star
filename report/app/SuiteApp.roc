@@ -1130,7 +1130,21 @@ SuiteApp := [].{
 						}",
 					),
 				),
-				Engine.on_key({ keymap: Engine.const(Engine.Keymap.prevent([escape])) }, Engine.handle(|_| [cells.menu.set("")])),
+				# A closed menu leaves Escape to the page.
+				Engine.on_key(
+					{
+						keymap: open.map(
+							|o| Engine.Keymap.prevent(
+								if o {
+									[escape]
+								} else {
+									[]
+								},
+							),
+						),
+					},
+					Engine.handle(|_| [cells.menu.set("")]),
+				),
 			],
 			[
 				Engine.watch_changes(
@@ -1510,37 +1524,13 @@ SuiteApp := [].{
 
 	build_desc : Decode.Row -> Str
 	build_desc = |r| {
-		branch = Decode.text(r, "git_branch")
-		rev = Fmt.clip(Decode.text(r, "git_rev"), 7)
-		dirty = if Decode.text(r, "git_dirty") == "1" {
-			" (modified)"
-		} else {
-			""
-		}
-		rev_part = if rev.is_empty() {
-			""
-		} else {
-			" @ ${rev}"
-		}
-		git = if branch.is_empty() and rev.is_empty() {
-			""
-		} else {
-			"${branch}${rev_part}${dirty}"
-		}
-		roc_ver = Decode.text(r, "roc_version")
-		roc_part = if roc_ver.is_empty() {
-			""
-		} else {
-			"roc ${roc_ver}"
-		}
-		debug_txt = if Decode.text(r, "debug_info") == "1" {
+		if Decode.text(r, "debug_info") == "1" {
 			"debug symbols on"
 		} else if Decode.text(r, "debug_info") == "0" {
 			"no debug symbols"
 		} else {
 			""
 		}
-		Str.join_with([git, roc_part, debug_txt].drop_if(Str.is_empty), " · ")
 	}
 
 	clock_desc : Decode.Row -> Str
