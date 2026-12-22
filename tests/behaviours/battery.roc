@@ -84,6 +84,9 @@ rejects = no_examples("rejects", |_| Fuzz.reject)
 
 keeps = no_examples("keeps", |_| Fuzz.keep)
 
+## Rejects this many of a hundred inputs, whatever they look like.
+rejects_most_of = |name, share| no_examples(name, |bytes| if (mixed(bytes).shr_zf_wrap(32) % 100 < share) Fuzz.reject else Fuzz.keep)
+
 ## Fails for every input of two bytes or more.
 fails_when_explored = |bytes| if bytes.len() > 1 {
 	crash "both have this bug"
@@ -221,6 +224,8 @@ target = Star.suite([
 	marked,
 	rejects,
 	keeps,
+	rejects_most_of("rejects half", 50),
+	rejects_most_of("rejects nearly all", 97),
 	fails,
 	goals,
 	bad_example,

@@ -930,7 +930,9 @@ fn attributeModule(d: db.Database, target: i64) !void {
 
 /// Store the fits. Only the headline metric is held to the declared limit, on
 /// each axis; a fit of another metric carries no limit. An axis that could not
-/// be judged gets a row that says so, and the target a caveat.
+/// be judged gets a row that says so, and the target a caveat. A limit that the
+/// declared sizes can never check has a code of its own: the benchmark is at
+/// fault there, not the measurements.
 fn saveCeiling(a: Allocator, d: db.Database, target: i64, axis_name: []const u8, ceiling: Json, w: Json) !void {
     const axes = rows(get(w, "axes"));
     var main: Json = .null;
@@ -950,15 +952,17 @@ fn saveCeiling(a: Allocator, d: db.Database, target: i64, axis_name: []const u8,
         try saveGrowth(a, d, target, name, ceiling, axis, axis);
     }
     const declared = str(get(ceiling, "declared")) orelse return;
+    const note = str(get(ceiling, "note")) orelse "";
+    const never = boolean(get(ceiling, "cannot_be_checked"));
     if (axes.len == 0 and !main_saved) {
-        // "max_growth Linear cannot be judged on these cases: WHY"
-        const note = str(get(ceiling, "note")) orelse "";
-        const why = if (std.mem.indexOf(u8, note, ": ")) |at| note[at + 2 ..] else "no axis to fit";
+        // "max_growth Linear is not judged: WHY"
+        const why = if (never) note else if (std.mem.indexOf(u8, note, ": ")) |at| note[at + 2 ..] else "no axis to fit";
         try d.run(
             "INSERT INTO bench_growth_fits(target_id,axis_name,slice_at_json,metric,points,class,max_growth_declared,max_growth_judged,unsettled_reason) VALUES (?1,?2,'null',?3,0,'unsettled',?4,0,?5)",
             .{ target, axis_name, headline, declared, why },
         );
     }
+    if (never) return addCaveat(d, target, "max_growth_cannot_be_checked", note);
     const unjudged = try d.prepare("SELECT axis_name,unsettled_reason FROM bench_growth_fits WHERE target_id=?1 AND max_growth_declared IS NOT NULL AND max_growth_judged=0 ORDER BY fit_id LIMIT 1");
     defer unjudged.finalize();
     try unjudged.bindInt(1, target);
@@ -1126,7 +1130,8 @@ test "a declared limit is judged on the headline fit alone, and an unjudged one 
     try database.exec(
         \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
         \\ (1,1,'over','bench_workload','finding'),(2,2,'within','bench_workload','verified'),
-        \\ (3,3,'unjudged','bench_workload','verified'),(4,4,'no axis','bench_workload','verified');
+        \\ (3,3,'unjudged','bench_workload','verified'),(4,4,'no axis','bench_workload','verified'),
+        \\ (5,5,'too few sizes','bench_workload','inconclusive');
     );
     var state: State = .{};
     defer state.deinit();
@@ -1135,17 +1140,21 @@ test "a declared limit is judged on the headline fit alone, and an unjudged one 
     try state.record(&database, 2, .bench_report, "{\"workloads\":[{" ++ growth ++ ",\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":true,\"over\":false}],\"max_growth\":{\"declared\":\"Quadratic\",\"judged\":true,\"over\":false},\"stacks\":{\"cpu_complete\":0.79,\"alloc_complete\":1}}]}");
     try state.record(&database, 3, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":false,\"over\":false,\"growth_ruled_out\":1.3,\"reason\":\"too few cases\"}],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false}}]}");
     try state.record(&database, 4, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false}}]}");
-    try testQuery(database, "SELECT group_concat(target_id || metric || coalesce(max_growth_declared,'-') || max_growth_judged || max_growth_over,' ') FROM bench_growth_fits", "1ns-00 1instructionsLinear11 1allocs-00 2ns-00 2instructionsQuadratic10 2allocs-00 3instructionsLinear00 4nsLinear00");
+    try state.record(&database, 5, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false,\"cannot_be_checked\":true,\"note\":\"max_growth Linear cannot be checked. Try these values of n: [2, 4].\"}}]}");
+    try testQuery(database, "SELECT group_concat(target_id || metric || coalesce(max_growth_declared,'-') || max_growth_judged || max_growth_over,' ') FROM bench_growth_fits", "1ns-00 1instructionsLinear11 1allocs-00 2ns-00 2instructionsQuadratic10 2allocs-00 3instructionsLinear00 4nsLinear00 5nsLinear00");
     // What was ruled out has a column of its own, and changes no verdict.
     try testQuery(database, "SELECT group_concat(target_id || ' ' || growth_ruled_out,' ') FROM bench_growth_fits", "3 1.3");
     // Eighty per cent of whole stacks is the least a fully trusted profile has.
-    try testQuery(database, "SELECT group_concat(trust_level,' ') FROM targets", "full caveat caveat caveat");
-    try testQuery(database, "SELECT group_concat(target_id || code,' ') FROM notes WHERE severity='caveat'", "2stacks_incomplete 3max_growth_not_judged 4max_growth_not_judged");
+    try testQuery(database, "SELECT group_concat(trust_level,' ') FROM targets", "full caveat caveat caveat caveat");
+    try testQuery(database, "SELECT group_concat(target_id || code,' ') FROM notes WHERE severity='caveat'", "2stacks_incomplete 3max_growth_not_judged 4max_growth_not_judged 5max_growth_cannot_be_checked");
     try testQuery(database, "SELECT group_concat(failure_mode,' ') FROM v_repair_queue WHERE status='verified'", "stacks_incomplete max_growth_not_judged max_growth_not_judged");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings("The instruction count grows quadratically with size (n^2.00), over the declared Linear limit", (try reasons.target(arena.allocator(), database, 1)).?);
     try std.testing.expectEqual(null, try reasons.target(arena.allocator(), database, 3));
+    // The benchmark is at fault, and nothing is said of the code.
+    try testQuery(database, "SELECT failure_mode || ' ' || repair_class FROM v_repair_queue WHERE target_id=5", "max_growth_cannot_be_checked spec_or_invariant_defect");
+    try std.testing.expectEqualStrings("max_growth Linear cannot be checked. Try these values of n: [2, 4].", (try reasons.target(arena.allocator(), database, 5)).?);
 }
 
 test "a case keeps the CPU time that its growth is fitted to, and none when it was not measured" {

@@ -299,9 +299,12 @@ fn ticker(_: ?*anyopaque) callconv(.c) ?*anyopaque {
     return null;
 }
 
-extern fn star_start_sampler(us: u32, callback: *const @TypeOf(windowsSample), inside: *const bool, boundary: *const usize) c_int;
-extern fn star_stop_sampler() void;
-extern fn star_sampler_times(waited: *u64, paused: *u64) void;
+// Only Windows has these: see `win32` in ../native.zig.
+const win32 = if (native.windows) struct {
+    extern fn star_start_sampler(us: u32, callback: *const @TypeOf(windowsSample), inside: *const bool, boundary: *const usize) c_int;
+    extern fn star_stop_sampler() void;
+    extern fn star_sampler_times(waited: *u64, paused: *u64) void;
+} else struct {};
 
 fn windowsSample(pc: usize, depth: usize, frames: [*]const usize, len: usize, walked: usize, complete: c_int) callconv(.c) void {
     stats.ticks += 1;
@@ -331,7 +334,7 @@ fn windowsSample(pc: usize, depth: usize, frames: [*]const usize, len: usize, wa
 pub fn start(interval_us: u32, requested: Mode) !void {
     if (native.windows) {
         if (requested != .ticker) return error.UnsupportedTimer;
-        if (star_start_sampler(interval_us, &windowsSample, &in_roc, &capture.boundary_fp) == 0) return error.CannotStartTicker;
+        if (win32.star_start_sampler(interval_us, &windowsSample, &in_roc, &capture.boundary_fp) == 0) return error.CannotStartTicker;
         return;
     }
     mode = requested;
@@ -349,8 +352,8 @@ pub fn start(interval_us: u32, requested: Mode) !void {
 
 pub fn stop() void {
     if (native.windows) {
-        star_stop_sampler();
-        star_sampler_times(&stats.waited_ns, &stats.handler_ticks);
+        win32.star_stop_sampler();
+        win32.star_sampler_times(&stats.waited_ns, &stats.handler_ticks);
         return;
     }
     if (mode == .ticker) {

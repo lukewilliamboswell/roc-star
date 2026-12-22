@@ -73,7 +73,46 @@ const no_thread = "roc-star: cannot start the thread that holds an input to --me
 
 /// `held` bytes are allocated and not freed now. Called for each allocation.
 pub inline fn grew(held: u64) void {
-    if (held > held_most) @atomicStore(u64, &held_most, held, .monotonic);
+    if (held > held_most) {
+        @atomicStore(u64, &held_most, held, .monotonic);
+        if (held > stop_at) stop(held);
+    }
+}
+
+/// A bench case stops at the allocation that takes it past this, so no peak is
+/// missed, however short. Only a new peak is compared: runs that repeat the
+/// first one pay nothing for it.
+var stop_at: u64 = std.math.maxInt(u64);
+var stop: *const fn (held: u64) void = undefined;
+
+/// Call `action` when more than `bytes` are allocated and not freed. `held` are
+/// now.
+pub fn stopAt(held: u64, bytes: u64, action: *const fn (held: u64) void) void {
+    held_most = held;
+    stop_at = bytes;
+    stop = action;
+}
+
+test "the allocation that passes the limit stops the case, however short the peak" {
+    const Stopped = struct {
+        var at: ?u64 = null;
+        fn note(held: u64) void {
+            at = held;
+        }
+    };
+    const before = held_most;
+    defer {
+        held_most = before;
+        stop_at = std.math.maxInt(u64);
+    }
+    // An earlier peak, such as one of the process that this one was forked
+    // from, hides nothing.
+    held_most = 1000;
+    stopAt(10, 100, &Stopped.note);
+    for ([_]u64{ 50, 100, 20 }) |held| grew(held);
+    try std.testing.expectEqual(null, Stopped.at);
+    for ([_]u64{ 101, 20 }) |held| grew(held);
+    try std.testing.expectEqual(101, Stopped.at.?);
 }
 
 /// The input is done. Does not return if a limit was passed.
@@ -186,15 +225,18 @@ const MemoryCounters = extern struct {
     working_set: usize,
     others: [6]usize,
 };
-extern "kernel32" fn K32GetProcessMemoryInfo(*anyopaque, *MemoryCounters, u32) callconv(.winapi) c_int;
-extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+// Only Windows has these: see `win32` in native.zig.
+const win32 = if (native.windows) struct {
+    extern "kernel32" fn K32GetProcessMemoryInfo(*anyopaque, *MemoryCounters, u32) callconv(.winapi) c_int;
+    extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+} else struct {};
 
 /// The most memory that this process has had resident.
 fn peakBytes() ?u64 {
     if (native.windows) {
         var counters: MemoryCounters = undefined;
         counters.size = @sizeOf(MemoryCounters);
-        return if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, counters.size) != 0) counters.peak_working_set else null;
+        return if (win32.K32GetProcessMemoryInfo(win32.GetCurrentProcess(), &counters, counters.size) != 0) counters.peak_working_set else null;
     }
     // On Linux `getrusage` starts from the peak of the process that started
     // this one, so ask the system about this program alone.

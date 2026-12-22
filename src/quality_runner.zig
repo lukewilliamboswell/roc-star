@@ -1300,12 +1300,7 @@ test "a child that something else stopped is no finding" {
     try std.testing.expectEqual(null, ChildEnd.of(.{ .exit_code = 2 }, .{}).finding());
 }
 
-fn monotonicMilliseconds() u64 {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var now: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &now) != 0) fail("could not read monotonic clock");
-    return @as(u64, @intCast(now.sec)) * 1000 + @as(u64, @intCast(now.nsec)) / 1_000_000;
-}
+const monotonicMilliseconds = native.nowMs;
 
 var target_argument: ?[]const u8 = null;
 var performance_arguments: []const []const u8 = &.{};
@@ -1382,6 +1377,31 @@ fn missingFeedback(health: *const Health) ?[]const u8 {
         "exploration ran without coverage feedback, so it only tried random inputs: libFuzzer did not read the coverage counters of this `--fuzz` build; this is a defect in roc-star, please report it";
 }
 
+/// Whether more than nine of ten inputs were rejected. The number that was kept
+/// does not help: a generator that seldom makes a valid value makes the same few
+/// again and again. QuickCheck gives up at about the same share.
+fn mostRejected(attempted: u64, accepted: u64) bool {
+    return attempted -| accepted > attempted / 10 * 9 + attempted % 10 * 9 / 10;
+}
+
+/// Why a campaign that kept something still tested too little to pass.
+fn fewKept(allocator: Allocator, attempted: u64, accepted: u64) !?[]const u8 {
+    if (accepted == 0 or !mostRejected(attempted, accepted)) return null;
+    return try std.fmt.allocPrint(allocator, "only {d} of {d} inputs were kept, and the others were rejected, so too little was tested; change the generator to make values that the property accepts", .{ accepted, attempted });
+}
+
+test "a campaign that rejected more than nine of ten inputs tested too little" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2]u64{ .{ 0, 0 }, .{ 1, 1 }, .{ 10, 1 }, .{ 20_000, 20_000 }, .{ 20_000, 10_000 }, .{ 20_000, 2_000 }, .{ 100, 0 } }) |enough| try std.testing.expectEqual(null, try fewKept(a, enough[0], enough[1]));
+    for ([_][2]u64{ .{ 11, 1 }, .{ 20_000, 1_999 }, .{ 3_791_588, 125_220 } }) |few| {
+        const why = (try fewKept(a, few[0], few[1])).?;
+        try std.testing.expect(std.mem.startsWith(u8, why, "only "));
+        try std.testing.expectEqual(.inconclusive, judge(.{ .attempted = few[0], .accepted = few[1], .sparse = why }).outcome);
+    }
+}
+
 test "only a campaign that was judged in full has passed" {
     const whole: Ending = .{ .attempted = 5, .accepted = 3 };
     try std.testing.expectEqual(Judgement{ .outcome = .passed }, judge(whole));
@@ -1395,6 +1415,7 @@ test "only a campaign that was judged in full has passed" {
         // It ran and was not guided, or a limit was not judged.
         .{ .{ .attempted = 5, .accepted = 3, .blind = "blind" }, .inconclusive, "blind", "" },
         .{ .{ .attempted = 5, .accepted = 3, .growth = "growth" }, .inconclusive, "growth", "" },
+        .{ .{ .attempted = 50, .accepted = 3, .sparse = "few", .growth = "growth" }, .inconclusive, "few", "" },
         // Its own time limit ended it.
         .{ .{ .timed_out = true }, .inconclusive, "before the first input", "" },
         .{ .{ .timed_out = true, .attempted = 5, .accepted = 5 }, .inconclusive, "corpus was being read", "" },
@@ -1410,7 +1431,7 @@ test "only a campaign that was judged in full has passed" {
         .{ .{ .end = .{ .cause = .stopped, .kind = "unknown" } }, .infrastructure_error, "", "" },
         .{ .{ .end = .{ .cause = .stopped, .kind = "unknown" }, .attempted = 5, .accepted = 5 }, .inconclusive, "outside", "" },
         // A finding stands, whatever else is missing.
-        .{ .{ .end = failed, .attempted = 5, .accepted = 3, .blind = "blind", .growth = "growth" }, .finding, "", "roc_crash" },
+        .{ .{ .end = failed, .attempted = 5, .accepted = 3, .blind = "blind", .sparse = "few", .growth = "growth" }, .finding, "", "roc_crash" },
         .{ .{ .end = failed }, .finding, "", "roc_crash" },
     };
     for (cases) |case| {
@@ -1455,8 +1476,9 @@ const Ending = struct {
     accepted: u64 = 0,
     /// Why there is no verdict on the input that ran last, if it did not end.
     why: ?[]const u8 = null,
-    /// See `missingFeedback` and `unjudgedGrowth`.
+    /// See `missingFeedback`, `fewKept` and `unjudgedGrowth`.
     blind: ?[]const u8 = null,
+    sparse: ?[]const u8 = null,
     growth: ?[]const u8 = null,
 };
 
@@ -1503,6 +1525,7 @@ fn judge(ending: Ending) Judgement {
     }
     if (ending.blind) |why| return .{ .outcome = .inconclusive, .reason = why };
     if (ending.accepted == 0) return .{ .outcome = .inconclusive };
+    if (ending.sparse) |why| return .{ .outcome = .inconclusive, .reason = why };
     if (ending.growth) |why| return .{ .outcome = .inconclusive, .reason = why };
     return .{ .outcome = .passed };
 }
@@ -2889,6 +2912,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         .accepted = report.accepted,
         .why = if (termination.timed_out) try cutShort(allocator, health, options.timeout_ms) else if (campaign_end.cause == .stopped) campaign_end.why(allocator) else null,
         .blind = blind,
+        .sparse = try fewKept(allocator, report.attempted, report.accepted),
         .growth = try unjudgedGrowth(allocator, health),
     });
     report.status = judged.status();
@@ -3353,7 +3377,7 @@ fn emitSuiteFrontier(allocator: Allocator, path: []const u8, preview: *SuiteWitn
 
 fn highRejectionRate(exploration_report: ExplorationReport) bool {
     const exploring = !commandIs(exploration_report.status, "not_requested") and !commandIs(exploration_report.status, "skipped");
-    return exploring and exploration_report.accepted > 0 and exploration_report.attempted > 0 and exploration_report.rejected * 100 > exploration_report.attempted * 90;
+    return exploring and exploration_report.accepted > 0 and mostRejected(exploration_report.attempted, exploration_report.accepted);
 }
 
 const OutsideHotspot = struct { rule_index: usize, count: u64 };
@@ -4205,19 +4229,20 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
             doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
         }
     }
-    if (commandIs(report.outcome, "inconclusive") and exploring and report.exploration.accepted == 0) {
+    if (commandIs(report.outcome, "inconclusive") and exploring and (report.exploration.accepted == 0 or high_reject)) {
         number += 1;
-        doc.p("### {d}. no input was kept\n", .{number});
+        doc.p("### {d}. {s}\n", .{ number, if (high_reject) "too few inputs were kept" else "no input was kept" });
+        const share = if (high_reject) "most" else "all";
         if (diag.exploration.model_mode == 3 and diag.exploration.model_outside > 0) {
             if (topOutsideRule(diag.exploration)) |hot| {
-                doc.p("- `Model.step_target` rejected all {d} inputs (`decode` {d}, `property` {d}, `model_outside` {d}); top rejecting `always` rule #{d} rejected {d} attempts — use a constructive generator or `Solve.mint_examples`\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside, hot.rule_index, hot.count });
+                doc.p("- `Model.step_target` rejected {s} of {d} inputs (`decode` {d}, `property` {d}, `model_outside` {d}); top rejecting `always` rule #{d} rejected {d} attempts — use a constructive generator or `Solve.mint_examples`\n", .{ share, report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside, hot.rule_index, hot.count });
             } else {
-                doc.p("- exploration ran {d} inputs and rejected all of them (`decode` {d}, `property` {d}, `model_outside` {d})\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
+                doc.p("- exploration ran {d} inputs and rejected {s} of them (`decode` {d}, `property` {d}, `model_outside` {d})\n", .{ report.exploration.attempted, share, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
             }
         } else if (diag.exploration.decode_rejected > diag.exploration.property_rejected) {
-            doc.p("- exploration ran {d} inputs and rejected all of them mostly during decoding (`decode` {d}, `property` {d}); check `Binary` format/generator framing\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected });
+            doc.p("- exploration ran {d} inputs and rejected {s} of them mostly during decoding (`decode` {d}, `property` {d}); check `Binary` format/generator framing\n", .{ report.exploration.attempted, share, diag.exploration.decode_rejected, diag.exploration.property_rejected });
         } else {
-            doc.p("- exploration ran {d} inputs and rejected all of them (`decode` {d}, `property` {d}); check what the generator produces and what the test rejects\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected });
+            doc.p("- exploration ran {d} inputs and rejected {s} of them (`decode` {d}, `property` {d}); check what the generator produces and what the test rejects\n", .{ report.exploration.attempted, share, diag.exploration.decode_rejected, diag.exploration.property_rejected });
         }
     }
     if (commandIs(report.outcome, "inconclusive")) {

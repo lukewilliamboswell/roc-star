@@ -26,9 +26,11 @@ timed_out: bool = false,
 over_limit: bool = false,
 bench_progress: bool = false,
 
-extern "kernel32" fn GetProcessId(*anyopaque) callconv(.winapi) u32;
-extern fn star_rss(*anyopaque) u64;
-extern "c" fn _setmode(c_int, c_int) c_int;
+// Only Windows has these: see `win32` in native.zig.
+const win32 = if (native.windows) struct {
+    extern fn star_rss(*anyopaque) u64;
+    extern "c" fn _setmode(c_int, c_int) c_int;
+} else struct {};
 
 pub fn running(self: *const Job) bool {
     return self.child != null;
@@ -61,7 +63,7 @@ pub fn request(self: *Job, arena: Allocator, argv: []const []const u8, value: an
 
 pub fn receive(comptime T: type, arena: Allocator) !T {
     // The parent reads a binary result or an unmodified JSON document.
-    if (_setmode(1, 0x8000) < 0) return error.CannotSetBinaryMode;
+    if (win32._setmode(1, 0x8000) < 0) return error.CannotSetBinaryMode;
     var buffer: [8192]u8 = undefined;
     var reader = std.Io.File.stdin().readerStreaming(io(), &buffer);
     const bytes = try reader.interface.allocRemaining(arena, .limited(512 << 20));
@@ -103,7 +105,7 @@ fn start(self: *Job, arena: Allocator, argv: []const []const u8, env: []const []
         child.stdin = null;
     }
     self.child = child;
-    self.pid = GetProcessId(child.id.?);
+    self.pid = native.GetProcessId(child.id.?);
     self.group = group;
     self.started_ns = native.nowNs();
 }
@@ -137,7 +139,7 @@ pub fn poll(self: *Job, gpa: Allocator) void {
     self.read(gpa) catch return self.kill(gpa);
     const handle = child.id.?;
     const waited = native.WaitForSingleObject(handle, 0);
-    self.over_limit = self.memory_limit != 0 and star_rss(handle) > self.memory_limit;
+    self.over_limit = self.memory_limit != 0 and win32.star_rss(handle) > self.memory_limit;
     // A process that has ended is not late for being noticed late.
     self.timed_out = waited != 0 and native.nowNs() >= self.deadline_ns;
     if (self.timed_out or self.over_limit or self.cancelled) return self.kill(gpa);

@@ -260,7 +260,7 @@ async function check_facts(server, target, { first, all, badges, states }) {
     for (const fit of await sql(`SELECT * FROM bench_growth_fits WHERE target_id=${id} AND max_growth_declared IS NOT NULL`)) {
       if (fit.max_growth_over) never(/within (?:the |its )?declared[^.]{0,24}limit/i, `${fit.metric} grew as ${fit.class}, over the declared ${fit.max_growth_declared}`);
     }
-    if (target.name === "tidy two sizes" && !/(?:not|cannot|never) (?:be )?judged?/i.test(first)) fail(at, "verdict", "its declared growth limit was not judged, and the page does not say so");
+    if (target.name === "tidy two sizes" && !/(?:not|cannot|never) (?:be )?(?:judged?|checked)/i.test(first)) fail(at, "verdict", "its declared growth limit cannot be checked, and the page does not say so");
     for (const { label } of await sql(`SELECT label FROM bench_cases WHERE target_id=${id} AND probe_seq=0`)) has(label, "a measured case", all);
   } else if (target.kind === "profile") {
     for (const match of all.matchAll(/\b(\d+(?:\.\d+)?)%/g)) if (Number(match[1]) > 100) { fail(at, "fact", `a share of the whole is shown as ${match[0]}`); break; }
