@@ -14,6 +14,7 @@ const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
 const recorded_commands = @import("recorded_commands.zig");
 const verdicts = @import("verdict.zig");
+const reasons = @import("suite_reasons.zig");
 const trace = @import("suite_trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -459,9 +460,8 @@ fn recordedText(a: Allocator, database: db.Database, sql: [:0]const u8) !?[]cons
     return if (value == .text) try a.dupe(u8, value.text) else null;
 }
 
-/// Why this target failed or did not run, as one sentence, or null when it did
-/// neither. A model or a claim is explained by its own rows, and every other
-/// kind by what its worker said last.
+/// Why a recorded target failed, in the words of its recording; null when it
+/// passed. A recording of an earlier release gets the words of this one.
 fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
     if (try recorded_commands.hasColumn(database, "targets", "failure_reason")) {
         const known = try database.prepare("SELECT failure_reason FROM targets WHERE target_id=?1");
@@ -469,57 +469,7 @@ fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const 
         try known.bindInt(1, target_id);
         if (try known.step() == .row and known.column(0) == .text) return try a.dupe(u8, known.column(0).text);
     }
-    const query = try database.prepare("SELECT kind,status,summary_line FROM targets WHERE target_id=?1");
-    defer query.finalize();
-    try query.bindInt(1, target_id);
-    if (try query.step() != .row) return null;
-    const status = query.column(1).text;
-    const failed = std.mem.eql(u8, status, "error");
-    if (!failed and !std.mem.eql(u8, status, "finding") and !std.mem.eql(u8, status, "inconclusive")) return null;
-    var summary: []const u8 = if (query.column(2) == .text) try a.dupe(u8, query.column(2).text) else "";
-    // An earlier release kept the log's line, which starts with a code.
-    if (std.mem.startsWith(u8, summary, "[ro")) if (std.mem.indexOf(u8, summary, "] ")) |end| {
-        summary = summary[end + 2 ..];
-    };
-    // Rows an errored target left behind say nothing about why it stopped.
-    if (failed) {
-        const why = if (std.mem.startsWith(u8, summary, "roc-star: ")) summary["roc-star: ".len..] else if (summary.len > 0 and !std.mem.eql(u8, summary, status)) summary else "its worker did not say why";
-        return try std.fmt.allocPrint(a, "did not finish: {s}", .{why});
-    }
-    const kind = query.column(0).text;
-    var evidence: verdicts.Evidence = .{ .arena = a };
-    if (std.mem.eql(u8, kind, "model_explore")) {
-        const rules = try database.prepare("SELECT json_object('name',name,'verdict',CASE WHEN blamed<>0 AND verdict NOT IN ('stranded','unfulfilled','unreached') THEN 'violated' ELSE verdict END) FROM model_rules WHERE target_id=?1 ORDER BY rule_id");
-        defer rules.finalize();
-        try rules.bindInt(1, target_id);
-        while (try rules.step() == .row) evidence.observe(.model_rules, rules.column(0).text);
-        const query_steps = try database.prepare("SELECT max(step_idx) FROM model_trace_steps WHERE target_id=?1 AND trace_purpose='counterexample'");
-        defer query_steps.finalize();
-        try query_steps.bindInt(1, target_id);
-        if (evidence.why) |why| {
-            if (evidence.rank == 4 and try query_steps.step() == .row and query_steps.column(0) == .integer) {
-                const steps = query_steps.column(0).integer;
-                return try std.fmt.allocPrint(a, "{s} after {d} {s}", .{ why, steps, if (steps == 1) "step" else "steps" });
-            }
-        }
-    } else if (std.mem.eql(u8, kind, "solve")) {
-        const claims = try database.prepare("SELECT json_object('claim_index',claim_id,'name',name,'verdict',verdict,'error_message',error_message) FROM solve_claims WHERE target_id=?1 ORDER BY claim_id");
-        defer claims.finalize();
-        try claims.bindInt(1, target_id);
-        while (try claims.step() == .row) evidence.observe(.solve_claims, claims.column(0).text);
-    } else if (std.mem.endsWith(u8, kind, "_mutants")) {
-        const survivors = try database.prepare("SELECT count(*),min(name) FROM mutant_results WHERE target_id=?1 AND outcome='Survived'");
-        defer survivors.finalize();
-        try survivors.bindInt(1, target_id);
-        if (try survivors.step() == .row and survivors.column(0).integer > 0) {
-            const others = survivors.column(0).integer - 1;
-            const name = survivors.column(1).text;
-            if (others == 0) return try std.fmt.allocPrint(a, "no check noticed the mutant \"{s}\"", .{name});
-            return try std.fmt.allocPrint(a, "no check noticed the mutant \"{s}\" and {d} more", .{ name, others });
-        }
-    }
-    if (evidence.why) |why| return why;
-    return if (summary.len > 0 and !std.mem.eql(u8, summary, status)) summary else "the run ended without saying why";
+    return reasons.target(a, database, target_id);
 }
 
 /// Run one member and commit its grade. The `member` record opens when the
@@ -541,9 +491,7 @@ fn superviseMember(a: Allocator, exe: []const u8, scratch: []const u8, member: M
         "UPDATE targets SET status=?1,duration_ms=?2,summary_line=coalesce(?3,summary_line,?1),trust_level=coalesce(trust_level,?4) WHERE target_id=?5",
         .{ @tagName(result.status), elapsed(target_start), result.summary, if (result.status == .@"error") "degraded" else if (result.status == .passed_bounded) "caveat" else "full", member.id },
     );
-    if (try recorded_commands.hasColumn(database.*, "targets", "failure_reason")) if (try failureReason(a, database.*, member.id)) |reason| {
-        try database.run("UPDATE targets SET failure_reason=coalesce(failure_reason,?1) WHERE target_id=?2", .{ reason, member.id });
-    };
+    if (try reasons.target(a, database.*, member.id)) |why| try database.run("UPDATE targets SET failure_reason=?1 WHERE target_id=?2", .{ why, member.id });
     recording.end(.host, "member", span, .{ .status = @tagName(result.status), .reason = @tagName(result.reason), .@"error" = result.failure });
     try database.exec("COMMIT");
     return result.status;
@@ -1036,7 +984,7 @@ const MutantCapture = struct {
                 const name = jsonStr(parsed, "name") orelse return;
                 const blamed = (jsonInt(parsed, "blamed") orelse 0) != 0;
                 const verdict = jsonStr(parsed, "verdict") orelse "";
-                if (blamed or std.mem.eql(u8, verdict, "violated") or std.mem.eql(u8, verdict, "unfulfilled") or std.mem.eql(u8, verdict, "unreached") or std.mem.eql(u8, verdict, "failed")) {
+                if (blamed or std.mem.eql(u8, verdict, "violated") or std.mem.eql(u8, verdict, "unfulfilled") or std.mem.eql(u8, verdict, "unreached") or (std.mem.eql(u8, verdict, "unreached_bounded") and std.mem.eql(u8, self.model_verdict orelse "", "Unreached")) or std.mem.eql(u8, verdict, "failed")) {
                     try self.blamed_rules.append(self.a, name);
                     if (self.blamed_trace_id == null) self.blamed_trace_id = jsonInt(parsed, "shortest_trace_id");
                 }
@@ -1812,7 +1760,10 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     if (member.kind == .model_explore and !sink.saw_model_runs and crashed_or_aborted) {
         if (model_health_map) |m| {
             if (try synthesizeModelCrash(a, database, &sink.state, member.id, m.health)) |crash_summary| {
-                return .{ .status = .finding, .summary = crash_summary, .reason = .model_crash };
+                const crashed = "[roc crashed] ";
+                const said = stats.diagnostic orelse "";
+                const why = if (std.mem.startsWith(u8, said, crashed)) try std.fmt.allocPrint(a, "{s}: {s}", .{ crash_summary, said[crashed.len..] }) else crash_summary;
+                return .{ .status = .finding, .summary = why, .reason = .model_crash };
             }
         }
     }
@@ -3955,17 +3906,23 @@ test "a failed target says why, and one that did not run never blames its rows" 
         \\INSERT INTO targets(target_id,seq_order,name,kind,status,summary_line) VALUES
         \\ (1,1,'search','model_explore','finding','finding'),(2,2,'claims','solve','finding','finding'),(3,3,'parser','fuzz','finding','[roc crashed] row changed'),
         \\ (4,4,'broken','model_explore','error','roc-star: BadPathName'),(5,5,'fine','fuzz','verified','passed'),(6,6,'gone','bench_workload','error',NULL);
+        \\INSERT INTO model_runs(target_id,mode,verdict) VALUES (1,'bfs_search','Violated');
         \\INSERT INTO model_rules(target_id,name,rule_kind,verdict,blamed) VALUES
         \\ (1,'reaches two','sometimes','unreached',0),(1,'one lock','always','violated',1),(4,'one lock','always','violated',1);
         \\INSERT INTO solve_claims(target_id,name,query_kind,verdict,conflict_budget) VALUES (2,'fits','prove','Proved',1),(2,'halves','prove','Refuted',1);
     );
-    const expected = [_]?[]const u8{ "the rule \"one lock\" is broken", "the claim \"halves\" is false", "row changed", "did not finish: BadPathName", null, "did not finish: its worker did not say why" };
+    const expected = [_]?[]const u8{ "Rule `one lock` is broken", "Claim `halves` is false", "row changed", "Did not run to the end: bad path name", null, "Did not run to the end, and its worker did not say why" };
     for (expected, 1..) |want, id| {
         const got = try failureReason(a, database, @intCast(id));
         if (want) |text| try std.testing.expectEqualStrings(text, got.?) else try std.testing.expect(got == null);
     }
+    // The console and the agent report repeat the recorded sentence as it is.
+    try database.exec("UPDATE targets SET failure_reason='Recorded reason ' || target_id WHERE target_id IN (2,3,4)");
     const footer = try renderInteractiveFooter(a, database);
-    try std.testing.expect(std.mem.indexOf(u8, footer, "\n    the rule \"one lock\" is broken\n") != null);
+    for ([_][]const u8{ "2", "3", "4" }) |id| {
+        try std.testing.expect(std.mem.indexOf(u8, footer, try std.fmt.allocPrint(a, "\n    Recorded reason {s}\n", .{id})) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, footer, "\n    Rule `one lock` is broken\n") != null);
 }
 
 test "a worker's reason beats its progress lines" {

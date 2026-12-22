@@ -44,6 +44,14 @@ Stats := [].{
 	exp : F64 -> F64
 	exp = |l| F64.pow(F64.e, l)
 
+	median : List(F64) -> F64
+	median = |xs| {
+		sorted = xs.sort_with(|a, b| if a < b { Before } else if a > b { After } else { Same })
+		mid = sorted.len() // 2
+		upper = sorted.get(mid) ?? 0
+		if sorted.len() % 2 == 1 or mid == 0 { upper } else { ((sorted.get(mid - 1) ?? upper) + upper) / 2 }
+	}
+
 	min : List(F64) -> F64
 	min = |xs| xs.fold(F64.highest, |m, x| if (x < m) x else m)
 
@@ -136,3 +144,5 @@ expect {
 expect Stats.fit([{ x: 1, y: 1 }]) == Err(TooFew)
 
 expect Stats.sentence("ns", 1.04, 0.93, 300) == "ns grows like size^1.04: linear in input size (R² 0.93, a strong fit, 300 inputs)."
+
+expect [Stats.median([3, 1, 2]), Stats.median([4, 1, 2, 3]), Stats.median([])] == [2, 2.5, 0]

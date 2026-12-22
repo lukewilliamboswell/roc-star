@@ -1,5 +1,6 @@
 import Bench
 import BenchDraw
+import ChartFrame
 import Profile
 import Flame
 import Fmt
@@ -25,6 +26,7 @@ BenchView := [].{
 		r2 : F64,
 		class : Str,
 		per_case : List(F64),
+
 		## Its inclusive cost is mostly one listed callee's (`callee`).
 		caller : Bool,
 		callee : Str,
@@ -40,6 +42,7 @@ BenchView := [].{
 		largest : U64,
 		headline : Str,
 		verdict : Str,
+
 		## `bad`, `warn`, `ok` or `none`: how the verdict is toned.
 		severity : Str,
 		stability : Str,
@@ -48,16 +51,21 @@ BenchView := [].{
 		spark : Str,
 		rows : List(BenchView.Row),
 		metrics : List(Str),
+
 		## The workload as plain text (`workload_text`).
 		text : Str,
+
 		## The page's last re-run of this workload (0: none), and what it
 		## changed against the version before it.
 		run : U64,
 		change : List(Str),
+
 		## The cases that failed, as "label: why".
 		failed : List(Str),
+
 		## Why the function shares are uncertain ("" when they are not).
 		caveat : Str,
+
 		## The host's notes about this workload.
 		notes : List(Str),
 	}
@@ -378,6 +386,7 @@ BenchView := [].{
 			|f| {
 				frame = m.frames.get(f.frame) ?? { name: "?", mod_name: "", line: 0, kind: Unknown, inlined: False }
 				id = of_frame.get(f.frame) ?? 0
+
 				## What the table shows: the report's declaration when it has one.
 				shown = {
 					..frame,
@@ -390,6 +399,7 @@ BenchView := [].{
 		)
 		ids = listed.map(|x| x.id)
 		series = BenchView.series_of(w, One(Bench.largest(w)), "cpu")
+
 		## Pairs (caller, callee) of listed functions seen in one stack.
 		pairs = series.weights.fold(
 			Dict.empty(),
@@ -671,7 +681,7 @@ BenchView := [].{
 
 	## The cost chart of one metric, with the top functions' costs when the
 	## metric is one the CPU shares apply to.
-	Chart : { svg : Str, sentence : Str, legend : List({ name : Str, cls : Str }) }
+	Chart : { frame : ChartFrame.Frame, sentence : Str }
 
 	chart : BenchView.Card, Bench.Workload, Str -> BenchView.Chart
 	chart = |cd, w, metric| {
@@ -690,20 +700,20 @@ BenchView := [].{
 			Err(_) => NoFit
 		}
 		top = if (Bench.is_time_metric(metric)) cd.rows.keep_if(|r| !r.caller and r.share >= 0.05).take_first(3) else []
-		lines = top.map_with_index(
-			|r, i| {
+		lines = top.map(
+			|r| {
 				ys = List.map2(r.per_case, w.cases, |s, c| if (c.sized and !Bench.is_failed(c)) s * (Bench.stat(c, metric) ?? Bench.empty_stat).median else -1).keep_if(|y| y != -1)
-				{ name: r.name, ys, cls: "fn${i.to_str()}" }
+				{ name: r.name, ys }
 			},
 		)
-		svg = BenchDraw.cost({ uid: "workload-${cd.idx.to_str()}", points, exponent, lines, metric, width: 640, height: 320 })
+		frame = BenchDraw.cost({ points, exponent, lines, metric })
 		sentence = match growth {
 			Ok(g) if g.model and !BenchView.has_curve(g) => "${Bench.metric_label(metric)}: ${g.class} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) if g.model => "${Bench.metric_label(metric)} ≈ ${BenchView.formula(g, metric)} per run: ${g.class}${if (g.fixed_share >= 0.05) ", the fixed part ${Fmt.share(g.fixed_share)} of the largest case" else ""} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) => "${Bench.metric_label(metric)} grows as ${BenchView.power(g.exponent)}: ${g.class} (R² ${Fmt.fixed(g.r2, 2)})."
 			Err(_) => "Too few sizes with ${Bench.metric_label(metric)} to fit its growth."
 		}
-		{ svg, sentence, legend: lines.map(|l| { name: l.name, cls: l.cls }) }
+		{ frame, sentence }
 	}
 
 	## A line of the statistics table, as text.
@@ -720,8 +730,16 @@ BenchView := [].{
 			median: v(s.median),
 			mean: v(s.mean),
 			max: v(s.max),
-			stddev: if runs > 1 { "${v(s.stddev)}${pct(s.stddev)}" } else { "—" },
-			mad: if runs > 1 { v(s.mad) } else { "—" },
+			stddev: if runs > 1 {
+				"${v(s.stddev)}${pct(s.stddev)}"
+			} else {
+				"—"
+			},
+			mad: if runs > 1 {
+				v(s.mad)
+			} else {
+				"—"
+			},
 			outliers: s.outliers.to_str(),
 			hist: BenchDraw.histogram(s.values, s.median, s.mad, 144, 22),
 		}
@@ -741,8 +759,8 @@ BenchView := [].{
 	hot_rows : BenchView.Prepared, Profile.Series -> List(BenchView.HotRow)
 	hot_rows = |p, series|
 		Flame.hot(p.flame, series, False)
-		.take_first(15)
-		.map(|h| { name: BenchView.pretty(h.fn.name), location: BenchView.fn_location(p.model, h.fn), kind: Profile.kind_name(h.fn.kind), key: BenchView.fn_key(h.fn.name, h.fn.mod_name, h.fn.kind), self: Fmt.pct(h.self, series.total), total: Fmt.pct(h.total, series.total) })
+			.take_first(15)
+			.map(|h| { name: BenchView.pretty(h.fn.name), location: BenchView.fn_location(p.model, h.fn), kind: Profile.kind_name(h.fn.kind), key: BenchView.fn_key(h.fn.name, h.fn.mod_name, h.fn.kind), self: Fmt.pct(h.self, series.total), total: Fmt.pct(h.total, series.total) })
 
 	## The source of a focused function with each line's inclusive share of
 	## the series in the gutter, as HTML; "" when the report has no source
@@ -871,10 +889,10 @@ expect {
 	p = BenchView.prepare_live(base, [{ id: 4, model: Bench.decode(rerun.to_utf8()) ?? Bench.empty }])
 	c = p.cards.first() ?? BenchView.empty_card
 	c.run == 4
-	and c.change.first() == Ok("size 1000: instructions 1.00M → 10.0k (100x less); time 10.00 ms → 100.0 µs (100x less)")
-	and c.change.contains("new: size 2000")
-	and c.change.contains("not re-run: size 10, size 100")
-	and (p.cards.get(1) ?? BenchView.empty_card).run == 0
+		and c.change.first() == Ok("size 1000: instructions 1.00M → 10.0k (100x less); time 10.00 ms → 100.0 µs (100x less)")
+		and c.change.contains("new: size 2000")
+		and c.change.contains("not re-run: size 10, size 100")
+		and (p.cards.get(1) ?? BenchView.empty_card).run == 0
 }
 
 expect {
