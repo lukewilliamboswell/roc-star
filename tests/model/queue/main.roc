@@ -104,7 +104,7 @@ target = Star.suite([
 	Bench.from_model({
 		name: "validated fill then drain",
 		machine: QueueModel.machine,
-		cases: [16, 32, 64, 128],
+		cases: [16, 32, 64, 128, 256],
 		plan: QueueModel.fill_drain_trace,
 		require_goals: ["a pop turns the back list round"],
 		mode: Apply,

@@ -105,6 +105,10 @@ follow! = |options, under_test| {
 					Ok(_) if options.selected.is_empty() => archived_cases!(under_test, healthy)?
 					_ => {}
 				}
+				match under_test {
+					Served(server) if options.selected.is_empty() or options.selected.any(|name| "examples/midpoint.roc".contains(name)) => downloaded_platform!(root, options.archive, server, Path.join(temporary, "downloads"), Path.join(temporary, "home"))?
+					_ => {}
+				}
 			}
 			if options.operation != "commands" {
 				shell = shells!()?.first()?
@@ -335,6 +339,54 @@ guide! = |root, under_test, shell, suite| {
 		}
 		(roc_blocks, sh_blocks) => Err(GuideChanged(roc_blocks.concat(sh_blocks)))
 	}
+}
+
+## A profile shows the source of a platform that Roc downloaded, without being
+## told where it is. The commands get no variable that names a cache except the
+## one that every user of this system has, and that names an empty directory: the
+## only copy of the platform is then the one that Roc puts there.
+downloaded_platform! = |root, archive, server, suite, home| {
+	prepare!(root, archive, Served(server), suite)?
+	directory = Path.join(suite, "examples")
+	(variable, folder) = if (Project.host_target!()? == X64Mingw) ("LOCALAPPDATA", "roc/packages/") else ("HOME", ".cache/roc/packages/")
+	Path.create_all!(home)?
+	names = ["PATH", "PATHEXT", "SystemRoot", "SystemDrive", "ComSpec", "APPDATA", "TEMP", "TMP", "TMPDIR"]
+	compiler = Script.sealed_command!("roc", names)?
+	program = Path.to_os_str(Path.join(directory, "midpoint.exe"))
+	midpoint = Script.sealed_command!(program, names)?
+	cache = OsStr.from_str(variable)
+	child = compiler.base.env(cache, Path.to_os_str(home)).args(["build", "--fuzz", "--debug", "midpoint.roc", "--output=midpoint.exe"]).cwd(directory).stdout(Capture).stderr(Capture).spawn!().map_err(|err| CommandSpawnFailed(err))?
+	compiled = wait!(Served(server), child)?
+	if compiled.status != Exited(0) {
+		return Err(MidpointDoesNotBuild(portable(compiled.stdout_bytes.concat(compiled.stderr_bytes))))
+	}
+	recorded = midpoint.base.env(cache, Path.to_os_str(home)).cwd(directory).args(["suite", "--time=10", "--db=downloaded.sqlite"]).run!().map_err(|err| CommandRunFailed(err))?
+	if recorded.status != Exited(0) {
+		return Err(MidpointDidNotPass(portable(recorded.stdout_bytes.concat(recorded.stderr_bytes))))
+	}
+	report = SuiteServer.start!(program, ["serve", "downloaded.sqlite", "--no-open"], directory)?
+	reply = profile_of!(report)
+	report.stop!()?
+	profile = reply?
+	sources = profile.sources.map(|source| { ..source, path: Str.replace_each(source.path, "\\", "/") }).keep_if(|source| Script.ends_with(source.path, "/main.roc"))
+	# Every version of roc-star has a main.roc. This one's is in a folder that
+	# is named as the bundle is.
+	bundle = Str.split_on(server.url(), "/").last()?
+	wanted = "home/${folder}${Str.split_on(bundle, ".").first()?}/main.roc"
+	match sources {
+		[source] if source.mtime_mismatch == 0 and Script.ends_with(source.path, wanted) => Script.pass!("The profile shows the platform's main.roc from Roc's own cache.")
+		_ => Err(PlatformSourceNotShown({ wanted, sources }))
+	}
+}
+
+## What the report's page of the recording's profile is given.
+profile_of! = |report| {
+	overview : { profile_summary : List({ target_id : U64 }) }
+	overview = Json.parse(report.get!("/api/suite")?.body)?
+	target = overview.profile_summary.first()?
+	profile : { sources : List({ mtime_mismatch : U64, path : Str }) }
+	profile = Json.parse(report.get!("/api/profile/${target.target_id.to_str()}")?.body)?
+	Ok(profile)
 }
 
 ## Run every case of the archive's own specification, with exact output.

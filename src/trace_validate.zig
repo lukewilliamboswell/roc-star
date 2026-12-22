@@ -2267,12 +2267,7 @@ fn sqlError(database: report_db.Database) ?[]const u8 {
     return if (std.mem.eql(u8, text, "not an error")) null else text;
 }
 
-fn monotonicMs() u64 {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var now: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &now) != 0) return 0;
-    return @as(u64, @intCast(now.sec)) * 1000 + @as(u64, @intCast(now.nsec)) / 1_000_000;
-}
+const monotonicMs = native.nowMs;
 
 fn replayCommand(allocator: Allocator, target_name: []const u8, path: []const u8, for_agent: bool) []const u8 {
     const parts: []const []const u8 = if (for_agent) &.{ "replay", path, agent.flag } else &.{ "replay", path };

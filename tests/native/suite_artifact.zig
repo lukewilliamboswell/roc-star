@@ -125,6 +125,7 @@ fn checkReasons(db: Database) !void {
         .{ "marks out of order", "fuzz", "Trace rule: `open` must come before `close`" },
         .{ "property crashes", "profile", "Not profiled: an input crashed with \"expected an odd length, got 2\"" },
         .{ "growth over its limit", "bench_workload", "% grows % with size%, over the declared Linear limit%" },
+        .{ "too few sizes to judge", "bench_workload", "max_growth Linear cannot be checked. It has 2 sizes (500, 1000), and measuring how a cost grows takes at least 4, the largest at least 4 times the smallest. Try [62, 125, 250, 500, 1000]." },
         .{ "largest size crashes", "bench_workload", "Case `size 1000` failed: too large" },
     }) |case| {
         const stmt = try prepare(db, "SELECT failure_reason,failure_reason LIKE ?3 FROM targets WHERE name=?1 AND kind=?2");
@@ -147,8 +148,10 @@ fn checkReasons(db: Database) !void {
 /// A part of the evidence that is missing is said, never counted as success.
 fn checkCaveats(db: Database) !void {
     try expectText(db, "SELECT max_growth_judged || ' ' || max_growth_over || ' ' || max_growth_declared FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND max_growth_declared IS NOT NULL", "0 0 Linear");
-    try expectInt(db, "SELECT count(*) FROM notes JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND code='max_growth_not_judged' AND severity='caveat' AND trust_level='caveat'", 1);
-    try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND growth_ruled_out IS NULL AND unsettled_reason LIKE '%; no growth is ruled out'", 1);
+    try expectInt(db, "SELECT count(*) FROM notes JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND code='max_growth_cannot_be_checked' AND severity='caveat' AND trust_level='caveat' AND status='inconclusive'", 1);
+    try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='too few sizes to judge' AND growth_ruled_out IS NULL AND unsettled_reason LIKE '%it has 2 sizes%'", 1);
+    // The benchmark is at fault, not the code.
+    try expectText(db, "SELECT failure_mode || ' ' || repair_class FROM v_repair_queue JOIN targets USING(target_id) WHERE name='too few sizes to judge'", "max_growth_cannot_be_checked spec_or_invariant_defect");
     try expectInt(db, "SELECT count(*) FROM bench_growth_fits WHERE growth_ruled_out IS NOT NULL AND (max_growth_declared IS NULL OR max_growth_judged=1)", 0);
     // One fit carries the verdict, whatever else was fitted.
     try expectInt(db, "SELECT count(*) FROM bench_growth_fits JOIN targets USING(target_id) WHERE name='growth over its limit' AND max_growth_over=1", 1);

@@ -111,40 +111,8 @@ pub fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.c._exit(2);
 }
 
-extern "c" fn clock_getres(clock: std.c.clockid_t, resolution: *std.c.timespec) c_int;
-
-pub fn clockTickNs() ?f64 {
-    if (native.windows) return 1e9 / @as(f64, @floatFromInt(native.frequency()));
-    if (builtin.os.tag == .macos) {
-        if (timebase.denom == 0 and mach_timebase_info(&timebase) != 0) return null;
-        return @as(f64, @floatFromInt(timebase.numer)) / @as(f64, @floatFromInt(timebase.denom));
-    }
-    var ts: std.c.timespec = undefined;
-    if (clock_getres(.MONOTONIC, &ts) != 0) return null;
-    return @floatFromInt(ts.sec * std.time.ns_per_s + ts.nsec);
-}
-
-const MachTimebase = extern struct { numer: u32, denom: u32 };
-extern "c" fn mach_timebase_info(info: *MachTimebase) c_int;
-extern "c" fn mach_absolute_time() u64;
-var timebase: MachTimebase = .{ .numer = 0, .denom = 0 };
-
-/// Monotonic nanoseconds. On macOS, `mach_absolute_time` (the 24 MHz tick,
-/// 41.7 ns) with the timebase read once: `clock_gettime(CLOCK_MONOTONIC)`
-/// has only microseconds, and `clock_gettime_nsec_np` asks for the timebase
-/// on every call.
-pub fn nowNs() u64 {
-    if (native.windows) return native.nowNs();
-    if (builtin.os.tag == .macos) {
-        if (timebase.denom == 0) _ = mach_timebase_info(&timebase);
-        const t = mach_absolute_time();
-        if (timebase.numer == timebase.denom) return t;
-        return @intCast(@as(u128, t) * timebase.numer / timebase.denom);
-    }
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
+pub const clockTickNs = native.clockTickNs;
+pub const nowNs = native.nowNs;
 
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);

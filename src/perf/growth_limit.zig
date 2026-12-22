@@ -133,8 +133,10 @@ pub const Verdict = enum {
 /// two were over, and 98% to 100% of the sweeps of each quadratic program.
 const time_power = 0.5;
 
-/// The fit has three parameters (a fixed cost, a factor and an exponent), so
-/// fewer sizes leave little to contradict it.
+/// A time needs one size more than a fit does. The fit has three parameters (a
+/// fixed cost, a factor and an exponent), so four sizes leave little to
+/// contradict it. Of the recorded sweeps of linear code, reduced to four sizes,
+/// a few come out over a linear limit; with five sizes none does.
 pub const time_sizes = 5;
 
 /// The exponent a time must be above to fail limit `c`.
@@ -387,8 +389,8 @@ test "a limit on time never fails linear code and always fails quadratic code" {
     const random = prng.random();
     const Cost = enum { linear, cache_edge, n_1_5, quadratic };
     const sweeps = 200;
-    // Three sizes, then five and seven, from 1000.
-    for ([_]usize{ 3, 5, 7 }) |count| for (std.enums.values(Cost)) |cost| {
+    // Sizes from 1000.
+    for ([_]usize{ 4, 5, 7 }) |count| for (std.enums.values(Cost)) |cost| {
         var over_linear: usize = 0;
         var over_n_log_n: usize = 0;
         var within_linear: usize = 0;
@@ -438,7 +440,7 @@ test "growth that a time rules out is not the growth it has" {
     const sweeps = 200;
     var wrong: usize = 0;
     var bounded: usize = 0;
-    for ([_]usize{ 3, 4, 5, 7 }) |count| for ([_]f64{ 0.03, 0.07, 0.15 }) |spread| {
+    for ([_]usize{ 4, 5, 7 }) |count| for ([_]f64{ 0.03, 0.07, 0.15 }) |spread| {
         // Linear code with a quadratic part that is this many times the linear
         // one at the largest size, and at last a cost that is only quadratic.
         for ([_]f64{ 0, 0.3, 1, 3, 10, std.math.inf(f64) }) |part| for (0..sweeps) |_| {
@@ -459,7 +461,7 @@ test "growth that a time rules out is not the growth it has" {
             wrong += @intFromBool(power <= growth);
         };
     };
-    try std.testing.expect(bounded > 12_000);
+    try std.testing.expect(bounded > 9_000);
     // One in a thousand is clearly rare. Without the slope at the largest
     // sizes it is one in twelve.
     try std.testing.expect(wrong * 1000 <= bounded);
