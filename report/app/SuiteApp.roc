@@ -17,7 +17,8 @@ import SqlView
 import ProbeView
 
 SuiteApp := [].{
-	Entry : { path : Str, token : Str, revision : U64, content : Api.Load }
+	## `problem` says why `content` is older than the last request.
+	Entry : { path : Str, token : Str, revision : U64, content : Api.Load, problem : Str }
 
 	Cells(st) : {
 		location : Engine.Cell(st, Route.Location),
@@ -36,6 +37,18 @@ SuiteApp := [].{
 
 	lookup : List(SuiteApp.Entry), Route.Location -> Try(SuiteApp.Entry, [Missing])
 	lookup = |cache, location| cache.find_first(|entry| entry.path == Route.api(location) and entry.token == location.token).map_err(|_| Missing)
+
+	## Keep the last good answer when a refresh fails and asking again can help.
+	store : List(SuiteApp.Entry), SuiteApp.Entry -> List(SuiteApp.Entry)
+	store = |cache, fresh| {
+		same = |e| e.path == fresh.path and e.token == fresh.token
+		held = cache.find_first(same).map_ok(|e| e.content) ?? Waiting
+		entry = match (fresh.content, held) {
+			(Failed(why), Loaded(_)) => if Api.can_retry(why) { { ..fresh, content: held, problem: why } } else { fresh }
+			_ => fresh
+		}
+		cache.drop_if(same).append(entry)
+	}
 
 	clear : SuiteApp.Cells(st), Route.Location -> List(Engine.Write(st))
 	clear = |cells, location| [
@@ -84,6 +97,7 @@ SuiteApp := [].{
 		page = location.map(|loc| loc.page)
 		path = location.map(Route.api)
 		answer = location.map2(cells.cache.signal(), |loc, stored| (SuiteApp.lookup(stored, loc).map_ok(|entry| entry.content)) ?? Waiting)
+		stale = location.map2(cells.cache.signal(), |loc, stored| (SuiteApp.lookup(stored, loc).map_ok(|entry| entry.problem)) ?? "")
 		request = { loc: location, cache: cells.cache.signal(), refresh: cells.refresh.signal() }.Engine.Signal.map(|r| {
 			loaded = SuiteApp.lookup(r.cache, r.loc).map_ok(|entry| entry.revision == r.refresh) ?? False
 			{ path: Route.api(r.loc), token: r.loc.token, revision: r.refresh, needed: !loaded and r.loc.page != Unknown }
@@ -100,8 +114,8 @@ SuiteApp := [].{
 			})),
 			Engine.watch(Engine.const({}), |_| [Engine.interval(2000)], Engine.react_by(answer, |content, _, _| if SuiteApp.running(content) { [cells.refresh.update(|n| n + 1)] } else { [] })),
 			Engine.keep_current(request, |r| if r.needed { [Api.get(r.token, r.path)] } else { [] }, Engine.react(|r, result| {
-				entry = { path: r.path, token: r.token, revision: r.revision, content: Api.loaded(result) }
-				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
+				entry = { path: r.path, token: r.token, revision: r.revision, content: Api.loaded(result), problem: "" }
+				[cells.cache.update(|xs| SuiteApp.store(xs, entry))]
 			})),
 			# A choice replaces the address of its own page. Moving to another page
 			# is left to the link, so that the browser keeps a history entry.
@@ -112,6 +126,10 @@ SuiteApp := [].{
 			Engine.watch_changes(page.map(Route.path), |_| [Engine.command(Focus("suite-main"))], Engine.ignore({})),
 			SuiteApp.navigation(location, answer.map(Api.contents), cells),
 			Engine.element("main", [Engine.class("suite-main"), Engine.ref("suite-main"), Engine.test_id("suite-main"), Engine.attr("tabindex", "-1")], [
+			Engine.when(stale.map(|why| !why.is_empty()), || Html.div_attrs([Engine.class("banner warn"), Engine.attr("role", "status"), Engine.test_id("suite-stale")], [
+				Html.p_s(stale.map(|why| "This page could not be refreshed, so it shows the last answer. ${Outcome.stop(why)}"), []),
+				Html.button("Try again", [Engine.test_id("suite-stale-retry")], Engine.handle(|_| [cells.refresh.update(|n| n + 1)])),
+			]), || Engine.text("")),
 			Engine.when(page.map(|p| p == Suite or p == Modules), || SuiteApp.welcome(cells.welcome_dismissed), || Engine.text("")),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "mutants", "unknown"], |kind| {
 				if kind == "unknown" {
