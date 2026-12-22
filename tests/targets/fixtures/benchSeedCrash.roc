@@ -7,7 +7,7 @@ import star.Bench
 
 target = Bench.workload({
 	name: "one seed crashes",
-	cases: Bench.seeded([1000, 2000, 4000], 3),
+	cases: Bench.seeded([500, 1000, 2000, 4000, 8000], 3),
 	setup: |c| List.repeat(c.seed, c.size),
 	run: |xs| work(xs),
 	max_growth: Linear,

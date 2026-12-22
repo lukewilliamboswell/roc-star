@@ -304,7 +304,7 @@ fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const over = try d.prepare("SELECT metric,class,max_growth_declared,axis_name FROM bench_growth_fits WHERE target_id=?1 AND max_growth_over=1 ORDER BY fit_id LIMIT 1");
     defer over.finalize();
     try over.bindInt(1, id);
-    if (try over.step() != .row) return null;
+    if (try over.step() != .row) return try lookup(a, d, "SELECT message FROM notes WHERE target_id=?1 AND code='max_growth_cannot_be_checked' LIMIT 1", id);
     return try growth(a, try copy(a, over, 0), try copy(a, over, 1), try copy(a, over, 3), try copy(a, over, 2));
 }
 
