@@ -381,7 +381,7 @@ DrawFlame := [].{
 									if diff {
 										Engine.text("")
 									} else {
-										Html.p_s({ trees, zoom, series: series.lift() }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")])
+										Html.p_s({ trees, zoom, series: series.lift(), opts }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series, d.opts.inverted)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")])
 									},
 									Engine.when(
 										opts.map(|o| o.fold),
@@ -496,13 +496,13 @@ DrawFlame := [].{
 
 	## The whole name of the selected call, who called it, and what its share
 	## is a share of. Boxes on a phone are too narrow for a name.
-	readout : Flame.Tree, U64, Str -> Str
-	readout = |tree_, node, series| {
+	readout : Flame.Tree, U64, Str, Bool -> Str
+	readout = |tree_, node, series, inverted| {
 		all = DrawFlame.amount(tree_.grand_total, series)
 		if tree_.grand_total == 0 {
 			""
 		} else if node == 0 or node >= tree_.node_fn.len() {
-			"Whole width: ${all}."
+			"Whole width: ${all}. ${if (inverted) "Callees are above callers." else "Callers are above callees."}"
 		} else {
 			f = Flame.fn_of(tree_, node)
 			up = tree_.parent.get(node) ?? 0
@@ -833,8 +833,8 @@ expect {
 	rows = DrawFlame.ranked(tree_)
 	node = U64.from_str((rows.get(1).map_ok(|r| r.id) ?? "").split_on("@").first() ?? "") ?? 0
 	rows.map(|r| (r.label, r.share)) == [("main in Main", 1), ("walk in Main", 0.75), ("lambda at Main:9 in Main", 0.25)]
-		and DrawFlame.readout(tree_, node, "cpu") == "walk in Main, under main: 30 samples, ${Fmt.share(0.75)} of 40 samples."
-		and DrawFlame.readout(tree_, 0, "allocs") == "Whole width: 40 allocation calls."
+		and DrawFlame.readout(tree_, node, "cpu", False) == "walk in Main, under main: 30 samples, ${Fmt.share(0.75)} of 40 samples."
+		and DrawFlame.readout(tree_, 0, "allocs", True) == "Whole width: 40 allocation calls. Callees are above callers."
 }
 
 ## Two functions with one name stay apart, and a box of the flame graph picks

@@ -274,7 +274,10 @@
       .check-figure .check-evidence > .suite-chart > .chart-scroll > .chart-stage { margin: auto; }
       .proof-bits { container-type: inline-size; }
       .proof-bits p { margin: 0 0 6px; }
-      .proof-bits > div:first-of-type { display: grid; grid-template-columns: repeat(auto-fit, minmax(38px, 1fr)); gap: 3px; margin-bottom: 10px; }
+      .proof-bits > div:first-of-type { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 3px; margin-bottom: 10px; }
+      /* Up to eight bits share one line, and more stand in lines of eight or sixteen. */
+      .proof-bits > div:first-of-type:not(:has(> :nth-child(9))) { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+      @container (min-width: 640px) { .proof-bits > div:first-of-type:has(> :nth-child(9)) { grid-template-columns: repeat(16, minmax(0, 1fr)); } }
       .proof-bits > div:first-of-type > div { display: grid; justify-items: center; padding: 6px 2px 5px; border-bottom: 2px solid var(--line); background: var(--panel); color: var(--muted); font-family: var(--mono); }
       .proof-bits > div:first-of-type > .on { color: var(--accent); border-color: var(--accent); }
       .proof-bits small { font-size: var(--small); color: var(--muted); }
@@ -753,16 +756,18 @@
         .suite-views { order: 1; flex: 1 1 100%; margin-left: -8px; }
         .in-page .suite-views { display: none; }
         .suite-views > * { white-space: nowrap; }
+        .suite-report .suite-outcomes { gap: 4px 8px; }
+        .suite-report .suite-outcomes button { padding: 4px 2px; }
         .suite-nav-menu { position: static; }
         .suite-nav-popover { top: calc(100% + 4px); left: 12px; right: 12px; width: auto; max-width: none; }
       }
-      /* The views and the outcomes stay on one line each. */
+      /* The views and the outcomes stay on one line each, where they can. */
       @media (max-width: 360px) {
         .suite-report .suite-views, .suite-report .suite-views > *, .suite-report .suite-views button { font-size: var(--small); }
         .suite-report .suite-views :is(a, button) { padding-left: 4px; padding-right: 4px; }
         .suite-report .suite-run-heading h1 { font-size: var(--large); }
-        .suite-report .suite-outcomes { gap: 4px; }
-        .suite-report .suite-outcomes button { padding: 4px 2px; font-size: var(--small); }
+        .suite-report .suite-outcomes { gap: 0; }
+        .suite-report .suite-outcomes button { gap: 4px; padding: 4px 1px; font-size: var(--small); }
         .suite-order > span { display: none; }
       }
     </style>

@@ -5,6 +5,7 @@ import ChartFrame
 import Decode
 import DrawFlame
 import Fmt
+import FuzzView
 import Outcome
 import CheckPage
 import ProbeView
@@ -155,13 +156,13 @@ ProfileView := [].{
 		Outcome.measured_nothing(d, row) and Decode.text(row, "failure_reason").starts_with("Not profiled: an input crashed")
 	}
 
-	## A profile that an input stopped cannot be measured until that is mended.
+	## A profile that an input stopped cannot be measured until that is decided.
 	## An older recording does not say in a fixed form what stopped it.
 	advice : Decode.Slice -> Str
 	advice = |d| {
 		row = Decode.first(d, "target")
 		start = if ProfileView.stopped_at_once(d) {
-			"Mend the crash first, because a profile must run each input to its end."
+			FuzzView.on_crash("this input")
 		} else if Outcome.measured_nothing(d, row) and Outcome.target(d, row).is == Stopped {
 			"Look at what stopped this target before you measure again."
 		} else {
@@ -179,7 +180,7 @@ ProfileView := [].{
 	expect {
 		target = |id, kind, status| [("target_id", id), ("name", "a"), ("kind", kind), ("status", status), ("failure_reason", "Not profiled: an input crashed with \"x\"")]
 		page = |peers| ProfileView.advice([("run_meta", [[("status", "ok")]]), ("target", [target("20", "profile", "error")]), ("inputs", []), ("peers", peers)])
-		page([target("11", "fuzz", "finding")]).ends_with("Target 11, failed too.") and page([target("11", "fuzz", "verified")]).ends_with("to its end.")
+		page([target("11", "fuzz", "finding")]).ends_with("Target 11, failed too.") and page([target("11", "fuzz", "verified")]).ends_with("as expected.")
 	}
 
 	expect {
@@ -618,7 +619,6 @@ ProfileView := [].{
 									Html.div(
 										"",
 										[
-											Html.p_s(document.lift().map2(displayed, ProfileView.sampled), [Engine.class("chart-readout"), Engine.test_id("profile-samples")]),
 											Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")]),
 										],
 									),
@@ -649,13 +649,6 @@ ProfileView := [].{
 				),
 			],
 		)
-	}
-
-	## How much was recorded, before how it is shared out.
-	sampled : Decode.Slice, Str -> Str
-	sampled = |data, series| {
-		total = Decode.rows(data, "weights").keep_if(|r| Decode.text(r, "series") == series).fold(0.U64, |n, r| n + Decode.uint(r, "weight"))
-		"${DrawFlame.amount(total, series)} · callers above callees"
 	}
 
 	series_keys : Decode.Slice -> List(Str)
