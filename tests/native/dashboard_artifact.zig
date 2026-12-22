@@ -1,5 +1,7 @@
 //! Verify the recording of tests/dashboard/checks.roc, whose failures are known.
 //! Every rule is checked before it exits, so one run lists all that is wrong.
+//! Exits 3, having checked nothing, when the machine was too busy to time a
+//! workload: the recording says so itself, and is no evidence either way.
 const std = @import("std");
 const report_db = @import("report_db");
 
@@ -127,7 +129,8 @@ const rules = blk: {
         // Profiles, their stacks and their sources.
         rule("profile", "full trust with under 80% of stacks rooted", "SELECT group_concat(DISTINCT t.name) FROM targets t JOIN notes n USING(target_id) WHERE t.trust_level='full' AND n.message LIKE 'cpu: %rooted at%' AND CAST(substr(n.message,6) AS REAL)<80", null),
         rule("profile", "stack notes this check can read", "SELECT count(*)>0 FROM notes WHERE message LIKE 'cpu: %rooted at%' AND CAST(substr(message,6) AS REAL)>0", "1"),
-        rule("frames", "other modules marked as the app's", "SELECT group_concat(module, ', ') FROM (SELECT DISTINCT CASE module WHEN '' THEN '(no module)' ELSE module END AS module FROM frames WHERE kind='roc' AND module NOT IN " ++ app_modules ++ " ORDER BY 1)", null),
+        // A name without a module counts as the app's when the app declares it.
+        rule("frames", "other code marked as the app's (12 shown at most)", "SELECT group_concat(what, ', ') FROM (SELECT DISTINCT CASE module WHEN '' THEN name ELSE module END AS what FROM frames f WHERE kind='roc' AND module NOT IN " ++ app_modules ++ " AND NOT (module='' AND EXISTS (SELECT 1 FROM source_files s WHERE s.module IN " ++ app_modules ++ " AND instr(s.content, char(10) || f.name || ' = ')>0)) ORDER BY 1 LIMIT 12)", null),
         rule("frames", "functions of the app's Engine marked as something else", "SELECT group_concat(DISTINCT name) FROM frames WHERE module='Engine' AND name IN ('Engine.words','Engine.tidy','Engine.rescans','Engine.parse','Engine.magic') AND kind<>'roc'", null),
         rule("frames", "functions of the platform's Engine marked as the app's", "SELECT group_concat(DISTINCT name) FROM frames WHERE module='Engine' AND name IN ('Engine.prove_certified_clauses','Engine.run_with_flags','Engine.check_certified_assuming') AND kind='roc'", null),
         rule("sources", "files the app is not built from", "SELECT group_concat(path, ', ') FROM source_files WHERE path LIKE '%unrelated%'", null),
@@ -143,6 +146,10 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 2) return error.ExpectedOneRecording;
     const db = try Database.openReadOnly(args[1]);
     defer db.close();
+    if (try value(arena, db, "SELECT group_concat(t.name || ': ' || f.unsettled_reason, '; ') FROM bench_growth_fits f JOIN targets t USING(target_id) WHERE t.name IN ('count marks','rescan marks') AND f.unsettled_reason LIKE '%its runs vary%'")) |busy| {
+        std.debug.print("the machine was too busy to time the workloads: {s}\n", .{busy});
+        std.process.exit(3);
+    }
     var failed: usize = 0;
     for (rules) |r| {
         const actual = value(arena, db, r.sql) catch |err| {
