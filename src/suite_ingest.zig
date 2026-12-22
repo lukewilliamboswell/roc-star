@@ -533,6 +533,11 @@ fn saveAssets(a: Allocator, d: db.Database, report: Json) !Assets {
     for (rows(get(report, "frames")), frames) |frame, *id| id.* = try saveFrame(d, frame);
     const stacks = try a.alloc(i64, rows(get(report, "stacks")).len);
     for (rows(get(report, "stacks")), stacks) |stack, *id| {
+        // Left out with its profile. No row has the id 0, so a use of it fails.
+        if (rows(stack).len == 0) {
+            id.* = 0;
+            continue;
+        }
         const members = try a.alloc(i64, rows(stack).len);
         for (rows(stack), members) |f, *member| {
             member.* = atIndex(frames, f) orelse return error.BadStackFrameId;
