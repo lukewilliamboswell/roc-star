@@ -17,8 +17,7 @@ fixtures = "tests/targets/fixtures"
 ## the rows of ten recordings, and what the reports and the console offer after
 ## each kind of result. First compare the list of the places that offer one with
 ## the source, since that needs no Roc build.
-## Takes about five minutes on Windows, where two shells run at once. About
-## half of that builds the programs.
+## Takes a little over two minutes on Windows, where two shells run at once.
 main! = |_args| {
 	zig = Script.command("zig")
 	roc = Script.roc!()?
@@ -32,11 +31,12 @@ main! = |_args| {
 			zig.run!(["build-exe", "-target", OsStr.from_str(target), "--dep", "commands", "-Mroot=tests/native/shell_commands.zig", "-Mcommands=src/commands.zig", "-lc", OsStr.from_str("-femit-bin=${Path.display(echo)}")])?
 			Script.command(Path.to_os_str(echo)).run!([])?
 			(bugs, no_bugs) = with_and_without_bugs!(roc, temporary, "offeredCommands", "--fuzz")?
+			(models, no_model_bugs) = with_and_without_bugs!(roc, temporary, "offeredModels", "--opt=dev")?
 			# A --fuzz build does not judge a limit on time.
 			(benchmarks, no_benchmark_bugs) = with_and_without_bugs!(roc, temporary, "onlyBenchmarks", "--debug")?
 			offers = Path.join(temporary, "offers.exe")
 			roc.run!(["build", "--fuzz", "--debug", OsStr.from_str("${fixtures}/everyOffer.roc"), OsStr.from_str("--output=${Path.display(offers)}")])?
-			programs = [bugs, no_bugs, benchmarks, no_benchmark_bugs, offers]
+			programs = [bugs, no_bugs, models, no_model_bugs, benchmarks, no_benchmark_bugs, offers]
 			Script.command(Path.to_os_str(runner)).run!(["shells"].concat(programs.map(Path.to_os_str)).append(roc.program))
 		},
 	)?
