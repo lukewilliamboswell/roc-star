@@ -66,7 +66,7 @@ const rules = blk: {
         status("fuzz", "the wrong crash", "finding"),
         status("fuzz", "tidy within one allocation", "finding"),
         status("fuzz", "a worker records its steps", "verified"),
-        status("fuzz", "the recorded lock", "inconclusive"),
+        status("fuzz", "the recorded lock", "nothing_to_check"),
         status("fuzz_mutants", "tidy catches a parser crash", "verified"),
         status("profile", "tidy is stable", "verified"),
         status("profile", "the parser's crash", "error"),
@@ -121,6 +121,7 @@ const rules = blk: {
         rule("fuzz \"tidy within one allocation\"", "budget_limit", of("fuzz_findings", "budget_limit=1", "tidy within one allocation", ""), "1"),
         rule("fuzz \"tidy within one allocation\"", "budget_value is over the limit", of("fuzz_findings", "budget_value>1", "tidy within one allocation", ""), "1"),
 
+        rule("source_files", "sources without their text and without a reason", "SELECT group_concat(path, ', ') FROM source_files WHERE coalesce(content,'')='' AND coalesce(mismatch_reason,'')=''", null),
         // Workloads.
         rule("bench_cases", "measured cases without the CPU time that their growth is fitted to", "SELECT group_concat(label, ', ') FROM bench_cases WHERE failed_reason IS NULL AND runs>0 AND (cpu_ns IS NULL OR cpu_ns_error IS NULL OR cpu_rounds IS NULL)", null),
         rule("bench_workload \"tidy two sizes\"", "a row says its limit was not judged", "SELECT count(*)>0 FROM bench_growth_fits JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND max_growth_declared='Linear' AND max_growth_judged=0", "1"),
@@ -222,8 +223,10 @@ fn value(arena: std.mem.Allocator, db: Database, sql: [:0]const u8) !?[]const u8
 }
 
 /// A line that ran is code: never blank, a comment, or past the end of the file.
+/// A source that is not the one that was built is withheld with a reason, so it
+/// has no lines to compare.
 fn checkCoveredLines(arena: std.mem.Allocator, db: Database) !usize {
-    const files = try db.prepare("SELECT source_id, path, content FROM source_files WHERE content IS NOT NULL ORDER BY path");
+    const files = try db.prepare("SELECT source_id, path, content FROM source_files WHERE content<>'' AND mtime_mismatch=0 ORDER BY path");
     defer files.finalize();
     var failed: usize = 0;
     var checked: usize = 0;

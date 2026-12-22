@@ -15,6 +15,8 @@ DashboardOffers := [].{
 			"passed" | "verified" | "improved" | "passed_bounded" => Ok(0)
 			"finding" | "inconclusive" => Ok(1)
 			"error" => Ok(2)
+			# Nothing failed, and the status is no pass either: the report says which.
+			"nothing_to_check" => Ok(0)
 			other => Err(UnknownOutcome(other))
 		}
 		"show" | "minimize" | "retain" => Ok(0)
@@ -121,6 +123,9 @@ expect DashboardOffers.expected_exit(offer("sh", "show", "finding")) == Ok(0)
 
 ## expected_exit wants a check that could not run to end with 2.
 expect DashboardOffers.expected_exit(offer("sh", "rerun", "error")) == Ok(2)
+
+## expected_exit wants a check with nothing to check not to fail.
+expect DashboardOffers.expected_exit(offer("sh", "rerun", "nothing_to_check")) == Ok(0)
 
 ## expected_exit refuses to guess.
 expect DashboardOffers.expected_exit(offer("sh", "replay", "unknown")) == Err(UnknownOutcome("unknown"))
