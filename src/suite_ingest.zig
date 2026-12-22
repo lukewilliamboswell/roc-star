@@ -1129,7 +1129,7 @@ test "a declared limit is judged on the headline fit alone, and an unjudged one 
     try testQuery(database, "SELECT group_concat(failure_mode,' ') FROM v_repair_queue WHERE status='verified'", "stacks_incomplete max_growth_not_judged max_growth_not_judged");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("`instructions` grows as quadratic with size, over the declared Linear limit", (try reasons.target(arena.allocator(), database, 1)).?);
+    try std.testing.expectEqualStrings("The instruction count grows quadratically with size (n^2.00), over the declared Linear limit", (try reasons.target(arena.allocator(), database, 1)).?);
     try std.testing.expectEqual(null, try reasons.target(arena.allocator(), database, 3));
 }
 
