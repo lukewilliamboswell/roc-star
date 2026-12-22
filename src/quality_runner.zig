@@ -400,7 +400,7 @@ var unknown_option: ?[]const u8 = null;
 /// Set when the user, or the system, asks this command to stop. The child that
 /// runs gets the same request, and no other child is started.
 var stop_asked = false;
-const interrupted_exit = 130;
+pub const interrupted_exit = 130;
 const interrupted_reason = "it was interrupted, so what was left was not checked";
 /// How long a child that is asked to stop may take before it is ended.
 const interrupt_grace_ms = 2000;
@@ -1354,6 +1354,11 @@ fn checkedNothing(report: Report) bool {
 }
 
 const nothing_to_check = "nothing_to_check";
+
+/// Beside a trace target there may be workloads, which have no property.
+fn emptyOf(report: Report) verdicts.Empty {
+    return if (recorded_input and report.nothing_to_check.len == 1) .recordings else .targets;
+}
 
 /// Turn `report` into that of a command that had nothing to check.
 fn reportNothing(allocator: Allocator, report: *Report, targets: []const verdicts.Nothing) !void {
@@ -3222,7 +3227,7 @@ fn failureOn(allocator: Allocator, report: Report, failure: Failure, kind: []con
 
 /// The verdict on stdout of the commands that give one (verdict.zig).
 fn printVerdict(allocator: Allocator, report: Report, failure: ?Failure) !void {
-    if (commandIs(report.outcome, nothing_to_check)) return verdicts.say(try verdicts.formatNothing(allocator, report.nothing_to_check));
+    if (commandIs(report.outcome, nothing_to_check)) return verdicts.say(try verdicts.formatNothing(allocator, emptyOf(report), report.nothing_to_check));
     for ([_][]const u8{ "check", "run", "replay" }) |command| {
         if (commandIs(report.command, command)) break;
     } else return;
@@ -4053,7 +4058,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
             doc.raw(": exploration kept no input, so nothing was tested");
         } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
     } else if (commandIs(report.outcome, nothing_to_check)) {
-        doc.p(": NIL targets to check: {s}", .{report.error_message.?});
+        doc.p(": {s}: {s}", .{ emptyOf(report).text(), report.error_message.? });
     } else if (report.error_message) |message| {
         doc.p(": {s}", .{message});
     }
@@ -6065,9 +6070,22 @@ test "nothing to check is neither passed nor inconclusive in any output" {
     const targets = [_]verdicts.Nothing{ .{ .target = "stack", .reason = no_example }, .{ .target = "sort", .reason = "it is a bench workload" } };
     try reportNothing(a, &report, &targets);
     try std.testing.expectEqual(verdicts.nothing_exit, outcomeExit(report.outcome));
-    for ([_][]const u8{ try verdicts.formatNothing(a, &targets), try formatAgentReport(a, report, "dir", .{}), try json(a, report) }) |said| {
+    for ([_][]const u8{ try verdicts.formatNothing(a, emptyOf(report), &targets), try formatAgentReport(a, report, "dir", .{}), try json(a, report) }) |said| {
         for ([_][]const u8{ "stack", "sort", "bench workload", "add an example" }) |wanted| try std.testing.expect(std.mem.indexOf(u8, said, wanted) != null);
         for ([_][]const u8{ "outcome\":\"passed", ": passed", "verified", "inconclusive", "trust: full" }) |wrong| try std.testing.expect(std.mem.indexOf(u8, said, wrong) == null);
+    }
+
+    // Only a trace target alone has its own words, and only their first line.
+    defer recorded_input = false;
+    for ([_]bool{ false, true }, [_][]const u8{ "NIL targets to check", "No recording to replay" }, [_][]const u8{ "No recording to replay", "NIL targets" }) |recorded, wanted, wrong| {
+        recorded_input = recorded;
+        report.nothing_to_check = &targets;
+        try std.testing.expectEqual(.targets, emptyOf(report));
+        try reportNothing(a, &report, &.{.{ .target = "orders", .reason = if (recorded) no_recording else no_example }});
+        for ([_][]const u8{ try verdicts.formatNothing(a, emptyOf(report), report.nothing_to_check), try formatAgentReport(a, report, "dir", .{}) }) |said| {
+            try std.testing.expect(std.mem.indexOf(u8, said, wanted) != null);
+            try std.testing.expect(std.mem.indexOf(u8, said, wrong) == null);
+        }
     }
     try std.testing.expectEqualStrings("NIL to check: stack, sort\n", try verdicts.formatUnchecked(a, &targets));
     try std.testing.expectEqualStrings("", try verdicts.formatUnchecked(a, &.{}));

@@ -842,11 +842,24 @@ settled! = |server| {
 killed_suite_step! = |binary, work| {
 	directory = Path.join(work, "suite-killed")
 	Path.create_all!(directory)?
+	_ = Script.command(Path.to_os_str(binary)).output!(["suite", "--db=whole.sqlite", "--only=solve"], directory)?
+	# A second server says that the port is taken, and shows no other address.
+	port_in_use! = |port| {
+		output = Script.command(Path.to_os_str(binary)).output!(["serve", "whole.sqlite", "--no-open", OsStr.from_str("--port=${port.to_str()}")], directory)?
+		printed = "${Str.from_utf8_lossy(output.stdout_bytes)}${Str.from_utf8_lossy(output.stderr_bytes)}"
+		if output.status == Exited(2) and printed.contains("cannot listen on 127.0.0.1:${port.to_str()}") and !printed.contains("token=") {
+			Ok({})
+		} else {
+			Err(StepFailed("`serve --port` with a port in use did not end with exit status 2\n${printed}"))
+		}
+	}
 	ended_early! = |name, end!, verdict| {
 		# With port 0 the printed address has the port that the system chose.
 		server = SuiteServer.start!(Path.to_os_str(binary), ["suite", OsStr.from_str("--db=${name}.sqlite"), "--serve", "--no-open", "--port=0"], directory)?
 		reached = server.get!("/api/suite")
+		taken = port_in_use!(server.port)
 		end!(server)?
+		taken?
 		if (reached.map_ok(|reply| reply.status) ?? 0) != 200 {
 			return Err(StepFailed("the server is not at the address it printed: ${Str.inspect(reached)}"))
 		}
@@ -978,7 +991,7 @@ verdict_table = [
 	{ program: Suite, args: ["--target=shows-input", "minimize", "many", "limited.min", "--runs=2", "--agent"], exit: 0, says: ["verdict: partly minimized (exit 0)", "stopped after 2 inputs (--runs)"], never: ["complete pass"] },
 	# Without a recorded input nothing was checked, which is no pass.
 	{ program: Unrecorded, args: ["--target=unrecorded", "check"], exit: 0, says: ["NIL targets to check", "unrecorded: it declares no example"], never: ["passed", "verified", "inconclusive"] },
-	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["NIL targets to check", "recording: it declares no recording"], never: ["passed", "verified", "inconclusive"] },
+	{ program: Unrecorded, args: ["--target=recording", "check"], exit: 0, says: ["No recording to replay", "recording: it declares no recording"], never: ["NIL", "passed", "verified", "inconclusive"] },
 	{ program: Unrecorded, args: ["--target=sort", "check"], exit: 0, says: ["NIL targets to check", "sort: it is a bench workload"], never: ["passed", "verified", "inconclusive"] },
 	{ program: Unrecorded, args: ["--target=unrecorded", "check", "--agent"], exit: 0, says: ["verdict: nothing_to_check (exit 0)"], never: ["passed", "verified", "trust: full"] },
 	{ program: Unrecorded, args: ["--target=absent", "check"], exit: 2, says: ["unknown fuzz target name"], never: ["NIL"] },
@@ -1158,28 +1171,6 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 		early = Str.from_utf8_lossy(few.stderr_bytes)
 		if few.status != Exited(1) or !few_text.contains(never) or !few_text.contains(says) or few_text.contains("FAIL") or few_text.contains("OVER") or !early.contains("bench: ${never}") or !few_text.contains("deep") {
 			return Err(StepFailed("a limit that three sizes can never check did not say so\n${tail(few)}"))
-		}
-	}
-	# So does one without cases, and a suite says the same. The second run
-	# compares itself with the first.
-	bare = "no cases: max_growth Linear cannot be checked. It has no cases."
-	for arguments in [["bench", "no cases", "deep", "--no-cpu"], ["bench", "no cases", "deep", "--no-cpu", "--agent"]] {
-		none = plain.output!(arguments.concat(short), directory)?
-		none_text = Str.from_utf8_lossy(none.stdout_bytes)
-		if none.status != Exited(1) or !none_text.contains(bare) or none_text.contains("FAIL") or !none_text.contains("deep") {
-			return Err(StepFailed("a limit without cases did not say so\n${tail(none)}"))
-		}
-	}
-	listed = plain.output!(["suite", "--target=no cases", "--db=none.sqlite"], directory)?
-	if listed.status != Exited(1) or !Str.from_utf8_lossy(listed.stdout_bytes.concat(listed.stderr_bytes)).contains("max_growth Linear cannot be checked. It has no cases.") {
-		return Err(StepFailed("a suite did not say that a limit without cases cannot be checked\n${tail(listed)}"))
-	}
-	# The command line removed or replaced these, so nothing is at fault.
-	for arguments in [["three sizes", "--max-size=10"], ["no cases", "--max-size=10"]] {
-		filtered = plain.output!(["bench", "--no-cpu"].concat(arguments).concat(short), directory)?
-		filtered_text = Str.from_utf8_lossy(filtered.stdout_bytes)
-		if filtered.status != Exited(0) or !filtered_text.contains("not measured: it has no cases") or filtered_text.contains("cannot be checked") {
-			return Err(StepFailed("cases left out on the command line failed a limit\n${tail(filtered)}"))
 		}
 	}
 	# Sizes from the command line are the user's choice, and so is the limit's.

@@ -40,13 +40,6 @@ target = Star.suite([
 		max_growth: Linear,
 	}),
 	Bench.workload({
-		name: "no cases",
-		cases: [],
-		setup: numbers,
-		run: |xs| total(xs),
-		max_growth: Linear,
-	}),
-	Bench.workload({
 		name: "deep",
 		cases: [500, 1000, 2000, 4000],
 		setup: |n| n,

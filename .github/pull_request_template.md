@@ -1,0 +1,4 @@
+- What can a user notice?
+- Which row or test checks it (`tests/behaviours.json`)?
+- For a bug fix: which test fails without it?
+- What did you not run?
