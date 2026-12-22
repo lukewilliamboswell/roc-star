@@ -31,6 +31,22 @@ fn sleepSeconds(secs: u32) void {
     }
 }
 
+/// Compute until `milliseconds` of processor time are used, however long the
+/// machine takes to give them. 0 is for ever.
+fn compute(milliseconds: u64) !void {
+    const started = quality.time_limit.usedHere() orelse return error.NoClock;
+    var turns: u64 = 0;
+    while (milliseconds == 0 or (quality.time_limit.usedHere() orelse return error.NoClock) - started < milliseconds) turns += 1;
+    std.mem.doNotOptimizeAway(turns);
+}
+
+/// End this process as `kill -9` or `taskkill` would.
+fn stopFromOutside() noreturn {
+    if (is_windows) std.c._exit(1);
+    _ = std.c.raise(.KILL);
+    unreachable;
+}
+
 var call_count: usize = 0;
 var worker_output_directory: ?[]const u8 = null;
 
@@ -105,7 +121,7 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
     quality.healthObservationReady();
     const first = std.mem.eql(u8, input, "one");
     if (modeIs("mixed-failures") or (first and (modeIs("assertion") or modeIs("roc-crash") or modeIs("leak") or modeIs("oom")))) {
-        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
+        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc-star out of memory] the system refused an allocation\n[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
         writeErr(message);
         std.c._exit(1);
     }
@@ -113,8 +129,21 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         const summary_path = try std.fs.path.join(allocator, &.{ worker_output_directory.?, "summary.md" });
         try std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), summary_path);
     }
+    if (modeIs("explore-memory") and std.mem.eql(u8, input, "original entropy")) {
+        writeErr("[roc-star memory limit] used 99 MiB, over the limit of 64 MiB\n");
+        std.c._exit(1);
+    }
+    quality.time_limit.begin();
+    defer quality.time_limit.end();
+    if (modeIs("blocked") and first) sleepSeconds(60);
+    if (modeIs("slow") and std.mem.eql(u8, input, "one")) try compute(700);
+    if (modeIs("stopped") and std.mem.eql(u8, input, "one")) stopFromOutside();
+    if (modeIs("host-error") and std.mem.eql(u8, input, "one")) {
+        writeErr("roc-star: the host could not go on\n");
+        std.c._exit(2);
+    }
     if (modeIs("crash") and std.mem.eql(u8, input, "one")) std.c.abort();
-    if (modeIs("timeout") and std.mem.eql(u8, input, "one")) sleepSeconds(20);
+    if (modeIs("timeout") and first) try compute(0);
     // Allocation cases: `increase` and `reduction` move the property's
     // allocations, `peak-trade` lowers them and raises the peak, and
     // `regions` adds a measured region.
@@ -184,8 +213,15 @@ pub fn main(init: std.process.Init) !void {
     } else if (is_windows) {
         star_fast_crash();
     }
+    quality.supervision.endWithSupervisor(null);
     const allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(allocator);
+    var kept: std.ArrayList([:0]const u8) = .empty;
+    var performance: std.ArrayList([]const u8) = .empty;
+    for (try init.minimal.args.toSlice(allocator)) |argument| {
+        if (std.mem.startsWith(u8, argument, "--max-growth=")) try performance.append(allocator, argument) else try kept.append(allocator, argument);
+    }
+    const args = kept.items;
+    quality.setPerformanceArguments(performance.items);
     if (args.len >= 4 and std.mem.eql(u8, args[1], "__quality-worker")) worker_output_directory = std.fs.path.dirname(args[3]);
     const argv = try allocator.alloc([*:0]u8, args.len);
     for (args, argv) |argument, *slot| slot.* = (try allocator.dupeSentinel(u8, argument, 0)).ptr;
@@ -219,6 +255,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "__quality-explore")) {
         const storage = quality.sharedObservation(u64).?;
         storage.* = 31;
+        for (args) |argument| if (std.mem.startsWith(u8, argument, "--timeout=")) quality.time_limit.set(try std.fmt.parseInt(u64, argument[10..], 10) * 1000);
         const input = if (modeIs("large-input-crash"))
             try std.Io.Dir.cwd().readFileAlloc(init.io, "large-input.bin", allocator, .limited(2 * 1024 * 1024 + 1))
         else
@@ -228,10 +265,46 @@ pub fn main(init: std.process.Init) !void {
         quality.healthObservationReady();
         quality.healthFinish(!modeIs("all-rejected"));
         quality.breadcrumb("{\"mark\":\"original-run\"}");
+        if (modeIs("growth-judged")) quality.healthGrowth("");
+        if (modeIs("growth-poor-fit")) quality.healthGrowth("allocs");
         if (goalMode()) {
             for (args) |argument| if (std.mem.startsWith(u8, argument, "--goal-dir=")) quality.setGoalDirectory(argument[11..]);
             quality.healthGoalInventory(3);
             if (modeIs("goals-explore") or modeIs("goals-explore-crash")) quality.healthGoalsReached(&.{2}, "original entropy");
+        }
+        if (modeIs("growth-exceeded")) {
+            writeErr("[roc-star budget exceeded] growth of allocs: 2.00 (r2 0.99) claimed at most 1.00\n");
+            std.c._exit(77);
+        }
+        // The engine blames the input that runs when it looks at the memory.
+        if (modeIs("explore-memory") or modeIs("explore-memory-once")) {
+            writeErr("==1== ERROR: libFuzzer: out-of-memory (used: 99Mb; limit: 64Mb)\n");
+            std.c._exit(71);
+        }
+        if (modeIs("explore-stopped")) stopFromOutside();
+        if (modeIs("explore-host-error")) {
+            writeErr("roc-star: the search could not go on\n");
+            std.c._exit(2);
+        }
+        // A saved corpus that takes longer to read than the campaign may last,
+        // though none of its inputs is slow.
+        if (modeIs("explore-slow-corpus")) while (true) {
+            quality.healthAttempt(input);
+            if (is_windows) Sleep(100) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
+            quality.healthFinish(true);
+        };
+        if (modeIs("explore-loop") or modeIs("explore-blocked") or modeIs("explore-slow")) {
+            quality.healthAttempt(input);
+            quality.time_limit.begin();
+            if (modeIs("explore-blocked")) sleepSeconds(60) else try compute(if (modeIs("explore-slow")) 700 else 0);
+            quality.time_limit.end();
+            quality.healthFinish(true);
+        }
+        if (modeIs("explore-hang")) {
+            const pid_path = env("ROCSTAR_FIXTURE_PID");
+            if (pid_path.len != 0) try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = pid_path, .data = try std.fmt.allocPrint(allocator, "{d}\n", .{getpid()}) });
+            quality.healthAttempt(input);
+            sleepSeconds(20);
         }
         if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash") or modeIs("unread-crash")) std.c.abort();
         return;

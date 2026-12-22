@@ -527,6 +527,9 @@ const Case = struct {
     /// It failed because it was stopped at the bench's own limit on time or
     /// memory.
     limited: bool = false,
+    /// `failed` says that it was stopped by the clock or by Ctrl-C. That is no
+    /// fault of the program: the case is not judged.
+    unfinished: bool = false,
     /// Why a profile of it is missing though its runs are measured.
     profile_missing: []const u8 = "",
     /// The sampling interval of the CPU pass.
@@ -1204,6 +1207,7 @@ fn addRound(arena: std.mem.Allocator, c: *Case, part: *const Case, start_ms: u64
     if (part.failed) |why| {
         c.failed = why;
         c.limited = part.limited;
+        c.unfinished = part.unfinished;
         return;
     }
     if (c.rounds.len == 0) {
@@ -1294,6 +1298,7 @@ fn measure(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
 fn step(c: *Case, w: *const Workload, index: usize, tty: bool) bool {
     if (@atomicLoad(bool, &interrupted, .acquire)) {
         c.failed = if (c.runs == 0) "not run: the bench was interrupted" else "interrupted while it was measured";
+        c.unfinished = true;
         return false;
     }
     if (tty) {
@@ -1306,7 +1311,10 @@ fn step(c: *Case, w: *const Workload, index: usize, tty: bool) bool {
 
 fn ended(c: *Case) void {
     const why = c.failed orelse return;
-    if (@atomicLoad(bool, &interrupted, .acquire)) c.failed = "interrupted while it ran";
+    if (@atomicLoad(bool, &interrupted, .acquire)) {
+        c.failed = "interrupted while it ran";
+        c.unfinished = true;
+    }
     bench_serve.progress("failed\t{s}\t{s}", .{ c.label, why });
 }
 
@@ -1409,7 +1417,8 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
     if (!job.succeeded()) {
         var buf: [128]u8 = undefined;
         c.limited = job.timed_out or job.over_limit;
-        c.failed = failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
+        c.unfinished = job.timed_out;
+        c.failed = if (job.timed_out) try std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)}) else failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
         return;
     }
     if (job.out.items.len % 8 != 0) return error.Truncated;
@@ -1477,6 +1486,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
                 stopped = "interrupted while it ran";
             } else if (nowNs() - started >= timeout_ns) {
                 stopped = std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)}) catch "timed out";
+                c.unfinished = true;
             } else if (residentBytes(pid)) |rss| if (rss > limit_bytes) {
                 stopped = std.fmt.allocPrint(arena, "exceeded the memory limit: {s} resident against {s} (--memory-limit)", .{ agent.fmtBytes(arena, @floatFromInt(rss)), agent.fmtBytes(arena, @floatFromInt(limit_bytes)) }) catch "exceeded the memory limit";
             };
@@ -2739,7 +2749,7 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
         _ = &b3;
         const label = caseColumnText(out.arena, w, &c);
         if (c.failed) |message| {
-            out.p("  {s} FAILED: {s}\n", .{ padTo(out.arena, label, width), message });
+            out.p("  {s} {s}: {s}\n", .{ padTo(out.arena, label, width), failedWord(&c), message });
             continue;
         }
         var ab: [32]u8 = undefined;
@@ -3852,6 +3862,10 @@ fn benchCommand(arena: std.mem.Allocator, ctx: *const AgentContext, workload: ?[
     return commands.line(arena, argv);
 }
 
+fn failedWord(c: *const Case) []const u8 {
+    return if (c.unfinished) "NOT JUDGED" else "FAILED";
+}
+
 const FailedCase = struct {
     w: *const Workload,
     c: *const Case,
@@ -3920,7 +3934,13 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         over_count += 1;
         over.print(arena, "{s}{s} ({s} grow {s} against {s}; max_growth {s})", .{ if (over.items.len == 0) "" else "; ", w.name, judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, w.plan.max_growth.?.words(arena) }) catch {};
     }
-    if (failed_cases.items.len > 0 and over_count > 0) {
+    const unfinished = for (failed_cases.items) |fc| {
+        if (!fc.c.unfinished) break false;
+    } else failed_cases.items.len > 0;
+    if (unfinished and over_count == 0) {
+        const first = failed_cases.items[0];
+        doc.p("verdict: INCONCLUSIVE (exit {d}): {d} case{s} not judged (first: {s} / {s}: {s})\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", first.w.name, sizeLabel(arena, first.c), first.message });
+    } else if (failed_cases.items.len > 0 and over_count > 0) {
         doc.p("verdict: FAIL (exit {d}): {d} case{s} failed; {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", over_count, declared, over.items });
     } else if (failed_cases.items.len > 0) {
         const first_fail = failed_cases.items[0];
@@ -3958,7 +3978,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
     doc.section("Findings");
     if (failed_cases.items.len == 0 and ranked.items.len == 0) doc.raw("none\n");
     for (failed_cases.items, 1..) |fc, number| {
-        doc.p("### {d}. {s} / {s}: FAILED\n", .{ number, fc.w.name, sizeLabel(arena, fc.c) });
+        doc.p("### {d}. {s} / {s}: {s}\n", .{ number, fc.w.name, sizeLabel(arena, fc.c), failedWord(fc.c) });
         doc.p("- evidence: {s}\n", .{fc.message});
         if (fc.c.runs > 0) doc.p("- {s}: {d}\n", .{ if (fc.c.instances.len > 0) "runs of the instances that did not fail" else "completed runs before failure", fc.c.runs });
         doc.p("- re-check: `{s}`\n", .{benchCommand(arena, ctx, fc.w.name)});
@@ -4071,7 +4091,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         for (picks[0..n_picks]) |i| {
             const c = &w.cases[i];
             if (c.failed) |message| {
-                doc.p("| {s} | FAILED: {s} |\n", .{ sizeLabel(arena, c), message });
+                doc.p("| {s} | {s}: {s} |\n", .{ sizeLabel(arena, c), failedWord(c), message });
                 continue;
             }
             doc.p("| {s} | {s} | ", .{ sizeLabel(arena, c), caseValue(arena, c, 0) });
@@ -4128,7 +4148,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
             limits += 1;
         };
         for (w.cases) |*c| if (c.failed) |message| {
-            doc.p("- {s} / {s}: FAILED: {s}\n", .{ w.name, sizeLabel(arena, c), message });
+            doc.p("- {s} / {s}: {s}: {s}\n", .{ w.name, sizeLabel(arena, c), failedWord(c), message });
             limits += 1;
         };
         if (stacksWords(arena, w)) |words| {
@@ -4491,16 +4511,20 @@ fn aggregate(arena: std.mem.Allocator, gpa: std.mem.Allocator, members: []Case) 
     c.profile_missing = "";
     c.suite_summary = @splat(null);
     c.failed = null;
+    c.unfinished = false;
+    var unfinished: usize = 0;
     var ok: usize = 0;
     var failed_text: std.ArrayList(u8) = .empty;
     for (members) |*m| {
         if (m.failed) |why| {
+            unfinished += @intFromBool(m.unfinished);
             failed_text.print(arena, "{s}seed {d}: {s}", .{ if (failed_text.items.len == 0) "" else "; ", m.seed orelse 0, why }) catch {};
             continue;
         }
         ok += 1;
     }
-    if (ok < members.len) c.failed = std.fmt.allocPrint(arena, "{d} of {d} instances failed: {s}", .{ members.len - ok, members.len, failed_text.items }) catch failed_text.items;
+    c.unfinished = unfinished > 0 and unfinished == members.len - ok;
+    if (ok < members.len) c.failed = std.fmt.allocPrint(arena, "{d} of {d} instances {s}: {s}", .{ members.len - ok, members.len, if (c.unfinished) "were not judged" else "failed", failed_text.items }) catch failed_text.items;
     if (ok == 0) return c;
     c.runs = 0;
     c.start_offset_ms = std.math.maxInt(u64);
@@ -4915,7 +4939,16 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
 /// that the measurements left open never does.
 const unjudgeable_fails = false;
 
-/// 1 for a failed case, a cost over its declared `max_growth`, or (with
+/// The cases that failed, without those that were not judged.
+fn failures(workloads: []const Workload) usize {
+    var count: usize = 0;
+    for (workloads) |w| for (w.cases) |c| {
+        count += @intFromBool(c.failed != null and !c.unfinished);
+    };
+    return count;
+}
+
+/// 1 for a case that failed or was not judged, a cost over its declared `max_growth`, or (with
 /// `--fail-on=super-linear`) any super-linear growth finding; else 0.
 fn exitCode(workloads: []const Workload, failed: usize, o: *const Options) u8 {
     if (failed > 0) return 1;
@@ -5171,7 +5204,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     for (workloads.items) |w| for (w.cases) |c| {
         if (c.failed) |message| {
             failed += 1;
-            note(&notes, arena, "failed: {s} / {s}: {s}", .{ w.name, c.label, message });
+            note(&notes, arena, "{s}: {s} / {s}: {s}", .{ if (c.unfinished) "not judged" else "failed", w.name, c.label, message });
             continue;
         }
         if (o.allocs and c.profile_missing.len == 0 and c.instances.len == 0 and (c.alloc_profile_allocs != @as(u64, @intFromFloat(c.summary[3].median)))) note(&notes, arena, "allocations: {s} / {s}: the allocation pass saw {d} allocations, the timed runs a median of {d:.0}", .{ w.name, c.label, c.alloc_profile_allocs, c.summary[3].median });
@@ -5197,7 +5230,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             writeFd(2, std.fmt.allocPrint(arena, "{s}{s}\n", .{ verdicts.worker_mark, reason }) catch "");
         }
         table.deinit();
-        std.c._exit(exitCode(workloads.items, failed, &o));
+        const exit = exitCode(workloads.items, failed, &o);
+        // Without this the exit status reads as a finding.
+        if (exit == 1 and exitCode(workloads.items, failures(workloads.items), &o) == 0) suite_wire.emit(.verdict, @as(u8, 1));
+        std.c._exit(exit);
     }
     std.Io.Dir.createDirPath(.cwd(), io(), o.output) catch |err| fail("cannot create {s}: {s}", .{ o.output, @errorName(err) });
     const json_path = std.fs.path.join(arena, &.{ o.output, "bench.json" }) catch fail("out of memory", .{});
@@ -5261,8 +5297,11 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
 
 /// What failed in one workload, as a sentence.
 fn failureReason(arena: std.mem.Allocator, w: *const Workload) !?[]const u8 {
-    for (w.cases) |c| if (c.failed) |why| return try reasons_of.benchCase(arena, c.label, why);
-    if (!w.ceiling.over) return null;
+    for (w.cases) |c| if (c.failed) |why| if (!c.unfinished) return try reasons_of.benchCase(arena, c.label, why);
+    if (!w.ceiling.over) {
+        for (w.cases) |c| if (c.failed) |why| return try reasons_of.benchCase(arena, c.label, why);
+        return null;
+    }
     return try reasons_of.growth(arena, headlineName(), try shapeWords(arena, w.ceiling.growth.?), w.ceiling.axis, w.plan.max_growth.?.words(arena));
 }
 
@@ -5452,6 +5491,25 @@ test "one crashed instance fails its case, the run and the recorded reason" {
     try std.testing.expectEqual(100, c.summary[0].median);
     try std.testing.expectEqual(0, c.cpu_raw.count());
     try std.testing.expectEqualStrings("Case `size 2000` failed: 1 of 3 instances failed: seed 2: in run: [roc crashed] seed two always crashes", (try failureReason(arena, &w)).?);
+}
+
+test "a case that ran out of time is not judged, and one that crashed has failed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cases: [2]Case = undefined;
+    for (&cases, 0..) |*c, i| c.* = .{ .label = "size", .group = "size", .size = 9, .seed = i + 1, .bytes = &.{}, .runs = 5 };
+    try addRound(arena, &cases[0], &.{ .label = "", .size = 9, .bytes = &.{}, .failed = "timed out after 5 s (--timeout)", .unfinished = true }, 0);
+    var w: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &cases };
+    var one = aggregate(arena, arena, &cases);
+    w.cases = (&one)[0..1];
+    try std.testing.expectEqual(0, failures(&.{w}));
+    try std.testing.expectEqualStrings("NOT JUDGED", failedWord(&one));
+    try std.testing.expect(std.mem.indexOf(u8, (try failureReason(arena, &w)).?, "failed") == null);
+    cases[1].failed = "in run: [roc crashed] no";
+    one = aggregate(arena, arena, &cases);
+    try std.testing.expectEqual(1, failures(&.{w}));
+    try std.testing.expectEqualStrings("FAILED", failedWord(&one));
 }
 
 test "bench --agent claims a change only between comparable builds, and never of time" {

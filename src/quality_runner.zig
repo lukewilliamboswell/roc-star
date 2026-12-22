@@ -11,6 +11,9 @@ const observation = @import("observation.zig");
 /// Public so the native fixture can switch on agent output as a target does.
 pub const agent = @import("perf/agent.zig");
 const commands = @import("commands.zig");
+const memory_limit = @import("memory_limit.zig");
+pub const supervision = @import("supervision.zig");
+pub const time_limit = @import("time_limit.zig");
 const verdicts = @import("verdict.zig");
 const suite_reasons = @import("suite_reasons.zig");
 const Allocator = std.mem.Allocator;
@@ -82,6 +85,10 @@ pub const Adapter = struct {
     show: *const fn (Allocator, []const u8) anyerror![]const u8,
     original_snapshot: ?*const fn (Allocator, []align(64) const u8) anyerror![]const u8 = null,
     paired_target: ?*const fn (Allocator) anyerror![]const u8 = null,
+    /// The selected targets that no check applies to, and whether the target
+    /// itself is among them.
+    unchecked: []const verdicts.Nothing = &.{},
+    checks: bool = true,
 };
 
 const WorkerWire = struct {
@@ -182,6 +189,13 @@ pub const Health = extern struct {
     /// seen to read when its first input started (see coverage.zig).
     coverage_built: u64 = 0,
     coverage_read: u64 = 0,
+    /// Set when a worst-case search came to judge its `--max-growth` limits,
+    /// with the metrics it could not judge, separated by ", ".
+    growth_reported: u64 = 0,
+    growth_unjudged_length: u64 = 0,
+    growth_unjudged: [160]u8 = @splat(0),
+    /// What the input that runs has used of its `--timeout`.
+    input_used: time_limit.Progress = .{},
     /// The most enabled events that one byte of a `Model.walk` chose among,
     /// recorded only when there were more than a byte can tell apart.
     walk_events_listed: u64 = 0,
@@ -282,6 +296,16 @@ pub fn healthCoverage(built: usize, read: usize) void {
     health.coverage_read = read;
 }
 
+/// Called once, at the end of a worst-case search, with the metrics whose
+/// growth limit it could not judge.
+pub fn healthGrowth(unjudged: []const u8) void {
+    const health = worker_health orelse return;
+    const length = @min(unjudged.len, health.growth_unjudged.len);
+    @memcpy(health.growth_unjudged[0..length], unjudged[0..length]);
+    health.growth_unjudged_length = length;
+    @atomicStore(u64, &health.growth_reported, 1, .release);
+}
+
 pub fn healthGoalInventory(count: usize) void {
     const health = worker_health orelse return;
     health.goal_count = count;
@@ -377,6 +401,7 @@ fn failError(err: anyerror) noreturn {
         const renamed: []const u8 = if (std.mem.startsWith(u8, arg, "--artifact-dir")) " (run, check and accept write their evidence to --report-dir=DIR)" else "";
         fail(std.fmt.bufPrint(&buffer, "unknown option {s}{s}; TARGET --help lists the options", .{ arg, renamed }) catch "unknown option");
     };
+    if (err == error.CannotSizeSharedHealth or err == error.CannotWriteTemporaryFile) fail("cannot write the report: the disk that holds it may be full");
     if (err == error.AllowIncreaseAppliesOnlyToAccept) fail("--allow-increase applies only to accept: check and run never change the baseline");
     fail(@errorName(err));
 }
@@ -736,11 +761,15 @@ const ExplorationHealth = extern struct { health: Health, regions: fuzz_regions.
 pub const HealthMapping = struct {
     health: *Health,
     regions: ?*fuzz_regions.Reservoir,
+    /// The file, where this process made it.
+    scratch: ?[]const u8 = null,
 
+    /// Whatever is worth keeping has been copied out of the memory, so its
+    /// file, of some megabytes for each input, goes too.
     pub fn unmap(self: HealthMapping) void {
         const size: usize = if (self.regions != null) @sizeOf(ExplorationHealth) else @sizeOf(Health);
-        if (native.windows) return native.star_unmap(self.health);
-        _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
+        if (native.windows) native.star_unmap(self.health) else _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
+        if (self.scratch) |path| std.Io.Dir.cwd().deleteFile(io(), path) catch {};
     }
 };
 
@@ -753,6 +782,9 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = native.fopen(path_z.ptr, if (mode == .attach) "r+b" else "w+b") orelse return error.CannotOpenSharedHealth;
+    // A file that did not get its room must not go on filling the disk. It is
+    // closed first, for Windows removes no open file.
+    errdefer if (mode != .attach) std.Io.Dir.cwd().deleteFile(io(), path) catch {};
     defer _ = std.c.fclose(file);
     const fd = fileno(file);
     const size: usize = if (mode == .attach) blk: {
@@ -765,7 +797,18 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
         };
     } else if (mode == .with_regions) @sizeOf(ExplorationHealth) else @sizeOf(Health);
     const ptr = if (native.windows) native.star_map(fd, size) orelse return error.CannotMapSharedHealth else blk: {
-        if (mode != .attach and std.c.ftruncate(fd, @intCast(size)) != 0) return error.CannotSizeSharedHealth;
+        // A file that is only given a length has no room on the disk yet, and
+        // a write to its mapping would end the process when there is none.
+        if (mode != .attach) {
+            const zeros: [64 * 1024]u8 = @splat(0);
+            var left = size;
+            while (left != 0) {
+                const count = @min(left, zeros.len);
+                if (std.c.fwrite(&zeros, 1, count, file) != count) return error.CannotSizeSharedHealth;
+                left -= count;
+            }
+            if (native.fflush(file) != 0) return error.CannotSizeSharedHealth;
+        }
         const view = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         if (view == std.c.MAP_FAILED) return error.CannotMapSharedHealth;
         break :blk view;
@@ -775,7 +818,7 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
         const extended: *ExplorationHealth = @fieldParentPtr("health", health);
         break :blk &extended.regions;
     } else null;
-    const mapping: HealthMapping = .{ .health = health, .regions = regions };
+    const mapping: HealthMapping = .{ .health = health, .regions = regions, .scratch = if (mode == .attach) null else path };
     errdefer mapping.unmap();
     if (mode == .attach) {
         if (health.version != 1) return error.UnsupportedSharedHealth;
@@ -786,11 +829,15 @@ fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMa
     return mapping;
 }
 
-/// Attach only in a worker. The supervisor owns the mapped file and its lifetime.
+/// Attach only in a worker, and once: from then on both processes hold the
+/// memory, so the file is removed at once and is not left behind if they are
+/// killed. Windows keeps a mapped file, and there the supervisor removes it.
 pub fn attachHealth(path: []const u8) !void {
     const mapping = try mapHealth(std.heap.c_allocator, path, .attach);
+    if (!native.windows) std.Io.Dir.cwd().deleteFile(io(), path) catch {};
     worker_health = mapping.health;
     worker_regions = mapping.regions;
+    time_limit.progress = &mapping.health.input_used;
 }
 
 /// Detach inherited shared supervisor mappings inside a forked probe child.
@@ -949,52 +996,249 @@ fn logSize(path: []const u8) !u64 {
     }).size;
 }
 
-/// Stream only this child's span; marker overlap survives chunk boundaries.
-/// Diagnostic classification never changes the preserved original log.
-fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termination: ChildResult) !?[]const u8 {
-    if (termination.timed_out) return "timeout";
-    if (termination.passed()) return null;
+/// The lines the host and libFuzzer write about a failure, weakest first: a
+/// log can hold more than one, and the last here names the failure best. The
+/// host never lets text of the program under test start a line, so what the
+/// program prints is not taken for one of these.
+const host_signs = [_][2][]const u8{
+    .{ "[roc-star invalid observation]", "invalid_observation" },
+    .{ "[roc-star observation failure]", "invalid_observation" },
+    .{ "[roc-star trace violation]", "trace_violation" },
+    .{ "[roc-star budget exceeded]", "performance_budget" },
+    .{ "[roc crashed]", "roc_crash" },
+    .{ "[roc expect failed]", "assertion" },
+    .{ "[roc-star leak]", "leak" },
+    .{ "[roc-star out of memory]", "oom" },
+    .{ memory_limit.mark, "oom" },
+    .{ time_limit.mark, "timeout" },
+};
+/// After `==PID== `.
+const engine_signs = [_][2][]const u8{
+    // A Roc crash in `raw` ends in an abort, which libFuzzer reports so too.
+    .{ "ERROR: libFuzzer: deadly signal", "native_crash" },
+    .{ "ERROR: libFuzzer: out-of-memory", "oom" },
+};
+/// libFuzzer goes by the clock, so its own limit proves nothing about an input.
+const engine_timeout = "ERROR: libFuzzer: timeout after ";
+
+/// What libFuzzer said on this line, after the process id it starts with.
+fn engineLine(line: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, "==")) return null;
+    const digits = std.mem.indexOfNone(u8, line[2..], "0123456789") orelse return null;
+    if (digits == 0 or !std.mem.startsWith(u8, line[2 + digits ..], "== ")) return null;
+    return line[2 + digits + 3 ..];
+}
+
+/// What a child's log says about how it ended.
+const LogSigns = struct {
+    kind: ?[]const u8 = null,
+    strength: usize = 0,
+    /// libFuzzer ended because the process was asked to stop.
+    interrupted: bool = false,
+    /// libFuzzer had run the whole saved corpus.
+    corpus_read: bool = false,
+    /// The input was given up before it had used its time.
+    held: ?time_limit.Progress = null,
+
+    fn read(self: *LogSigns, line: []const u8) void {
+        if (engineLine(line)) |said| {
+            if (std.mem.startsWith(u8, said, "libFuzzer: run interrupted")) self.interrupted = true;
+            if (valueAfter(said, engine_timeout)) |after| if (self.held == null) {
+                const seconds = std.fmt.parseInt(u64, after[0 .. std.mem.indexOfScalar(u8, after, ' ') orelse after.len], 10) catch 0;
+                self.held = .{ .cpu_ms = time_limit.unknown, .wall_ms = seconds *| 1000 };
+            };
+            for (engine_signs, [_]usize{ 1, 20 }) |sign, strength| if (std.mem.startsWith(u8, said, sign[0])) self.note(sign[1], strength);
+            return;
+        }
+        if (std.mem.startsWith(u8, line, "#") and std.mem.indexOf(u8, line, "\tINITED ") != null) self.corpus_read = true;
+        if (time_limit.readHeld(line)) |used| self.held = used;
+        for (host_signs, 2..) |sign, strength| if (std.mem.startsWith(u8, line, sign[0])) self.note(sign[1], strength);
+    }
+
+    fn note(self: *LogSigns, kind: []const u8, strength: usize) void {
+        if (strength <= self.strength) return;
+        self.kind = kind;
+        self.strength = strength;
+    }
+};
+
+/// Stream only this child's span, line by line. Only the start of a long line
+/// is kept, and every sign is in it.
+fn readSigns(allocator: Allocator, path: []const u8, span: LogSpan) !LogSigns {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadLog;
     defer _ = std.c.fclose(file);
-    const fd = fileno(file);
-    var buffer: [64 * 1024 + 128]u8 = undefined;
-    var kept: usize = 0;
+    var buffer: [64 * 1024]u8 = undefined;
+    var line: [128]u8 = undefined;
+    var used: usize = 0;
+    var signs: LogSigns = .{};
     var consumed: u64 = 0;
-    var kind: ?[]const u8 = null;
-    var strongest: usize = 0;
     while (consumed < span.length) {
-        const wanted: usize = @intCast(@min(64 * 1024, span.length - consumed));
-        const got = native.pread(fd, buffer[kept..].ptr, wanted, @intCast(span.offset + consumed));
+        const wanted: usize = @intCast(@min(buffer.len, span.length - consumed));
+        const got = native.pread(fileno(file), &buffer, wanted, @intCast(span.offset + consumed));
         if (got <= 0) return error.CannotReadLog;
-        const count: usize = @intCast(got);
-        const bytes = buffer[0 .. kept + count];
-        const markers = .{
-            .{ "[roc-star invalid observation]", "invalid_observation" },
-            .{ "[roc-star observation failure]", "invalid_observation" },
-            .{ "[roc-star trace violation]", "trace_violation" },
-            .{ "[roc-star budget exceeded]", "performance_budget" },
-            .{ "[roc crashed]", "roc_crash" },
-            .{ "[roc expect failed]", "assertion" },
-            .{ "[roc-star leak]", "leak" },
-            .{ "out-of-memory", "oom" },
-            .{ "out of memory", "oom" },
-            .{ "rss_limit", "oom" },
-            .{ "libFuzzer: timeout", "timeout" },
-            .{ "timeout after", "timeout" },
-        };
-        inline for (markers, 1..) |marker, priority| {
-            if (priority > strongest and std.mem.indexOf(u8, bytes, marker[0]) != null) {
-                kind = marker[1];
-                strongest = priority;
+        for (buffer[0..@intCast(got)]) |byte| {
+            if (byte == '\n') {
+                signs.read(line[0..used]);
+                used = 0;
+            } else if (used < line.len) {
+                line[used] = byte;
+                used += 1;
             }
         }
-        consumed += count;
-        kept = @min(128, bytes.len);
-        std.mem.copyForwards(u8, buffer[0..kept], bytes[bytes.len - kept ..]);
+        consumed += @intCast(got);
     }
-    return kind orelse if (termination.signal != null) "native_crash" else if (termination.exit_code == 2) "infrastructure_error" else "unknown";
+    signs.read(line[0..used]);
+    return signs;
+}
+
+/// How a child ended, and what that is evidence of.
+const ChildEnd = struct {
+    cause: enum {
+        passed,
+        /// The program under test failed, which `kind` names.
+        failed,
+        /// Something outside ended it, so it proves nothing.
+        stopped,
+        /// The host itself could not go on, and said why.
+        host,
+    },
+    kind: ?[]const u8 = null,
+    signs: LogSigns = .{},
+    timed_out: bool = false,
+
+    fn of(termination: ChildResult, signs: LogSigns) ChildEnd {
+        if (termination.passed()) return .{ .cause = .passed, .signs = signs };
+        // What the engine says while it writes such an input down is no failure.
+        if (signs.held != null) return .{ .cause = .stopped, .signs = signs };
+        // A failure that was written down stands, whatever ended the process.
+        if (signs.kind) |kind| return .{ .cause = .failed, .kind = kind, .signs = signs };
+        // The process judges its input itself (time_limit.zig), long before the
+        // supervisor gives up waiting for it.
+        if (termination.timed_out) return .{ .cause = .stopped, .signs = signs, .timed_out = true };
+        if (signs.interrupted or stoppedFromOutside(termination)) return .{ .cause = .stopped, .signs = signs };
+        if (termination.exit_code == 2) return .{ .cause = .host, .kind = "infrastructure_error", .signs = signs };
+        return .{ .cause = .failed, .kind = if (termination.signal != null) "native_crash" else "unknown", .signs = signs };
+    }
+
+    fn read(allocator: Allocator, path: []const u8, span: LogSpan, termination: ChildResult) !ChildEnd {
+        return of(termination, if (termination.passed()) .{} else try readSigns(allocator, path, span));
+    }
+
+    /// Why a run that was stopped has no verdict.
+    fn why(self: ChildEnd, allocator: Allocator) []const u8 {
+        if (self.signs.held) |used| return time_limit.why(allocator, used) catch stopped_reason;
+        if (self.timed_out) return "the run did not end in time, and how much processor time it used is not known, so it is not known to be slow";
+        return stopped_reason;
+    }
+
+    /// The word for a failed run in `ExampleReport.outcome`.
+    fn outcome(self: ChildEnd, termination: ChildResult) []const u8 {
+        return switch (self.cause) {
+            .stopped => "stopped",
+            .host => "error",
+            else => if (commandIs(self.kind orelse "", "timeout")) "timeout" else if (termination.signal != null) "crash" else "failed",
+        };
+    }
+
+    /// The kind of finding this is, if it is one.
+    fn finding(self: ChildEnd) ?[]const u8 {
+        return if (self.cause == .failed) self.kind else null;
+    }
+};
+
+/// Whether another program, or the system, ended the child. No crash of the
+/// program under test looks the same.
+///
+/// On POSIX nothing in a program raises these signals by going wrong. SIGKILL
+/// is also what Linux sends when the machine runs out of memory.
+///
+/// On Windows a process that is terminated ends with the exit code that its
+/// killer chose: 1 from `taskkill` and Task Manager, -1 from .NET, which
+/// PowerShell uses, and STATUS_CONTROL_C_EXIT from a closed console. A crash
+/// ends with an exception code, or with a line in the log, which `ChildEnd.of`
+/// has looked for. A program that leaves with status 1 and no line is taken
+/// for a stopped one. That is not a pass either.
+fn stoppedFromOutside(termination: ChildResult) bool {
+    if (native.windows) {
+        if (termination.exit_code) |code| return code == 1;
+        const status = termination.signal orelse return false;
+        return status == 0xFFFF_FFFF or status == 0xC000_013A;
+    }
+    const signal = termination.signal orelse return false;
+    for ([_]std.c.SIG{ .KILL, .TERM, .INT, .HUP, .QUIT, .XCPU }) |outside| if (signal == @backingInt(outside)) return true;
+    return false;
+}
+
+const stopped_reason = "something outside stopped the run before it ended, so it proves nothing; if nobody did, the system may have run out of memory";
+
+fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termination: ChildResult) !?[]const u8 {
+    return (try ChildEnd.read(allocator, path, span, termination)).kind;
+}
+
+test "only a line of the host or of libFuzzer names a failure" {
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "[roc crashed] a message about an out-of-memory error, rss_limit and a timeout after 3 s", "roc_crash" },
+        .{ "[roc dbg] [roc expect failed] ERROR: libFuzzer: timeout", null },
+        .{ "  [roc-star leak] printed by the program", null },
+        .{ "ERROR: libFuzzer: timeout after 1 seconds", null },
+        .{ "==x== ERROR: libFuzzer: timeout after 1 seconds", null },
+        .{ "==12== ERROR: libFuzzer: timeout after 1 seconds", null },
+        .{ time_limit.mark ++ "used 1020 ms of processor time, over the limit of 1000 ms", "timeout" },
+        .{ "==12== ERROR: libFuzzer: out-of-memory (used: 65Mb; limit: 64Mb)", "oom" },
+        .{ "==12== ERROR: libFuzzer: out-of-memory (malloc(99))", "oom" },
+        .{ "==12== ERROR: libFuzzer: deadly signal", "native_crash" },
+        .{ "[roc-star out of memory] 9 bytes", "oom" },
+        .{ "[roc crashed] out of memory", "roc_crash" },
+    };
+    for (cases) |case| {
+        var signs: LogSigns = .{};
+        signs.read(case[0]);
+        try std.testing.expectEqualStrings(case[1] orelse "", signs.kind orelse "");
+    }
+    // A Roc crash that libFuzzer also reports is still a Roc crash.
+    var signs: LogSigns = .{};
+    signs.read("[roc crashed] boom");
+    signs.read("==12== ERROR: libFuzzer: deadly signal");
+    try std.testing.expectEqualStrings("roc_crash", signs.kind.?);
+    signs.read("#12\tINITED cov: 3 ft: 4 corp: 1/1b");
+    try std.testing.expect(signs.corpus_read and !signs.interrupted);
+    signs.read("==12== libFuzzer: run interrupted; exiting");
+    try std.testing.expect(signs.interrupted);
+}
+
+test "a child that something else stopped is no finding" {
+    const crash: ChildResult = if (native.windows) .{ .signal = 0xC000_0005 } else .{ .signal = @backingInt(std.c.SIG.SEGV) };
+    const abort: ChildResult = if (native.windows) .{ .exit_code = 3 } else .{ .signal = @backingInt(std.c.SIG.ABRT) };
+    for ([_]ChildResult{ crash, abort }) |ended| try std.testing.expectEqual(.failed, ChildEnd.of(ended, .{}).cause);
+    const outside: []const ChildResult = if (native.windows)
+        &.{ .{ .exit_code = 1 }, .{ .signal = 0xFFFF_FFFF }, .{ .signal = 0xC000_013A } }
+    else
+        &.{ .{ .signal = @backingInt(std.c.SIG.KILL) }, .{ .signal = @backingInt(std.c.SIG.TERM) }, .{ .signal = @backingInt(std.c.SIG.HUP) } };
+    for (outside) |ended| {
+        const end = ChildEnd.of(ended, .{});
+        try std.testing.expectEqual(.stopped, end.cause);
+        try std.testing.expectEqual(null, end.finding());
+        try std.testing.expectEqualStrings("stopped", end.outcome(ended));
+        // What the program did before it was stopped still counts.
+        try std.testing.expectEqualStrings("leak", ChildEnd.of(ended, .{ .kind = "leak" }).finding().?);
+    }
+    // Neither is one that was given up before it had used its time, whatever
+    // libFuzzer says while it writes the input down.
+    for ([_][]const u8{ time_limit.held_mark ++ "after 10000 ms, 3 ms of processor time", "==1== ERROR: libFuzzer: timeout after 10 seconds" }) |line| {
+        var signs: LogSigns = .{};
+        signs.read(line);
+        signs.read("==1== ERROR: libFuzzer: deadly signal");
+        const end = ChildEnd.of(abort, signs);
+        try std.testing.expectEqual(.stopped, end.cause);
+        try std.testing.expect(!std.mem.eql(u8, end.why(std.testing.failing_allocator), ""));
+    }
+    try std.testing.expectEqual(.stopped, ChildEnd.of(.{ .timed_out = true }, .{}).cause);
+    try std.testing.expectEqualStrings("roc_crash", ChildEnd.of(.{ .timed_out = true }, .{ .kind = "roc_crash" }).finding().?);
+    try std.testing.expectEqual(.stopped, ChildEnd.of(.{ .exit_code = 72 }, .{ .interrupted = true }).cause);
+    try std.testing.expectEqual(.host, ChildEnd.of(.{ .exit_code = 2 }, .{}).cause);
+    try std.testing.expectEqual(null, ChildEnd.of(.{ .exit_code = 2 }, .{}).finding());
 }
 
 fn monotonicMilliseconds() u64 {
@@ -1038,30 +1282,198 @@ pub fn setFromRecording(source: FromRecording) void {
 /// Whether the target's input is a recording of a run (`Model.trace_target`).
 /// Its declared recordings are then all that `check` and a suite run.
 var recorded_input = false;
+/// Whether the selected target has a property. A Bench workload has none.
+var checks_apply = true;
 
 pub fn setRecordedInput(recorded: bool) void {
     recorded_input = recorded;
 }
 
-/// What a trace target with no declared recording is told.
-const no_recording_message = "the trace target declares no recording, so nothing was checked; declare one in `examples`, or check a database with `validate`";
+/// What gives a target with no recorded input something to check.
+const no_example = "it declares no example and has no baseline; add an example to `examples`, or search for failures with `run`";
+const no_recording = "it declares no recording; add one to `examples`, or check a database with `validate`";
 
-/// A trace target is never fuzzed, so with no declared recording this
-/// command ran no input at all. That is no evidence, and it is not reported
-/// as a pass.
+/// Whether this command ran no input, because none is recorded. That is no
+/// evidence, and it is not reported as a pass.
 fn checkedNothing(report: Report) bool {
-    return recorded_input and report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
+    return report.examples.len == 0 and commandIs(report.command, "check") and commandIs(report.outcome, "passed");
 }
 
-/// Why a campaign that found nothing is no evidence, when libFuzzer could not
-/// see which code its inputs reached. Null when it could, and when a campaign
-/// found something, which stands however it was found.
-fn missingFeedback(status: []const u8, health: *const Health) ?[]const u8 {
-    if (commandIs(status, "finding") or @atomicLoad(u64, &health.attempted, .acquire) == 0 or health.coverage_read != 0) return null;
+const nothing_to_check = "nothing_to_check";
+
+/// Turn `report` into that of a command that had nothing to check.
+fn reportNothing(allocator: Allocator, report: *Report, targets: []const verdicts.Nothing) !void {
+    report.outcome = nothing_to_check;
+    report.nothing_to_check = targets;
+    var said: std.ArrayList(u8) = .empty;
+    for (targets, 0..) |one, i| {
+        if (targets.len > 1) try said.print(allocator, "{s}{s}: ", .{ if (i == 0) "" else "; ", one.target });
+        try said.appendSlice(allocator, one.reason);
+    }
+    report.error_message = said.items;
+}
+
+/// Why a campaign's inputs were no search, when libFuzzer could not see which
+/// code they reached. Null when it could.
+fn missingFeedback(health: *const Health) ?[]const u8 {
+    if (@atomicLoad(u64, &health.attempted, .acquire) == 0 or health.coverage_read != 0) return null;
     return if (health.coverage_built == 0)
         "exploration ran without coverage feedback, so it only tried random inputs; build the target with `roc build --fuzz`"
     else
         "exploration ran without coverage feedback, so it only tried random inputs: libFuzzer did not read the coverage counters of this `--fuzz` build; this is a defect in roc-star, please report it";
+}
+
+test "only a campaign that was judged in full has passed" {
+    const whole: Ending = .{ .attempted = 5, .accepted = 3 };
+    try std.testing.expectEqual(Judgement{ .outcome = .passed }, judge(whole));
+    const failed: ChildEnd = .{ .cause = .failed, .kind = "roc_crash" };
+    const read: ChildEnd = .{ .cause = .stopped, .signs = .{ .corpus_read = true } };
+    const Outcome = @FieldType(Judgement, "outcome");
+    const cases = [_]struct { Ending, Outcome, []const u8, []const u8 }{
+        // Nothing ran, or nothing was kept.
+        .{ .{}, .inconclusive, "", "" },
+        .{ .{ .attempted = 5 }, .inconclusive, "", "" },
+        // It ran and was not guided, or a limit was not judged.
+        .{ .{ .attempted = 5, .accepted = 3, .blind = "blind" }, .inconclusive, "blind", "" },
+        .{ .{ .attempted = 5, .accepted = 3, .growth = "growth" }, .inconclusive, "growth", "" },
+        // Its own time limit ended it.
+        .{ .{ .timed_out = true }, .inconclusive, "before the first input", "" },
+        .{ .{ .timed_out = true, .attempted = 5, .accepted = 5 }, .inconclusive, "corpus was being read", "" },
+        .{ .{ .timed_out = true, .end = read, .attempted = 5, .accepted = 5 }, .inconclusive, "was stopped", "" },
+        .{ .{ .timed_out = true, .end = read, .attempted = 5, .accepted = 4, .why = "an input ran" }, .inconclusive, "an input ran", "" },
+        // An input used up its time, or was given up before that.
+        .{ .{ .end = .{ .cause = .failed, .kind = "timeout" }, .attempted = 5, .accepted = 4 }, .finding, "", "timeout" },
+        .{ .{ .end = .{ .cause = .stopped }, .attempted = 5, .accepted = 4, .why = "held up" }, .inconclusive, "held up", "" },
+        // Something else ended it, or the host could not go on.
+        .{ .{ .end = .{ .cause = .stopped }, .attempted = 5, .accepted = 5 }, .inconclusive, "outside", "" },
+        .{ .{ .end = .{ .cause = .host }, .attempted = 5, .accepted = 5 }, .infrastructure_error, "", "" },
+        .{ .{ .end = .{ .cause = .failed, .kind = "unknown" } }, .infrastructure_error, "", "" },
+        // A finding stands, whatever else is missing.
+        .{ .{ .end = failed, .attempted = 5, .accepted = 3, .blind = "blind", .growth = "growth" }, .finding, "", "roc_crash" },
+        .{ .{ .end = failed }, .finding, "", "roc_crash" },
+    };
+    for (cases) |case| {
+        const judged = judge(case[0]);
+        try std.testing.expectEqual(case[1], judged.outcome);
+        if (case[2].len == 0) try std.testing.expectEqual(null, judged.reason) else try std.testing.expect(std.mem.indexOf(u8, judged.reason.?, case[2]) != null);
+        try std.testing.expectEqualStrings(case[3], judged.kind orelse "");
+        try std.testing.expectEqual(@as(u8, if (judged.outcome == .infrastructure_error) 2 else 1), outcomeExit(@tagName(judged.outcome)));
+        try std.testing.expect(!commandIs(judged.status(), "passed"));
+    }
+}
+
+const growth_option = "--max-growth=";
+
+/// The metrics this invocation set a growth limit on, separated by ", ".
+fn growthLimits(allocator: Allocator) !?[]const u8 {
+    var names: std.ArrayList(u8) = .empty;
+    for (performance_arguments) |argument| {
+        const value = valueAfter(argument, growth_option) orelse continue;
+        try names.print(allocator, "{s}{s}", .{ if (names.items.len == 0) "" else ", ", value[0 .. std.mem.indexOfScalar(u8, value, ':') orelse value.len] });
+    }
+    return if (names.items.len == 0) null else names.items;
+}
+
+/// Why a growth limit this invocation set is not known to hold: only the end
+/// of a worst-case search decides one, and not from every set of costs.
+/// `health` is null for a command that ran no search.
+fn unjudgedGrowth(allocator: Allocator, health: ?*const Health) !?[]const u8 {
+    const asked = try growthLimits(allocator) orelse return null;
+    const searched = health orelse return try std.fmt.allocPrint(allocator, "the growth limit on {s} was not judged: only a search for costly inputs can judge one, which needs `run` or `explore` and a `--fuzz` build", .{asked});
+    if (@atomicLoad(u64, &searched.growth_reported, .acquire) == 0) return try std.fmt.allocPrint(allocator, "the growth limit on {s} was not judged: the search did not reach its end", .{asked});
+    const length: usize = @intCast(@min(searched.growth_unjudged_length, searched.growth_unjudged.len));
+    if (length == 0) return null;
+    return try std.fmt.allocPrint(allocator, "the growth limit on {s} was not judged: the search found too few sizes of input, or costs that do not follow the size; search for longer, or allow larger inputs with `--max-input-size`", .{searched.growth_unjudged[0..length]});
+}
+
+/// How a campaign ended, as the supervisor saw it.
+const Ending = struct {
+    end: ChildEnd = .{ .cause = .passed },
+    timed_out: bool = false,
+    attempted: u64 = 0,
+    accepted: u64 = 0,
+    /// Why there is no verdict on the input that ran last, if it did not end.
+    why: ?[]const u8 = null,
+    /// See `missingFeedback` and `unjudgedGrowth`.
+    blind: ?[]const u8 = null,
+    growth: ?[]const u8 = null,
+};
+
+/// What a campaign proves. `reason` is null where the reader is told from the
+/// finding's own messages, from the log or from the counts.
+const Judgement = struct {
+    outcome: enum { passed, inconclusive, finding, infrastructure_error },
+    kind: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+
+    /// The word for `ExplorationReport.status`, which has none for an error.
+    fn status(self: Judgement) []const u8 {
+        return if (self.outcome == .infrastructure_error) "inconclusive" else @tagName(self.outcome);
+    }
+};
+
+/// The verdict on a campaign. Whatever was not run, not judged or cut short
+/// is never `passed`, and what ended the campaign from outside, its own time
+/// limit included, is never a finding against the program. A finding stands
+/// however it was found.
+fn judge(ending: Ending) Judgement {
+    if (ending.timed_out) {
+        return .{ .outcome = .inconclusive, .reason = if (ending.why) |why|
+            why
+        else if (ending.attempted == 0)
+            "the time ran out before the first input ran"
+        else if (!ending.end.signs.corpus_read)
+            "the time ran out while the saved corpus was being read, so no new input was tried; allow more with `--time`, or make the corpus smaller with `reduce-corpus`"
+        else
+            "the campaign did not end when its time was up, and was stopped" };
+    }
+    switch (ending.end.cause) {
+        .passed => {},
+        .stopped => return .{ .outcome = .inconclusive, .reason = ending.why orelse stopped_reason },
+        .host => return .{ .outcome = .infrastructure_error },
+        // libFuzzer leaves with a status of its own when it cannot start.
+        .failed => return if (ending.attempted == 0 and std.mem.eql(u8, ending.end.kind orelse "", "unknown"))
+            .{ .outcome = .infrastructure_error }
+        else
+            .{ .outcome = .finding, .kind = ending.end.kind },
+    }
+    if (ending.blind) |why| return .{ .outcome = .inconclusive, .reason = why };
+    if (ending.accepted == 0) return .{ .outcome = .inconclusive };
+    if (ending.growth) |why| return .{ .outcome = .inconclusive, .reason = why };
+    return .{ .outcome = .passed };
+}
+
+/// A campaign that passed its memory limit blames the input that ran when the
+/// engine looked, though the inputs before it may have used the memory. That
+/// input is a finding only if it passes the limit in a process of its own.
+/// `again` is how that run ended, or null if the input was too large to be
+/// captured.
+fn judgeMemory(again: ?ChildEnd) Judgement {
+    const end = again orelse return .{ .outcome = .inconclusive, .reason = "the campaign passed its memory limit, and the input that was running is too large to be run on its own" };
+    return switch (end.cause) {
+        .stopped => .{ .outcome = .inconclusive, .reason = stopped_reason },
+        .host => .{ .outcome = .infrastructure_error },
+        .failed => .{ .outcome = .finding, .kind = end.kind },
+        .passed => .{ .outcome = .inconclusive, .reason = "the campaign passed its memory limit, and the input that was running did not do so on its own; an input before it may have used the memory, or many together" },
+    };
+}
+
+test "a memory failure is a finding only of an input that fails on its own" {
+    const Case = struct { ?ChildEnd, []const u8, ?[]const u8 };
+    for ([_]Case{
+        .{ .{ .cause = .failed, .kind = "oom" }, "finding", "oom" },
+        // What it does on its own is what it does, whatever hid it before.
+        .{ .{ .cause = .failed, .kind = "roc_crash" }, "finding", "roc_crash" },
+        .{ .{ .cause = .passed }, "inconclusive", null },
+        .{ .{ .cause = .stopped }, "inconclusive", null },
+        .{ .{ .cause = .host }, "infrastructure_error", null },
+        .{ null, "inconclusive", null },
+    }) |case| {
+        const judged = judgeMemory(case[0]);
+        try std.testing.expectEqualStrings(case[1], @tagName(judged.outcome));
+        try std.testing.expectEqualDeep(case[2], judged.kind);
+        try std.testing.expectEqual(judged.outcome == .inconclusive, judged.reason != null);
+    }
 }
 
 /// Budgets and worst-case search options (src/perf/search.zig), forwarded to
@@ -1263,6 +1675,7 @@ fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path:
     }
     const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
     const enclosed_by_suite = suite_wire.active();
+    try supervision.beginSupervising();
     var child = try std.process.spawn(io(), .{
         .argv = child_argv,
         .stdin = .ignore,
@@ -1351,6 +1764,44 @@ fn stopProcessGroup(process_group: std.c.pid_t) !void {
     }
 }
 
+/// What the examples prove together: a finding stands, and one that did not
+/// run to its end, or that decided nothing, leaves the rest without a verdict.
+fn examplesOutcome(examples: []const ExampleReport) []const u8 {
+    var result: []const u8 = "passed";
+    for (examples) |example| {
+        if (commandIs(example.outcome, "passed")) continue;
+        if (commandIs(example.outcome, "error")) {
+            result = "infrastructure_error";
+        } else if (commandIs(example.outcome, "stopped") or example.undecided != null) {
+            if (commandIs(result, "passed")) result = "inconclusive";
+        } else return "finding";
+    }
+    return result;
+}
+
+test "an example that did not run to its end is neither a pass nor a finding" {
+    const cases = [_]struct { []const []const u8, []const u8, u8 }{
+        .{ &.{ "passed", "passed" }, "passed", 0 },
+        .{ &.{ "passed", "stopped" }, "inconclusive", 1 },
+        .{ &.{ "stopped", "error", "passed" }, "infrastructure_error", 2 },
+        .{ &.{ "error", "stopped" }, "infrastructure_error", 2 },
+        .{ &.{ "passed", "undecided" }, "inconclusive", 1 },
+        .{ &.{ "undecided", "error" }, "infrastructure_error", 2 },
+        .{ &.{ "undecided", "rejected" }, "finding", 1 },
+        .{ &.{ "stopped", "error", "crash" }, "finding", 1 },
+        .{ &.{"rejected"}, "finding", 1 },
+        .{ &.{"timeout"}, "finding", 1 },
+        .{ &.{"incomplete_observations"}, "finding", 1 },
+    };
+    for (cases) |case| {
+        var reports: [3]ExampleReport = undefined;
+        for (case[0], reports[0..case[0].len]) |outcome, *one| one.* = .{ .name = "", .revision = "", .input_sha256 = "", .input_path = "", .outcome = outcome, .undecided = if (commandIs(outcome, "undecided")) "why" else null, .termination = .{} };
+        const outcome = examplesOutcome(reports[0..case[0].len]);
+        try std.testing.expectEqualStrings(case[1], outcome);
+        try std.testing.expectEqual(case[2], outcomeExit(outcome));
+    }
+}
+
 const ExampleReport = struct {
     name: []const u8,
     revision: []const u8,
@@ -1375,18 +1826,6 @@ const ExampleReport = struct {
     /// is `undecided`.
     undecided: ?[]const u8 = null,
 };
-
-/// Whether some example did not pass and none of those failed: a trace target
-/// left every one of them undecided.
-fn onlyUndecided(examples: []const ExampleReport) bool {
-    var found = false;
-    for (examples) |example| {
-        if (commandIs(example.outcome, "passed")) continue;
-        if (example.undecided == null) return false;
-        found = true;
-    }
-    return found;
-}
 
 /// The first input that reached a goal: a declared example, an input of the
 /// corpus exploration started from (which includes copies of the examples), or
@@ -1500,6 +1939,8 @@ const Report = struct {
     preparation: PreparationReport = .{},
     configuration: Configuration = .{},
     goals: GoalsReport = .{},
+    /// The selected targets that had nothing to check.
+    nothing_to_check: []const verdicts.Nothing = &.{},
     /// What the target cannot try, however long it runs.
     limits: []const []const u8 = &.{},
 };
@@ -1533,6 +1974,10 @@ const ExplorationDiagnostics = struct {
     raw_breadcrumbs: ?[]const u8 = null,
     /// Set when the campaign ran blind (see `missingFeedback`).
     missing_feedback: ?[]const u8 = null,
+    /// Why the campaign is inconclusive (see `judge`).
+    reason: ?[]const u8 = null,
+    /// The campaign could not run, which `ExplorationReport.status` cannot say.
+    host_failed: bool = false,
     walk_events_listed: u64 = 0,
 };
 
@@ -1637,7 +2082,7 @@ fn checkShownDrift(allocator: Allocator, executable: []const u8, example: Exampl
     if (example.shown_sha256.len == 0) return null;
     const shown_path = std.fmt.allocPrint(allocator, "{s}/example-{d}-shown.txt", .{ report_dir, index }) catch return null;
     const argv = [_][]const u8{ executable, "__quality-worker", input_path, shown_path, "show" };
-    const result = runChild(allocator, &argv, log_path, timeout_ms) catch {
+    const result = runChild(allocator, &argv, log_path, inputDeadline(timeout_ms)) catch {
         return .{ .example = example.name, .expected_sha256 = example.shown_sha256, .actual_sha256 = "", .show_failed = true };
     };
     if (!result.passed()) {
@@ -1664,7 +2109,7 @@ fn runWalkDiagnosticReplay(allocator: Allocator, executable: []const u8, input_p
     defer mapping.unmap();
     var env = childEnviron(allocator, "ROC_STAR_WALK_DIAGNOSTIC", "1") catch return null;
     defer env.deinit();
-    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", "no-leaks", shared_path };
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", "no-leaks", "0", shared_path };
     _ = runChildObservedEnv(allocator, &argv, log_path, timeout_ms, null, &env) catch return null;
     const health = mapping.health;
     if (health.breadcrumb_length == 0 or health.breadcrumb_sequence % 2 != 0) return null;
@@ -1727,6 +2172,89 @@ const Provenance = struct {
     platform_sha256: ?[]const u8 = null,
 };
 
+const default_memory_limit = 2048;
+
+/// Why this option cannot be used, or null. libFuzzer reads its numbers into
+/// 32 bits and cuts off what does not fit, or stops at the first letter, so a
+/// typing error would change a campaign without a word.
+pub fn optionProblem(allocator: Allocator, arg: []const u8) !?[]const u8 {
+    const Number = struct { []const u8, u64, u64, []const u8 };
+    const most = std.math.maxInt(i32);
+    for ([_]Number{
+        .{ "--memory-limit=", 0, most, "MiB, or 0 for no limit" },
+        .{ "--seed=", 0, std.math.maxInt(u32), "" },
+        .{ "--runs=", 0, most, "inputs" },
+        .{ "--time=", 0, most, "seconds" },
+        .{ "--timeout=", 1, most, "seconds" },
+        .{ "--max-input-size=", 1, max_input_len, "bytes" },
+    }) |number| {
+        const text = valueAfter(arg, number[0]) orelse continue;
+        const value = std.fmt.parseUnsigned(u64, text, 10) catch null;
+        if (value) |n| if (n >= number[1] and n <= number[2] and std.mem.indexOfScalar(u8, text, '_') == null) return null;
+        return try std.fmt.allocPrint(allocator, "{s} needs a whole number from {d} to {d}{s}{s}, not `{s}`", .{ number[0][0 .. number[0].len - 1], number[1], number[2], if (number[3].len == 0) "" else " ", number[3], text });
+    }
+    const path = valueAfter(arg, "--dictionary=") orelse return null;
+    if (path.len == 0) return "--dictionary needs a file";
+    const text = readFile(allocator, path, max_json_len) catch return try std.fmt.allocPrint(allocator, "cannot read the dictionary {s}", .{path});
+    return dictionaryProblem(allocator, path, text);
+}
+
+/// The rules of libFuzzer, which gives up on a dictionary it cannot read.
+fn dictionaryProblem(allocator: Allocator, path: []const u8, text: []const u8) !?[]const u8 {
+    const space = " \t\r\n\x0b\x0c";
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var number: usize = 0;
+    var entries: usize = 0;
+    while (lines.next()) |raw| {
+        number += 1;
+        const line = std.mem.trim(u8, raw, space);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!dictionaryEntry(line)) return try std.fmt.allocPrint(allocator, "line {d} of the dictionary {s} is not an entry: write it as \"text\" or name=\"text\", with \\\\, \\\" and \\xAB for other bytes", .{ number, path });
+        entries += 1;
+    }
+    return if (entries == 0) try std.fmt.allocPrint(allocator, "the dictionary {s} has no entries", .{path}) else null;
+}
+
+fn dictionaryEntry(line: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, line, '"') orelse return false;
+    if (line.len < open + 3 or line[line.len - 1] != '"') return false;
+    const token = line[open + 1 .. line.len - 1];
+    var at: usize = 0;
+    while (at < token.len) : (at += 1) {
+        if (!std.ascii.isPrint(token[at]) and !std.ascii.isWhitespace(token[at])) return false;
+        if (token[at] != '\\') continue;
+        const rest = token[at + 1 ..];
+        if (rest.len >= 1 and (rest[0] == '\\' or rest[0] == '"')) {
+            at += 1;
+        } else if (rest.len >= 3 and rest[0] == 'x' and std.ascii.isHex(rest[1]) and std.ascii.isHex(rest[2])) {
+            at += 3;
+        } else return false;
+    }
+    return true;
+}
+
+test "an option that libFuzzer would misread is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "--memory-limit=0", "--memory-limit=2048", "--seed=4294967295", "--runs=0", "--time=0", "--timeout=1", "--max-input-size=1", "--detailed", "" }) |good| try std.testing.expectEqual(@as(?[]const u8, null), try optionProblem(arena, good));
+    for ([_][]const u8{ "--memory-limit=2g", "--memory-limit=", "--memory-limit=-1", "--memory-limit=4294967296", "--seed=4294967296", "--seed=abc", "--runs=2147483648", "--runs=1_000", "--time=1.5", "--timeout=0", "--timeout=99999999999999999999", "--max-input-size=0", "--dictionary=", "--dictionary=no/such/file" }) |bad| try std.testing.expect((try optionProblem(arena, bad)) != null);
+    for ([_][]const u8{ "\"a\"", "# a comment\n\n  name=\"a\\x0A\\\\\\\"\"  \r\n", "\"a b\"\n" }) |good| try std.testing.expectEqual(@as(?[]const u8, null), try dictionaryProblem(arena, "d", good));
+    for ([_][]const u8{ "", "# nothing\n", "word", "\"\"", "\"a", "\"a\\n\"", "\"a\\x0\"", "\"good\"\nbad\n" }) |bad| try std.testing.expect((try dictionaryProblem(arena, "d", bad)) != null);
+}
+
+/// Why `command` cannot obey this option, which it would otherwise ignore.
+fn optionElsewhere(command: []const u8, arg: []const u8) ?[]const u8 {
+    const searching = commandIs(command, "run") or commandIs(command, "explore");
+    if (!searching and std.mem.startsWith(u8, arg, "--seed=")) return "--seed applies only to run and explore, which make inputs up";
+    if (!searching and std.mem.startsWith(u8, arg, "--dictionary=")) return "--dictionary applies only to run and explore, which make inputs up";
+    if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
+        for ([_][]const u8{ "run", "explore", "check", "accept", "replay", "measure" }) |known| if (commandIs(command, known)) return null;
+        return "--memory-limit applies only to run, explore, check, accept, replay and measure";
+    }
+    return null;
+}
+
 const Options = struct {
     command: []const u8,
     arguments: []const []const u8 = &.{},
@@ -1743,6 +2271,8 @@ const Options = struct {
     corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
+    /// In MiB. A campaign has a limit of `default_memory_limit` without one.
+    memory_limit: ?u64 = null,
     time_seconds: ?u64 = null,
     provenance: Provenance = .{},
 };
@@ -1764,6 +2294,7 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             options.suite_shrink = true;
             continue;
         }
+        if (optionElsewhere(options.command, arg) orelse try optionProblem(allocator, arg)) |why| fail(why);
         if (valueAfter(arg, "--report-dir=")) |v| {
             if (options.report_dir != null or v.len == 0) return error.InvalidReportDirectory;
             options.report_dir = v;
@@ -1811,7 +2342,10 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             if (v.len != 64 or options.provenance.platform_sha256 != null) return error.InvalidProvenance;
             for (v) |byte| if (!std.ascii.isHex(byte)) return error.InvalidProvenance;
             options.provenance.platform_sha256 = v;
-        } else if (std.mem.startsWith(u8, arg, "--memory-limit=") or std.mem.startsWith(u8, arg, "--dictionary=") or std.mem.startsWith(u8, arg, "--seed=")) {
+        } else if (valueAfter(arg, "--memory-limit=")) |v| {
+            options.memory_limit = try std.fmt.parseUnsigned(u64, v, 10);
+            try exploration_args.append(allocator, arg);
+        } else if (std.mem.startsWith(u8, arg, "--dictionary=") or std.mem.startsWith(u8, arg, "--seed=")) {
             try exploration_args.append(allocator, arg);
         } else if (std.mem.eql(u8, arg, "--print-final-stats")) {
             // The exploration worker always records final counters.
@@ -1900,8 +2434,9 @@ pub fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]con
 }
 
 fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter) noreturn {
-    if (argc < 5 or argc > 8) fail("invalid worker protocol");
-    if (argc == 8) attachHealth(std.mem.span(argv[7])) catch |err| failError(err);
+    if (argc < 5 or argc > 10) fail("invalid worker protocol");
+    if (argc >= 8) time_limit.set(std.fmt.parseUnsigned(u64, std.mem.span(argv[7]), 10) catch fail("invalid worker protocol"));
+    if (argc >= 9) attachHealth(std.mem.span(argv[8])) catch |err| failError(err);
     if (argc >= 7) worker_leaks = !commandIs(std.mem.span(argv[6]), "no-leaks");
     const input = readFile(allocator, std.mem.span(argv[2]), max_recording_len) catch |err| failError(err);
     const output = std.mem.span(argv[3]);
@@ -1914,7 +2449,9 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
         std.c._exit(0);
     }
     if (!commandIs(mode, "run")) fail("invalid worker mode");
+    if (argc == 10 and !memory_limit.watch(std.fmt.parseUnsigned(u64, std.mem.span(argv[9]), 10) catch fail("invalid worker protocol"))) fail("--memory-limit cannot be kept: this program needs more than that before it reads an input, or this system does not say how much a program uses");
     const result = adapter.run_one(allocator, input, capture) catch |err| failError(err);
+    memory_limit.enforce();
     const observations = std.json.parseFromSlice(std.json.Value, allocator, result.observations_json, .{}) catch |err| failError(err);
     const diagnostic = if (result.diagnostics_json) |bytes| (std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| failError(err)).value else null;
     const wire = WorkerWire{
@@ -1966,7 +2503,7 @@ pub fn declaredGoals(allocator: Allocator, executable: []const u8, output_path: 
     std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io(), output_path) catch {};
     const argv = [_][]const u8{ executable, "__quality-goals", output_path };
-    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    const termination = try runChild(allocator, &argv, log_path, time_limit.patience(timeout_ms));
     if (termination.timed_out) return error.GoalInventoryTimeout;
     if (!termination.passed()) return error.GoalInventoryFailed;
     const bytes = try readFile(allocator, output_path, max_json_len);
@@ -1980,7 +2517,8 @@ fn prepareSupervised(allocator: Allocator, executable: []const u8, report_dir: [
     const output = try std.fs.path.join(allocator, &.{ report_dir, "prepared-examples.json" });
     const arguments = [_][]const u8{ executable, "__quality-prepare", output };
     const log_start = try logSize(log_path);
-    const termination = try runChild(allocator, &arguments, log_path, timeout_ms);
+    // A machine under load must not turn this into an error.
+    const termination = try runChild(allocator, &arguments, log_path, time_limit.patience(timeout_ms));
     const span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     const evidence = PreparationReport{ .status = if (termination.passed()) "passed" else "failed", .termination = termination, .finding_kind = try classifyFinding(allocator, log_path, span, termination), .log = span, .error_message = if (termination.timed_out) "ExamplePreparationTimeout" else if (termination.signal != null) "ExamplePreparationCrash" else if (!termination.passed()) "ExamplePreparationFailed" else null };
     if (!termination.passed()) return .{ .evidence = evidence };
@@ -2051,13 +2589,14 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     const mapping = try mapHealth(allocator, shared_path, .ordinary);
     defer mapping.unmap();
     const health = mapping.health;
-    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", if (options.detailed) "detailed" else "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", shared_path };
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", if (options.detailed) "detailed" else "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", try milliseconds(allocator, options.timeout_ms), shared_path, try std.fmt.allocPrint(allocator, "{d}", .{options.memory_limit orelse 0}) };
     const log_start = try logSize(log_path);
     const started = monotonicMilliseconds();
-    const termination = try runChild(allocator, &argv, log_path, options.timeout_ms);
+    const termination = try runChild(allocator, &argv, log_path, inputDeadline(options.timeout_ms));
     emitModelStats(health);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
-    var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed", .termination = termination, .duration_ms = if (suite_wire.active()) monotonicMilliseconds() - started else null, .finding_kind = try classifyFinding(allocator, log_path, log_span, termination), .log = log_span };
+    const end = try ChildEnd.read(allocator, log_path, log_span, termination);
+    var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = end.outcome(termination), .termination = termination, .duration_ms = if (suite_wire.active()) monotonicMilliseconds() - started else null, .finding_kind = end.finding(), .log = log_span };
     var diag: ExampleDiagnostics = .{ .walk_events_listed = health.walk_events_listed };
     if (health.observation_initialized != 0) if (adapter.original_snapshot) |snapshot| {
         const snapshot_json = try snapshot(allocator, &health.observation_storage);
@@ -2161,23 +2700,25 @@ pub fn runSavedInput(allocator: Allocator, executable: []const u8, input_path: [
     // A result left by an earlier worker must never be read as this one's.
     std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
-    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", if (detect_leaks) "leaks" else "no-leaks" };
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", if (detect_leaks) "leaks" else "no-leaks", try milliseconds(allocator, timeout_ms) };
     const log_start = try logSize(log_path);
     const started = monotonicMilliseconds();
-    const termination = try runChild(allocator, &argv, log_path, timeout_ms);
+    const termination = try runChild(allocator, &argv, log_path, inputDeadline(timeout_ms));
     const span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
+    const end = try ChildEnd.read(allocator, log_path, span, termination);
     var run = SavedInputRun{
-        .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed",
-        .finding_kind = try classifyFinding(allocator, log_path, span, termination),
+        .outcome = end.outcome(termination),
+        // Its caller reports a run that proves nothing as an error.
+        .finding_kind = if (end.cause == .stopped) "infrastructure_error" else end.kind,
         .exit_code = termination.exit_code,
         .signal = termination.signal,
-        .timed_out = termination.timed_out,
+        .timed_out = commandIs(end.kind orelse "", "timeout"),
         .duration_ms = monotonicMilliseconds() - started,
         .log_offset = span.offset,
         .log_length = span.length,
     };
     const facts = logFacts(allocator, log_path, span);
-    run.messages = if (facts.messages.len != 0) facts.messages else facts.tail;
+    run.messages = if (end.cause == .stopped) try allocator.dupe([]const u8, &.{end.why(allocator)}) else if (facts.messages.len != 0) facts.messages else facts.tail;
     if (!termination.passed()) return run;
     const bytes = readFile(allocator, result_path, max_json_len) catch {
         run.outcome = "incomplete_observations";
@@ -2219,6 +2760,27 @@ fn corpusDigests(allocator: Allocator, corpus: []const u8) ![]const [32]u8 {
 fn containsDigest(digests: []const [32]u8, digest: [32]u8) bool {
     for (digests) |candidate| if (std.mem.eql(u8, &candidate, &digest)) return true;
     return false;
+}
+
+fn milliseconds(allocator: Allocator, count: u64) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{d}", .{count});
+}
+
+/// How long to wait for a worker that holds its one input to `limit` itself.
+fn inputDeadline(limit: u64) u64 {
+    return time_limit.patience(limit) +| 10_000;
+}
+
+/// Why nothing is known about the input that ran when the campaign's time was
+/// up, or null when none ran for long.
+fn cutShort(allocator: Allocator, health: *const Health, limit: u64) !?[]const u8 {
+    if (@atomicLoad(u64, &health.attempted, .acquire) <= @atomicLoad(u64, &health.accepted, .acquire) + @atomicLoad(u64, &health.rejected, .acquire)) return null;
+    const wall = @atomicLoad(u64, &health.input_used.wall_ms, .acquire);
+    if (wall < limit) return null;
+    const cpu = @atomicLoad(u64, &health.input_used.cpu_ms, .acquire);
+    const after = @as(f64, @floatFromInt(wall)) / 1000;
+    if (cpu == time_limit.unknown) return try std.fmt.allocPrint(allocator, "the time ran out while one input had been running for {d:.1} s; replay it to see whether it ends", .{after});
+    return try std.fmt.allocPrint(allocator, "the time ran out while one input had been running for {d:.1} s, of which it got {d:.1} s of processor time; replay it to see whether it ends", .{ after, @as(f64, @floatFromInt(cpu)) / 1000 });
 }
 
 fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const u8, log_path: []const u8, options: Options, examples: []const Example, tally: GoalTally, adapter: Adapter, diag_out: ?*ExplorationDiagnostics) !ExplorationReport {
@@ -2267,13 +2829,22 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         .accepted = @atomicLoad(u64, &health.accepted, .acquire),
         .rejected = @atomicLoad(u64, &health.rejected, .acquire),
         .termination = termination,
-        .finding_kind = try classifyFinding(allocator, log_path, log_span, termination),
         .log = log_span,
     };
-    report.status = if (!termination.passed()) "finding" else if (report.accepted == 0) "inconclusive" else "passed";
     report.coverage_counters = health.coverage_read;
-    const blind = missingFeedback(report.status, health);
-    if (blind != null) report.status = "inconclusive";
+    const blind = missingFeedback(health);
+    const campaign_end = try ChildEnd.read(allocator, log_path, log_span, termination);
+    var judged = judge(.{
+        .end = campaign_end,
+        .timed_out = termination.timed_out,
+        .attempted = report.attempted,
+        .accepted = report.accepted,
+        .why = if (termination.timed_out) try cutShort(allocator, health, options.timeout_ms) else if (campaign_end.cause == .stopped) campaign_end.why(allocator) else null,
+        .blind = blind,
+        .growth = try unjudgedGrowth(allocator, health),
+    });
+    report.status = judged.status();
+    report.finding_kind = judged.kind;
     // The worker counted inputs it kept, so the tally stands however it ended.
     // An inventory of another size means it never reached its first input.
     if (health.goal_count == tally.goals.len) for (tally.goals, 0..) |goal, index| {
@@ -2313,6 +2884,27 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         report.original_input_sha256 = try allocator.dupe(u8, &std.fmt.bytesToHex(health.input_sha256, .lower));
         report.original_input_complete = health.input_sequence % 2 == 0 and health.input_captured == health.input_length;
     }
+    if (judged.kind) |kind| if (commandIs(kind, "oom")) {
+        const start = try logSize(log_path);
+        var again: ?ChildEnd = null;
+        var ended: ChildResult = .{};
+        if (report.original_input_complete) {
+            const result_path = try std.fs.path.join(allocator, &.{ report_dir, "repeated.json" });
+            const repeat_path = try std.fs.path.join(allocator, &.{ report_dir, "repeated.shared" });
+            const repeated = try mapHealth(allocator, repeat_path, .ordinary);
+            defer repeated.unmap();
+            ended = try runChild(allocator, &.{ executable, "__quality-worker", report.original_input.?, result_path, "run", "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", try milliseconds(allocator, options.timeout_ms), repeat_path, try std.fmt.allocPrint(allocator, "{d}", .{options.memory_limit orelse default_memory_limit}) }, log_path, inputDeadline(options.timeout_ms));
+            again = try ChildEnd.read(allocator, log_path, .{ .offset = start, .length = (try logSize(log_path)) - start }, ended);
+        }
+        judged = judgeMemory(again);
+        report.status = judged.status();
+        report.finding_kind = judged.kind;
+        // The run on its own is what a replay shows, so its words count.
+        if (again) |end| if (end.cause == .host or end.cause == .failed) {
+            report.log = .{ .offset = start, .length = (try logSize(log_path)) - start };
+            report.termination = ended;
+        };
+    };
     if (health.breadcrumb_length != 0) {
         const count: usize = @intCast(@min(health.breadcrumb_length, health.breadcrumb.len));
         const raw = health.breadcrumb[0..count];
@@ -2344,7 +2936,9 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         }
     }
     if (diag_out) |out| {
-        out.missing_feedback = blind;
+        out.missing_feedback = if (judged.outcome == .inconclusive) blind else null;
+        out.reason = judged.reason;
+        out.host_failed = judged.outcome == .infrastructure_error;
         const decode_rej = @min(report.rejected, @atomicLoad(u64, &health.decode_rejected, .acquire));
         out.decode_rejected = decode_rej;
         out.property_rejected = report.rejected - decode_rej;
@@ -2385,6 +2979,11 @@ fn walkLimit(allocator: Allocator, diag: ReportDiagnostics) !?[]const u8 {
 
 fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
     var message: std.ArrayList(u8) = .empty;
+    if (commandIs(report.outcome, nothing_to_check)) {
+        for (diag.failure.?.next) |next| try message.print(allocator, "To {s}: {s}\n", .{ next[0], next[1] });
+        try message.print(allocator, "Report: {s}/report.json\n", .{report_dir});
+        return writeFd(2, message.items);
+    }
     try message.print(allocator, "{s}: {s}; baseline {s}; examples {d}; exploration {s} (attempted {d}, accepted {d}, rejected {d})", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
     if (report.goals.declared != 0) try message.print(allocator, "; {s} {d} of {d} goals", .{ if (commandIs(report.goals.status, "not_graded")) "this input reached" else "reached", report.goals.reached, report.goals.declared });
     try message.append(allocator, '\n');
@@ -2473,20 +3072,37 @@ fn inputReason(allocator: Allocator, kind: ?[]const u8, messages: []const []cons
     return verdicts.reason(allocator, kind, messages);
 }
 
+/// What gives the targets of a report with nothing to check a result.
+fn nothingNext(allocator: Allocator, report: Report) ![]const [2][]const u8 {
+    const flag: []const []const u8 = if (agent.enabled) &.{agent.flag} else &.{};
+    if (!checks_apply) {
+        const names = try allocator.alloc([]const u8, report.nothing_to_check.len);
+        for (names, report.nothing_to_check) |*name, one| name.* = one.target;
+        return try allocator.dupe([2][]const u8, &.{.{ "measure it", commands.line(allocator, concat(allocator, concat(allocator, &.{ display_executable, "bench" }, names), flag)) }});
+    }
+    const wanted: []const []const u8 = if (recorded_input) &.{ "validate", "DB", "--query-file=QUERY.sql" } else &.{"run"};
+    return try allocator.dupe([2][]const u8, &.{.{ if (recorded_input) "check the recordings a query makes from a database" else "search for a failing input", agentCommand(allocator, report.target, concat(allocator, wanted, flag)) }});
+}
+
 /// What `report` failed on, or null when it passed. Rendering the input starts
 /// the target once more, so it is asked for only where it is shown.
 fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8, render: bool) !?Failure {
     if (commandIs(report.outcome, "passed")) return null;
+    if (commandIs(report.outcome, nothing_to_check)) return .{ .reason = report.error_message.?, .next = try nothingNext(allocator, report) };
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
     const single_input = commandIs(report.command, "replay") or commandIs(report.command, "measure");
-    const undecided = onlyUndecided(report.examples);
+    const stopped = commandIs(report.outcome, "inconclusive");
     for (report.examples) |example| {
-        if (commandIs(example.outcome, "passed")) continue;
+        if (stopped and commandIs(example.outcome, "stopped")) return try failureOn(allocator, report, .{
+            .reason = report.error_message orelse stopped_reason,
+            .input_path = if (single_input) example.name else example.input_path,
+        }, "rejected", !single_input, false);
         if (example.undecided) |why| {
             // An example that failed says more.
-            if (!undecided) continue;
+            if (!stopped) continue;
             return .{ .reason = if (single_input) why else try std.fmt.allocPrint(allocator, "example {s}: {s}", .{ example.name, why }), .input_path = if (single_input) example.name else example.input_path };
         }
+        if (example.finding_kind == null and !commandIs(example.outcome, "rejected")) continue;
         const messages = logFacts(allocator, log_path, example.log).messages;
         const reason = try inputReason(allocator, example.finding_kind, messages, example.diagnostics);
         return try failureOn(allocator, report, .{
@@ -2502,8 +3118,11 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
         const trace: ?std.json.Value = if (report.exploration.original_trace) |path| (if (readFile(allocator, path, max_json_len)) |bytes| std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always }) catch null else |_| null) else null;
         return try failureOn(allocator, report, .{ .reason = try inputReason(allocator, kind, facts.messages, trace), .messages = facts.messages, .input_path = facts.witness orelse complete }, kind, true, render);
     }
+    // The input that was running when the campaign was stopped is a lead.
+    if (stopped and report.exploration.original_input_complete) if (report.exploration.termination) |ended| if (!ended.passed())
+        return try failureOn(allocator, report, .{ .reason = report.error_message orelse stopped_reason, .input_path = report.exploration.original_input }, "rejected", true, false);
     if (report.error_message) |message| {
-        const said = if (commandIs(report.outcome, "infrastructure_error")) logFacts(allocator, log_path, report.preparation.log orelse .{}).messages else &.{};
+        const said = if (commandIs(report.outcome, "infrastructure_error") and report.preparation.error_message != null) logFacts(allocator, log_path, report.preparation.log orelse .{}).messages else &.{};
         return .{ .reason = if (said.len != 0) try verdicts.reason(allocator, "infrastructure_error", said) else message, .messages = said };
     }
     const comparison = report.baseline_comparison;
@@ -2517,6 +3136,17 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
     return .{ .reason = "The run ended without saying why" };
 }
 
+/// Whether `minimize` and `retain` take an input of this size.
+fn retainable(path: []const u8) bool {
+    return (std.Io.Dir.cwd().statFile(io(), path, .{}) catch return false).size <= max_input_len;
+}
+
+/// Whether a growth limit was broken: by many inputs together, so no replay of
+/// one can show it.
+fn isGrowth(messages: []const []const u8) bool {
+    return messages.len != 0 and std.mem.startsWith(u8, messages[0], "[roc-star budget exceeded] growth");
+}
+
 fn hasBytes(path: []const u8) bool {
     return (std.Io.Dir.cwd().statFile(io(), path, .{}) catch return false).size > 0;
 }
@@ -2526,26 +3156,28 @@ fn failureOn(allocator: Allocator, report: Report, failure: Failure, kind: []con
     const path = failure.input_path orelse return result;
     if (render) result.shown = renderShown(allocator, path);
     var next: std.ArrayList([2][]const u8) = .empty;
-    const budgets = budgetArguments(allocator);
-    const alone = !commandIs(kind, "oom") and !std.mem.startsWith(u8, if (failure.messages.len == 0) "" else failure.messages[0], "[roc-star budget exceeded] growth");
-    if (replayable and alone) try next.append(allocator, .{ "replay it", agentCommand(allocator, report.target, concat(allocator, &.{ "replay", path }, budgets)) });
+    const budgets = concat(allocator, budgetArguments(allocator), timeArguments(allocator, report));
+    const alone = !isGrowth(failure.messages);
+    if (replayable and alone) try next.append(allocator, .{ "replay it", agentCommand(allocator, report.target, replayArguments(allocator, report, path)) });
     // The minimizer runs inputs as exploration does, without crash probes.
     const probed = for (failure.messages) |line| {
         if (std.mem.startsWith(u8, line, "[roc crashed] crash contract ")) break true;
     } else false;
-    if (alone and !probed and canMinimize(kind) and hasBytes(path)) try next.append(allocator, .{ "find a smaller input", agentCommand(allocator, report.target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, budgets)) });
-    if (!commandIs(kind, "rejected")) try next.append(allocator, .{ "keep it as an example", agentCommand(allocator, report.target, &.{ "retain", path, retainedName(allocator, path), "--output=.roc-star/retained" }) });
+    if (alone and !probed and canMinimize(kind) and retainable(path) and hasBytes(path)) try next.append(allocator, .{ "find a smaller input", agentCommand(allocator, report.target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, budgets)) });
+    if (!commandIs(kind, "rejected") and retainable(path)) try next.append(allocator, .{ "keep it as an example", agentCommand(allocator, report.target, &.{ "retain", path, retainedName(allocator, path), "--output=.roc-star/retained" }) });
     result.next = next.items;
     return result;
 }
 
 /// The verdict on stdout of the commands that give one (verdict.zig).
 fn printVerdict(allocator: Allocator, report: Report, failure: ?Failure) !void {
+    if (commandIs(report.outcome, nothing_to_check)) return verdicts.say(try verdicts.formatNothing(allocator, report.nothing_to_check));
     for ([_][]const u8{ "check", "run", "replay" }) |command| {
         if (commandIs(report.command, command)) break;
     } else return;
     const word: verdicts.Verdict = if (commandIs(report.outcome, "passed")) .passed else if (commandIs(report.outcome, "inconclusive")) .inconclusive else if (commandIs(report.outcome, "infrastructure_error")) .@"error" else .failed;
     verdicts.say(try verdicts.format(allocator, report.target, word, if (failure) |f| f.reason else null, if (failure) |f| f.shown else null));
+    verdicts.say(try verdicts.formatUnchecked(allocator, report.nothing_to_check));
 }
 
 /// A goal name inside a Markdown table cell or list item.
@@ -2721,6 +3353,11 @@ fn explorationPlateau(report: Report, diag: ExplorationDiagnostics) bool {
 }
 
 fn emitSuiteDiagnosticNotes(allocator: Allocator, report: Report, diag: ReportDiagnostics) void {
+    if (commandIs(report.outcome, "inconclusive") and report.exploration.original_input_complete) if (report.exploration.termination) |ended| if (!ended.passed()) {
+        // Not a finding: the recording keeps the input that was running.
+        _ = emitSuiteWitness(allocator, report.exploration.original_input.?, null);
+        suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "campaign_stopped", .trust_level = "degraded", .message = std.fmt.allocPrint(allocator, "The input that was running is kept as a lead, and is not a finding: {s}", .{report.error_message orelse stopped_reason}) catch stopped_reason, .details = .{ .input_sha256 = report.exploration.original_input_sha256 } });
+    };
     if (diag.exploration.missing_feedback) |why| suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "no_coverage_feedback", .trust_level = "degraded", .message = why });
     for (diag.examples, 0..) |ex, idx| {
         const name = if (idx < report.examples.len) report.examples[idx].name else "example";
@@ -2803,6 +3440,8 @@ fn saveReportWith(allocator: Allocator, given: Report, report_dir: []const u8, e
             (if (commandIs(report.baseline_status, "improved")) 5 else 0)
         else if (commandIs(report.outcome, "inconclusive"))
             1
+        else if (commandIs(report.outcome, nothing_to_check))
+            6
         else if (commandIs(report.outcome, "infrastructure_error"))
             3
         else
@@ -2954,6 +3593,33 @@ fn budgetArguments(allocator: Allocator) []const []const u8 {
     return parts.items;
 }
 
+/// The arguments that replay `path` as `report` ran it: its budgets and the
+/// limits that were not the usual ones.
+fn replayArguments(allocator: Allocator, report: Report, path: []const u8) []const []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    parts.appendSlice(allocator, &.{ "replay", path }) catch {};
+    parts.appendSlice(allocator, budgetArguments(allocator)) catch {};
+    parts.appendSlice(allocator, timeArguments(allocator, report)) catch {};
+    const used: ?u64 = if (memoryUsed(report)) default_memory_limit else null;
+    if (recorded_memory_limit orelse used) |limit| parts.append(allocator, std.fmt.allocPrint(allocator, "--memory-limit={d}", .{limit}) catch return parts.items) catch {};
+    if (!report.configuration.leak_detection) parts.append(allocator, "--no-detect-leaks") catch {};
+    return parts.items;
+}
+
+fn timeArguments(allocator: Allocator, report: Report) []const []const u8 {
+    const limit = report.configuration.invocation_deadline_ms;
+    if (limit == 10_000) return &.{};
+    return allocator.dupe([]const u8, &.{std.fmt.allocPrint(allocator, "--timeout={d}", .{limit / 1000}) catch return &.{}}) catch &.{};
+}
+
+/// The limit asked for on the command line.
+var recorded_memory_limit: ?u64 = null;
+
+/// Whether a replay needs a campaign's own memory limit to fail again.
+fn memoryUsed(report: Report) bool {
+    return report.exploration.finding_kind != null and commandIs(report.exploration.finding_kind.?, "oom");
+}
+
 fn concat(allocator: Allocator, a: []const []const u8, b: []const []const u8) []const []const u8 {
     const out = allocator.alloc([]const u8, a.len + b.len) catch return a;
     @memcpy(out[0..a.len], a);
@@ -2970,7 +3636,13 @@ const LogFacts = struct {
     witness: ?[]const u8 = null,
     /// The last lines, when nothing else explains the end.
     tail: []const []const u8 = &.{},
+    /// The platform check that failed, as the platform names it, without the
+    /// values it failed on.
+    check: ?[]const u8 = null,
 };
+
+/// What the host writes before a crash that a check of the platform made.
+pub const failed_check_mark = "[roc-star failed check] ";
 
 /// The failure lines of each example that failed, by name, and of exploration
 /// under "", for the suite's recording.
@@ -2988,6 +3660,15 @@ fn messageList(allocator: Allocator, log_path: []const u8, span: LogSpan) !std.j
     return .{ .array = list };
 }
 
+/// The line without libFuzzer's process id, if the host or libFuzzer wrote it
+/// about a failure.
+fn failureLine(line: []const u8) ?[]const u8 {
+    if (engineLine(line)) |said| return if (std.mem.startsWith(u8, said, "ERROR: libFuzzer")) said else null;
+    for (host_signs) |sign| if (std.mem.startsWith(u8, line, sign[0])) return line;
+    for ([_][]const u8{ "[roc-star crash probe]", "roc-star: ", "ALARM: working on the last Unit" }) |mark| if (std.mem.startsWith(u8, line, mark)) return line;
+    return null;
+}
+
 fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     const limit: u64 = 1024 * 1024;
     const start = span.offset + (span.length -| limit);
@@ -2999,35 +3680,27 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     const got = native.pread(fileno(file), bytes.ptr, length, @intCast(start));
     if (got <= 0) return .{};
     const text = bytes[0..@intCast(got)];
-    const markers = [_][]const u8{
-        "[roc crashed]",                   "[roc expect failed]",
-        "[roc-star budget exceeded]",      "[roc-star leak]",
-        "[roc-star trace violation]",      "[roc-star invalid observation]",
-        "[roc-star observation failure]",  "[roc-star crash probe]",
-        "roc-star: ",                      "ERROR: libFuzzer",
-        "ALARM: working on the last Unit",
-    };
     var messages: std.ArrayList([]const u8) = .empty;
     var witness: ?[]const u8 = null;
+    var check: ?[]const u8 = null;
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0) continue;
         lines.append(allocator, line) catch {};
-        if (std.mem.indexOf(u8, line, "Test unit written to ")) |at| witness = line[at + "Test unit written to ".len ..];
-        for (markers) |marker| {
-            const at = std.mem.indexOf(u8, line, marker) orelse continue;
-            const message = std.mem.trimStart(u8, line[at..], "= ");
-            const seen = for (messages.items) |m| {
-                if (std.mem.eql(u8, m, message)) break true;
-            } else false;
-            if (!seen and messages.items.len < 6) messages.append(allocator, message) catch {};
-            break;
-        }
+        if (std.mem.startsWith(u8, line, "artifact_prefix=")) if (std.mem.indexOf(u8, line, "Test unit written to ")) |at| {
+            witness = line[at + "Test unit written to ".len ..];
+        };
+        if (valueAfter(line, failed_check_mark)) |name| check = name;
+        const message = failureLine(line) orelse continue;
+        const seen = for (messages.items) |m| {
+            if (std.mem.eql(u8, m, message)) break true;
+        } else false;
+        if (!seen and messages.items.len < 6) messages.append(allocator, message) catch {};
     }
     const tail_from = lines.items.len -| 5;
-    return .{ .messages = messages.items, .witness = witness, .tail = lines.items[tail_from..] };
+    return .{ .messages = messages.items, .witness = witness, .tail = lines.items[tail_from..], .check = check };
 }
 
 /// The target's `show` of an input, rendered by a fresh worker with its own
@@ -3104,9 +3777,10 @@ fn agentWorstCases(doc: *agent.Doc, allocator: Allocator, target: []const u8, pa
         if (entry.object.get("worst_case_exponent")) |fit| if (fit == .object) {
             doc.p("- the worst input of each size grows as size^{d:.2} (r2 {d:.2}, {d:.0} size classes)\n", .{ jsonFloat(fit.object.get("exponent")) orelse 0, jsonFloat(fit.object.get("r2")) orelse 0, jsonFloat(fit.object.get("points")) orelse 0 });
         };
-        if (entry.object.get("growth_claim_holds")) |holds| if (holds == .bool) {
-            doc.p("- growth claim size^{d:.2}: {s}\n", .{ jsonFloat(entry.object.get("growth_claim")) orelse 0, if (holds.bool) "holds" else "FAILS" });
-        };
+        if (jsonFloat(entry.object.get("growth_claim"))) |claim| {
+            const holds = entry.object.get("growth_claim_holds") orelse .null;
+            doc.p("- growth claim size^{d:.2}: {s}\n", .{ claim, if (holds != .bool) "not judged" else if (holds.bool) "holds" else "FAILS" });
+        }
         if (input.len != 0) {
             doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", input, agent.flag })});
             const keep = std.fmt.allocPrint(allocator, "--keep-cost={s}{s}:90", .{ metric, if (per_byte) "-per-byte" else "" }) catch "--keep-cost=instructions:90";
@@ -3119,6 +3793,7 @@ fn agentWorstCases(doc: *agent.Doc, allocator: Allocator, target: []const u8, pa
 
 fn outcomeExit(outcome: []const u8) u8 {
     if (commandIs(outcome, "passed")) return 0;
+    if (commandIs(outcome, nothing_to_check)) return verdicts.nothing_exit;
     if (commandIs(outcome, "infrastructure_error")) return 2;
     return 1;
 }
@@ -3276,7 +3951,12 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
 
     // The findings, counted first so the verdict can name the first.
     var failed_examples: std.ArrayList(usize) = .empty;
-    for (report.examples, 0..) |example, i| if (!commandIs(example.outcome, "passed")) try failed_examples.append(allocator, i);
+    var unjudged: ?ExampleReport = null;
+    for (report.examples, 0..) |example, i| {
+        if (example.finding_kind != null or commandIs(example.outcome, "rejected")) {
+            try failed_examples.append(allocator, i);
+        } else if (unjudged == null and !commandIs(example.outcome, "passed")) unjudged = example;
+    }
     const exploration_finding = commandIs(report.exploration.status, "finding");
 
     var drift_count: usize = 0;
@@ -3320,10 +4000,13 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         } else if (exploring and report.exploration.accepted == 0) {
             doc.raw(": exploration kept no input, so nothing was tested");
         } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
+    } else if (commandIs(report.outcome, nothing_to_check)) {
+        doc.p(": NIL targets to check: {s}", .{report.error_message.?});
     } else if (report.error_message) |message| {
         doc.p(": {s}", .{message});
     }
     doc.raw("\n");
+    if (!commandIs(report.outcome, nothing_to_check)) doc.raw(try verdicts.formatUnchecked(allocator, report.nothing_to_check));
     if (diag.exploration.missing_feedback != null) {
         doc.raw("trust: degraded (no_coverage_feedback)\n");
     } else if (drift_count > 0 or high_reject or outside_storm or report.limits.len != 0 or !report.exploration.breadcrumb_complete) {
@@ -3349,6 +4032,8 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         doc.raw(")\n");
     } else if (commandIs(report.outcome, "infrastructure_error")) {
         doc.raw("trust: degraded (infrastructure_error)\n");
+    } else if (commandIs(report.outcome, nothing_to_check)) {
+        doc.raw("trust: none (nothing_to_check)\n");
     } else {
         doc.raw("trust: full\n");
     }
@@ -3406,7 +4091,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         // A replay's input is the file it was given; the re-run repeats it.
         const input_path = if (single_input) example.name else example.input_path;
         if (number <= 3) agentInput(&doc, allocator, "input", input_path) else doc.p("- input: `{s}`\n", .{input_path});
-        if (!single_input) doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", example.input_path }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
+        if (!single_input) doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, replayArguments(allocator, report, example.input_path), &.{agent.flag}))});
         if (example.finding_kind != null and commandIs(example.finding_kind.?, "performance_budget")) doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", input_path, agent.flag })});
     }
     for (diag.examples) |ex_diag| {
@@ -3457,14 +4142,18 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         if (witness) |path| {
             agentInput(&doc, allocator, "witness", path);
             if (facts.witness == null and !report.exploration.original_input_complete) doc.raw("- the saved input may be incomplete: the worker died while it was being recorded\n");
-            const budgets = budgetArguments(allocator);
-            doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", path }, concat(allocator, budgets, &.{agent.flag})))});
-            if (canMinimize(kind)) doc.p("- minimize: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, concat(allocator, budgets, &.{agent.flag})))});
+            const budgets = concat(allocator, budgetArguments(allocator), timeArguments(allocator, report));
+            if (isGrowth(facts.messages)) {
+                doc.p("- reproduce: many inputs broke this limit together, so no replay of one can; run the search again: `{s}`\n", .{rerunCommand(allocator, target)});
+            } else {
+                doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, replayArguments(allocator, report, path), &.{agent.flag}))});
+            }
+            if (canMinimize(kind) and !isGrowth(facts.messages) and retainable(path)) doc.p("- minimize: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "minimize", path, minimizedPath(allocator, path) }, concat(allocator, budgets, &.{agent.flag})))});
             if (commandIs(kind, "performance_budget")) {
                 doc.p("- measure its costs: `{s}`\n", .{agentCommand(allocator, target, &.{ "cost", path, agent.flag })});
                 doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", path, agent.flag })});
             }
-            doc.p("- keep it as an example after the fix: `{s}` (prints a `Fuzz.saved` declaration)\n", .{agentCommand(allocator, target, &.{ "retain", path, retainedName(allocator, path), "--output=.roc-star/retained" })});
+            if (retainable(path)) doc.p("- keep it as an example after the fix: `{s}` (prints a `Fuzz.saved` declaration)\n", .{agentCommand(allocator, target, &.{ "retain", path, retainedName(allocator, path), "--output=.roc-star/retained" })});
         } else doc.raw("- witness: not saved\n");
     }
     if (report.exploration.worst_case_summary) |summary| number = agentWorstCases(&doc, allocator, target, summary, number);
@@ -3503,10 +4192,26 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
             doc.p("- exploration ran {d} inputs and rejected all of them (`decode` {d}, `property` {d}); check what the generator produces and what the test rejects\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected });
         }
     }
+    if (commandIs(report.outcome, "inconclusive")) {
+        const ended = report.exploration.termination;
+        const lead: ?[]const u8 = if (unjudged) |example|
+            (if (single_input) example.name else example.input_path)
+        else if (ended != null and !ended.?.passed() and report.exploration.original_input_complete)
+            report.exploration.original_input
+        else
+            null;
+        if (lead) |path| {
+            number += 1;
+            doc.p("### {d}. stopped before it was judged\n", .{number});
+            doc.raw("- no finding: the input that was running is only a lead\n");
+            agentInput(&doc, allocator, "input", path);
+            if (!single_input) doc.p("- run it on its own: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, replayArguments(allocator, report, path), &.{agent.flag}))});
+        }
+    }
     if (commandIs(report.outcome, "infrastructure_error")) {
         number += 1;
         doc.p("### {d}. infrastructure error: {s}\n", .{ number, report.error_message orelse report.preparation.error_message orelse "unknown" });
-        agentMessages(&doc, logFacts(allocator, log_path, report.preparation.log orelse LogSpan{ .offset = 0, .length = logSize(log_path) catch 0 }));
+        agentMessages(&doc, logFacts(allocator, log_path, (if (report.preparation.error_message != null) report.preparation.log else null) orelse LogSpan{ .offset = 0, .length = logSize(log_path) catch 0 }));
     }
     if (number == 0) doc.raw("none\n");
 
@@ -3516,17 +4221,17 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         doc.p("- exploration is evidence, not proof: {d} inputs found no failure\n", .{report.exploration.attempted});
         limits += 1;
     }
-    if (commandIs(report.command, "check") and !commandIs(report.outcome, "infrastructure_error")) {
+    if (commandIs(report.command, "check") and !commandIs(report.outcome, "infrastructure_error") and !commandIs(report.outcome, nothing_to_check)) {
         if (recorded_input) {
             doc.p("- check runs only the declared recordings; `{s}` checks the recordings a query makes from a database\n", .{agentCommand(allocator, target, &.{ "validate", "DB", "--query-file=QUERY.sql", agent.flag })});
         } else doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
         limits += 1;
     }
-    if (commandIs(report.baseline_status, "unbaselined")) {
+    if (commandIs(report.baseline_status, "unbaselined") and !commandIs(report.outcome, nothing_to_check)) {
         doc.p("- no allocation baseline for this host and profile, so allocation changes are not compared; `{s}` records one\n", .{acceptCommand(allocator, target, false, true)});
         limits += 1;
     }
-    if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error")) {
+    if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error") and !commandIs(report.outcome, nothing_to_check)) {
         doc.raw(if (recorded_input) "- the target declares no recording\n" else "- the target declares no examples\n");
         limits += 1;
     }
@@ -3552,6 +4257,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
 
     doc.section("Next commands");
     doc.command("rebuild after a change, to a new file", commands.rebuild(allocator, true, "APP.roc", display_executable));
+    if (commandIs(report.outcome, nothing_to_check)) for (try nothingNext(allocator, report)) |next| doc.p("- {s}: `{s}`\n", .{ next[0], next[1] });
     if (commandIs(report.baseline_status, "improved")) {
         const improved = report.baseline_comparison.improved;
         doc.p("- tighten the allocation baseline to {d} lower {s}: `{s}`\n", .{ improved.len, plural(improved.len, "value", "values"), acceptCommand(allocator, target, false, true) });
@@ -3570,7 +4276,13 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
     const baseline_path = try baselinePath(allocator, target, options.baseline);
     if (try pathsOverlap(allocator, report_dir, baseline_path)) return error.BaselineOverlapsReportDirectory;
     if ((commandIs(options.command, "run") or commandIs(options.command, "explore")) and try pathsOverlap(allocator, report_dir, options.corpus)) return error.CorpusOverlapsReportDirectory;
-    var report = Report{ .target = target, .host_target = hostTarget(), .profile = options.profile, .command = options.command, .baseline_path = baseline_path, .provenance = options.provenance, .configuration = try configuration(allocator, options) };
+    var report = Report{ .target = target, .host_target = hostTarget(), .profile = options.profile, .command = options.command, .baseline_path = baseline_path, .provenance = options.provenance, .configuration = try configuration(allocator, options), .nothing_to_check = adapter.unchecked };
+    checks_apply = adapter.checks;
+    if (!checks_apply) {
+        try reportNothing(allocator, &report, adapter.unchecked);
+        try saveReport(allocator, report, report_dir);
+        return outcomeExit(report.outcome);
+    }
     const prepared = prepareSupervised(allocator, executable, report_dir, log_path, options.timeout_ms) catch |err| {
         report.outcome = "infrastructure_error";
         report.error_message = @errorName(err);
@@ -3625,11 +4337,12 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         report_diag.examples = try example_diags.toOwnedSlice(allocator);
         report.goals = try tally.report(allocator, goals_required);
         if (!valid) {
-            report.outcome = if (onlyUndecided(report.examples)) "inconclusive" else "finding";
+            report.outcome = examplesOutcome(report.examples);
+            report.error_message = try exampleProblem(allocator, log_path, report.examples, report.outcome);
             report.baseline_status = "not_checked";
             report.exploration = .{ .status = "skipped", .skipped_reason = "example_checks_failed" };
             try saveReportWith(allocator, report, report_dir, report_diag);
-            return 1;
+            return outcomeExit(report.outcome);
         }
         const current = BaselineEntry{ .host_target = hostTarget(), .profile = options.profile, .metric_version = metric_version, .examples = accepted.items };
         if (commandIs(options.command, "accept") and examples.len == 0) {
@@ -3711,22 +4424,44 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             }
         }
     }
-    if (commandIs(options.command, "run") or commandIs(options.command, "explore")) {
+    if (checkedNothing(report)) {
+        // A limit or a goal cannot be judged on no input either.
+        const own: verdicts.Nothing = .{ .target = target, .reason = if (recorded_input) no_recording else no_example };
+        try reportNothing(allocator, &report, try std.mem.concat(allocator, verdicts.Nothing, &.{ &.{own}, adapter.unchecked }));
+    } else if (commandIs(options.command, "run") or commandIs(options.command, "explore")) {
         report.exploration = try exploration(allocator, executable, report_dir, log_path, options, examples, tally, adapter, &report_diag.exploration);
         report.goals = try tally.report(allocator, goals_required);
-        if (!commandIs(report.exploration.status, "passed")) report.outcome = if (commandIs(report.exploration.status, "inconclusive")) "inconclusive" else "finding";
-        if (report_diag.exploration.missing_feedback) |reason| report.error_message = reason;
-    }
-    if (checkedNothing(report)) {
+        if (!commandIs(report.exploration.status, "passed")) report.outcome = report.exploration.status;
+        report.error_message = report_diag.exploration.reason;
+        if (report_diag.exploration.host_failed) {
+            report.outcome = "infrastructure_error";
+            report.error_message = try hostFailure(allocator, log_path, report.exploration.log.?);
+        }
+    } else if (commandIs(report.outcome, "passed")) if (try unjudgedGrowth(allocator, null)) |why| {
         report.outcome = "inconclusive";
-        report.error_message = no_recording_message;
-    }
+        report.error_message = why;
+    };
     // No rule broke, and the campaign did not exercise what the target says a
     // campaign must. That is missing evidence, never a finding.
     if (commandIs(report.outcome, "passed") and report.goals.required and commandIs(report.goals.status, "unreached")) report.outcome = "inconclusive";
     try saveReportWith(allocator, report, report_dir, report_diag);
     if (options.suite_shrink) emitSuiteShrink(allocator, executable, report_dir, report.exploration) catch {};
-    return if (commandIs(report.outcome, "passed")) 0 else 1;
+    return outcomeExit(report.outcome);
+}
+
+/// Why no verdict was reached, in the words of the process that gave up.
+fn hostFailure(allocator: Allocator, log_path: []const u8, span: LogSpan) ![]const u8 {
+    const facts = logFacts(allocator, log_path, span);
+    return verdicts.reason(allocator, "infrastructure_error", if (facts.messages.len != 0) facts.messages else facts.tail);
+}
+
+fn exampleProblem(allocator: Allocator, log_path: []const u8, examples: []const ExampleReport, outcome: []const u8) !?[]const u8 {
+    const wanted = if (commandIs(outcome, "infrastructure_error")) "error" else if (commandIs(outcome, "inconclusive")) "stopped" else return null;
+    for (examples) |example| if (commandIs(example.outcome, wanted)) {
+        const why = if (commandIs(wanted, "error")) try hostFailure(allocator, log_path, example.log) else (try ChildEnd.read(allocator, log_path, example.log, example.termination)).why(allocator);
+        return if (commandIs(example.revision, "replay")) why else try std.fmt.allocPrint(allocator, "example {s}: {s}", .{ example.name, why });
+    };
+    return null;
 }
 
 fn emitSuiteShrink(allocator: Allocator, executable: []const u8, report_dir: []const u8, exploration_report: ExplorationReport) !void {
@@ -3755,17 +4490,25 @@ fn emitSuiteShrink(allocator: Allocator, executable: []const u8, report_dir: []c
             const verification_log = try std.fs.path.join(allocator, &.{ report_dir, "minimized-replay.log" });
             const verdict = try runChild(allocator, &.{ executable, "__quality-worker", output, verification_output, "run" }, verification_log, 1000);
             const span: LogSpan = .{ .length = try logSize(verification_log) };
-            const same_kind = commandIs((try classifyFinding(allocator, verification_log, span, verdict)) orelse "", kind);
-            if (same_kind) {
+            const smaller = try ChildEnd.read(allocator, verification_log, span, verdict);
+            const original = try failureOf(allocator, kind, logFacts(allocator, try std.fs.path.join(allocator, &.{ report_dir, "run.log" }), exploration_report.log orelse .{}), null);
+            if (smaller.finding()) |again| if (original.eql(try failureOf(allocator, again, logFacts(allocator, verification_log, span), null))) {
                 var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
                 minimized_hash = preview.emit(allocator, output) catch null;
                 const log = try std.fs.path.join(allocator, &.{ shrink_report, "run.log" });
                 if (readFile(allocator, log, max_json_len)) |contents| {
                     steps = acceptedShrinkSteps(contents, exploration_report.original_input_length.?, bytes.?.len);
                 } else |_| {}
-            }
+            };
         }
     }
+    // The minimizer keeps a smaller input that fails for another reason aside.
+    const other = try std.fmt.allocPrint(allocator, "{s}.other", .{output});
+    if (std.Io.Dir.cwd().access(io(), other, .{})) |_| {
+        var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
+        const sha = preview.emit(allocator, other) catch null;
+        suite_wire.emit(.worker_note, .{ .severity = "warning", .code = "other_failure", .trust_level = "full", .message = "While shrinking this failure, a smaller input failed for what looks like another reason. It is kept as an input of its own.", .details = .{ .input_sha256 = sha } });
+    } else |_| {}
     suite_wire.emit(.fuzz_shrink, .{ .original_sha256 = original_hash, .minimized_sha256 = minimized_hash, .steps = steps, .duration_ms = duration });
 }
 
@@ -3829,7 +4572,7 @@ fn runInput(allocator: Allocator, executable: []const u8, target: []const u8, op
         const shown_path = try std.fs.path.join(allocator, &.{ report_dir, "shown.txt" });
         try writeFile(allocator, input_path, bytes);
         const argv = [_][]const u8{ executable, "__quality-worker", input_path, shown_path, "show" };
-        const result = try runChild(allocator, &argv, log_path, options.timeout_ms);
+        const result = try runChild(allocator, &argv, log_path, inputDeadline(options.timeout_ms));
         if (!result.passed()) return 1;
         writeFd(1, try readFile(allocator, shown_path, max_json_len));
         writeFd(1, "\n");
@@ -3855,13 +4598,14 @@ fn runInput(allocator: Allocator, executable: []const u8, target: []const u8, op
     reports[0] = result;
     const example_diags = try allocator.alloc(ExampleDiagnostics, 1);
     example_diags[0] = ex_diag;
+    const outcome = if (doubt != null) "inconclusive" else examplesOutcome(reports);
     const report = Report{
         .target = target,
         .host_target = hostTarget(),
         .profile = options.profile,
         .command = options.command,
-        .outcome = if (doubt != null or result.undecided != null) "inconclusive" else if (passed) "passed" else "finding",
-        .error_message = doubt,
+        .outcome = outcome,
+        .error_message = doubt orelse try exampleProblem(allocator, log_path, reports, outcome),
         .baseline_path = try baselinePath(allocator, target, options.baseline),
         .examples = reports,
         .provenance = options.provenance,
@@ -3874,7 +4618,7 @@ fn runInput(allocator: Allocator, executable: []const u8, target: []const u8, op
         },
     };
     try saveReportWith(allocator, report, report_dir, .{ .examples = example_diags });
-    return if (passed and doubt == null) 0 else 1;
+    return outcomeExit(outcome);
 }
 
 fn retain(allocator: Allocator, argc: usize, argv: [*][*:0]u8, executable: []const u8) !u8 {
@@ -4024,7 +4768,7 @@ fn printLog(path: []const u8, allocator: Allocator) !void {
 fn verifyBudgetExceeded(allocator: Allocator, executable: []const u8, candidate_path: []const u8, staging: []const u8, timeout_ms: u64) !?[]const u8 {
     const verify_out = try std.fs.path.join(allocator, &.{ staging, "budget-verify.json" });
     const verify_log = try std.fs.path.join(allocator, &.{ staging, "budget-verify.log" });
-    const verify_deadline = try std.math.add(u64, timeout_ms, 5000);
+    const verify_deadline = inputDeadline(timeout_ms);
     const verify_result = try runChild(allocator, &.{ executable, "__quality-worker", candidate_path, verify_out, "run" }, verify_log, verify_deadline);
     const span: LogSpan = .{ .length = try logSize(verify_log) };
     const facts = logFacts(allocator, verify_log, span);
@@ -4108,9 +4852,16 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     };
     finding.timed_out = engine.timed_out;
     if (!agent.enabled) try printLog(log_path, allocator);
+    if (engine.other) |other| {
+        // A second bug is worth as much as the first one.
+        const path = try std.fmt.allocPrint(allocator, "{s}.other", .{output});
+        try atomicWrite(allocator, path, try readFile(allocator, other.path, max_input_len));
+        finding.other = .{ .path = path, .len = other.len, .failure = other.failure };
+    }
+    finding.failure = engine.failure;
     const kept = smallest orelse {
         finding.exit = 1;
-        finding.error_message = "the input did not fail when it was run again, so there is nothing to minimize";
+        finding.error_message = if (engine.held) "the input was given up before it had used its time, so there is no failure to keep; try again when the machine is less busy" else "the input did not fail when it was run again, so there is nothing to minimize";
         if (agent.enabled) printFindingRun(allocator, finding) else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimize failed: {s}\n", .{finding.error_message.?}));
         return 1;
     };
@@ -4140,8 +4891,141 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
             if (replaced) ", which replaced an earlier file" else "",
             agentCommand(allocator, current_target, concat(allocator, &.{ "replay", output }, budgetArguments(allocator))),
         }));
+        if (finding.other) |other| writeFd(2, try std.fmt.allocPrint(allocator, "An even smaller input seems to fail for another reason, so it was not used. It is kept in {s} ({d} bytes).\n  this failure: {s}\n  the other: {s}\n  replay the other: {s}\n", .{
+            other.path,
+            other.len,
+            engine.failure.?.message,
+            other.failure.message,
+            agentCommand(allocator, current_target, concat(allocator, &.{ "replay", other.path }, budgetArguments(allocator))),
+        }));
     }
     return 0;
+}
+
+const OtherFailure = struct { path: []const u8, len: usize, failure: InputFailure };
+
+/// One failure of one input: `message` is for the reader, and two failures
+/// with the same `identity` are taken for the same bug.
+const InputFailure = struct {
+    identity: []const u8,
+    message: []const u8,
+
+    fn eql(self: InputFailure, other: InputFailure) bool {
+        return std.mem.eql(u8, self.identity, other.identity);
+    }
+};
+
+/// A failure is known by its kind, and then by what broke and not by the
+/// values it broke on: the metric over its budget, the trace rule, or the
+/// check of the platform. A crash or `expect` of the program's own says that
+/// only in its message, so there this is a guess (see `withoutValues`), and
+/// whoever acts on it tells the reader both messages.
+fn failureOf(allocator: Allocator, kind: []const u8, facts: LogFacts, trace_rule: ?[]const u8) !InputFailure {
+    const found = try suite_reasons.finding(allocator, kind, facts.messages);
+    const what = if (commandIs(kind, "performance_budget"))
+        found.budget_metric orelse ""
+    else if (commandIs(kind, "trace_violation"))
+        try withoutValues(allocator, trace_rule orelse "")
+    else if (commandIs(kind, "roc_crash") and facts.check != null)
+        facts.check.?
+    else if (commandIs(kind, "roc_crash") or commandIs(kind, "assertion"))
+        try withoutValues(allocator, found.message)
+    else
+        "";
+    return .{
+        .identity = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ kind, what }),
+        .message = if (commandIs(kind, "trace_violation")) trace_rule orelse found.message else found.message,
+    };
+}
+
+/// `text` with each number, quoted string and bracketed value replaced by a
+/// mark, since those are where a message holds values.
+fn withoutValues(allocator: Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var at: usize = 0;
+    while (at < text.len) {
+        const byte = text[at];
+        const signed = byte == '-' and at + 1 < text.len and std.ascii.isDigit(text[at + 1]);
+        if (std.ascii.isDigit(byte) or signed) {
+            at += 1;
+            while (at < text.len) : (at += 1) {
+                const next = text[at];
+                if (std.ascii.isDigit(next) or next == '_') continue;
+                const more = at + 1 < text.len and std.ascii.isDigit(text[at + 1]);
+                if (more and next == '.') continue;
+                break;
+            }
+            try out.append(allocator, '#');
+        } else if (closing(text, at)) |end| {
+            try out.appendSlice(allocator, &.{ byte, text[end] });
+            at = end + 1;
+        } else {
+            try out.append(allocator, byte);
+            at += 1;
+        }
+    }
+    return out.items;
+}
+
+/// Where the quoted string or bracketed value that starts at `at` ends.
+fn closing(text: []const u8, at: usize) ?usize {
+    const pair = std.mem.indexOfScalar(u8, "([{\"", text[at]) orelse return null;
+    if (text[at] == '"') {
+        var i = at + 1;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == '\\') i += 1 else if (text[i] == '"') return i;
+        }
+        return null;
+    }
+    const end = ")]}"[pair];
+    var depth: usize = 0;
+    var i = at;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '"') {
+            i = closing(text, i) orelse i;
+        } else if (text[i] == text[at]) {
+            depth += 1;
+        } else if (text[i] == end) {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+test "the same failure on other values keeps its identity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const crash = "[roc crashed] ";
+    const same = [_][2][]const u8{
+        .{ "index 12 of 7", "index -3 of 1_000.25" },
+        .{ "no key \"a \\\" b\" here", "no key \"\" here" },
+        .{ "bad value { x: [1, 2], y: \"}\" } found", "bad value { x: [] } found" },
+        .{ "Pop([1, (2)]) is wrong", "Pop([]) is wrong" },
+        .{ "a lone \" and [ stay", "a lone \" and [ stay" },
+    };
+    for (same) |pair| {
+        const one = try failureOf(arena, "roc_crash", .{ .messages = &.{try std.mem.concat(arena, u8, &.{ crash, pair[0] })} }, null);
+        const other = try failureOf(arena, "roc_crash", .{ .messages = &.{try std.mem.concat(arena, u8, &.{ crash, pair[1] })} }, null);
+        try std.testing.expectEqualStrings(one.identity, other.identity);
+    }
+    const distinct = [_]InputFailure{
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "BUG ONE"} }, null),
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "BUG TWO"} }, null),
+        try failureOf(arena, "assertion", .{ .messages = &.{"[roc expect failed] BUG ONE"} }, null),
+        try failureOf(arena, "leak", .{ .messages = &.{"[roc-star leak] 3 allocation(s)"} }, null),
+        try failureOf(arena, "performance_budget", .{ .messages = &.{"[roc-star budget exceeded] allocs: measured 9 (x), budget 3 (y)"} }, null),
+        try failureOf(arena, "performance_budget", .{ .messages = &.{"[roc-star budget exceeded] ns: measured 9 (x), budget 3 (y)"} }, null),
+        try failureOf(arena, "trace_violation", .{}, "Trace rule: `a` must not happen"),
+        try failureOf(arena, "trace_violation", .{}, "Trace rule: `b` must not happen"),
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "Violated"}, .check = "walk: rule one" }, null),
+        try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "Violated"}, .check = "walk: rule two" }, null),
+    };
+    for (distinct, 0..) |one, i| for (distinct[i + 1 ..]) |other| try std.testing.expect(!one.eql(other));
+    // The platform's name for a check wins over what the message holds.
+    const after_three = try failureOf(arena, "roc_crash", .{ .messages = &.{crash ++ "Violated after Up, Up"}, .check = "walk: rule one" }, null);
+    try std.testing.expect(after_three.eql(distinct[8]));
 }
 
 /// Minimization and corpus reduction over libFuzzer's single steps.
@@ -4163,6 +5047,12 @@ const Engine = struct {
     started_ms: u64,
     budget_ms: u64,
     timed_out: bool = false,
+    /// How the input to minimize fails, and the smallest input found that
+    /// fails in another way.
+    failure: ?InputFailure = null,
+    other: ?OtherFailure = null,
+    /// An input was given up without a verdict.
+    held: bool = false,
 
     fn remaining(self: *const Engine) u64 {
         return self.budget_ms -| (monotonicMilliseconds() - self.started_ms);
@@ -4182,29 +5072,61 @@ const Engine = struct {
         if (std.c.fwrite(text.ptr, 1, text.len, log) != text.len) return error.CannotWriteFile;
     }
 
-    /// Run one input in a process of its own. An engine that ends before it
-    /// names the input says nothing about it.
-    fn fails(self: *Engine, path: []const u8) !bool {
+    /// Run one input in a process of its own, and say how it failed. An engine
+    /// that ends before it names the input says nothing about it.
+    fn fails(self: *Engine, path: []const u8) !?InputFailure {
         const offset = try logSize(self.log_path);
         const result = try self.step(&.{path});
-        if (result.passed()) return false;
+        if (result.passed()) return null;
+        const span: LogSpan = .{ .offset = offset, .length = (try logSize(self.log_path)) - offset };
         const log = try readFile(self.allocator, self.log_path, max_merge_len);
         if (std.mem.indexOf(u8, log[@intCast(@min(offset, log.len))..], "Running: ") == null) return error.EngineDidNotRunTheInput;
-        return true;
-    }
-
-    /// The smallest failing input found, `path` itself if there is no smaller
-    /// one, or null if `path` does not fail. Whatever is returned failed in a
-    /// process of its own.
-    fn minimize(self: *Engine, path: []const u8, len: usize, staging: []const u8) !?[]const u8 {
-        try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ path, len });
-        if (!try self.fails(path)) {
-            try self.note("ERROR: the input {s} did not crash\n", .{path});
+        const end = try ChildEnd.read(self.allocator, self.log_path, span, result);
+        // Nothing is known about an input that got too little time, so the
+        // search does not follow it.
+        if (end.signs.held != null or end.timed_out) {
+            try self.note("CRASH_MIN: no verdict: {s}\n", .{end.why(self.allocator)});
+            self.held = true;
             return null;
         }
+        if (end.cause == .stopped) fail("the minimizer was stopped: something outside ended the process that ran an input");
+        const kind = end.kind orelse "unknown";
+        const rule = if (commandIs(kind, "trace_violation")) try self.brokenRule(path) else null;
+        return try failureOf(self.allocator, kind, logFacts(self.allocator, self.log_path, span), rule);
+    }
+
+    /// The trace rule that this input breaks, which only a supervised worker
+    /// writes down.
+    fn brokenRule(self: *Engine, path: []const u8) !?[]const u8 {
+        const allocator = self.allocator;
+        const result_path = try std.fmt.allocPrint(allocator, "{s}.trace.json", .{self.log_path});
+        defer std.Io.Dir.cwd().deleteFile(io(), result_path) catch {};
+        const argv = [_][]const u8{ self.executable, "__quality-worker", path, result_path, "run", "detailed" };
+        if (!(try runChild(allocator, &argv, self.log_path, self.remaining() + self.grace_ms)).passed()) return null;
+        const bytes = readFile(allocator, result_path, max_json_len) catch return null;
+        const wire = std.json.parseFromSliceLeaky(WorkerWire, allocator, bytes, .{ .allocate = .alloc_always }) catch return null;
+        return suite_reasons.brokenTraceRule(allocator, wire.diagnostics);
+    }
+
+    /// The smallest input found that fails as `path` does, `path` itself if
+    /// there is no smaller one, or null if `path` does not fail. Whatever is
+    /// returned failed in a process of its own.
+    ///
+    /// A search step takes any failure, so it can find a smaller input with
+    /// another bug. That one is kept aside in `other`, and the search goes on
+    /// from the same input, with other mutations, until it has slipped
+    /// `max_slips` times with nothing in between.
+    fn minimize(self: *Engine, path: []const u8, len: usize, staging: []const u8) !?[]const u8 {
+        try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ path, len });
+        const original = try self.fails(path) orelse {
+            try self.note("ERROR: the input {s} did not crash\n", .{path});
+            return null;
+        };
+        self.failure = original;
         var best = path;
         var best_len = len;
         var round: usize = 0;
+        var slips: usize = 0;
         while (true) : (round += 1) {
             const left = self.remaining();
             if (left == 0) {
@@ -4230,15 +5152,26 @@ const Engine = struct {
             if (smaller.len >= best_len) return best;
             // The search ran many inputs in one process, so its find may
             // depend on the ones before it.
-            if (!try self.fails(found)) {
+            const failure = try self.fails(found) orelse {
                 try self.note("CRASH_MIN: {d} bytes failed in the search and not when run again; kept the input of {d} bytes\n", .{ smaller.len, best_len });
                 return best;
+            };
+            if (!failure.eql(original)) {
+                if (self.other == null or smaller.len < self.other.?.len) self.other = .{ .path = found, .len = smaller.len, .failure = failure };
+                slips += 1;
+                try self.note("CRASH_MIN: {d} bytes fail for another reason ({s}); kept the input of {d} bytes\n", .{ smaller.len, failure.message, best_len });
+                if (slips < max_slips) continue;
+                try self.note("CRASH_MIN: only other failures were found {d} times in a row\n", .{slips});
+                return best;
             }
+            slips = 0;
             best = found;
             best_len = smaller.len;
             try self.note("CRASH_MIN: minimizing crash input: '{s}' ({d} bytes)\n", .{ best, best_len });
         }
     }
+
+    const max_slips = 20;
 
     /// Copy the inputs that add coverage, smallest first, into `output`.
     /// Returns why there is no result, or null.
@@ -4371,6 +5304,9 @@ const FindingRun = struct {
     timed_out: bool = false,
     exit: u8 = 0,
     error_message: ?[]const u8 = null,
+    /// How the input fails, and a smaller input that fails in another way.
+    failure: ?InputFailure = null,
+    other: ?OtherFailure = null,
 };
 
 fn countFiles(path: []const u8) usize {
@@ -4407,14 +5343,17 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
     doc.section("Findings");
     if (minimizing and run.reduced_len != null) {
         doc.raw("### 1. the minimized input still fails\n");
-        // The last failure the minimizer saw is the smallest input's.
-        if (facts.messages.len > 0) {
-            doc.raw("- message: ");
-            doc.block("", facts.messages[facts.messages.len - 1], 1, 1500);
-        } else doc.raw("- message: not in the minimizer's log; the replay below prints it\n");
+        doc.raw("- message: ");
+        doc.block("", if (run.failure) |failure| failure.message else "not in the minimizer's log; the replay below prints it", 1, 1500);
         agentInput(&doc, allocator, "witness", run.output);
         if (run.replaced) doc.raw("- it replaced an earlier file of that name\n");
         doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", run.output }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
+        if (run.other) |other| {
+            doc.raw("### 2. a smaller input fails for another reason\n- message: ");
+            doc.block("", other.failure.message, 1, 1500);
+            agentInput(&doc, allocator, "witness", other.path);
+            doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", other.path }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
+        }
     } else if (run.exit != 0) {
         doc.raw("### 1. no result\n");
         if (run.error_message) |message| {
@@ -4426,7 +5365,7 @@ fn printFindingRun(allocator: Allocator, run: FindingRun) void {
 
     doc.section("Limits");
     if (minimizing and run.reduced_len != null) {
-        doc.raw("- the minimizer keeps any failure, not necessarily the original one: compare the message with the original's\n");
+        doc.raw("- whether two inputs fail for the same reason is a guess where the program's own message says it: numbers, quoted text and bracketed values are not compared\n");
     } else doc.raw("none\n");
 
     doc.section("Next commands");
@@ -4488,6 +5427,7 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     }
     var options = parseOptions(allocator, argc, argv) catch |err| failError(err);
     options.require_budget_exceeded = require_budget_exceeded;
+    recorded_memory_limit = options.memory_limit;
     if (commandIs(command, "minimize") or commandIs(command, "reduce-corpus")) std.c._exit(findingCommand(allocator, executable, options) catch |err| failError(err));
     if (commandIs(options.command, "run") or commandIs(options.command, "check") or commandIs(options.command, "accept") or commandIs(options.command, "explore")) std.c._exit(checkAndExplore(allocator, executable, target_name, options, adapter) catch |err| failError(err));
     if (commandIs(options.command, "replay") or commandIs(options.command, "measure") or commandIs(options.command, "show")) std.c._exit(runInputCommand(allocator, executable, target_name, options, adapter) catch |err| failError(err));
@@ -4963,18 +5903,32 @@ test "a walk among more events than a byte can choose says which are left out" {
     try std.testing.expect(std.mem.indexOf(u8, limit, "enables 400 events") != null);
 }
 
-test "a trace target that declares no recording has checked nothing" {
+test "a check without a recorded input has checked nothing" {
     const checked = Report{ .target = "t", .host_target = "h", .profile = "p", .command = "check", .outcome = "passed", .baseline_path = "b" };
-    // A fuzz target with no example is not told this: `run` explores for it.
-    try std.testing.expect(!checkedNothing(checked));
-    recorded_input = true;
-    defer recorded_input = false;
     try std.testing.expect(checkedNothing(checked));
-    // A recording given on the command line is an input that ran.
-    var replayed = checked;
-    replayed.command = "replay";
-    try std.testing.expect(!checkedNothing(replayed));
-    var failed = checked;
-    failed.outcome = "finding";
-    try std.testing.expect(!checkedNothing(failed));
+    // These commands had an input of their own, or a failure to report.
+    var other = checked;
+    for ([_][]const u8{ "replay", "run", "explore" }) |command| {
+        other.command = command;
+        try std.testing.expect(!checkedNothing(other));
+    }
+    other = checked;
+    other.outcome = "finding";
+    try std.testing.expect(!checkedNothing(other));
+}
+
+test "nothing to check is neither passed nor inconclusive in any output" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var report = Report{ .target = "stack", .host_target = "h", .profile = "p", .command = "check", .baseline_path = "b" };
+    const targets = [_]verdicts.Nothing{ .{ .target = "stack", .reason = no_example }, .{ .target = "sort", .reason = "it is a bench workload" } };
+    try reportNothing(a, &report, &targets);
+    try std.testing.expectEqual(verdicts.nothing_exit, outcomeExit(report.outcome));
+    for ([_][]const u8{ try verdicts.formatNothing(a, &targets), try formatAgentReport(a, report, "dir", .{}), try json(a, report) }) |said| {
+        for ([_][]const u8{ "stack", "sort", "bench workload", "add an example" }) |wanted| try std.testing.expect(std.mem.indexOf(u8, said, wanted) != null);
+        for ([_][]const u8{ "outcome\":\"passed", ": passed", "verified", "inconclusive", "trust: full" }) |wrong| try std.testing.expect(std.mem.indexOf(u8, said, wrong) == null);
+    }
+    try std.testing.expectEqualStrings("NIL to check: stack, sort\n", try verdicts.formatUnchecked(a, &targets));
+    try std.testing.expectEqualStrings("", try verdicts.formatUnchecked(a, &.{}));
 }

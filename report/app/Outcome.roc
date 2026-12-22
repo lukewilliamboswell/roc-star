@@ -64,6 +64,7 @@ Outcome := [].{
 					Outcome.stop("This check did not finish: ${r.reason}")
 				},
 			}
+			"nothing_to_check" => say("Nothing to check", Caution, "This target had nothing to check, so nothing is known about it")
 			"inconclusive" => say("No answer", Caution, "This check ended without an answer")
 			"passed_bounded" => say("Checked in part", Caution, "No failure was found in the part that was checked. The rest was not checked")
 			"verified" | "improved" => match r.trust {
@@ -629,6 +630,7 @@ Outcome := [].{
 		"invalid_observation" => "The check used an observation in a way roc-star does not allow"
 		"native_crash" => "The process crashed outside Roc code"
 		"infrastructure_error" => "The check itself could not run"
+		"nothing_to_check" => "The target had nothing to check"
 		"survived_mutants" => "A deliberate fault was not caught"
 		"dead_events" => "An event could never happen"
 		"bench_case_failed" => "A benchmark case failed"
@@ -649,6 +651,7 @@ Outcome := [].{
 		"invalid_observation" => "Invalid observation"
 		"native_crash" => "Native crash"
 		"infrastructure_error" => "Could not run"
+		"nothing_to_check" => "Nothing to check"
 		_ => "Failure"
 	}
 
@@ -1251,7 +1254,7 @@ expect {
 
 ## Every status a host records, for a check whose evidence is not complete.
 ## None of them may look like a pass.
-expect ["pending", "running", "finding", "error", "inconclusive", "passed_bounded", "", "brand_new"].all(
+expect ["pending", "running", "finding", "error", "nothing_to_check", "inconclusive", "passed_bounded", "", "brand_new"].all(
 	|status| {
 		r = Outcome.of({ kind: "fuzz", status, trust: "full", extent: "", reason: "" })
 		r.tone != Good and !r.badge.contains("Pass") and !r.badge.contains("Prove") and !r.sentence.is_empty()

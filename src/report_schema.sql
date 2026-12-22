@@ -61,7 +61,7 @@ CREATE TABLE targets (
     kind TEXT NOT NULL CHECK (kind IN ('solve', 'model_explore', 'model_mutants', 'fuzz', 'fuzz_mutants', 'bench_workload', 'bench_scenario', 'profile')),
     module_hint TEXT,
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'running', 'verified', 'passed_bounded', 'improved', 'inconclusive', 'finding', 'error')),
+        CHECK (status IN ('pending', 'running', 'verified', 'passed_bounded', 'improved', 'inconclusive', 'finding', 'error', 'nothing_to_check')),
     trust_level TEXT CHECK (trust_level IN ('full', 'caveat', 'degraded')),
     summary_line TEXT,
     -- One plain sentence saying what failed or why the target did not run.
@@ -790,11 +790,12 @@ FROM targets t
 ORDER BY t.seq_order;
 
 -- The targets that were not checked: never started, not finished when the
--- recording was last written, or stopped with the suite. None of them passed.
+-- recording was last written, stopped with the suite, or without a recorded
+-- input to check. None of them passed.
 CREATE VIEW v_not_run AS
 SELECT t.target_id, t.seq_order, t.name AS target_name, t.kind, t.status, t.stopped_by
 FROM targets t
-WHERE t.status IN ('pending', 'running') OR t.stopped_by = 'interrupted'
+WHERE t.status IN ('pending', 'running', 'nothing_to_check') OR t.stopped_by = 'interrupted'
 ORDER BY t.seq_order;
 
 -- The recorded runs. Those of later probes are in bench_run_samples.
@@ -1083,7 +1084,7 @@ SELECT CASE t.status
        t.summary_line, t.failure_reason
 FROM targets t
 -- Those that were not checked are in v_not_run.
-WHERE t.status NOT IN ('pending', 'running') AND t.stopped_by IS NOT 'interrupted' AND (
+WHERE t.status NOT IN ('pending', 'running', 'nothing_to_check') AND t.stopped_by IS NOT 'interrupted' AND (
    t.status IN ('error', 'finding', 'inconclusive', 'passed_bounded')
    OR t.trust_level IN ('caveat', 'degraded')
    OR EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.severity <> 'info')
