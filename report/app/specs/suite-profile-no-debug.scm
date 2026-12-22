@@ -6,10 +6,7 @@
     (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
     (run-effect 2)
     (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
-    ; The graph is made in a turn after the page, and the source after that.
     (run-effect 3)
-    (run-effect 4)
-    (run-effect 5)
     (expect-text (test-id "check-badge") "Measured")
     (click (text "Stacks & source"))
     (expect-text (test-id "no-source") "No source is shown, because the program was built without debug info. Build it again with roc build --debug, then record again. The measurements here are valid without it.")
