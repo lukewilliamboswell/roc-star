@@ -311,21 +311,24 @@ diagnostics, model search extent, acceptance ratios, and recording integrity:
 |One row per target: `seq_order`, `name`, `kind`, `status`, `trust_level`,
 vacuity/necessity/Binary LRAT counts, model extent/reduction/dead-event counts,
 `fuzz_goals_reached`, `fuzz_goals_total`, `mutation_score_pct`,
-`paired_fuzz_name`, and `evidence_summary`.
+`paired_fuzz_name`, `failure_reason`, and `evidence_summary`.
 
 |`v_repair_queue`
 |Actionable targets ordered by `priority`: `target_name`, `kind`, `status`,
-`trust_level`, `repair_class`, `failure_mode`, and `summary_line`.
+`trust_level`, `repair_class`, `failure_mode`, `failure_reason`, and
+`summary_line`.
 
 |`v_suite_overview`
 |Execution order and timing: `seq_order`, `name`, `kind`, `module_hint`,
-`status`, `trust_level`, `started_ms`, `duration_ms`, and `summary_line`.
+`status`, `trust_level`, `started_ms`, `duration_ms`, `failure_reason`, and
+`summary_line`.
 
 |`v_spec_mutation_score`
 |Per-mutant-target score (`total_mutants`, `killed_mutants`,
-`survived_mutants`, `crashed_mutants`, `mutation_score_pct`) for
-`model_mutants` and `fuzz_mutants`; `spec_mutants` exposes individual mutant
-rows.
+`survived_mutants`, `crashed_mutants`, `errored_mutants`, `baseline_ok`,
+`mutation_score_pct`) for `model_mutants` and `fuzz_mutants`; `spec_mutants`
+exposes individual mutant rows. The score is `NULL` when the checks do not pass
+without a mutant, because then no mutant is tried.
 
 |`v_fuzz_health`, `v_fuzz_goal_gaps`
 |Acceptance/rejection counts, `finding_count`, `finding_kinds`,
@@ -334,7 +337,8 @@ rows.
 
 |`v_model_diagnostics`
 |`mode`, `verdict`, `extent`, `bounded_reason`, `por_mode`, `dedup_mode`,
-`blamed_rules_json`, `unreached_rules_json`, `dead_events_json`,
+`blamed_rules_json`, `unreached_rules_json`, `undecided_rules_json` (rules a
+partial search could not settle), `dead_events_json`,
 `shortest_counterexample_len`.
 
 |`v_solve_bottlenecks`, `v_solve_pressure`
@@ -343,7 +347,7 @@ origin (`fault_label`), `unsat_core_json`, `clause_var_ratio`, `budget_pct`,
 and `props_per_decision`.
 
 |`v_bench_health`, `v_bench_case_summary`, `v_bench_run_health`
-|`failed_cases`, `max_growth_over`, `unsettled_reasons`, `machine_busy`,
+|`failed_cases`, `max_growth_over`, `max_growth_not_judged`, `unsettled_reasons`, `machine_busy`,
 `sentinel_drift`, medians, `iqr`, `mad`, `ci_low`/`ci_high`, `unwind_pct`,
 `ipc`, and `effective_ghz`.
 
@@ -363,7 +367,7 @@ FROM v_assurance_summary
 ORDER BY seq_order;
 
 -- 2. Prioritized repair queue (6 repair_class values)
-SELECT priority, repair_class, failure_mode, target_name, summary_line
+SELECT priority, repair_class, failure_mode, target_name, failure_reason
 FROM v_repair_queue;
 
 -- 3. Survived spec mutants that show weak invariants or generators
@@ -381,6 +385,56 @@ WHERE required = 1 AND reached = 0;
 values: `platform_defect` (solver or model `Disagreement` / `InvalidProof`),
 `code_defect`, `spec_or_invariant_defect`, `search_or_generator_blind_spot`,
 `resource_or_horizon_ceiling`, or `artifact_or_environment_drift`.
+
+==== Read partial evidence correctly
+
+`targets.failure_reason` says in one sentence what failed, or why a target did
+not run. It is `NULL` when nothing failed. For a fuzz finding, `fuzz_findings`
+also has the parts: `contract_expected` and `contract_actual` for a crash
+contract, and `budget_metric`, `budget_limit` and `budget_value` for a budget.
+
+A model search that did not cover every state decides less than one that did,
+and `model_rules.verdict` says so:
+
+[cols="1,3",options="header"]
+|===
+|Verdict |Meaning
+
+|`held`
+|The search covered every state and the rule holds in all of them.
+
+|`bounded`, `conditional`
+|Nothing broke the rule in the states that were searched. A limit stopped the
+search, or the result depends on a reduction or a state fingerprint.
+
+|`unreached`
+|The search covered every state and none satisfies the goal.
+
+|`unreached_bounded`
+|The goal was not reached, and the search did not cover every state.
+
+|`unchecked`
+|The engine does not decide this kind of rule.
+|===
+
+In `model_trace_steps`, `enabled_events_json` and `disabled_events_json` list
+the events of the state after the step when `enabled_state` is `after`.
+Otherwise they belong to the state before it.
+
+In `bench_growth_fits`, only the row with a `max_growth_declared` is held to the
+limit. If its `max_growth_judged` is 0 the limit was not checked, and
+`unsettled_reason` says why.
+
+A benchmark or profile is fully trusted only when at least 80% of its recorded
+stacks reach the program's entry point. These notes lower the trust to `caveat`:
+
+* `max_growth_not_judged`: a declared growth limit could not be checked.
+* `stacks_incomplete`: too few stacks are whole, so time or allocations may be
+  missing from the callers.
+
+Tables such as `bench_cases` and `profile_inputs` also hold the measurements
+repeated from the live report. Those rows have a `probe_seq` above 0. Add
+`WHERE probe_seq = 0` to read the original run only, as the views do.
 
 [#hand-the-results-to-a-coding-agent]
 == Hand the results to a coding agent
