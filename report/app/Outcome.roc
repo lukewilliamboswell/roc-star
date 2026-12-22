@@ -1418,7 +1418,7 @@ Outcome := [].{
 				if Outcome.ranges_hold_all(data) {
 					[]
 				} else {
-					Outcome.covered(data)
+					Outcome.uncovered(data)
 				},
 			].join()
 			"fuzz" => {
@@ -1542,13 +1542,13 @@ Outcome := [].{
 		)
 	}
 
-	## What the answers of the solver hold for. Whether other inputs exist is
-	## not known here: a proof records its ranges and no width of an input.
-	covered : Decode.Slice -> List(Outcome.Limit)
-	covered = |data| {
-		shared = "The answer covers the inputs in the declared ranges."
+	## What the answers of the solver do not hold for. Whether there are other
+	## inputs is not known here: a proof records its ranges and no width.
+	uncovered : Decode.Slice -> List(Outcome.Limit)
+	uncovered = |data| {
+		shared = "Values outside the declared ranges, if the inputs can have any."
 		text = match Outcome.range_of_all(Decode.rows(data, "claims").map(|c| Decode.text(c, "ranges_json"))) {
-			Ok(range) => "The answer covers the declared range, ${range}."
+			Ok(range) => "Values outside the declared range, ${range}, if the input can have any."
 			Err(_) => shared
 		}
 		[{ weight: Scope, text, says: text, shared, figure: "" }]
@@ -1572,11 +1572,11 @@ Outcome := [].{
 	expect Outcome.range_of_all(["[]"]) == Err(Mixed)
 	expect Outcome.range_of_all([]) == Err(Mixed)
 
-	## A proof over every byte does not say that inputs were left out.
+	## A proof over every byte does not say that there were other inputs.
 	expect {
 		row = [("target_id", "3"), ("kind", "solve"), ("status", "verified"), ("trust_level", "full")]
 		proof = [("claim_id", "9"), ("verdict", "Proved"), ("ranges_json", "[[\"0\",\"255\"]]")]
-		Outcome.unchecked([("claims", [proof])], row) == ["The answer covers the declared range, 0 to 255."]
+		Outcome.unchecked([("claims", [proof])], row) == ["Values outside the declared range, 0 to 255, if the input can have any."]
 	}
 
 	## A byte that can be any byte has no input outside its range.
@@ -1584,7 +1584,7 @@ Outcome := [].{
 		row = [("target_id", "3"), ("kind", "solve"), ("status", "finding"), ("trust_level", "full")]
 		input = |hi| ("variables", [[("claim_id", "9"), ("sort", "number"), ("width_bits", "8"), ("range_lo", "0"), ("range_hi", hi)]])
 		claims = |ids| ("claims", ids.map(|id| [("claim_id", id), ("verdict", "Refuted")]))
-		outside = ["The answer covers the inputs in the declared ranges."]
+		outside = ["Values outside the declared ranges, if the inputs can have any."]
 		Outcome.unchecked([claims(["9"]), input("255")], row).is_empty()
 			and Outcome.unchecked([claims(["9"]), input("254")], row) == outside
 			and Outcome.unchecked([claims(["9", "8"]), input("255")], row) == outside
@@ -1601,7 +1601,7 @@ Outcome := [].{
 		said([flag("1"), claim("{\"exhausted\":false}"), found(3.U64)]) == "3 solutions recorded. The solver stopped at its limit, so there may be more."
 			and said([flag("1"), claim("{\"exhausted\":false,\"limit\":1}"), found(1)]) == "1 solution recorded. The solver stopped at its limit of 1 assignment, so there may be more."
 			and said([flag("1"), claim("{\"exhausted\":false}"), found(0)]) == "No solution was recorded. The solver stopped at its limit, so there may be some."
-			and said([flag("0"), claim("{\"exhausted\":true}"), found(3)]) == "The answer covers the inputs in the declared ranges."
+			and said([flag("0"), claim("{\"exhausted\":true}"), found(3)]) == "Values outside the declared ranges, if the inputs can have any."
 			and said([flag("1")]) == "The solver stopped listing solutions at its limit, so there may be more."
 	}
 
@@ -1648,7 +1648,7 @@ expect Outcome.unchecked([], [("target_id", "4"), ("kind", "model_mutants"), ("s
 
 ## A recording that counts more certified claims than certifiable ones, or more
 ## reached goals than goals, is still readable.
-expect Outcome.unchecked([("assurance", [[("target_id", "1"), ("certified_claims", "1")]])], [("target_id", "1"), ("kind", "solve"), ("status", "verified")]) == ["The answer covers the inputs in the declared ranges."]
+expect Outcome.unchecked([("assurance", [[("target_id", "1"), ("certified_claims", "1")]])], [("target_id", "1"), ("kind", "solve"), ("status", "verified")]) == ["Values outside the declared ranges, if the inputs can have any."]
 expect Outcome.unchecked([("assurance", [[("target_id", "1"), ("fuzz_attempted", "2"), ("fuzz_accepted", "2"), ("fuzz_goals_reached", "1")]])], [("target_id", "1"), ("kind", "fuzz"), ("status", "verified")]) == ["Inputs the campaign did not try. It tried 2 and kept 2."]
 
 ## evidence/apps/fuzz.sqlite target 4: a campaign that rejected every input.
