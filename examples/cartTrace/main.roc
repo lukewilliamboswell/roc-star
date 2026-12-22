@@ -14,14 +14,15 @@ app [target] { star: platform "../../platform/main.roc" }
 #     roc build --fuzz main.roc
 #     ./main validate capture.sqlite --query-file=queries/actions.sql
 #
-# The answer is `accepted`: no action broke a rule.
+# The answer is `capture: passed`: no action broke a rule.
 #
 # To see it catch a bug, open Cart.roc and make `update` ship an order in any
 # status: write `(_, Ship)` where it says `(Paid, Ship)`. Every test in that
 # file still passes. Build and validate again, and the early press ships an
 # order nobody has paid for:
 #
-#     recording rejected: Violated({ rule: "an order ships only after it is paid", at: 5 }) of 9 events; event 5: Ship; ...
+#     capture: failed
+#       recording rejected: Violated({ rule: "an order ships only after it is paid", at: 5 }) of 9 events; event 5: Ship; ...
 #
 # To check your own app, replace Cart.roc with the module that holds its
 # state, write its rules below, and change the query to select its records.
