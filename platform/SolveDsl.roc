@@ -723,18 +723,40 @@ SolveDsl := [].{
 	# Level 14: `=>` (right-associative; RHS may be unparenthesized `if` or `let`)
 	parse_implies : List(Token), U64, Bool -> Try((Expr, U64), Str)
 	parse_implies = |tokens, pos, stop_nl| {
-		(left, p1) = parse_iff(tokens, pos, stop_nl)?
+		(out, next, _) = parse_implies_or_iff(tokens, pos, stop_nl)?
+		Ok((out, next))
+	}
+
+	# The flag says that the expression is a `<=>` without brackets around it.
+	# Such an expression may not stand on either side of `=>`: languages
+	# disagree on which of the two binds tighter, and a wrong guess proves a
+	# different claim.
+	parse_implies_or_iff : List(Token), U64, Bool -> Try((Expr, U64, Bool), Str)
+	parse_implies_or_iff = |tokens, pos, stop_nl| {
+		(left, p1, left_is_iff) = parse_iff(tokens, pos, stop_nl)?
 		if can_continue(tokens, p1, stop_nl) and peek(tokens, p1).kind == Implies {
 			span = peek(tokens, p1).span
-			(right, p2) = parse_expr(tokens, p1 + 1, stop_nl)?
-			Ok((Expr.(Logic(Implies, left, right, span)), p2))
+			if left_is_iff {
+				return Err(fmt_err(span, "cannot mix '<=>' and '=>' without parentheses; write '(a <=> b) => c' or 'a <=> (b => c)'"))
+			}
+			rhs_pos = p1 + 1
+			(right, p2, right_is_iff) = if starts_if_or_let(tokens, rhs_pos) {
+				(out, next) = parse_expr(tokens, rhs_pos, stop_nl)?
+				(out, next, Bool.False)
+			} else {
+				parse_implies_or_iff(tokens, rhs_pos, stop_nl)?
+			}
+			if right_is_iff {
+				return Err(fmt_err(span, "cannot mix '=>' and '<=>' without parentheses; write 'a => (b <=> c)' or '(a => b) <=> c'"))
+			}
+			Ok((Expr.(Logic(Implies, left, right, span)), p2, Bool.False))
 		} else {
-			Ok((left, p1))
+			Ok((left, p1, left_is_iff))
 		}
 	}
 
-	# Level 13: `<=>` (non-associative, tighter than `=>`)
-	parse_iff : List(Token), U64, Bool -> Try((Expr, U64), Str)
+	# Level 13: `<=>` (non-associative; needs brackets next to `=>`)
+	parse_iff : List(Token), U64, Bool -> Try((Expr, U64, Bool), Str)
 	parse_iff = |tokens, pos, stop_nl| {
 		(left, p1) = parse_or(tokens, pos, stop_nl)?
 		if can_continue(tokens, p1, stop_nl) and peek(tokens, p1).kind == Iff {
@@ -748,9 +770,9 @@ SolveDsl := [].{
 			if can_continue(tokens, p2, stop_nl) and peek(tokens, p2).kind == Iff {
 				return Err(fmt_err(peek(tokens, p2).span, "cannot chain '<=>'; use parentheses"))
 			}
-			Ok((Expr.(Logic(Iff, left, right, span)), p2))
+			Ok((Expr.(Logic(Iff, left, right, span)), p2, Bool.True))
 		} else {
-			Ok((left, p1))
+			Ok((left, p1, Bool.False))
 		}
 	}
 
@@ -2336,20 +2358,42 @@ SolveDsl := [].{
 
 # -- Internal `SolveDsl` AST / precedence / `Given` / `literal_only` tests ----
 
-## Precedence: `not a < b` parses as `not (a < b)`, `H => A <=> B` as `H => (A <=> B)`,
-## `a < b == true` as `(a < b) == true`, and `=>` is right-associative.
+## Precedence: `not a < b` parses as `not (a < b)`, `a < b == true` as `(a < b) == true`, and `=>` is right-associative.
 expect {
 	x = Term.Var(0, 8)
 	y = Term.Var(1, 8)
 	z = Term.Var(2, 8)
 	c1 = SolveDsl.compile_claim(["not ", " < ", ""]).map_ok(|ast| SolveDsl.eval_claim(ast, [x, y]))
-	c2 = SolveDsl.compile_claim(["", " < ", " => ", " < ", " <=> ", " < ", ""]).map_ok(|ast| SolveDsl.eval_claim(ast, [x, y, y, z, x, z]))
+	c2 = SolveDsl.compile_claim(["", " < ", " => (", " < ", " <=> ", " < ", ")"]).map_ok(|ast| SolveDsl.eval_claim(ast, [x, y, y, z, x, z]))
 	c3 = SolveDsl.compile_claim(["", " < ", " == true"]).map_ok(|ast| SolveDsl.eval_claim(ast, [x, y]))
 	c4 = SolveDsl.compile_claim(["", " < ", " => ", " < ", " => ", " == 0"]).map_ok(|ast| SolveDsl.eval_claim(ast, [x, y, y, z, z]))
 	c1 == Ok(Not(Compare(Lt, x, y)))
 		and c2 == Ok(Implies(Compare(Lt, x, y), Same(Compare(Lt, y, z), Compare(Lt, x, z))))
 		and c3 == Ok(Same(Compare(Lt, x, y), Truth(Bool.True)))
 		and c4 == Ok(Implies(Compare(Lt, x, y), Implies(Compare(Lt, y, z), Compare(Eq, z, Lit(0)))))
+}
+
+## `=>` next to `<=>` without brackets is an error that shows both readings,
+## on either side and at the end of a chain. Brackets, `if` and `let` settle it.
+expect {
+	message = |src| match SolveDsl.compile_claim([src]) {
+		Err(text) => text
+		Ok(_) => ""
+	}
+	accepted = |src| SolveDsl.compile_claim([src]).is_ok()
+	after = message("true => false <=> true")
+	before = message("true <=> false => true")
+	chained = message("true => false => true <=> false")
+	after.contains("a => (b <=> c)")
+		and after.contains("(a => b) <=> c")
+		and before.contains("(a <=> b) => c")
+		and before.contains("a <=> (b => c)")
+		and chained.contains("a => (b <=> c)")
+		and accepted("true => (false <=> true)")
+		and accepted("(true => false) <=> true")
+		and accepted("(true <=> false) => true")
+		and accepted("true <=> (false => true)")
+		and accepted("true => if true then true <=> false else true")
 }
 
 ## `let` with `Term.literal_only` stays inlined across distinct widths (including `Shared` literals);
