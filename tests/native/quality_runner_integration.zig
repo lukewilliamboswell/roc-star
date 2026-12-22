@@ -423,6 +423,19 @@ pub fn main(init: std.process.Init) !void {
         const told = try suite.console(try std.fmt.allocPrint(allocator, "{s}-agent", .{case[0]}), &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, case[0], 1);
         try expectContains(told, "verdict: inconclusive (exit 1): the growth limit on allocs was not judged");
     }
+    // Many inputs break a growth limit together, so no replay is offered.
+    const grown = try suite.console("growth-exceeded", &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, "growth-exceeded", 1);
+    try expectContains(grown, "- reproduce: many inputs broke this limit together");
+    try std.testing.expect(std.mem.indexOf(u8, grown, "original-input.bin --") == null);
+    // A campaign that ran out of memory names the input that was running, which
+    // is the cause only if it uses as much on its own.
+    const memory = try suite.console("explore-memory", &.{ "run", "--runs=5", "--memory-limit=64", "--agent" }, "explore-memory", 1);
+    try expectContains(memory, "### 1. exploration: oom");
+    try expectContains(memory, "--memory-limit=64 --agent");
+    const innocent = try suite.run("explore-memory-once", &.{ "run", "--runs=5", "--memory-limit=64" }, "explore-memory-once", 1);
+    try expectString(innocent, "outcome", "inconclusive");
+    try expectContains((try field(innocent, "error_message")).string, "did not do so again on its own");
+    try std.testing.expect((try field(try field(innocent, "exploration"), "finding_kind")) == .null);
     // What ended a run from outside is no finding against the program, and no
     // pass either: the input that was running is only a lead.
     for ([_][]const u8{ "check", "run" }) |command| {

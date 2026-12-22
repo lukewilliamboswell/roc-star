@@ -219,7 +219,7 @@ fn isFuzzOption(arg: []const u8) bool {
 /// Whether `check` enforces this option on each example.
 fn limitsOneInput(option: []const u8) bool {
     if (std.mem.startsWith(u8, option, "--max-growth=") or std.mem.startsWith(u8, option, "--max-input-size=")) return false;
-    return std.mem.startsWith(u8, option, "--max-") or std.mem.startsWith(u8, option, "--per-byte-floor=");
+    return std.mem.startsWith(u8, option, "--max-") or std.mem.startsWith(u8, option, "--per-byte-floor=") or std.mem.startsWith(u8, option, "--memory-limit=");
 }
 
 pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
@@ -241,6 +241,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\
         , .{});
         std.c._exit(0);
+    }
+    for (options.fuzz_options[0..options.fuzz_option_count]) |option| {
+        if (quality.optionProblem(std.heap.c_allocator, option) catch |err| failCmd("suite", exe, err)) |why| {
+            writeAllFd(2, std.fmt.allocPrint(std.heap.c_allocator, "roc-star suite: {s}\n", .{why}) catch "");
+            std.c._exit(2);
+        }
     }
     const exit = runSuite(argc, argv, host, options) catch |err| failCmd("suite", exe, err);
     std.c._exit(exit);
