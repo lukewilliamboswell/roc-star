@@ -104,8 +104,6 @@ find zig installation directory`. On Windows today:
 * `test-targets` runs once `scripts\build_windows.ps1` has built the host
   with the Zig on `PATH`; see
   xref:development.adoc#generate-platform-inputs[Generate platform inputs].
-  Six goal and suite fixtures fail their `quality` stage there; every other
-  case passes.
 * `check` passes its script, pin and policy checks and stops at
   `test-quality`, which compiles with Zig. Run the Roc tests that follow it
   from `blueprint shell`, as the Windows job in `ci.yml` lists them.
@@ -383,7 +381,10 @@ before that dispatch when only candidate validation is authorized.
 The fully static build excludes `FuzzerInterceptors.cpp`. Its wrappers
 locate libc functions through `dlsym`, which is not usable in the static
 musl executable. The standard libFuzzer scheduler, mutators, corpus
-engine, crash handling, minimizer, and merge engine remain unchanged.
+engine, crash handling, and minimization and merge steps remain unchanged.
+libFuzzer repeats a step by restarting the program through a shell with unquoted
+arguments, so `minimize` and `reduce-corpus` repeat the steps from
+`src/quality_runner.zig` instead, and work in a path with spaces.
 Roc's compare and switch instrumentation still supplies value feedback.
 
 The macOS target includes `FuzzerInterceptors.cpp`: its `dlsym` lookups
@@ -401,6 +402,14 @@ libFuzzer's `Loaded N modules` line gains one module of G counters for G goals
 and none otherwise; `test-targets` checks both on each host.
 libFuzzer's extra counters are not an option: the pinned source reads them on
 Linux only.
+
+The same entry points register the program's own counters. On Linux and macOS
+the compiled program calls them from a constructor; on Windows it has none, and
+`src/coverage.zig` calls them before the goals. On every host the first input
+then checks that libFuzzer cleared the counters. A campaign for which it did not
+ends `inconclusive`, and `coverage_counters` in its report is `0`. The
+`coverageGuided` target has a planted bug that needs this feedback, and must be
+found in a fixed number of attempts on every host.
 
 `src/macos_sancov.c` supplies the public TLS slot required by Roc's
 macOS stack-depth coverage instrumentation.
@@ -486,6 +495,7 @@ blueprint run test-targets -- --operation check --verbose
 blueprint run test-targets -- --operation build --verbose
 blueprint run test-targets -- --operation seed
 blueprint run test-targets -- --operation fuzz --max-total-time 2
+blueprint run test-targets -- --operation serve
 ----
 
 `blueprint run check` needs no native inputs: it formats, tests the scripts,
@@ -494,7 +504,8 @@ supervisor lifecycle suite, type-checks the platform and runs its
 `expect` tests from `platform/main.roc`, runs the compiler rejection contracts
 in `tests/compiler-contracts.json`, and type-checks every case in
 `tests/targets.json`. After native inputs are prepared, `test-targets`
-provides the focused operations shown above.
+provides the focused operations shown above. `serve` measures a workload twice
+through one `suite --serve` process.
 
 For an application built with `Star.suite`, add a `suites` entry in
 `tests/targets.json` with the case name and its `members`, each containing

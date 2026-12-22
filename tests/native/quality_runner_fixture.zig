@@ -38,6 +38,28 @@ fn env(name: [*:0]const u8) []const u8 {
     return if (std.c.getenv(name)) |value| std.mem.span(value) else "";
 }
 
+fn targetName() []const u8 {
+    const mode = env("ROCSTAR_FIXTURE_CASE");
+    return if (std.mem.startsWith(u8, mode, "name:")) mode[5..] else "fixture_target";
+}
+
+/// What libFuzzer's inner merge step does with the control file, for three
+/// files of which the second one fails.
+fn mergeStep(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
+    if (modeIs("reduce-broken")) std.c._exit(1);
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024));
+    const blind = modeIs("reduce-blind");
+    const first = std.mem.indexOf(u8, text, "STARTED") == null;
+    const more = if (blind)
+        "STARTED 0 1\nFT 0\nCOV 0\nSTARTED 1 1\nFT 1\nCOV 1\nSTARTED 2 1\nFT 2\nCOV 2\n"
+    else if (first)
+        "STARTED 0 1\nFT 0 4 5\nCOV 0 1\nSTARTED 1 1\n"
+    else
+        "STARTED 2 1\nFT 2 6\nCOV 2\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(allocator, u8, &.{ text, more }) });
+    if (first and !blind) std.c._exit(77);
+}
+
 fn modeIs(expected: []const u8) bool {
     return std.mem.eql(u8, env("ROCSTAR_FIXTURE_CASE"), expected);
 }
@@ -171,22 +193,28 @@ pub fn main(init: std.process.Init) !void {
     var argc: c_int = @intCast(argv.len);
     var argv_ptr: [*][*:0]u8 = argv.ptr;
     quality.agent.configure(&argc, &argv_ptr);
-    if (quality.dispatch(@intCast(argc), argv_ptr, "fixture_target", adapter)) return;
+    if (quality.dispatch(@intCast(argc), argv_ptr, targetName(), adapter)) return;
     if (args.len >= 2 and std.mem.eql(u8, args[1], "raw")) {
         const encoded = try std.json.Stringify.valueAlloc(allocator, args, .{});
         writeErr(encoded);
         writeErr("\n");
         for (args) |argument| {
-            if (std.mem.startsWith(u8, argument, "-exact_artifact_path=")) {
-                if (modeIs("minimize-smaller") or modeIs("raw-failure")) try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = argument[21..], .data = "m" });
-            }
+            if (std.mem.startsWith(u8, argument, "-merge_control_file=")) return mergeStep(init.io, allocator, argument[20..]);
         }
-        if (modeIs("reduce-copy")) {
-            const path = try std.fs.path.join(allocator, &.{ args[args.len - 2], "retained" });
-            try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = path, .data = "useful" });
+        const input = try std.Io.Dir.cwd().readFileAlloc(init.io, args[args.len - 1], allocator, .limited(4 * 1024 * 1024));
+        for (args) |argument| {
+            if (!std.mem.startsWith(u8, argument, "-exact_artifact_path=")) continue;
+            // One step of a search for a smaller input than the last argument.
+            if (input.len < 2 or !(modeIs("minimize-smaller") or modeIs("minimize-unstable"))) return;
+            const smaller = if (modeIs("minimize-unstable") and input.len == 2) "u" else input[0 .. input.len - 1];
+            try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = argument[21..], .data = smaller });
+            std.c._exit(77);
         }
-        if (modeIs("raw-failure")) std.c._exit(1);
-        return;
+        // One input on its own: it fails, unless the case says otherwise.
+        if (modeIs("minimize-broken")) std.c._exit(1);
+        writeErr("Running: the input\n");
+        if (modeIs("minimize-passes") or std.mem.eql(u8, input, "u")) return;
+        std.c._exit(77);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "__quality-explore")) {
         const storage = quality.sharedObservation(u64).?;
@@ -195,6 +223,7 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.Dir.cwd().readFileAlloc(init.io, "large-input.bin", allocator, .limited(2 * 1024 * 1024 + 1))
         else
             "original entropy";
+        if (modeIs("no-counters")) quality.healthCoverage(0, 0) else quality.healthCoverage(40, if (modeIs("unread-counters") or modeIs("unread-crash")) 0 else 40);
         quality.healthAttempt(input);
         quality.healthObservationReady();
         quality.healthFinish(!modeIs("all-rejected"));
@@ -204,7 +233,7 @@ pub fn main(init: std.process.Init) !void {
             quality.healthGoalInventory(3);
             if (modeIs("goals-explore") or modeIs("goals-explore-crash")) quality.healthGoalsReached(&.{2}, "original entropy");
         }
-        if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash")) std.c.abort();
+        if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash") or modeIs("unread-crash")) std.c.abort();
         return;
     }
     return error.UnhandledCommand;
