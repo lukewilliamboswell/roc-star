@@ -11,7 +11,7 @@ ReliableLink := [].{
 	## If the frame that arrives is within one window of the awaited one, and
 	## it carries the awaited sequence number, then it is the awaited message.
 	## Asked for every position up to a billion messages.
-	acceptance_is_safe : Config -> Try([Proved, Refuted(Position), Crashes(Position)], Solve.Problem)
+	acceptance_is_safe : Config -> Try(Solve.Verdict(Position), Solve.Problem)
 	acceptance_is_safe = |config| Solve.prove(
 		{ awaited: Solve.u64_in(0, 999_999_999), frame: Solve.u64_in(0, 999_999_999) }.Solve,
 		|v| {

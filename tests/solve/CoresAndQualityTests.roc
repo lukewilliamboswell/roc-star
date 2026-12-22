@@ -7,7 +7,7 @@ import star.Target
 CoresAndQualityTests := [].{
 	# -- #135 helpers --------------------------------------------------------
 
-	table_read_over_write : U8 -> Try([Proved, Refuted({ items : List(Solve.Uint), idx : Solve.Uint, other : Solve.Uint, val : Solve.Uint }), Crashes({ items : List(Solve.Uint), idx : Solve.Uint, other : Solve.Uint, val : Solve.Uint })], Solve.Problem)
+	table_read_over_write : U8 -> Try(Solve.Verdict({ items : List(Solve.Uint), idx : Solve.Uint, other : Solve.Uint, val : Solve.Uint }), Solve.Problem)
 	table_read_over_write = |len| {
 		vars = {
 			items: Solve.several(Solve.uint(4), len.to_u64()),

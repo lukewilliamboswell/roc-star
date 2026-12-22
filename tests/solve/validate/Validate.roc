@@ -170,7 +170,7 @@ Validate := [].{
 		first_failing = Engine.one(judged, Failing, [])?
 		holding_cert = if first_holding == Nothing {
 			match Engine.check_certified(judged, Holding, [], Engine.no_limit)? {
-				(Nothing, _, steps) => steps > 0
+				(Nothing, _, Checked(steps)) => steps > 0
 				_ => Bool.False
 			}
 		} else {
@@ -178,7 +178,7 @@ Validate := [].{
 		}
 		failing_cert = if first_failing == Nothing {
 			match Engine.check_certified(judged, Failing, [], Engine.no_limit)? {
-				(Nothing, _, steps) => steps > 0
+				(Nothing, _, Checked(steps)) => steps > 0
 				_ => Bool.False
 			}
 		} else {
@@ -250,6 +250,7 @@ Validate := [].{
 		while $count <= width + 1 {
 			$ok = $ok and agrees(pair, Compare(Eq, Shift(Left, x, $count), z), HoldingOnly)
 			$ok = $ok and agrees(pair, Compare(Eq, Shift(Right, x, $count), z), HoldingOnly)
+			$ok = $ok and agrees(pair, Compare(Eq, Shift(RightSigned, x, $count), z), HoldingOnly)
 			$count = $count + 1
 		}
 		var $divisor = 0
@@ -701,7 +702,7 @@ Validate := [].{
 	certified_unsat_ok : List(Engine.Decl), Term, [Holding, Failing] -> Bool
 	certified_unsat_ok = |decls, raw, wanted| match Engine.compile(decls, raw) {
 		Ok(compiled) => match Engine.check_certified(compiled, wanted, [], Engine.no_limit) {
-			Ok((Nothing, _, steps)) => steps > 0
+			Ok((Nothing, _, Checked(steps))) => steps > 0
 			_ => Bool.False
 		}
 		Err(_) => Bool.False

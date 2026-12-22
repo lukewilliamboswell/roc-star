@@ -119,6 +119,7 @@ import EmitSmt2
 import Term
 import SymbolicShape
 import Engine
+import Circuit
 import Fuzz
 import Star
 import Target
@@ -655,8 +656,10 @@ Solve := [].{
 	## - `UnreferencedSymbolic` means a `prove_and_check*` claim did not
 	##   reference its bound symbolic expression argument.
 	## - `OutOfBounds` means `Solve.select` indexed at or past the list length.
-	## - `InvalidProof` means Binary LRAT proof verification failed on a certified UNSAT verdict.
-	## - `Solver` and `Disagreement` are bugs in roc-star, not in the claim.
+	## - `InvalidProof` means the checker read the solver's proof and found a
+	##   wrong step. A proof that is only too large is not a `Problem`.
+	## - `InvalidProof`, `Solver` and `Disagreement` are bugs in roc-star, not
+	##   in the claim.
 	Problem : [
 		Overflow,
 		DivByZero,
@@ -1124,10 +1127,22 @@ Solve := [].{
 
 	## Options for [`prove_detailed_with`](#Solve.prove_detailed_with) and
 	## [`find_detailed_with`](#Solve.find_detailed_with).
+	##
+	## `check_premises` is for proofs: `Bool.False` skips the search for values
+	## that satisfy the premises, so an impossible premise gives `Proved`. Turn
+	## it off only when something else checks them.
 	DetailedOptions := {
 		budget : U64 ?? default_budget,
 		certify : Certify ?? Off,
+		check_premises : Bool ?? Bool.True,
 	}
+
+	## Why the premises of a claim were not all checked: `checked_paths` were
+	## shown to be possible, but the claim has more than 32 premise paths
+	## (`capped`), has premises in the positions listed in `unsupported`, or
+	## has a premise that is literally false beside other obligations
+	## (`disabled`).
+	UncheckedPremises : { effort : Effort, checked_paths : U64, capped : Bool, unsupported : List(Str), disabled : Bool }
 
 	## Values that make the claim hold, or `None` when there are none. Which
 	## values, when there are several, is the solver's choice: the same every
@@ -1209,26 +1224,51 @@ Solve := [].{
 		}
 	}
 
+	## What [`prove`](#Solve.prove) answers about a claim. Only `Proved` says
+	## that the claim holds and that its premises can be met.
+	Verdict(v) : [Proved, Vacuous({ effort : Effort }), Incomplete(UncheckedPremises), Refuted(v), Crashes(v)]
+
 	## Does the claim hold for every value of its free variables?
 	##
-	## `Proved` means it does. `Refuted` carries values that make it false,
-	## and `Crashes` values on which evaluating it overflows or divides by
-	## zero. The example at the top of this module is a `Crashes`.
+	## `Proved` means it does, and that some values satisfy its premises.
+	## `Refuted` carries values that make it false, and `Crashes` values on
+	## which evaluating it overflows or divides by zero. The example at the
+	## top of this module is a `Crashes`.
+	##
+	## `Vacuous` means that nothing breaks the claim, but one of its premises
+	## can never hold, so the claim says nothing about your code. `Incomplete`
+	## means that nothing breaks the claim, but its premises were not all
+	## checked: see [`prove_checked`](#Solve.prove_checked).
+	##
+	## ```roc
+	## Solve.prove(Solve.map(Solve.u8, |x| { x: x }), |v| v.x.lt(5).both(v.x.gt(10)).implies(v.x.eq(99)))
+	## ```
+	##
+	## gives `Ok(Vacuous(_))`: no number is below 5 and above 10.
+	##
+	## The answer covers what the claim evaluates. A term runs only the parts
+	## it needs: the other branch of an `if_else` and the other elements of a
+	## `select` may crash. A Roc function computes a value where it is bound,
+	## used or not. [`prove_and_check`](#Solve.prove_and_check) also runs the
+	## compiled function.
 	##
 	## Gives up after `default_budget` conflicts with `Err(GaveUp(effort))`:
 	## the claim is then neither proved nor refuted.
-	prove : Vars(v), (v -> Claim) -> Try([Proved, Refuted(v), Crashes(v)], Problem)
+	prove : Vars(v), (v -> Claim) -> Try(Verdict(v), Problem)
 	prove = |vars, claim| match prove_within(vars, claim, default_budget)? {
 		Proved => Ok(Proved)
+		Vacuous(cost) => Ok(Vacuous(cost))
+		Incomplete(unchecked) => Ok(Incomplete(unchecked))
 		Refuted(values) => Ok(Refuted(values))
 		Crashes(values) => Ok(Crashes(values))
 		GaveUp(spent) => Err(GaveUp(spent))
 	}
 
-	## `prove` within a budget of conflicts. `GaveUp` means the budget ran out
-	## first: nothing is known about the claim, and `effort` says what was
-	## spent. The budget is exact: the solver stops at the conflict that uses
-	## it up, so `effort.conflicts` is the budget.
+	## `prove` within a budget of conflicts, shared by the proof and the check
+	## of the premises. `GaveUp` means the budget ran out first: nothing is
+	## known about the claim, and `effort` says what was spent. The budget is
+	## exact: the solver stops at the conflict that uses it up, so
+	## `effort.conflicts` is the budget.
 	##
 	## ```roc
 	## Solve.prove_within({ a: Solve.uint(10), b: Solve.uint(10) }.Solve, |v| v.a.times_wrap(v.b).eq(v.b.times_wrap(v.a)), 1_000)
@@ -1236,22 +1276,19 @@ Solve := [].{
 	##
 	## gives `Ok(GaveUp({ conflicts: 1000, .. }))` quickly. The whole proof
 	## takes 913,801 conflicts, about forty seconds of an optimised build.
-	prove_within : Vars(v), (v -> Claim), U64 -> Try([Proved, Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
-	prove_within = |vars, claim, budget| {
-		compiled = compile(vars, claim, |_| [])?
-		match Engine.one_within(compiled, Failing, [], budget)? {
-			Nothing => Ok(Proved)
-			GaveUp(spent) => Ok(GaveUp(spent))
-			Values(values) => match Term.holds(compiled.term, values) {
-				Ok(_) => Ok(Refuted(fill(vars, values)))
-				Err(_) => Ok(Crashes(fill(vars, values)))
-			}
-		}
+	prove_within : Vars(v), (v -> Claim), U64 -> Try([Proved, Vacuous({ effort : Effort }), Incomplete(UncheckedPremises), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
+	prove_within = |vars, claim, budget| match prove_checked({ vars, claim, budget })? {
+		Proved(_) => Ok(Proved)
+		Vacuous(cost) => Ok(Vacuous(cost))
+		Incomplete(unchecked) => Ok(Incomplete(unchecked))
+		Refuted(values) => Ok(Refuted(values))
+		Crashes(values) => Ok(Crashes(values))
+		GaveUp(spent) => Ok(GaveUp(spent))
 	}
 
 	## Like `prove_within`, also returning circuit bit, variable, clause, and
 	## shared-definition counts alongside the effort spent.
-	prove_detailed : Vars(v), (v -> Claim), U64 -> Try({ outcome : [Proved, Refuted(v), Crashes(v), GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64 }, Problem)
+	prove_detailed : Vars(v), (v -> Claim), U64 -> Try({ outcome : [Proved, Vacuous({ effort : Effort }), Incomplete(UncheckedPremises), Refuted(v), Crashes(v), GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64 }, Problem)
 	prove_detailed = |vars, claim, budget| {
 		res = prove_detailed_with(vars, claim, { budget, certify: Off })?
 		Ok({
@@ -1266,34 +1303,28 @@ Solve := [].{
 
 	## Like `prove_detailed`, with configurable `budget` and `certify` policy,
 	## returning whether an UNSAT proof was Binary LRAT-certified and its step count.
-	prove_detailed_with : Vars(v), (v -> Claim), DetailedOptions -> Try({ outcome : [Proved, Refuted(v), Crashes(v), GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64, certified : Bool, proof_steps : Try(U64, [NotCertified]) }, Problem)
-	prove_detailed_with = |vars, claim, { budget, certify }| {
+	prove_detailed_with : Vars(v), (v -> Claim), DetailedOptions -> Try({ outcome : [Proved, Vacuous({ effort : Effort }), Incomplete(UncheckedPremises), Refuted(v), Crashes(v), GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64, certified : Bool, proof_steps : Try(U64, [NotCertified]) }, Problem)
+	prove_detailed_with = |vars, claim, { budget, certify, check_premises }| {
 		compiled = compile(vars, claim, |_| [])?
 		stats = compiled_stats(compiled)
-		run_certified = should_certify_directly(certify, stats.clauses)
-		(answer, spent, steps) = if run_certified {
-			Engine.check_certified(compiled, Failing, [], budget)?
-		} else {
-			(ans, eff) = Engine.fresh_detail(compiled, Failing, [], [], budget)?
-			(ans, eff, 0)
-		}
-		(outcome, certified, proof_steps) = match answer {
-			Nothing => (
-				Proved,
-				run_certified,
-				if run_certified {
-					Ok(steps)
-				} else {
-					Err(NotCertified)
-				},
-			)
-			GaveUp(gave_up_effort) => (GaveUp(gave_up_effort), Bool.False, Err(NotCertified))
-			Values(values) => {
-				verdict = match Term.holds(compiled.term, values) {
-					Ok(_) => Refuted(fill(vars, values))
-					Err(_) => Crashes(fill(vars, values))
+		solved = decide(compiled, Failing, [], [], budget, certify, should_certify_directly(certify, stats.clauses))?
+		(outcome, spent) = match solved.answer {
+			Nothing => if check_premises {
+				match check_structural_vacuity(compiled, budget, solved.effort)? {
+					VacuityVacuous(total) => (Vacuous({ effort: total }), total)
+					VacuityGaveUp(total) => (GaveUp(total), total)
+					VacuityOk(found) => match unchecked_premises(found) {
+						Unchecked(gap) => (Incomplete(gap), found.effort)
+						AllChecked => (Proved, found.effort)
+					}
 				}
-				(verdict, Bool.False, Err(NotCertified))
+			} else {
+				(Proved, solved.effort)
+			}
+			GaveUp(gave_up_effort) => (GaveUp(gave_up_effort), solved.effort)
+			Values(values) => match Term.holds(compiled.term, values) {
+				Ok(_) => (Refuted(fill(vars, values)), solved.effort)
+				Err(_) => (Crashes(fill(vars, values)), solved.effort)
 			}
 		}
 		Ok({
@@ -1303,8 +1334,8 @@ Solve := [].{
 			vars: stats.vars,
 			clauses: stats.clauses,
 			definitions: stats.definitions,
-			certified,
-			proof_steps,
+			certified: solved.certified,
+			proof_steps: solved.proof_steps,
 		})
 	}
 
@@ -1327,44 +1358,34 @@ Solve := [].{
 	## returning whether an UNSAT (`None`) verdict was Binary LRAT-certified and its
 	## step count.
 	find_detailed_with : Vars(v), (v -> Claim), DetailedOptions -> Try({ outcome : [Found(v), None, GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64, certified : Bool, proof_steps : Try(U64, [NotCertified]) }, Problem)
-	find_detailed_with = |vars, claim, { budget, certify }| {
+	find_detailed_with = |vars, claim, { budget, certify, .. }| {
 		compiled = compile(vars, claim, |_| [])?
 		stats = compiled_stats(compiled)
-		(answer, spent, direct_certified, direct_steps) = match certify {
-			Always => {
-				(ans, eff, steps) = Engine.check_certified(compiled, Holding, [], budget)?
-				(ans, eff, Bool.True, steps)
+		first = decide(compiled, Holding, [], [], budget, certify, certify == Always)?
+		solved = if first.answer == Nothing and certify == Auto and stats.clauses <= auto_certify_max_clauses and first.effort.conflicts <= auto_certify_max_conflicts {
+			replay = decide(compiled, Holding, [], [], budget, certify, Bool.True)?
+			match replay.answer {
+				Nothing => { ..first, certified: replay.certified, proof_steps: replay.proof_steps }
+				Values(_) => return Err(Disagreement)
+				GaveUp(_) => first
 			}
-			Off | Auto => {
-				(ans, eff) = Engine.fresh_detail(compiled, Holding, [], [], budget)?
-				(ans, eff, Bool.False, 0)
-			}
+		} else {
+			first
 		}
-		(outcome, certified, proof_steps) = match answer {
-			GaveUp(gave_up_effort) => (GaveUp(gave_up_effort), Bool.False, Err(NotCertified))
-			Values(values) => (Found(fill(vars, values)), Bool.False, Err(NotCertified))
-			Nothing => if direct_certified {
-				(None, Bool.True, Ok(direct_steps))
-			} else if certify == Auto and stats.clauses <= auto_certify_max_clauses and spent.conflicts <= auto_certify_max_conflicts {
-				(replay_ans, _, replay_steps) = Engine.check_certified(compiled, Holding, [], budget)?
-				match replay_ans {
-					Nothing => (None, Bool.True, Ok(replay_steps))
-					Values(_) => return Err(Disagreement)
-					GaveUp(_) => (None, Bool.False, Err(NotCertified))
-				}
-			} else {
-				(None, Bool.False, Err(NotCertified))
-			}
+		outcome = match solved.answer {
+			GaveUp(gave_up_effort) => GaveUp(gave_up_effort)
+			Values(values) => Found(fill(vars, values))
+			Nothing => None
 		}
 		Ok({
 			outcome,
-			effort: spent,
+			effort: solved.effort,
 			bits: stats.bits,
 			vars: stats.vars,
 			clauses: stats.clauses,
 			definitions: stats.definitions,
-			certified,
-			proof_steps,
+			certified: solved.certified,
+			proof_steps: solved.proof_steps,
 		})
 	}
 
@@ -1376,14 +1397,28 @@ Solve := [].{
 		certify : Certify ?? Off,
 	}
 
-	## Prove `claim` and witness up to 32 distinct structural premise paths.
-	## `Incomplete` reports the count checked and any cap, unsupported
-	## positions or disabled sibling that prevented a complete check.
+	## Prove `claim` and find values for up to 32 distinct premise paths.
+	##
+	## A premise is the left side of `implies`, the condition of an `if_else`
+	## whose other branch is literally true, or a negated side of `either` or
+	## `any` beside a side that is not negated: `p.not().either(q)` says what
+	## `p.implies(q)` says. Paths run through conjunctions and nested premises.
+	##
+	## `Vacuous` means the premises of a path can never hold. `Incomplete`
+	## reports the count checked and any cap, unsupported position or disabled
+	## sibling that prevented a complete check. It also covers an `either` or
+	## `any` with a side that is always true, such as `x.neq(y)`, where the
+	## claim does not show whether that side was meant as a premise.
+	##
+	## `folded` says that the claim became true while its formula was built, as
+	## `x.eq(x)` does. The solver had nothing to decide.
+	##
+	## Under `certify: Always`, a proof too large for the checker is `GaveUp`.
 	prove_checked : ProveCheckedSpec(v) -> Try(
 		[
-			Proved({ witness : [Witness(v), NoPremises], checked_paths : U64, effort : Effort, certified : Bool, proof_steps : Try(U64, [NotCertified]) }),
+			Proved({ witness : [Witness(v), NoPremises], checked_paths : U64, effort : Effort, certified : Bool, proof_steps : Try(U64, [NotCertified]), folded : Bool }),
 			Vacuous({ effort : Effort }),
-			Incomplete({ effort : Effort, checked_paths : U64, capped : Bool, unsupported : List(Str), disabled : Bool }),
+			Incomplete(UncheckedPremises),
 			Refuted(v),
 			Crashes(v),
 			GaveUp(Effort),
@@ -1393,37 +1428,24 @@ Solve := [].{
 	prove_checked = |{ vars, claim, budget, certify }| {
 		compiled = compile(vars, claim, |_| [])?
 		stats = compiled_stats(compiled)
-		run_certified = should_certify_directly(certify, stats.clauses)
-		(answer, proof_effort, steps) = if run_certified {
-			Engine.check_certified(compiled, Failing, [], budget)?
-		} else {
-			(ans, eff) = Engine.fresh_detail(compiled, Failing, [], [], budget)?
-			(ans, eff, 0)
-		}
-		match answer {
+		solved = decide(compiled, Failing, [], [], budget, certify, should_certify_directly(certify, stats.clauses))?
+		match solved.answer {
 			GaveUp(spent) => Ok(GaveUp(spent))
 			Values(values) => match Term.holds(compiled.term, values) {
 				Ok(_) => Ok(Refuted(fill(vars, values)))
 				Err(_) => Ok(Crashes(fill(vars, values)))
 			}
-			Nothing => {
-				proof_steps = if run_certified {
-					Ok(steps)
-				} else {
-					Err(NotCertified)
-				}
-				match check_structural_vacuity(compiled, budget, proof_effort)? {
-					VacuityVacuous(tot_eff) => Ok(Vacuous({ effort: tot_eff }))
-					VacuityGaveUp(tot_eff) => Ok(GaveUp(tot_eff))
-					VacuityOk({ effort: tot_eff, witness, capped, unsupported, disabled_in_conjunction, checked_paths, .. }) => {
-						if capped or !unsupported.is_empty() or disabled_in_conjunction {
-							return Ok(Incomplete({ effort: tot_eff, checked_paths, capped, unsupported, disabled: disabled_in_conjunction }))
-						}
-						typed_witness = match witness {
+			Nothing => match check_structural_vacuity(compiled, budget, solved.effort)? {
+				VacuityVacuous(tot_eff) => Ok(Vacuous({ effort: tot_eff }))
+				VacuityGaveUp(tot_eff) => Ok(GaveUp(tot_eff))
+				VacuityOk(found) => match unchecked_premises(found) {
+					Unchecked(gap) => Ok(Incomplete(gap))
+					AllChecked => {
+						typed_witness = match found.witness {
 							FoundWitness(vals) => Witness(fill(vars, vals))
 							NoWitness => NoPremises
 						}
-						Ok(Proved({ witness: typed_witness, checked_paths, effort: tot_eff, certified: run_certified, proof_steps }))
+						Ok(Proved({ witness: typed_witness, checked_paths: found.checked_paths, effort: found.effort, certified: solved.certified, proof_steps: solved.proof_steps, folded: folds_to_true(compiled) }))
 					}
 				}
 			}
@@ -1437,21 +1459,20 @@ Solve := [].{
 		budget : U64 ?? default_budget,
 	}
 
-	## Prove `claim` with Binary LRAT proof logging and independent proof verification.
-	## On `Refuted`, `Crashes`, or `GaveUp`, returns without proof checking.
-	## On Binary LRAT verification failure, returns `Err(InvalidProof(step_index))`.
-	prove_certified : ProveCertifiedSpec(v) -> Try([Proved({ proof_steps : U64 }), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
-	prove_certified = |{ vars, claim, budget }| {
-		compiled = compile(vars, claim, |_| [])?
-		(answer, _, proof_steps) = Engine.check_certified(compiled, Failing, [], budget)?
-		match answer {
-			Nothing => Ok(Proved({ proof_steps: proof_steps }))
-			GaveUp(spent) => Ok(GaveUp(spent))
-			Values(values) => match Term.holds(compiled.term, values) {
-				Ok(_) => Ok(Refuted(fill(vars, values)))
-				Err(_) => Ok(Crashes(fill(vars, values)))
-			}
-		}
+	## `prove` with a Binary LRAT proof that a separate checker has accepted.
+	## The other answers need no proof. `Err(InvalidProof(step))` means the
+	## checker rejected the proof. `GaveUp` means the budget ran out, or, when
+	## `effort.conflicts` is below the budget, that the proof is larger than
+	## the checker accepts.
+	prove_certified : ProveCertifiedSpec(v) -> Try([Proved({ proof_steps : U64 }), Vacuous({ effort : Effort }), Incomplete(UncheckedPremises), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
+	prove_certified = |{ vars, claim, budget }| match prove_checked({ vars, claim, budget, certify: Always })? {
+		Proved({ proof_steps: Ok(steps), .. }) => Ok(Proved({ proof_steps: steps }))
+		Proved({ effort: spent, .. }) => Ok(GaveUp(spent))
+		Vacuous(cost) => Ok(Vacuous(cost))
+		Incomplete(unchecked) => Ok(Incomplete(unchecked))
+		Refuted(values) => Ok(Refuted(values))
+		Crashes(values) => Ok(Crashes(values))
+		GaveUp(spent) => Ok(GaveUp(spent))
 	}
 
 	## Options for [`prove_when`](#Solve.prove_when).
@@ -2902,6 +2923,39 @@ should_certify_directly = |mode, clauses| match mode {
 	Auto => clauses <= Solve.auto_certify_max_clauses
 }
 
+Decided : { answer : Engine.Answer, effort : Solve.Effort, certified : Bool, proof_steps : Try(U64, [NotCertified]), too_large : Bool }
+
+# One question to the solver, with a checked proof when `directly` is set. A
+# proof too large to check leaves the answer uncertified. Under `Always` it
+# leaves the question open, because the caller asked for a certificate.
+decide : Engine.Compiled, [Holding, Failing], List(U64), List(U64), U64, Solve.Certify, Bool -> Try(Decided, Solve.Problem)
+decide = |compiled, wanted, proposed, assumed, budget, certify, directly| if directly {
+	(answer, effort, certificate) = Engine.check_certified_assuming(compiled, wanted, proposed, assumed, budget)?
+	Ok(settle_certificate(answer, effort, certificate, certify))
+} else {
+	(answer, effort) = Engine.fresh_detail(compiled, wanted, proposed, assumed, budget)?
+	Ok({ answer, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.False })
+}
+
+settle_certificate : Engine.Answer, Solve.Effort, Engine.Certificate, Solve.Certify -> Decided
+settle_certificate = |answer, effort, certificate, certify| match (answer, certificate) {
+	(Nothing, Checked(steps)) => { answer, effort, certified: Bool.True, proof_steps: Ok(steps), too_large: Bool.False }
+	(Nothing, _) => {
+		kept = if certify == Always {
+			GaveUp(effort)
+		} else {
+			answer
+		}
+		{ answer: kept, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.True }
+	}
+	_ => { answer, effort, certified: Bool.False, proof_steps: Err(NotCertified), too_large: Bool.False }
+}
+
+# Building the formula simplifies as it goes. A claim that became true there
+# left the solver nothing to decide.
+folds_to_true : Engine.Compiled -> Bool
+folds_to_true = |compiled| Engine.goal(compiled, Failing) == Circuit.no
+
 compiled_stats : Engine.Compiled -> { bits : U64, vars : U64, clauses : U64, definitions : U64 }
 compiled_stats = |compiled| {
 	size = Engine.size(compiled)
@@ -3730,9 +3784,13 @@ is_literal_true = |term, defs, fuel| match term {
 	_ => Bool.False
 }
 
+# `stated` is false for a premise that was read out of an `or` whose sides do
+# not say which is the premise, so it may be no premise at all.
+Premise : { term : Term, stated : Bool }
+
 CollectedPaths : {
 	defs : List(Term),
-	paths : List(List(Term)),
+	paths : List(List(Premise)),
 	has_unconditional : Bool,
 	has_top_level_literal_false : Bool,
 	disabled_in_conjunction : Bool,
@@ -3762,8 +3820,8 @@ mark_unsupported = |node, position, state| if state.unsupported.contains(positio
 }
 
 ## Collect maximal positive-position premise paths across `Given`, `Ref`,
-## `All`, `Implies`, and degenerate `Choose(c, t, Truth(True))` /
-## `Choose(c, Truth(True), e)`. Caps distinct paths at `max_vacuity_paths`.
+## `All`, `Implies`, the same implication written with `Not` and `Any`, and
+## degenerate `Choose(c, t, Truth(True))` / `Choose(c, Truth(True), e)`. Caps distinct paths at `max_vacuity_paths`.
 collect_premise_paths : Term -> CollectedPaths
 collect_premise_paths = |term| {
 	(defs, body) = match term {
@@ -3788,7 +3846,103 @@ collect_premise_paths = |term| {
 	walk_premise_paths(body, defs, defs.len() + 1, [], Bool.False, init)
 }
 
-walk_premise_paths : Term, List(Term), U64, List(Term), Bool, CollectedPaths -> CollectedPaths
+# The sides of a disjunction, looking through `Shared`, definitions, nested
+# `Any` and negated conjunctions. `not p` comes back as `Without(p)`.
+disjuncts : Term, List(Term), U64 -> List([Side(Term), Without(Term)])
+disjuncts = |node, defs, fuel| match node {
+	Shared(_, inner) => disjuncts(inner, defs, fuel)
+	Any(items) => items.join_map(|item| disjuncts(item, defs, fuel))
+	Not(inner) => conjuncts(inner, defs, fuel).map(
+		|part| match part {
+			Side(term) => Without(term)
+			Without(term) => Side(term)
+		},
+	)
+	Ref(id) => if fuel == 0 {
+		[Side(node)]
+	} else {
+		match defs.get(id) {
+			Ok(def) => match disjuncts(def, defs, fuel - 1) {
+				[Side(_)] => [Side(node)]
+				parts => parts
+			}
+			Err(_) => [Side(node)]
+		}
+	}
+	_ => [Side(node)]
+}
+
+# The parts of a conjunction in the same form, for the inside of a `Not`.
+conjuncts : Term, List(Term), U64 -> List([Side(Term), Without(Term)])
+conjuncts = |node, defs, fuel| match node {
+	Shared(_, inner) => conjuncts(inner, defs, fuel)
+	All(items) => items.join_map(|item| conjuncts(item, defs, fuel))
+	Not(inner) => match disjuncts(inner, defs, fuel) {
+		[Side(term)] => [Without(term)]
+		[Without(term)] => [Side(term)]
+		parts => parts.map(
+			|part| match part {
+				Side(term) => Without(term)
+				Without(term) => Side(term)
+			},
+		)
+	}
+	Ref(id) => if fuel == 0 {
+		[Side(node)]
+	} else {
+		match defs.get(id) {
+			Ok(def) => match conjuncts(def, defs, fuel - 1) {
+				[Side(_)] => [Side(node)]
+				parts => parts
+			}
+			Err(_) => [Side(node)]
+		}
+	}
+	_ => [Side(node)]
+}
+
+# `x.neq(y)` is `Not(Compare(Eq, x, y))`, exactly like `x.eq(y).not()`.
+may_be_neq : Term -> Bool
+may_be_neq = |term| match term {
+	Compare(Eq, _, _) => Bool.True
+	_ => Bool.False
+}
+
+# `not p or q` is `p implies q`: its negated sides are premises and the others
+# the conclusion. With every side negated, the first is taken as the premise,
+# but nothing in the claim says so.
+walk_disjunction : Term, List(Term), U64, List(Premise), Bool, CollectedPaths -> CollectedPaths
+walk_disjunction = |node, defs, fuel, prefix, in_conjunction, state| {
+	parts = disjuncts(node, defs, fuel)
+	negated = parts.join_map(
+		|part| match part {
+			Without(term) => [term]
+			Side(_) => []
+		},
+	)
+	others = parts.join_map(
+		|part| match part {
+			Side(term) => [term]
+			Without(_) => []
+		},
+	)
+	(premises, stated) = if others.is_empty() {
+		(negated.take_first(1), Bool.False)
+	} else {
+		(negated, !negated.all(may_be_neq))
+	}
+	if premises.is_empty() or parts.len() < 2 {
+		return record_leaf_path(defs, prefix, in_conjunction, mark_unsupported(node, Term.operation(node).name, state))
+	}
+	marked = negated.fold(state, |acc, term| mark_unsupported(term, "implication antecedent", acc))
+	longer = prefix.concat(premises.map(|term| { term, stated }))
+	match others {
+		[only] => walk_premise_paths(only, defs, fuel, longer, in_conjunction, marked)
+		_ => record_leaf_path(defs, longer, in_conjunction, others.fold(marked, |acc, term| mark_unsupported(term, "any", acc)))
+	}
+}
+
+walk_premise_paths : Term, List(Term), U64, List(Premise), Bool, CollectedPaths -> CollectedPaths
 walk_premise_paths = |node, defs, fuel, prefix, in_conjunction, state| match node {
 	Shared(_, inner) => walk_premise_paths(inner, defs, fuel, prefix, in_conjunction, state)
 	Ref(id) => if fuel == 0 {
@@ -3799,13 +3953,13 @@ walk_premise_paths = |node, defs, fuel, prefix, in_conjunction, state| match nod
 			Err(_) => record_leaf_path(defs, prefix, in_conjunction, state)
 		}
 	}
-	Implies(premise, rest) => walk_premise_paths(rest, defs, fuel, prefix.append(premise), in_conjunction, mark_unsupported(premise, "implication antecedent", state))
+	Implies(premise, rest) => walk_premise_paths(rest, defs, fuel, prefix.append({ term: premise, stated: Bool.True }), in_conjunction, mark_unsupported(premise, "implication antecedent", state))
 	Choose(cond, then_branch, else_branch) => {
 		lit_fuel = defs.len() + 1
 		if is_literal_true(else_branch, defs, lit_fuel) {
-			walk_premise_paths(then_branch, defs, fuel, prefix.append(cond), in_conjunction, mark_unsupported(cond, "conditional guard", state))
+			walk_premise_paths(then_branch, defs, fuel, prefix.append({ term: cond, stated: Bool.True }), in_conjunction, mark_unsupported(cond, "conditional guard", state))
 		} else if is_literal_true(then_branch, defs, lit_fuel) {
-			walk_premise_paths(else_branch, defs, fuel, prefix.append(Not(cond)), in_conjunction, mark_unsupported(cond, "conditional guard", state))
+			walk_premise_paths(else_branch, defs, fuel, prefix.append({ term: Not(cond), stated: Bool.True }), in_conjunction, mark_unsupported(cond, "conditional guard", state))
 		} else {
 			record_leaf_path(defs, prefix, in_conjunction, mark_unsupported(node, Term.operation(node).name, state))
 		}
@@ -3821,13 +3975,14 @@ walk_premise_paths = |node, defs, fuel, prefix, in_conjunction, state| match nod
 			$cur
 		}
 	}
+	Any(_) | Not(_) => walk_disjunction(node, defs, fuel, prefix, in_conjunction, state)
 	_ => record_leaf_path(defs, prefix, in_conjunction, mark_unsupported(node, Term.operation(node).name, state))
 }
 
-record_leaf_path : List(Term), List(Term), Bool, CollectedPaths -> CollectedPaths
+record_leaf_path : List(Term), List(Premise), Bool, CollectedPaths -> CollectedPaths
 record_leaf_path = |defs, prefix, in_conjunction, state| if prefix.is_empty() {
 	{ ..state, has_unconditional: Bool.True }
-} else if prefix.any(|p| is_literal_false(p, defs, defs.len() + 1)) {
+} else if prefix.any(|p| p.stated and is_literal_false(p.term, defs, defs.len() + 1)) {
 	if in_conjunction {
 		{ ..state, disabled_in_conjunction: Bool.True }
 	} else {
@@ -3841,21 +3996,38 @@ record_leaf_path = |defs, prefix, in_conjunction, state| if prefix.is_empty() {
 	{ ..state, capped: Bool.True }
 }
 
+PremiseCheck : {
+	effort : Engine.Effort,
+	witness : [FoundWitness(List(U64)), NoWitness],
+	vacuity_status : VacuityStatus,
+	disabled_in_conjunction : Bool,
+	capped : Bool,
+	unsupported : List(Str),
+	checked_paths : U64,
+}
+
 StructuralVacuityResult : [
 	VacuityVacuous(Engine.Effort),
 	VacuityGaveUp(Engine.Effort),
-	VacuityOk(
-		{
-			effort : Engine.Effort,
-			witness : [FoundWitness(List(U64)), NoWitness],
-			vacuity_status : VacuityStatus,
-			disabled_in_conjunction : Bool,
-			capped : Bool,
-			unsupported : List(Str),
-			checked_paths : U64,
-		},
-	),
+	VacuityOk(PremiseCheck),
 ]
+
+unchecked_premises : PremiseCheck -> [Unchecked(Solve.UncheckedPremises), AllChecked]
+unchecked_premises = |found| if found.capped or !found.unsupported.is_empty() or found.disabled_in_conjunction {
+	Unchecked({ effort: found.effort, checked_paths: found.checked_paths, capped: found.capped, unsupported: found.unsupported, disabled: found.disabled_in_conjunction })
+} else {
+	AllChecked
+}
+
+always_true_side : Str
+always_true_side = "an `or` with a side that is always true"
+
+under_definitions : List(Term), Term -> Term
+under_definitions = |defs, term| if defs.is_empty() {
+	term
+} else {
+	Given(defs, term)
+}
 
 check_structural_vacuity : Engine.Compiled, U64, Engine.Effort -> Try(StructuralVacuityResult, Solve.Problem)
 check_structural_vacuity = |compiled, budget, initial_effort| {
@@ -3866,36 +4038,64 @@ check_structural_vacuity = |compiled, budget, initial_effort| {
 	}
 	var $tot_eff = initial_effort
 	var $first_witness = NoWitness
+	var $unsupported = collected.unsupported
+	var $witnessed = 0.U64
 	for path in collected.paths {
-		rem = remaining_conflict_budget(budget, $tot_eff)
-		if budget != Engine.no_limit and rem == 0 {
-			return Ok(VacuityGaveUp($tot_eff))
-		}
-		premise_term = if collected.defs.is_empty() {
-			All(path)
+		# A path that is impossible only because of a premise that may be none
+		# is looked at again without it.
+		stated = path.keep_if(|p| p.stated)
+		var $tries = if stated.len() == path.len() {
+			[path]
+		} else if stated.is_empty() {
+			[path, []]
 		} else {
-			Given(collected.defs, All(path))
+			[path, stated]
 		}
-		compiled_pre = Engine.compile(compiled.decls, premise_term)?
-		(pre_ans, pre_eff) = Engine.fresh_detail(compiled_pre, Holding, [], [], rem)?
-		$tot_eff = add_effort($tot_eff, pre_eff)
-		match pre_ans {
-			Nothing => return Ok(VacuityVacuous($tot_eff))
-			GaveUp(_) => return Ok(VacuityGaveUp($tot_eff))
-			Values(vals) => {
-				if Term.holds(compiled.term, vals) != Ok(Bool.True) {
-					return Err(Disagreement)
+		while !$tries.is_empty() {
+			attempt = $tries.first() ?? []
+			$tries = $tries.drop_first(1)
+			if attempt.is_empty() {
+				if !$unsupported.contains(always_true_side) {
+					$unsupported = $unsupported.append(always_true_side)
 				}
-				match $first_witness {
-					NoWitness => {
-						$first_witness = FoundWitness(vals)
+			} else {
+				rem = remaining_conflict_budget(budget, $tot_eff)
+				if budget != Engine.no_limit and rem == 0 {
+					return Ok(VacuityGaveUp($tot_eff))
+				}
+				premise_term = under_definitions(collected.defs, All(attempt.map(|p| p.term)))
+				compiled_pre = Engine.compile(compiled.decls, premise_term)?
+				(pre_ans, pre_eff) = Engine.fresh_detail(compiled_pre, Holding, [], [], rem)?
+				$tot_eff = add_effort($tot_eff, pre_eff)
+				match pre_ans {
+					Nothing => if $tries.is_empty() {
+						return Ok(VacuityVacuous($tot_eff))
 					}
-					FoundWitness(_) => {}
+					GaveUp(_) => return Ok(VacuityGaveUp($tot_eff))
+					Values(vals) => {
+						if Term.holds(compiled.term, vals) != Ok(Bool.True) {
+							return Err(Disagreement)
+						}
+						if attempt.len() < path.len() {
+							if !$unsupported.contains(always_true_side) {
+								$unsupported = $unsupported.append(always_true_side)
+							}
+						} else {
+							$witnessed = $witnessed + 1
+						}
+						match $first_witness {
+							NoWitness => {
+								$first_witness = FoundWitness(vals)
+							}
+							FoundWitness(_) => {}
+						}
+						$tries = []
+					}
 				}
 			}
 		}
 	}
-	status = if collected.capped or !collected.unsupported.is_empty() {
+	status = if collected.capped or !$unsupported.is_empty() {
 		Incomplete
 	} else if collected.disabled_in_conjunction {
 		SkippedLiteralFalse
@@ -3911,8 +4111,8 @@ check_structural_vacuity = |compiled, budget, initial_effort| {
 			vacuity_status: status,
 			disabled_in_conjunction: collected.disabled_in_conjunction,
 			capped: collected.capped,
-			unsupported: collected.unsupported,
-			checked_paths: collected.paths.len(),
+			unsupported: $unsupported,
+			checked_paths: $witnessed,
 		}),
 	)
 }
@@ -4103,6 +4303,60 @@ auto_certify_skipped_conflicts_note = |name, conflicts| {
 	message: "Skipped automatic Binary LRAT certification for '${name}' (${conflicts.to_str()} conflicts exceeds Auto limit ${Solve.auto_certify_max_conflicts.to_str()}); set certify: Always or pass --certify to force certification.",
 }
 
+proof_too_large_note : Str -> WorkerNotePayload
+proof_too_large_note = |name| {
+	severity: "info",
+	code: "solve_certify_proof_too_large",
+	trust_level: "full",
+	message: "The Binary LRAT proof for '${name}' is larger than the checker accepts, so the answer is not certified.",
+}
+
+# The claim became true while its formula was built, so nothing about the
+# values was in question. That is right for `x + 0 == x`, and it is also what
+# a claim that compares a thing with itself looks like.
+folded_note : Str -> WorkerNotePayload
+folded_note = |name| {
+	severity: "info",
+	code: "solve_claim_folds_to_true",
+	trust_level: "full",
+	message: "'${name}' became true while its formula was built, without a search. Check that it does not compare a value with itself.",
+}
+
+proof_notes : Decided, Engine.Compiled, Bool, Str, U64 -> List(WorkerNotePayload)
+proof_notes = |solved, compiled, auto_skipped, name, clauses| {
+	var $notes = []
+	if auto_skipped {
+		$notes = $notes.append(auto_certify_skipped_clauses_note(name, clauses))
+	}
+	if solved.too_large {
+		$notes = $notes.append(proof_too_large_note(name))
+	}
+	if folds_to_true(compiled) {
+		$notes = $notes.append(folded_note(name))
+	}
+	$notes
+}
+
+# An open question: the budget ran out, or a certificate was asked for and the
+# proof is too large to check.
+open_notes : Decided, Str -> List(WorkerNotePayload)
+open_notes = |solved, name| if solved.too_large {
+	[{ ..proof_too_large_note(name), severity: "caveat", trust_level: "caveat" }]
+} else {
+	[]
+}
+
+open_diagnostic_json : Decided, Engine.Compiled, Str, [Find, Prove] -> Str
+open_diagnostic_json = |solved, compiled, name, question| if solved.too_large {
+	Telemetry.object([
+		("kind", Telemetry.string("certificate_too_large")),
+		("summary", Telemetry.string("The solver finished '${name}', but its proof is larger than the checker accepts. A certificate was asked for, so the claim is not settled.")),
+		("suggestions", Telemetry.array([Telemetry.string("Split the claim, narrow its integers, or run without --certify to accept the solver's answer.")])),
+	])
+} else {
+	gave_up_diagnostic_json(diagnose_compiled(compiled, question))
+}
+
 evaluate_claim_plan : Engine.Compiled, [None, Terms(Term, Term)], ClaimConfig(v), [Forced, Default] -> Try(ClaimOutcome, Solve.Problem)
 evaluate_claim_plan = |compiled, given_terms, config, certify_override| {
 	cert_mode = effective_certify(config.certify, certify_override)
@@ -4126,60 +4380,70 @@ evaluate_claim_plan = |compiled, given_terms, config, certify_override| {
 			}
 			eval_find(compiled, config.name, proposed, assumed, config.budget, cert_mode, exp, config.extra_names)
 		}
-		Enumerate(limit) => {
-			result = Engine.many_within(compiled, Holding, limit, config.budget)?
-			Ok(
-				match result.stopped {
-					Finished | Limit => {
-						verdict: "Listed",
-						status: 0,
-						effort: result.spent,
-						solutions: result.found,
-						certified: Bool.False,
-						certify_requested: Bool.False,
-						vacuous: Bool.False,
-						vacuity_status: NotApplicable,
-						necessity_status: NotChecked,
-						proof_steps: Err(NotCertified),
-						unsat_core: Err(NoCore),
-						dropped_hypotheses: Err(NoDropped),
-						diagnostic_json: Telemetry.object([
-							("kind", Telemetry.string("enumeration")),
-							("limit", limit.to_str()),
-							("assignment_count", result.found.len().to_str()),
-							("exhausted", Telemetry.boolean(result.stopped == Finished)),
-						]),
-						notes: if result.stopped == Limit {
-							[
-								{
-									severity: "info",
-									code: "solve_enumeration_limit",
-									trust_level: "full",
-									message: "Enumeration '${config.name}' reached its limit of ${limit.to_str()} raw assignments. More may exist.",
-								},
-							]
-						} else {
-							[]
-						},
-					}
-					GaveUp(_) => {
-						verdict: "GaveUp",
-						status: 1,
-						effort: result.spent,
-						solutions: result.found,
-						certified: Bool.False,
-						certify_requested: Bool.False,
-						vacuous: Bool.False,
-						vacuity_status: NotApplicable,
-						necessity_status: NotChecked,
-						proof_steps: Err(NotCertified),
-						unsat_core: Err(NoCore),
-						dropped_hypotheses: Err(NoDropped),
-						diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Find)),
-						notes: [],
-					}
+		Enumerate(limit) => eval_enumerate(compiled, config.name, limit, config.budget, cert_mode)
+	}
+}
+
+eval_enumerate : Engine.Compiled, Str, U64, U64, Solve.Certify -> Try(ClaimOutcome, Solve.Problem)
+eval_enumerate = |compiled, name, limit, budget, certify_mode| {
+	result = Engine.many_within(compiled, Holding, limit, budget)?
+	base = {
+		verdict: "Listed",
+		status: 0,
+		effort: result.spent,
+		solutions: result.found,
+		certified: Bool.False,
+		certify_requested: certify_mode == Always,
+		vacuous: Bool.False,
+		vacuity_status: NotApplicable,
+		necessity_status: NotChecked,
+		proof_steps: Err(NotCertified),
+		unsat_core: Err(NoCore),
+		dropped_hypotheses: Err(NoDropped),
+		diagnostic_json: Telemetry.object([
+			("kind", Telemetry.string("enumeration")),
+			("limit", limit.to_str()),
+			("assignment_count", result.found.len().to_str()),
+			("exhausted", Telemetry.boolean(result.stopped == Finished)),
+		]),
+		notes: [],
+	}
+	match result.stopped {
+		GaveUp(_) => Ok({
+			..base,
+			verdict: "GaveUp",
+			status: 1,
+			diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Find)),
+		})
+		Limit => Ok({
+			..base,
+			notes: [
+				{
+					severity: "info",
+					code: "solve_enumeration_limit",
+					trust_level: "full",
+					message: "Enumeration '${name}' reached its limit of ${limit.to_str()} raw assignments. More may exist.",
 				},
-			)
+			],
+		})
+		# Every assignment was run through the evaluator. That there are no
+		# others rests on the solver, so that is what a certificate covers.
+		Finished => if certify_mode == Always {
+			(answer, effort, certificate) = Engine.certify_finished(compiled, Holding, result.blocked, remaining_conflict_budget(budget, result.spent))?
+			solved = settle_certificate(answer, add_effort(result.spent, effort), certificate, certify_mode)
+			match solved.answer {
+				Nothing => Ok({ ..base, effort: solved.effort, certified: solved.certified, proof_steps: solved.proof_steps })
+				_ => Ok({
+					..base,
+					verdict: "GaveUp",
+					status: 1,
+					effort: solved.effort,
+					diagnostic_json: open_diagnostic_json(solved, compiled, name, Find),
+					notes: open_notes(solved, name),
+				})
+			}
+		} else {
+			Ok(base)
 		}
 	}
 }
@@ -4189,13 +4453,9 @@ eval_prove = |compiled, name, budget, certify_mode, vacuity| {
 	clauses = Engine.size(compiled).clauses
 	run_certified = should_certify_directly(certify_mode, clauses)
 	auto_skipped = certify_mode == Auto and !run_certified
-	(answer, effort, steps) = if run_certified {
-		Engine.check_certified(compiled, Failing, [], budget)?
-	} else {
-		(ans, eff) = Engine.fresh_detail(compiled, Failing, [], [], budget)?
-		(ans, eff, 0)
-	}
-	match answer {
+	solved = decide(compiled, Failing, [], [], budget, certify_mode, run_certified)?
+	effort = solved.effort
+	match solved.answer {
 		Values(values) => {
 			verdict = match Term.holds(compiled.term, values) {
 				Ok(_) => "Refuted"
@@ -4231,31 +4491,22 @@ eval_prove = |compiled, name, budget, certify_mode, vacuity| {
 			proof_steps: Err(NotCertified),
 			unsat_core: Err(NoCore),
 			dropped_hypotheses: Err(NoDropped),
-			diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Prove)),
-			notes: [],
+			diagnostic_json: open_diagnostic_json(solved, compiled, name, Prove),
+			notes: open_notes(solved, name),
 		})
 		Nothing => {
-			proof_steps = if run_certified {
-				Ok(steps)
-			} else {
-				Err(NotCertified)
-			}
-			base_notes = if auto_skipped {
-				[auto_certify_skipped_clauses_note(name, clauses)]
-			} else {
-				[]
-			}
+			base_notes = proof_notes(solved, compiled, auto_skipped, name, clauses)
 			proved_outcome = |tot_eff, solutions, vac_status, extra_notes| {
 				verdict: "Proved",
 				status: 0,
 				effort: tot_eff,
 				solutions,
-				certified: run_certified,
+				certified: solved.certified,
 				certify_requested: run_certified,
 				vacuous: Bool.False,
 				vacuity_status: vac_status,
 				necessity_status: NotChecked,
-				proof_steps,
+				proof_steps: solved.proof_steps,
 				unsat_core: Err(NoCore),
 				dropped_hypotheses: Err(NoDropped),
 				diagnostic_json: "null",
@@ -4314,7 +4565,7 @@ eval_prove = |compiled, name, budget, certify_mode, vacuity| {
 								severity: "caveat",
 								code: "solve_vacuity_unsupported",
 								trust_level: "caveat",
-								message: "A premise in '${name}' occurs in an unsupported position (${Str.join_with(unsupported, ", ")}). Checked ${checked_paths.to_str()} distinct paths.",
+								message: "The premises of '${name}' could not all be checked, because of ${Str.join_with(unsupported, ", ")}. Checked ${checked_paths.to_str()} distinct paths.",
 							})
 						}
 						if capped {
@@ -4361,13 +4612,9 @@ eval_prove_when = |compiled_impl, given_raw, concl_raw, name, budget, certify_mo
 	clauses = Engine.size(compiled_impl).clauses
 	run_certified = should_certify_directly(certify_mode, clauses)
 	auto_skipped = certify_mode == Auto and !run_certified
-	(answer, effort, steps) = if run_certified {
-		Engine.check_certified(compiled_impl, Failing, [], budget)?
-	} else {
-		(ans, eff) = Engine.fresh_detail(compiled_impl, Failing, [], [], budget)?
-		(ans, eff, 0)
-	}
-	match answer {
+	solved = decide(compiled_impl, Failing, [], [], budget, certify_mode, run_certified)?
+	effort = solved.effort
+	match solved.answer {
 		Values(values) => {
 			verdict = match Term.holds(compiled_impl.term, values) {
 				Ok(_) => "Refuted"
@@ -4403,8 +4650,8 @@ eval_prove_when = |compiled_impl, given_raw, concl_raw, name, budget, certify_mo
 			proof_steps: Err(NotCertified),
 			unsat_core: Err(NoCore),
 			dropped_hypotheses: Err(NoDropped),
-			diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled_impl, Prove)),
-			notes: [],
+			diagnostic_json: open_diagnostic_json(solved, compiled_impl, name, Prove),
+			notes: open_notes(solved, name),
 		})
 		Nothing => {
 			rem = remaining_conflict_budget(budget, effort)
@@ -4469,11 +4716,7 @@ eval_prove_when = |compiled_impl, given_raw, concl_raw, name, budget, certify_mo
 					if Term.holds(compiled_impl.term, values) != Ok(Bool.True) {
 						return Err(Disagreement)
 					}
-					var $notes = if auto_skipped {
-						[auto_certify_skipped_clauses_note(name, clauses)]
-					} else {
-						[]
-					}
+					var $notes = proof_notes(solved, compiled_impl, auto_skipped, name, clauses)
 					var $dropped = Err(NoDropped)
 					var $necessity_status = NotChecked
 					if check_necessity {
@@ -4521,16 +4764,12 @@ eval_prove_when = |compiled_impl, given_raw, concl_raw, name, budget, certify_mo
 						status: 0,
 						effort: $tot_eff,
 						solutions: [values],
-						certified: run_certified,
+						certified: solved.certified,
 						certify_requested: run_certified,
 						vacuous: Bool.False,
 						vacuity_status: CheckedWitnessed,
 						necessity_status: $necessity_status,
-						proof_steps: if run_certified {
-							Ok(steps)
-						} else {
-							Err(NotCertified)
-						},
+						proof_steps: solved.proof_steps,
 						unsat_core: Err(NoCore),
 						dropped_hypotheses: $dropped,
 						diagnostic_json: "null",
@@ -4550,29 +4789,24 @@ eval_find = |compiled, name, proposed, assumed, budget, certify_mode, expect_mod
 		Off => Bool.False
 		Auto => expect_mode == Unsatisfiable and clauses <= Solve.auto_certify_max_clauses
 	}
-	(answer, effort, direct_certified, direct_steps) = if direct_certify {
-		(ans, eff, steps) = Engine.check_certified_assuming(compiled, Holding, proposed, assumed, budget)?
-		(ans, eff, Bool.True, steps)
-	} else {
-		(ans, eff) = Engine.fresh_detail(compiled, Holding, proposed, assumed, budget)?
-		(ans, eff, Bool.False, 0)
-	}
-	match answer {
+	solved = decide(compiled, Holding, proposed, assumed, budget, certify_mode, direct_certify)?
+	effort = solved.effort
+	match solved.answer {
 		GaveUp(_) => Ok({
 			verdict: "GaveUp",
 			status: 1,
 			effort,
 			solutions: [],
 			certified: Bool.False,
-			certify_requested: direct_certified,
+			certify_requested: direct_certify,
 			vacuous: Bool.False,
 			vacuity_status: NotApplicable,
 			necessity_status: NotChecked,
 			proof_steps: Err(NotCertified),
 			unsat_core: Err(NoCore),
 			dropped_hypotheses: Err(NoDropped),
-			diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Find)),
-			notes: [],
+			diagnostic_json: open_diagnostic_json(solved, compiled, name, Find),
+			notes: open_notes(solved, name),
 		})
 		Values(values) => {
 			(status, diag) = match expect_mode {
@@ -4591,7 +4825,7 @@ eval_find = |compiled, name, proposed, assumed, budget, certify_mode, expect_mod
 				effort,
 				solutions: [values],
 				certified: Bool.False,
-				certify_requested: direct_certified,
+				certify_requested: direct_certify,
 				vacuous: Bool.False,
 				vacuity_status: NotApplicable,
 				necessity_status: NotChecked,
@@ -4623,24 +4857,27 @@ eval_find = |compiled, name, proposed, assumed, budget, certify_mode, expect_mod
 					(0, "null")
 				}
 			}
-			var $certified = Bool.False
-			var $certify_requested = direct_certified
-			var $proof_steps = Err(NotCertified)
-			if direct_certified {
-				$certified = Bool.True
-				$proof_steps = Ok(direct_steps)
-			} else if certify_mode == Auto {
+			var $certified = solved.certified
+			var $certify_requested = direct_certify
+			var $proof_steps = solved.proof_steps
+			if solved.too_large {
+				$notes = $notes.append(proof_too_large_note(name))
+			}
+			if !direct_certify and certify_mode == Auto {
 				if clauses > Solve.auto_certify_max_clauses {
 					$notes = $notes.append(auto_certify_skipped_clauses_note(name, clauses))
 				} else if effort.conflicts > Solve.auto_certify_max_conflicts {
 					$notes = $notes.append(auto_certify_skipped_conflicts_note(name, effort.conflicts))
 				} else {
 					$certify_requested = Bool.True
-					(replay_ans, _, replay_steps) = Engine.check_certified_assuming(compiled, Holding, proposed, assumed, budget)?
-					match replay_ans {
+					replay = decide(compiled, Holding, proposed, assumed, budget, certify_mode, Bool.True)?
+					match replay.answer {
 						Nothing => {
-							$certified = Bool.True
-							$proof_steps = Ok(replay_steps)
+							$certified = replay.certified
+							$proof_steps = replay.proof_steps
+							if replay.too_large {
+								$notes = $notes.append(proof_too_large_note(name))
+							}
 						}
 						Values(_) => return Err(Disagreement)
 						GaveUp(_) => {
@@ -4869,7 +5106,7 @@ expect {
 				and f.verdict == "Vacuous" and f.vacuous and f.status == 2 and !f.certified
 				and g.verdict == "Incomplete" and !g.vacuous and g.status == 1 and !g.certified
 				and g.vacuity_status == SkippedLiteralFalse
-				and g.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_disabled_by_truth_false", "caveat", "caveat")]
+				and g.notes.map(|n| (n.code, n.severity, n.trust_level)) == [("solve_claim_folds_to_true", "info", "full"), ("solve_disabled_by_truth_false", "caveat", "caveat")]
 				and h.verdict == "Proved" and h.certified and h.certify_requested and h.vacuity_status == CheckedWitnessed and h.solutions.len() == 1
 				and i.verdict == "Vacuous" and i.vacuous and i.status == 2
 				and j.verdict == "Proved" and j.vacuity_status == CheckedWitnessed and j.solutions.len() == 1
@@ -4940,7 +5177,7 @@ expect {
 				and r1.necessity_status == Redundant
 				and r1.solutions.len() == 1
 				and (r1.proof_steps.map_ok(|s| s > 0) ?? Bool.False)
-				and r1.notes.map(|n| (n.code, n.trust_level)) == [("solve_redundant_given", "caveat")]
+				and r1.notes.map(|n| (n.code, n.trust_level)) == [("solve_claim_folds_to_true", "full"), ("solve_redundant_given", "caveat")]
 				and r2.verdict == "Proved"
 				and r2.certified
 				and r2.necessity_status == Necessary
