@@ -87,13 +87,13 @@ import star.Bench
 import star.Star
 
 target = Star.suite([
-	queue_model,
+	import_round_trip,
 	Bench.workload({
-		name: "steady state",
-		cases: [250, 500, 1000, 2000, 4000, 8000],
-		setup: |n| { queue: prefilled(n), n },
-		run: |input| steady(input.queue, input.n),
-		max_growth: Linear,
+		name: "remove duplicate contacts",
+		cases: [500, 1000, 2000, 4000, 8000],
+		setup: address_book,
+		run: Contacts.dedupe,
+		max_growth: NLogN,
 	}),
 	Bench.scenario({
 		name: "parse the sample config",
@@ -121,22 +121,21 @@ copy-on-write: updating a collection mutates it in place only when it is
 shares it. When updating the input in place is the operation you want to
 measure (such as inserting into a prefilled structure), use `Bench.in_place`. Its
 `update` callback receives unique ownership of the input and returns the
-updated value, which the runner releases after the measurement stops. In
-`examples/bench/teardown.roc`, setting every element of a 16,000-element list
+updated value, which the runner releases after the measurement stops. For
+example, setting every element of a 16,000-element list
 costs about 912 k instructions and one 125 KiB copy as a `workload`, versus
 about 880 k instructions and zero allocations as `in_place`.
 
 `Bench.scenario` is a workload with one fixed case and no size axis. Use it for
-a representative job (such as parsing a realistic config file in
-`examples/bench/jsonBench.roc`) where the question is where time and memory go
-rather than how they scale. `Bench.workload!`, `Bench.in_place!`, and
-`Bench.scenario!` are the effectful siblings taking `setup!` and `run!` (or
-`update!`).
+a representative job (such as parsing a realistic config file) where the question
+is where time and memory go rather than how they scale. `Bench.workload!`,
+`Bench.in_place!`, and `Bench.scenario!` are the effectful siblings taking
+`setup!` and `run!` (or `update!`).
 
 Because every workload is a `Target`, it lives in the same file and the same
 `Star.suite` as the fuzz and model targets for that sub-system (see
-`examples/queue/main.roc`, `examples/bench/jsonBench.roc`, and
-`examples/bench/textBench.roc`). Correctness commands such as `check` and
+`examples/invoiceSuite/main.roc`; `examples/dedupeContacts/main.roc` is a
+workload by itself). Correctness commands such as `check` and
 `explore` skip workloads and note that they did. `TARGET --list-targets` marks
 each one as a `bench workload` or `bench scenario`, and `TARGET bench --list`
 lists every workload along with its declared cases.
@@ -144,8 +143,8 @@ lists every workload along with its declared cases.
 === Drive a workload from a `Model.Machine`
 
 `Bench.from_model` builds a `Bench.workload` from a `Model.Machine` and a
-`plan : case -> { setup : List(event), timed : List(event) }` function (see
-`examples/queue/main.roc`):
+`plan : case -> { setup : List(event), timed : List(event) }` function. This one
+measures a queue on traces that its model has checked:
 
 [source,roc]
 ----
@@ -202,8 +201,8 @@ A field named `seed` is treated specially rather than as a parameter. Cases
 that differ only in their `seed` are instances of the same case: each is
 measured independently, and the case reports the median instance along with the
 spread across instances. Use seeds whenever cost varies across inputs of the
-same size (such as shuffled dictionary keys in `examples/bench/textBench.roc`
-or random formulas) so one unlucky instance does not distort the scaling curve.
+same size (such as shuffled dictionary keys or random formulas) so one unlucky
+instance does not distort the scaling curve.
 `Bench.seeded(sizes, count)` builds `count` seeded instances for every size:
 
 [source,roc]
@@ -236,9 +235,9 @@ Bench.workload({
 
 Fitted against `n`, that workload looks quadratic; its graphs have roughly
 n²/4 unit edges, and fitted against `unit_edges` it is linear. The same applies
-when serialized bytes grow faster than item count, such as formatted numbers in
-`examples/bench/jsonBench.roc` (`parse numbers by bytes`) or nested indentation
-whose byte length grows as the square of nesting depth:
+when serialized bytes grow faster than item count, such as numbers formatted as
+text or nested indentation whose byte length grows as the square of nesting
+depth:
 `measure: Bench.input(|text| text.count_utf8_bytes())` fits directly against
 bytes. When `measure` returns a record of several sizes, each axis is fitted on
 its own and the first field is the axis reported in findings.
@@ -261,9 +260,10 @@ a ceiling checked along every fitted axis:
 * when a cost grows clearly slower than its ceiling, the report suggests the
   tighter ceiling you can declare.
 
-`examples/bench/escapeScan.roc` declares `max_growth: Linear` on a scanner with
-a planted quadratic rescan; running `bench` reports it over the ceiling and
-exits with status `1`.
+`examples/dedupeContacts/main.roc` declares `max_growth: NLogN` on a function
+that removes duplicates. Its opening comment names a one-line change that makes
+the function quadratic; `bench` then reports it over the ceiling and exits with
+status `1`.
 
 [#run-a-bench]
 == Run a bench
@@ -273,10 +273,12 @@ functions and source lines:
 
 [source,sh]
 ----
-roc build --debug examples/queue/main.roc --output=queue-bench
-./queue-bench bench
-./queue-bench bench 'steady state'
+roc build --debug main.roc
+./main bench
+./main bench 'remove duplicate contacts'
 ----
+
+These are the commands for `examples/dedupeContacts/`, run from its directory.
 
 Coverage instrumentation in a `--fuzz` build slows comparisons and counters
 several-fold and unevenly. `bench` still runs on a `--fuzz` build, but warns
@@ -316,7 +318,7 @@ The output notes whenever sizes came from the command line:
 
 [source,sh]
 ----
-./queue-bench bench 'steady state' --sizes=500,1000,2000,4000,8000,16000
+./main bench 'remove duplicate contacts' --sizes=1000,2000,4000,8000,16000
 ----
 
 `bench` exits with status `1` when a case fails or a cost exceeds its declared
@@ -340,6 +342,10 @@ active case, skips the rest, and still writes a report for completed cases.
 When standard output is not a terminal, `bench` writes one progress line per
 workload to standard error.
 
+This is the output for a queue made of two lists, which keeps `n` items and
+pushes one and pops one, `n` times. The repository keeps its code in
+`tests/model/queue/`:
+
 [source,text]
 ----
 steady state  (workload, 6 cases)
@@ -357,10 +363,6 @@ steady state  (workload, 6 cases)
   stacks: 100.0% of 12006 CPU samples reach the entry point; 0 dropped, 0 deeper than 1024 frames (middle left out); 10.0 kHz delivered of 10.0 kHz requested (10.0 kHz sent), 0.2 us per sample in the handler
   self time (size 8000, 2021 samples): memmove 68.1%, ...
 ----
-
-In the consolidated queue example, `Queue.turned` is at
-`examples/queue/Queue.roc:19` and `Queue.push` is at
-`examples/queue/Queue.roc:10`.
 
 Each row summarizes one case. Values are medians across runs, and `±MAD` is the
 *median absolute deviation* as a percentage of the median (a measure of spread
@@ -492,7 +494,7 @@ interactive report locally so you can re-measure immediately:
 
 [source,sh]
 ----
-./queue-bench bench --serve
+./main bench --serve
 ----
 
 On a workload's page, *Run again* repeats the sweep at the same sizes, *Add a
@@ -609,44 +611,43 @@ Two rules keep budget checks fair and repeatable:
   it with `--per-byte-floor=N` when your target uses larger framing or very
   tiny inputs.
 
-For a complete example, `examples/perf/stackBudget.roc` adds
-`.with_budget([MaxStackBytes(65_536)])` to an unbounded recursive bracket
-parser. Running exploration finds an over-budget input, saves it, and lets you
-minimize it immediately:
+For a complete example, `examples/filterExpression/` gives the parser of a
+filter box `.with_budget([MaxStackBytes(65_536)])`. Raise the parser's
+`max_depth` to 1000, and exploration finds an input that is over the budget and
+saves it. Run these from the example's directory, with the saved file in place
+of `FAILURE`:
 
 [source,sh]
 ----
-roc build --fuzz examples/perf/stackBudget.roc --output=stack-budget
-./stack-budget explore --time=60
-./stack-budget minimize FAILURE minimal.bin
-./stack-budget show minimal.bin
+roc build --fuzz main.roc
+./main run --time=10
+./main minimize FAILURE minimal.bin
+./main show minimal.bin
 ----
 
-See `examples/perf/checksum.roc` for a linear-time target that pairs
-`MaxInstructionsPerByte(2_000)` with `MaxAllocs(16)` so neither an accidental
-quadratic loop nor stray heap allocations can slip past `check` or `explore`.
+Instruction budgets need hardware counters, which are not available on Windows
+or on many virtual machines; there, a target that declares one cannot run.
+Allocation, byte and stack budgets work everywhere. Pairing
+`MaxInstructionsPerByte` with `MaxAllocs`, as in the snippet above, stops both
+an accidental quadratic loop and stray heap allocations.
 
 [#worst-case-cost-search]
 == Hunt for worst-case inputs
 
 Workloads test the input shapes you already suspect are slow, and budgets
 enforce ceilings you already chose. When you do not yet know *which* input
-shape triggers a blowup, let the fuzzer search for it:
+shape triggers a blowup, let the fuzzer search for it. Code that is quick on
+ordinary input often has one of these shapes:
 
-* `examples/perf/escapeRescan.roc` scans ordinary text in one pass, but re-reads
-  everything before every `\u` escape, turning a string of `\u` pairs quadratic
-  while random bytes rarely contain more than one pair.
-* `examples/perf/escapeRescanValid.roc` adds a `valid` printable-ASCII filter,
-  checks the rescanning implementation against a single-pass linear reference
-  scanner, and attaches `MaxInstructionsPerByte(40)` so worst-case search and
-  `minimize --keep-cost` stay on valid inputs.
-* `examples/perf/naiveSort.roc` uses first-element pivot quicksort: fast on
-  random bytes, quadratic (and deeply recursive) on sorted runs or repeated
-  byte values.
-* `examples/perf/nestedDepth.roc` parses nested brackets recursively: shallow
-  on random bytes, linear stack depth on `[[[[...`.
-* `examples/perf/checksum.roc` is a linear Fletcher-16 baseline where every byte
-  costs the same, so the worst input is simply the longest.
+* a scanner that reads the text again from the start at every escape is
+  quadratic on a text made of escapes;
+* a quicksort that takes the first element as its pivot is quadratic, and
+  deeply recursive, on a list that is already sorted;
+* a parser that calls itself for every bracket uses more stack for each one, as
+  in `examples/filterExpression/`.
+
+When only correct inputs matter, give the target a `valid` filter, so that the
+search and `minimize --keep-cost` stay on inputs the code accepts.
 
 *Cost-guided exploration* turns the fuzzer into an adversary searching for
 expensive inputs. On a `--fuzz` build, pass `--maximize=METRIC` to `explore`
@@ -704,33 +705,29 @@ A practical loop moves from discovery to permanent regression protection:
 [source,sh]
 ----
 # 1. Hunt for the costliest input shape on a --fuzz build
-roc build --fuzz examples/perf/escapeRescan.roc --output=escape-rescan
-./escape-rescan explore --maximize=instructions --per-byte --time=30
+roc build --fuzz main.roc
+./main explore --maximize=stack-bytes --time=30
 
-# 2. Shrink the worst input while keeping at least 90% of its cost per byte
-./escape-rescan minimize \
-  .roc-star/worst/instructions-per-byte \
-  worst-min.bin \
-  --keep-cost=instructions-per-byte:90
+# 2. Shrink the worst input while keeping at least 90% of its cost
+./main minimize .roc-star/worst/stack-bytes worst-min.bin --keep-cost=stack-bytes:90
 
 # 3. Inspect the decoded trigger and compare exact costs
-./escape-rescan show worst-min.bin
-./escape-rescan cost .roc-star/worst/ worst-min.bin
+./main show worst-min.bin
+./main cost .roc-star/worst worst-min.bin
 
 # 4. Profile that witness on a plain --debug build to pinpoint hot lines
-roc build --debug examples/perf/escapeRescan.roc --output=escape-rescan-profile
-./escape-rescan-profile profile worst-min.bin
+roc build --debug main.roc
+./main profile worst-min.bin
 ----
 
-Once `show` and `profile` reveal the adversarial shape (such as repeated `\u`
-escapes), fix the bug and lock in the fix permanently: add a `Bench.workload`
-with `max_growth: Linear` (as in `examples/bench/escapeScan.roc`) and, where a
-hard per-input cap makes sense, attach `.with_budget(...)` (as in
-`examples/perf/stackBudget.roc` and `examples/perf/checksum.roc`).
+The commands work in `examples/filterExpression/`, where the worst input is a
+row of brackets. To hunt for slow input, use `--maximize=instructions
+--per-byte` where hardware counters are available, or `--maximize=ns`.
 
-Try the same loop on `examples/perf/naiveSort.roc` with
-`--maximize=instructions --per-byte` (or `--max-growth=instructions:1.5`), and
-on `examples/perf/nestedDepth.roc` with `--maximize=stack-bytes`.
+Once `show` and `profile` reveal the shape, fix the bug and lock in the fix
+permanently: add a `Bench.workload` with a `max_growth` (as in
+`examples/dedupeContacts/`) and, where a hard per-input cap makes sense, attach
+`.with_budget(...)` (as in `examples/filterExpression/`).
 
 [#profile-saved-inputs]
 == Profile saved inputs
@@ -786,7 +783,7 @@ budget and worst-case findings):
 
 [source,sh]
 ----
-./queue-bench bench --agent
+./main bench --agent
 ----
 
 Each finding includes the quantitative evidence, the blamed functions with
