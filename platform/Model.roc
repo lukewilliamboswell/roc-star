@@ -1336,6 +1336,9 @@ Model := [].{
 				match found.verdict {
 					Accepted(run) => {
 						fuzz_coverage!(Apply, found.events.len())
+						if found.snapshot_mode {
+							Telemetry.row!(30, [("from_snapshot", "true")])
+						}
 						kept!(run.reached)
 					}
 					refused => crash trace_rejection(refused, { events: found.events.len(), records: found.records })

@@ -710,6 +710,10 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
         quality.breadcrumb(encoded.items());
         return;
     }
+    if (tag_number == 30) {
+        quality.traceFacts(encoded.items());
+        return;
+    }
     const compact_tag = tag_number & 0xff;
     if (compact_tag >= 24 and compact_tag <= 27) {
         quality.healthModel(@intCast(compact_tag), tag_number >> 8);
