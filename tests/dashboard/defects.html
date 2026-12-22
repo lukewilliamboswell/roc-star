@@ -14,6 +14,13 @@
   <p class="layered" style="background: #111"><span style="color: #eee">light on dark</span></p>
   <p class="wide" style="width: 2000px">wide</p>
   <table><tr><td class="broken">Reached</td><td>a b c</td></tr></table>
+  <!-- Beside each bad control are ones that are fine: a name from a label, a
+       small link in a line of text, a small button with space around it. -->
+  <p style="margin: 40px 0"><button class="nameless" style="width: 30px; height: 30px"></button> <label>Named <input class="named"></label></p>
+  <p style="margin: 40px 0"><button class="tiny" style="width: 16px; height: 16px; padding: 0">x</button><button class="beside" style="height: 30px">Beside it</button> <a class="inline" href="#line">A link</a> in a line</p>
+  <p style="margin: 40px 0"><button class="lone" style="width: 16px; height: 16px; padding: 0">y</button></p>
+  <p style="margin: 40px 0"><button class="unmarked" style="outline: none; height: 30px">No ring</button></p>
+  <p style="margin: 40px 0"><button class="faint-ring" style="outline-color: #ddd; height: 30px">Faint ring</button></p>
   <svg aria-label="small text" width="100" viewBox="0 0 400 80"><text x="0" y="20" font-size="12">tiny</text></svg>
   <svg aria-label="dark bar" width="200" viewBox="0 0 200 40"><rect width="200" height="40" fill="#333"/><text x="10" y="20" font-size="12" fill="#444">hidden</text></svg>
   <svg aria-label="light bar" width="200" viewBox="0 0 200 40"><rect width="200" height="40" fill="#333"/><text x="10" y="20" font-size="12" fill="#eee">shown</text></svg>
