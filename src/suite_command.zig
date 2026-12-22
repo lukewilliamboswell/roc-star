@@ -304,7 +304,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\--timeout sets the total deadline per target.
             \\--certify requests LRAT proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
-            \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
+            \\--sentinel reports how much the speed of the machine changed during each benchmark.
             \\--shrink-findings requests a short minimization of captured fuzz failures.
             \\--agent prints one compact Markdown repair report on stdout (also ROC_STAR_AGENT=1).
             \\
@@ -659,10 +659,10 @@ fn failureReason(a: Allocator, database: db.Database, target_id: i64) !?[]const 
 }
 
 /// What a target that passes leaves open: where a model can stop for good
-/// although no rule says whether it may, the actions no run is known to take,
+/// although no rule says whether it may, the actions no run was found to take,
 /// or the events that no input of a walk can choose.
 fn notJudged(a: Allocator, database: db.Database, target_id: i64) !?[]const u8 {
-    const stmt = try database.prepare("SELECT message FROM notes WHERE target_id=?1 AND code IN ('resting_state','action_reach_unchecked','walk_events_beyond_byte') LIMIT 1");
+    const stmt = try database.prepare("SELECT message FROM notes WHERE target_id=?1 AND code IN ('resting_state','action_not_reached','walk_events_beyond_byte') LIMIT 1");
     defer stmt.finalize();
     try stmt.bindInt(1, target_id);
     return if (try stmt.step() == .row and stmt.column(0) == .text) try a.dupe(u8, stmt.column(0).text) else null;
@@ -1941,6 +1941,9 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
             if (options.sentinel) try args.append(a, "--drift-sentinel");
+            // Recording stacks can take longer than the runs. It must not use
+            // up the time that the measurements need.
+            if (options.timeout) |timeout| try args.append(a, try std.fmt.allocPrint(a, "--profile-time={d}", .{@as(f64, @floatFromInt(timeout)) / 2000}));
             if (options.probe) |probe| if (probe.sizes) |sizes| {
                 try args.append(a, try std.fmt.allocPrint(a, "--sizes={s}", .{sizes}));
             };
