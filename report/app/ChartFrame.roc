@@ -11,7 +11,7 @@ import Stats
 ## answers the pointer, the keyboard and a screen reader the same way.
 ChartFrame := [].{
 
-	Symbol : [Dot, Square, Diamond, Triangle, Ring, Hollow, Cross, Line, Dashed, Fill, Band, Range]
+	Symbol : [Dot, Square, Diamond, Triangle, Ring, Hollow, Cross, Speck, Line, Dashed, Fill, Band, Range]
 
 	## A legend entry. `color` is any CSS colour.
 	Key : { label : Str, symbol : ChartFrame.Symbol, color : Str }
@@ -31,8 +31,9 @@ ChartFrame := [].{
 
 	## Marks are painted in order, reference marks first and symbols last.
 	## `Column` and `Reach` are bars of a fixed thickness standing on `from`.
-	## `Cell` is a filled box with text, cut to the box. `Tag` is a pill around
-	## its text. `Note` is text beside a value.
+	## `Cell` is a filled box with text, cut to the box. `Tag` is a box around
+	## its lines, `tag_size` big. `Way` ends in an arrow head. `Note` is text
+	## beside a value and `Caption` is text centred on one.
 	Mark : [
 		Poly(List((F64, F64)), ChartFrame.Stroke),
 		Area(List((F64, F64)), Str, F64),
@@ -44,23 +45,30 @@ ChartFrame := [].{
 		RuleY(F64, Str, Str),
 		Note(F64, F64, Str, Str),
 		Cell(ChartFrame.Extent, { text : Str, fill : Str, ink : Str, strong : Bool }),
-		Arrow({ from : (F64, F64), to : (F64, F64), bend : F64, color : Str, width : F64 }),
-		Loop({ at : (F64, F64), color : Str, width : F64 }),
-		Tag(F64, F64, { text : Str, fill : Str, line : Str }),
+		Way({ points : List((F64, F64)), color : Str, width : F64 }),
+		Caption(F64, F64, Str, Str),
+		Tag(F64, F64, { lines : List(Str), fill : Str, line : Str, width : F64, dash : Str }),
 	]
 
 	## Where a point answers: `Near` it, anywhere in its `Within` box, or
-	## anywhere in its `Column` of the plot.
+	## anywhere `Above` or below it in the plot.
 	Reach : [Near, Within(ChartFrame.Extent), Above]
 
 	## A value the reader can point at, reach with the arrow keys and read
 	## aloud. `id` is what selecting it chooses; empty when it is read only.
 	Hit : { id : Str, label : Str, x : F64, y : F64, reach : ChartFrame.Reach }
 
+	## How wide a frame is drawn: `Fill` the page, `AtLeast` some pixels, or
+	## `Exactly` as many when its contents are already laid out in pixels. A
+	## narrower page scrolls the chart alone and keeps its text size.
+	Room : [Fill, AtLeast(U64), Exactly(U64)]
+
 	Frame : {
 		about : Str,
 		empty : Str,
 		height : U64,
+
+		room : ChartFrame.Room,
 		x : ChartFrame.Axis,
 		y : ChartFrame.Axis,
 		marks : List(ChartFrame.Mark),
@@ -97,7 +105,7 @@ ChartFrame := [].{
 	}
 
 	blank : ChartFrame.Frame
-	blank = { about: "", empty: "No data was recorded for this chart.", height: 200, x: ChartFrame.axis("", "", []), y: ChartFrame.axis("", "", []), marks: [], hits: [], selected: "", keys: [], names: [] }
+	blank = { about: "", empty: "No data was recorded for this chart.", height: 200, room: Fill, x: ChartFrame.axis("", "", []), y: ChartFrame.axis("", "", []), marks: [], hits: [], selected: "", keys: [], names: [] }
 
 	## A frame that only says why there is nothing to draw.
 	none : Str -> ChartFrame.Frame
@@ -371,9 +379,9 @@ ChartFrame := [].{
 			Named(names) => (names.map(|(value, label)| { value, label }), True)
 			Auto => (
 				if a.log {
-					ChartFrame.log_ticks(F64.pow(10, low), F64.pow(10, hi), count, a.unit)
+					ChartFrame.log_ticks(F64.pow(10, low), F64.pow(10, hi), count, a.unit).drop_if(|t| a.whole and t.value < 0.999)
 				} else {
-					ChartFrame.linear_ticks(low, hi, count, a.unit, a.whole)
+					ChartFrame.linear_ticks(low, hi, count, a.unit, a.whole).drop_if(|t| a.whole and t.value < -0.001)
 				},
 				True,
 			)
@@ -417,6 +425,13 @@ ChartFrame := [].{
 	text_px : Str -> F64
 	text_px = |s| s.to_utf8().keep_if(|b| b < 0x80 or b >= 0xC0).len().to_f64() * 6.7
 
+	## The box a `Tag` draws around its lines.
+	tag_size : List(Str) -> { width : F64, height : F64 }
+	tag_size = |lines| {
+		width: lines.fold(0.F64, |most, text| most.max(ChartFrame.text_px(text))).max(16) + 16,
+		height: lines.len().max(1).to_f64() * 16 + 8,
+	}
+
 	symbol : F64, F64, ChartFrame.Symbol, Str -> Str
 	symbol = |x, y, kind, color| {
 		at = |dx, dy| "${ChartFrame.px(x + dx)} ${ChartFrame.px(y + dy)}"
@@ -428,6 +443,7 @@ ChartFrame := [].{
 			Triangle => "<path d=\"M ${at(0, -5)} L ${at(5, 4)} L ${at(-5, 4)} Z\"${filled}"
 			Ring => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"7\" fill=\"none\" stroke=\"${color}\" stroke-width=\"1.8\"/>"
 			Hollow => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"4\" fill=\"var(--panel)\" stroke=\"${color}\" stroke-width=\"2\"/>"
+			Speck => "<circle cx=\"${ChartFrame.px(x)}\" cy=\"${ChartFrame.px(y)}\" r=\"2.4\" fill=\"var(--panel)\" stroke=\"${color}\" stroke-width=\"1.3\"/>"
 			Cross => "<path d=\"M ${at(-4, -4)} L ${at(4, 4)} M ${at(-4, 4)} L ${at(4, -4)}\" stroke=\"${color}\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>"
 			Line => "<path d=\"M ${at(-8, 0)} L ${at(8, 0)}\" stroke=\"${color}\" stroke-width=\"2\"/>"
 			Dashed => "<path d=\"M ${at(-8, 0)} L ${at(8, 0)}\" stroke=\"${color}\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/>"
@@ -449,7 +465,12 @@ ChartFrame := [].{
 		if f.marks.is_empty() {
 			return { svg: "<p class=\"muted\">${Fmt.xml(f.empty)}</p>", width, height: 0, spots: [], about: f.empty }
 		}
-		w = width.max(160).to_f64()
+		width_u = match f.room {
+			Fill => width.max(160)
+			AtLeast(least) => width.max(least).max(160)
+			Exactly(fixed) => fixed
+		}
+		w = width_u.to_f64()
 		y_axis = ChartFrame.lay_axis(f.y, (f.height // 40).max(2).min(8))
 		longest = y_axis.ticks.fold(0.F64, |m, t| m.max(ChartFrame.text_px(t.label)))
 		left = if y_axis.shown {
@@ -651,27 +672,28 @@ ChartFrame := [].{
 						}
 						over("<rect x=\"${ChartFrame.px(r.x + 0.5)}\" y=\"${ChartFrame.px(r.y + 0.5)}\" width=\"${ChartFrame.px((r.w - 1).max(0.6))}\" height=\"${ChartFrame.px((r.h - 1).max(1))}\" rx=\"2\" fill=\"${style.fill}\"${edge}/>${text}")
 					}
-					Arrow(a) => {
-						(fx, fy) = (sx(a.from.0), sy(a.from.1))
-						(tx, ty) = (sx(a.to.0), sy(a.to.1))
-						# Bend away from the straight line, then stop short of the tag.
-						length = F64.pow((tx - fx) * (tx - fx) + (ty - fy) * (ty - fy), 0.5).max(1)
-						cx = (fx + tx) / 2 - (ty - fy) / length * a.bend
-						cy = (fy + ty) / 2 + (tx - fx) / length * a.bend
-						reach = F64.pow((tx - cx) * (tx - cx) + (ty - cy) * (ty - cy), 0.5).max(1)
-						(ux, uy) = ((tx - cx) / reach, (ty - cy) / reach)
-						(ex, ey) = (tx - ux * 17, ty - uy * 15)
-						head = "<path d=\"M ${ChartFrame.px(ex)} ${ChartFrame.px(ey)} L ${ChartFrame.px(ex - ux * 7 - uy * 4)} ${ChartFrame.px(ey - uy * 7 + ux * 4)} L ${ChartFrame.px(ex - ux * 7 + uy * 4)} ${ChartFrame.px(ey - uy * 7 - ux * 4)} Z\" fill=\"${a.color}\"/>"
-						over("<path d=\"M ${ChartFrame.px(fx)} ${ChartFrame.px(fy)} Q ${ChartFrame.px(cx)} ${ChartFrame.px(cy)} ${ChartFrame.px(ex)} ${ChartFrame.px(ey)}\"${stroke_of(ChartFrame.line(a.color, a.width))}/>${head}")
+					Way(a) => {
+						points = a.points.map(|(x, y)| (sx(x), sy(y)))
+						(ex, ey) = points.last() ?? (0, 0)
+						(bx, by) = points.drop_last(1).keep_if(|(x, y)| (x - ex).abs() + (y - ey).abs() > 0.5).last() ?? (ex, ey - 1)
+						run = distance(ex - bx, ey - by)
+						(ux, uy) = ((ex - bx) / run, (ey - by) / run)
+						path = Str.join_with(points.map(|(x, y)| "${ChartFrame.px(x)},${ChartFrame.px(y)}"), " ")
+						head = "M ${ChartFrame.px(ex)} ${ChartFrame.px(ey)} L ${ChartFrame.px(ex - ux * 8 - uy * 4)} ${ChartFrame.px(ey - uy * 8 + ux * 4)} L ${ChartFrame.px(ex - ux * 8 + uy * 4)} ${ChartFrame.px(ey - uy * 8 - ux * 4)} Z"
+						over("<polyline points=\"${path}\"${stroke_of(ChartFrame.line(a.color, a.width))}/><path d=\"${head}\" fill=\"${a.color}\"/>")
 					}
-					Loop(a) => {
-						(x, y) = (sx(a.at.0), sy(a.at.1))
-						over("<path d=\"M ${ChartFrame.px(x - 8)} ${ChartFrame.px(y - 10)} C ${ChartFrame.px(x - 16)} ${ChartFrame.px(y - 32)} ${ChartFrame.px(x + 16)} ${ChartFrame.px(y - 32)} ${ChartFrame.px(x + 8)} ${ChartFrame.px(y - 10)}\"${stroke_of(ChartFrame.line(a.color, a.width))}/>")
-					}
+					Caption(x, y, text, color) => { ..out, text: "${out.text}<text class=\"caption\" x=\"${ChartFrame.px(sx(x))}\" y=\"${ChartFrame.px(sy(y))}\" text-anchor=\"middle\" dominant-baseline=\"central\" fill=\"${color}\">${Fmt.xml(text)}</text>" }
 					Tag(x, y, style) => {
-						wide = (ChartFrame.text_px(style.text) + 14).max(26)
-						at = sx(x).max(left + wide / 2).min(w - right - wide / 2)
-						over("<rect x=\"${ChartFrame.px(at - wide / 2)}\" y=\"${ChartFrame.px(sy(y) - 11)}\" width=\"${ChartFrame.px(wide)}\" height=\"22\" rx=\"6\" fill=\"${style.fill}\" stroke=\"${style.line}\" stroke-width=\"1.5\"/><text class=\"cell\" x=\"${ChartFrame.px(at)}\" y=\"${ChartFrame.px(sy(y))}\" text-anchor=\"middle\" dominant-baseline=\"central\" fill=\"var(--ink)\">${Fmt.xml(style.text)}</text>")
+						size = ChartFrame.tag_size(style.lines)
+						(cx, cy) = (sx(x), sy(y))
+						first = cy - (style.lines.len().max(1) - 1).to_f64() * 8
+						text = Str.join_with(style.lines.map_with_index(|line_, i| "<text class=\"cell\" x=\"${ChartFrame.px(cx)}\" y=\"${ChartFrame.px(first + i.to_f64() * 16)}\" text-anchor=\"middle\" dominant-baseline=\"central\" fill=\"var(--ink)\">${Fmt.xml(line_)}</text>"), "")
+						dash = if style.dash.is_empty() {
+							""
+						} else {
+							" stroke-dasharray=\"${style.dash}\""
+						}
+						over("<rect x=\"${ChartFrame.px(cx - size.width / 2)}\" y=\"${ChartFrame.px(cy - size.height / 2)}\" width=\"${ChartFrame.px(size.width)}\" height=\"${ChartFrame.px(size.height)}\" rx=\"6\" fill=\"${style.fill}\" stroke=\"${style.line}\" stroke-width=\"${ChartFrame.px(style.width)}\"${dash}/>${text}")
 					}
 				}
 			},
@@ -683,7 +705,6 @@ ChartFrame := [].{
 		}
 		clip = "clip-${Fmt.xml(uid)}"
 		height_u = height.ceiling_to_u64_try() ?? 0
-		width_u = width.max(160)
 		svg = "<svg class=\"chart-svg\" aria-hidden=\"true\" width=\"${width_u.to_str()}\" height=\"${height_u.to_str()}\" viewBox=\"0 0 ${width_u.to_str()} ${height_u.to_str()}\"><defs><clipPath id=\"${clip}\"><rect x=\"${ChartFrame.px(left)}\" y=\"${ChartFrame.px(top - 1)}\" width=\"${ChartFrame.px(plot_w)}\" height=\"${ChartFrame.px(plot_h + 1)}\"/></clipPath></defs>${Str.join_with(grid_y, "")}${Str.join_with(x_labels.out, "")}<g clip-path=\"url(#${clip})\">${painted.under}</g>${base}${painted.over}${chosen}${painted.text}${titles}</svg>"
 
 		share = |v, whole| ((v / whole).max(0).min(1) * 10000).round_to_u64_try() ?? 0
@@ -1095,11 +1116,21 @@ ChartFrame := [].{
 												},
 											),
 										),
+										Html.on_size(
+											held.set_value(
+												|h, size| if size.width > 60 {
+													{ ..h, width: size.width.to_u64() }
+												} else {
+													h
+												},
+											),
+										),
 									],
 									[
 										Html.div_attrs(
 											[
 												Engine.class("chart-stage"),
+												Engine.attr_s("style", drawn.map(|d| "width:${d.width.to_str()}px")),
 												Html.zone(uid),
 												Engine.test_id("chart-${uid}"),
 												Engine.attr_presence("tabindex", present(Engine.const("0"))),
@@ -1115,11 +1146,13 @@ ChartFrame := [].{
 												),
 												Engine.attr_s(
 													"aria-label",
-													has_points.map(
-														|yes| if yes {
+													drawn.map(
+														|d| if d.spots.is_empty() {
+															title
+														} else if d.spots.any(|s| !s.id.is_empty()) {
 															"${title}. Arrow keys read each value, Enter selects it."
 														} else {
-															title
+															"${title}. Arrow keys read each value."
 														},
 													),
 												),
@@ -1127,15 +1160,6 @@ ChartFrame := [].{
 												Engine.attr_presence("aria-valuemax", present(drawn.map(|d| d.spots.len().to_str()))),
 												Engine.attr_presence("aria-valuenow", present(now.map(|n| n.to_str()))),
 												Engine.attr_presence("aria-valuetext", present(words)),
-												Html.on_size(
-													held.set_value(
-														|h, size| if size.width > 60 {
-															{ ..h, width: size.width.to_u64() }
-														} else {
-															h
-														},
-													),
-												),
 												Engine.on("pointerleave", held.update(|h| { ..h, cursor: Resting })),
 												Engine.on("blur", held.update(|h| { ..h, cursor: Resting })),
 											].concat(handlers(drawn, held, selected)),
@@ -1208,6 +1232,9 @@ ChartFrame := [].{
 	)
 }
 
+distance : F64, F64 -> F64
+distance = |dx, dy| F64.pow(dx * dx + dy * dy, 0.5).max(1)
+
 labels : List(ChartFrame.Tick) -> List(Str)
 labels = |ticks| ticks.map(|t| t.label)
 
@@ -1270,4 +1297,4 @@ expect {
 expect ChartFrame.draw(ChartFrame.none("Nothing yet."), "t", 400).svg.contains("Nothing yet.")
 
 ## Each symbol a legend can name draws something.
-expect [Dot, Square, Diamond, Triangle, Ring, Hollow, Cross, Line, Dashed, Fill, Band, Range].all(|s| ChartFrame.key_svg({ label: "", symbol: s, color: "red" }).contains("red"))
+expect [Dot, Square, Diamond, Triangle, Ring, Hollow, Cross, Speck, Line, Dashed, Fill, Band, Range].all(|s| ChartFrame.key_svg({ label: "", symbol: s, color: "red" }).contains("red"))
