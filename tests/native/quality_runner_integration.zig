@@ -423,6 +423,38 @@ pub fn main(init: std.process.Init) !void {
         const told = try suite.console(try std.fmt.allocPrint(allocator, "{s}-agent", .{case[0]}), &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, case[0], 1);
         try expectContains(told, "verdict: inconclusive (exit 1): the growth limit on allocs was not judged");
     }
+    // What ended a run from outside is no finding against the program, and no
+    // pass either: the input that was running is only a lead.
+    for ([_][]const u8{ "check", "run" }) |command| {
+        const stopped = try suite.run(try std.fmt.allocPrint(allocator, "stopped-{s}", .{command}), &.{command}, "stopped", 1);
+        try expectString(stopped, "outcome", "inconclusive");
+        try expectContains((try field(stopped, "error_message")).string, "something outside stopped the run");
+        const first = (try field(stopped, "examples")).array.items[0];
+        try expectString(first, "outcome", "stopped");
+        try std.testing.expect((try field(first, "finding_kind")) == .null);
+        const broken = try suite.run(try std.fmt.allocPrint(allocator, "host-error-{s}", .{command}), &.{command}, "host-error", 2);
+        try expectString(broken, "outcome", "infrastructure_error");
+        try expectContains((try field(broken, "error_message")).string, "the host could not go on");
+    }
+    try expectString(try suite.run("stopped-replay", &.{ "replay", "run/example-0.bin" }, "stopped", 1), "outcome", "inconclusive");
+    for ([_][2][]const u8{ .{ "explore-stopped", "something outside stopped the run" }, .{ "explore-slow-corpus", "while the saved corpus was being read" } }) |case| {
+        const ended = try suite.run(case[0], &.{ "run", "--time=1", "--timeout=1" }, case[0], 1);
+        try expectString(ended, "outcome", "inconclusive");
+        try expectContains((try field(ended, "error_message")).string, case[1]);
+        const search = try field(ended, "exploration");
+        try expectString(search, "status", "inconclusive");
+        try std.testing.expect((try field(search, "finding_kind")) == .null);
+        try std.testing.expectEqualStrings("original entropy", try suite.read(try std.fmt.allocPrint(allocator, "{s}/original-input.bin", .{case[0]})));
+    }
+    const led = try suite.console("explore-stopped-agent", &.{ "explore", "--time=1", "--timeout=1", "--agent" }, "explore-stopped", 1);
+    try expectContains(led, "verdict: inconclusive (exit 1): something outside stopped the run");
+    try expectContains(led, "only a lead");
+    const no_search = try suite.run("explore-host-error", &.{ "run", "--time=1", "--timeout=1" }, "explore-host-error", 2);
+    try expectString(no_search, "outcome", "infrastructure_error");
+    try expectContains((try field(no_search, "error_message")).string, "the search could not go on");
+    const hung = try suite.run("explore-hang", &.{ "run", "--time=1", "--timeout=1" }, "explore-hang", 1);
+    try expectString(hung, "outcome", "finding");
+    try expectString(try field(hung, "exploration"), "finding_kind", "timeout");
     const crashed = try suite.run("explore-crash", &.{ "explore", "--runs=5" }, "explore-crash", 1);
     try expectString(crashed, "outcome", "finding");
     try std.testing.expect((try field(try field(crashed, "exploration"), "original_trace_input_matches")).bool);

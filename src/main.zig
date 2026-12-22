@@ -92,6 +92,8 @@ var standalone_worker = false;
 /// allocator cannot serve ends the run the way a crash does, so the input that
 /// asked for it is saved.
 fn outOfMemory() noreturn {
+    // A program can crash with the next line's words, and not with this line.
+    writeErr("[roc-star out of memory] the system refused an allocation\n");
     writeErr("[roc crashed] out of memory\n");
     finishRocFailure();
 }
@@ -762,9 +764,21 @@ comptime {
     @export(&hostedCrashProbeDidNotCrash, .{ .name = "roc_star_crash_probe_did_not_crash", .visibility = .hidden });
 }
 
+/// Text of the program under test, after a mark of the host's on the same
+/// line. Its later lines are indented, so that none of them can be read as a
+/// line of the host's or of libFuzzer's (see `host_signs` in the supervisor).
+fn writeProgramText(text: []const u8) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    writeErr(lines.first());
+    while (lines.next()) |line| {
+        writeErr("\n  ");
+        writeErr(line);
+    }
+}
+
 pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
     writeErr("[roc dbg] ");
-    writeErr(bytes[0..len]);
+    writeProgramText(bytes[0..len]);
     writeErr("\n");
 }
 
@@ -772,7 +786,7 @@ pub export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) voi
     if (crash_probe.inChild()) crash_probe.childExpectFailed(bytes[0..len]);
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
     writeErr("[roc expect failed] ");
-    writeErr(bytes[0..len]);
+    writeProgramText(bytes[0..len]);
     writeErr("\n");
     finishRocFailure();
 }
@@ -782,7 +796,7 @@ pub export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
     if (standalone_evidence != null) last_failure = std.heap.c_allocator.dupe(u8, bytes[0..len]) catch null;
     writeErr("[roc crashed] ");
-    writeErr(bytes[0..len]);
+    writeProgramText(bytes[0..len]);
     writeErr("\n");
     finishRocFailure();
 }

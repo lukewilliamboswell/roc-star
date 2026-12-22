@@ -31,6 +31,13 @@ fn sleepSeconds(secs: u32) void {
     }
 }
 
+/// End this process as `kill -9` or `taskkill` would.
+fn stopFromOutside() noreturn {
+    if (is_windows) std.c._exit(1);
+    _ = std.c.raise(.KILL);
+    unreachable;
+}
+
 var call_count: usize = 0;
 var worker_output_directory: ?[]const u8 = null;
 
@@ -105,13 +112,18 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
     quality.healthObservationReady();
     const first = std.mem.eql(u8, input, "one");
     if (modeIs("mixed-failures") or (first and (modeIs("assertion") or modeIs("roc-crash") or modeIs("leak") or modeIs("oom")))) {
-        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
+        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc-star out of memory] the system refused an allocation\n[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
         writeErr(message);
         std.c._exit(1);
     }
     if (modeIs("report-write-failure")) {
         const summary_path = try std.fs.path.join(allocator, &.{ worker_output_directory.?, "summary.md" });
         try std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), summary_path);
+    }
+    if (modeIs("stopped") and std.mem.eql(u8, input, "one")) stopFromOutside();
+    if (modeIs("host-error") and std.mem.eql(u8, input, "one")) {
+        writeErr("roc-star: the host could not go on\n");
+        std.c._exit(2);
     }
     if (modeIs("crash") and std.mem.eql(u8, input, "one")) std.c.abort();
     if (modeIs("timeout") and std.mem.eql(u8, input, "one")) sleepSeconds(20);
@@ -240,6 +252,22 @@ pub fn main(init: std.process.Init) !void {
             for (args) |argument| if (std.mem.startsWith(u8, argument, "--goal-dir=")) quality.setGoalDirectory(argument[11..]);
             quality.healthGoalInventory(3);
             if (modeIs("goals-explore") or modeIs("goals-explore-crash")) quality.healthGoalsReached(&.{2}, "original entropy");
+        }
+        if (modeIs("explore-stopped")) stopFromOutside();
+        if (modeIs("explore-host-error")) {
+            writeErr("roc-star: the search could not go on\n");
+            std.c._exit(2);
+        }
+        // A saved corpus that takes longer to read than the campaign may last,
+        // though none of its inputs is slow.
+        if (modeIs("explore-slow-corpus")) while (true) {
+            quality.healthAttempt(input);
+            if (is_windows) Sleep(100) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
+            quality.healthFinish(true);
+        };
+        if (modeIs("explore-hang")) {
+            quality.healthAttempt(input);
+            sleepSeconds(20);
         }
         if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash") or modeIs("unread-crash")) std.c.abort();
         return;

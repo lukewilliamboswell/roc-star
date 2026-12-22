@@ -376,7 +376,9 @@
             "invalid_metrics",
             "trace_violation",
             "incomplete_observations",
-            "invalid_observations"
+            "invalid_observations",
+            "stopped",
+            "error"
           ]
         },
         "duration_ms": {

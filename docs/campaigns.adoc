@@ -157,6 +157,13 @@ roc-star treats all of the following as failures or non-passing outcomes:
   to reach every declared xref:observations.adoc#grade-goals[goal] (unless
   `--allow-unreached-goals` is passed).
 
+A run that is cut short is `inconclusive` too, and never a finding: a campaign
+whose time ends while it still reads the saved corpus, or one that another
+program or the system stops. Linux kills a process that uses up the machine's
+memory in this way. The report keeps the input that was running as a lead;
+`replay` it to see whether it fails on its own. A failure of roc-star itself,
+such as a full disk, has the outcome `infrastructure_error` and exit status `2`.
+
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,
 trace rules, or budgets instead of relying on longer runs of a weak property.
