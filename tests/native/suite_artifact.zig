@@ -6,12 +6,12 @@ const Database = report_db.Database;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 3) return error.ExpectedPlainAndInstrumentedDatabases;
+    if (args.len != 4) return error.ExpectedPlainInstrumentedAndFindingsDatabases;
     {
         const path = args[1];
         const plain = try Database.openReadOnly(path);
         defer plain.close();
-        try checkDatabase(plain, false);
+        try checkDatabase(plain, "completed", false);
         try expectText(plain, "SELECT group_concat(kind || ':' || name, ',') FROM (SELECT kind,name FROM targets ORDER BY seq_order)", "solve:wrapping-add,solve:counter-queries,model_explore:counter-model,fuzz:counter-walk,profile:counter-walk,bench_workload:scan-list");
         try expectInt(plain, "SELECT count(*) FROM targets WHERE status NOT IN ('verified','improved') OR started_ms IS NULL OR duration_ms IS NULL", 0);
         // The ledger stores truncated milliseconds from separate clock reads.
@@ -40,11 +40,17 @@ pub fn main(init: std.process.Init) !void {
         const path = args[2];
         const instrumented = try Database.openReadOnly(path);
         defer instrumented.close();
-        try checkDatabase(instrumented, true);
+        try checkDatabase(instrumented, "completed", true);
         try expectText(instrumented, "SELECT kind || ':' || name FROM targets", "fuzz:counter-walk");
         try expectInt(instrumented, "SELECT count(*)>0 FROM fuzz_progress_ticks WHERE attempted>0 AND accepted>0", 1);
         try expectInt(instrumented, "SELECT count(*) FROM fuzz_progress_ticks WHERE decode_rejected+property_rejected>attempted", 0);
         try expectInt(instrumented, "SELECT count(DISTINCT scope_kind) FROM fuzz_regions WHERE scope_kind LIKE 'exploration_%' AND observed_inputs>0 AND sampled_inputs>0", 3);
+    }
+    {
+        const findings = try Database.openReadOnly(args[3]);
+        defer findings.close();
+        try checkDatabase(findings, "error", false);
+        try checkModelFindings(findings);
     }
     for (args[1..]) |path| {
         for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
@@ -59,10 +65,49 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn checkDatabase(db: Database, instrumented: bool) !void {
+/// A search that did not visit the whole graph proves no rule and rules out
+/// no goal, and says so.
+fn checkModelFindings(db: Database) !void {
+    for ([_][3][:0]const u8{
+        .{ "search stopped by its depth", "bounded", "unreached_bounded" },
+        .{ "conditional search", "conditional", "unreached_bounded" },
+        .{ "goal out of reach", "held", "unreached" },
+        .{ "rule broken after ten steps", "violated", "reached" },
+        .{ "goal beyond the symbolic depth", "held", "unreached_bounded" },
+    }) |case| {
+        const stmt = try prepare(db,
+            \\SELECT max(CASE WHEN rule_kind='always' THEN r.verdict END),max(CASE WHEN rule_kind='sometimes' THEN r.verdict END)
+            \\FROM model_rules r JOIN targets t USING(target_id) WHERE t.name=?
+        );
+        defer stmt.finalize();
+        try stmt.bindText(1, case[0]);
+        if (try stmt.step() != .row) return error.MissingReportEvidence;
+        for (case[1..], 0..) |expected, column| {
+            const actual = stmt.column(column);
+            if (actual != .text or !std.mem.eql(u8, actual.text, expected)) {
+                std.log.err("{s}: expected {s}, got {any}", .{ case[0], expected, actual });
+                return error.UnexpectedReportEvidence;
+            }
+        }
+    }
+    try expectText(db, "SELECT extent || ' ' || bounded_reason || ' ' || depth_limit || ' ' || max_depth_reached FROM model_runs JOIN targets USING(target_id) WHERE name='search stopped by its depth'", "Bounded max_steps 5 5");
+    // The counter offers Down above zero and Up below its top of twenty.
+    // Each row's lists are those of the state it says they belong to.
+    try expectInt(db,
+        \\WITH steps AS (
+        \\ SELECT s.*,CAST(json_extract(CASE WHEN enabled_state='after' THEN state_after_json ELSE state_before_json END,'$.summary') AS INTEGER) AS n
+        \\ FROM model_trace_steps s JOIN targets USING(target_id) WHERE name='rule broken after ten steps')
+        \\SELECT count(*) FROM steps WHERE (SELECT count(*) FROM json_each(enabled_events_json) WHERE value='Up')<>(n<20)
+        \\ OR (SELECT count(*) FROM json_each(enabled_events_json) WHERE value='Down')<>(n>0)
+        \\ OR json_array_length(enabled_events_json)+json_array_length(disabled_events_json)<>2
+    , 0);
+    try expectText(db, "SELECT group_concat(coalesce(enabled_state,'before'),' ') FROM (SELECT enabled_state FROM model_trace_steps JOIN targets USING(target_id) WHERE name='rule broken after ten steps' AND trace_purpose='counterexample' ORDER BY step_idx)", "after after after after after after after after after after before");
+}
+
+fn checkDatabase(db: Database, status: []const u8, instrumented: bool) !void {
     try expectText(db, "PRAGMA integrity_check", "ok");
     try expectText(db, "PRAGMA journal_mode", "delete");
-    try expectText(db, "SELECT status FROM run_meta WHERE finished_at_utc IS NOT NULL", "completed");
+    try expectText(db, "SELECT status FROM run_meta WHERE finished_at_utc IS NOT NULL", status);
     try expectInt(db, "SELECT instrumented FROM run_meta", @intFromBool(instrumented));
     try expectInt(db, "SELECT count(*) FROM pragma_foreign_key_check", 0);
 }

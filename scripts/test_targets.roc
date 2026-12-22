@@ -82,8 +82,9 @@ main! = |raw_args| {
 					Err(NoValue) => suite_root
 				}
 				fixture = Path.join(fixture_root, "tests/targets/fixtures/suiteVerification.roc")
+				findings_fixture = Path.join(fixture_root, "tests/targets/fixtures/findings/main.roc")
 				if Path.is_file!(fixture)? {
-					suite_report_step!(settings.verbose, roc, fixture, work)?
+					suite_report_step!(settings.verbose, roc, fixture, findings_fixture, work)?
 				}
 				bench_fixture = Path.join(fixture_root, "examples/bench/escapeScan.roc")
 				if Path.is_file!(bench_fixture)? {
@@ -454,7 +455,7 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 
 ## Build an ordinary fixture for the heterogeneous run and an instrumented
 ## fixture for the filtered campaign. Check both actual artifacts with SQLite.
-suite_report_step! = |verbose, roc, fixture, work| {
+suite_report_step! = |verbose, roc, fixture, findings_fixture, work| {
 	directory = Path.join(work, "suite-report")
 	Path.create_all!(directory)?
 	plain = Path.join(directory, "plain")
@@ -472,6 +473,14 @@ suite_report_step! = |verbose, roc, fixture, work| {
 		if output.status != Exited(0) {
 			return Err(StepFailed("suite report fixture failed\n${tail(output)}"))
 		}
+	}
+	# Every member of this suite ends with a finding, an error or a limit.
+	findings = Path.join(directory, "findings")
+	findings_db = Path.join(directory, "findings.sqlite")
+	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(findings_fixture), OsStr.from_str("--output=${Path.display(findings)}")], 0)?
+	findings_output = Script.command(Path.to_os_str(findings)).output!(["suite", "--timeout=30", OsStr.from_str("--db=${Path.display(findings_db)}")], directory)?
+	if findings_output.status != Exited(2) {
+		return Err(StepFailed("suite of findings did not end with an error\n${tail(findings_output)}"))
 	}
 	run_quiet!(
 		verbose,
@@ -493,8 +502,8 @@ suite_report_step! = |verbose, roc, fixture, work| {
 		],
 		0,
 	)?
-	run_quiet!(verbose, Script.command(Path.to_os_str(verifier)), [Path.to_os_str(plain_db), Path.to_os_str(instrumented_db)], 0)?
-	Script.pass!("Suite reporting passed against both fixture builds.")
+	run_quiet!(verbose, Script.command(Path.to_os_str(verifier)), [Path.to_os_str(plain_db), Path.to_os_str(instrumented_db), Path.to_os_str(findings_db)], 0)?
+	Script.pass!("Suite reporting passed against both fixture builds and the suite of findings.")
 }
 
 ## Verify a standalone Bench target invoked with zero arguments exits 0 cleanly.
