@@ -135,6 +135,55 @@ BenchPlots := [].{
 		Ok(anchor_y * ratio)
 	}
 
+	## The fitted cost at a size: a fixed part, and `scale` times the fitted
+	## shape. `power` is the exponent of another fit, the one without a named
+	## shape, so it goes with `scale` only when no named shape was fitted.
+	fitted_cost : Decode.Row, F64 -> Try(F64, [Missing])
+	fitted_cost = |fit, x| {
+		fixed = (Decode.number(fit, "fixed").map_err(|_| Missing)?).max(0)
+		scale = Decode.number(fit, "scale").map_err(|_| Missing)?
+		free = || Decode.number(fit, "power").map_ok(|p| F64.pow(x, p)).map_err(|_| Missing)
+		grown = if Decode.text(fit, "class").starts_with("n^") {
+			free()?
+		} else {
+			match Decode.text(fit, "shape") {
+				"log n" => Stats.ln(x)
+				"linear" => x
+				"n log n" => x * Stats.ln(x)
+				"quadratic" => x * x
+				"cubic" => x * x * x
+				"constant" | "irregular" | "exponential" => return Err(Missing)
+				_ => free()?
+			}
+		}
+		if x > 0 and scale > 0 {
+			Ok(fixed + scale * grown)
+		} else {
+			Err(Missing)
+		}
+	}
+
+	## The lowest and highest cost at a size that the range of exponents
+	## allows, starting from the fitted cost at the smallest fitted size. The
+	## fitted cost itself always lies inside. A recording without the parts of
+	## the fit starts at the measured cost.
+	growth_range : Decode.Row, F64, F64, F64 -> Try({ low : F64, high : F64 }, [Missing])
+	growth_range = |fit, anchor_x, anchor_y, x| {
+		least = Decode.number(fit, "power_low").map_err(|_| Missing)?
+		most = Decode.number(fit, "power_high").map_err(|_| Missing)?
+		if x < anchor_x or anchor_x <= 0 or most <= least {
+			return Err(Missing)
+		}
+		match (BenchPlots.fitted_cost(fit, anchor_x), BenchPlots.fitted_cost(fit, x)) {
+			(Ok(start), Ok(here)) => {
+				fixed = (Decode.number(fit, "fixed") ?? 0).max(0)
+				reach = |p| fixed + (start - fixed) * F64.pow(x / anchor_x, p)
+				Ok({ low: here.min(reach(least)), high: here.max(reach(most)) })
+			}
+			_ => Ok({ low: anchor_y * F64.pow(x / anchor_x, least), high: anchor_y * F64.pow(x / anchor_x, most) })
+		}
+	}
+
 	## The cases the growth estimate was fitted to: not the failed ones, the
 	## ones left out of the fit, or repeated measurements.
 	fitted : List(BenchPlots.Case) -> List(BenchPlots.Case)
@@ -187,42 +236,17 @@ BenchPlots := [].{
 		}
 		limit_marks = if limit.len() > 1 {
 			(first_x, _) = limit.first() ?? (0, 0)
-			(last_x, last_y) = limit.last() ?? (0, 0)
-			[Area(limit.concat([(last_x, 0), (first_x, 0)]), "var(--c2)", 0.1), Poly(limit, ChartFrame.dashed("var(--c2)", 2)), Note(last_x, last_y, "Limit: ${declared}", "var(--muted)")]
+			(last_x, _) = limit.last() ?? (0, 0)
+			[Area(limit.concat([(last_x, 0), (first_x, 0)]), "var(--c2)", 0.1), Poly(limit, ChartFrame.dashed("var(--c2)", 2))]
 		} else {
 			[]
 		}
-		model = match (Decode.number(fit, "fixed"), Decode.number(fit, "scale"), Decode.number(fit, "power")) {
-			(Ok(fixed), Ok(factor), Ok(degree)) => if factor > 0 {
-				Ok({ fixed, factor, power: degree })
-			} else {
-				Err(Missing)
-			}
-			_ => Err(Missing)
+		range = match anchor {
+			Ok((ax, ay)) => placed.keep_oks(|c| BenchPlots.growth_range(fit, ax, ay, c.x).map_ok(|r| { x: c.x, low: r.low, high: r.high }))
+			Err(_) => []
 		}
-		grown = |key| match (anchor, Decode.number(fit, key)) {
-			(Ok((ax, ay)), Ok(p)) => curve(
-				|x| if x < ax {
-					Err(Missing)
-				} else {
-					Ok(
-						match model {
-							Ok(m) => m.fixed.max(0) + m.factor * F64.pow(ax, m.power) * F64.pow(x / ax, p)
-							Err(_) => ay * F64.pow(x / ax, p)
-						},
-					)
-				},
-			)
-			_ => []
-		}
-		band = match (Decode.number(fit, "power_low"), Decode.number(fit, "power_high")) {
-			(Ok(lo), Ok(hi)) => if hi > lo {
-				grown("power_low").concat(grown("power_high").rev())
-			} else {
-				[]
-			}
-			_ => []
-		}
+		edge = |side| range.fold([], |ps, r| ps.concat(at(r.x, side(r))))
+		band = edge(|r| r.low).concat(edge(|r| r.high).rev())
 		guides = match anchor {
 			Ok((ax, ay)) if mode == Log10 => [("Linear", "O(n)"), ("NLogN", "O(n log n)"), ("Quadratic", "O(n²)")].drop_if(|(class, _)| class == declared).fold(
 				[],
@@ -338,7 +362,7 @@ BenchPlots := [].{
 				.concat(present({ label: "One seed's median", symbol: Speck, color: "var(--c1)" }))
 				.concat(
 					if band.len() >= 4 {
-						[{ label: "Range of the fitted growth", symbol: Band, color: "var(--c0)" }]
+						[{ label: "Growth that fits about as well, from the smallest size", symbol: Band, color: "var(--c0)" }]
 					} else {
 						[]
 					},
@@ -347,7 +371,7 @@ BenchPlots := [].{
 					if limit_marks.is_empty() {
 						[]
 					} else {
-						[{ label: "Declared limit", symbol: Dashed, color: "var(--c2)" }]
+						[{ label: "Declared limit: ${declared}", symbol: Dashed, color: "var(--c2)" }]
 					},
 				),
 		}
@@ -765,6 +789,39 @@ tupled = |mode, x, y| match BenchPlots.transform(mode, x, y) {
 	Err(_) => []
 }
 
+## The range of the growth holds the fitted cost at every size, whichever shape
+## was fitted, and starts on it.
+expect {
+	sizes = [2048.0, 4096, 8192, 16384, 32768, 65536]
+	fit = |shape, class, fixed, scale, power, low, high| [("shape", shape), ("class", class), ("fixed", fixed), ("scale", scale), ("power", power), ("power_low", low), ("power_high", high)]
+	[
+		# "count marks" as it was recorded: its medians are near 2.3 ns per unit.
+		fit("linear", "linear", "0", "2.296543712495424", "1.01", "1.0", "1.03"),
+		fit("linear", "between linear and n log n", "900", "2.3", "1.06", "1.02", "1.11"),
+		fit("n log n", "n log n", "0", "3.1", "1.11", "1.07", "1.15"),
+		fit("quadratic", "quadratic", "50000", "0.4", "2.02", "1.9", "2.1"),
+		fit("quadratic", "n^2.04 (quadratic)", "10", "0.4", "2.04", "2.0", "2.09"),
+		fit("super-linear", "n^1.42 (super-linear)", "10", "7", "1.42", "1.38", "1.45"),
+		fit("log n", "log n", "10", "7", "0.11", "0.08", "0.14"),
+	].all(
+		|row| sizes.all(
+			|x| match (BenchPlots.fitted_cost(row, x), BenchPlots.growth_range(row, 2048, 1, x)) {
+				(Ok(cost), Ok(r)) => r.low <= cost and cost <= r.high and (x > 2048 or r.high - r.low < cost * 0.000001)
+				_ => False
+			},
+		),
+	)
+}
+
+## The scale of a named shape does not go with the exponent of the free fit.
+expect {
+	row = [("shape", "linear"), ("class", "linear"), ("fixed", "0"), ("scale", "2.296543712495424"), ("power", "1.01"), ("power_low", "1.0"), ("power_high", "1.03")]
+	match BenchPlots.growth_range(row, 2048, 4700, 2048) {
+		Ok(r) => (r.low / 2048 - 2.2965).abs() < 0.001 and (r.high / 2048 - 2.2965).abs() < 0.001
+		Err(_) => False
+	}
+}
+
 expect BenchPlots.transform(NormalizedPerX, 100, 300) == Ok((100, 3))
 expect BenchPlots.transform(Log10, 0, 96) == Err(Missing)
 expect BenchPlots.ceiling("Quadratic", 16, 5, 32) == Ok(20)
@@ -806,7 +863,7 @@ expect {
 			_ => out
 		},
 	)
-	notes == ["Limit: NLogN", "O(n)", "O(n²)"]
+	notes == ["O(n)", "O(n²)"]
 }
 
 ## A failed case is drawn as the cross that the legend names.
