@@ -1,8 +1,9 @@
 //! Whether a function in the debug info is the application's or the
 //! platform's.
 //!
-//! Roc's debug info names a source file by its module alone: no package and
-//! no path. An application's `Engine.roc` and the platform's `Engine.roc`
+//! A build whose debug info gives each source file its path says so itself (see
+//! `source_files.zig`), and nothing here is asked. An older compiler names a
+//! file by its module alone: no package and no path. An application's `Engine.roc` and the platform's `Engine.roc`
 //! are one file entry, so a module name does not say whose code a function
 //! is. A function's name and its lines do: `platform_declarations.txt` lists
 //! every function the platform and its package declare, with the lines each
@@ -15,7 +16,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const listing = @embedFile("platform_declarations.txt");
+pub const listing = @embedFile("platform_declarations.txt");
 
 pub const Span = struct { first: u32, last: u32 };
 const Declarations = std.StringHashMapUnmanaged([]const Span);
@@ -64,6 +65,8 @@ pub const Function = struct {
     line: u32,
     /// The function this one is inlined into, where it is inlined at all.
     parent: ?u32 = null,
+    /// Whose it is, when the path of its file says so.
+    known: ?Origin = null,
 };
 /// A line of the function's own code, or of a call in it, in its own module.
 pub const Row = struct { function: u32, line: u32 };
@@ -168,13 +171,19 @@ fn isDerived(bare: []const u8) bool {
     return false;
 }
 
-pub fn find(a: Allocator, functions: []const Function, rows: []const Row) !Origins {
+fn find(a: Allocator, functions: []const Function, rows: []const Row) !Origins {
+    return findIn(a, listing, functions, rows);
+}
+
+/// `text` is a list like `platform_declarations.txt`.
+pub fn findIn(a: Allocator, text: []const u8, functions: []const Function, rows: []const Row) !Origins {
     const table = try a.create(Table);
-    table.* = try parse(a, listing);
+    table.* = try parse(a, text);
     var self: Origins = .{ .table = table.* };
     const origins = try a.alloc(?Origin, functions.len);
-    @memset(origins, null);
+    for (functions, origins) |f, *origin| origin.* = f.known;
     for (functions) |f| {
+        if (f.known != null) continue;
         const declarations = table.getPtr(f.module) orelse continue;
         const module = try self.modules.getOrPut(a, f.module);
         if (!module.found_existing) module.value_ptr.* = .{ .name = f.module, .declarations = declarations };
@@ -183,13 +192,14 @@ pub fn find(a: Allocator, functions: []const Function, rows: []const Row) !Origi
     @memset(lines, .{});
     for (rows) |row| {
         const f = functions[row.function];
-        if (row.line == 0) continue;
+        if (row.line == 0 or f.known != null) continue;
         const m = self.modules.getPtr(f.module) orelse continue;
         const l = &lines[row.function];
         const spans = m.declarations.get(bareName(f.name)) orelse &.{};
         if (covers(spans, row.line)) l.on += 1 else if (m.coversLine(row.line)) l.others += 1 else l.outside += 1;
     }
     for (functions, lines, origins) |f, l, *origin| {
+        if (f.known != null) continue;
         const m = self.modules.getPtr(f.module) orelse continue;
         origin.* = judge(m, f, bareName(f.name), l);
         switch (origin.* orelse continue) {
@@ -229,6 +239,32 @@ fn enclosing(functions: []const Function, judged: []const ?Origin, index: u32) ?
         at = functions[parent].parent;
     }
     return null;
+}
+
+/// Whether the platform's `main.roc` declares `name` over `line`, or it is the
+/// host's name for one of those functions.
+pub const PlatformMain = struct {
+    module: Module,
+
+    pub fn init(a: Allocator, text: []const u8) !PlatformMain {
+        const table = try a.create(Table);
+        table.* = try parse(a, text);
+        return .{ .module = .{ .name = "main", .declarations = table.getPtr("main") orelse return error.BadDeclaration } };
+    }
+
+    pub fn has(self: *const PlatformMain, name: []const u8, line: u32) bool {
+        const bare = bareName(name);
+        if (isEntryPoint("main", bare)) return self.module.coversLine(line);
+        return covers(self.module.declarations.get(bare) orelse return false, line);
+    }
+};
+
+/// The package-cache folder of the package the platform uses.
+pub fn platformPackage(text: []const u8) []const u8 {
+    const start = "\npackage ";
+    const at = (std.mem.indexOf(u8, text, start) orelse return "") + start.len;
+    const url = text[at .. std.mem.indexOfAnyPos(u8, text, at, "\r\n") orelse text.len];
+    return std.mem.sliceTo(std.fs.path.basenamePosix(url), '.');
 }
 
 pub fn bareName(name: []const u8) []const u8 {
@@ -332,7 +368,7 @@ fn listModule(a: Allocator, out: *std.ArrayList(u8), module: []const u8, source:
     try out.append(a, '\n');
 }
 
-fn listDirectory(a: Allocator, out: *std.ArrayList(u8), path: []const u8) !void {
+pub fn listDirectory(a: Allocator, out: *std.ArrayList(u8), path: []const u8) !void {
     const io = std.testing.io;
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);

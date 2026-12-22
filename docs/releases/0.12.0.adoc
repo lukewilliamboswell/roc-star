@@ -65,6 +65,9 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
 * Profiles and benchmarks separate your code from the platform's and Roc's.
   Coverage is no longer shown against another program's file with the same
   module name: a file that does not match the build is refused with the reason.
+* Where the Roc compiler states the path and checksum of each source, which
+  Roc 0.1.0 does not, code of your `main.roc` and of the platform's is
+  told apart, and a source is shown only when it is the one that was compiled.
 * Model traces list the events possible in the state shown, and large state
   graphs are laid out to be read.
 * The selected tab is kept in the address, and the theme is remembered.
