@@ -1,7 +1,8 @@
 //! The report app is compiled from Roc to Wasm and embedded as gzip
 //! assets for the local report server.
 //!
-//! Run report/build.sh --embed to refresh assets/ before rebuilding the host.
+//! `blueprint run check-report -- --update` refreshes assets/ from report/app.
+//! Rebuild the host afterwards.
 
 const std = @import("std");
 

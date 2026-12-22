@@ -19,6 +19,7 @@ import src/Integrity
 import src/LibrarySource
 import src/RocSource
 import src/Report
+import src/ReportAssets
 import src/SkipNotes
 import src/Tooling
 

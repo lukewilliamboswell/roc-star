@@ -2,7 +2,7 @@
 """Throwaway dev server for the roc-signals profile report.
 
 Stands in for the server the target runs (`TARGET profile --serve`): it
-serves report/dist/ and answers the profile part of the report's API from a
+serves the files `blueprint run check-report` built and answers the profile part of the report's API from a
 fixture. It needs no access token. A bench fixture loads too, without the
 live bench API (`POST /api/bench/runs`); test that against a real target
 (`TARGET bench --serve`).
@@ -19,7 +19,7 @@ import argparse, hashlib, json, os, random, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DIST = os.path.join(HERE, "..", "dist")
+DIST = os.path.join(HERE, "..", "..", ".test-cache", "report", "dist")
 MIME = {".html": "text/html; charset=utf-8", ".mjs": "text/javascript", ".js": "text/javascript",
         ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml"}
 
