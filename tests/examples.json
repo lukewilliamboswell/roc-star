@@ -1,0 +1,259 @@
+{
+  "schema": 1,
+  "examples": [
+    {
+      "path": "examples/csvExport/main.roc",
+      "commands": [
+        {
+          "run": "roc build --fuzz main.roc"
+        },
+        {
+          "run": "./main check",
+          "stdout": "csv-round-trip: passed\n"
+        },
+        {
+          "run": "./main run --time=10",
+          "stdout": "csv-round-trip: passed\n"
+        }
+      ],
+      "bug": {
+        "file": "Csv.roc",
+        "find": "needs_quotes = |field| [\",\", \"\\\"\", \"\\n\", \"\\r\"].any(|special| field.contains(special))",
+        "replace": "needs_quotes = |field| field.contains(\",\")",
+        "named": [
+          "field.contains(\",\")"
+        ],
+        "still_passes": [
+          "roc test Csv.roc",
+          "roc build --fuzz main.roc",
+          "./main check"
+        ],
+        "caught_by": "./main run --time=10",
+        "exit_code": 1,
+        "prints": [
+          "csv-round-trip: failed",
+          "the row changed on the way through this line:"
+        ]
+      }
+    },
+    {
+      "path": "examples/undoHistory/main.roc",
+      "commands": [
+        {
+          "run": "roc test main.roc"
+        },
+        {
+          "run": "roc build --fuzz main.roc"
+        },
+        {
+          "run": "./main run --time=10",
+          "stdout": "undo-history: passed\n"
+        }
+      ],
+      "bug": {
+        "file": "History.roc",
+        "find": "past: history.past.append(history.text), text, future: [] }",
+        "replace": "past: history.past.append(history.text), text, future: history.future }",
+        "named": [
+          "future: history.future"
+        ],
+        "still_passes": [],
+        "caught_by": "roc test main.roc",
+        "exit_code": 1,
+        "prints": [
+          "Violated({ rule: \"Redo is lit when there is an undo to take back\", trace: [Type(\"a\"), Undo, Type(\"a\")] })"
+        ]
+      }
+    },
+    {
+      "path": "examples/midpoint.roc",
+      "commands": [
+        {
+          "run": "roc test midpoint.roc"
+        },
+        {
+          "run": "roc build --fuzz midpoint.roc"
+        },
+        {
+          "run": "./midpoint suite --time=10 --db=midpoint.sqlite",
+          "prints": [
+            "[verified] solve midpoint-proof: 1/1 proved",
+            "[verified] fuzz midpoint-check"
+          ]
+        }
+      ],
+      "bug": {
+        "file": "midpoint.roc",
+        "find": "middle = |lo, hi| lo + (hi - lo) // 2",
+        "replace": "middle = |lo, hi| (lo + hi) // 2",
+        "named": [
+          "middle = |lo, hi| (lo + hi) // 2"
+        ],
+        "still_passes": [],
+        "caught_by": "roc test midpoint.roc",
+        "exit_code": 1,
+        "prints": [
+          "Ok(Crashes({ hi: 4294967295, lo: 1 }))"
+        ]
+      }
+    },
+    {
+      "path": "examples/dedupeContacts/main.roc",
+      "commands": [
+        {
+          "run": "roc build --debug main.roc"
+        },
+        {
+          "run": "./main bench --list",
+          "stdout": "remove duplicate contacts  (workload, 5 cases; sweeps size; max_growth NLogN)\n  size 500\n  size 1000\n  size 2000\n  size 4000\n  size 8000\n"
+        },
+        {
+          "run": "./main bench",
+          "prints": [
+            "max_growth NLogN"
+          ],
+          "attempts": 3
+        },
+        {
+          "run": "./main bench --max-size=2000 --time=0.2 --cpu-time=0.2",
+          "prints": [
+            "max_growth NLogN"
+          ],
+          "attempts": 3
+        }
+      ],
+      "bug": {
+        "file": "Contacts.roc",
+        "find": "if !$seen.contains(email) {",
+        "replace": "if !$kept.any(|other| other.email.caseless_ascii_equals(email)) {",
+        "named": [
+          "if !$kept.any(|other| other.email.caseless_ascii_equals(email)) {"
+        ],
+        "still_passes": [
+          "roc test Contacts.roc",
+          "roc build --debug main.roc"
+        ],
+        "caught_by": "./main bench",
+        "exit_code": 1,
+        "prints": [
+          "max_growth NLogN: OVER"
+        ],
+        "attempts": 3
+      }
+    },
+    {
+      "path": "examples/filterExpression/main.roc",
+      "commands": [
+        {
+          "run": "roc build --fuzz main.roc"
+        },
+        {
+          "run": "./main run --maximize=stack-bytes --time=10",
+          "stdout": "filter-box: passed\n"
+        },
+        {
+          "run": "./main cost",
+          "prints": [
+            "stack B"
+          ]
+        },
+        {
+          "run": "./main show .roc-star/worst/stack-bytes",
+          "prints": [
+            "(((("
+          ]
+        }
+      ],
+      "bug": {
+        "file": "Filter.roc",
+        "find": "max_depth = 16",
+        "replace": "max_depth = 1000",
+        "named": [
+          "max_depth",
+          "1000"
+        ],
+        "still_passes": [
+          "roc test Filter.roc",
+          "roc build --fuzz main.roc",
+          "./main check"
+        ],
+        "caught_by": "./main run --maximize=stack-bytes --time=10",
+        "exit_code": 1,
+        "prints": [
+          "filter-box: failed",
+          "`stack-bytes` is over its budget of 65536"
+        ]
+      }
+    },
+    {
+      "path": "examples/cartTrace/main.roc",
+      "commands": [
+        {
+          "run": "roc build --fuzz main.roc"
+        },
+        {
+          "run": "./main validate capture.sqlite --query-file=queries/actions.sql",
+          "stdout": "capture: passed\n"
+        }
+      ],
+      "bug": {
+        "file": "Cart.roc",
+        "find": "(Paid, Ship) =>",
+        "replace": "(_, Ship) =>",
+        "named": [
+          "(_, Ship)"
+        ],
+        "still_passes": [
+          "roc test Cart.roc",
+          "roc build --fuzz main.roc"
+        ],
+        "caught_by": "./main validate capture.sqlite --query-file=queries/actions.sql",
+        "exit_code": 1,
+        "prints": [
+          "capture: failed",
+          "recording rejected: Violated({ rule: \"an order ships only after it is paid\", at: 5 }) of 9 events; event 5: Ship;"
+        ]
+      }
+    },
+    {
+      "path": "examples/invoiceSuite/main.roc",
+      "commands": [
+        {
+          "run": "roc build --fuzz main.roc"
+        },
+        {
+          "run": "./main suite --db=invoice.sqlite --time=5",
+          "prints": [
+            "[verified] solve three-shares-add-up: 1/1 proved",
+            "[verified] fuzz any-split-is-fair",
+            "profile any-split-is-fair: verified",
+            "bench_workload split-between-many: verified"
+          ],
+          "attempts": 3
+        },
+        {
+          "run": "./main serve invoice.sqlite"
+        }
+      ],
+      "bug": {
+        "file": "Invoice.roc",
+        "find": "share = |total, people, person| total * (person + 1) // people - total * person // people",
+        "replace": "share = |total, people, _person| total // people",
+        "named": [
+          "share = |total, people, _person| total // people"
+        ],
+        "still_passes": [
+          "roc test Invoice.roc",
+          "roc build --fuzz main.roc"
+        ],
+        "caught_by": "./main suite --db=bug.sqlite --time=5",
+        "exit_code": 2,
+        "prints": [
+          "[finding] solve three-shares-add-up: 0/1 proved",
+          "[finding] fuzz any-split-is-fair",
+          "[error] profile any-split-is-fair: [roc crashed] the shares add up to 999, not 1000"
+        ]
+      }
+    }
+  ]
+}

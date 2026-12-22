@@ -12,6 +12,7 @@ app [target] { star: platform "../../platform/main.roc" }
 # Run these from this directory:
 #
 #     roc build --debug main.roc
+#     ./main bench --list          the sizes it will measure
 #     ./main bench                 about ten seconds
 #     ./main bench --max-size=2000 --time=0.2 --cpu-time=0.2
 #                                  a quick look, in a second or two

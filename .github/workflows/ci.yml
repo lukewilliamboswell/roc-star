@@ -265,6 +265,11 @@ jobs:
       - name: Run every target against the bundle
         run: blueprint run test-bundle -- .test-cache/ci-bundle/*.tar.zst
 
+      # release.yml types the documented commands. This tries the bug that
+      # each example's opening comment names, and requires what it shows.
+      - name: Try the bug that each example names
+        run: blueprint run test-examples -- --operation bugs --bundle .test-cache/ci-bundle/*.tar.zst
+
   # Rebuilding must give the files the host embeds, so a change under report/app
   # cannot merge without them.
   report:
@@ -432,6 +437,8 @@ jobs:
       - name: Run native Zig unit and supervisor lifecycle tests
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           zig test -target x86_64-windows-gnu src/allocation_bookkeeping.zig -lc
           zig test -target x86_64-windows-gnu src/observation.zig
           zig test -target x86_64-windows-gnu src/goals.zig
@@ -447,6 +454,8 @@ jobs:
       - name: Run platform, model, and solver expect tests
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           roc check platform/main.roc
           roc test platform/main.roc
           roc test tests/model/main.roc
@@ -454,9 +463,15 @@ jobs:
           roc test tests/solve/proofs/main.roc
           roc test tests/solve/validate/main.roc
 
+      - name: Try the bug that each example names
+        shell: pwsh
+        run: roc scripts/test_examples.roc --operation bugs
+
       - name: Build and run representative Windows targets
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           roc build --fuzz --output=out/ci/list.exe tests/targets/properties/listConcatLength.roc
           ./out/ci/list.exe check
           ./out/ci/list.exe run --time=1 --report-dir=out/ci/list_rep

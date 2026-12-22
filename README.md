@@ -137,8 +137,8 @@ roc test main.roc
 
 cd ../invoiceSuite
 roc build --fuzz main.roc
-./main suite --db=invoice.sqlite --time=5
-./main serve invoice.sqlite
+./main suite --db=report.sqlite --time=5
+./main serve report.sqlite
 ```
 
 ## Choose a task
