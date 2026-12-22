@@ -159,8 +159,18 @@ FuzzView := [].{
 		if Outcome.extent_of(d, row) == "ExamplesOnly" and Decode.text(row, "status") == "verified" {
 			return "Build with `--fuzz`, then run this target again, to try random inputs as well as the examples."
 		}
-		if Outcome.status_of(d, row) != "nothing_to_check" or !FuzzView.is_trace_target(d) {
+		if !FuzzView.is_trace_target(d) {
 			return ""
+		}
+		# Before 0.12 a trace without a recording was stored as inconclusive.
+		bare = Outcome.status_of(d, row) == "nothing_to_check" or Decode.text(row, "summary_line").starts_with("the trace target declares no recording")
+		if !bare {
+			missed = Decode.rows(d, "goals").keep_if(|g| Decode.text(g, "required") == "1" and Decode.text(g, "reached") == "0").map(|g| "`${Decode.text(g, "name").replace_each("`", "")}`")
+			return if Decode.text(row, "status") != "inconclusive" or missed.is_empty() {
+				""
+			} else {
+				"No recording that was checked reaches ${Str.join_with(missed, " or ")}. Add one that does, or change the goal if it asks for something else than you mean."
+			}
 		}
 		name = Decode.text(row, "name")
 		quoted = if name.contains("'") {
@@ -174,6 +184,11 @@ FuzzView := [].{
 	expect {
 		page = |status| [("target", [[("target_id", "1"), ("name", "the lock"), ("kind", "fuzz"), ("status", status)]]), ("notes", [[("target_id", "1"), ("code", "trace_target")]])]
 		FuzzView.advice(page("nothing_to_check")).contains("`validate DATABASE.sqlite --target='the lock' --query-file=QUERY.sql`") and FuzzView.advice(page("finding")).is_empty()
+	}
+
+	expect {
+		page = |summary, reached| FuzzView.advice([("run_meta", [[("status", "ok")]]), ("target", [[("target_id", "1"), ("name", "the lock"), ("kind", "fuzz"), ("status", "inconclusive"), ("summary_line", summary)]]), ("notes", [[("target_id", "1"), ("code", "trace_target")]]), ("goals", [[("name", "two wait"), ("required", "1"), ("reached", reached)]])])
+		page("", "0").starts_with("No recording that was checked reaches `two wait`.") and page("", "1").is_empty() and page("the trace target declares no recording, so nothing was checked", "0").starts_with("Add a recording")
 	}
 
 	## What to decide about a failure and the input that caused it.

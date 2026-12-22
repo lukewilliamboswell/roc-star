@@ -156,13 +156,19 @@ ProfileView := [].{
 	}
 
 	## A profile that an input stopped cannot be measured until that is mended.
+	## An older recording does not say in a fixed form what stopped it.
 	advice : Decode.Slice -> Str
-	advice = |d| if !ProfileView.stopped_at_once(d) {
-		""
-	} else {
-		name = Decode.text(Decode.first(d, "target"), "name")
+	advice = |d| {
+		row = Decode.first(d, "target")
+		start = if ProfileView.stopped_at_once(d) {
+			"Mend the crash first, because a profile must run each input to its end."
+		} else if Outcome.measured_nothing(d, row) and Outcome.target(d, row).is == Stopped {
+			"Look at what stopped this target before you measure again."
+		} else {
+			return ""
+		}
+		name = Decode.text(row, "name")
 		failed = Decode.rows(d, "peers").find_first(|r| Outcome.kind_of(d, r) == "fuzz" and Outcome.target(d, r).is == Failed and Decode.text(r, "name") == name) ?? []
-		start = "Mend the crash first, because a profile must run each input to its end."
 		if failed.is_empty() {
 			start
 		} else {
@@ -174,6 +180,11 @@ ProfileView := [].{
 		target = |id, kind, status| [("target_id", id), ("name", "a"), ("kind", kind), ("status", status), ("failure_reason", "Not profiled: an input crashed with \"x\"")]
 		page = |peers| ProfileView.advice([("run_meta", [[("status", "ok")]]), ("target", [target("20", "profile", "error")]), ("inputs", []), ("peers", peers)])
 		page([target("11", "fuzz", "finding")]).ends_with("Target 11, failed too.") and page([target("11", "fuzz", "verified")]).ends_with("to its end.")
+	}
+
+	expect {
+		page = |status, cause| ProfileView.advice([("run_meta", [[("status", "ok")]]), ("target", [[("target_id", "19"), ("name", "a"), ("kind", "profile"), ("status", status), ("stopped_by", cause), ("summary_line", "[roc crashed] LET needs a name")]]), ("inputs", [])])
+		page("error", "").starts_with("Look at what stopped") and page("error", "interrupted").is_empty() and page("verified", "").is_empty()
 	}
 
 	## Why there is nothing to show. The top of the page says what ended the
