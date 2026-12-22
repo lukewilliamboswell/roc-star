@@ -28,6 +28,16 @@
       ]
     },
     {
+      "name": "solve-dsl-mixed-arrows",
+      "path": "tests/compiler-contracts/dsl_mixed_arrows.roc",
+      "control": "platform-ok",
+      "expected_exit": 1,
+      "required_diagnostics": [
+        "invalid string",
+        "without parentheses"
+      ]
+    },
+    {
       "name": "solve-dsl-prop-arith",
       "path": "tests/compiler-contracts/dsl_prop_arith.roc",
       "control": "platform-ok",

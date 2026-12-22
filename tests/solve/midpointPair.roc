@@ -14,7 +14,7 @@ careful = |lo, hi| lo + (hi - lo) // 2
 
 Bounds : { lo : Solve.Uint, hi : Solve.Uint }
 
-Answer : Try([Proved, Refuted(Bounds), Crashes(Bounds)], Solve.Problem)
+Answer : Try(Solve.Verdict(Bounds), Solve.Problem)
 
 ## For every pair of `U32`s with `lo <= hi`, does `middle` stay between them
 ## without crashing?

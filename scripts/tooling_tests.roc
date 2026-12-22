@@ -19,6 +19,7 @@ import src/ExampleDocs
 import src/Glue
 import src/Integrity
 import src/LibrarySource
+import src/Notices
 import src/RocSource
 import src/SbomPackages
 import src/Report

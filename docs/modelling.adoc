@@ -118,7 +118,8 @@ were never reached.
 |`Model.at_rest(name, pred)`
 |Permits stopping only in states where `pred` holds. A state is *at rest* when
 no event is enabled, or when every enabled event leaves the state unchanged.
-Resting anywhere else is a `Deadlock`.
+Resting anywhere else is a `Deadlock`. Without this rule a machine that stops
+for good still passes, and the result only says how it can stop.
 |===
 
 `Model` also supports recovery, liveness, and fairness rules
@@ -155,8 +156,17 @@ A failing `expect` prints its source and no values. The `crash` is there so that
 |Verdict |Meaning
 
 |`Holds(Exhausted)`
-|The search ran out of new states. No event sequence of any length can break a
-rule in this small world.
+|The search ran out of new states. No event sequence of any length can break an
+`always` or `step_always` rule in this small world. It says nothing about
+events that `enabled` leaves out; see
+xref:modelling-advanced.adoc#liveness-in-a-small-world[Liveness in a small world]
+for `eventually` and `leads_to`.
+
+|`Vacuous({ reason })`
+|No rule broke, because nothing tested the rules. `NoStep` means that no event
+is enabled in `init`: fix `init` or `enabled`. `NeverTriggered(names)` names
+the `leads_to` rules whose trigger held in no reachable state: fix the
+trigger, or add the events that lead to it.
 
 |`Holds(Bounded)`
 |The `depth` (or `max_states`) limit stopped the search before exhausting the
@@ -306,8 +316,8 @@ target = Star.suite([
 ])
 ----
 
-Pass `events` as well if you want the report's event coverage table to include
-event kinds that stayed disabled throughout the search. Setting
+Pass `events` as well, so that the report names the event kinds that no state
+enabled. Without that list the report says that nothing was checked for it. Setting
 `paired_target_name` links the exhaustive search and its companion fuzz target
 together in the suite view.
 
@@ -429,7 +439,8 @@ Each mutant is explored with the same search `options`:
   `BoundedMiss` means that the goal might still be reachable.
 * `Holds(Exhausted)` counts as `Survived`. Check the rules or whether the
   variant actually changes any behavior. Other `Holds` results are
-  `Inconclusive`. A key collision or invalid independence relation makes
+  `Inconclusive`. `Vacuous` means that the variant left the rules nothing to
+  test, so it is neither killed nor survived: change the variant. A key collision or invalid independence relation makes
   the reduction invalid.
 * Use `Model.mutant_trace(report, name)` to get a failing path, and
   `Model.explain_mutants(report)` for a summary. `all_killed` requires a

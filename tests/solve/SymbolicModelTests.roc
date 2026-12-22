@@ -162,7 +162,7 @@ expect {
 		_ => Bool.False
 	}
 	bmc_holds_ok = match Model.bmc(mk_window(w64, w64.safe_send, w64.strong_rules), { depth: 4, budget: 100_000 }) {
-		Ok(Holds({ depth: 4, effort: _ })) => Bool.True
+		Ok(Holds({ depth: 4, longest_run: 4, effort: _ })) => Bool.True
 		_ => Bool.False
 	}
 	goal_state_ok = match Model.find_goal(mk_window(w64, w64.safe_send, w64.strong_rules), "window is full", { depth: 6, budget: 100_000 }) {
@@ -515,7 +515,7 @@ expect {
 		_ => Bool.False
 	}
 	bmc_empty = match Model.bmc(empty_ok, { depth: 3 }) {
-		Ok(Holds({ depth: 3, effort: _ })) => Bool.True
+		Ok(Vacuous({ reason: NoStep, effort: _ })) => Bool.True
 		_ => Bool.False
 	}
 	k_empty = match Model.prove_k_inductive(empty_ok, { max_k: 3 }) {
@@ -661,7 +661,7 @@ expect {
 }
 
 # ===========================================================================
-# Wave 2A: Auto-DRUP Certification, Action-Guard Non-Vacuity, Goal Checking,
+# Wave 2A: Auto-LRAT Certification, Action-Guard Non-Vacuity, Goal Checking,
 # and Zero-SAT Differential `cross_check`
 # ===========================================================================
 
@@ -707,7 +707,7 @@ has_proof_steps = |steps| match steps {
 	Err(NotCertified) => Bool.False
 }
 
-## Auto-DRUP certification across `prove_inductive_detailed`, `bmc_detailed`,
+## Auto-LRAT certification across `prove_inductive_detailed`, `bmc_detailed`,
 ## `prove_k_inductive_detailed` (certifying only the winning UNSAT `k*`), and
 ## `find_goal_detailed` under `Off`, `Auto`, and `Always`.
 expect {
@@ -762,6 +762,8 @@ expect {
 
 	bmc_auto = Model.bmc_detailed(counter_with_rest, { depth: 2, budget: 100_000, certify: Auto })?
 	bmc_off = Model.bmc_detailed(counter_with_rest, { depth: 2, budget: 100_000, certify: Off })?
+	bmc_auto_proofs = bmc_auto.claims.keep_if(|c| c.query_kind == "symbolic_bmc")
+	bmc_off_proofs = bmc_off.claims.keep_if(|c| c.query_kind == "symbolic_bmc")
 	goal_auto = Model.find_goal_detailed(counter_with_rest, "unreachable", { depth: 2, budget: 100_000, certify: Auto })?
 	goal_always = Model.find_goal_detailed(counter_with_rest, "unreachable", { depth: 2, budget: 100_000, certify: Always })?
 	goal_off = Model.find_goal_detailed(counter_with_rest, "unreachable", { depth: 2, budget: 100_000, certify: Off })?
@@ -775,8 +777,8 @@ expect {
 		\\k_step2: ${k_step2.verdict}/${Str.inspect(k_step2.certified)}/${Str.inspect(k_step2.certify_requested)}/${Str.inspect(has_proof_steps(k_step2.proof_steps))}
 		\\k_always_step2: ${k_always_step2.verdict}/${Str.inspect(k_always_step2.certified)}/${Str.inspect(k_always_step2.certify_requested)}
 		\\k_off_step2: ${k_off_step2.verdict}/${Str.inspect(k_off_step2.certified)}/${Str.inspect(k_off_step2.certify_requested)}
-		\\bmc_auto: ${Str.inspect(bmc_auto.claims.len() == 4 and bmc_auto.claims.all(|c| c.certified and has_proof_steps(c.proof_steps)))}
-		\\bmc_off: ${Str.inspect(bmc_off.claims.len() == 4 and bmc_off.claims.all(|c| !c.certified and !c.certify_requested))}
+		\\bmc_auto: ${Str.inspect(bmc_auto_proofs.len() == 4 and bmc_auto_proofs.all(|c| c.certified and has_proof_steps(c.proof_steps)))}
+		\\bmc_off: ${Str.inspect(bmc_off_proofs.len() == 4 and bmc_off_proofs.all(|c| !c.certified and !c.certify_requested))}
 		\\goal_auto: ${Str.inspect(goal_auto.verdict == Unreached({ depth: 2 }) and goal_auto.claims.all(|c| c.certified and c.certify_requested))}
 		\\goal_always: ${Str.inspect(goal_always.verdict == Unreached({ depth: 2 }) and goal_always.claims.all(|c| c.certified and c.certify_requested))}
 		\\goal_off: ${Str.inspect(goal_off.verdict == Unreached({ depth: 2 }) and goal_off.claims.all(|c| !c.certified and !c.certify_requested))}
@@ -1468,3 +1470,54 @@ expect {
 		and ev_rec_ok
 		and ev_single_ok
 }
+
+# ---------------------------------------------------------------------------
+# A bounded check in which nothing could happen
+# ---------------------------------------------------------------------------
+
+## A counter that stops for good at three.
+stopping : List(Model.SymbolicAction(Solve.Uint, CounterEvent)) -> Model.SymbolicMachine(Solve.Uint, CounterEvent)
+stopping = |extra| {
+	..counter_sym_machine([Model.always("at most three", |s| s.lte(3))]),
+	actions: [Model.symbolic_action(Tick, |s| s.lt(3), |s| s + 1)].concat(extra),
+}
+
+## No state satisfies this guard, so the action is dead.
+dead_clear : Model.SymbolicAction(Solve.Uint, CounterEvent)
+dead_clear = Model.symbolic_action(Clear, |s| s.lt(2).both(s.gt(5)), |s| s)
+
+bounded_run : Model.SymbolicMachine(Solve.Uint, CounterEvent), Model.BmcOptions -> Str
+bounded_run = |machine, options| match Model.bmc(machine, options) {
+	Ok(Holds({ depth, longest_run, effort: _ })) => "held to ${depth.to_str()}, ran ${longest_run.to_str()}"
+	Ok(Vacuous({ reason: NoStep, effort: _ })) => "vacuous"
+	Ok(VacuousAction({ action_index, effort: _ })) => "dead action ${action_index.to_str()}"
+	Ok(Violated({ depth, .. })) => "violated at ${depth.to_str()}"
+	Ok(GaveUp(_)) => "gave up"
+	_ => "other"
+}
+
+# The longest run is found on both sides of the bound.
+expect [0.U64, 1, 2, 3, 4, 7, 8].map(|steps| bounded_run(stopping([]), { depth: steps })) == [
+	"held to 0, ran 0",
+	"held to 1, ran 1",
+	"held to 2, ran 2",
+	"held to 3, ran 3",
+	"held to 4, ran 3",
+	"held to 7, ran 3",
+	"held to 8, ran 3",
+]
+
+# No action can happen in `init`: it starts at rest, or every guard is false.
+expect bounded_run({ ..stopping([]), init: Solve.Uint.from_u8(3) }, { depth: 4 }) == "vacuous"
+expect bounded_run({ ..stopping([]), actions: [dead_clear] }, { depth: 4 }) == "vacuous"
+
+# One dead action among live ones, as `prove_inductive` reports it.
+expect bounded_run(stopping([dead_clear]), { depth: 4 }) == "dead action 1"
+expect bounded_run(stopping([dead_clear]), { depth: 4, vacuity: Ignore }) == "held to 4, ran 3"
+expect match Model.prove_inductive(stopping([dead_clear]), {}) {
+	Ok(VacuousAction({ action_index: 1, effort: _ })) => Bool.True
+	_ => Bool.False
+}
+
+# A broken rule comes before a dead action.
+expect bounded_run({ ..stopping([dead_clear]), rules: [Model.always("at most one", |s| s.lte(1))] }, { depth: 4 }) == "violated at 2"

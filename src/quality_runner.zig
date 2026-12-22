@@ -98,7 +98,33 @@ const WorkerWire = struct {
     diagnostics: ?std.json.Value = null,
     goals_declared: u64 = 0,
     goals_reached: []const []const u8 = &.{},
+    trace: ?TraceFacts = null,
 };
+
+/// What a trace target says of how it accepted a recording: Roc telemetry
+/// tag 30, one JSON object from platform/Model.roc.
+pub const TraceFacts = struct {
+    /// The start state came from the recording and not from the machine.
+    from_snapshot: bool = false,
+    /// Null when the target names no hidden steps. Otherwise the fewest steps
+    /// that the recording does not hold and its explanation needs, and the
+    /// most states the run may have been in at one time.
+    hidden_steps: ?u64 = null,
+    possible_states: ?u64 = null,
+    /// What the recorded events alone would have got; empty when accepted.
+    without_hidden: []const u8 = "",
+    /// Why the search for hidden steps gave no verdict. The target then
+    /// rejects the input, which decides nothing about the recording.
+    undecided: ?[]const u8 = null,
+};
+
+/// Of the one input this worker checks.
+var trace_facts: ?TraceFacts = null;
+
+pub fn traceFacts(bytes: []const u8) void {
+    // `bytes` is freed when the target returns.
+    trace_facts = (std.json.parseFromSlice(TraceFacts, std.heap.c_allocator, bytes, .{ .allocate = .alloc_always }) catch |err| failError(err)).value;
+}
 
 const PreparationWire = struct { format: []const u8, examples: []const Example, goals: []const []const u8 = &.{} };
 
@@ -1694,14 +1720,14 @@ fn stopProcessGroup(process_group: std.c.pid_t) !void {
 }
 
 /// What the examples prove together: a finding stands, and one that did not
-/// run to its end leaves the rest without a verdict.
+/// run to its end, or that decided nothing, leaves the rest without a verdict.
 fn examplesOutcome(examples: []const ExampleReport) []const u8 {
     var result: []const u8 = "passed";
     for (examples) |example| {
         if (commandIs(example.outcome, "passed")) continue;
         if (commandIs(example.outcome, "error")) {
             result = "infrastructure_error";
-        } else if (commandIs(example.outcome, "stopped")) {
+        } else if (commandIs(example.outcome, "stopped") or example.undecided != null) {
             if (commandIs(result, "passed")) result = "inconclusive";
         } else return "finding";
     }
@@ -1714,6 +1740,9 @@ test "an example that did not run to its end is neither a pass nor a finding" {
         .{ &.{ "passed", "stopped" }, "inconclusive", 1 },
         .{ &.{ "stopped", "error", "passed" }, "infrastructure_error", 2 },
         .{ &.{ "error", "stopped" }, "infrastructure_error", 2 },
+        .{ &.{ "passed", "undecided" }, "inconclusive", 1 },
+        .{ &.{ "undecided", "error" }, "infrastructure_error", 2 },
+        .{ &.{ "undecided", "rejected" }, "finding", 1 },
         .{ &.{ "stopped", "error", "crash" }, "finding", 1 },
         .{ &.{"rejected"}, "finding", 1 },
         .{ &.{"timeout"}, "finding", 1 },
@@ -1721,7 +1750,7 @@ test "an example that did not run to its end is neither a pass nor a finding" {
     };
     for (cases) |case| {
         var reports: [3]ExampleReport = undefined;
-        for (case[0], reports[0..case[0].len]) |outcome, *one| one.* = .{ .name = "", .revision = "", .input_sha256 = "", .input_path = "", .outcome = outcome, .termination = .{} };
+        for (case[0], reports[0..case[0].len]) |outcome, *one| one.* = .{ .name = "", .revision = "", .input_sha256 = "", .input_path = "", .outcome = outcome, .undecided = if (commandIs(outcome, "undecided")) "why" else null, .termination = .{} };
         const outcome = examplesOutcome(reports[0..case[0].len]);
         try std.testing.expectEqualStrings(case[1], outcome);
         try std.testing.expectEqual(case[2], outcomeExit(outcome));
@@ -1748,6 +1777,9 @@ const ExampleReport = struct {
     diagnostics: ?std.json.Value = null,
     /// The declared goals this input reached, when it was kept.
     goals_reached: ?[]const []const u8 = null,
+    /// Why a trace target decided nothing about this recording, when `outcome`
+    /// is `undecided`.
+    undecided: ?[]const u8 = null,
 };
 
 /// The first input that reached a goal: a declared example, an input of the
@@ -2382,6 +2414,7 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
         .diagnostics = diagnostic,
         .goals_declared = result.goals_declared,
         .goals_reached = result.goals_reached,
+        .trace = trace_facts,
     };
     const encoded = json(allocator, wire) catch |err| failError(err);
     atomicWrite(allocator, output, encoded) catch |err| failError(err);
@@ -2568,6 +2601,10 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     if (goals_declared) |declared| declared.* = wire.goals_declared;
     report.outcome = if (!wire.accepted) "rejected" else if (!wire.metric_valid) "invalid_metrics" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "incomplete_observations" else "passed";
     report.finding_kind = if (!wire.accepted) null else if (!wire.metric_valid) "invalid_observation" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "invalid_observation" else null;
+    if (!wire.accepted) if (wire.trace) |facts| if (facts.undecided) |why| {
+        report.outcome = "undecided";
+        report.undecided = why;
+    };
     if (example.shown_sha256.len != 0 and !diag.reject_reason.isDecodeFailure()) {
         diag.shown_mismatch = checkShownDrift(allocator, executable, example, input_path, report_dir, index, log_path, options.timeout_ms);
     }
@@ -2590,6 +2627,8 @@ pub const SavedInputRun = struct {
     /// The failure lines the worker wrote, or its last lines when none is
     /// marked as one.
     messages: []const []const u8 = &.{},
+    /// How a trace target accepted the recording, when it said.
+    trace: ?TraceFacts = null,
     log_offset: u64 = 0,
     log_length: u64 = 0,
 
@@ -2640,6 +2679,7 @@ pub fn runSavedInput(allocator: Allocator, executable: []const u8, input_path: [
     }).value;
     run.reject_reason = wire.reject_reason;
     run.goals_declared = wire.goals_declared;
+    run.trace = wire.trace;
     // As in `runExample`: only a kept input reaches a goal.
     run.goals_reached = if (wire.accepted) wire.goals_reached else &.{};
     run.outcome = if (!wire.accepted) "rejected" else if (!wire.metric_valid) "invalid_metrics" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "incomplete_observations" else "passed";
@@ -2955,6 +2995,11 @@ fn describeFailure(allocator: Allocator, report: Report, report_dir: []const u8,
             .reason = report.error_message orelse stopped_reason,
             .input_path = if (single_input) example.name else example.input_path,
         }, "rejected", !single_input, false);
+        if (example.undecided) |why| {
+            // An example that failed says more.
+            if (!stopped) continue;
+            return .{ .reason = if (single_input) why else try std.fmt.allocPrint(allocator, "example {s}: {s}", .{ example.name, why }), .input_path = if (single_input) example.name else example.input_path };
+        }
         if (example.finding_kind == null and !commandIs(example.outcome, "rejected")) continue;
         const messages = logFacts(allocator, log_path, example.log).messages;
         const reason = try inputReason(allocator, example.finding_kind, messages, example.diagnostics);
@@ -3910,6 +3955,8 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         agentMessages(&doc, logFacts(allocator, log_path, example.log));
         if (is_decode) {
             doc.p("- binary decode failed ({s}) before running the property; re-encode or regenerate the saved witness (`{s}`)\n", .{ @tagName(ex_diag.reject_reason), agentCommand(allocator, target, &.{ "retain", example.input_path, retainedName(allocator, example.input_path), "--output=.roc-star/retained" }) });
+        } else if (example.undecided) |why| {
+            doc.p("- {s}\n", .{why});
         } else if (commandIs(example.outcome, "rejected")) {
             doc.raw("- the target rejected the input (`Fuzz.reject` or a nonzero outcome): an example must be kept\n");
         }

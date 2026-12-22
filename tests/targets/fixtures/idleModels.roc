@@ -1,0 +1,95 @@
+app [target] { star: platform "../../../platform/main.roc" }
+
+# Models in which nothing happened, each beside a twin that is tested.
+# `scripts/test_models.roc` runs every member and reads what it says.
+
+import star.Model
+import star.Solve
+import star.Star
+
+Event : [Send, Ack, Wrap]
+
+## A message that waits for its answer: 0 is idle, 1 waits, 2 is answered.
+exchange : Model.Machine(U64, Event)
+exchange = {
+	init: 0,
+	enabled: |state| if (state == 0) [Send] else if (state == 1) [Ack] else [Wrap],
+	step: |state, event| match event {
+		Send => state + 1
+		Ack => state + 1
+		Wrap => 0
+	},
+	rules: [Model.always("at most two", |state| state <= 2)],
+}
+
+silent : Model.Machine(U64, Event)
+silent = { ..exchange, enabled: |_| [] }
+
+answered = Model.leads_to("a sent message is answered", |state| state == 1, |state| state == 2)
+
+resent = Model.leads_to("a lost message is sent again", |state| state == 7, |state| state == 1)
+
+whole : U64 -> U64
+whole = |state| state
+
+search = |name, machine, depth, events| Model.explore_target({
+	name,
+	machine,
+	options: { depth, key: whole },
+	show_state: |state| state.to_str(),
+	show_event: |event| Str.inspect(event),
+	events,
+})
+
+## The same for the bounded solver: a counter that stops for good at three.
+counted : List(Model.SymbolicAction(Solve.Uint, Event)) -> Model.SymbolicMachine(Solve.Uint, Event)
+counted = |actions| {
+	vars: Solve.u8,
+	init: Solve.Uint.from_u8(0),
+	same: |a, b| a.eq(b),
+	choose: |either, a, b| Solve.if_else(either, a, b),
+	share: |state| state.shared(),
+	actions,
+	rules: [Model.always("at most three", |state| state.lte(3))],
+}
+
+count_up = Model.symbolic_action(Send, |state| state.lt(3), |state| state + 1)
+
+dead = Model.symbolic_action(Ack, |state| state.lt(2).both(state.gt(5)), |state| state)
+
+bounded = |name, machine, depth| Model.bmc_target({
+	name,
+	machine,
+	depth,
+	show_state: |state| state.value().to_str(),
+	show_event: |event| Str.inspect(event),
+})
+
+target = Star.suite([
+	search("tested", { ..exchange, rules: exchange.rules.append(answered) }, 9, [Send, Ack, Wrap]),
+	search("no-step", silent, 9, [Send, Ack, Wrap]),
+	search("no-depth", exchange, 0, [Send, Ack, Wrap]),
+	search("no-trigger", { ..exchange, rules: exchange.rules.append(resent) }, 9, [Send, Ack, Wrap]),
+	search("trigger-not-seen", { ..exchange, rules: exchange.rules.append(resent) }, 1, [Send, Ack, Wrap]),
+	search("can-stop", { ..exchange, enabled: |state| if (state == 0) [Send] else if (state == 1) [Ack] else [] }, 9, []),
+	Model.mutants_target({
+		name: "idle-mutant",
+		baseline: exchange,
+		mutants: [{ name: "never enabled", machine: silent }],
+		options: { depth: 9, key: whole },
+		show_state: |state| state.to_str(),
+		show_event: |event| Str.inspect(event),
+	}),
+	Model.mutants_target({
+		name: "idle-baseline",
+		baseline: silent,
+		mutants: [{ name: "enabled", machine: exchange }],
+		options: { depth: 9, key: whole },
+		show_state: |state| state.to_str(),
+		show_event: |event| Str.inspect(event),
+	}),
+	bounded("bmc-tested", counted([count_up]), 3),
+	bounded("bmc-stops-early", counted([count_up]), 9),
+	bounded("bmc-no-step", counted([dead]), 3),
+	bounded("bmc-dead-guard", counted([count_up, dead]), 3),
+])

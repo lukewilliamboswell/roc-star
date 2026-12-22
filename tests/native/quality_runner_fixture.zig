@@ -214,7 +214,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (is_windows) {
         star_fast_crash();
     }
-    quality.supervision.endWithSupervisor();
+    quality.supervision.endWithSupervisor(null);
     const allocator = init.arena.allocator();
     var kept: std.ArrayList([:0]const u8) = .empty;
     var performance: std.ArrayList([]const u8) = .empty;

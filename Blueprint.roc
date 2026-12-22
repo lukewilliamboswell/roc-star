@@ -61,6 +61,9 @@ config = [
 	Environment("browser", [Extend("dev")].concat(unix_tools(["nix#nodejs"]))),
 	Task("lean", [Use("formal"), Run(["lean", "-DwarningAsError=true", "proofs/Assurance.lean"])]),
 	Task("z3", [Use("formal"), Run(["python3", "tests/solve/validate/run_z3_diff.py", "--strict"])]),
+	# cake_lpr is fetched and built by this task, at the commit and the digests
+	# that the program states.
+	Task("second-checker", [Use("formal"), Run(["roc", "tests/solve/validate/second_checker.roc"])]),
 	Task("graph", [Use("formal"), Run(["python3", "tests/model/run_graph_diff.py"])]),
 	# Script, platform and target checks.
 	Task("check", [Use("dev"), Run(["roc-stable", "scripts/check_all.roc"])]),
