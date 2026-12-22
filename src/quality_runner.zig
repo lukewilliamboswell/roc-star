@@ -5094,11 +5094,13 @@ const Engine = struct {
         changes: u64 = 0,
         random: u64 = 0,
         runs: u64 = 0,
+        /// The result is too long for every change to be tried.
+        cut_short: bool = false,
         /// How many of them ended without a verdict, and why the last one did.
         unjudged: u64 = 0,
         why: []const u8 = "",
 
-        /// Whether every candidate for the result was tried and judged.
+        /// Whether the search tried all that it has for the result.
         fn complete(self: Search) bool {
             return self.ended == .whole_pass and self.unjudged == 0;
         }
@@ -5108,7 +5110,7 @@ const Engine = struct {
             return switch (self.ended) {
                 .not_started => unreachable,
                 .whole_pass => if (self.unjudged == 0)
-                    if (self.changes + self.random == 0) "no smaller input: there is none to try" else try std.fmt.allocPrint(allocator, "no smaller input in a complete pass of {d} {s} and {d} random {s}", .{ self.changes, plural(self.changes, "change", "changes"), self.random, plural(self.random, "one", "ones") })
+                    if (self.changes + self.random == 0) "no smaller input: there is none to try" else if (self.cut_short) try std.fmt.allocPrint(allocator, "no smaller input in {d} {s} and {d} random {s}; the input is too long to try every change", .{ self.changes, plural(self.changes, "change", "changes"), self.random, plural(self.random, "one", "ones") }) else try std.fmt.allocPrint(allocator, "no smaller input in a complete pass of {d} {s} and {d} random {s}", .{ self.changes, plural(self.changes, "change", "changes"), self.random, plural(self.random, "one", "ones") })
                 else
                     try std.fmt.allocPrint(allocator, "{d} smaller {s} got no verdict, so a smaller one may fail: {s}", .{ self.unjudged, plural(self.unjudged, "input", "inputs"), self.why }),
                 .time => "stopped at the time limit; a longer --time may find a smaller one",
@@ -5209,6 +5211,7 @@ const Engine = struct {
             self.search.changes = shared.changes;
             self.search.random = shared.random;
             self.search.runs = shared.runs;
+            self.search.cut_short = minimize.leavesOut(current);
             self.search.ended = if (result.passed() and shared.how() == .whole_pass)
                 .whole_pass
             else if (wasInterrupted())

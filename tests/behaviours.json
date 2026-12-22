@@ -186,7 +186,7 @@
       ],
       "exit": 0,
       "prints": [
-        "no smaller input in a complete pass"
+        "the input is too long to try every change"
       ],
       "files": [
         {
