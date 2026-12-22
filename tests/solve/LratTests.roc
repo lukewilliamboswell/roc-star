@@ -479,8 +479,8 @@ expect {
 }
 
 ## Vector 21: real bit-blasted CNFs from `Midpoint` and `ExifWalker` via `CnfCompile`.
-## NOTE: Full `rocsat 0.1.0` LRAT proof cross-checks against `lrat-check` / `cake_lpr`
-## await M3 (`rocsat 0.1.0`). Here we compile the real `Midpoint` and `ExifWalker`
+## `tests/solve/validate/second_checker.roc` gives real `rocsat` proofs to
+## `LratCheck` and to cake_lpr. Here we compile the real `Midpoint` and `ExifWalker`
 ## bit-blasted CNFs, confirm both `verify_flat` and `verify_bytes` parse them cleanly,
 ## and round-trip a genuine Binary LRAT proof derived for a level-0 UNSAT bit-blasted claim.
 expect {

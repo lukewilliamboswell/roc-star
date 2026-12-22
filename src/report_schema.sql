@@ -961,9 +961,9 @@ SELECT CASE t.status
                EXISTS (
                    SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND (s.vacuous = 1 OR s.verdict IN ('Vacuous', 'Problem', 'Disabled') OR (s.verdict = 'None' AND s.expect_mode = 'Satisfiable'))
                ) OR EXISTS (
-                   SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('solve_redundant_given', 'solve_disabled_by_truth_false', 'solve_vacuous_disjunction')
+                   SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('solve_redundant_given', 'solve_disabled_by_truth_false', 'solve_vacuous_disjunction', 'solve_copy_differs')
                ) OR EXISTS (
-                   SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('solve_redundant_given', 'solve_disabled_by_truth_false', 'solve_vacuous_disjunction')
+                   SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code IN ('solve_redundant_given', 'solve_disabled_by_truth_false', 'solve_vacuous_disjunction', 'solve_copy_differs')
                )
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind = 'solve' AND (

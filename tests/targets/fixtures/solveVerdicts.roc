@@ -65,7 +65,27 @@ sum_when_needed = |lo, hi| if lo < 10 and hi == 3 {
 	lo
 }
 
+## These proofs fail. The function fails on the same input, by its value or by
+## a crash, or only its symbolic copy is wrong.
+one_more = |name, copy, function| Solve.prove_and_check_derived({
+	name,
+	vars: pair,
+	given: |v| v.lo.gte(100).both(v.lo.lt(v.hi)),
+	symbolic: |v| copy(v.lo),
+	claim: |v, out| out.gt(v.lo).both(out.lte(v.hi)),
+	concrete: |v| function(v.lo.value().to_u8_wrap()).to_u64(),
+	variable_names: ["lo", "hi"],
+})
+
+two_more : U8 -> U8
+two_more = |n| n.plus_wrap(2)
+
 target = Star.suite([
+	one_more("function-wrong", |n| n.plus_wrap(2), two_more),
+	one_more("function-crashes", |n| n + 200, |n| n + 200),
+	one_more("copy-wrong", |n| n.plus_wrap(2), |n| n + 1),
+	one_more("copy-crashes", |n| n + 200, |n| n + 1),
+	one_more("both-right", |n| n + 1, |n| n + 1),
 	prove("premise holds for some", |v| possible(v).implies(v.x.neq(99))),
 	prove("premise never holds", |v| impossible(v).implies(v.x.eq(99))),
 	prove("premise holds, written with not", |v| possible(v).not().either(v.x.neq(99))),

@@ -136,7 +136,9 @@ pub const Evidence = struct {
                 };
                 if (value.len > 0) try self.values.print(a, "{s}{s} = {s}", .{ if (self.values.items.len == 0) "" else ", ", string(row, "name"), value });
             },
-            .worker_note => {
+            .worker_note => if (reasons.aboutCompiled(string(row, "code"))) {
+                if (self.said == .text) self.said = .{ .text = try reasons.compiled(a, self.said.text, string(row, "code"), string(row, "message")) };
+            } else {
                 if (is(string(row, "severity"), "error")) self.because(2, .{ .text = string(row, "message") });
                 if (is(string(row, "code"), "resting_state")) self.unjudged_stop = string(row, "message");
             },
@@ -221,6 +223,21 @@ test "evidence of a claim names it and the values that refute it" {
     evidence.observe(.solve_variables, "{\"claim_index\":1,\"solution_index\":1,\"name\":\"hi\",\"value_u64\":\"7\"}");
     try std.testing.expectEqualStrings("Claim `average` is false", evidence.why().?);
     try std.testing.expectEqualStrings("lo = 1, hi = 18446744073709551615", evidence.input().?);
+}
+
+test "a failed proof says what the compiled function did" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "solve_compiled_fails", "Claim `average` crashes. It ran" },
+        .{ "solve_copy_differs", "It ran" },
+        .{ "solve_values_tried", "Claim `average` crashes" },
+    }) |case| {
+        var evidence: Evidence = .{ .arena = arena.allocator() };
+        evidence.observe(.solve_claims, "{\"claim_index\":0,\"name\":\"average\",\"verdict\":\"Crashes\",\"diagnostic_json\":null}");
+        evidence.observe(.worker_note, try std.fmt.allocPrint(arena.allocator(), "{{\"severity\":\"info\",\"code\":\"{s}\",\"message\":\"It ran\"}}", .{case[0]}));
+        try std.testing.expectEqualStrings(case[1], evidence.why().?);
+    }
 }
 
 test "a verdict is one line, then the reason and the input" {
