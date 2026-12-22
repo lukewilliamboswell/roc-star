@@ -5701,6 +5701,20 @@
       ]
     },
     {
+      "id": "FUZ-26",
+      "promise": "A `--memory-limit` below what a campaign holds before its first input is said to be that, and no input is blamed or offered for a replay, which would refuse the limit.",
+      "because": "How much a campaign holds then differs between systems, and only a target without an example gets that far under a limit that is too low on all of them. scripts/test_commands.roc has such a target.",
+      "tests": [
+        {
+          "file": "src/memory_limit.zig",
+          "name": "a limit below what the program needs to start is said to be that"
+        },
+        {
+          "file": "scripts/test_commands.roc"
+        }
+      ]
+    },
+    {
       "id": "CMD-08",
       "promise": "Every command that a report, the console or the dashboard offers runs as it is written. A `verify_fix` command fails until the bug is fixed, and then passes.",
       "because": "The commands come out of about seventy runs in two shells, and a new place in the source that offers one must fail until it has a run. scripts/test_commands.roc does both.",

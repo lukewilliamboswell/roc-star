@@ -179,7 +179,9 @@ time passed and how much the input used.
 if the memory it holds at one time, allocated and not yet freed, passes the limit
 by itself. The process also keeps memory of earlier inputs, of libFuzzer and of
 roc-star. If the process passes the limit and no input did, the run stops, the
-outcome is `inconclusive`, and the message gives both figures.
+outcome is `inconclusive`, and the message gives both figures. A limit below
+what the program needs to start gives no verdict either: the message says that,
+and there is no input to replay.
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,

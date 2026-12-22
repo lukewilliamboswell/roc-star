@@ -1096,6 +1096,8 @@ const LogSigns = struct {
     held: ?time_limit.Progress = null,
     /// The process passed the memory limit, and no input is known to have.
     memory: ?memory_limit.Unclear = null,
+    /// It had passed the limit before its first input.
+    memory_start: ?memory_limit.Start = null,
     engine_memory: bool = false,
 
     fn read(self: *LogSigns, line: []const u8) void {
@@ -1112,6 +1114,7 @@ const LogSigns = struct {
         if (std.mem.startsWith(u8, line, "#") and std.mem.indexOf(u8, line, "\tINITED ") != null) self.corpus_read = true;
         if (time_limit.readHeld(line)) |used| self.held = used;
         if (memory_limit.readUnclear(line)) |used| self.memory = used;
+        if (memory_limit.readStart(line)) |used| self.memory_start = used;
         for (host_signs, 2..) |sign, strength| if (std.mem.startsWith(u8, line, sign[0])) self.note(sign[1], strength);
     }
 
@@ -1172,7 +1175,7 @@ const ChildEnd = struct {
     fn of(termination: ChildResult, signs: LogSigns) ChildEnd {
         if (termination.passed()) return .{ .cause = .passed, .signs = signs };
         // What the engine says while it writes such an input down is no failure.
-        if (signs.held != null or signs.memory != null or signs.engine_memory) return .{ .cause = .stopped, .signs = signs };
+        if (signs.held != null or signs.memory != null or signs.memory_start != null or signs.engine_memory) return .{ .cause = .stopped, .signs = signs };
         // A failure that was written down stands, whatever ended the process.
         if (signs.kind) |kind| return .{ .cause = .failed, .kind = kind, .signs = signs };
         if (wasInterrupted()) return .{ .cause = .stopped, .signs = signs, .interrupted = true };
@@ -1198,6 +1201,7 @@ const ChildEnd = struct {
         if (self.interrupted) return interrupted_reason;
         if (self.signs.held) |used| return time_limit.why(allocator, used) catch stopped_reason;
         if (self.signs.memory) |used| return memory_limit.why(allocator, used) catch stopped_reason;
+        if (self.signs.memory_start) |used| return memory_limit.whyStart(allocator, used) catch stopped_reason;
         if (self.signs.engine_memory) return "libFuzzer stopped the run at its own memory limit, which counts the whole process, so no input is known to be at fault";
         if (self.timed_out) return "the run did not end in time, and how much processor time it used is not known, so it is not known to be slow";
         return if (self.kind != null) unknown_reason else stopped_reason;
@@ -1281,7 +1285,7 @@ test "a child that something else stopped is no finding" {
     stop_asked = false;
     // Neither is one that was given up before it had used its time, whatever
     // libFuzzer says while it writes the input down.
-    for ([_][]const u8{ time_limit.held_mark ++ "after 10000 ms, 3 ms of processor time", "==1== ERROR: libFuzzer: timeout after 10 seconds", memory_limit.unclear_mark ++ "process 90 MiB, input 3 MiB, limit 60 MiB", "==1== ERROR: libFuzzer: out-of-memory (used: 65Mb; limit: 64Mb)" }) |line| {
+    for ([_][]const u8{ time_limit.held_mark ++ "after 10000 ms, 3 ms of processor time", "==1== ERROR: libFuzzer: timeout after 10 seconds", memory_limit.unclear_mark ++ "process 90 MiB, input 3 MiB, limit 60 MiB", memory_limit.start_mark ++ "process 35 MiB, limit 8 MiB", "==1== ERROR: libFuzzer: out-of-memory (used: 65Mb; limit: 64Mb)" }) |line| {
         var signs: LogSigns = .{};
         signs.read(line);
         signs.read("==1== ERROR: libFuzzer: deadly signal");
@@ -4234,7 +4238,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
             } else doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
         }
     }
-    if (commandIs(report.outcome, "inconclusive") and exploring and (report.exploration.accepted == 0 or high_reject)) {
+    if (commandIs(report.outcome, "inconclusive") and exploring and report.exploration.attempted != 0 and (report.exploration.accepted == 0 or high_reject)) {
         number += 1;
         doc.p("### {d}. {s}\n", .{ number, if (high_reject) "too few inputs were kept" else "no input was kept" });
         const share = if (high_reject) "most" else "all";
