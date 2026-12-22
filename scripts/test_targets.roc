@@ -959,10 +959,12 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 	}
 
 	# A case stopped by the clock is not judged, and nothing failed.
-	late = plain.output!(["bench", "linear", "--no-cpu", "--timeout=0.001", "--agent"].concat(short), directory)?
-	late_text = Str.from_utf8_lossy(late.stdout_bytes)
-	if late.status != Exited(1) or !late_text.contains("verdict: INCONCLUSIVE (exit 1)") or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") {
-		return Err(StepFailed("a case over its deadline was called a failure\n${tail(late)}"))
+	for (arguments, says) in [(["--agent"], "verdict: INCONCLUSIVE (exit 1)"), ([], "NOT JUDGED and left out of the growth fits")] {
+		late = plain.output!(["bench", "linear", "--no-cpu", "--timeout=0.001"].concat(arguments).concat(short), directory)?
+		late_text = Str.from_utf8_lossy(late.stdout_bytes)
+		if late.status != Exited(1) or !late_text.contains(says) or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") {
+			return Err(StepFailed("a case over its deadline was called a failure\n${tail(late)}"))
+		}
 	}
 
 	# Neither three sizes nor a --fuzz build settles a time.
