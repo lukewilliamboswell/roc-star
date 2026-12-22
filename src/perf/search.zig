@@ -103,19 +103,9 @@ pub inline fn onRealloc(old_len: usize, new_len: usize) void {
 }
 
 extern threadlocal var __sancov_lowest_stack: usize;
-extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
 
-fn nowNs() u64 {
-    if (native.windows) return native.nowNs();
-    if (builtin.os.tag == .macos) return clock_gettime_nsec_np(8);
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
-
-fn nowMs() u64 {
-    return nowNs() / std.time.ns_per_ms;
-}
+const nowNs = native.nowNs;
+const nowMs = native.nowMs;
 
 /// Whether any budget, search or command asked for measurement.
 pub var enabled = false;

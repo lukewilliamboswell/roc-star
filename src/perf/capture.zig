@@ -68,8 +68,12 @@ const DlInfo = extern struct {
 };
 extern "c" fn dladdr(address: *const anyopaque, info: *DlInfo) c_int;
 
-extern fn star_entry(lo: usize, hi: usize) void;
-extern fn star_frames(step: *const @TypeOf(stepWithoutRecord)) void;
+// Only Windows has these: see `win32` in ../native.zig.
+const win32 = if (native_os == .windows) struct {
+    extern fn star_entry(lo: usize, hi: usize) void;
+    extern fn star_frames(step: *const @TypeOf(stepWithoutRecord)) void;
+    extern fn star_function(pc: usize, bounds: *[2]usize) c_int;
+} else struct {};
 var roc_bounds: [2]usize = .{ 0, 0 };
 
 /// The functions of this executable that have no Windows unwind record.
@@ -84,7 +88,7 @@ fn readFunctionsWithoutRecords(symbols: *const Symbolizer, gpa: std.mem.Allocato
         const start = @as(usize, @intCast(sym.start)) +% symbols.slide;
         const len: usize = @intCast(sym.end - sym.start);
         var bounds: [2]usize = undefined;
-        if (len == 0 or star_function(start, &bounds) != 0) continue;
+        if (len == 0 or win32.star_function(start, &bounds) != 0) continue;
         try without_records.add(gpa, start, @as([*]const u8, @ptrFromInt(start))[0..len]);
     }
     without_records.finish(gpa);
@@ -105,14 +109,14 @@ pub fn setWindowsEntry(pc: usize, gpa: std.mem.Allocator) void {
     // Until they are read below, every function without a record is refused.
     without_records.deinit(gpa);
     without_records.image = .{ base, base + @as(*const u32, @ptrFromInt(header + 24 + 56)).* };
-    star_frames(&stepWithoutRecord);
+    win32.star_frames(&stepWithoutRecord);
     var symbols = Symbolizer.openSelf(gpa) catch return;
     defer symbols.deinit();
     readFunctionsWithoutRecords(&symbols, gpa) catch without_records.functions.clearRetainingCapacity();
     for (symbols.functions()) |f| {
         if (f.low_pc == pc and f.high_pc > pc) {
             roc_bounds = .{ pc, f.high_pc };
-            star_entry(pc, f.high_pc);
+            win32.star_entry(pc, f.high_pc);
             return;
         }
     }
@@ -122,12 +126,11 @@ pub fn setWindowsEntry(pc: usize, gpa: std.mem.Allocator) void {
         const end = @as(usize, @intCast(sym.end)) +% symbols.slide;
         if (start != pc or end <= pc) continue;
         roc_bounds = .{ pc, end };
-        star_entry(pc, end);
+        win32.star_entry(pc, end);
         return;
     }
 }
 
-extern fn star_function(pc: usize, bounds: *[2]usize) c_int;
 extern const __ImageBase: u8;
 
 pub const Image = struct {
@@ -153,7 +156,7 @@ pub const Image = struct {
         if (native_os == .windows) {
             if (pc >= roc_bounds[0] and pc < roc_bounds[1]) return roc_bounds;
             var bounds: [2]usize = undefined;
-            return if (star_function(pc, &bounds) != 0) bounds else null;
+            return if (win32.star_function(pc, &bounds) != 0) bounds else null;
         }
         if (self.contains(pc) and self.function_starts.len >= 2) {
             const starts = self.function_starts;
@@ -607,7 +610,7 @@ test "a stack deeper than its record keeps both ends and counts every frame" {
     try without_records.add(gpa, base + outer.len, code[outer.len..][0..middle.len]);
     try without_records.add(gpa, base + outer.len + middle.len, code[outer.len + middle.len ..][0..recurse.len]);
     without_records.finish(gpa);
-    star_frames(&stepWithoutRecord);
+    win32.star_frames(&stepWithoutRecord);
 
     const run: *const fn (depth: usize, request: *Request) callconv(.winapi) void = @ptrCast(code);
     const in_middle = base + outer.len + 6;

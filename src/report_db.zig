@@ -658,12 +658,7 @@ fn permitExtraction(_: ?*anyopaque, action: c_int, _: ?[*:0]const u8, detail: ?[
     return sqlite.deny;
 }
 
-fn monotonicMs() usize {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
-    return @as(usize, @intCast(ts.sec)) * 1000 + @as(usize, @intCast(ts.nsec)) / 1_000_000;
-}
+const monotonicMs = native.nowMs;
 
 fn queryProgress(context: ?*anyopaque) callconv(.c) c_int {
     const now = monotonicMs();

@@ -58,12 +58,7 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
     writeFd(1, std.fmt.bufPrint(&buffer, fmt, args) catch return);
 }
 
-pub fn nowNs() u64 {
-    if (native.windows) return native.nowNs();
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
+pub const nowNs = native.nowNs;
 
 // ---------------------------------------------------------------------------
 // The app the server answers for
@@ -472,23 +467,26 @@ const Socket = if (native.windows) isize else c_int;
 const PollFd = if (native.windows) extern struct { fd: Socket, events: i16, revents: i16 } else std.c.pollfd;
 const readable = if (native.windows) 0x0100 else std.c.POLL.IN;
 const writable = if (native.windows) 0x0010 else std.c.POLL.OUT;
-extern fn star_listen(port: u16) Socket;
-extern fn star_accept(listener: Socket) Socket;
-extern fn star_browser(url: [*:0]const u8) c_int;
-extern "ws2_32" fn WSAPoll(fds: [*]PollFd, count: u32, timeout: c_int) callconv(.winapi) c_int;
-extern "ws2_32" fn closesocket(fd: Socket) callconv(.winapi) c_int;
-extern "ws2_32" fn send(fd: Socket, data: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
-extern "ws2_32" fn recv(fd: Socket, data: [*]u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
-extern "ws2_32" fn ioctlsocket(fd: Socket, command: c_long, value: *c_ulong) callconv(.winapi) c_int;
-extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+// Only Windows has these: see `win32` in ../native.zig.
+const win32 = if (native.windows) struct {
+    extern fn star_listen(port: u16) Socket;
+    extern fn star_accept(listener: Socket) Socket;
+    extern fn star_browser(url: [*:0]const u8) c_int;
+    extern "ws2_32" fn WSAPoll(fds: [*]PollFd, count: u32, timeout: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn closesocket(fd: Socket) callconv(.winapi) c_int;
+    extern "ws2_32" fn send(fd: Socket, data: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn recv(fd: Socket, data: [*]u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn ioctlsocket(fd: Socket, command: c_long, value: *c_ulong) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+} else struct {};
 const winsock = struct {
     extern "ws2_32" fn getsockname(fd: Socket, name: *std.c.sockaddr.in, len: *c_int) callconv(.winapi) c_int;
 };
-const closeSocket = if (native.windows) closesocket else std.c.close;
+const closeSocket = if (native.windows) win32.closesocket else std.c.close;
 
 fn listenOn(port: u16) ?Socket {
     if (native.windows) {
-        const fd = star_listen(port);
+        const fd = win32.star_listen(port);
         return if (fd == -1) null else fd;
     }
     const fd = std.c.socket(AF_INET, SOCK_STREAM, 0);
@@ -523,7 +521,7 @@ fn prepareConnection(fd: Socket) bool {
     if (native.windows) {
         var on: c_ulong = 1;
         const nonblocking: c_long = @bitCast(@as(c_ulong, 0x8004667E)); // FIONBIO
-        return ioctlsocket(fd, nonblocking, &on) == 0;
+        return win32.ioctlsocket(fd, nonblocking, &on) == 0;
     }
     _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
     if (builtin.os.tag.isDarwin()) {
@@ -538,7 +536,7 @@ const Transfer = union(enum) { bytes: usize, blocked, closed };
 fn transferred(n: anytype) Transfer {
     if (n > 0) return .{ .bytes = @intCast(n) };
     if (n == 0) return .closed;
-    if (native.windows) return if (WSAGetLastError() == 10035) .blocked else .closed; // WSAEWOULDBLOCK
+    if (native.windows) return if (win32.WSAGetLastError() == 10035) .blocked else .closed; // WSAEWOULDBLOCK
     return switch (std.c.errno(n)) {
         .AGAIN, .INTR => .blocked,
         else => .closed,
@@ -546,17 +544,17 @@ fn transferred(n: anytype) Transfer {
 }
 
 fn sendSome(fd: Socket, bytes: []const u8) Transfer {
-    return transferred(if (native.windows) send(fd, bytes.ptr, @intCast(@min(bytes.len, 1 << 20)), 0) else std.c.send(fd, bytes.ptr, bytes.len, std.c.MSG.DONTWAIT));
+    return transferred(if (native.windows) win32.send(fd, bytes.ptr, @intCast(@min(bytes.len, 1 << 20)), 0) else std.c.send(fd, bytes.ptr, bytes.len, std.c.MSG.DONTWAIT));
 }
 
 fn receiveSome(fd: Socket, into: []u8) Transfer {
-    return transferred(if (native.windows) recv(fd, into.ptr, @intCast(into.len), 0) else std.c.recv(fd, into.ptr, into.len, std.c.MSG.DONTWAIT));
+    return transferred(if (native.windows) win32.recv(fd, into.ptr, @intCast(into.len), 0) else std.c.recv(fd, into.ptr, into.len, std.c.MSG.DONTWAIT));
 }
 
 /// Open `url` in the default browser: `open` on macOS, `xdg-open` elsewhere.
 fn openBrowser(url: [:0]const u8) void {
     if (native.windows) {
-        if (star_browser(url) == 0) print("  open the URL in a browser\n", .{});
+        if (win32.star_browser(url) == 0) print("  open the URL in a browser\n", .{});
         return;
     }
     const opener: [:0]const u8 = if (builtin.os.tag.isDarwin()) "/usr/bin/open" else "xdg-open";
@@ -900,7 +898,7 @@ pub fn run(app: App, options: Options) noreturn {
         for (job_fds.items) |fd| pollfds.append(gpa, .{ .fd = fd, .events = readable, .revents = 0 }) catch break;
         // Wake at least every 100 ms: a child's exit closes its pipes, but a
         // deadline or a waiting answer needs a look of its own.
-        const poll = if (native.windows) WSAPoll else std.c.poll;
+        const poll = if (native.windows) win32.WSAPoll else std.c.poll;
         const n = poll(pollfds.items.ptr, @intCast(pollfds.items.len), if (native.windows) 10 else 100);
         if (n < 0) {
             if (!native.windows and std.c.errno(n) == .INTR) continue;
@@ -909,7 +907,7 @@ pub fn run(app: App, options: Options) noreturn {
         app.tick(app.ctx);
         const now = nowNs();
         if (pollfds.items[0].revents & readable != 0) {
-            const fd = if (native.windows) star_accept(listener) else std.c.accept(listener, null, null);
+            const fd = if (native.windows) win32.star_accept(listener) else std.c.accept(listener, null, null);
             if (fd >= 0) {
                 if (conns.items.len >= max_connections) {
                     _ = closeSocket(fd);
@@ -1090,7 +1088,7 @@ test "a client that does not read its answer makes nobody wait" {
     const peer: Socket = if (native.windows) client.socket(AF_INET, SOCK_STREAM, 0) else std.c.socket(AF_INET, SOCK_STREAM, 0);
     defer _ = closeSocket(peer);
     try std.testing.expectEqual(@as(c_int, 0), if (native.windows) client.connect(peer, &addr, @sizeOf(std.c.sockaddr.in)) else std.c.connect(peer, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)));
-    const fd = if (native.windows) star_accept(listener) else std.c.accept(listener, null, null);
+    const fd = if (native.windows) win32.star_accept(listener) else std.c.accept(listener, null, null);
     try std.testing.expect(fd >= 0 and prepareConnection(fd));
     var conn: Conn = .{ .fd = fd, .last_ns = nowNs() };
     defer conn.deinit(gpa);
