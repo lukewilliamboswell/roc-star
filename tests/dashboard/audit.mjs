@@ -4,10 +4,14 @@
 
 /** The least contrast between text and what is behind it. */
 export const least_contrast = 4.5;
+/** The least contrast between a focus ring and what is around it. */
+export const least_ring_contrast = 3;
+/** The smallest control, in CSS pixels, unless there is space around it. */
+export const least_target = 24;
 /** The smallest text in a chart, in CSS pixels as drawn. */
 export const least_chart_text = 10;
 
-function audit({ least_contrast, least_chart_text }) {
+function audit({ least_contrast, least_ring_contrast, least_target, least_chart_text }) {
   const defects = [];
   const seen = new Set();
   const report = (rule, at, detail) => {
@@ -187,6 +191,66 @@ function audit({ least_contrast, least_chart_text }) {
       }
     });
   }
+
+  const controls = [...document.querySelectorAll("a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=tab],[tabindex='0']")]
+    .filter((e) => visible(e) && !e.closest("[aria-hidden=true],:disabled,[aria-disabled=true]"));
+
+  // A screen reader has a word to say for every control.
+  const words = (e) => {
+    if (e.nodeType === Node.TEXT_NODE) return e.data;
+    if (e.nodeType !== Node.ELEMENT_NODE || e.matches("[aria-hidden=true],script,style")) return "";
+    return e.getAttribute("aria-label") ?? e.getAttribute("alt") ?? [...e.childNodes].map(words).join(" ");
+  };
+  for (const control of controls) {
+    const by = (control.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => document.getElementById(id)).filter(Boolean);
+    const field = control.matches("input,select,textarea");
+    const label = [
+      by.map(words).join(" "), control.getAttribute("aria-label"), [...control.labels ?? []].map(words).join(" "),
+      field ? (/^(button|submit|reset)$/.test(control.type) ? control.value : "") : words(control), control.getAttribute("title"),
+    ].find((text) => text?.trim());
+    if (!/[\p{L}\p{N}]/u.test(label ?? "")) report("control name", name(control), label ? `"${short(label)}" is not a word` : "the control has no name");
+  }
+
+  // A control is large enough to hit, or has space around it. A link in a line
+  // of text, and one that a larger control repeats, are as large as they can be.
+  const small = (box) => box.width < least_target - 0.05 || box.height < least_target - 0.05;
+  const boxes = controls.map((control) => ({ control, box: control.getBoundingClientRect() }));
+  const in_text = (control) => getComputedStyle(control).display === "inline" && !(control instanceof SVGElement) && [...control.parentElement.childNodes].some((n) => n !== control && n.textContent.trim());
+  for (const { control, box } of boxes) {
+    if (!small(box) || in_text(control)) continue;
+    const href = control.getAttribute("href");
+    if (href && boxes.some((other) => other.control !== control && other.control.getAttribute("href") === href && !small(other.box))) continue;
+    const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+    const near = boxes.find((other) => {
+      if (other.control === control || other.control.contains(control) || control.contains(other.control)) return false;
+      const away = Math.hypot(Math.max(other.box.left - x, 0, x - other.box.right), Math.max(other.box.top - y, 0, y - other.box.bottom));
+      const apart = Math.hypot(other.box.x + other.box.width / 2 - x, other.box.y + other.box.height / 2 - y);
+      return away < least_target / 2 || (small(other.box) && apart < least_target);
+    });
+    if (near) report("target size", name(control), `"${short(words(control))}" is ${box.width.toFixed(0)}x${box.height.toFixed(0)}px and close to ${name(near.control)}; the least is ${least_target}x${least_target}px`);
+  }
+
+  // The keyboard's place is visible. One control of each kind is enough.
+  const focused = document.activeElement;
+  const kinds = new Map(controls.filter((e) => e.tabIndex >= 0).map((e) => [`${name(e)}|${e.getAttribute("role")}`, e]));
+  const look = (e) => { const s = getComputedStyle(e); return { ring: s.outlineStyle !== "none" && parseFloat(s.outlineWidth) >= 1 ? s.outlineColor : "", inside: parseFloat(s.outlineOffset) < 0, rest: [s.boxShadow, s.borderColor, s.backgroundColor, s.textDecoration].join() }; };
+  focused?.blur?.();
+  for (const control of kinds.values()) {
+    const before = look(control);
+    control.focus({ preventScroll: true });
+    // A menu may take the focus elsewhere; it is then judged as its own kind.
+    if (document.activeElement === control) {
+      const after = look(control);
+      if (!control.matches(":focus-visible")) report("focus", name(control), "the browser does not treat this focus as one from the keyboard");
+      else if (after.ring) {
+        const ground = behind(after.inside ? control : control.parentElement)?.colour;
+        const ratio = ground && contrast(over(rgba(after.ring), ground), ground);
+        if (ratio && ratio < least_ring_contrast - 0.005) report("focus", name(control), `the focus ring has ${ratio.toFixed(2)}:1; the least is ${least_ring_contrast}:1`);
+      } else if (after.rest === before.rest) report("focus", name(control), "nothing changes when the control has the focus");
+    }
+    control.blur();
+  }
+  focused?.focus?.({ preventScroll: true });
   return defects;
 }
 
@@ -213,6 +277,6 @@ export function graph_nodes(svg) {
   });
 }
 
-export const audit_source = `(() => { ${graph_nodes}; return (${audit})(${JSON.stringify({ least_contrast, least_chart_text })}); })()`;
+export const audit_source = `(() => { ${graph_nodes}; return (${audit})(${JSON.stringify({ least_contrast, least_ring_contrast, least_target, least_chart_text })}); })()`;
 /** The names of the states drawn on the page. */
 export const drawn_states_source = `(() => { ${graph_nodes}; return [...document.querySelectorAll("svg")].flatMap(graph_nodes).map((node) => node.text); })()`;

@@ -135,11 +135,13 @@ async function check_rules() {
   await until("document.readyState === 'complete' && document.title === 'Known defects'");
   await settle();
   await sleep(100);
+  await press_tab();
   const found = [...failures.splice(0).map((f) => f.rule), ...(await evaluate(audit_source)).map((d) => `${d.rule}: ${d.at}`)].sort();
   const expected = [
     "axis labels: chart \"repeated ticks\"", "broken word: td.broken", "chart text: chart \"small text\"", "console error",
-    "contrast: chart \"dark bar\"", "contrast: p.faint", "exception", "overflow: p.wide", "request",
-    "state names: chart \"same names\"", "state overlap: chart \"overlapping states\"",
+    "contrast: chart \"dark bar\"", "contrast: p.faint", "control name: button.nameless", "exception",
+    "focus: button.faint-ring", "focus: button.unmarked", "overflow: p.wide", "request",
+    "state names: chart \"same names\"", "state overlap: chart \"overlapping states\"", "target size: button.tiny",
   ].sort();
   if (JSON.stringify(found) !== JSON.stringify(expected)) throw new Error(`the page checks do not find the known defects\nexpected ${JSON.stringify(expected, null, 1)}\nfound ${JSON.stringify(found, null, 1)}`);
   server.close();
@@ -148,10 +150,16 @@ async function check_rules() {
   failures.length = 0;
 }
 
+/** The browser draws a focus ring only for a reader who uses the keyboard. */
+async function press_tab() {
+  for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+}
+
 const defects = new Map();
 /** Audit what is on screen in every view and keep one entry per defect. */
 async function audit(at) {
   await evaluate("document.querySelectorAll('details').forEach((d) => { d.open = true; })");
+  await press_tab();
   for (const view of views) {
     await look(view);
     for (const { rule, at: element, detail } of await evaluate(audit_source)) {
