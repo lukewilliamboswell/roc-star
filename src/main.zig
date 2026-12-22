@@ -562,6 +562,11 @@ fn crashProbeHostError(msg: []const u8) noreturn {
     std.c._exit(2);
 }
 
+fn crashProbeHeld() noreturn {
+    endAfterLimit();
+    unreachable;
+}
+
 /// Star.crash_probe_enter! (hosted): Str, Str => U8.
 fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 {
     var tag_buf: [crash_probe.max_tag_bytes]u8 = undefined;
@@ -597,6 +602,7 @@ fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 
             .on_goal_matched = &crashProbeGoalMatched,
             .on_fail_input = &crashProbeFailInput,
             .on_host_error = &crashProbeHostError,
+            .on_held = &crashProbeHeld,
         },
     );
 }
