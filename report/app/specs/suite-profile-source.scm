@@ -3,13 +3,13 @@
   (steps
     (stub-http "profile" :url "/api/profile/2" :status 200 :body "{\"target\":[{\"target_id\":2,\"name\":\"Queue\",\"kind\":\"profile\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"inputs\":[{\"input_id\":1,\"name\":\"example/one\",\"source_kind\":\"example\",\"byte_len\":8,\"ns_median\":90,\"probe_seq\":0}],\"weights\":[{\"series\":\"cpu\",\"stack_id\":1,\"weight\":60},{\"series\":\"cpu\",\"stack_id\":2,\"weight\":40},{\"series\":\"alloc_bytes\",\"stack_id\":1,\"weight\":4096}],\"stacks\":[{\"stack_id\":1,\"frame_ids_json\":\"[10,10,20]\"},{\"stack_id\":2,\"frame_ids_json\":\"[10]\"}],\"frames\":[{\"frame_id\":10,\"name\":\"Queue.pop\",\"module\":\"Queue\",\"line\":2,\"kind\":\"roc\"},{\"frame_id\":20,\"name\":\"List.append\",\"module\":\"List\",\"line\":9,\"kind\":\"builtin\"},{\"frame_id\":30,\"name\":\"pop\",\"module\":\"Other\",\"line\":5,\"kind\":\"roc\"}],\"functions\":[],\"lines\":[{\"source_id\":4,\"line\":2,\"hits\":3},{\"source_id\":4,\"line\":3,\"hits\":0}],\"sources\":[{\"source_id\":4,\"module\":\"Queue\",\"path\":\"Queue.roc\",\"mtime_mismatch\":1}]}")
     (run-effect 1)
-    (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
+    (stub-http "source" :url "/api/source/4" :status 200 :body "{\"source\":[{\"source_id\":4,\"path\":\"Queue.roc\",\"module\":\"Queue\",\"mtime_mismatch\":1,\"mismatch_reason\":\"modified after the build\",\"content\":\"Queue := [].{\\n\\tpop = |q| q.append(1)\\n\\tspare = 3\\n}\"}]}")
     (run-effect 3)
     (expect-visible (text "What to do next"))
     ; Nothing was left out, so no section says that.
     (expect-absent (text "What was not checked") :never-drawn)
     (click (text "Stacks & source"))
-    (stub-http "source" :url "/api/source/4" :status 200 :body "{\"source\":[{\"source_id\":4,\"path\":\"Queue.roc\",\"module\":\"Queue\",\"mtime_mismatch\":1,\"mismatch_reason\":\"modified after the build\",\"content\":\"Queue := [].{\\n\\tpop = |q| q.append(1)\\n\\tspare = 3\\n}\"}]}")
+    (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
     (run-effect 4)
     (expect-visible (text "No function selected"))
     (expect-visible (text "CPU self"))

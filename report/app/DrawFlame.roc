@@ -131,7 +131,7 @@ DrawFlame := [].{
 		Flame.tree(rows.doc, { key: series, unit: "", interval_ns: 0, weights, total }, opts)
 	}
 
-	Diff : { left : Flame.Tree, right : Flame.Tree, dropped : U64, first : Str, last : Str }
+	Diff : { left : Flame.Tree, right : Flame.Tree, dropped : U64, even : Bool, first : Str, last : Str }
 	Settings : { search : Str, fold : Bool, inverted : Bool, trim : Bool }
 
 	common_prefix : List(U64), List(U64) -> List(U64)
@@ -143,52 +143,93 @@ DrawFlame := [].{
 		a.take_first($n)
 	}
 
-	trimmed_indexed : DrawFlame.Indexed, Bool -> { rows : DrawFlame.Indexed, dropped : U64, first : Str, last : Str }
-	trimmed_indexed = |rows, diff| {
-		used = rows.samples.fold(
-			[],
-			|acc, r| {
-				used_row = if diff {
-					Decode.uint(r, "weight") > 0 or Decode.uint(r, "diff_weight") > 0
-				} else {
-					Decode.uint(r, "weight") > 0
-				}
-				if !used_row {
-					acc
-				} else {
-					match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
-						Ok(idx) => match rows.doc.stacks.get(idx) {
-							Ok(s) => acc.append(s)
-							Err(_) => acc
-						}
-						Err(_) => acc
-					}
-				}
+	## How many frames at the outer end of a stack belong to roc-star: down to
+	## the last of its entry points, and the runtime frames that lead from there
+	## to other code. At least one frame stays.
+	harness : List(Profile.Frame), List(U64) -> U64
+	harness = |frames, stack| {
+		at = |i| match stack.get(i) {
+			Ok(id) => frames.get(id) ?? DrawFlame.no_frame
+			Err(_) => DrawFlame.no_frame
+		}
+		var $end = 0.U64
+		var $i = 0.U64
+		while $i < stack.len() {
+			f = at($i)
+			if f.kind == Platform and ["roc_star_run", "run_for_host!", "Target.run!"].contains(f.name) {
+				$end = $i + 1
+			}
+			$i = $i + 1
+		}
+		if $end == 0 {
+			return 0
+		}
+		var $after = $end
+		while $after < stack.len() and at($after).kind == Runtime {
+			$after = $after + 1
+		}
+		(if ($after < stack.len()) $after else $end).min(stack.len() - 1)
+	}
+
+	no_frame : Profile.Frame
+	no_frame = { name: "?", mod_name: "", line: 0, kind: Unknown, inlined: False }
+
+	Trimmed : { rows : DrawFlame.Indexed, dropped : U64, even : Bool, first : Str, last : Str }
+
+	## The stacks without the harness around them. Each stack loses its own
+	## harness frames, as one that began in the host has none, and then what all
+	## of them have in common but for one frame. No weight is lost.
+	trimmed_indexed : DrawFlame.Indexed, Bool, Str -> DrawFlame.Trimmed
+	trimmed_indexed = |rows, diff, series| {
+		shown = |r| diff or ["", series].contains(Decode.text(r, "series"))
+		is_used = |r| shown(r) and (Decode.uint(r, "weight") > 0 or (diff and Decode.uint(r, "diff_weight") > 0))
+		used = rows.samples.keep_if(is_used).keep_oks(
+			|r| match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
+				Ok(i) => rows.doc.stacks.get(i).map_err(|_| Missing)
+				Err(_) => Err(Missing)
 			},
 		)
-		common = match used.first() {
-			Ok(s0) => used.fold(s0, DrawFlame.common_prefix)
-			Err(_) => []
+		bare = |s| s.drop_first(DrawFlame.harness(rows.doc.frames, s))
+		first_bare = bare(used.first() ?? [])
+		common = used.fold(first_bare, |held, s| DrawFlame.common_prefix(held, bare(s)))
+		prefix = common.take_first(common.len().max(1) - 1)
+		cut = |s| {
+			own = DrawFlame.harness(rows.doc.frames, s)
+			if s.drop_first(own).take_first(prefix.len()) == prefix {
+				own + prefix.len()
+			} else {
+				own
+			}
 		}
-		k = if common.len() > 1 {
-			common.len() - 1
+		most = used.fold({ n: 0.U64, stack: [] }, |held, s| if (cut(s) > held.n) { n: cut(s), stack: s } else held)
+		if most.n == 0 {
+			return { rows, dropped: 0, even: True, first: "", last: "" }
+		}
+		name = |i| Fmt.pretty_fn((rows.doc.frames.get(most.stack.get(i) ?? 0) ?? DrawFlame.no_frame).name)
+		{
+			rows: { ..rows, doc: { ..rows.doc, stacks: rows.doc.stacks.map(|s| s.drop_first(cut(s))) } },
+			dropped: most.n,
+			even: used.all(|s| cut(s) == most.n),
+			first: name(0),
+			last: name(most.n - 1),
+		}
+	}
+
+	## What the trimming did, or why it can do nothing.
+	trim_words : { dropped : U64, even : Bool, first : Str, last : Str }, { inverted : Bool, on : Bool } -> Str
+	trim_words = |t, now| if now.inverted {
+		"Trim outer harness is available in normal view."
+	} else if t.dropped == 0 {
+		"There is no outer harness to trim in these stacks."
+	} else if !now.on {
+		""
+	} else {
+		most = if t.even {
+			""
 		} else {
-			0
+			"up to "
 		}
-		name = |fi| Fmt.pretty_fn((rows.doc.frames.get(fi) ?? { name: "?", mod_name: "", line: 0, kind: Unknown, inlined: False }).name)
-		if k == 0 {
-			{ rows, dropped: 0, first: "", last: "" }
-		} else {
-			prefix = common.take_first(k)
-			trimmed_stacks = rows.doc.stacks.map(
-				|s| if s.take_first(k) == prefix {
-					s.drop_first(k)
-				} else {
-					s
-				},
-			)
-			{ rows: { ..rows, doc: { ..rows.doc, stacks: trimmed_stacks } }, dropped: k, first: name(common.first() ?? 0), last: name(common.get(k - 1) ?? 0) }
-		}
+		"Collapsed ${most}${Fmt.plural(t.dropped, "outer frame", "outer frames")} (${t.first} … ${t.last})."
 	}
 
 	shares : Decode.Slice, Flame.Options -> DrawFlame.Diff
@@ -198,6 +239,7 @@ DrawFlame := [].{
 			left: DrawFlame.tree(rows, "", |r| Decode.uint(r, "weight"), opts),
 			right: DrawFlame.tree(rows, "", |r| Decode.uint(r, "diff_weight"), opts),
 			dropped: 0,
+			even: True,
 			first: "",
 			last: "",
 		}
@@ -224,22 +266,25 @@ DrawFlame := [].{
 				trees = { data: data.lift(), series: series.lift(), opts, trim_on }.Engine.Signal.map(
 					|d| {
 						raw = DrawFlame.indexed(d.data)
+						# What it could trim is known when it is off too.
+						able = DrawFlame.trimmed_indexed(raw, diff, d.series)
 						trimmed = if d.trim_on and !d.opts.inverted {
-							DrawFlame.trimmed_indexed(raw, diff)
+							able
 						} else {
-							{ rows: raw, dropped: 0, first: "", last: "" }
+							{ ..able, rows: raw }
 						}
 						if diff {
 							{
 								left: DrawFlame.tree(trimmed.rows, "", |r| Decode.uint(r, "weight"), d.opts),
 								right: DrawFlame.tree(trimmed.rows, "", |r| Decode.uint(r, "diff_weight"), d.opts),
 								dropped: trimmed.dropped,
+								even: trimmed.even,
 								first: trimmed.first,
 								last: trimmed.last,
 							}
 						} else {
 							t = DrawFlame.tree(trimmed.rows, d.series, |r| Decode.uint(r, "weight"), d.opts)
-							{ left: t, right: t, dropped: trimmed.dropped, first: trimmed.first, last: trimmed.last }
+							{ left: t, right: t, dropped: trimmed.dropped, even: trimmed.even, first: trimmed.first, last: trimmed.last }
 						}
 					},
 				)
@@ -287,20 +332,12 @@ DrawFlame := [].{
 								Html.text_input(Engine.const("Search stacks"), Search, query, [Engine.class("chart-search"), Engine.attr("placeholder", "Search functions")], cfg.set_value(|s, value| { ..s, search: value })),
 								DrawFlame.toggle("Collapse library frames", "chip", opts.map(|o| o.fold), Engine.const(False), cfg.update(|s| { ..s, fold: !s.fold })),
 								DrawFlame.toggle("Inverted", "chip", opts.map(|o| o.inverted), Engine.const(False), cfg.update(|s| { ..s, inverted: !s.inverted })),
-								# Upside down there is no outer end to trim. The choice is kept for
-								# the way back, and it does not look active while it does nothing.
-								DrawFlame.toggle("Trim outer harness", "chip", cfg.signal().map(|s| s.trim and !s.inverted), opts.map(|o| o.inverted), cfg.update(|s| { ..s, trim: !s.trim })),
+								# Upside down there is no outer end to trim, and some stacks have no
+								# harness. The choice is kept, and it does not look active while it
+								# does nothing.
+								DrawFlame.toggle("Trim outer harness", "chip", trees.map2(cfg.signal(), |d, s| s.trim and !s.inverted and d.dropped > 0), trees.map2(opts, |d, o| o.inverted or d.dropped == 0), cfg.update(|s| { ..s, trim: !s.trim })),
 								Html.p_s(
-									trees.map2(
-										opts,
-										|d, o| if o.inverted {
-											"Trim outer harness is available in normal view."
-										} else if d.dropped > 0 {
-											"Collapsed ${Fmt.plural(d.dropped, "outer frame", "outer frames")} (${d.first} … ${d.last})."
-										} else {
-											""
-										},
-									),
+									trees.map2(cfg.signal(), |d, s| DrawFlame.trim_words({ dropped: d.dropped, even: d.even, first: d.first, last: d.last }, { inverted: s.inverted, on: s.trim })),
 									[Engine.class("muted"), Engine.test_id("flame-trimmed")],
 								),
 								Html.p_s(
@@ -825,4 +862,30 @@ expect {
 		# Collapsing keeps the whole weight, and the two addresses of one stack count once.
 		and folded.grand_total == 10 and DrawFlame.nameless(folded, 2) == "2 addresses without a name, in 30.0% of the total"
 		and DrawFlame.ranked(folded).keep_if(|r| r.address).len() == 2 and DrawFlame.ranked(folded).len() == 4
+}
+
+## One stack of the host beside the Roc stacks keeps no harness in the graph:
+## each stack loses its own, a frame of the app with such a name stays, and the
+## whole weight stays. Stacks without a harness leave nothing to trim.
+expect {
+	frame = |id, name, kind| [("frame_id", id), ("name", name), ("kind", kind)]
+	data = |weights| [
+		("frames", [frame("1", "roc_star_run", "platform"), frame("2", "run_for_host!", "platform"), frame("3", "Target.run!", "platform"), frame("4", "drivePending", "runtime"), frame("5", "tidy", "roc"), frame("6", "selected", "runtime"), frame("7", "[host] outside the Roc call", "host"), frame("8", "Target.run!", "roc")]),
+		("stacks", [("1", "[1,2,3,4,5,8]"), ("2", "[1,2,6,4]"), ("3", "[7]"), ("4", "[1]"), ("5", "[5]")].map(|(id, ids)| [("stack_id", id), ("frame_ids_json", ids)])),
+		("weights", weights.map(|(series, id, n)| [("series", series), ("stack_id", id), ("weight", n)])),
+	]
+	of = |weights, series| {
+		trimmed = DrawFlame.trimmed_indexed(DrawFlame.indexed(data(weights)), False, series)
+		tree_ = DrawFlame.tree(trimmed.rows, series, |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
+		{ trimmed, total: tree_.grand_total, stacks: trimmed.rows.doc.stacks }
+	}
+	said = |t, on, inverted| DrawFlame.trim_words({ dropped: t.dropped, even: t.even, first: t.first, last: t.last }, { on, inverted })
+	mixed = of([("cpu", "1", "60"), ("cpu", "2", "30"), ("cpu", "3", "9"), ("cpu", "4", "1"), ("allocs", "3", "2")], "cpu")
+	host = of([("cpu", "1", "60"), ("allocs", "3", "2")], "allocs")
+	mixed.stacks == [[4, 7], [5, 3], [6], [0], [4]]
+		and mixed.total == 100
+		and said(mixed.trimmed, True, False) == "Collapsed up to 4 outer frames (roc_star_run … drivePending)."
+		and said(mixed.trimmed, False, False).is_empty()
+		and host.total == 2
+		and said(host.trimmed, True, False) == "There is no outer harness to trim in these stacks."
 }

@@ -35,7 +35,7 @@ BenchRuns := [].{
 
 	zoom_words : Try(BenchRuns.Middle, [Nothing]), Bool -> Str
 	zoom_words = |middle, zoomed| match middle {
-		Ok(m) if zoomed => "The wall-time chart shows ${BenchRuns.format_cell("ns", m.lo)} to ${BenchRuns.format_cell("ns", m.hi)}. ${Fmt.plural(m.outside, "run is", "runs are")} outside this range."
+		Ok(m) if zoomed => "The wall-time charts show ${BenchRuns.format_cell("ns", m.lo)} to ${BenchRuns.format_cell("ns", m.hi)}. ${Fmt.plural(m.outside, "run is", "runs are")} outside this range."
 		_ => ""
 	}
 
@@ -46,7 +46,6 @@ BenchRuns := [].{
 		sent = data.map(|d| Decode.rows(d, "runs"))
 		slowest = data.map(|d| Decode.rows(d, "slowest"))
 		rows = data.map(BenchRuns.drawn)
-		all_bins = data.map(|d| Decode.rows(d, "histogram"))
 		timing = metrics.map(|rs| rs.find_first(|r| Decode.text(r, "metric") == "ns") ?? [])
 		Html.div(
 			"suite-lenses",
@@ -137,23 +136,17 @@ BenchRuns := [].{
 											),
 											|| Engine.text(""),
 										),
+										Engine.when(
+											samples.map(|xs| xs.len() > 1),
+											|| BenchRuns.histogram(data.lift().lift(), timing.lift().lift(), shown_range),
+											|| Engine.text(""),
+										),
 									],
 								)
 							},
 						),
 					),
 					|| Html.p("No single runs were recorded for this case.", "muted"),
-				),
-				Engine.when(
-					rows.map(|xs| xs.len() > 1),
-					|| Html.div(
-						"",
-						[
-							Engine.element("h4", [Engine.test_id("bench-histogram-scope")], [Engine.text_s({ rows, all_bins, timing }.Engine.Signal.map(|r| BenchRuns.histogram_scope(r.rows, r.all_bins, r.timing)))]),
-							Chart.view("bench-run-histogram", "Wall-time distribution", { rows, all_bins, timing }.Engine.Signal.map(|r| BenchRuns.distribution(r.rows, r.all_bins, r.timing)), |_| []),
-						],
-					),
-					|| Engine.text(""),
 				),
 				in_sql,
 				ReportTable.named(
@@ -235,16 +228,71 @@ BenchRuns := [].{
 		"The slowest runs are included on purpose. To see how often a time occurs, use the distribution below, which counts all runs."
 	}
 
-	histogram_scope : List(Decode.Row), List(Decode.Row), Decode.Row -> Str
-	histogram_scope = |rows, bins, timing| {
-		binned = bins.fold(0.U64, |count, bin| count + Decode.uint(bin, "count"))
-		total = Decode.uint(timing, "n")
-		if binned > 0 {
-			"All ${Fmt.plural(binned, "run", "runs")} by wall time"
-		} else if total > rows.len() {
-			"${Fmt.grouped(rows.len())} of ${Fmt.grouped(total)} runs by wall time"
+	histogram : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Try(BenchRuns.Middle, [Nothing])) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	histogram = |data, timing, range| {
+		shown = { data, timing, range }.Engine.Signal.map(|v| BenchRuns.binned(v.data, v.timing, v.range))
+		Html.div(
+			"",
+			[
+				Engine.element("h4", [Engine.test_id("bench-histogram-scope")], [Engine.text_s(shown.map2(timing, BenchRuns.histogram_scope))]),
+				Html.p_s(data.map(BenchRuns.slow_words), [Engine.test_id("bench-slow-runs")]),
+				Chart.view("bench-run-histogram", "Wall-time distribution", shown.map2(timing, BenchRuns.distribution), |_| []),
+			],
+		)
+	}
+
+	## The bars of the shown range, and the runs on either side of them.
+	Binned : { bins : List(BenchRuns.Bin), log : Bool, below : U64, above : U64 }
+
+	binned : Decode.Slice, Decode.Row, Try(BenchRuns.Middle, [Nothing]) -> BenchRuns.Binned
+	binned = |data, timing, range| {
+		part = if (range.is_ok()) "middle" else "all"
+		stored = Decode.rows(data, "histogram").keep_if(|r| Decode.text(r, "part") == part)
+		side = |key| if (range.is_ok()) Decode.uint(Decode.first(data, "middle"), key) else 0
+		if stored.is_empty() {
+			{ bins: BenchRuns.sample_bins(BenchRuns.drawn(data), timing), log: False, below: 0, above: 0 }
 		} else {
-			"All ${Fmt.plural(rows.len(), "run", "runs")} by wall time"
+			{
+				bins: stored.map(|r| { lo: Decode.number(r, "lo") ?? 0, hi: Decode.number(r, "hi") ?? 0, count: Decode.uint(r, "count") }),
+				log: stored.any(|r| Decode.text(r, "log") == "1"),
+				below: side("below"),
+				above: side("above"),
+			}
+		}
+	}
+
+	counted : BenchRuns.Binned -> U64
+	counted = |b| b.bins.fold(0.U64, |n, bin| n + bin.count)
+
+	## The bars and the runs beside them add up to all runs.
+	histogram_scope : BenchRuns.Binned, Decode.Row -> Str
+	histogram_scope = |b, timing| {
+		inside = BenchRuns.counted(b)
+		total = (inside + b.below + b.above).max(Decode.uint(timing, "n"))
+		if inside == total {
+			return "All ${Fmt.plural(inside, "run", "runs")} by wall time"
+		}
+		beside = [(b.below, "below"), (b.above, "above")].keep_if(|(n, _)| n > 0).map(|(n, where_)| "${Fmt.grouped(n)} ${where_}")
+		rest = if beside.is_empty() {
+			""
+		} else {
+			" · ${Str.join_with(beside, " and ")} this range"
+		}
+		"${Fmt.grouped(inside)} of ${Fmt.plural(total, "run", "runs")} by wall time${rest}"
+	}
+
+	## How often a slow run occurs, counted over all runs.
+	slow_words : Decode.Slice -> Str
+	slow_words = |data| {
+		row = Decode.first(data, "middle")
+		slow = Decode.uint(row, "over_twice")
+		total = Decode.uint(row, "total")
+		match Decode.number(row, "over_twice") {
+			Err(_) => ""
+			Ok(_) if total < 2 => ""
+			Ok(_) if slow == 0 => "No run took more than twice the median."
+			Ok(_) => "${Fmt.grouped(slow)} of ${Fmt.grouped(total)} runs (${Fmt.share(slow.to_f64() / total.to_f64())}) took more than twice the median."
 		}
 	}
 
@@ -262,11 +310,11 @@ BenchRuns := [].{
 			and frame.about.contains("median 4 ns")
 			and BenchRuns.scope(sampled, slow, timing) == "Every 3rd run and the 2 slowest shown · 4 of 9"
 			and BenchRuns.scope(sampled, [], [("n", "3")]) == "All 3 runs shown"
-			and BenchRuns.histogram_scope(sampled, [[("count", "9")]], timing) == "All 9 runs by wall time"
+			and BenchRuns.histogram_scope({ bins: [{ lo: 5, hi: 900, count: 9 }], log: False, below: 0, above: 0 }, timing) == "All 9 runs by wall time"
 	}
 
 	## One measurement across the runs in order. The dashed line is the
-	## median, and the axis spans what was measured, so drift is visible.
+	## median.
 	strip_layout : Str, Str, List(Decode.Row), Decode.Row, Try(BenchRuns.Middle, [Nothing]), Str -> Chart.Layout
 	strip_layout = |key, label, rs, summary, range, picked| {
 		recorded = rs.fold(
@@ -319,7 +367,8 @@ BenchRuns := [].{
 			about: "${Fmt.plural(points.len(), "run", "runs")}, median ${BenchRuns.format_cell(key, middle)}, from ${BenchRuns.format_cell(key, Stats.min(ys))} to ${BenchRuns.format_cell(key, Stats.max(ys))}.",
 			height: 90,
 			x: { ..ChartFrame.axis("Run", "", points.map(|p| p.x)), whole: True },
-			y: ChartFrame.axis(name.title, unit, ys),
+			# The zoom is there to see small differences. Without it they look small.
+			y: ChartFrame.axis(name.title, unit, if (key == "ns" and range.is_ok()) ys else ys.append(0)),
 			marks: [RuleY(middle, "", "var(--muted)")].concat(parts.map(|part| Poly(part, ChartFrame.line("var(--c0)", 1.5)))).concat(named_point).concat(current.map(|p| RuleX(p.x, "", "var(--ink)"))).concat(
 				points.map(
 					|p| Sign(
@@ -373,14 +422,10 @@ BenchRuns := [].{
 		(0.U64).until(bins).map(|i| { lo: lo + i.to_f64() * width, hi: lo + (i + 1).to_f64() * width, count: counts.get(i) ?? 0 }).collect()
 	}
 
-	distribution : List(Decode.Row), List(Decode.Row), Decode.Row -> Chart.Layout
-	distribution = |samples, stored, timing| {
-		bins = if stored.is_empty() {
-			BenchRuns.sample_bins(samples, timing)
-		} else {
-			stored.map(|r| { lo: Decode.number(r, "lo") ?? 0, hi: Decode.number(r, "hi") ?? 0, count: Decode.uint(r, "count") })
-		}
-		total = bins.fold(0.U64, |n, bin| n + bin.count)
+	distribution : BenchRuns.Binned, Decode.Row -> Chart.Layout
+	distribution = |shown, timing| {
+		bins = shown.bins
+		total = BenchRuns.counted(shown)
 		if total < 2 {
 			return ChartFrame.none("One run cannot show how much the time varies.")
 		}
@@ -396,13 +441,22 @@ BenchRuns := [].{
 			([lo], [hi]) => [Poly([(lo, y), (hi, y)], ChartFrame.line(color, width))]
 			_ => []
 		}
+		# One slow run among thousands would be a bar less than a pixel high.
+		tall = filled.any(|bin| bin.count * 50 < peak)
+		base = if (tall) 0.5 else 0
 		room = peak.to_f64()
-		quartiles = lane("q1", "q3", 0 - room * 0.09, "var(--c1)", 6)
-		interval = lane("ci_low", "ci_high", 0 - room * 0.2, "var(--c2)", 3)
-		under = if quartiles.is_empty() and interval.is_empty() {
-			0
+		# The value at a share of the plot above the foot of the bars, or below it.
+		up = |share| if tall {
+			base * F64.pow(room / base, share)
 		} else {
-			0 - room * 0.28
+			room * share
+		}
+		quartiles = lane("q1", "q3", up(-0.09), "var(--c1)", 6)
+		interval = lane("ci_low", "ci_high", up(-0.2), "var(--c2)", 3)
+		under = if quartiles.is_empty() and interval.is_empty() {
+			base
+		} else {
+			up(-0.28)
 		}
 		{
 			..ChartFrame.blank,
@@ -413,16 +467,16 @@ BenchRuns := [].{
 				}
 			}.",
 			height: 190,
-			x: ChartFrame.axis("Wall time", "ns", bins.map(|b| b.lo).concat(bins.map(|b| b.hi)).concat(middle)),
-			y: { ..ChartFrame.counts("Runs", [room * 1.05, under]), pad: False },
-			marks: filled.map(|b| Span({ x0: b.lo, x1: b.hi, y0: 0, y1: b.count.to_f64() }, "var(--c0)", 0.7)).concat(quartiles).concat(interval).concat(middle.map(|m| RuleX(m, "Median", "var(--ink)"))),
+			x: { ..ChartFrame.axis("Wall time", "ns", bins.map(|b| b.lo).concat(bins.map(|b| b.hi)).concat(middle)), log: shown.log },
+			y: { ..ChartFrame.axis("Runs", "", [up(1.05), under]), whole: True, log: tall, pad: False },
+			marks: filled.map(|b| Span({ x0: b.lo, x1: b.hi, y0: base, y1: b.count.to_f64() }, "var(--c0)", 0.7)).concat(quartiles).concat(interval).concat(middle.map(|m| RuleX(m, "Median", "var(--ink)"))),
 			hits: filled.map(
 				|b| {
 					id: "",
 					label: "${Fmt.unit(b.lo, "ns")} to ${Fmt.unit(b.hi, "ns")} · ${Fmt.plural(b.count, "run", "runs")}",
-					x: (b.lo + b.hi) / 2,
-					y: b.count.to_f64() / 2,
-					reach: Within({ x0: b.lo, x1: b.hi, y0: 0, y1: room }),
+					x: if (shown.log) F64.pow(b.lo * b.hi, 0.5) else (b.lo + b.hi) / 2,
+					y: if (tall) F64.pow(base * b.count.to_f64(), 0.5) else b.count.to_f64() / 2,
+					reach: Within({ x0: b.lo, x1: b.hi, y0: base, y1: room }),
 				},
 			),
 			keys: [{ label: "Runs", symbol: Fill, color: "var(--c0)" }]
@@ -448,21 +502,36 @@ col : Str, Str -> ReportTable.Column
 col = ReportTable.column
 
 expect {
-	r = BenchRuns.distribution(
-		[[("ns", "2")], [("ns", "4")], [("ns", "4")]],
-		[],
-		[("min_val", "2"), ("max_val", "4"), ("median", "4"), ("q1", "2"), ("q3", "4"), ("ci_low", "2"), ("ci_high", "4")],
-	)
-	r.hits.len() == 2 and r.hits.any(|h| h.label.contains("2 runs")) and r.keys.map(|k| k.label) == ["Runs", "Middle 50% of runs", "95% interval of the median"] and r.y.whole
+	timing = [("n", "3"), ("min_val", "2"), ("max_val", "4"), ("median", "4"), ("q1", "2"), ("q3", "4"), ("ci_low", "2"), ("ci_high", "4")]
+	r = BenchRuns.distribution(BenchRuns.binned([("runs", [[("ns", "2")], [("ns", "4")], [("ns", "4")]])], timing, Err(Nothing)), timing)
+	r.hits.len() == 2 and r.hits.any(|h| h.label.contains("2 runs")) and r.keys.map(|k| k.label) == ["Runs", "Middle 50% of runs", "95% interval of the median"] and r.y.whole and !r.y.log
 }
 
+## The histogram follows the zoom. Its bars and the runs beside them add up to
+## all runs, and one slow run among thousands has a bar that can be seen.
 expect {
-	d = BenchRuns.distribution(
-		[[("ns", "3")], [("ns", "4")]],
-		[[("bin", "0"), ("lo", "2"), ("hi", "5"), ("count", "4000")]],
-		[("median", "3")],
-	)
-	d.hits.len() == 1 and d.hits.any(|h| h.label.contains("4,000 runs"))
+	bin = |part, log, lo, hi, count| [("part", part), ("log", log), ("lo", lo), ("hi", hi), ("count", count)]
+	data = [
+		("histogram", [bin("all", "1", "10", "20", "3990"), bin("all", "1", "20", "640", "9"), bin("all", "1", "640", "1280", "1"), bin("middle", "0", "12", "14", "3000"), bin("middle", "0", "14", "16", "800")]),
+		("middle", [[("lo", "12"), ("hi", "15"), ("below", "90"), ("above", "110"), ("over_twice", "10"), ("total", "4000")]]),
+	]
+	timing = [("n", "4000"), ("median", "12")]
+	whole = BenchRuns.binned(data, timing, Err(Nothing))
+	close = BenchRuns.binned(data, timing, BenchRuns.middle_of(data))
+	(all, zoomed) = (BenchRuns.distribution(whole, timing), BenchRuns.distribution(close, timing))
+	laid = ChartFrame.draw(all, "", 600)
+	smallest = |frame| frame.marks.fold([], |hs, m| match m {
+		Span(b, _, _) => hs.append(if (frame.y.log) (b.y1 / b.y0) else b.y1)
+		_ => hs
+	})
+	all.hits.map(|h| h.label) == ["10 ns to 20 ns · 3,990 runs", "20 ns to 640 ns · 9 runs", "640 ns to 1.3 µs · 1 run"]
+		and all.x.log and all.y.log and smallest(all).all(|h| h >= 2)
+		and laid.svg.contains("Runs (log scale)")
+		and zoomed.hits.map(|h| h.label) == ["12 ns to 14 ns · 3,000 runs", "14 ns to 16 ns · 800 runs"]
+		and !zoomed.x.log and !zoomed.y.log
+		and BenchRuns.histogram_scope(whole, timing) == "All 4,000 runs by wall time"
+		and BenchRuns.histogram_scope(close, timing) == "3,800 of 4,000 runs by wall time · 90 below and 110 above this range"
+		and BenchRuns.slow_words(data) == "10 of 4,000 runs (${Fmt.share(0.0025)}) took more than twice the median."
 }
 
 ## The zoom comes from all runs, says how many it leaves out, and draws no line
@@ -489,9 +558,9 @@ expect {
 	)
 	whole = drawn(Err(Nothing))
 	zoomed = drawn(middle)
-	lines(whole) == [5] and notes(whole) == ["Run 2: 900 ns"] and whole.keys.map(|k| k.label) == ["Median of all runs: 6 ns"]
+	lines(whole) == [5] and whole.y.include.contains(0) and !zoomed.y.include.contains(0) and notes(whole) == ["Run 2: 900 ns"] and whole.keys.map(|k| k.label) == ["Median of all runs: 6 ns"]
 		and lines(zoomed) == [2, 2] and notes(zoomed).is_empty() and zoomed.hits.len() == 4
-		and BenchRuns.zoom_words(middle, True) == "The wall-time chart shows 5 ns to 7 ns. 921 runs are outside this range."
+		and BenchRuns.zoom_words(middle, True) == "The wall-time charts show 5 ns to 7 ns. 921 runs are outside this range."
 		and BenchRuns.zoom_words(middle, False).is_empty()
 		and BenchRuns.middle_of([("middle", [[("lo", "5"), ("hi", "7"), ("below", "0"), ("above", "0")]])]).is_err() and BenchRuns.middle_of([]).is_err()
 		and BenchRuns.sample_words(rows, timing).contains("counts all runs") and BenchRuns.sample_words(rows, [("n", "5")]).is_empty()

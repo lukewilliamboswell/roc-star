@@ -5,6 +5,9 @@
     (run-effect 1)
     (stub-http "probes" :url "/api/probes?target=21" :status 200 :body "{\"live\":[],\"probes\":[]}")
     (run-effect 3)
+    ; What the cost went to comes before what was run.
+    (expect-text (test-id "profile-samples") "40 samples · callers above callees")
+    (click (text "Inputs"))
     (expect-visible (text "538 ns ÷ 20 stored bytes = 26.9 ns"))
     (expect-text (test-id "witness-size") "Stored as 20 bytes. The text below is the value that the target made from them.")
     (expect-absent (text "Per byte") :never-drawn)
@@ -12,6 +15,7 @@
     (expect-text (test-id "profile-coverage") "The build had fuzzing instrumentation, and this series leaves out the samples inside it. 62.2% of all CPU samples reached the Roc entry point. Function shares are lower bounds. The rate for this series alone was not recorded.")
     (expect-text (test-id "flame-readout") "Whole width: 40 samples.")
     (select-option (label "Profile series") "cpu")
+    (expect-text (test-id "profile-samples") "300 samples · callers above callees")
     (expect-text (test-id "profile-coverage") "62.2% of CPU samples reached the Roc entry point. Function shares are lower bounds.")
     (select-option (label "Profile series") "alloc_bytes")
     (expect-text (test-id "profile-coverage") "50% of allocation calls reached the Roc entry point. Function shares are lower bounds. The rate by bytes was not recorded.")

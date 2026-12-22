@@ -212,6 +212,17 @@ const profile_probe = [_]Query{
 };
 const probe_rows = Query{ .key = "probes", .statement = "SELECT * FROM probes WHERE target_id=?1 ORDER BY probe_id DESC", .requires_table = "probes" };
 
+/// Each wall time of a case once, with how many runs took it and how many took
+/// no longer, and the middle 95% of the runs.
+const run_times =
+    \\WITH times AS (
+    \\ SELECT ns,n,sum(n) OVER (ORDER BY ns) AS upto,sum(n) OVER () AS total FROM (
+    \\  SELECT s.ns,count(*) AS n FROM bench_run_samples s
+    \\  JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND s.case_id=?2 GROUP BY s.ns)
+    \\), middle AS (SELECT min(ns) AS lo,max(ns) AS hi FROM times WHERE upto>total/40 AND upto-n<total-total/40)
+    \\
+;
+
 const runs = [_]Query{
     .{
         .key = "runs",
@@ -240,30 +251,39 @@ const runs = [_]Query{
         ,
     },
     .{
+        // All runs, and the middle 95% of them for the closer look. A bin never
+        // splits what the clock cannot tell apart: it is as wide as some whole
+        // number of the smallest steps between two times, or at least two such
+        // steps where the bins widen with the time.
         .key = "histogram",
-        .statement =
-        \\WITH limits(lo,hi) AS (
-        \\ SELECT min(s.ns),max(s.ns) FROM bench_run_samples s
-        \\ JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND s.case_id=?2
-        \\), buckets(bin,n) AS (
-        \\ SELECT coalesce(min(11,CAST(12.0*(s.ns-lo)/nullif(hi-lo,0) AS INTEGER)),0),count(*)
-        \\ FROM bench_run_samples s CROSS JOIN limits WHERE s.case_id=?2 AND lo IS NOT NULL GROUP BY 1
-        \\)
-        \\SELECT bin,lo+bin*(hi-lo)/12.0 AS lo,lo+(bin+1)*(hi-lo)/12.0 AS hi,n AS count
-        \\FROM buckets CROSS JOIN limits ORDER BY bin
+        .statement = run_times ++
+            \\, step(tick) AS (SELECT coalesce(min(gap),1) FROM (SELECT ns-lag(ns) OVER (ORDER BY ns) AS gap FROM times)
+            \\), parts(part,lo,hi) AS (
+            \\ SELECT 'all',1.0*min(ns),1.0*max(ns) FROM times HAVING count(*)>0
+            \\ UNION ALL SELECT 'middle',1.0*lo,1.0*hi FROM middle WHERE lo IS NOT NULL
+            \\), shapes AS (
+            \\ SELECT part,lo,hi,tick,part='all' AND lo>0 AND hi>=4*lo AS log,tick*max(1,ceil((hi-lo+tick)/(12.0*tick))) AS width,
+            \\ CASE WHEN lo>0 AND hi>lo THEN max(1,min(24,CAST(ln(hi/lo)/ln(1+2.0*tick/lo) AS INTEGER))) END AS bins
+            \\ FROM parts CROSS JOIN step
+            \\), placed AS (
+            \\ SELECT p.*,t.n,CASE WHEN log THEN min(bins-1,CAST(bins*ln(t.ns/lo)/ln(hi/lo) AS INTEGER)) ELSE CAST((t.ns-lo)/width AS INTEGER) END AS bin
+            \\ FROM shapes p JOIN times t ON t.ns BETWEEN p.lo AND p.hi
+            \\)
+            \\SELECT part,log,CASE WHEN log THEN lo*exp(ln(hi/lo)*bin/bins) ELSE lo+bin*width END AS lo,
+            \\ CASE WHEN log THEN lo*exp(ln(hi/lo)*(bin+1)/bins) ELSE min(lo+(bin+1)*width,hi+tick) END AS hi,sum(n) AS count
+            \\FROM placed GROUP BY part,bin ORDER BY part,bin
         ,
     },
-    // The middle 95% of all runs, and how many take less and more time. A
-    // sample with the slowest runs added cannot tell.
+    // The middle 95% of all runs, how many take less and more time, and how
+    // many take more than twice the median. A sample with the slowest runs
+    // added cannot tell.
     .{
         .key = "middle",
-        .statement =
-        \\WITH placed AS (
-        \\ SELECT s.ns,row_number() OVER (ORDER BY s.ns) AS place,count(*) OVER () AS total FROM bench_run_samples s
-        \\ JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND s.case_id=?2
-        \\), middle AS (SELECT min(ns) AS lo,max(ns) AS hi FROM placed WHERE place>total/40 AND place<=total-total/40)
-        \\SELECT lo,hi,(SELECT count(*) FROM placed WHERE ns<lo) AS below,(SELECT count(*) FROM placed WHERE ns>hi) AS above
-        \\FROM middle WHERE lo IS NOT NULL
+        .statement = run_times ++
+            \\SELECT lo,hi,(SELECT coalesce(sum(n),0) FROM times WHERE ns<lo) AS below,(SELECT coalesce(sum(n),0) FROM times WHERE ns>hi) AS above,
+            \\ (SELECT coalesce(sum(n),0) FROM times WHERE ns>2*(SELECT min(ns) FROM times WHERE 2*upto>=total)) AS over_twice,
+            \\ (SELECT max(total) FROM times) AS total
+            \\FROM middle WHERE lo IS NOT NULL
         ,
     },
 };
@@ -975,8 +995,26 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     for ([_][]const u8{ "lo", "hi", "below", "above" }, [_]i64{ 10, 21, 0, 1 }) |key, expected| try std.testing.expectEqual(expected, middle.get(key).?.integer);
     try writer.exec("UPDATE bench_run_samples SET ns=20 WHERE case_id=1 AND run_idx=2002");
     var count: i64 = 0;
-    for (run_read.value.object.get("histogram").?.array.items) |bin| count += bin.object.get("count").?.integer;
+    for (rowsOf(run_read.value, "histogram")) |bin| if (std.mem.eql(u8, bin.object.get("part").?.string, "all")) {
+        count += bin.object.get("count").?.integer;
+    };
     try std.testing.expectEqual(@as(i64, 4000), count);
+    // One run far out leaves the usual runs apart in both ranges, and in each
+    // the bins and the runs outside them add up to all runs.
+    try std.testing.expectEqual(@as(i64, 1), middle.get("over_twice").?.integer);
+    try std.testing.expectEqual(@as(i64, 4000), middle.get("total").?.integer);
+    var sums = [_]i64{ 0, 0 };
+    var bins = [_]usize{ 0, 0 };
+    for (rowsOf(outlier.value, "histogram")) |bin| {
+        const all = std.mem.eql(u8, bin.object.get("part").?.string, "all");
+        try std.testing.expectEqual(@as(i64, @intFromBool(all)), bin.object.get("log").?.integer);
+        const at = @intFromBool(all);
+        sums[at] += bin.object.get("count").?.integer;
+        bins[at] += 1;
+    }
+    try std.testing.expectEqual([_]i64{ 3999, 4000 }, sums);
+    try std.testing.expectEqual(@as(usize, 12), bins[0]);
+    try std.testing.expect(bins[1] >= 3);
     try std.testing.expectEqual(@as(u16, 200), State.handle(&state, reply, "source/1", get).status);
     try std.testing.expectEqualSlices(u8, &.{ 'r', 0, 255 }, State.handle(&state, reply, raw_path, get).body);
     try std.testing.expectEqual(@as(u16, 404), State.handle(&state, reply, "bench/1", get).status);
