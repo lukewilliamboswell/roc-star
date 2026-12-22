@@ -364,6 +364,10 @@ reached. Only an accepted recording reaches a goal. A database that cannot be
 read is named on standard error and again under `Not read`; the others are
 still checked, and the run exits with `2`.
 
+Standard output holds one xref:campaigns.adoc#read-the-verdict[verdict line] for
+each recording, `monday: passed` and `tuesday: failed` with its reason. The table
+above goes to standard error.
+
 The target never reads the database. `validate` saves each recording as a
 `.recording` file and prints the command that repeats a verdict from that file
 after the database has gone:

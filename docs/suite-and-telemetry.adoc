@@ -402,7 +402,8 @@ when the command itself fails. Every report uses the same sections:
 
 * `# roc-star COMMAND: TARGET`, followed by `verdict:` (outcome and exit code);
 * `## Findings`, ordered by priority (`repair_class`, failure mode, saved
-  witness or diagnostic detail, and exact reproduction command);
+  witness or diagnostic detail, and a `verify_fix` command that fails until the
+  finding is fixed);
 * `## Limits`, one line for each factor limiting what the result proves; and
 * `## Next commands` (plus `## Passed` for suites).
 
@@ -422,12 +423,12 @@ schema: roc-star-db/2 | db: results.sqlite | instrumented: yes | metric: instruc
 - where: status `finding` | trust `full`
 - summary: crash on non-empty stack
 - finding `crash`: pop did not undo push (bytes=3, witness=...)
-- verify_fix: `./stack-target --target=stack-push-pop check --agent`
+- verify_fix: `/work/stack-target replay /work/results.sqlite --finding=1 --agent`
 
 ### 2. [spec_or_invariant_defect] stack-mutants (model_mutants): survived_mutants
 - where: status `finding` | trust `full`
 - summary: 1/5 mutants survived
-- verify_fix: `./stack-target suite --target=stack-mutants --agent`
+- verify_fix: `/work/stack-target suite --target=stack-mutants --only=model --agent`
 
 ## Limits
 - none
