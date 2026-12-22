@@ -656,8 +656,9 @@ refuses a table that breaks one of these rules:
   one of the first three needs a twin with an opposite verdict: another case of
   the same id, or the row that `twin` names. Otherwise a program that always
   fails, or never does, would keep the promise.
-* `budget_ms` is at most 10 seconds, and all rows and builds together stay
-  within the table's `budget_ms`. The budget limits what the table may grow to;
+* `budget_ms` is at most 10 seconds. A row that no option can make shorter says
+  why in `slow_because`, and may take up to 15 seconds. All rows and builds
+  together stay within the table's `budget_ms`. The budget limits what the table may grow to;
   a slow machine does not fail a row.
 
 A row must give the same answer on a machine four times slower. End a campaign
