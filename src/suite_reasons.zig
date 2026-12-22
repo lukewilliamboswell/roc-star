@@ -140,6 +140,7 @@ pub fn target(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     }
     const said = if (is(summary, status)) "" else plain(a, summary);
     if (errored) {
+        if (said.len == 0 and is(kind, "solve")) if (try solve(a, d, id)) |why| return why;
         if (said.len == 0) return "Did not run to the end, and its worker did not say why";
         if (is(kind, "profile") and std.mem.startsWith(u8, summary, "[roc crashed] ")) return try print(a, "Not profiled: an input crashed with \"{s}\"", .{said});
         return try print(a, "Did not run to the end: {s}", .{said});
@@ -154,7 +155,7 @@ fn solve(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
         \\ (SELECT group_concat(v.name || ' = ' || CASE WHEN v.sort='flag' THEN iif(v.value_u64='0','false','true') ELSE v.value_u64 || iif(v.signed_i64<0,' (' || v.signed_i64 || ' if signed)','') END,', ' ORDER BY v.var_order)
         \\  FROM solve_variables v WHERE v.claim_id=c.claim_id AND v.solution_index=0 AND v.value_u64 IS NOT NULL)
         \\FROM solve_claims c WHERE target_id=?1
-        \\ORDER BY CASE verdict WHEN 'Refuted' THEN 0 WHEN 'Vacuous' THEN 1 WHEN 'GaveUp' THEN 3 WHEN 'Incomplete' THEN 3 ELSE 2 END,claim_id
+        \\ORDER BY CASE verdict WHEN 'Disagreement' THEN -1 WHEN 'InvalidProof' THEN -1 WHEN 'Refuted' THEN 0 WHEN 'Crashes' THEN 0 WHEN 'Vacuous' THEN 1 WHEN 'GaveUp' THEN 3 WHEN 'Incomplete' THEN 3 ELSE 2 END,claim_id
     );
     defer row.finalize();
     try row.bindInt(1, id);
@@ -164,26 +165,53 @@ fn solve(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
         const failed = try copy(a, row, 2);
         const said = try copy(a, row, 3);
         const values = try copy(a, row, 5);
-        if (try claim(a, verdict, name, values, failed, try copy(a, row, 4))) |why| return why;
+        if (try claim(a, verdict, name, values, failed, try copy(a, row, 4))) |why| {
+            if (!is(verdict, "Refuted") and !is(verdict, "Crashes")) return why;
+            return try withCompiled(a, d, id, why);
+        }
         if (said.len > 0) return said;
     }
     return null;
+}
+
+/// A failed proof, with what the compiled function did on the same input.
+fn withCompiled(a: Allocator, d: db.Database, id: i64, why: []const u8) ![]const u8 {
+    const note = try d.prepare("SELECT code,message FROM worker_notes WHERE target_id=?1 AND code IN ('solve_compiled_fails','solve_copy_differs','solve_compiled_untried') ORDER BY note_id DESC LIMIT 1");
+    defer note.finalize();
+    try note.bindInt(1, id);
+    if (try note.step() != .row) return why;
+    return try compiled(a, why, try copy(a, note, 0), try copy(a, note, 1));
+}
+
+/// `why` a proof failed, followed or replaced by what the compiled function did.
+pub fn compiled(a: Allocator, why: []const u8, code: []const u8, message: []const u8) ![]const u8 {
+    if (is(code, "solve_copy_differs")) return message;
+    return try print(a, "{s}. {s}", .{ why, message });
+}
+
+pub fn aboutCompiled(code: []const u8) bool {
+    return is(code, "solve_copy_differs") or is(code, "solve_compiled_fails") or is(code, "solve_compiled_untried");
 }
 
 /// Why a claim with this verdict did not pass, or null when its verdict does
 /// not say. `values` refute it, and are empty when they are shown elsewhere.
 pub fn claim(a: Allocator, verdict: []const u8, name: []const u8, values: []const u8, failed: []const u8, conflicts: []const u8) !?[]const u8 {
     if (is(verdict, "Refuted")) return if (values.len > 0) try print(a, "Claim `{s}` is false for {s}", .{ name, values }) else try print(a, "Claim `{s}` is false", .{name});
+    if (is(verdict, "Crashes")) return if (values.len > 0) try print(a, "Claim `{s}` crashes for {s}", .{ name, values }) else try print(a, "Claim `{s}` crashes", .{name});
     if (is(verdict, "Vacuous")) return try print(a, "Claim `{s}` says nothing, because its assumptions cannot all be true", .{name});
+    if (is(verdict, "Disagreement")) return try print(a, "The answer for claim `{s}` did not hold when the claim was evaluated on real values. This is a fault in roc-star, not in your program", .{name});
+    if (is(verdict, "InvalidProof")) return try print(a, "The proof of claim `{s}` failed an independent check. This is a fault in roc-star, not in your program", .{name});
     if (failed.len > 0) return try print(a, "Claim `{s}` was not checked: {s}", .{ name, plain(a, failed) });
-    if (is(verdict, "GaveUp") or is(verdict, "Incomplete")) return try print(a, "Claim `{s}` was not decided within its budget of {s} conflicts", .{ name, conflicts });
+    if (is(verdict, "Incomplete")) return try print(a, "Claim `{s}` was not broken, but its assumptions could not all be checked", .{name});
+    if (is(verdict, "GaveUp")) return try print(a, "Claim `{s}` was not decided within its budget of {s} conflicts", .{ name, conflicts });
     return null;
 }
 
 fn model(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const run = try d.prepare(
         \\SELECT verdict,
-        \\ (SELECT max(step_idx) FROM model_trace_steps s WHERE s.target_id=m.target_id AND trace_purpose='counterexample')
+        \\ (SELECT max(step_idx) FROM model_trace_steps s WHERE s.target_id=m.target_id AND trace_purpose='counterexample'),
+        \\ coalesce(total_steps,-1),coalesce(max_depth_reached,-1)
         \\FROM model_runs m WHERE target_id=?1
     );
     defer run.finalize();
@@ -195,7 +223,7 @@ fn model(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     if (is(verdict, "Crashed")) return null;
     const rules = try d.prepare(
         \\SELECT name,verdict,rule_kind FROM model_rules WHERE target_id=?1 AND (blamed<>0 OR verdict NOT IN ('held','reached','bounded','conditional','unchecked'))
-        \\ORDER BY CASE verdict WHEN 'unreached' THEN 1 WHEN 'unreached_bounded' THEN 2 ELSE 0 END,rule_id
+        \\ORDER BY CASE verdict WHEN 'unreached' THEN 1 WHEN 'unreached_bounded' THEN 2 WHEN 'vacuous' THEN 3 ELSE 0 END,rule_id
     );
     defer rules.finalize();
     try rules.bindInt(1, id);
@@ -203,6 +231,14 @@ fn model(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
         return try rule(a, try copy(a, rules, 1), try copy(a, rules, 0), steps);
     }
     if (is(verdict, "Deadlock")) return try deadlock(a, steps);
+    return idle(verdict, run.column(2).integer, run.column(3).integer);
+}
+
+/// What never happened in a model, or null when this does not say. A count is
+/// negative when the run has none: a bounded solver run counts no steps.
+pub fn idle(verdict: []const u8, steps: i64, depth: i64) ?[]const u8 {
+    if (is(verdict, "VacuousAction")) return "An action can never happen: no state that the rules allow satisfies its guard";
+    if (steps == 0 or (steps < 0 and depth == 0 and (is(verdict, "Vacuous") or is(verdict, "Holds")))) return "No step was taken, so no rule was tested";
     return null;
 }
 
@@ -210,6 +246,7 @@ fn model(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 pub fn rule(a: Allocator, said: []const u8, name: []const u8, steps: ?i64) ![]const u8 {
     if (is(said, "unreached")) return try print(a, "Goal `{s}` is out of reach: no state the machine can get to satisfies it", .{name});
     if (is(said, "unreached_bounded")) return try print(a, "Goal `{s}` was not reached, and the search did not cover every state", .{name});
+    if (is(said, "vacuous")) return try print(a, "Rule `{s}` was not tested, because its trigger never held", .{name});
     if (is(said, "stranded")) return try print(a, "A run can get to a state from which `{s}` is out of reach", .{name});
     if (is(said, "unfulfilled")) return try print(a, "A run can go on for ever without `{s}`", .{name});
     return try print(a, "Rule `{s}` is broken{s}", .{ name, try afterSteps(a, steps) });
@@ -248,7 +285,8 @@ fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 fn fuzz(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     // Before 0.12 a finding held only its kind, and the summary line the words.
     if (try lookup(a, d, "SELECT iif(message=finding_kind,'',message) FROM fuzz_findings WHERE target_id=?1 ORDER BY finding_id LIMIT 1", id)) |message| return if (message.len > 0) message else null;
-    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome<>'passed' ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "Example `{s}` was rejected", .{name});
+    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome NOT IN ('passed','undecided') ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "Example `{s}` was rejected", .{name});
+    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome='undecided' ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "The search for hidden steps in example `{s}` reached a limit, so it was not decided", .{name});
     if (try lookup(a, d, "SELECT DISTINCT e.name FROM fuzz_regions r JOIN fuzz_examples e USING(example_id) WHERE r.target_id=?1 AND r.baseline_status='exceeded' LIMIT 1", id)) |name| return try print(a, "Example `{s}` allocates more than its accepted baseline", .{name});
     if (try lookup(a, d, "SELECT name FROM fuzz_goals WHERE target_id=?1 AND required=1 AND reached=0 ORDER BY goal_id LIMIT 1", id)) |name| return try print(a, "Goal `{s}` was never reached", .{name});
     return null;

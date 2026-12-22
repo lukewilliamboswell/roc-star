@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const recorded = @import("recorded_commands");
 const db = recorded.db;
 const commands = recorded.commands;
+const suite_advice = @import("suite_advice");
 
 const windows = builtin.os.tag == .windows;
 const Allocator = std.mem.Allocator;
@@ -119,9 +120,40 @@ pub fn main(init: std.process.Init) !void {
         failures += 1;
     }
     try snippet(program, path, args[3], args[4]);
+    try advised(program);
     if (failures != 0) std.process.exit(1);
     std.debug.print("{d} offered commands ran unchanged; {d} findings failed before the fix and passed after it\n", .{ ran, replays });
     cwd.deleteTree(io, root) catch {};
+}
+
+/// The commands that an error offers run, whether the text names them or a
+/// failed command prints them.
+fn advised(program: []const u8) !void {
+    for (shells) |shell| {
+        for (suite_advice.all) |one| if (one.arguments.len > 0) {
+            const text = commands.text(arena, shell.kind, try std.mem.concat(arena, []const u8, &.{ &.{program}, one.arguments }));
+            const ended = try run(try std.mem.concat(arena, []const u8, &.{ shell.argv, &.{text} }));
+            check(ended.code == 0 and ended.stdout.len > 0, one.text, text, ended);
+        };
+    }
+    for ([_]bool{ false, true }) |for_agent| {
+        const failed = try run(&.{ program, "suite", "--target=no such target", "--db=none.sqlite", if (for_agent) "--agent" else "--time=1" });
+        check(failed.code == 2, "a suite without a target", "", failed);
+        var found: usize = 0;
+        var lines = std.mem.splitScalar(u8, if (for_agent) failed.stdout else failed.stderr, '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.indexOf(u8, line, ": ") orelse continue;
+            if (!std.mem.startsWith(u8, line, if (for_agent) "- " else "  ") or !contains(line, "the program")) continue;
+            found += 1;
+            const text = std.mem.trim(u8, line[at + 2 ..], " \r`");
+            const shell = for (shells) |one| {
+                if (std.mem.startsWith(u8, text, "&") == (one.kind == .powershell)) break one;
+            } else shells[0];
+            const ended = try run(try std.mem.concat(arena, []const u8, &.{ shell.argv, &.{text} }));
+            check(ended.code == 0, "a command that an error prints", text, ended);
+        }
+        check(found == if (for_agent) @as(usize, 2) else 1, "an error prints its commands", "", failed);
+    }
 }
 
 /// The agent report's Roc test compiles once its one placeholder is filled

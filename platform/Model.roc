@@ -332,6 +332,9 @@ Model := [].{
 	## What a search concluded.
 	##
 	## - `Holds`: no rule failed, as far as the extent says.
+	## - `Vacuous`: no rule failed and every goal was met, but the search,
+	##   which left no state unvisited, had nothing to test. `reason` says
+	##   what never happened; see [`Idle`](#Model.Idle).
 	## - `Violated`: an `always` rule failed. `trace` is a shortest list of
 	##   events from `init` to a state, or through a step, that breaks any
 	##   `always` rule. The search stopped there.
@@ -353,6 +356,7 @@ Model := [].{
 	##   preservation, or key-commutativity at `trace`. The search stopped there.
 	Verdict(event) : [
 		Holds(Extent),
+		Vacuous({ reason : Idle }),
 		Violated({ rule : Str, trace : List(event) }),
 		Deadlock({ rule : Str, trace : List(event) }),
 		Stranded({ rule : Str, trace : List(event) }),
@@ -361,6 +365,13 @@ Model := [].{
 		KeyCollision({ trace : List(event) }),
 		PorUnsound(IndependenceViolation(event)),
 	]
+
+	## What never happened in a search that visited every reachable state.
+	##
+	## - `NoStep`: no event is enabled in `init`, so no step was ever taken.
+	## - `NeverTriggered`: no state meets the trigger of these `leads_to`
+	##   rules, so nothing had to follow.
+	Idle : [NoStep, NeverTriggered(List(Str))]
 
 	## A verdict with the size of the search behind it: the number of distinct
 	## states visited, and how many events the farthest of them is from `init`
@@ -454,6 +465,11 @@ Model := [].{
 	## - `bounded_reason`: `None` when `Exhausted` or stopped by a safety
 	##   finding, `Depth` when stopped by `depth`, or `States` when stopped by
 	##   `max_states`.
+	## - `resting`: a shortest trace to a state from which no event leads to
+	##   another state, if the search stepped from one. Only an `at_rest` rule
+	##   says whether the machine may stop there.
+	## - `untriggered`: every `leads_to` rule whose trigger held in no state
+	##   visited. When the extent is `Exhausted` none ever will.
 	Report(event) : {
 		verdict : Verdict(event),
 		states : U64,
@@ -463,6 +479,8 @@ Model := [].{
 		reached : List({ rule : Str, trace : List(event) }),
 		unreached : List(Str),
 		bounded_reason : [None, Depth, States],
+		resting : [NoneSeen, After(List(event))],
+		untriggered : List(Str),
 	}
 
 	## The search behind [`check`](#Model.check), with the whole of what it found and a
@@ -678,6 +696,20 @@ Model := [].{
 	## ```
 	explain : Report(event) -> Str
 	explain = |report| {
+		said = explain_verdict(report)
+		unseen = match report.verdict {
+			Holds(_) | Unreached(_) if !report.untriggered.is_empty() => " The trigger of ${quoted(report.untriggered)} never held, so nothing had to follow."
+			_ => ""
+		}
+		idle = match report.verdict {
+			Holds(_) if report.steps == 0 => " No step was taken, so nothing was tested."
+			_ => ""
+		}
+		"${said}${idle}${unseen}"
+	}
+
+	explain_verdict : Report(event) -> Str
+	explain_verdict = |report| {
 		states = report.states.to_str()
 		depth = report.depth.to_str()
 		steps = report.steps.to_str()
@@ -691,6 +723,8 @@ Model := [].{
 			KeyCollision({ trace }) => "Invalid reduction. Different states share a key after ${trace.len().to_str()} events. Use full-state keys."
 			Holds(Conditional) => "No failure in the reduced search of ${states} states. Validate the reduction against an exact search."
 			Unreached({ extent: Conditional, .. }) => "Goals missed in the reduced search: ${quoted(report.unreached)}. Check reachability with an exact search."
+			Vacuous({ reason: NoStep }) => "Vacuous: no event is enabled in `init`, so no step was taken and nothing was tested. Check `init` and `enabled`."
+			Vacuous({ reason: NeverTriggered(rules) }) => "Vacuous: no reachable state meets the trigger of ${quoted(rules)}, so nothing had to follow. Correct the trigger, or make the machine reach it. ${exhausted}"
 			Holds(Exhausted) => "Holds for every reachable state. ${exhausted} Goals reached: ${total} of ${total}."
 			Holds(Bounded) => match report.bounded_reason {
 				States => "Holds up to ${states} states visited (depth ${depth} incomplete), and nothing is known beyond that. ${bounded_states} Goals reached: ${total} of ${total}."
@@ -750,7 +784,7 @@ Model := [].{
 	## unless the verdict is `Completed`. The same bytes always give the same
 	## path, and a shorter byte list gives a prefix of it, so the fuzzer's
 	## minimiser shortens the trace. Only the first 256 enabled events in a
-	## state can be chosen.
+	## state can be chosen: use [`apply`](#Model.apply) for a wider choice.
 	##
 	## ```roc
 	## # At 0 only `Up` is enabled; at 1 and 2, byte 0 picks `Up` and byte 1 `Down`.
@@ -758,24 +792,7 @@ Model := [].{
 	## ```
 	walk : Machine(state, event), List(U8) -> Run(state, event)
 		where [state.is_eq : state, state -> Bool]
-	walk = |machine, bytes| strict(
-		drive(
-			machine,
-			bytes,
-			|state, byte, _| {
-				options = (machine.enabled)(state)
-				count = options.len()
-				if count == 0 {
-					Stop
-				} else {
-					match options.get(byte.to_u64() % count) {
-						Ok(event) => Take({ event, listed: Bool.True })
-						Err(_) => Stop
-					}
-				}
-			},
-		),
-	)
+	walk = |machine, bytes| strict(walk_path(machine, bytes))
 
 	## Follow a path given as events, checking that each one is enabled when
 	## its turn comes. Paste the trace from a failed [`check`](#Model.check) or a
@@ -792,7 +809,7 @@ Model := [].{
 			machine,
 			trace,
 			|state, event, at| {
-				if ((machine.enabled)(state).contains(event)) Take({ event, listed: Bool.True }) else Refuse(at)
+				if ((machine.enabled)(state).contains(event)) Take({ event, listed: Bool.True, among: 0 }) else Refuse(at)
 			},
 		),
 	)
@@ -837,7 +854,7 @@ Model := [].{
 	apply : Machine(state, event), List(event) -> Applied(state, event)
 		where [state.is_eq : state, state -> Bool, event.is_eq : event, event -> Bool]
 	apply = |machine, path| {
-		ran = drive(machine, path, |state, event, _| Take({ event, listed: (machine.enabled)(state).contains(event) }))
+		ran = drive(machine, path, |state, event, _| Take({ event, listed: (machine.enabled)(state).contains(event), among: 0 }))
 		rules = sorted(machine.rules)
 		{
 			trace: ran.trace,
@@ -979,6 +996,90 @@ Model := [].{
 		}
 	}
 
+	## Steps of a machine that a recorder cannot see, such as a message lost on
+	## the network. [`hidden_steps`](#Model.hidden_steps) makes the `hidden` of
+	## a [`TraceTarget`](#Model.TraceTarget) from one.
+	##
+	## - `events` lists the hidden events that can happen in a state. It is
+	##   their only guard: `allows` is not asked about them. List as few as
+	##   you can, each only where it can happen. An event that is always
+	##   possible, or that can lead to any state, explains any recording.
+	## - `max_states` is the most states the run may be in at one time.
+	## - `max_steps` is the most hidden steps between two recorded events.
+	##
+	## Reaching either limit leaves the recording undecided. It is then
+	## neither accepted nor rejected.
+	HiddenSteps(state, event) := {
+		events : state -> List(event),
+		max_states : U64 ?? 1000,
+		max_steps : U64 ?? 10,
+	}
+
+	## Whether a [`TraceTarget`](#Model.TraceTarget) looks for steps that the
+	## recorder could not see. Make one with
+	## [`hidden_steps`](#Model.hidden_steps).
+	Hidden(state, event) := [
+		AllRecorded,
+		Hidden({ events : state -> List(event), max_states : U64, max_steps : U64, improve : List(PossibleState(state)), List(PossibleState(state)), U64 -> { known : List(PossibleState(state)), changed : List(PossibleState(state)), full : Bool } }),
+	]
+
+	## A state the run may be in, with the fewest hidden steps that lead to it
+	## and the goals that every such shortest way reached.
+	PossibleState(state) : { state : state, hidden : U64, reached : List(Str) }
+
+	## Let a recording be explained with steps that it does not hold.
+	##
+	## ```roc
+	## losses : Model.Hidden(State, Event)
+	## losses = Model.hidden_steps({ events: |state| state.in_flight.map(|id| Lose(id)) })
+	## ```
+	##
+	## Write the type of the result, as here: the function in `events` needs it.
+	hidden_steps : HiddenSteps(state, event) -> Hidden(state, event)
+		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher]
+	hidden_steps = |{ events, max_states, max_steps }| Hidden({ events, max_states, max_steps, improve: improve_possible })
+
+	## What [`check_trace_hidden`](#Model.check_trace_hidden) concluded.
+	##
+	## - `Explained`: the machine allows the run. `hidden_steps` is the fewest
+	##   hidden steps that any explanation needs, and 0 when the recording
+	##   needs none. `without` is the verdict of
+	##   [`check_trace`](#Model.check_trace) on the recorded events alone: when
+	##   it is not `Accepted`, only the hidden steps excuse the run. `states`
+	##   is the most states the run may have been in at one time. `reached`
+	##   names the goals that every explanation with the fewest hidden steps
+	##   reaches.
+	## - `Refuted`: every explanation ends in a broken rule, a refused event or
+	##   an unfinished state. `verdict` is where the explanations that got
+	##   farthest end, for the one with the fewest hidden steps, and `states`
+	##   is how many states were tried there.
+	## - `Undecided`: a limit was reached before the recorded event `at`, or
+	##   after the last one when `at` is their number.
+	HiddenVerdict(state, event) := [
+		Explained({ hidden_steps : U64, states : U64, state : state, reached : List(Str), unreached : List(Str), without : TraceVerdict(state, event) }),
+		Refuted({ verdict : TraceVerdict(state, event), states : U64 }),
+		Undecided({ at : U64, limit : [MaxStates(U64), MaxSteps(U64)] }),
+	].{
+
+		## Compare two verdicts for equality.
+		is_eq : _
+	}
+
+	## [`check_trace`](#Model.check_trace) for a run with steps that the
+	## recorder could not see. Before each recorded event, and after the last,
+	## the run may take hidden steps, so it may be in one of several states.
+	##
+	## Rules are checked in every one of those states and on every step,
+	## hidden ones too. An explanation that breaks a rule is dropped, because
+	## the run may not have gone that way. The program is refuted only when no
+	## explanation is left.
+	##
+	## ```roc
+	## Model.check_trace_hidden(link, { allows, finished, hidden: Model.hidden_steps({ events }) }, [Send(1), Send(1), Deliver(1)])
+	## ```
+	check_trace_hidden : Machine(state, event), { allows : state, event -> Try({}, Str), finished : state -> Bool, hidden : Hidden(state, event) }, List(event) -> HiddenVerdict(state, event)
+	check_trace_hidden = |machine, checks, events| explain_hidden(machine, machine.init, checks, events)
+
 	## An `allows` for [`check_trace`](#Model.check_trace) that asks the
 	## machine's `enabled`: an event is allowed in a state when `enabled`
 	## lists it there, and refused with the same reason everywhere else. Use
@@ -1038,6 +1139,10 @@ Model := [].{
 	## bytes. `show` prints the trace taken, the state it ended in and the
 	## verdict. Bound the walk's length with the runner's `--max-input-size`.
 	##
+	## A byte tells 256 events apart. When a state enables more, the result of
+	## the run says so, because the rest were never tried from there. Use
+	## [`apply_target`](#Model.apply_target) for such a machine.
+	##
 	## ```roc
 	## target = Model.walk_target({
 	## 	name: "counter",
@@ -1085,6 +1190,7 @@ Model := [].{
 		make: || match walk_bytes(machine, trace) {
 			Ok(bytes) => bytes
 			Err(Disabled(stopped)) => crash "example ${name}: event ${stopped.at.to_str()} of its trace is not enabled"
+			Err(BeyondByte(stopped)) => crash "example ${name}: event ${stopped.at.to_str()} of its trace is enabled, but is not among the first 256 enabled events, which are all that a byte can choose. Use an `apply_target` for it"
 		},
 	})
 
@@ -1121,7 +1227,7 @@ Model := [].{
 		test!: |bytes| {
 			# The runner adds up the goals of a campaign, so an input says only
 			# what it reached, and asks nothing of `enabled`.
-			run = drive(machine, decode(bytes), |_, event, _| Take({ event, listed: Bool.True }))
+			run = drive(machine, decode(bytes), |_, event, _| Take({ event, listed: Bool.True, among: 0 }))
 			fuzz_coverage!(Apply, run.trace.len())
 			match run.verdict {
 				Completed => kept!(run.reached)
@@ -1153,6 +1259,12 @@ Model := [].{
 	##   accepts. Embed a file's bytes with
 	##   `import "recordings/run.recording" as run : List(U8)` and declare them
 	##   with `Fuzz.saved({ name: "a full run", revision: "1", bytes: run })`.
+	##
+	## - `hidden` names steps of the machine that the recorder cannot see; see
+	##   [`hidden_steps`](#Model.hidden_steps). Leave it out when every step
+	##   is recorded.
+	## - `snapshot_sync` starts from a state read from row 1 instead of `init`;
+	##   see [`trace_target_from_snapshot`](#Model.trace_target_from_snapshot).
 	##
 	## `row` is a record whose fields name the columns the query selects.
 	## Columns the record does not name are skipped. Each field's type says
@@ -1189,6 +1301,7 @@ Model := [].{
 		finished : state -> Bool,
 		examples : List(Fuzz.Example(List(U8))) ?? [],
 		snapshot_sync : SnapshotSync(state, row) ?? FromInit,
+		hidden : Hidden(state, event) ?? AllRecorded,
 	}
 
 	## Type-only name for a recording row's codec marker. Roc resolves this
@@ -1281,6 +1394,10 @@ Model := [].{
 	## decoded event with its index. For an accepted recording the verdict's
 	## line names the goals it did not reach.
 	##
+	## With `hidden`, a recording that reached a limit is inconclusive and
+	## fails nothing. [`check_recording`](#Model.check_recording) gives it as
+	## `Unreadable`, with the reason.
+	##
 	## The machine's goals are declared to the runner as they are for
 	## [`apply_target`](#Model.apply_target), so `replay` names the goals an
 	## accepted recording reached, and `check` grades them over the
@@ -1302,9 +1419,16 @@ Model := [].{
 				match found.verdict {
 					Accepted(run) => {
 						fuzz_coverage!(Apply, found.events.len())
+						trace_facts!(found)
 						kept!(run.reached)
 					}
-					refused => crash trace_rejection(refused, { events: found.events.len(), records: found.records })
+					refused => match found.explained {
+						Unsettled(_) => {
+							trace_facts!(found)
+							Fuzz.reject
+						}
+						_ => crash rejection_text(refused, found)
+					}
 				}
 			},
 			show: |bytes| recording_listing(recorded(config, bytes), bytes),
@@ -1356,6 +1480,7 @@ Model := [].{
 				Ok(trace) => match walk_bytes(machine, trace) {
 					Ok(bytes) => bytes
 					Err(Disabled(stopped)) => crash "Model.seed_examples: goal \"${name}\": event ${stopped.at.to_str()} of its trace is not enabled"
+					Err(BeyondByte(stopped)) => crash "Model.seed_examples: goal \"${name}\": event ${stopped.at.to_str()} of its trace is enabled, but is not among the first 256 enabled events, which are all that a byte can choose. Use an `apply_target` for it"
 				}
 			},
 		}),
@@ -1645,6 +1770,7 @@ Model := [].{
 			Killed(Kill(event)),
 			Survived({ extent : Extent, states : U64, depth : U64 }),
 			Inconclusive(Extent),
+			Vacuous({ reason : Idle }),
 			BoundedMiss({ rule : Str, extent : Extent }),
 			KeyCollision({ trace : List(event) }),
 			PorUnsound(IndependenceViolation(event)),
@@ -1656,7 +1782,8 @@ Model := [].{
 	## Summary of testing a specification against a list of named mutants.
 	## `all_killed` requires an exhausted, successful baseline, a nonempty
 	## inventory and a kill for every mutant. A bounded or conditional
-	## goal miss is inconclusive.
+	## goal miss is inconclusive. A `Vacuous` mutant left the rules nothing to
+	## test, so it is neither killed nor listed in `survived`.
 	MutantReport(event) : {
 		baseline : Report(event),
 		baseline_ok : Bool,
@@ -1685,6 +1812,7 @@ Model := [].{
 			report = explore(mutant.machine, options)
 			outcome = match report.verdict {
 				Holds(extent) if extent != Exhausted => Inconclusive(extent)
+				Vacuous(details) => Vacuous(details)
 				Holds(extent) => {
 					$survived = $survived.append(mutant.name)
 					Survived({ extent, states: report.states, depth: report.depth })
@@ -1743,7 +1871,7 @@ Model := [].{
 			Killed(Unfulfilled({ stem, cycle, .. })) => Ok(stem.concat(cycle))
 			Killed(GoalUnreached(_)) => Err(GoalOnly)
 			PorUnsound(_) | KeyCollision(_) => Err(InvalidReduction)
-			Inconclusive(_) | BoundedMiss(_) => Err(Inconclusive)
+			Inconclusive(_) | BoundedMiss(_) | Vacuous(_) => Err(Inconclusive)
 		}
 	}
 
@@ -1752,6 +1880,17 @@ Model := [].{
 	explain_mutants = |report| {
 		total = report.results.len().to_str()
 		killed = report.killed.to_str()
+		vacuous = report.results.keep_if(
+			|result| match result.outcome {
+				Vacuous(_) => Bool.True
+				_ => Bool.False
+			},
+		).map(|result| result.name)
+		untested = if vacuous.is_empty() {
+			""
+		} else {
+			" Neither killed nor survived, because nothing happened that the rules could test: ${quoted(vacuous)}."
+		}
 		if !report.baseline_ok {
 			"Baseline failed or was incomplete (${explain(report.baseline)})."
 		} else if report.results.is_empty() {
@@ -1759,9 +1898,9 @@ Model := [].{
 		} else if report.all_killed {
 			"All ${killed} of ${total} mutants killed. Baseline: ${explain(report.baseline)}"
 		} else if !report.survived.is_empty() {
-			"Spec quality failure: ${report.survived.len().to_str()} of ${total} mutants survived (${quoted(report.survived)}); ${killed} killed."
+			"Spec quality failure: ${report.survived.len().to_str()} of ${total} mutants survived (${quoted(report.survived)}); ${killed} killed.${untested}"
 		} else {
-			"Mutation validation incomplete or reduction invalid, ${killed} of ${total} killed."
+			"Mutation validation incomplete or reduction invalid, ${killed} of ${total} killed.${untested}"
 		}
 	}
 
@@ -2130,16 +2269,25 @@ Model := [].{
 	}
 
 	## Bounded model checking from `init` up to `depth` symbolic steps within a total conflict `budget`.
+	##
+	## `Holds` carries `longest_run`, the length of the longest run the solver
+	## found. When it is less than `depth`, the machine stopped before the
+	## bound or the budget hid a longer run. The verdict is `Vacuous` when no
+	## action can happen in `init`, and `VacuousAction` when no state that
+	## satisfies the `always` rules enables an action; `vacuity: Ignore` skips
+	## that second check.
 	bmc : SymbolicMachine(state, event), BmcOptions -> Try(BmcVerdict(state, event), SymbolicProblem)
 		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	bmc = |machine, cfg| SymbolicModel.bmc(lower_machine(machine), cfg)
 
-	## Like [`bmc`](#Model.bmc), also returning per-claim certification metrics and checked goals.
+	## Like [`bmc`](#Model.bmc), also returning per-claim certification metrics,
+	## action-guard vacuity results, and checked goals.
 	bmc_detailed : SymbolicMachine(state, event),
 	BmcOptions -> Try(
 		{
 			verdict : BmcVerdict(state, event),
 			claims : List(SymbolicClaimMetric),
+			action_vacuity : List(SymbolicActionVacuity(event)),
 			goals : List(SymbolicGoalCheck(state, event)),
 		},
 		SymbolicProblem,
@@ -2211,6 +2359,7 @@ Model := [].{
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
 		budget : U64 ?? Solve.default_budget,
 		certify : Solve.Certify ?? Auto,
+		vacuity : [Check, Ignore] ?? Check,
 		check_goals : [Ignore, CheckWithin(U64)] ?? Ignore,
 		paired_target_name : Str ?? "",
 	}
@@ -2403,17 +2552,21 @@ Model := [].{
 			name: config.name,
 			examples: config.examples,
 			generator: Fuzz.raw_bytes,
-			test!: |bytes| match run_cross_check_walk_bytes(concrete, symbolic, bridge, bytes) {
-				Agreed(_) => {
-					Star.mark!("symbolic and concrete agreed")
-					Fuzz.keep
+			test!: |bytes| {
+				ran = run_cross_check_walk(concrete, symbolic, bridge, bytes)
+				note_walk_choices!(ran.widest)
+				match ran.verdict {
+					Agreed(_) => {
+						Star.mark!("symbolic and concrete agreed")
+						Fuzz.keep
+					}
+					Disagreed({ trace, discrepancy }) =>
+						crash "Model.cross_check_walk_target: ${Str.inspect(discrepancy)} after ${Str.inspect(trace)}"
+					Disabled({ at, trace }) =>
+						crash "Model.cross_check_walk_target: disabled event at ${at.to_str()} after ${Str.inspect(trace)}"
 				}
-				Disagreed({ trace, discrepancy }) =>
-					crash "Model.cross_check_walk_target: ${Str.inspect(discrepancy)} after ${Str.inspect(trace)}"
-				Disabled({ at, trace }) =>
-					crash "Model.cross_check_walk_target: disabled event at ${at.to_str()} after ${Str.inspect(trace)}"
 			},
-			show: |bytes| Str.inspect(run_cross_check_walk_bytes(concrete, symbolic, bridge, bytes)),
+			show: |bytes| Str.inspect(run_cross_check_walk(concrete, symbolic, bridge, bytes).verdict),
 			paired_target_name: config.paired_target_name,
 		}).with_goals(["symbolic and concrete agreed"])
 	}
@@ -2557,6 +2710,8 @@ make_por_unsound_advance = |{ batch, violation, rule_count }| {
 		reached: witnesses(batch.found, rule_count),
 		unreached: waiting(batch.state_goals, batch.step_goals),
 		bounded_reason: None,
+		resting: batch.resting,
+		untriggered: [],
 	}),
 }
 
@@ -2604,6 +2759,7 @@ SearchState(state, event, key) : {
 	deepest : U64,
 	steps : U64,
 	budget_stopped : Bool,
+	resting : [NoneSeen, After(List(event))],
 }
 
 SearchNode(state, event, key) : { state : state, id_key : DedupId(key), trace : List(event), id : U64, sleep : List(event) }
@@ -2648,6 +2804,8 @@ seed_search = |machine, options, key_kind| {
 				reached: [],
 				unreached: waiting(rules.goals, rules.step_goals),
 				bounded_reason: None,
+				resting: NoneSeen,
+				untriggered: untriggered(rules.liveness, [make_liveness_node([], rules.liveness, init)]),
 			})
 		}
 		Fine => {}
@@ -2682,7 +2840,7 @@ seed_search = |machine, options, key_kind| {
 	check_identity = tracking or !rules.rest.is_empty() or por_active or (options.key_mode == CheckIdentity and !is_fingerprint128(options.dedup))
 	preflight_ok = match (options.independent, por_active) {
 		(ValidateIndependent(independent), Bool.True) => match Model.check_independence(machine, { depth: options.depth, max_states: options.max_states, key: options.key, independent }) {
-			Unsound(e) => return Err({ verdict: PorUnsound(e), states: 1, depth: 0, steps: 0, blamed: [], reached: [], unreached: waiting(rules.goals, rules.step_goals), bounded_reason: None })
+			Unsound(e) => return Err({ verdict: PorUnsound(e), states: 1, depth: 0, steps: 0, blamed: [], reached: [], unreached: waiting(rules.goals, rules.step_goals), bounded_reason: None, resting: NoneSeen, untriggered: [] })
 			Valid({ extent, .. }) => extent == Exhausted
 		}
 		_ => !por_active
@@ -2709,6 +2867,7 @@ seed_search = |machine, options, key_kind| {
 		deepest: 0,
 		steps: 0,
 		budget_stopped: Bool.False,
+		resting: NoneSeen,
 	})
 }
 
@@ -2738,6 +2897,7 @@ BatchAcc(state, event, key) : {
 	deepest : U64,
 	steps : U64,
 	budget_stopped : Bool,
+	resting : [NoneSeen, After(List(event))],
 	next : List(SearchNode(state, event, key)),
 }
 
@@ -2771,6 +2931,7 @@ init_batch_acc = |search, activity| {
 	deepest: search.deepest,
 	steps: search.steps,
 	budget_stopped: search.budget_stopped,
+	resting: search.resting,
 	next: [],
 }
 
@@ -2886,6 +3047,8 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 					reached: witnesses(batch.found, count),
 					unreached: waiting(batch.state_goals, batch.step_goals),
 					bounded_reason: None,
+					resting: batch.resting,
+					untriggered: untriggered(rules.liveness, batch.liveness),
 				}),
 			})
 		}
@@ -2907,6 +3070,8 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 				reached: witnesses(batch.found, count),
 				unreached: waiting(batch.state_goals, batch.step_goals),
 				bounded_reason: None,
+				resting: batch.resting,
+				untriggered: untriggered(rules.liveness, batch.liveness),
 			}),
 		})
 	}
@@ -3041,6 +3206,7 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 			deepest: $deepest,
 			steps: next_steps,
 			budget_stopped: batch.budget_stopped,
+			resting: batch.resting,
 			next: $next,
 		},
 		nacc: {
@@ -3118,6 +3284,8 @@ check_node_rest = |batch, moved, rules, options, node, count| {
 						reached: witnesses(batch.found, count),
 						unreached: waiting(batch.state_goals, batch.step_goals),
 						bounded_reason: None,
+						resting: batch.resting,
+						untriggered: untriggered(rules.liveness, batch.liveness),
 					}),
 				})
 			}
@@ -3172,6 +3340,7 @@ finish_advance = |batch, rules, next_level| {
 		deepest: batch.deepest,
 		steps: batch.steps,
 		budget_stopped: batch.budget_stopped,
+		resting: batch.resting,
 	}),
 }
 
@@ -3253,7 +3422,7 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 				}
 			}
 		}
-		$batch = finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, collect)
+		$batch = note_rest(finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, collect), machine, node, $nacc.moved)
 		match check_node_rest($batch, $nacc.moved, rules, options, node, count) {
 			ContinueRest(updated) => {
 				$batch = updated
@@ -3351,7 +3520,7 @@ advance_search_report! = |machine, options, search, activity, show_state, show_e
 				}
 			}
 		}
-		$batch = finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, Bool.True)
+		$batch = note_rest(finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, Bool.True), machine, node, $nacc.moved)
 		if rests and !$nacc.moved {
 			emit_msnp!(3, depth, state_str, "", trace_str)
 		}
@@ -3404,13 +3573,23 @@ finish_search = |machine, options, search, activity| {
 	} else {
 		[]
 	}
+	idle_rules = untriggered(rules.liveness, search.liveness)
 	verdict = match strands.first() {
 		Ok(strand) => Stranded(strand)
 		Err(_) => match unfulfilled.first() {
 			Ok(issue) => Unfulfilled(issue)
 			Err(_) => match unreached.first() {
 				Ok(rule) => Unreached({ rule, extent })
-				Err(_) => Holds(extent)
+				# What an incomplete search did not see may still happen.
+				Err(_) => if is_bounded {
+					Holds(extent)
+				} else if search.steps == 0 {
+					Vacuous({ reason: NoStep })
+				} else if !idle_rules.is_empty() {
+					Vacuous({ reason: NeverTriggered(idle_rules) })
+				} else {
+					Holds(extent)
+				}
 			}
 		}
 	}
@@ -3421,7 +3600,35 @@ finish_search = |machine, options, search, activity| {
 		(Err(_), Ok(_), EveryRule) => unfulfilled.map(|issue| issue.rule)
 		(Err(_), Err(_), _) => []
 	}
-	({ verdict, states: seen_count, depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached, bounded_reason }, final_activity)
+	({ verdict, states: seen_count, depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached, bounded_reason, resting: search.resting, untriggered: idle_rules }, final_activity)
+}
+
+## The `leads_to` rules whose trigger holds in none of these states.
+untriggered : List(LivenessRule(state)), List(LivenessNode(event)) -> List(Str)
+untriggered = |rules, nodes| {
+	var $names = []
+	var $place = 0
+	for rule in rules {
+		place = $place
+		waits = match rule.kind {
+			LeadsTo(_, _) => Bool.True
+			Eventually(_) => Bool.False
+		}
+		if waits and !nodes.any(|node| node.trigger.get(place) ?? Bool.False) {
+			$names = $names.append(rule.name)
+		}
+		$place = $place + 1
+	}
+	$names
+}
+
+## Keep the first resting state stepped from, which is a nearest one. A key
+## may merge states that differ, so equal keys do not show that nothing moved.
+note_rest : BatchAcc(state, event, key), Model.Machine(state, event), SearchNode(state, event, key), Bool -> BatchAcc(state, event, key)
+	where [state.is_eq : state, state -> Bool]
+note_rest = |batch, machine, node, moved| match batch.resting {
+	NoneSeen if !moved and resting(machine, node.state) => { ..batch, resting: After(node.trace) }
+	_ => batch
 }
 
 Activity(key) : {
@@ -3663,6 +3870,7 @@ explore_report_with! = |config, key_kind| {
 search_extent : Model.Report(event) -> [Searched(Model.Extent), StoppedEarly]
 search_extent = |report| match report.verdict {
 	Holds(extent) => Searched(extent)
+	Vacuous(_) => Searched(Exhausted)
 	Unreached({ extent, .. }) => Searched(extent)
 	Stranded(_) | Unfulfilled(_) => Searched(if (report.bounded_reason == None) Exhausted else Bounded)
 	_ => StoppedEarly
@@ -3704,7 +3912,9 @@ report_search! : Model.ExploreTarget(state, event, key), Model.Report(event), Ac
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 report_search! = |config, report, activity, extent| {
 	(verdict, status, failure, cycle_start_step) = match report.verdict {
+		Vacuous(_) => ("Vacuous", 1, NoFailure, "null")
 		Holds(Exhausted) => ("Holds", 0, NoFailure, "null")
+		Holds(_) if report.steps == 0 => ("Holds", 1, NoFailure, "null")
 		Holds(Bounded) => ("Holds", 4, NoFailure, "null")
 		Holds(Conditional) => ("Holds", 1, NoFailure, "null")
 		KeyCollision({ trace }) => {
@@ -3783,6 +3993,10 @@ report_search! = |config, report, activity, extent| {
 			("paired_target_name", Telemetry.string(config.paired_target_name)),
 		],
 	)
+	match failure {
+		NoFailure => report_idle!(config, report)
+		Failure(_) => {}
+	}
 	report_rules!(config, report, failure, verdict, activity.goal_hits)
 	report_events!(config.show_event, config.events, activity, failure)
 	if activity.small {
@@ -3790,6 +4004,94 @@ report_search! = |config, report, activity, extent| {
 	}
 	status
 }
+
+## Say what a search without a failure leaves open: that nothing happened, a
+## trigger that never held, a place to stop that no rule judges, and events
+## that could be dead without anyone noticing.
+report_idle! : Model.ExploreTarget(state, event, key), Model.Report(event) => {}
+report_idle! = |config, report| {
+	exhausted = report.bounded_reason == None
+	if report.steps == 0 {
+		reason = if exhausted {
+			"No event is enabled in `init`, so no step was taken and nothing was tested. Check `init` and `enabled`."
+		} else {
+			"The limits stopped the search before its first step, so nothing was tested. Raise `depth` or `max_states`."
+		}
+		note!("caveat", "no_step_taken", reason, [])
+	}
+	if !report.untriggered.is_empty() {
+		message = if exhausted {
+			"No reachable state meets the trigger of ${quoted(report.untriggered)}, so nothing had to follow. Correct the trigger, or make the machine reach it."
+		} else {
+			"No visited state meets the trigger of ${quoted(report.untriggered)}, so nothing had to follow. Raise the limits, or check the trigger."
+		}
+		note!("caveat", "trigger_never_held", message, [("rules", json_names(report.untriggered))])
+	}
+	judged = config.machine.rules.any(
+		|rule| match rule {
+			AtRest(_, _) => Bool.True
+			_ => Bool.False
+		},
+	)
+	match report.resting {
+		After(trace) if !judged and report.steps > 0 => {
+			events = trace.map(config.show_event)
+			path = if events.is_empty() {
+				"in `init`"
+			} else {
+				"after ${Str.join_with(events, ", ")}"
+			}
+			note!("info", "resting_state", "The machine can stop for good ${path}, and no `at_rest` rule says whether it may. Add one to have every stop judged.", [("trace", json_names(events))])
+		}
+		_ => {}
+	}
+	if config.events.is_empty() {
+		note!("info", "events_not_listed", "No `events` list was given, so an event that is never enabled is not reported.", [])
+	}
+}
+
+note! : Str, Str, Str, List((Str, Str)) => {}
+note! = |severity, code, message, details| Telemetry.row!(
+	29,
+	[
+		("severity", Telemetry.string(severity)),
+		("code", Telemetry.string(code)),
+		("message", Telemetry.string(message)),
+		("trust_level", Telemetry.string(if (severity == "info") "full" else "caveat")),
+		("details", json_object(details)),
+	],
+)
+
+note_no_step! : () => {}
+note_no_step! = || note!("caveat", "no_step_taken", "No action can happen in `init`, so no step was taken and nothing was tested. Check `init` and the guards.", [])
+
+## Say which actions a proof does not show to be possible. Induction looks at
+## every state the rules allow, so it does not know which of them a run visits.
+note_reach_unchecked! : List(U64), List(SymbolicModel.ActionVacuity(event)), (event -> Str) => {}
+note_reach_unchecked! = |indexes, samples, show_event| {
+	if indexes.is_empty() {
+		return {}
+	}
+	named = indexes.map(
+		|index| match samples.get(index) {
+			Ok({ event_sample: Sample(event), .. }) => "${index.to_str()} (${show_event(event)})"
+			_ => index.to_str()
+		},
+	)
+	note!(
+		"info",
+		"action_reach_unchecked",
+		"Not checked: whether a run from `init` ever takes action ${Str.join_with(named, ", ")}. It is not known to be possible in `init` itself. Declare a `step_sometimes` goal and pass `check_goals: CheckWithin(depth)` to look for such a run.",
+		[("actions", Telemetry.array(indexes.map(|index| index.to_str())))],
+	)
+}
+
+json_names : List(Str) -> Str
+json_names = |names| Telemetry.array(names.map(Telemetry.string))
+
+## A JSON object from names to values that are JSON already.
+json_object : List((Str, Str)) -> Str
+json_object = |fields| "{${Str.join_with(fields.map(|(name, value)| "${Telemetry.string(name)}:${value}"), ",")}}"
 
 Failure(event) : [NoFailure, Failure({ rule : Str, trace : List(event), stem_len : U64, is_lasso : Bool })]
 
@@ -3878,6 +4180,8 @@ report_rules! = |config, report, failure, result, goal_hits| {
 				)
 			} else if failed {
 				("unchecked", "null", "null")
+			} else if extent == Searched(Exhausted) and report.untriggered.contains(name) {
+				("vacuous", "null", "null")
 			} else {
 				(unbroken_verdict(extent), "null", "null")
 			}
@@ -4208,6 +4512,15 @@ fuzz_coverage! = |mode, steps| {
 	}
 	length = U64.min(steps, 16_777_215).to_u32_wrap()
 	Telemetry.emit!(length.shl_wrap(8).bitwise_or(kind), [])
+}
+
+## Tell the runner that a walk chose among more events than a byte can tell
+## apart, so that its result says which events were left out.
+note_walk_choices! : U64 => {}
+note_walk_choices! = |listed| {
+	if listed > byte_choices {
+		Telemetry.emit!(U64.min(listed, 16_777_215).to_u32_wrap().shl_wrap(8).bitwise_or(31), [])
+	}
 }
 
 ## Keep an input that broke no rule, and tell the runner which goals it met.
@@ -5413,19 +5726,46 @@ resting : Model.Machine(state, event), state -> Bool
 	where [state.is_eq : state, state -> Bool]
 resting = |machine, state| (machine.enabled)(state).all(|event| (machine.step)(state, event) == state)
 
+## How many of the enabled events one byte can choose among. Every list of
+## bytes is a path already, so no list is left to mean a choice beyond these.
+byte_choices = 256.U64
+
+## The path behind `walk`: each byte chooses among the enabled events.
+walk_path : Model.Machine(state, event), List(U8) -> Path(state, event)
+	where [state.is_eq : state, state -> Bool]
+walk_path = |machine, bytes| drive(
+	machine,
+	bytes,
+	|state, byte, _| {
+		options = (machine.enabled)(state)
+		count = options.len()
+		if count == 0 {
+			Stop
+		} else {
+			match options.get(byte.to_u64() % count) {
+				Ok(event) => Take({ event, listed: Bool.True, among: count })
+				Err(_) => Stop
+			}
+		}
+	},
+)
+
 ## The bytes that make `walk` take exactly this trace, or the index of the
-## first event that is not enabled (or is beyond the 256 a byte can choose).
-walk_bytes : Model.Machine(state, event), List(event) -> Try(List(U8), [Disabled({ at : U64 })])
+## first event that is not enabled, or that is listed beyond a byte's choices.
+walk_bytes : Model.Machine(state, event), List(event) -> Try(List(U8), [Disabled({ at : U64 }), BeyondByte({ at : U64 })])
 	where [event.is_eq : event, event -> Bool]
 walk_bytes = |machine, trace| {
 	var $state = machine.init
 	var $bytes = []
 	for event in trace {
 		match position((machine.enabled)($state), event) {
-			Ok(index) if index < 256 => {
+			Ok(index) if index < byte_choices => {
 				$bytes = $bytes.append(index.to_u8_wrap())
 			}
-			_ => {
+			Ok(_) => {
+				return Err(BeyondByte({ at: $bytes.len() }))
+			}
+			Err(_) => {
 				return Err(Disabled({ at: $bytes.len() }))
 			}
 		}
@@ -5448,7 +5788,8 @@ position = |items, wanted| {
 }
 
 ## What `drive` found along one path. `refused` is the index of a choice that
-## `choose` would not take, which ends the path.
+## `choose` would not take, which ends the path. `widest` is the most events
+## that one choice was among, where `choose` says so.
 Path(state, event) : {
 	trace : List(event),
 	state : state,
@@ -5456,6 +5797,7 @@ Path(state, event) : {
 	disabled : List(U64),
 	verdict : [Completed, Violated({ rule : Str }), Deadlock({ rule : Str })],
 	refused : [Nothing, At(U64)],
+	widest : U64,
 }
 
 ## A path as `walk` and `replay` report it.
@@ -5478,31 +5820,33 @@ strict = |path| {
 ## turns the state and the next choice into the event to take, and says
 ## whether that event was among the enabled ones. It asks `enabled` only if
 ## it needs to, so a path that is applied as it comes costs nothing there.
-drive : Model.Machine(state, event), List(choice), (state, choice, U64 -> [Take({ event : event, listed : Bool }), Stop, Refuse(U64)]) -> Path(state, event)
+drive : Model.Machine(state, event), List(choice), (state, choice, U64 -> [Take({ event : event, listed : Bool, among : U64 }), Stop, Refuse(U64)]) -> Path(state, event)
 	where [state.is_eq : state, state -> Bool]
 drive = |machine, choices, choose| {
 	rules = sorted(machine.rules)
 	var $state = machine.init
 	var $trace = []
+	var $widest = 0.U64
 	var $disabled = []
 	var $reached = reached(rules.goals, $state, [])
 	match first_broken(rules.always, $state) {
 		Broken(rule) => {
-			return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Violated({ rule: rule }), refused: Nothing }
+			return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Violated({ rule: rule }), refused: Nothing, widest: $widest }
 		}
 		Fine => {}
 	}
 	if !rules.rest.is_empty() and resting(machine, $state) {
 		match first_broken(rules.rest, $state) {
 			Broken(rule) => {
-				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing }
+				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing, widest: $widest }
 			}
 			Fine => {}
 		}
 	}
 	for choice in choices {
 		match choose($state, choice, $trace.len()) {
-			Take({ event, listed }) => {
+			Take({ event, listed, among }) => {
+				$widest = U64.max($widest, among)
 				if !listed {
 					$disabled = $disabled.append($trace.len())
 				}
@@ -5516,7 +5860,7 @@ drive = |machine, choices, choose| {
 				}
 				match either_broken {
 					Broken(rule) => {
-						return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Violated({ rule: rule }), refused: Nothing }
+						return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Violated({ rule: rule }), refused: Nothing, widest: $widest }
 					}
 					Fine => {}
 				}
@@ -5524,14 +5868,14 @@ drive = |machine, choices, choose| {
 				if !rules.rest.is_empty() and resting(machine, $state) {
 					match first_broken(rules.rest, $state) {
 						Broken(rule) => {
-							return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing }
+							return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing, widest: $widest }
 						}
 						Fine => {}
 					}
 				}
 			}
 			Refuse(at) => {
-				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: At(at) }
+				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: At(at), widest: $widest }
 			}
 			Stop => {
 				break
@@ -5539,7 +5883,7 @@ drive = |machine, choices, choose| {
 		}
 	}
 
-	{ trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: Nothing }
+	{ trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: Nothing, widest: $widest }
 }
 
 ## How a recording gets the header it lacks.
@@ -5578,14 +5922,25 @@ lift_ref_rule = |rule| match rule {
 	StepSometimes(name, fn) => StepSometimes(name, |{ before: RefState.(b), event, after: RefState.(a) }| fn({ before: b.ref, event, after: a.ref }))
 }
 
-recorded : Model.TraceTarget(state, event, row), List(U8) -> { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }
+## What a target found in a recording. `explained` says what the search for
+## hidden steps added: nothing, when the target names none or the recording
+## never reached the machine.
+Recorded(state, event) : {
+	verdict : Model.TraceVerdict(state, event),
+	events : List(event),
+	records : Try(U64, [Null]),
+	snapshot_mode : Bool,
+	explained : [Nothing, Needed({ steps : U64, states : U64, without : Str }), Tried(U64), Unsettled(Str)],
+}
+
+recorded : Model.TraceTarget(state, event, row), List(U8) -> Recorded(state, event)
 	where [row.Model.Columns]
 recorded = |config, bytes| {
 	is_snapshot = match config.snapshot_sync {
 		FromInit => Bool.False
 		FromSnapshot(_) => Bool.True
 	}
-	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null), snapshot_mode: is_snapshot }
+	unreadable = |problem| { verdict: Unreadable(problem), events: [], records: Err(Null), snapshot_mode: is_snapshot, explained: Nothing }
 	if bytes.is_empty() {
 		return unreadable("the recording does not state its integrity: the file is empty. ${header_advice}")
 	}
@@ -5598,7 +5953,7 @@ recorded = |config, bytes| {
 		Ok(stated) => {
 			match header_refusal(stated, config.needs) {
 				Err(verdict) => {
-					return { verdict, events: [], records: stated.records, snapshot_mode: is_snapshot }
+					return { verdict, events: [], records: stated.records, snapshot_mode: is_snapshot, explained: Nothing }
 				}
 				Ok({}) => {}
 			}
@@ -5618,8 +5973,7 @@ recorded = |config, bytes| {
 							Err(reason) => unreadable(reason)
 							Ok([]) => unreadable("`decode` made no events of ${rows_of(held)}, and a run with no events breaks no rule")
 							Ok(events) => {
-								verdict = Model.check_trace(config.machine, { allows: config.allows, finished: config.finished }, events)
-								{ verdict, events, records: stated.records, snapshot_mode: Bool.False }
+								judged(config, config.machine.init, events, { records: stated.records, snapshot_mode: Bool.False })
 							}
 						}
 						FromSnapshot(sync_fn) => {
@@ -5638,8 +5992,7 @@ recorded = |config, bytes| {
 								Err(reason) => unreadable(reason)
 								Ok([]) => unreadable("`decode` made no events from the rows after the snapshot, and a run with no events breaks no rule")
 								Ok(events) => {
-									verdict = Model.check_trace_from(config.machine, start_state, { allows: config.allows, finished: config.finished }, events)
-									{ verdict, events, records: stated.records, snapshot_mode: Bool.True }
+									judged(config, start_state, events, { records: stated.records, snapshot_mode: Bool.True })
 								}
 							}
 						}
@@ -5649,6 +6002,237 @@ recorded = |config, bytes| {
 		}
 	}
 }
+
+judged : Model.TraceTarget(state, event, row), state, List(event), { records : Try(U64, [Null]), snapshot_mode : Bool } -> Recorded(state, event)
+judged = |config, start, events, { records, snapshot_mode }| {
+	count = events.len()
+	answer = |verdict, explained| { verdict, events, records, snapshot_mode, explained }
+	match config.hidden {
+		AllRecorded => answer(Model.check_trace_from(config.machine, start, { allows: config.allows, finished: config.finished }, events), Nothing)
+		_ => match explain_hidden(config.machine, start, { allows: config.allows, finished: config.finished, hidden: config.hidden }, events) {
+			Explained({ hidden_steps, states, state, reached: met, unreached, without }) => answer(
+				Accepted({ state, reached: met, unreached }),
+				Needed({ steps: hidden_steps, states, without: if (without.is_accepted()) "" else trace_rejection(without, { events: count, records }) }),
+			)
+			Refuted({ verdict, states }) => answer(verdict, Tried(states))
+			Undecided({ at, limit }) => {
+				place = if (at == count) "after the last of ${counted_events(count)}" else "before event ${at.to_str()} of ${counted_events(count)}"
+				why = match limit {
+					MaxStates(most) => "${place} the run may be in more than ${most.to_str()} states. List fewer hidden events, or raise `max_states`"
+					MaxSteps(most) => "${place} more than ${most.to_str()} hidden steps still lead to new states. List fewer hidden events, or raise `max_steps`"
+				}
+				answer(Unreadable(why), Unsettled(why))
+			}
+		}
+	}
+}
+
+## The most explanations of a run kept apart are one for each state it may be
+## in: how it got there matters only for the number of hidden steps and the
+## goals.
+explain_hidden : Model.Machine(state, event), state, { allows : state, event -> Try({}, Str), finished : state -> Bool, hidden : Model.Hidden(state, event) }, List(event) -> Model.HiddenVerdict(state, event)
+explain_hidden = |machine, start, { allows, finished, hidden }, events| {
+	rules = sorted(machine.rules)
+	# The recorded events alone, first: a recording that needs no hidden step
+	# is accepted as it is without them.
+	without = Model.check_trace_from(machine, start, { allows, finished }, events)
+	search = match (hidden, without) {
+		(_, Accepted({ state, reached: met, unreached })) => {
+			return Explained({ hidden_steps: 0, states: 1, state, reached: met, unreached, without })
+		}
+		(_, ViolatedAtStart(_)) | (AllRecorded, _) => {
+			return Refuted({ verdict: without, states: 1 })
+		}
+		(Hidden(limits), _) => limits
+	}
+	improve = search.improve
+	var $possible = [{ state: start, hidden: 0, reached: reached(rules.goals, start, []) }]
+	var $most = 1.U64
+	var $at = 0.U64
+	for event in events {
+		open = match reach_hidden(machine, rules, search, $possible) {
+			Err(limit) => {
+				return Undecided({ at: $at, limit })
+			}
+			Ok(found) => found
+		}
+		$most = U64.max($most, open.len())
+		var $next = []
+		var $failed = []
+		for from in open {
+			match allows(from.state, event) {
+				Err(why) => {
+					$failed = $failed.append({ hidden: from.hidden, verdict: Refused({ at: $at, event, state: from.state, why }) })
+				}
+				Ok(_) => match rule_step(machine, rules, from, event) {
+					Err({ rule, after }) => {
+						$failed = $failed.append({ hidden: from.hidden, verdict: Violated({ rule, at: $at, event, before: from.state, after }) })
+					}
+					Ok(entry) => {
+						$next = $next.append(entry)
+					}
+				}
+			}
+		}
+		if $next.is_empty() {
+			return Refuted({ verdict: fewest_hidden($failed, without), states: open.len() })
+		}
+		$possible = improve([], $next, search.max_states).known
+		$at = $at + 1
+	}
+	open = match reach_hidden(machine, rules, search, $possible) {
+		Err(limit) => {
+			return Undecided({ at: $at, limit })
+		}
+		Ok(found) => found
+	}
+	ended = open.keep_if(|one| finished(one.state))
+	least = ended.fold(U64.highest, |so_far, one| U64.min(so_far, one.hidden))
+	match ended.keep_if(|one| one.hidden == least) {
+		[] => Refuted({ verdict: fewest_hidden(open.map(|one| { hidden: one.hidden, verdict: Unfinished({ state: one.state }) }), without), states: open.len() })
+		[first, .. as others] => {
+			met = others.fold(first.reached, |so_far, one| so_far.keep_if(|name| one.reached.contains(name)))
+			goals_in_order = waiting(rules.goals, rules.step_goals)
+			Explained({
+				hidden_steps: least,
+				states: U64.max($most, open.len()),
+				state: first.state,
+				reached: goals_in_order.keep_if(|name| met.contains(name)),
+				unreached: goals_in_order.drop_if(|name| met.contains(name)),
+				without,
+			})
+		}
+	}
+}
+
+## Every state that hidden steps can lead to, the given ones included.
+reach_hidden : Model.Machine(state, event), Sorted(state, event), { events : state -> List(event), max_states : U64, max_steps : U64, improve : List(Model.PossibleState(state)), List(Model.PossibleState(state)), U64 -> { known : List(Model.PossibleState(state)), changed : List(Model.PossibleState(state)), full : Bool } }, List(Model.PossibleState(state)) -> Try(List(Model.PossibleState(state)), [MaxStates(U64), MaxSteps(U64)])
+reach_hidden = |machine, rules, { events, max_states, max_steps, improve }, start| {
+	var $known = start
+	var $changed = start
+	var $steps = 0.U64
+	if start.len() > max_states {
+		return Err(MaxStates(max_states))
+	}
+	while !$changed.is_empty() {
+		var $found = []
+		for from in $changed {
+			for event in events(from.state) {
+				match rule_step(machine, rules, from, event) {
+					# The run did not go this way, or it broke the rule unseen.
+					Err(_) => {}
+					Ok(entry) => {
+						$found = $found.append({ ..entry, hidden: entry.hidden + 1 })
+					}
+				}
+			}
+		}
+		better = improve($known, $found, max_states)
+		if better.full {
+			return Err(MaxStates(max_states))
+		}
+		if !better.changed.is_empty() and $steps == max_steps {
+			return Err(MaxSteps(max_steps))
+		}
+		$known = better.known
+		$changed = better.changed
+		$steps = $steps + 1
+	}
+	Ok($known)
+}
+
+## Take one step, unless it breaks a rule.
+rule_step : Model.Machine(state, event), Sorted(state, event), Model.PossibleState(state), event -> Try(Model.PossibleState(state), { rule : Str, after : state })
+rule_step = |machine, rules, from, event| {
+	step = { before: from.state, event, after: (machine.step)(from.state, event) }
+	broken = match first_broken(rules.always, step.after) {
+		Fine => first_broken(rules.step_always, step)
+		Broken(rule) => Broken(rule)
+	}
+	match broken {
+		Broken(rule) => Err({ rule, after: step.after })
+		Fine => Ok({ state: step.after, hidden: from.hidden, reached: reached(rules.step_goals, step, reached(rules.goals, step.after, from.reached)) })
+	}
+}
+
+## The failure to show of several: the one that supposes the least.
+fewest_hidden : List({ hidden : U64, verdict : Model.TraceVerdict(state, event) }), Model.TraceVerdict(state, event) -> Model.TraceVerdict(state, event)
+fewest_hidden = |failures, otherwise| {
+	var $least = U64.highest
+	var $verdict = otherwise
+	for failure in failures {
+		if failure.hidden < $least {
+			$least = failure.hidden
+			$verdict = failure.verdict
+		}
+	}
+	$verdict
+}
+
+## Add states to those known. A state found again keeps its fewest hidden
+## steps, and of its goals those that every way with so few reaches. `changed`
+## holds the states that are new or better.
+improve_possible : List(Model.PossibleState(state)), List(Model.PossibleState(state)), U64 -> { known : List(Model.PossibleState(state)), changed : List(Model.PossibleState(state)), full : Bool }
+	where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher]
+improve_possible = |before, found, max_states| {
+	var $known = before
+	var $places = Dict.empty()
+	var $index = 0.U64
+	for one in before {
+		$places = $places.insert(one.state, $index)
+		$index = $index + 1
+	}
+	var $changed = []
+	for one in found {
+		match $places.get(one.state) {
+			Err(_) => {
+				$places = $places.insert(one.state, $known.len())
+				$known = $known.append(one)
+				$changed = $changed.append(one)
+				if $known.len() > max_states {
+					return { known: $known, changed: $changed, full: Bool.True }
+				}
+			}
+			Ok(place) => {
+				old = $known.get(place) ?? one
+				shared = old.reached.keep_if(|name| one.reached.contains(name))
+				better = if (one.hidden < old.hidden) one else if (one.hidden == old.hidden) { ..old, reached: shared } else old
+				if better.hidden < old.hidden or better.reached.len() < old.reached.len() {
+					$known = $known.set(place, better) ?? $known
+					$changed = $changed.append(better)
+				}
+			}
+		}
+	}
+	{ known: $known, changed: $changed, full: Bool.False }
+}
+
+## Tell the runner how a recording was accepted, or why it was not decided.
+## `validate` prints it.
+trace_facts! : Recorded(state, event) => {}
+trace_facts! = |{ snapshot_mode, explained, .. }| {
+	hidden = match explained {
+		Needed({ steps, states, without }) => [("hidden_steps", Telemetry.unsigned(steps)), ("possible_states", Telemetry.unsigned(states)), ("without_hidden", Telemetry.string(without))]
+		Unsettled(why) => [("undecided", Telemetry.string("recording inconclusive: ${why}"))]
+		_ => []
+	}
+	if snapshot_mode or !hidden.is_empty() {
+		Telemetry.row!(30, [("from_snapshot", Telemetry.boolean(snapshot_mode))].concat(hidden))
+	}
+}
+
+rejection_text : Model.TraceVerdict(state, event), Recorded(state, event) -> Str
+rejection_text = |verdict, found| {
+	line = trace_rejection(verdict, { events: found.events.len(), records: found.records })
+	match found.explained {
+		Tried(states) => "${line}; no hidden step explains the recording: ${if (states == 1) "the run could only be in this state" else "it fails from each of the ${states.to_str()} states the run may be in here"}"
+		Unsettled(why) => "recording inconclusive: ${why}"
+		_ => line
+	}
+}
+
+counted_events : U64 -> Str
+counted_events = |count| if (count == 1) "1 event" else "${count.to_str()} events"
 
 ## `1 row` or `N rows`.
 rows_of : U64 -> Str
@@ -5701,7 +6285,7 @@ any_of = |values| {
 ## out, because a recording holds thousands.
 trace_rejection : Model.TraceVerdict(state, event), { events : U64, records : Try(U64, [Null]) } -> Str
 trace_rejection = |verdict, { events: count, records }| {
-	events = if (count == 1) "1 event" else "${count.to_str()} events"
+	events = counted_events(count)
 	match verdict {
 		Accepted(_) => "recording accepted: ${events}"
 		Violated({ rule, at, event, before, after }) => "recording rejected: Violated({ rule: ${Str.inspect(rule)}, at: ${at.to_str()} }) of ${events}; event ${at.to_str()}: ${Str.inspect(event)}; before: ${Str.inspect(before)}; after: ${Str.inspect(after)}"
@@ -5731,8 +6315,9 @@ trace_rejection = |verdict, { events: count, records }| {
 ## its index, the `at` of a rejection. The line for an accepted recording
 ## counts the goals it reached and names the others, so a run that reached
 ## none says so.
-recording_listing : { verdict : Model.TraceVerdict(state, event), events : List(event), records : Try(U64, [Null]), snapshot_mode : Bool }, List(U8) -> Str
-recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
+recording_listing : Recorded(state, event), List(U8) -> Str
+recording_listing = |found, bytes| {
+	{ verdict, events, snapshot_mode, .. } = found
 	told = match verdict {
 		Accepted({ state: _, reached: met, unreached }) => {
 			all = met.len() + unreached.len()
@@ -5745,7 +6330,11 @@ recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
 				"recording accepted: reached ${count} of ${all.to_str()} goals; not reached: ${quoted(unreached)}"
 			}
 		}
-		refused => trace_rejection(refused, { events: events.len(), records })
+		refused => rejection_text(refused, found)
+	}
+	needed = match found.explained {
+		Needed({ steps, without, .. }) if steps > 0 => ["hidden steps: ${steps.to_str()}; without them: ${without}"]
+		_ => []
 	}
 	saved = match Recording.stated(bytes) {
 		Err(_) => []
@@ -5762,7 +6351,7 @@ recording_listing = |{ verdict, events, records, snapshot_mode }, bytes| {
 	}
 	shown = if (events.is_empty()) [] else [trace_listing(events)]
 	prefix = if (snapshot_mode) ["sync_mode: snapshot (verdict holds relative to row 1; reachability from init not checked)"] else []
-	Str.join_with(prefix.concat([told]).concat(saved).concat(shown), "\n")
+	Str.join_with(prefix.concat([told]).concat(needed).concat(saved).concat(shown), "\n")
 }
 
 ## How many events a recording decodes to, then each event beside its index.
@@ -5818,6 +6407,19 @@ expect Model.replay(counter(9, 10), [Up, Down, Down]) == { trace: [Up, Down], st
 # `walk_bytes` and `walk` are inverses on traces of enabled events.
 expect walk_bytes(counter(9, 10), [Up, Up, Down, Up]) == Ok([0, 0, 1, 0])
 expect walk_bytes(counter(9, 10), [Down]) == Err(Disabled({ at: 0 }))
+
+## Any of the numbers below `size` can happen in any state, which holds the last.
+pick_one : U64 -> Model.Machine(U64, U64)
+pick_one = |size| { init: 0, enabled: |_| List.repeat(0, size).map_with_index(|_, index| index), step: |_, event| event, rules: [] }
+
+# A saved input keeps its meaning whatever the number of enabled events, so a
+# byte never means an event past the 256th, and `widest` tells of the rest.
+expect {
+	path = walk_path(pick_one(300), [0, 43, 44, 255])
+	path.trace == [0, 43, 44, 255] and path.widest == 300 and walk_path(pick_one(200), [0, 43, 44, 255]).trace == [0, 43, 44, 55]
+}
+expect walk_bytes(pick_one(300), [255]) == Ok([255])
+expect walk_bytes(pick_one(300), [255, 256]) == Err(BeyondByte({ at: 1 }))
 
 # One step from anywhere: 3 is fine below a limit of 5, 4 steps over it, 7 is outside.
 expect Model.step_from(counter(9, 5), 3) == Preserved({ events: 2, reached: ["reaches three"] })
@@ -6040,7 +6642,9 @@ walk_run_with_diagnostic! : Model.Machine(state, event), List(U8), Bool => Model
 	where [state.is_eq : state, state -> Bool]
 walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
 	if !diagnostic {
-		return Model.walk(machine, bytes)
+		path = walk_path(machine, bytes)
+		note_walk_choices!(path.widest)
+		return strict(path)
 	}
 	rules = sorted(machine.rules)
 	var $state = machine.init
@@ -6072,6 +6676,7 @@ walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
 		if count == 0 {
 			break
 		}
+		note_walk_choices!(count)
 		event = match options.get(byte.to_u64() % count) {
 			Ok(ev) => ev
 			Err(_) => {
@@ -6273,6 +6878,7 @@ run_prove_inductive_target! = |config, certify_override| {
 			}
 			(verdict, status, safety_held, extent, bounded_reason, max_depth, actions_checked, rule_verdict, blamed_rule) = match res.verdict {
 				Proved(r) => ("Proved", 0, Bool.True, Telemetry.string("Proved"), "null", "1", r.actions_checked, "held", None)
+				Vacuous(_) => ("Vacuous", 1, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", None)
 				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", "1", lowered.actions.len(), "unchecked", None)
 				BaseViolated(v) => ("BaseViolated", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
 				BaseCrashes(v) => ("BaseCrashes", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
@@ -6295,6 +6901,11 @@ run_prove_inductive_target! = |config, certify_override| {
 				Stuck(v) => ("Stuck", 2, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
 				WeakProgressWitness(_) => ("WeakProgressWitness", 1, Bool.False, "null", "null", "0", lowered.actions.len(), "unchecked", None)
 				GaveUp(_) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), "null", lowered.actions.len(), "unchecked", None)
+			}
+			match res.verdict {
+				Vacuous(_) => note_no_step!()
+				Proved({ reach_unchecked, .. }) => note_reach_unchecked!(reach_unchecked, res.action_vacuity, config.show_event)
+				_ => {}
 			}
 			report_symbolic_run!({
 				mode: "symbolic_inductive",
@@ -6339,18 +6950,33 @@ run_bmc_target! = |config, certify_override| {
 		depth: config.depth,
 		budget: config.budget,
 		certify: effective_symbolic_certify(config.certify, certify_override),
+		vacuity: config.vacuity,
 		check_goals: config.check_goals,
 	}
 	match SymbolicModel.bmc_with_metrics(lowered, opts) {
 		Err(problem) => report_symbolic_problem!(config, "symbolic_bmc", depth_limit, "null", lowered.actions.len(), problem)
 		Ok(res) => {
 			(verdict, status, safety_held, extent, bounded_reason, max_depth, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
-				Holds(r) => ("Holds", 4, Bool.True, Telemetry.string("Bounded"), Telemetry.string("max_steps"), r.depth.to_str(), "bounded", None, "", [], [])
+				Holds(r) => ("Holds", if (r.longest_run == 0) 1 else 4, Bool.True, Telemetry.string("Bounded"), Telemetry.string("max_steps"), r.longest_run.to_str(), "bounded", None, "", [], [])
+				Vacuous(_) => ("Vacuous", 1, Bool.False, Telemetry.string("Exhausted"), "null", "0", "unchecked", None, "", [], [])
+				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", "null", "unchecked", None, "", [], [])
 				Violated(v) => ("Violated", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				Deadlock(v) => ("Deadlock", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				Crashes(v) => ("Crashes", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", None, "crash", v.states, v.trace)
 				WeakProgressWitness(v) => ("WeakProgressWitness", 1, Bool.False, "null", "null", v.depth.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
 				GaveUp(v) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), v.depth.to_str(), "unchecked", None, "", [], [])
+			}
+			match res.verdict {
+				Vacuous(_) => note_no_step!()
+				Holds({ longest_run: 0, .. }) => note!("caveat", "no_step_taken", "The depth limit is 0, so no step was taken and nothing was tested. Raise `depth`.", [])
+				Holds({ depth, longest_run, .. }) if longest_run < depth =>
+					note!(
+						"info",
+						"longest_run",
+						"The longest run found has ${longest_run.to_str()} steps, although the bound is ${depth.to_str()}. The machine may stop there: check that it should.",
+						[("steps", longest_run.to_str()), ("depth", Telemetry.unsigned(depth))],
+					)
+				_ => {}
 			}
 			report_symbolic_run!({
 				mode: "symbolic_bmc",
@@ -6371,7 +6997,7 @@ run_bmc_target! = |config, certify_override| {
 				cx_trace,
 				rules: config.machine.rules,
 				claims: res.claims,
-				action_vacuity: [],
+				action_vacuity: res.action_vacuity,
 				check_goals: config.check_goals,
 				goal_count,
 				goals: res.goals,
@@ -6403,6 +7029,7 @@ run_prove_k_inductive_target! = |config, certify_override| {
 		Ok(res) => {
 			(verdict, status, safety_held, extent, bounded_reason, max_depth, k_bound, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
 				Proved(r) => ("Proved", 0, Bool.True, Telemetry.string("Proved"), "null", r.k.to_str(), r.k.to_str(), "held", None, "", [], [])
+				Vacuous(_) => ("Vacuous", 1, Bool.False, "null", "null", "0", "null", "unchecked", None, "", [], [])
 				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", config.max_k.to_str(), config.max_k.to_str(), "unchecked", None, "", [], [])
 				Violated(v) => ("Violated", 2, Bool.False, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				Deadlock(v) => ("Deadlock", 2, Bool.False, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
@@ -6412,6 +7039,11 @@ run_prove_k_inductive_target! = |config, certify_override| {
 				Stuck(v) => ("Stuck", 2, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				WeakProgressWitness(v) => ("WeakProgressWitness", 1, Bool.False, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
 				GaveUp(v) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), v.k.to_str(), v.k.to_str(), "unchecked", None, "", [], [])
+			}
+			match res.verdict {
+				Vacuous(_) => note_no_step!()
+				Proved({ reach_unchecked, .. }) => note_reach_unchecked!(reach_unchecked, res.action_vacuity, config.show_event)
+				_ => {}
 			}
 			report_symbolic_run!({
 				mode: "symbolic_k_inductive",
@@ -7147,28 +7779,30 @@ run_cross_check_trace = |concrete, symbolic, bridge, trace| {
 	Agreed({ states: $taken.len() + 1, steps: $taken.len(), extent: Trace })
 }
 
-run_cross_check_walk_bytes : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(U8) -> Model.CrossCheckVerdict(c_state, c_event)
+run_cross_check_walk : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(U8) -> { verdict : Model.CrossCheckVerdict(c_state, c_event), widest : U64 }
 	where [s_state.Solve.Symbolic, s_event.Solve.Symbolic, c_state.is_eq : c_state, c_state -> Bool, c_event.is_eq : c_event, c_event -> Bool]
-run_cross_check_walk_bytes = |concrete, symbolic, bridge, bytes| {
+run_cross_check_walk = |concrete, symbolic, bridge, bytes| {
+	var $widest = 0.U64
 	ctx = match prepare_cross_check(concrete, symbolic, bridge) {
 		Ok(c) => c
-		Err(discrepancy) => return Disagreed({ trace: [], discrepancy })
+		Err(discrepancy) => return { verdict: Disagreed({ trace: [], discrepancy }), widest: $widest }
 	}
 	var $c_state = concrete.init
 	var $s_state = match check_init_state(ctx) {
 		OkInit(s) => s
-		BadInit(discrepancy) => return Disagreed({ trace: [], discrepancy })
+		BadInit(discrepancy) => return { verdict: Disagreed({ trace: [], discrepancy }), widest: $widest }
 	}
 	var $taken = []
 	for byte in bytes {
 		enabled = (concrete.enabled)($c_state)
 		match check_state_guards_and_rest(ctx, $c_state, $s_state, enabled) {
-			BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+			BadCheck(discrepancy) => return { verdict: Disagreed({ trace: $taken, discrepancy }), widest: $widest }
 			OkCheck => {}
 		}
 		if enabled.is_empty() {
 			break
 		}
+		$widest = U64.max($widest, enabled.len())
 		ev = match enabled.get(byte.to_u64() % enabled.len()) {
 			Ok(chosen) => chosen
 			Err(_) => {
@@ -7176,7 +7810,7 @@ run_cross_check_walk_bytes = |concrete, symbolic, bridge, bytes| {
 			}
 		}
 		match check_transition_step(ctx, $c_state, $s_state, ev) {
-			BadStep(discrepancy) => return Disagreed({ trace: $taken.append(ev), discrepancy })
+			BadStep(discrepancy) => return { verdict: Disagreed({ trace: $taken.append(ev), discrepancy }), widest: $widest }
 			OkStep({ c_after, s_after }) => {
 				$c_state = c_after
 				$s_state = s_after
@@ -7186,10 +7820,10 @@ run_cross_check_walk_bytes = |concrete, symbolic, bridge, bytes| {
 	}
 	final_enabled = (concrete.enabled)($c_state)
 	match check_state_guards_and_rest(ctx, $c_state, $s_state, final_enabled) {
-		BadCheck(discrepancy) => return Disagreed({ trace: $taken, discrepancy })
+		BadCheck(discrepancy) => return { verdict: Disagreed({ trace: $taken, discrepancy }), widest: $widest }
 		OkCheck => {}
 	}
-	Agreed({ states: $taken.len() + 1, steps: $taken.len(), extent: Trace })
+	{ verdict: Agreed({ states: $taken.len() + 1, steps: $taken.len(), extent: Trace }), widest: $widest }
 }
 
 run_cross_check_applied : Model.Machine(c_state, c_event), Model.SymbolicMachine(s_state, s_event), Model.CrossCheckBridge(c_state, c_event, s_state, s_event), List(c_event) -> Model.CrossCheckVerdict(c_state, c_event)

@@ -10,36 +10,42 @@ and steer fuzz generators toward rare valid shapes.
 
 == Make sure a proof is not vacuous or over-constrained
 
+[#impossible-premises]
 === Catching impossible premises
 
 In boolean logic, `False => anything` is true. Suppose you tighten a guard and
-accidentally write `v.x.lt(5).both(v.x.gt(10)).implies(v.x.eq(99))`. Plain
-`Solve.prove` checks whether any assignment makes the implication false, finds
-none, and returns `Ok(Proved)`. No input can satisfy both bounds.
+accidentally write `v.x.lt(5).both(v.x.gt(10)).implies(v.x.eq(99))`. No input
+can satisfy both bounds, so the claim says nothing. Every form of `prove`
+returns `Vacuous` for it, not `Proved`. The same premise written as
+`premise.not().either(conclusion)` gets the same answer.
 
-Choose a check based on how you wrote the claim.
+The forms differ in what they tell you about the premises.
 
 `Solve.prove_when` / `Solve.prove_when_target`:: Separate the precondition
 (`given`) from the conclusion (`claim`). The engine proves `given => claim`,
 then solves for a concrete witness satisfying `given`. If `given` is
 unsatisfiable, it returns `Vacuous` instead of `Proved`; otherwise it returns
 `Proved({ witness, effort })`.
-`Solve.prove_checked`:: Works on any claim without splitting out `given`. After
-proving `claim`, it checks up to 32 distinct paths through conjunctions,
+`Solve.prove`, `Solve.prove_checked`:: Work without splitting out `given`. After
+proving `claim`, they check up to 32 distinct paths through conjunctions,
 implications and `if_else_claim` branches where one branch is literal `True`.
 An impossible premise path produces `Vacuous`. A witness establishes that the
 premises can hold together on that path. It says nothing about whether they
-are necessary to the conclusion.
+are necessary to the conclusion. `prove_checked` also returns the witnesses, and
+`folded: Bool.True` when the claim became true while its formula was built. A
+claim that compares a value with itself does that.
 `Solve.prove_target`:: Runs that exact structural vacuity check automatically
 (`vacuity: Check` by default). Set `vacuity: Ignore` only when a claim
 intentionally contains a disabled branch.
 
 `Incomplete` means the formula held but the structural check left work
 unverified. Inspect `checked_paths` for the number witnessed. `capped` means
-the claim exceeded 32 paths. `unsupported` lists positions such as `any`
-(disjunction) or another implication's antecedent. `disabled` marks a
-literal-false premise alongside an active conjunct. Split such claims into
-smaller checks or use `prove_when` with an explicit precondition.
+the claim exceeded 32 paths. `unsupported` lists premises in positions such as
+another implication's antecedent, and an `or` with a side that is always true,
+where the claim does not show whether that side was meant as a premise.
+`disabled` marks a literal-false premise alongside an active conjunct. Split
+such claims into smaller checks or use `prove_when` with an explicit
+precondition.
 
 [source,roc]
 ----
@@ -102,8 +108,14 @@ trusting the SAT solver, `Solve` supports *Binary LRAT proof certification*.
 The SAT solver (`rocsat`) emits a step-by-step unsatisfiability derivation with
 clause-ID hints, and the pure-Roc checker `LratCheck` replays every step
 against the exact bit-blasted CNF clauses with flat `List` storage and
-pre-allocation `Limits`. If any step fails validation or hits a proof cap,
-`Solve` aborts with `Err(InvalidProof(step_index))`.
+pre-allocation `Limits`. If a step fails validation, `Solve` returns
+`Err(InvalidProof(step_index))`: a fault in roc-star, not in your claim.
+
+A proof can also be too large to check, as it is for the 10-bit commutativity
+claim. Under `Auto` the claim is
+then `Proved` without a certificate. Under `Always` it is not settled: the
+result is `GaveUp`, and the suite reports it as `inconclusive`. Prove a smaller
+claim, or accept the uncertified proof.
 
 Certification is controlled by `Solve.Certify`:
 
@@ -122,7 +134,9 @@ the suite emits an info note (`solve_auto_certify_skipped`) showing the count
 and how to force certification.
 
 |`Always`
-|Always logs and checks a Binary LRAT proof on UNSAT regardless of formula size.
+|Always logs and checks a Binary LRAT proof on UNSAT, and never answers without
+one. With `--certify` this includes the last step of an `enumerate_target`, which
+shows that no further solution exists.
 Also activated across an entire suite run by passing `--certify` to
 `TARGET suite` or setting `ROC_STAR_SOLVE_CERTIFY=1`.
 
@@ -140,7 +154,15 @@ which returns `Ok(Proved({ proof_steps }))` when the proof checks out.
 Binary LRAT certification removes the SAT solver (`rocsat`) from the trusted
 computing base. What remains trusted is the front end that turns your Roc code
 into CNF: `SolveDsl`, term elaboration, and bit-blasting (plus the small pure-Roc
-`LratCheck` verifier itself). roc-star validates those front-end layers with
+`LratCheck` verifier itself).
+
+After each `Proved`, `Solve` also evaluates the claim at the ends of its ranges
+and on up to 256 fixed values. A value that breaks the claim means the front
+end built the wrong formula, and the answer is `Err(Disagreement)`. The note
+`solve_values_tried` gives the number of values. A very large claim is
+evaluated on fewer. This is a test of roc-star, not part of the proof.
+
+roc-star validates those front-end layers with
 exhaustive brute-force tests at small bit widths and a Z3 differential
 validation suite (sharing the same `EmitSmt2` dual-rail `QF_BV` translator
 exposed by `Solve.to_smt2`).
@@ -154,6 +176,7 @@ Applications cannot import `checker.roc`, and it is not part of the released
 platform bundle. Built-in certification in `Engine.roc` verifies `rocsat`
 `0.1.0` Binary LRAT proofs directly via `Engine.verify_lrat` and `LratCheck`.
 
+[#tie-symbolic-proofs-to-compiled-code]
 == Tie symbolic proofs to compiled code
 
 A proof only checks the symbolic expression inside `claim`. If you optimize
@@ -181,11 +204,35 @@ They build `given` and `symbolic` once over the declared free variables.
   as unsigned bit patterns of the declared width. The evaluator uses this
   assignment for both frozen terms. False premises reject inputs. Out-of-domain
   assignments fail the check.
-* Setting `seed: Seeded(lower)` lazily mints a valid starting `Fuzz.Example`
-  from `given` and the bound claim so the fuzz target starts from a known-good
-  witness.
+* `seed: Seeded(lower)` lets the check build its own inputs. It then always
+  runs a witness of `given` and the claim, the ends of every declared range,
+  and inputs on which a part that `symbolic` skips would crash. Without a seed
+  it runs only your examples and generator, and the proof carries the note
+  `solve_pair_without_seed`.
 * `certify` defaults to `Auto`, and `check_necessity: Bool.True` checks whether
   `given` was actually needed.
+
+A proof whose skipped parts can crash carries the note `solve_skipped_crash`
+with an input where that happens. It is information, not a failure: skipping
+the crash may be exactly what the guard is for. The paired check settles it by
+running the compiled function there. A value that is computed and never used is
+not in the term, so only the ends of the ranges can reveal it:
+
+[source,roc]
+----
+gap = |lo, hi| {
+    _span = hi - lo # Crashes when hi < lo. The proof cannot see it.
+    lo
+}
+----
+
+When the proof fails and the pair has a seed, the report also runs the compiled
+function on the counterexample and says one of these:
+
+* The function crashes or returns the same value there, so it fails too.
+* The symbolic copy disagrees with the function. Correct the copy: the failed
+  proof says nothing against the function.
+* The function could not be run on that input, and why.
 
 Here is the paired target of `examples/midpoint.roc`, using
 `Solve.prove_and_check_derived`:

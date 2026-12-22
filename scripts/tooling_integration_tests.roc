@@ -200,12 +200,13 @@ native_tests! = |root, source, temp| {
 	AutomationIO.run!("git", ["add", "."], source)?
 	fingerprint = LinkInputs.fingerprint!(source)?
 	library = Path.join(Project.Target.dir(Project.Target.X64Musl, source), "libc.a")
-	# Tooling is not an input: editing it never demands a release.
-	for name in ["README.md", "Blueprint.lock", "scripts/build_platform.roc"] {
+	# Neither tooling nor a dashboard package is an input: a change to one never
+	# demands a release.
+	for name in ["README.md", "Blueprint.lock", "scripts/build_platform.roc", "DASHBOARD_LICENSES.md", "report/app/main.roc", "sbom/composition.json"] {
 		AutomationIO.write!(Path.join(source, name), "edited\n".to_utf8())?
 		Script.require!(LinkInputs.fingerprint!(source)? == fingerprint, "${name} must not invalidate native inputs")?
 	}
-	for name in ["scripts/native-deps.json", "LICENSE", "src/macos_fuzzer_ext_functions.cpp", "src/fuzzer_command.cpp"] {
+	for name in ["scripts/native-deps.json", "LICENSE", "THIRD_PARTY_LICENSES.md", "src/macos_fuzzer_ext_functions.cpp", "src/fuzzer_command.cpp"] {
 		original = Path.read_bytes!(Path.join(source, name))?
 		AutomationIO.write!(Path.join(source, name), original.concat("changed\n".to_utf8()))?
 		Script.require!(LinkInputs.fingerprint!(source)? != fingerprint, "${name} must invalidate native inputs")?

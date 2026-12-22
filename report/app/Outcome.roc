@@ -397,7 +397,14 @@ Outcome := [].{
 			if !missed.is_empty() {
 				return "Goal `${Decode.text(missed.first() ?? [], "name")}` was not reached"
 			}
+			untested = Decode.rows(data, "rules").find_first(|r| Decode.text(r, "verdict") == "vacuous") ?? []
+			if !untested.is_empty() {
+				return "Rule `${Decode.text(untested, "name")}` was not tested, because its trigger never held"
+			}
 			verdict = Decode.text(run, "verdict")
+			if verdict == "Vacuous" or (verdict == "Holds" and Decode.text(run, "total_steps") == "0") {
+				return "No step was taken, so no rule was tested"
+			}
 			if verdict == "Crashed" {
 				last_step = trace.last() ?? []
 				event = Decode.text(last_step, "event_name")
@@ -587,7 +594,7 @@ Outcome := [].{
 		"Found" => "A solution was found where none was expected"
 		"None" => "No solution exists where one was expected"
 		"GaveUp" => "The solver reached its work limit before it found an answer"
-		"Incomplete" => "The solver reached its work limit before it had checked every condition"
+		"Incomplete" => "The claim was not broken, but its conditions could not all be checked"
 		"Disabled" => "One of the claim's conditions is always false, so the claim was not checked"
 		"InvalidProof" => "The solver's proof failed an independent check. This is a fault in roc-star, not in your code"
 		"Disagreement" => "The solver's answer did not hold when run with real values. This is a fault in roc-star, not in your code"
@@ -662,6 +669,7 @@ Outcome := [].{
 			{ text: "Not reached in the part checked", tone: Caution }
 		}
 		"unreached_bounded" => { text: "Not reached in the part checked", tone: Caution }
+		"vacuous" => { text: "Not tested: its trigger never held", tone: Caution }
 		"assumption" => { text: "Assumed, not checked", tone: Neutral }
 		"unchecked" => { text: "Not checked", tone: Caution }
 		_ => { text: "Not recorded", tone: Neutral }
@@ -1264,7 +1272,7 @@ expect {
 ## A bounded search wrote `held` before 0.12: evidence/apps/model.sqlite target 1.
 expect Outcome.rule_verdict({ verdict: "held", extent: "Bounded" }) == { text: "Not broken in the part checked", tone: Caution }
 expect Outcome.rule_verdict({ verdict: "held", extent: "Exhausted" }).tone == Good
-expect ["unchecked", "bounded", "conditional", "unreached_bounded", "", "brand_new"].all(|verdict| Outcome.rule_verdict({ verdict, extent: "Exhausted" }).tone != Good)
+expect ["unchecked", "bounded", "conditional", "vacuous", "unreached_bounded", "", "brand_new"].all(|verdict| Outcome.rule_verdict({ verdict, extent: "Exhausted" }).tone != Good)
 expect Outcome.rule_verdict({ verdict: "unreached", extent: "Bounded" }).text == "Not reached in the part checked"
 
 ## The codes from the issue are never shown as they are.

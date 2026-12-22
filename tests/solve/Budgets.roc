@@ -4,7 +4,7 @@ import star.Solve
 Budgets := [].{
 	Pair : { a : Solve.Uint, b : Solve.Uint }
 
-	Answer : Try([Proved, Refuted(Pair), Crashes(Pair), GaveUp(Solve.Effort)], Solve.Problem)
+	Answer : Try([Proved, Vacuous({ effort : Solve.Effort }), Incomplete(Solve.UncheckedPremises), Refuted(Pair), Crashes(Pair), GaveUp(Solve.Effort)], Solve.Problem)
 
 	## Multiplication does not care about the order of its operands. True at
 	## every width, and a question SAT solvers are bad at: each bit more makes
@@ -17,7 +17,7 @@ Budgets := [].{
 	)
 
 	## The same claim through `prove`, which has no budget to set.
-	times_commutes_unbounded : U8 -> Try([Proved, Refuted(Pair), Crashes(Pair)], Solve.Problem)
+	times_commutes_unbounded : U8 -> Try(Solve.Verdict(Pair), Solve.Problem)
 	times_commutes_unbounded = |width| Solve.prove(
 		{ a: Solve.uint(width), b: Solve.uint(width) }.Solve,
 		|v| v.a.times_wrap(v.b).eq(v.b.times_wrap(v.a)),

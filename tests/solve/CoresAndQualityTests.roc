@@ -7,7 +7,7 @@ import star.Target
 CoresAndQualityTests := [].{
 	# -- #135 helpers --------------------------------------------------------
 
-	table_read_over_write : U8 -> Try([Proved, Refuted({ items : List(Solve.Uint), idx : Solve.Uint, other : Solve.Uint, val : Solve.Uint }), Crashes({ items : List(Solve.Uint), idx : Solve.Uint, other : Solve.Uint, val : Solve.Uint })], Solve.Problem)
+	table_read_over_write : U8 -> Try(Solve.Verdict({ items : List(Solve.Uint), idx : Solve.Uint, other : Solve.Uint, val : Solve.Uint }), Solve.Problem)
 	table_read_over_write = |len| {
 		vars = {
 			items: Solve.several(Solve.uint(4), len.to_u64()),
@@ -275,7 +275,7 @@ expect {
 }
 
 # ===========================================================================
-# #139: Opt-in DRUP Certification API
+# #139: Opt-in LRAT Certification API
 # ===========================================================================
 
 expect {
@@ -672,11 +672,14 @@ expect {
 				and c.name() == "midpoint-check" and c.kind() == Property
 				and c.paired_target() == "midpoint-proof"
 				and c.goals() == ["precondition satisfied", "symbolic and concrete agreed"]
-				and c.example_count() == 1
+				# The witness, then the four corners of two ranges.
+				and c.example_count() == 5
 				and c.example(0).name == "midpoint-witness"
-				and c.show(c.example(0).bytes) != ""
-				and dc.example_count() == 1
-				and dc.show(dc.example(0).bytes) != ""
+				and c.example(4).name == "midpoint-boundary-4"
+				and [0, 1, 2, 3, 4].all(|i| c.show(c.example(i).bytes) != "")
+				and dc.example_count() == 5
+				# Corners with `b` at 0 were moved to values that meet `given`.
+				and [0, 1, 2, 3, 4].all(|i| !dc.show(dc.example(i).bytes).contains("b: 0"))
 				and sc.name() == "signed-add-check" and sc.paired_target() == "signed-add-proof"
 				and cc.name() == "signed-lt-check" and cc.paired_target() == "signed-lt-proof"
 		_ => Bool.False
@@ -1076,4 +1079,82 @@ expect {
 	check(Solve.u8_in(0, 256)) == InvalidAssignment(0)
 		and check(Solve.uint(0)) == InvalidAssignment(0)
 		and check(Solve.uint(65)) == InvalidAssignment(0)
+}
+
+# ===========================================================================
+# What `Proved` promises: premises that can hold, and only what a term runs
+# ===========================================================================
+
+below_and_above = |v| v.x.lt(5).both(v.x.gt(10))
+
+between = |v| v.x.gt(5).both(v.x.lt(10))
+
+is_vacuous = |answer| match answer {
+	Ok(Vacuous(_)) => Bool.True
+	_ => Bool.False
+}
+
+is_incomplete = |answer| match answer {
+	Ok(Incomplete(_)) => Bool.True
+	_ => Bool.False
+}
+
+proved_byte = |claim| Solve.prove(Solve.map(Solve.u8, |x| { x: x }), claim)
+
+## Every way to say "p implies q" gives the same answer.
+expect is_vacuous(proved_byte(|v| below_and_above(v).implies(v.x.eq(99))))
+expect is_vacuous(proved_byte(|v| below_and_above(v).not().either(v.x.eq(99))))
+expect is_vacuous(proved_byte(|v| v.x.eq(99).either(below_and_above(v).not())))
+expect is_vacuous(proved_byte(|v| Solve.any([v.x.lt(5).not(), v.x.gt(10).not(), v.x.eq(99)])))
+expect is_vacuous(proved_byte(|v| Solve.all([v.x.lt(5), v.x.gt(10), v.x.neq(99)]).not()))
+expect is_vacuous(proved_byte(|v| below_and_above(v).shared().not().either(v.x.eq(99))))
+expect is_vacuous(proved_byte(|v| "not (${v.x} < 5 and ${v.x} > 10) or ${v.x} == 99"))
+expect proved_byte(|v| between(v).implies(v.x.neq(99))) == Ok(Proved)
+expect proved_byte(|v| between(v).not().either(v.x.neq(99))) == Ok(Proved)
+expect proved_byte(|v| Solve.any([v.x.lte(5), v.x.gte(10), v.x.neq(99)])) == Ok(Proved)
+
+## A counterexample comes before an impossible premise elsewhere in the claim.
+expect proved_byte(|v| below_and_above(v).implies(v.x.eq(99)).both(v.x.neq(7))) == Ok(Refuted({ x: 7 }))
+
+## `x.neq(y)` may be a premise written with `not` or a plain side of an `or`.
+## When it is always true, the answer says that instead of guessing.
+expect is_incomplete(Solve.prove(Solve.map(Solve.u8_in(10, 20), |x| { x: x }), |v| v.x.neq(5).either(v.x.eq(99))))
+expect Solve.prove(Solve.map(Solve.u8_in(10, 20), |x| { x: x }), |v| v.x.neq(15).either(v.x.eq(15))) == Ok(Proved)
+
+## Two things that never happen together are not a premise and a conclusion.
+expect proved_byte(|v| v.x.lt(5).both(v.x.gt(10)).not()) == Ok(Proved)
+
+## An impossible premise around such a side is still impossible.
+expect is_vacuous(proved_byte(|v| below_and_above(v).implies(v.x.neq(1).either(v.x.eq(99)))))
+
+## The other forms of `prove` answer alike.
+expect {
+	vars = Solve.map(Solve.u8, |x| { x: x })
+	claim = |v| below_and_above(v).implies(v.x.eq(99))
+	within = match Solve.prove_within(vars, claim, 1_000) {
+		Ok(Vacuous(_)) => Bool.True
+		_ => Bool.False
+	}
+	certified = match Solve.prove_certified({ vars, claim }) {
+		Ok(Vacuous(_)) => Bool.True
+		_ => Bool.False
+	}
+	detailed = match Solve.prove_detailed(vars, claim, 1_000) {
+		Ok({ outcome: Vacuous(_), .. }) => Bool.True
+		_ => Bool.False
+	}
+	unchecked = match Solve.prove_detailed_with(vars, claim, { check_premises: Bool.False }) {
+		Ok({ outcome: Proved, .. }) => Bool.True
+		_ => Bool.False
+	}
+	within and certified and detailed and unchecked
+}
+
+## `folded` marks a claim that never reached the solver.
+expect {
+	folded = |claim| match Solve.prove_checked({ vars: Solve.map(Solve.u8, |x| { x: x }), claim }) {
+		Ok(Proved(found)) => found.folded
+		_ => Bool.False
+	}
+	folded(|v| v.x.eq(v.x)) and !folded(|v| v.x.plus_wrap(1).minus_wrap(1).eq(v.x))
 }

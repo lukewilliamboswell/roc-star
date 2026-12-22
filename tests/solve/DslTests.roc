@@ -169,8 +169,9 @@ expect Solve.prove(
 	|v| "(not ${v.x} < ${v.y}) <=> (${v.x} >= ${v.y}) and (not ${v.x} == ${v.y} <=> ${v.x} != ${v.y})",
 ) == Ok(Proved)
 
-# `H => A <=> B` parses as `H => (A <=> B)` and `=>` is right-associative
-expect ("false => true <=> false".Solve.Claim).eval() == Ok(Bool.True)
+# Brackets choose a reading of `H => A <=> B`, and `=>` is right-associative
+expect ("false => (true <=> false)".Solve.Claim).eval() == Ok(Bool.True)
+expect ("(false => true) <=> false".Solve.Claim).eval() == Ok(Bool.False)
 expect ("false => false => false".Solve.Claim).eval() == Ok(Bool.True)
 
 ## `a < b == true`, parenthesized `(a < b) == (b < c)`, `a == b <= c`, `a <= b == c`
@@ -355,6 +356,8 @@ expect {
 		and is_bad_quote(Solve.Claim.from_quote("let a = 1 in let b = 2 in let c = 3 in a != b != c"), "cannot chain '!='")
 		and is_bad_quote(Solve.Claim.from_quote("let a = 1 in let b = 2 in let c = 3 in a == b != c"), "cannot chain '!='")
 		and is_bad_quote(Solve.Claim.from_quote("true <=> false <=> true"), "cannot chain '<=>'")
+		and is_bad_quote(Solve.Claim.from_quote("false => true <=> false"), "write 'a => (b <=> c)' or '(a => b) <=> c'")
+		and is_bad_quote(Solve.Claim.from_quote("false <=> true => false"), "write '(a <=> b) => c' or 'a <=> (b => c)'")
 		and is_bad_quote(Solve.Claim.from_quote("true == false == true"), "cannot chain '==' on Claim")
 		and is_bad_quote(Solve.Claim.from_quote("!true"), "use 'not'")
 		and is_bad_quote(Solve.Claim.from_quote("1 +% 2 == 3"), "plus_wrap")

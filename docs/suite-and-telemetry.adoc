@@ -263,6 +263,12 @@ even when the solver found no counterexample. See
 xref:quality.adoc#coverage-limits[Coverage limits] for how to interpret these
 results.
 
+`Ctrl-C` ends the suite with exit code 130 and keeps what it has recorded.
+Checks that it did not start or finish are listed as `not run`: they are neither
+passes nor failures. The suite, its workers and the live report always end
+together, also when the suite is killed. To keep a suite running after you close
+the terminal, start it with `nohup`.
+
 Open the browser report with `TARGET serve results.sqlite`:
 
 * The overview says how many checks need attention, then lists each check with
@@ -341,7 +347,8 @@ wall time. A single measurement has unknown dispersion.
 
 The finished `results.sqlite` is a self-contained artifact containing captured
 inputs and source text. Finished targets remain recorded even if a later worker
-crashes. `serve` listens on `127.0.0.1` only; pass `--port=N` to pick a port
+crashes. `serve` listens on `127.0.0.1` only; pass `--port=N` to pick a port,
+`--port=0` to let the system pick a free one,
 and `--no-open` to print the URL without launching a browser.
 
 [#sqlite-observatory-views]
@@ -367,6 +374,10 @@ vacuity/necessity/Binary LRAT counts, model extent/reduction/dead-event counts,
 `trust_level`, `repair_class`, `failure_mode`, `failure_reason`, and
 `summary_line`.
 
+|`v_not_run`
+|Targets that were not checked because the run ended first: `target_name`,
+`kind`, `status`, and `stopped_by`. `v_repair_queue` leaves them out.
+
 |`v_suite_overview`
 |Execution order and timing: `seq_order`, `name`, `kind`, `module_hint`,
 `status`, `trust_level`, `started_ms`, `duration_ms`, `failure_reason`, and
@@ -374,10 +385,12 @@ vacuity/necessity/Binary LRAT counts, model extent/reduction/dead-event counts,
 
 |`v_spec_mutation_score`
 |Per-mutant-target score (`total_mutants`, `killed_mutants`,
-`survived_mutants`, `crashed_mutants`, `errored_mutants`, `baseline_ok`,
+`survived_mutants`, `crashed_mutants`, `errored_mutants`, `not_run_mutants`,
+`baseline_ok`,
 `mutation_score_pct`) for `model_mutants` and `fuzz_mutants`; `spec_mutants`
 exposes individual mutant rows. The score is `NULL` when the checks do not pass
-without a mutant, because then no mutant is tried.
+without a mutant, because then no mutant is tried, and when the run ended before
+every mutant was tried.
 
 |`v_fuzz_health`, `v_fuzz_goal_gaps`
 |Acceptance/rejection counts, `finding_count`, `finding_kinds`,
@@ -442,6 +455,13 @@ not run. It is `NULL` when nothing failed. For a fuzz finding, `fuzz_findings`
 also has the parts: `contract_expected` and `contract_actual` for a crash
 contract, and `budget_metric`, `budget_limit` and `budget_value` for a budget.
 
+`targets.stopped_by` says what ended a target from outside, which is no fault of
+your program: `interrupted` (Ctrl-C), `deadline` (`--timeout`), `signal` (another
+program killed the worker) or `host` (roc-star could not run or record it).
+
+While a suite runs, `run_meta.status` is `running`. If the suite was killed, it
+stays `running`: such a recording is not complete, whatever its targets say.
+
 A model search that did not cover every state decides less than one that did,
 and `model_rules.verdict` says so:
 
@@ -455,6 +475,10 @@ and `model_rules.verdict` says so:
 |`bounded`, `conditional`
 |Nothing broke the rule in the states that were searched. A limit stopped the
 search, or the result depends on a reduction or a state fingerprint.
+
+|`vacuous`
+|The search covered every state and the trigger of this `leads_to` rule held in
+none of them, so the rule was not tested. The target is `inconclusive`.
 
 |`unreached`
 |The search covered every state and none satisfies the goal.
@@ -507,6 +531,9 @@ when the command itself fails. Every report uses the same sections:
 * `## Findings`, ordered by priority (`repair_class`, failure mode, saved
   witness or diagnostic detail, and a `verify_fix` command that fails until the
   finding is fixed);
+* `## Not run`, for a suite that ended early: the targets that it did not check
+  (`not_run` in JSON). A report of such a run never has exit code 0, and that of
+  an interrupted run has 130;
 * `## Limits`, one line for each factor limiting what the result proves; and
 * `## Next commands` (plus `## Passed` for suites).
 
@@ -515,7 +542,7 @@ Example output from `TARGET report results.sqlite --agent`:
 [source,markdown]
 ----
 # roc-star suite: results.sqlite
-verdict: findings (exit 1): 3 target(s) (1 verified, 0 bounded, 0 improved, 2 finding, 0 inconclusive, 0 error)
+verdict: findings (exit 1): 3 target(s) (1 verified, 0 bounded, 0 improved, 2 finding, 0 inconclusive, 0 error, 0 not run)
 trust: full
 repair_classes: code_defect, spec_or_invariant_defect
 schema: roc-star-db/2 | db: results.sqlite | instrumented: yes | metric: instructions

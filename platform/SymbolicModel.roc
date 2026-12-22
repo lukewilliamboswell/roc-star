@@ -68,8 +68,16 @@ SymbolicModel := [].{
 		Disagreement,
 	]
 
+	## - `Proved`: every rule holds in every reachable state. `reach_unchecked`
+	##   lists the index of each action not known to be possible in `init`.
+	##   Such an action may need other steps first, or may never happen in any
+	##   run: the proof does not say which.
+	## - `Vacuous`: no action can happen in `init`, so no rule was tested.
+	## - `VacuousAction`: no state that satisfies the `always` rules enables
+	##   this action.
 	InductionVerdict(state, event) : [
-		Proved({ actions_checked : U64, effort : Solve.Effort }),
+		Proved({ actions_checked : U64, reach_unchecked : List(U64), effort : Solve.Effort }),
+		Vacuous({ reason : [NoStep], effort : Solve.Effort }),
 		VacuousAction({ action_index : U64, effort : Solve.Effort }),
 		BaseViolated({ rule : Str, state : state }),
 		BaseCrashes({ rule : Str, state : state }),
@@ -81,17 +89,28 @@ SymbolicModel := [].{
 		GaveUp({ phase : [Step(U64), Rest, ConfirmWitness(U64), Vacuity(U64)], effort : Solve.Effort }),
 	]
 
+	## - `Holds`: no run of at most `depth` steps breaks a rule. `longest_run`
+	##   is the length of the longest run the solver found, so a machine that
+	##   always stops earlier shows it.
+	## - `Vacuous`: no action can happen in `init`, so no rule was tested.
+	## - `VacuousAction`: no state that satisfies the `always` rules enables
+	##   this action.
 	BmcVerdict(state, event) : [
-		Holds({ depth : U64, effort : Solve.Effort }),
+		Holds({ depth : U64, longest_run : U64, effort : Solve.Effort }),
+		Vacuous({ reason : [NoStep], effort : Solve.Effort }),
+		VacuousAction({ action_index : U64, effort : Solve.Effort }),
 		Violated({ depth : U64, rule : Str, trace : List(event), states : List(state) }),
 		Deadlock({ depth : U64, rule : Str, trace : List(event), states : List(state) }),
 		Crashes({ depth : U64, trace : List(event), states : List(state) }),
 		WeakProgressWitness({ depth : U64, action_index : U64, trace : List(event), states : List(state), missed_event : event }),
-		GaveUp({ depth : U64, phase : [Step, Rest, ConfirmWitness(U64)], effort : Solve.Effort }),
+		GaveUp({ depth : U64, phase : [Step, Rest, ConfirmWitness(U64), Vacuity(U64)], effort : Solve.Effort }),
 	]
 
+	## `Proved`, `Vacuous` and `VacuousAction` mean what they mean in
+	## [`InductionVerdict`](#SymbolicModel.InductionVerdict).
 	KInductionVerdict(state, event) : [
-		Proved({ k : U64, effort : Solve.Effort }),
+		Proved({ k : U64, reach_unchecked : List(U64), effort : Solve.Effort }),
+		Vacuous({ reason : [NoStep], effort : Solve.Effort }),
 		VacuousAction({ action_index : U64, effort : Solve.Effort }),
 		Violated({ depth : U64, rule : Str, trace : List(event), states : List(state) }),
 		Deadlock({ depth : U64, rule : Str, trace : List(event), states : List(state) }),
@@ -154,11 +173,12 @@ SymbolicModel := [].{
 		check_goals : [Ignore, CheckWithin(U64)] ?? Ignore,
 	}
 
-	## Horizon, budget, certification, and goal options for symbolic bounded model checking.
+	## Horizon, budget, certification, vacuity, and goal options for symbolic bounded model checking.
 	BmcOptions := {
 		depth : U64,
 		budget : U64 ?? Solve.default_budget,
 		certify : Solve.Certify ?? Off,
+		vacuity : [Check, Ignore] ?? Check,
 		check_goals : [Ignore, CheckWithin(U64)] ?? Ignore,
 	}
 
@@ -267,9 +287,7 @@ SymbolicModel := [].{
 		}
 
 		if machine.actions.is_empty() {
-			goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
-			$tracker = goal_res.tracker
-			return Ok({ verdict: Proved({ actions_checked: 0, effort: $tracker.effort }), claims: $tracker.claims, counterexample: NoCounterexample, action_vacuity: [], goals: goal_res.goals })
+			return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, counterexample: NoCounterexample, action_vacuity: [], goals: [] })
 		}
 
 		# 3. Induction step: check each action independently.
@@ -390,12 +408,19 @@ SymbolicModel := [].{
 			}
 		}
 
-		# 6. Optional goal witness synthesis under remaining conflict budget.
+		# 6. A guard that some allowed state satisfies may still hold in no run.
+		first = first_steps(machine, unit_events, $tracker)?
+		$tracker = first.tracker
+		if first.none_possible {
+			return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, counterexample: NoCounterexample, action_vacuity, goals: [] })
+		}
+
+		# 7. Optional goal witness synthesis under remaining conflict budget.
 		goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
 		$tracker = goal_res.tracker
 
 		Ok({
-			verdict: Proved({ actions_checked: $checked, effort: $tracker.effort }),
+			verdict: Proved({ actions_checked: $checked, reach_unchecked: first.unchecked, effort: $tracker.effort }),
 			claims: $tracker.claims,
 			counterexample: NoCounterexample,
 			action_vacuity,
@@ -415,6 +440,7 @@ SymbolicModel := [].{
 		{
 			verdict : BmcVerdict(state, event),
 			claims : List(ClaimMetric),
+			action_vacuity : List(ActionVacuity(event)),
 			goals : List(GoalCheck(state, event)),
 		},
 		Problem,
@@ -429,18 +455,21 @@ SymbolicModel := [].{
 		$tracker = zero.tracker
 		match zero.result {
 			OkZero => {}
-			ViolatedZero(v) => return Ok({ verdict: Violated(v), claims: $tracker.claims, goals: [] })
-			DeadlockZero(v) => return Ok({ verdict: Deadlock(v), claims: $tracker.claims, goals: [] })
-			CrashesZero(v) => return Ok({ verdict: Crashes(v), claims: $tracker.claims, goals: [] })
-			WeakWitnessZero(v) => return Ok({ verdict: WeakProgressWitness(v), claims: $tracker.claims, goals: [] })
+			ViolatedZero(v) => return Ok({ verdict: Violated(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
+			DeadlockZero(v) => return Ok({ verdict: Deadlock(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
+			CrashesZero(v) => return Ok({ verdict: Crashes(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
+			WeakWitnessZero(v) => return Ok({ verdict: WeakProgressWitness(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
 			ConfirmGaveUpZero(action_index) =>
-				return Ok({ verdict: GaveUp({ depth: 0, phase: ConfirmWitness(action_index), effort: $tracker.effort }), claims: $tracker.claims, goals: [] })
+				return Ok({ verdict: GaveUp({ depth: 0, phase: ConfirmWitness(action_index), effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
 		}
 
-		if machine.actions.is_empty() or depth == 0 {
+		if depth == 0 {
 			goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
 			$tracker = goal_res.tracker
-			return Ok({ verdict: Holds({ depth, effort: $tracker.effort }), claims: $tracker.claims, goals: goal_res.goals })
+			return Ok({ verdict: Holds({ depth, longest_run: 0, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: goal_res.goals })
+		}
+		if machine.actions.is_empty() {
+			return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
 		}
 
 		var $d = 1
@@ -451,17 +480,43 @@ SymbolicModel := [].{
 				OkDepth => {
 					$d = $d + 1
 				}
-				ViolatedDepth(v) => return Ok({ verdict: Violated(v), claims: $tracker.claims, goals: [] })
-				DeadlockDepth(v) => return Ok({ verdict: Deadlock(v), claims: $tracker.claims, goals: [] })
-				CrashesDepth(v) => return Ok({ verdict: Crashes(v), claims: $tracker.claims, goals: [] })
-				WeakWitnessDepth(v) => return Ok({ verdict: WeakProgressWitness(v), claims: $tracker.claims, goals: [] })
-				GaveUpDepth(phase) => return Ok({ verdict: GaveUp({ depth: $d, phase, effort: $tracker.effort }), claims: $tracker.claims, goals: [] })
+				ViolatedDepth(v) => return Ok({ verdict: Violated(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
+				DeadlockDepth(v) => return Ok({ verdict: Deadlock(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
+				CrashesDepth(v) => return Ok({ verdict: Crashes(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
+				WeakWitnessDepth(v) => return Ok({ verdict: WeakProgressWitness(v), claims: $tracker.claims, action_vacuity: [], goals: [] })
+				GaveUpDepth(phase) => return Ok({ verdict: GaveUp({ depth: $d, phase, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
 			}
 		}
 
+		# A bound that no run reaches makes every claim above true of nothing.
+		run = longest_run(machine, rules, depth, $tracker)?
+		$tracker = run.tracker
+		match run.found {
+			NoRun => return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
+			RunGaveUp => return Ok({ verdict: GaveUp({ depth: 1, phase: Step, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
+			RunOf(_) => {}
+		}
+		action_vacuity = match cfg.vacuity {
+			Ignore => []
+			Check => {
+				vac = check_action_vacuity(machine, unit_events, $tracker)?
+				$tracker = vac.tracker
+				match vac.outcome {
+					AllSatisfiable => vac.results
+					FoundVacuous(action_index) =>
+						return Ok({ verdict: VacuousAction({ action_index, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: vac.results, goals: [] })
+					VacuityGaveUp(action_index) =>
+						return Ok({ verdict: GaveUp({ depth, phase: Vacuity(action_index), effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: vac.results, goals: [] })
+				}
+			}
+		}
+		length = match run.found {
+			RunOf(steps) => steps
+			_ => 0
+		}
 		goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
 		$tracker = goal_res.tracker
-		Ok({ verdict: Holds({ depth, effort: $tracker.effort }), claims: $tracker.claims, goals: goal_res.goals })
+		Ok({ verdict: Holds({ depth, longest_run: length, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity, goals: goal_res.goals })
 	}
 
 	prove_k_inductive : Machine(state, event), KInductiveOptions -> Try(KInductionVerdict(state, event), Problem)
@@ -509,9 +564,7 @@ SymbolicModel := [].{
 		}
 
 		if machine.actions.is_empty() {
-			goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
-			$tracker = goal_res.tracker
-			return Ok({ verdict: Proved({ k: 1, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: goal_res.goals })
+			return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
 		}
 
 		var $k = 1
@@ -796,7 +849,28 @@ FindDetailedResult(v) : {
 }
 
 solve_prove_detailed_with : Solve.Vars(v), (v -> Solve.Claim), Solve.DetailedOptions -> Try(ProveDetailedResult(v), Solve.Problem)
-solve_prove_detailed_with = |vars, claim, opts| Solve.prove_detailed_with(vars, claim, opts)
+solve_prove_detailed_with = |vars, claim, opts| {
+	# The guards of a step have their own query for whether they can hold, so
+	# the search for values that satisfy the premises is off here.
+	res = Solve.prove_detailed_with(vars, claim, { budget: opts.budget, certify: opts.certify, check_premises: Bool.False })?
+	outcome = match res.outcome {
+		Proved => Proved
+		Refuted(v) => Refuted(v)
+		Crashes(v) => Crashes(v)
+		GaveUp(spent) => GaveUp(spent)
+		Vacuous(_) | Incomplete(_) => return Err(Malformed)
+	}
+	Ok({
+		outcome,
+		effort: res.effort,
+		bits: res.bits,
+		vars: res.vars,
+		clauses: res.clauses,
+		definitions: res.definitions,
+		certified: res.certified,
+		proof_steps: res.proof_steps,
+	})
+}
 
 solve_find_detailed_with : Solve.Vars(v), (v -> Solve.Claim), Solve.DetailedOptions -> Try(FindDetailedResult(v), Solve.Problem)
 solve_find_detailed_with = |vars, claim, opts| Solve.find_detailed_with(vars, claim, opts)
@@ -1093,10 +1167,15 @@ finish_k_inductive_proved = |machine, unit_events, cfg, k, tracker| {
 			}
 		}
 	}
+	first = first_steps(machine, unit_events, $tracker)?
+	$tracker = first.tracker
+	if first.none_possible {
+		return Ok({ verdict: Vacuous({ reason: NoStep, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity, goals: [] })
+	}
 	goal_res = maybe_check_goals(machine, cfg.check_goals, $tracker)?
 	$tracker = goal_res.tracker
 	Ok({
-		verdict: Proved({ k, effort: $tracker.effort }),
+		verdict: Proved({ k, reach_unchecked: first.unchecked, effort: $tracker.effort }),
 		claims: $tracker.claims,
 		action_vacuity,
 		goals: goal_res.goals,
@@ -1152,6 +1231,52 @@ check_action_vacuity = |machine, unit_events, tracker| {
 		$idx = $idx + 1
 	}
 	Ok({ outcome: AllSatisfiable, results: $results, tracker: $tracker })
+}
+
+## Which actions can happen in `init`. An action that can is part of a run, and
+## when none can there is no run to speak of. For any other action, only a
+## search from `init` could tell whether it ever happens, so it is `unchecked`.
+## So is one that the solver gave up on, which never counts as impossible.
+first_steps : SymbolicModel.Machine(state, event), List([Unit(event), NonUnit]), Tracker -> Try({ none_possible : Bool, unchecked : List(U64), tracker : Tracker }, SymbolicModel.Problem)
+first_steps = |machine, unit_events, tracker| {
+	var $tracker = tracker
+	var $unchecked = []
+	var $none_possible = Bool.True
+	var $idx = 0
+	for act in machine.actions {
+		can_happen = match unit_events.get($idx) {
+			Ok(Unit(ev)) => match (act.guard)(machine.init, ev).eval() {
+				Ok(Bool.True) => Yes
+				Ok(Bool.False) => No
+				Err(_) => Unknown
+			}
+			_ => if exhausted($tracker) {
+				Unknown
+			} else {
+				ran = run_find($tracker, "first_step_action_${$idx.to_str()}", "symbolic_first_step", act.event, |ev| (act.guard)(machine.init, ev))?
+				$tracker = ran.tracker
+				match ran.outcome {
+					Found(_) => Yes
+					None => No
+					GaveUp(_) => Unknown
+				}
+			}
+		}
+		match can_happen {
+			Yes => {
+				$none_possible = Bool.False
+			}
+			No => {
+				$unchecked = $unchecked.append($idx)
+			}
+			Unknown => {
+				$none_possible = Bool.False
+				$unchecked = $unchecked.append($idx)
+			}
+		}
+		$idx = $idx + 1
+	}
+	Ok({ none_possible: $none_possible, unchecked: $unchecked, tracker: $tracker })
 }
 
 ordered_goal_names : SymbolicModel.SortedRules(state, event, Solve.Claim) -> List(Str)
@@ -1633,6 +1758,62 @@ check_depth_zero = |machine, rules, unit_events, tracker| {
 		}
 	}
 	Ok({ result: OkZero, tracker: $tracker })
+}
+
+## The length of a longest run of at most `depth` steps that keeps the rules.
+## Every start of a run is a run, so halving finds it, and one question is
+## enough when a run reaches `depth`. A question the budget cuts short counts
+## as no answer, so the length found may be less than the longest.
+longest_run : SymbolicModel.Machine(state, event), SymbolicModel.SortedRules(state, event, Solve.Claim), U64, Tracker -> Try({ found : [NoRun, RunOf(U64), RunGaveUp], tracker : Tracker }, SymbolicModel.Problem)
+longest_run = |machine, rules, depth, tracker| {
+	var $tracker = tracker
+	var $gave_up = Bool.False
+	var $known = 0.U64
+	var $beyond = depth + 1
+	var $try = depth
+	while $known + 1 < $beyond {
+		if exhausted($tracker) {
+			$gave_up = Bool.True
+			break
+		}
+		vars = Solve.several(step_choice_vars(machine.actions), $try)
+		claim = |choices| {
+			var $cur = machine.init
+			var $steps = []
+			for choice in choices {
+				$steps = $steps.append(chosen_guard(machine.actions, $cur, choice))
+				next = chosen_step(machine, $cur, choice)
+				$steps = $steps.append(checked_successor(machine, $cur, choice, next))
+				$steps = $steps.append(all_always(rules.always, next))
+				$steps = $steps.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
+				$cur = next
+			}
+			Solve.all($steps)
+		}
+		ran = run_find($tracker, "bmc_run_${$try.to_str()}", "symbolic_bmc_run", vars, claim)?
+		$tracker = ran.tracker
+		match ran.outcome {
+			Found(_) => {
+				$known = $try
+			}
+			None => {
+				$beyond = $try
+			}
+			GaveUp(_) => {
+				$gave_up = Bool.True
+				$beyond = $try
+			}
+		}
+		$try = $known + ($beyond - $known) // 2
+	}
+	found = if $known > 0 {
+		RunOf($known)
+	} else if $gave_up {
+		RunGaveUp
+	} else {
+		NoRun
+	}
+	Ok({ found, tracker: $tracker })
 }
 
 DepthResult(state, event) : [

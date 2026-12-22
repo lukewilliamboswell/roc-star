@@ -14,7 +14,7 @@ Midpoint := [].{
 
 	## For every ordered pair of `U32`s, does `middle` stay between them
 	## without crashing?
-	stays_between : (Solve.Uint, Solve.Uint -> Solve.Uint) -> Try([Proved, Refuted(Bounds), Crashes(Bounds)], Solve.Problem)
+	stays_between : (Solve.Uint, Solve.Uint -> Solve.Uint) -> Try(Solve.Verdict(Bounds), Solve.Problem)
 	stays_between = |middle| Solve.prove(
 		{ lo: Solve.u32, hi: Solve.u32 }.Solve,
 		|v| {
@@ -24,7 +24,7 @@ Midpoint := [].{
 	)
 
 	## Is `careful` the true midpoint, computed with a bit to spare?
-	is_the_midpoint : {} -> Try([Proved, Refuted(Bounds), Crashes(Bounds)], Solve.Problem)
+	is_the_midpoint : {} -> Try(Solve.Verdict(Bounds), Solve.Problem)
 	is_the_midpoint = |{}| Solve.prove(
 		{ lo: Solve.u32, hi: Solve.u32 }.Solve,
 		|v| {
