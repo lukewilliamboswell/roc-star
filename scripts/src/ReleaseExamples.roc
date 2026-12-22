@@ -33,7 +33,7 @@ ReleaseExamples := [].{
 		}
 		var $names = []
 		for item in inventory.cases {
-			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/targets/") or Script.starts_with(item.path, "tests/trace/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
+			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
 				return Err(InvalidTargetInventory)
 			}
 			if item.seed_hex.to_utf8().len() % 2 != 0 or !Integrity.is_hex(item.seed_hex, item.seed_hex.to_utf8().len()) {
