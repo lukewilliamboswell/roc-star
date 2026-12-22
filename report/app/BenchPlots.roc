@@ -113,6 +113,13 @@ BenchPlots := [].{
 		}
 	}
 
+	## A case that was stopped from outside did not fail. The words are those of
+	## the bench command, as in the host's own reason for the target.
+	not_judged : Str -> Bool
+	not_judged = |reason| ["timed out after ", "interrupted ", "not run: "].any(|start| reason.starts_with(start)) or reason.contains(" instances were not judged: ")
+
+	expect BenchPlots.not_judged("timed out after 5 s (--timeout)") and !BenchPlots.not_judged("in run: [roc crashed] it timed out after 5 s")
+
 	power : Str -> Try(F64, [Missing])
 	power = |name| match name {
 		"Constant" | "constant" => Ok(0)
@@ -360,6 +367,7 @@ BenchPlots := [].{
 				.concat(present({ label: "Left out of the fit", symbol: Diamond, color: "var(--c1)" }))
 				.concat(present({ label: "Below the measurement floor", symbol: Hollow, color: "var(--c0)" }))
 				.concat(present({ label: "Failed", symbol: Cross, color: "var(--bad)" }))
+				.concat(present({ label: "Not judged", symbol: Cross, color: "var(--warnc)" }))
 				.concat(present({ label: "Middle 50% (thick) and 5% to 95% (thin)", symbol: Range, color: "var(--c0)" }))
 				.concat(present({ label: "95% interval of the CPU time", symbol: Range, color: "var(--c0)" }))
 				.concat(present({ label: "Drift or two cost groups", symbol: Ring, color: "var(--warnc)" }))
@@ -389,7 +397,8 @@ BenchPlots := [].{
 		measured = Decode.number(c.metric, "median")
 		if !failed.is_empty() {
 			# A failed case has no cost: its cross stands at the top of the plot.
-			return { marks: [Sign(c.x, high, Cross, "var(--bad)")], hits: [{ id, label: "${name} · failed: ${failed}", x: c.x, y: high, reach: Near }], keys: ["Failed"] }
+			(word, color, key) = if (BenchPlots.not_judged(failed)) ("not judged", "var(--warnc)", "Not judged") else ("failed", "var(--bad)", "Failed")
+			return { marks: [Sign(c.x, high, Cross, color)], hits: [{ id, label: "${name} · ${word}: ${failed}", x: c.x, y: high, reach: Near }], keys: [key] }
 		}
 		match measured {
 			Err(_) => { marks: [], hits: [], keys: [] }
@@ -569,8 +578,9 @@ BenchPlots := [].{
 					} else {
 						25
 					}
+					ended = if (BenchPlots.not_judged(failed)) "not judged" else "failed"
 					value = if !failed.is_empty() {
-						"failed"
+						ended
 					} else if entry.rate > 0 {
 						Fmt.unit(entry.rate, Fmt.field_unit(metric))
 					} else {
@@ -584,7 +594,7 @@ BenchPlots := [].{
 						} else if failed.is_empty() {
 							"${Fmt.metric_label(metric)} per unit ${value}"
 						} else {
-							"failed: ${failed}"
+							"${ended}: ${failed}"
 						},
 						if Decode.text(entry.c.metric, "bimodal") == "1" {
 							"two cost groups"
