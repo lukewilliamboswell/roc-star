@@ -1101,9 +1101,9 @@
     },
     {
       "id": "MUT-06",
-      "promise": "A bug that the unchanged property has too does not kill the mutant.",
+      "promise": "A bug that the unchanged property has too does not kill the mutant, and is a finding.",
       "why": "The score says how good the checks are, so a wrong kill is a false pass.",
-      "verdict": "not judged",
+      "verdict": "fails",
       "program": "battery",
       "run": [
         "suite",
@@ -1115,21 +1115,20 @@
       "state": [
         {
           "db": "r.sqlite",
-          "query": "SELECT count(*) FROM targets WHERE status='verified'",
+          "query": "SELECT t.status||' '||killed_mutants||' '||survived_mutants FROM mutant_summaries JOIN targets t USING(target_id)",
           "is": [
-            "0"
+            "finding 0 0"
           ]
         }
+      ],
+      "prints": [
+        "The original fails on an input that `the mutant` failed on"
       ],
       "not_prints": [
         "[verified]"
       ],
       "budget_ms": 2000,
-      "twin": "MUT-01",
-      "known_defect": {
-        "waits_for": "a fix in src/suite_command.zig: an input that the search found is not run on the unchanged property, so its own bug counts as the mutant's",
-        "shows": "prints `[verified]`"
-      }
+      "twin": "MUT-01"
     },
     {
       "id": "TRA-01",

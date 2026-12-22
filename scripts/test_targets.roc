@@ -994,6 +994,9 @@ verdict_table = [
 	{ program: Unrecorded, args: ["--target=unrecorded", "profile"], exit: 0, says: ["NIL targets to check", "unrecorded: it has no example or saved input to profile"], never: ["passed", "verified"] },
 	{ program: Unrecorded, args: ["suite", "--only=profile", "--target=unrecorded", "--db=unprofiled.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] profile unrecorded: it has no example or saved input to profile"], never: ["verified", "inconclusive"] },
 	{ program: Suite, args: ["suite", "--only=profile", "--target=refuses", "--db=refuses.sqlite"], exit: 1, says: ["[inconclusive] profile refuses", "rejected every input"], never: ["NIL", "verified"] },
+	# A mutant is killed by an input that passes without it, and by no other.
+	{ program: Suite, args: ["suite", "--target=mutant-shares-bug", "--db=shares.sqlite"], exit: 1, says: ["[finding] fuzz_mutants mutant-shares-bug: 0/1 killed", "The original fails on an input that `the mutant` failed on"], never: ["verified"] },
+	{ program: Suite, args: ["suite", "--target=mutant-rejected-input", "--db=rejected.sqlite"], exit: 1, says: ["[inconclusive] fuzz_mutants mutant-rejected-input: 0/1 killed"], never: ["verified", "[finding]"] },
 	# An input that never ends is slow every time.
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "replay", "endless", "--timeout=1"], exit: 1, says: ["endless: failed", "used more processor time than the limit"], never: [": passed"] },
