@@ -39,8 +39,9 @@ time.
 
 Defaults are 60 seconds of exploration, 10 seconds of processor time for each
 input, and invocation leak checking. `check` runs declared examples and baseline checks
-without exploration; `explore` runs the search independently. Exploration with
-zero accepted executions is `inconclusive` and exits unsuccessfully. So is a
+without exploration; `explore` runs the search independently. Exploration that
+rejects more than nine of ten inputs is `inconclusive` and exits unsuccessfully,
+because too little was tested. So is a
 campaign without coverage feedback, which a build without `--fuzz` never has,
 and one that leaves a xref:observations.adoc#grade-goals[declared goal]
 unreached. Commit accepted baselines after review; CI runs `check` or `run` and
