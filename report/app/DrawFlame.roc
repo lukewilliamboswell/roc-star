@@ -324,42 +324,37 @@ DrawFlame := [].{
 						# harness. The choice is kept, and it does not look active while it
 						# does nothing.
 						DrawFlame.toggle("Trim outer harness", "chip", trees.map2(cfg.signal(), |d, s| s.trim and !s.inverted and d.dropped > 0), trees.map2(opts, |d, o| o.inverted or d.dropped == 0), cfg.update(|s| { ..s, trim: !s.trim })),
-						Html.p_s(
-							trees.map2(cfg.signal(), |d, s| DrawFlame.trim_words({ dropped: d.dropped, even: d.even, first: d.first, last: d.last }, { inverted: s.inverted, on: s.trim })),
-							[Engine.class("muted"), Engine.test_id("flame-trimmed")],
-						),
-						Html.p_s(
-							trees.map2(
-								query,
-								|d, text| if text.is_empty() {
-									""
-								} else {
-									"Matched ${Fmt.share(DrawFlame.matched(d.right, text))} of selected weight"
-								},
-							),
-							[Engine.class("muted")],
-						),
+						# It has its place before there is a zoom to leave.
+						Html.action_button(Engine.const("Back to the whole stack"), zoom.map(|z| z == 0), [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
 					],
 				),
-				Engine.when(
-					zoom.map(|z| z > 0),
-					|| Html.div(
-						"toolbar suite-flame-crumbs",
-						[
-							Engine.each(
-								breadcrumb.map(|xs| Engine.Rows.distinct(xs, |row| row.id)),
-								|row| {
-									Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
-								},
-							),
-							Engine.when(
-								zoom.map(|z| z > 0),
-								|| Html.button("Back to the whole stack", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
-								|| Engine.text(""),
-							),
-						],
+				# One short line with a place of its own. All other words stand below
+				# the graph: none of these controls may move what the reader points at.
+				Html.p_s(
+					trees.map2(
+						query,
+						|d, text| if text.is_empty() {
+							""
+						} else {
+							"Matched ${Fmt.share(DrawFlame.matched(d.right, text))} of selected weight"
+						},
 					),
-					|| Engine.text(""),
+					[Engine.class("muted suite-flame-matched")],
+				),
+				Html.div(
+					"flame-room",
+					[
+						Chart.view(
+							if diff {
+								"suite-flame-diff"
+							} else {
+								"bench-flame"
+							},
+							label,
+							geometry,
+							|id| [selection.set(id)],
+						),
+					],
 				),
 				Engine.when(
 					opts.map(|o| o.fold or !diff),
@@ -390,20 +385,24 @@ DrawFlame := [].{
 					),
 					|| Engine.text(""),
 				),
-				Html.div(
-					"flame-room",
-					[
-						Chart.view(
-							if diff {
-								"suite-flame-diff"
-							} else {
-								"bench-flame"
-							},
-							label,
-							geometry,
-							|id| [selection.set(id)],
-						),
-					],
+				Engine.when(
+					zoom.map(|z| z > 0),
+					|| Html.div(
+						"toolbar suite-flame-crumbs",
+						[
+							Engine.each(
+								breadcrumb.map(|xs| Engine.Rows.distinct(xs, |row| row.id)),
+								|row| {
+									Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
+								},
+							),
+						],
+					),
+					|| Engine.text(""),
+				),
+				Html.p_s(
+					trees.map2(cfg.signal(), |d, s| DrawFlame.trim_words({ dropped: d.dropped, even: d.even, first: d.first, last: d.last }, { inverted: s.inverted, on: s.trim })),
+					[Engine.class("muted"), Engine.test_id("flame-trimmed")],
 				),
 				Html.p_s(
 					trees.map2(

@@ -136,6 +136,47 @@ export async function check_panes({ server, targets, page, look, until, settle, 
   }
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
 
+  // The reader points at the graph while using its controls, so its top stays on
+  // each frame, and what they say about it stands below.
+  const profile = targets.find((t) => t.kind === "profile" && t.status !== "error");
+  for (const view of profile ? [wide, { ...wide, name: "narrow pane", width: 1000 }, phone] : []) {
+    await look(view);
+    await load(route_to(profile));
+    const graph = ".flame-room svg";
+    await until(`document.querySelectorAll("${graph} rect").length > 3`);
+    await settle();
+    // Chrome scrolls along with what moves in a scrolled page, which would hide it.
+    await evaluate("document.head.insertAdjacentHTML('beforeend', '<style>* { overflow-anchor: none !important }</style>')");
+    await evaluate(`document.querySelector("${graph}").scrollIntoView({ block: "start" }); document.querySelector(".suite-pane, body").scrollTop -= 200`);
+    await settle();
+    const press = (name) => evaluate(`(() => { const b = [...document.querySelectorAll(".suite-pane button")].find((b) => b.textContent.trim() === ${JSON.stringify(name)}); if (!b || b.disabled) return false; b.click(); return true; })()`);
+    const search = (text) => evaluate(`(() => { const i = document.querySelector(".chart-search"); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+    const zoom = async () => {
+      const at = await evaluate(`(() => { const all = [...document.querySelectorAll("${graph} rect")].map((e) => e.getBoundingClientRect()); const w = Math.max(...all.map((r) => r.width)); const r = all.find((r) => r.width < w * 0.9 && r.width > 12 && r.top > 0 && r.bottom < innerHeight); return r && { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      if (!at) return false;
+      for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+      return true;
+    };
+    const drawn = () => evaluate(`document.querySelector("${graph}").innerHTML`);
+    for (const [name, act] of [
+      ["Collapse library frames", () => press("Collapse library frames")], ["Collapse library frames, off", () => press("Collapse library frames")],
+      ["Inverted", () => press("Inverted")], ["Inverted, off", () => press("Inverted")],
+      ["Trim outer harness, off", () => press("Trim outer harness")], ["Trim outer harness", () => press("Trim outer harness")],
+      ["a search", () => search("tidy")], ["a cleared search", () => search("")],
+      ["a zoom", zoom], ["Back to the whole stack", () => press("Back to the whole stack")],
+    ]) {
+      step(`the stack graph through ${name} (${view.name})`);
+      const before = await drawn();
+      await evaluate(`(() => { const top = () => Math.round(document.querySelector("${graph}").getBoundingClientRect().top); const run = window.__tops = [top()]; const step = () => { if (window.__tops !== run) return; run.push(top()); requestAnimationFrame(step); }; requestAnimationFrame(step); })()`);
+      if (!(await act())) { fail(here, "control", "it is not there or cannot be used"); continue; }
+      await settle();
+      await until("false", 150);
+      if ((await drawn()) === before) fail(here, "control", "the graph is as it was");
+      const tops = await evaluate("[Math.min(...__tops), Math.max(...__tops)]");
+      if (tops[1] - tops[0] > 1) fail(here, "stays in place", `the top of the graph moved between ${tops[0]} and ${tops[1]} px`);
+    }
+  }
+
   step("What to do next on a phone");
   await look(phone);
   await load(route_to(targets.find((t) => t.status === "finding") ?? targets[0]));
