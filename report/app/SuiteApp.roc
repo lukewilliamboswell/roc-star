@@ -511,6 +511,7 @@ SuiteApp := [].{
 										cells.active,
 										cells.secondary,
 										cells.focus,
+										cells.sql,
 										kept,
 										ProbeView.bench(token, here.map(|r| Decode.uint(r, "target_id")), here.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
 									)
