@@ -956,6 +956,7 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
         var it = m.object.iterator();
         while (it.next()) |e| try limits.append(arena, try std.fmt.allocPrint(arena, "no excerpts from {s}: {s}: {s}", .{ e.key_ptr.*, string(field(e.value_ptr.*, "path")) orelse "?", string(field(e.value_ptr.*, "reason")) orelse "?" }));
     };
+    if (string(field(v, "source_unverified"))) |note| try limits.append(arena, note);
     if (field(v, "sources") == null and top_app.len > 0) try limits.append(arena, "no source found for your modules (searched 4 levels below the current and executable directories); pass --source-dir=DIR for excerpts");
     out.raw("\n## Limits\n");
     if (limits.items.len == 0) out.raw("none\n");

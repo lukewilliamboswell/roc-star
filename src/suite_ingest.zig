@@ -551,13 +551,14 @@ fn saveAssets(a: Allocator, d: db.Database, report: Json) !Assets {
     var sources: std.StringHashMapUnmanaged(i64) = .empty;
     const source_map = get(report, "sources");
     const paths = get(report, "source_paths");
+    const verified = get(report, "source_verified");
     if (source_map == .object) {
         var iter = source_map.object.iterator();
         while (iter.next()) |entry| {
             const module = entry.key_ptr.*;
             const content = str(entry.value_ptr.*) orelse continue;
             const path = str(get(paths, module)) orelse module;
-            const id = try storeSource(d, module, path, content, null);
+            const id = try storeSource(d, module, path, content, null, if (get(verified, module) == .bool) get(verified, module).bool else null);
             try sources.put(a, module, id);
         }
     }
@@ -571,22 +572,23 @@ fn saveAssets(a: Allocator, d: db.Database, report: Json) !Assets {
             const reason = str(get(entry.value_ptr.*, "reason")) orelse continue;
             // An edited source is still the module's; another file is not.
             const content = if (boolean(get(entry.value_ptr.*, "changed"))) @import("perf/profile_command.zig").readFile(a, path) catch "" else "";
-            const id = try storeSource(d, module, path, content, reason);
+            const id = try storeSource(d, module, path, content, reason, null);
             try sources.put(a, module, id);
         }
     }
     return .{ .frames = frames, .stacks = stacks, .sources = sources };
 }
 
-fn storeSource(d: db.Database, module: []const u8, path: []const u8, content: []const u8, mismatch_reason: ?[]const u8) !i64 {
+fn storeSource(d: db.Database, module: []const u8, path: []const u8, content: []const u8, mismatch_reason: ?[]const u8, verified: ?bool) !i64 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
     return writeId(d,
-        \\INSERT INTO source_files(module,path,sha256,content,mtime_mismatch,mismatch_reason) VALUES (?1,?2,?3,?4,?5 IS NOT NULL,?5)
+        \\INSERT INTO source_files(module,path,sha256,content,mtime_mismatch,mismatch_reason,verified) VALUES (?1,?2,?3,?4,?5 IS NOT NULL,?5,?6)
         \\ON CONFLICT(module,path,sha256) DO UPDATE SET mtime_mismatch=max(source_files.mtime_mismatch,excluded.mtime_mismatch),
-        \\ mismatch_reason=coalesce(source_files.mismatch_reason,excluded.mismatch_reason)
+        \\ mismatch_reason=coalesce(source_files.mismatch_reason,excluded.mismatch_reason),
+        \\ verified=coalesce(max(source_files.verified,excluded.verified),source_files.verified,excluded.verified)
         \\RETURNING source_id
-    , .{ module, path, &std.fmt.bytesToHex(digest, .lower), content, mismatch_reason });
+    , .{ module, path, &std.fmt.bytesToHex(digest, .lower), content, mismatch_reason, verified });
 }
 
 fn atIndex(ids: []const i64, index: Json) ?i64 {
@@ -1197,9 +1199,10 @@ test "a refused source keeps its path, its reason and only its own text" {
     const report = try std.json.Stringify.valueAlloc(a, .{ .source_mismatches = .{
         .main = .{ .path = edited, .reason = "does not declare `run`", .changed = false },
         .Edited = .{ .path = edited, .reason = "changed since the build", .changed = true },
-    } }, .{});
+    }, .sources = .{ .Sum = "a", .Path = "b", .Old = "c" }, .source_verified = .{ .Sum = true, .Path = false } }, .{});
     _ = try saveAssets(a, database, try std.json.parseFromSliceLeaky(Json, a, report, .{}));
-    try testQuery(database, "SELECT group_concat(module || ':' || (length(path)>10) || mtime_mismatch || ':' || mismatch_reason || ':' || content,' ') FROM (SELECT * FROM source_files ORDER BY module)", "Edited:11:changed since the build:edited main:11:does not declare `run`:");
+    try testQuery(database, "SELECT group_concat(module || ':' || (length(path)>10) || mtime_mismatch || ':' || mismatch_reason || ':' || content,' ') FROM (SELECT * FROM source_files WHERE mtime_mismatch ORDER BY module)", "Edited:11:changed since the build:edited main:11:does not declare `run`:");
+    try testQuery(database, "SELECT group_concat(module || coalesce(verified,'-'),' ') FROM (SELECT * FROM source_files WHERE NOT mtime_mismatch ORDER BY module)", "Old- Path0 Sum1");
 }
 
 test "ingest handles v2 solve_claims, model_runs, evidence links, and mutant tags 30 and 31" {
