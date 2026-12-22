@@ -471,8 +471,9 @@ BenchRuns := [].{
 				}
 			}.",
 			height: 190,
+			# The name of the median stands above the tallest bar.
 			x: { ..ChartFrame.axis("Wall time", "ns", bins.map(|b| b.lo).concat(bins.map(|b| b.hi)).concat(middle)), log: shown.log },
-			y: { ..ChartFrame.axis("Runs", "", [up(1.05), under]), whole: True, log: tall, pad: False, ticks: if (tall) At(BenchRuns.tens(room)) else Auto },
+			y: { ..ChartFrame.axis("Runs", "", [up(if (middle.is_empty()) 1.05 else 1.18), under]), whole: True, log: tall, pad: False, ticks: if (tall) At(BenchRuns.tens(room)) else Auto },
 			marks: filled.map(|b| Span({ x0: b.lo, x1: b.hi, y0: base, y1: b.count.to_f64() }, "var(--c0)", 0.7)).concat(quartiles).concat(interval).concat(middle.map(|m| RuleX(m, "Median", "var(--ink)"))),
 			hits: filled.map(
 				|b| {
@@ -539,6 +540,26 @@ expect {
 		and BenchRuns.histogram_scope(whole, timing) == "All 4,000 runs by wall time"
 		and BenchRuns.histogram_scope(close, timing) == "3,800 of 4,000 runs by wall time · 90 below and 110 above this range"
 		and BenchRuns.slow_words(data) == "10 of 4,000 runs (${Fmt.share(0.0025)}) took more than twice the median."
+}
+
+## The name of the median lies on no bar, in both scales and also when the first
+## bar is the tallest and the median stands in it.
+expect {
+	bars = |tail| {
+		log: False,
+		below: 0,
+		above: 0,
+		bins: [{ lo: 10, hi: 20, count: 3990 }, { lo: 20, hi: 30, count: tail }],
+	}
+	numbers = |text, name| text.split_on(" ${name}=\"").drop_first(1).keep_oks(|part| F64.from_str(part.split_on("\"").first() ?? ""))
+	clear = |tail| {
+		svg = ChartFrame.draw(BenchRuns.distribution(bars(tail), [("median", "12")]), "", 600).svg
+		before = svg.split_on(">Median<").first() ?? ""
+		foot = numbers(before.split_on("<text class=\"note\"").last() ?? "", "y").first() ?? 0
+		tops = svg.split_on("<rect x=").drop_first(1).keep_if(|part| (part.split_on(">").first() ?? "").contains("var(--c0)")).keep_oks(|part| numbers(part, "y").first())
+		foot > 0 and tops.len() == 2 and tops.all(|top| top >= foot + 2)
+	}
+	clear(3000) and clear(1)
 }
 
 ## The zoom comes from all runs, says how many it leaves out, and draws no line

@@ -6,7 +6,10 @@
     (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
     (run-effect 2)
     (stub-http "probes" :url "/api/probes?target=21" :status 200 :body "{\"live\":[],\"probes\":[]}")
+    ; The graph is made in a turn after the page, and the source after that.
     (run-effect 3)
+    (run-effect 4)
+    (run-effect 5)
     ; What the cost went to comes before what was run.
     (expect-text (test-id "flame-readout") "Whole width: 40 samples. Callers are above callees.")
     (click (text "Inputs"))
@@ -14,6 +17,8 @@
     (expect-text (test-id "witness-size") "Stored as 20 bytes. The text below is the value that the target made from them.")
     (expect-absent (text "Per byte") :never-drawn)
     (click (text "Stacks & source"))
+    (run-effect 6)
+    (run-effect 7)
     (expect-text (test-id "profile-coverage") "The build had fuzzing instrumentation, and this series leaves out the samples inside it. 62.2% of all CPU samples reached the Roc entry point. Function shares are lower bounds. The rate for this series alone was not recorded.")
     (expect-text (test-id "flame-readout") "Whole width: 40 samples. Callers are above callees.")
     (select-option (label "Profile series") "cpu")
@@ -22,6 +27,9 @@
     (select-option (label "Profile series") "alloc_bytes")
     (expect-text (test-id "profile-coverage") "50% of allocation calls reached the Roc entry point. Function shares are lower bounds. The rate by bytes was not recorded.")
     (select-option (label "Profile series") "cpu_uninstrumented")
+    ; A closed list has no rows.
+    (expect-absent (role button :name "scan in Main75.0%"))
+    (click (test-id "flame-ranking-count"))
     (click (role button :name "scan in Main75.0%"))
     (expect-text (test-id "flame-readout") "scan in Main, under main: 30 samples, 75.0% of 40 samples.")
     (click (text "Back to the whole stack"))

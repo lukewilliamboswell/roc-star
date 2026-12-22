@@ -52,19 +52,15 @@ SourcePane := [].{
 	## often the line recurs. `own` gives the whole stack to one line: the
 	## deepest frame of the same kind of code, so what a line asks a builtin to
 	## do is charged to the line. Neither can pass `total`.
-	attribute : Decode.Slice, Str, Str, Str -> SourcePane.Attributed
-	attribute = |data, series, module_, kind| {
-		frames = Dict.from_list(Decode.rows(data, "frames").map(|r| (Decode.text(r, "frame_id"), { here: Decode.text(r, "kind") == kind, mine: Decode.text(r, "kind") == kind and Decode.text(r, "module") == module_, line: Decode.uint(r, "line") })))
-		stacks = Dict.from_list(Decode.rows(data, "stacks").map(|r| (Decode.text(r, "stack_id"), (Scan.uints(Decode.text(r, "frame_ids_json").to_utf8(), 0).map_ok(|found| found.value)) ?? [])))
-		Decode.rows(data, "weights").fold(
+	attribute : SourcePane.Paths, Str, Str -> SourcePane.Attributed
+	attribute = |paths, module_, kind| {
+		paths.fold(
 			{ lines: Dict.empty(), total: 0.F64 },
-			|out, r| {
-				key = Decode.text(r, "series")
-				weight = Decode.number(r, "weight") ?? 0
-				if (!key.is_empty() and key != series) or weight <= 0 {
+			|out, { path: whole, weight }| {
+				if weight <= 0 {
 					out
 				} else {
-					path = (stacks.get(Decode.text(r, "stack_id")) ?? []).keep_oks(|id| frames.get(id.to_str())).keep_if(|f| f.here)
+					path = whole.keep_if(|f| f.kind == kind).map(|f| { mine: f.module_ == module_, line: f.line })
 					passed = Set.from_list(path.keep_if(|f| f.mine and f.line > 0).map(|f| f.line)).to_list()
 					with_within = passed.fold(
 						out.lines,
@@ -305,20 +301,34 @@ SourcePane := [].{
 	## Recorded stacks: a document with its frames, and the series to read.
 	Series : { doc : Decode.Slice, name : Str }
 
-	## The files, the app's own first and the costliest first among them.
-	ordered : List(Decode.Row), SourcePane.Series -> List(Decode.Row)
-	ordered = |sources, cpu| {
-		frames = Dict.from_list(Decode.rows(cpu.doc, "frames").keep_if(|r| Decode.text(r, "kind") == "roc").map(|r| (Decode.text(r, "frame_id"), Decode.text(r, "module"))))
-		stacks = Dict.from_list(Decode.rows(cpu.doc, "stacks").map(|r| (Decode.text(r, "stack_id"), (Scan.uints(Decode.text(r, "frame_ids_json").to_utf8(), 0).map_ok(|found| found.value)) ?? [])))
-		cost = Decode.rows(cpu.doc, "weights").fold(
-			Dict.empty(),
-			|held, r| {
+	## The stacks of one series once read, outermost frame first.
+	Paths : List({ path : List({ module_ : Str, kind : Str, line : U64 }), weight : F64 })
+
+	read : SourcePane.Series -> SourcePane.Paths
+	read = |{ doc, name }| {
+		frames = Dict.from_list(Decode.rows(doc, "frames").map(|r| (Decode.uint(r, "frame_id"), { module_: Decode.text(r, "module"), kind: Decode.text(r, "kind"), line: Decode.uint(r, "line") })))
+		stacks = Dict.from_list(Decode.rows(doc, "stacks").map(|r| (Decode.text(r, "stack_id"), Decode.text(r, "frame_ids_json"))))
+		Decode.rows(doc, "weights").keep_if(
+			|r| {
 				key = Decode.text(r, "series")
-				path = stacks.get(Decode.text(r, "stack_id")) ?? []
-				match path.keep_oks(|id| frames.get(id.to_str())).last() {
-					Ok(module_) if key.is_empty() or key == cpu.name => held.insert(module_, (held.get(module_) ?? 0) + (Decode.number(r, "weight") ?? 0))
-					_ => held
-				}
+				key.is_empty() or key == name
+			},
+		).map(
+			|r| {
+				ids = (Scan.uints((stacks.get(Decode.text(r, "stack_id")) ?? "").to_utf8(), 0).map_ok(|found| found.value)) ?? []
+				{ path: ids.keep_oks(|id| frames.get(id)), weight: Decode.number(r, "weight") ?? 0 }
+			},
+		)
+	}
+
+	## The files, the app's own first and the costliest first among them.
+	ordered : List(Decode.Row), SourcePane.Paths -> List(Decode.Row)
+	ordered = |sources, cpu| {
+		cost = cpu.fold(
+			Dict.empty(),
+			|held, { path, weight }| match path.keep_if(|f| f.kind == "roc").last() {
+				Ok(f) => held.insert(f.module_, (held.get(f.module_) ?? 0) + weight)
+				Err(_) => held
 			},
 		)
 		rank = |r| if SourcePane.is_platform_path(Decode.text(r, "path")) {
@@ -398,27 +408,27 @@ SourcePane := [].{
 		picked : Engine.State(ctx, Str),
 	} -> Elem(ctx)
 	browse = |p| Engine.derive(
+		# Both the order of the files and the cost of each line come from the
+		# stacks, so those are read once here.
 		p.data.map2(
 			p.stacks,
-			|d, s| SourcePane.ordered(
-				Decode.rows(d, "sources"),
-				if s.lead == Memory {
-					s.bytes
-				} else {
-					s.cpu
-				},
-			),
+			|d, s| {
+				cpu = SourcePane.read(s.cpu)
+				bytes = SourcePane.read(s.bytes)
+				{ files: SourcePane.ordered(Decode.rows(d, "sources"), if (s.lead == Memory) bytes else cpu), cpu, bytes, lead: s.lead }
+			},
 		),
-		|files| {
+		|stacks_| {
 			picked = p.picked.lift()
+			files = stacks_.map(|r| r.files)
 			Engine.derive(
 				{ data: p.data.lift(), files, focus: p.focus.lift(), picked: picked.signal() }.Engine.Signal.map(|v| SourcePane.resolve(v.data, v.files, v.focus, v.picked)),
 				|shown| Engine.derive(
-					{ shown, stacks: p.stacks.lift().lift(), data: p.data.lift().lift() }.Engine.Signal.map(
+					{ shown, stacks: stacks_.lift(), data: p.data.lift().lift() }.Engine.Signal.map(
 						|v| {
 							costs = SourcePane.gutter({
-								cpu: SourcePane.attribute(v.stacks.cpu.doc, v.stacks.cpu.name, v.shown.module_, v.shown.kind),
-								bytes: SourcePane.attribute(v.stacks.bytes.doc, v.stacks.bytes.name, v.shown.module_, v.shown.kind),
+								cpu: SourcePane.attribute(v.stacks.cpu, v.shown.module_, v.shown.kind),
+								bytes: SourcePane.attribute(v.stacks.bytes, v.shown.module_, v.shown.kind),
 								coverage: Decode.rows(v.data, "lines").keep_if(|r| Decode.text(r, "source_id") == v.shown.id).map(|r| { line: Decode.uint(r, "line"), hits: Decode.uint(r, "hits") }),
 							})
 							heaviest = costs.jumps.find_first(|jump| jump.label == "Most allocated")
@@ -780,13 +790,13 @@ stacks = [
 ## A line on a stack twice counts once, so no share passes 100%, and the
 ## platform's own `main` is not the app's.
 expect {
-	r = SourcePane.attribute(stacks, "cpu", "main", "roc")
+	r = SourcePane.attribute(SourcePane.read({ doc: stacks, name: "cpu" }), "main", "roc")
 	r.total == 100 and r.lines.get(8) == Ok({ own: 20, within: 80 }) and r.lines.get(12) == Ok({ own: 60, within: 60 })
 }
 
 ## Memory a builtin asked for shows on the app line that called it.
 expect {
-	g = SourcePane.gutter({ cpu: { lines: Dict.empty(), total: 0 }, bytes: SourcePane.attribute(stacks, "alloc_bytes", "main", "roc"), coverage: [] })
+	g = SourcePane.gutter({ cpu: { lines: Dict.empty(), total: 0 }, bytes: SourcePane.attribute(SourcePane.read({ doc: stacks, name: "alloc_bytes" }), "main", "roc"), coverage: [] })
 	g.cells.get((12, "bytes")).map_ok(|c| c.text) == Ok("4.0 KiB") and g.columns.map(|c| c.label) == ["Allocated self"] and g.open_at == 12
 }
 
@@ -827,7 +837,7 @@ expect {
 			],
 		),
 	]
-	files = SourcePane.ordered(Decode.rows(data, "sources"), { doc: stacks, name: "cpu" })
+	files = SourcePane.ordered(Decode.rows(data, "sources"), SourcePane.read({ doc: stacks, name: "cpu" }))
 	none = SourcePane.resolve(data, files, "", "")
 	go = SourcePane.resolve(data, files, "1", "")
 	lost = SourcePane.resolve(data, files, "5", "")
@@ -837,6 +847,6 @@ expect {
 
 ## A line with samples is never reported as one that never ran.
 expect {
-	g = SourcePane.gutter({ cpu: SourcePane.attribute(stacks, "cpu", "main", "roc"), bytes: { lines: Dict.empty(), total: 0 }, coverage: [{ line: 12, hits: 0 }, { line: 30, hits: 0 }] })
+	g = SourcePane.gutter({ cpu: SourcePane.attribute(SourcePane.read({ doc: stacks, name: "cpu" }), "main", "roc"), bytes: { lines: Dict.empty(), total: 0 }, coverage: [{ line: 12, hits: 0 }, { line: 30, hits: 0 }] })
 	g.cells.get((12, "hits")).map_ok(|c| (c.text, c.missed)) == Ok(("yes", False)) and g.columns.first().map_ok(|c| c.label) == Ok("Ran") and g.jumps.last().map_ok(|j| j.line) == Ok(30) and g.note.starts_with("1 of 2")
 }

@@ -575,79 +575,95 @@ ProfileView := [].{
 
 	# --------------------------------------------------- the stacks and source
 
+	## The graph and the source each take a good part of a tenth of a second in a
+	## large profile. The page answers first, and each is made in a turn of its
+	## own, the graph before what stands below it. Its place is kept for it.
 	stacks : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	stacks = |document, token, source, focus| {
+	stacks = |document, token, source, focus| Engine.remount_on(
+		# The next target can come so fast that this stays: it starts again too.
+		document.map(|d| Decode.text(Decode.first(d, "target"), "target_id")),
+		|| Engine.state(
+			0.U64,
+			|made| Html.div(
+				"suite-lenses",
+				[
+					Engine.watch(made.signal(), |n| if (n < 2) [Engine.timer(0)] else [], made.on_result(|n, _, _| n + 1)),
+					ProfileView.stack_graph(document.lift(), made.signal().map(|n| n > 0), focus),
+					Engine.when(made.signal().map(|n| n > 1), || ProfileView.stack_source(document.lift(), token.lift(), source.lift(), focus), || Html.div("suite-panel later-source", [Html.h3("What each line cost", "")])),
+				],
+			),
+		),
+	)
+
+	stack_graph : Signal(ctx, Decode.Slice), Signal(ctx, Bool), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	stack_graph = |document, ready, focus| {
 		keys = document.map(ProfileView.series_keys)
+		Engine.when(
+			keys.map(|ks| ks.is_empty()),
+			|| Html.p("No stacks were recorded for this profile, so its cost cannot be split by function.", "muted"),
+			|| Engine.state(
+				"",
+				|series| {
+					offered = keys.lift()
+					displayed = offered.map2(series.signal(), ProfileView.series_shown)
+					Html.section(
+						"Profile stacks",
+						"suite-panel check-figure",
+						[
+							Html.div(
+								"bench-section-head",
+								[
+									Html.h3("Cost by call stack", ""),
+									Html.select(
+										Engine.const("Profile series"),
+										displayed,
+										offered.map(|xs| Engine.Rows.distinct(xs, |s| s)),
+										{ key: |s| s, label: ProfileView.series_label },
+										[],
+										series.set_value(
+											|held, change| match change {
+												Chose(value) => value
+												NotOffered => held
+											},
+										),
+									),
+								],
+							),
+							Html.div("", [Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")])]),
+							Engine.when(ready.lift(), || DrawFlame.bench_graph(document.lift(), displayed, focus), || Html.div("later-graph", [])),
+						],
+					)
+				},
+			),
+		)
+	}
+
+	stack_source : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.State(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	stack_source = |document, token, source, focus| {
 		frames = document.map(|d| Decode.rows(d, "frames").keep_if(|r| Decode.text(r, "kind") == "roc"))
 		choices = frames.map(DrawFlame.choices)
 		current = { frames, choices, focus: focus.signal() }.Engine.Signal.map(|v| DrawFlame.choice_id(v.frames, v.choices, v.focus))
-		Html.div(
-			"suite-lenses",
-			[
-				Engine.when(
-					keys.map(|ks| ks.is_empty()),
-					|| Html.p("No stacks were recorded for this profile, so its cost cannot be split by function.", "muted"),
-					|| Engine.state(
-						"",
-						|series| {
-							offered = keys.lift()
-							displayed = offered.map2(series.signal(), ProfileView.series_shown)
-							Html.section(
-								"Profile stacks",
-								"suite-panel check-figure",
-								[
-									Html.div(
-										"bench-section-head",
-										[
-											Html.h3("Cost by call stack", ""),
-											Html.select(
-												Engine.const("Profile series"),
-												displayed,
-												offered.map(|xs| Engine.Rows.distinct(xs, |s| s)),
-												{ key: |s| s, label: ProfileView.series_label },
-												[],
-												series.set_value(
-													|held, change| match change {
-														Chose(value) => value
-														NotOffered => held
-													},
-												),
-											),
-										],
-									),
-									Html.div(
-										"",
-										[
-											Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")]),
-										],
-									),
-									DrawFlame.bench_graph(document.lift(), displayed, focus),
-								],
-							)
-						},
-					),
-				),
-				Engine.when(
-					document.map(|d| Decode.rows(d, "sources").is_empty()),
-					|| Html.p_s(document.map(SourcePane.no_source), [Engine.class("muted"), Engine.test_id("no-source")]),
-					|| Html.div(
-						"suite-panel",
-						[
-							Html.h3("What each line cost", ""),
-							SliceUi.pick_with(choices, "frame_id", "choice", "Function", current, focus),
-							SourcePane.browse({
-								uid: "profile-source",
-								token,
-								data: document,
-								stacks: document.map(|d| { cpu: { doc: d, name: ProfileView.cpu_series(d) }, bytes: { doc: d, name: "alloc_bytes" }, lead: Cpu }),
-								focus: focus.signal(),
-								picked: source,
-							}),
-						],
-					),
-				),
-			],
+		Engine.when(
+			document.map(|d| Decode.rows(d, "sources").is_empty()),
+			|| Html.p_s(document.map(SourcePane.no_source), [Engine.class("muted"), Engine.test_id("no-source")]),
+			|| Html.div(
+				"suite-panel",
+				[
+					Html.h3("What each line cost", ""),
+					SliceUi.pick_with(choices, "frame_id", "choice", "Function", current, focus),
+					SourcePane.browse({
+						uid: "profile-source",
+						token,
+						data: document,
+						stacks: document.map(|d| { cpu: { doc: d, name: ProfileView.cpu_series(d) }, bytes: { doc: d, name: "alloc_bytes" }, lead: Cpu }),
+						focus: focus.signal(),
+						picked: source,
+					}),
+				],
+			),
 		)
 	}
 

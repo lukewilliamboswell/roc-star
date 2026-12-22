@@ -86,15 +86,15 @@ Flame := [].{
 		$sum
 	}
 
-	## A stack as function ids in the order the tree is built. Folding
+	## A stack of function ids in the order the tree is built. Folding
 	## drops every frame outside the app's code, so its weight lands on its
-	## nearest app caller; a stack with no app frame keeps its root.
-	effective : List(U64), List(U64), List(Flame.Fn), Flame.Options -> List(U64)
-	effective = |stack, of_frame, fns, opts| {
-		ids = stack.map(|f| of_frame.get(f) ?? 0)
+	## nearest app caller; a stack with no app frame keeps its root. `ours`
+	## says which functions are the app's.
+	effective : List(U64), List(Bool), Flame.Options -> List(U64)
+	effective = |ids, ours, opts| {
 		kept =
 			if opts.fold {
-				own = ids.keep_if(|id| Flame.is_app((fns.get(id) ?? { name: "", mod_name: "", kind: Unknown }).kind))
+				own = ids.keep_if(|id| ours.get(id) ?? True)
 				if (own.is_empty()) ids.take_first(1) else own
 			} else {
 				ids
@@ -106,6 +106,13 @@ Flame := [].{
 	tree : Profile.Model, Profile.Series, Flame.Options -> Flame.Tree
 	tree = |m, series, opts| {
 		{ fns, of_frame } = Flame.functions(m.frames)
+		Flame.tree_of(fns, series.weights.map(|w| { ids: (m.stacks.get(w.stack) ?? []).map(|f| of_frame.get(f) ?? 0), weight: w.weight }), opts)
+	}
+
+	## The same from stacks of function ids.
+	tree_of : List(Flame.Fn), List({ ids : List(U64), weight : U64 }), Flame.Options -> Flame.Tree
+	tree_of = |fns, stacks, opts| {
+		ours = fns.map(|f| Flame.is_app(f.kind))
 		var $index = Dict.empty()
 		var $node_fn = [Flame.root_fn]
 		var $parent = [0]
@@ -114,8 +121,8 @@ Flame := [].{
 		var $self = [0]
 		var $max_depth = 0
 		var $grand = 0
-		for w in series.weights {
-			stack = Flame.effective(m.stacks.get(w.stack) ?? [], of_frame, fns, opts)
+		for w in stacks {
+			stack = Flame.effective(w.ids, ours, opts)
 			$grand = $grand + w.weight
 			$total = $total.update(0, |t| t + w.weight) ?? crash "root"
 			var $at = 0
@@ -245,6 +252,27 @@ Flame := [].{
 		$out
 	}
 
+	## How many calls stand below a node, itself with them.
+	below : Flame.Tree, U64 -> U64
+	below = |t, zoom| {
+		n = t.node_fn.len()
+		if zoom == 0 {
+			return n
+		}
+		var $in = List.repeat(False, n)
+		var $count = 0.U64
+		var $i = zoom
+		# A child is always later in the list than its parent.
+		while $i < n {
+			if $i == zoom or ($in.get(t.parent.get($i) ?? 0) ?? False) {
+				$in = $in.update($i, |_| True) ?? crash "node"
+				$count = $count + 1
+			}
+			$i = $i + 1
+		}
+		$count
+	}
+
 	## The box under a point: `x` a fraction of the width, `depth` a row.
 	hit : List(Flame.Rect), F64, U64 -> Try(Flame.Rect, [Nothing])
 	hit = |rects, x, depth| match rects.find_first(|r| r.depth == depth and x >= r.x and x < r.x + r.w) {
@@ -260,10 +288,11 @@ Flame := [].{
 	hot = |m, series, fold| {
 		{ fns, of_frame } = Flame.functions(m.frames)
 		opts = { fold, inverted: False }
+		ours = fns.map(|f| Flame.is_app(f.kind))
 		var $self = List.repeat(0, fns.len())
 		var $total = List.repeat(0, fns.len())
 		for w in series.weights {
-			stack = Flame.effective(m.stacks.get(w.stack) ?? [], of_frame, fns, opts)
+			stack = Flame.effective((m.stacks.get(w.stack) ?? []).map(|f| of_frame.get(f) ?? 0), ours, opts)
 			match stack.last() {
 				Ok(leaf) => {
 					$self = $self.update(leaf, |s| s + w.weight) ?? crash "hot self"
@@ -341,7 +370,7 @@ expect {
 ## A narrow box is left out.
 expect {
 	t = Flame.tree(fixture, series0, { fold: False, inverted: False })
-	Flame.layout(t, 0, 0.4).len() == 4
+	Flame.layout(t, 0, 0.4).len() == 4 and Flame.below(t, 0) == t.node_fn.len() and Flame.below(t, 4) == Flame.layout(t, 4, 0).len() + 1 - Flame.path(t, 4).len()
 }
 
 ## Hit testing finds the box under a point.
