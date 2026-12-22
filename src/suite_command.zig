@@ -3920,6 +3920,7 @@ test "a failed target says why, and one that did not run never blames its rows" 
         \\ (1,1,'search','model_explore','finding','finding'),(2,2,'claims','solve','finding','finding'),(3,3,'parser','fuzz','finding','[roc crashed] row changed'),
         \\ (4,4,'broken','model_explore','error','roc-star: BadPathName'),(5,5,'fine','fuzz','verified','passed'),(6,6,'gone','bench_workload','error',NULL);
         \\INSERT INTO model_runs(target_id,mode,verdict) VALUES (1,'bfs_search','Violated');
+        \\INSERT INTO fuzz_findings(target_id,finding_kind,message,original_bytes) VALUES (3,'roc_crash','roc_crash',3);
         \\INSERT INTO model_rules(target_id,name,rule_kind,verdict,blamed) VALUES
         \\ (1,'reaches two','sometimes','unreached',0),(1,'one lock','always','violated',1),(4,'one lock','always','violated',1);
         \\INSERT INTO solve_claims(target_id,name,query_kind,verdict,conflict_budget) VALUES (2,'fits','prove','Proved',1),(2,'halves','prove','Refuted',1);
