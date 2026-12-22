@@ -1,7 +1,8 @@
 app [target] { star: platform "../../../platform/main.roc" }
 
 # One workload keeps its limit. The others grow too fast for theirs, one of
-# them on too few sizes to judge a time. `down` calls itself, so its stacks are
+# them on too few sizes to fail a time, and one on too few to measure any
+# growth. `down` calls itself, so its stacks are
 # as deep as its input is large. `instant` is shorter than a tick of the
 # Windows clock. Nothing says that the last two have integers for cases, so Roc
 # makes them Dec.
@@ -25,10 +26,24 @@ target = Star.suite([
 		max_growth: Linear,
 	}),
 	Bench.workload({
-		name: "quadratic on three sizes",
-		cases: [400, 800, 1600],
+		name: "quadratic on four sizes",
+		cases: [400, 800, 1600, 3200],
 		setup: numbers,
 		run: |xs| pairs(xs),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "three sizes",
+		cases: [400, 800, 1600],
+		setup: numbers,
+		run: |xs| total(xs),
+		max_growth: Linear,
+	}),
+	Bench.workload({
+		name: "no cases",
+		cases: [],
+		setup: numbers,
+		run: |xs| total(xs),
 		max_growth: Linear,
 	}),
 	Bench.workload({

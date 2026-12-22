@@ -2553,6 +2553,50 @@
       "twin": "BEN-07 steady"
     },
     {
+      "id": "BEN-17",
+      "case": "over",
+      "promise": "A case fails `--memory-limit` for the most bytes that Roc held at once, however short the peak.",
+      "why": "A limit that is only sampled misses short peaks, and its result changes from run to run.",
+      "verdict": "fails",
+      "program": "recorded",
+      "run": [
+        "--target=brief peak",
+        "bench",
+        "--time=0.1",
+        "--no-cpu",
+        "--memory-limit=64"
+      ],
+      "exit": 1,
+      "prints": [
+        "FAILED",
+        "bytes at once for this case, its input included, over the limit of 67108864 bytes (--memory-limit)"
+      ],
+      "budget_ms": 700,
+      "twin": "BEN-17 within"
+    },
+    {
+      "id": "BEN-17",
+      "case": "within",
+      "promise": "A case that holds less than `--memory-limit` passes.",
+      "why": "A limit that is only sampled misses short peaks, and its result changes from run to run.",
+      "verdict": "passes",
+      "program": "recorded",
+      "run": [
+        "--target=brief peak",
+        "bench",
+        "--time=0.1",
+        "--no-cpu",
+        "--memory-limit=128"
+      ],
+      "exit": 0,
+      "not_prints": [
+        "FAILED",
+        "NOT JUDGED"
+      ],
+      "budget_ms": 700,
+      "twin": "BEN-17 over"
+    },
+    {
       "id": "BEN-05",
       "promise": "A case that `--timeout` stops is NOT JUDGED, and `bench` exits with 1.",
       "why": "A case that was not measured must not read as measured.",
@@ -2635,9 +2679,10 @@
     },
     {
       "id": "BEN-03",
-      "promise": "A growth limit with too few sizes is reported as not judged.",
-      "why": "A case that was not measured must not read as measured.",
-      "verdict": "not judged",
+      "case": "two sizes",
+      "promise": "A growth limit that the declared sizes can never check fails, names the benchmark as the fault and suggests sizes.",
+      "why": "A limit that is never checked must not read as kept.",
+      "verdict": "fails",
       "program": "recorded",
       "budget_s": 1,
       "run": [
@@ -2646,15 +2691,39 @@
         "--time=0.1",
         "--no-cpu"
       ],
-      "exit": 0,
+      "exit": 1,
       "prints": [
-        "cannot be judged"
+        "two sizes: max_growth Linear cannot be checked. It has 2 sizes (1000, 2000), and measuring how a cost grows takes at least 4, the largest at least 4 times the smallest. Try [125, 250, 500, 1000, 2000].",
+        "a fault in the benchmark, not in the code it measures"
       ],
       "not_prints": [
+        "OVER",
+        "FAILED",
         "profile is missing"
       ],
       "budget_ms": 600,
-      "twin": "BEN-07 steady"
+      "twin": "BEN-03 four sizes"
+    },
+    {
+      "id": "BEN-03",
+      "case": "four sizes",
+      "promise": "Four sizes, the largest at least four times the smallest, are enough for a growth limit.",
+      "why": "A benchmark that follows the advice must not fail for its sizes.",
+      "verdict": "passes",
+      "program": "recorded",
+      "budget_s": 1,
+      "run": [
+        "--target=four sizes",
+        "bench",
+        "--time=0.1",
+        "--no-cpu"
+      ],
+      "exit": 0,
+      "not_prints": [
+        "cannot be checked"
+      ],
+      "budget_ms": 1200,
+      "twin": "BEN-03 two sizes"
     },
     {
       "id": "BEN-15",

@@ -92,6 +92,9 @@ pub const Host = struct {
     /// One run of an empty workload through the measured region.
     floor_run: *const fn () void,
     held_target: *const fn () *abi.Target,
+    /// From now on, a case for which Roc holds more bytes than this fails at
+    /// the allocation that does it.
+    hold: *const fn (bytes: u64) void,
     reset: *const fn () void,
     make_input: *const fn (bytes: []const u8) abi.RocListWith(u8, false),
 };
@@ -268,6 +271,11 @@ pub const Options = struct {
     fail_on: FailOn = .{},
     /// `--list`: list the workloads and their cases, measure nothing.
     list: bool = false,
+
+    /// Whether the command line chooses the cases, by other sizes or a filter.
+    fn replacesSizes(o: *const Options) bool {
+        return o.sizes != null or o.named_sizes.items.len > 0 or o.scale != null or o.max_size != null or o.where.items.len > 0;
+    }
 };
 
 const Named = struct { name: []const u8, sizes: []const u64 };
@@ -445,7 +453,7 @@ fn printHelp() void {
         \\                        (report only); a failed case always exits 1
         \\  --in-process          run every case in this process (for a debugger; a crash ends the bench)
         \\  --timeout=SECONDS     kill and report a case that runs longer (default 10x the passes' limits, at least 300)
-        \\  --memory-limit=MB     kill and report a case whose process holds more, 0 for no limit (default half the machine's memory)
+        \\  --memory-limit=MB     fail a case for which Roc holds more at once, input included, 0 for no limit (default half the machine's memory)
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
         \\  --output=DIR          where bench.json and folded/ go (default .roc-star/bench)
         \\  --serve               then serve the interactive report on 127.0.0.1 and open it: re-run a workload,
@@ -644,6 +652,9 @@ const Workload = struct {
     sentinel_drift: ?f64 = null,
     /// The command line replaced the sizes of the cases.
     sizes_replaced: bool = false,
+    /// Why the sizes of the cases show no growth, however well they are
+    /// measured. For sizes that `measure` reports, known after the runs.
+    sizes_fault: ?SizesFault = null,
     /// Against `--fail-on=super-linear`, in words: what grows too fast, and
     /// what could not be judged.
     super_linear: struct { over: []const u8 = "", unjudged: []const u8 = "" } = .{},
@@ -659,10 +670,8 @@ const AxisGrowth = struct {
     fit: ?stats.Growth = null,
     /// The fitted measurements, when they are times.
     times: ?growth_limit.Times = null,
-    /// Why there is no fit, and whether the sizes of the cases alone rule one
-    /// out.
+    /// Why there is no fit.
     reason: []const u8 = "",
-    never: bool = false,
     /// Whether the declared `max_growth` was judged here, and exceeded.
     judged: bool = false,
     over: bool = false,
@@ -677,8 +686,9 @@ const CeilingVerdict = struct {
     over: bool = false,
     /// It was judged along at least one axis.
     judged: bool = false,
-    /// The sizes of the cases rule a fit out: measuring them again cannot
-    /// help. Not said of sizes given on the command line.
+    /// The declared sizes rule a fit out: measuring them again cannot help. It
+    /// is a fault of the benchmark, and `bench` exits with 1. Not said of sizes
+    /// given on the command line.
     never: bool = false,
     /// The axis it is over along, and the growth there.
     axis: []const u8 = "",
@@ -1354,6 +1364,7 @@ fn addProfile(arena: std.mem.Allocator, c: *Case, part: *const Case, what: Pass)
 }
 
 const WindowsJob = @import("../windows_job.zig");
+const memory_limit = @import("../memory_limit.zig");
 const CaseRequest = struct {
     index: u64,
     label: []const u8,
@@ -1365,6 +1376,7 @@ const CaseRequest = struct {
     cpu_samples: u64,
     cpu_time_s: f64,
     interval_us: u32,
+    memory_limit: u64,
     what: Pass,
 };
 
@@ -1386,6 +1398,7 @@ fn windowsWorker(arena: std.mem.Allocator, gpa: std.mem.Allocator) !noreturn {
     // Only timed runs have the cost of an empty one taken off.
     if (req.what == .metrics) calibrateFloor(gpa);
     var raw = capture.RawStacks.init(gpa);
+    host.hold(req.memory_limit);
     runPass(gpa, &raw, &w, &c, &.{
         .min_runs = req.min_runs,
         .max_runs = req.max_runs,
@@ -1447,7 +1460,7 @@ const Deadline = struct {
 };
 
 fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, c: *Case, o: *const Options, what: Pass) !void {
-    var job: WindowsJob = .{ .memory_limit = memoryLimit(o), .out_cap = 512 << 20 };
+    var job: WindowsJob = .{ .memory_limit = processLimit(o, what), .out_cap = 512 << 20 };
     defer job.deinit(gpa);
     try job.request(arena, &.{ session.executable, "bench", "__windows_case" }, CaseRequest{
         .index = w.index,
@@ -1460,6 +1473,7 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
         .cpu_samples = o.cpu_samples,
         .cpu_time_s = o.cpu_time_s,
         .interval_us = o.interval_us,
+        .memory_limit = memoryLimit(o),
         .what = what,
     });
     const deadline = Deadline.of(job.started_ns, o);
@@ -1479,6 +1493,8 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
         c.unfinished = late;
         if (late) {
             c.failed = Deadline.words(arena, o);
+        } else if (job.over_limit and what == .metrics) {
+            settleProcessLimit(arena, c, job.messages.items);
         } else if (job.over_limit) {
             c.failed = failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
         } else settleEnd(arena, c, if (job.status) |code| .{ .exit = code } else null, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
@@ -1526,6 +1542,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         _ = std.c.sigaction(.TERM, &default, null);
         // The counters must count this process, not the parent.
         counters.afterFork();
+        host.hold(memoryLimit(o));
         runPass(gpa, raw, w, c, o, what);
         sendCase(data[1], gpa, raw, c);
         std.c._exit(0);
@@ -1538,9 +1555,11 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
     var open: usize = 2;
     var chunk: [65536]u8 = undefined;
     // The child is watched while it runs: a case that runs past the
-    // timeout, or whose memory passes the limit, is killed and reported.
+    // timeout is killed and reported. It counts what Roc holds itself, and is
+    // killed for its memory only when the rest of its process runs away.
     const deadline = Deadline.of(started, o);
-    const limit_bytes = memoryLimit(o);
+    const limit_bytes = processLimit(o, what);
+    var over_memory = false;
     var stopped: ?[]const u8 = null;
     var late = false;
     while (open > 0) {
@@ -1552,6 +1571,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
                 late = true;
             } else if (residentBytes(pid)) |rss| if (rss > limit_bytes) {
                 stopped = std.fmt.allocPrint(arena, "exceeded the memory limit: {s} resident against {s} (--memory-limit)", .{ agent.fmtBytes(arena, @floatFromInt(rss)), agent.fmtBytes(arena, @floatFromInt(limit_bytes)) }) catch "exceeded the memory limit";
+                over_memory = true;
             };
             if (stopped != null) {
                 c.limited = !@atomicLoad(bool, &interrupted, .acquire);
@@ -1605,7 +1625,9 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
             return;
         }
     }
-    if (stopped) |why| {
+    if (over_memory and what == .metrics) {
+        settleProcessLimit(arena, c, messages.items);
+    } else if (stopped) |why| {
         c.failed = why;
     } else settleEnd(arena, c, exit_cause.Status.of(st), messages.items, exitWords(arena, st));
 }
@@ -1623,12 +1645,20 @@ fn settleEnd(arena: std.mem.Allocator, c: *Case, status: ?exit_cause.Status, mes
     };
 }
 
+/// A case whose process was stopped for memory that is not Roc's. Nothing is
+/// known of its code, unless it failed by itself just before.
+fn settleProcessLimit(arena: std.mem.Allocator, c: *Case, messages: []const u8) void {
+    if (failureLine(messages) != null) return settleEnd(arena, c, .{ .exit = 1 }, messages, "exit code 1");
+    c.unfinished = true;
+    c.failed = "stopped from outside: its process ran away with the machine's memory, while Roc held no more than --memory-limit allows; the rest is its stack or roc-star's own records";
+}
+
 /// The line in which a case's process names its own failure.
 fn failureLine(messages: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, messages, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \r\t");
-        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "roc-star bench:" }) |start| if (std.mem.startsWith(u8, line, start)) return line;
+        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "roc-star bench:", memory_limit.mark }) |start| if (std.mem.startsWith(u8, line, start)) return line;
     }
     return null;
 }
@@ -1640,11 +1670,20 @@ fn caseTimeout(o: *const Options) f64 {
     return @max(300, 10 * (o.max_time_s * 3 + o.cpu_time_s * 3 + 1));
 }
 
-/// Bytes a case's process may hold: `--memory-limit` (MB, 0 for no limit),
-/// else half the machine's memory.
+/// Bytes Roc may hold at once for a case: `--memory-limit` (MB, 0 for no
+/// limit), else half the machine's memory.
 fn memoryLimit(o: *const Options) u64 {
     if (o.memory_limit_mb) |mb| return if (mb == 0) std.math.maxInt(u64) else mb *| (1024 * 1024);
     return physicalMemory() / 2;
+}
+
+/// Bytes the process of a case may hold before it is killed. In a timed run
+/// that only stops a runaway that Roc's allocations do not show: the process
+/// also keeps up to 512 MiB of freed blocks for the next run, its stack and
+/// roc-star's records, and when it is looked at depends on the clock. A profile
+/// is roc-star's own record of the stacks, so the limit itself holds for it.
+fn processLimit(o: *const Options, what: Pass) u64 {
+    return memoryLimit(o) +| (if (what == .metrics) @min(1 << 30, physicalMemory() / 4) else 0);
 }
 
 fn physicalMemory() u64 {
@@ -1931,7 +1970,8 @@ fn analyse(arena: std.mem.Allocator, table: *model.Table, w: *Workload) !void {
     const cases = w.cases;
     var in_fit: usize = 0;
     for (cases) |c| in_fit += @intFromBool(c.in_fit and c.size != null);
-    const sized = w.kind == .workload and in_fit >= 3;
+    if (w.plan.measure != .case) w.sizes_fault = try sizesFault(arena, w);
+    const sized = w.kind == .workload and in_fit >= stats.min_sizes;
     // A case off the fit's slice of a grid has size 0, which every fit
     // leaves out.
     const sizes = try arena.alloc(f64, cases.len);
@@ -1963,9 +2003,13 @@ fn analyse(arena: std.mem.Allocator, table: *model.Table, w: *Workload) !void {
         }
     };
     if (w.kind == .workload and w.growth.items.len == 0) {
-        var listed: std.ArrayList(u8) = .empty;
-        for (cases, 0..) |c, i| try listed.print(arena, "{s}{d}{s}", .{ if (i == 0) "" else ", ", c.size orelse 0, if (c.failed == null) "" else if (c.unfinished) " (not judged)" else " (failed)" });
-        try w.notes.append(arena, try std.fmt.allocPrint(arena, "growth is not fitted: it needs at least three measured sizes above 1 spanning a factor of four ({s}: {s})", .{ w.axis, listed.items }));
+        if (w.sizes_fault) |fault| {
+            try w.notes.append(arena, try std.fmt.allocPrint(arena, "growth is not fitted: {s}{s}", .{ fault.why, if (w.sizes_replaced) "" else fault.advice }));
+        } else {
+            var listed: std.ArrayList(u8) = .empty;
+            for (cases, 0..) |c, i| try listed.print(arena, "{s}{d}{s}", .{ if (i == 0) "" else ", ", c.size orelse 0, if (c.failed == null) "" else if (c.unfinished) " (not judged)" else " (failed)" });
+            try w.notes.append(arena, try std.fmt.allocPrint(arena, "growth is not fitted: too few values of {s} were measured ({s}), and " ++ sizes_needed, .{ w.axis, listed.items }));
+        }
     }
     var floored: std.ArrayList(u8) = .empty;
     for (cases) |*c| if (c.at_floor) try floored.print(arena, "{s}{s}", .{ if (floored.items.len == 0) "" else ", ", sizeLabel(arena, c) });
@@ -2079,14 +2123,14 @@ fn functionShares(arena: std.mem.Allocator, table: *model.Table, w: *Workload, p
         r.share_largest = if (largest) |l| r.per_case[l] else 0;
         if (sized) {
             // A share of a handful of samples says nothing about growth: a
-            // CPU fit needs 20 samples of the function in three cases.
+            // CPU fit needs 20 samples of the function in each case it counts.
             var supported: usize = 0;
             for (cases, 0..) |*c, i| {
                 costs[i] = r.per_case[i] * caseCost(c, profile);
                 noise[i] = if (profile == .cpu) shareNoise(r.per_case[i], c.cpu_total) else 0;
                 if (profile != .cpu or r.per_case[i] * @as(f64, @floatFromInt(c.cpu_total)) >= 20) supported += 1;
             }
-            r.fit = if (supported >= 3) stats.fitWithNoise(sizes, costs, noise) else null;
+            r.fit = if (supported >= stats.min_sizes) stats.fitWithNoise(sizes, costs, noise) else null;
         }
     }
     std.mem.sort(FunctionRow, rows.items, {}, struct {
@@ -2487,12 +2531,12 @@ fn findings(arena: std.mem.Allocator, table: *const model.Table, w: *Workload, s
     const cpu_stacks = w.cpu_stacks;
     if (w.largest == null) {
         // No profile to attribute with; the growth alone still says something.
-        if (w.kind == .workload and fitCases(w) >= 3) if (growthOf(w, headlineName())) |total| {
+        if (w.kind == .workload and fitCases(w) >= stats.min_sizes) if (growthOf(w, headlineName())) |total| {
             try w.ranked.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{s} grow {s}", .{ headlineName(), try growPhrase(arena, total, metricIndex(headlineName())) }), .severity = try headlineSeverity(arena, w, total), .score = scoreOf(total, &.{}), .metric = headlineName(), .growth = total, .profile = .cpu, .blame = &.{} });
         };
         return rankFindings(arena, w);
     }
-    if (w.kind == .scenario or fitCases(w) < 3) {
+    if (w.kind == .scenario or fitCases(w) < stats.min_sizes) {
         // Where the cost goes: the most specific functions that matter.
         var listed: std.ArrayList(Blamed) = .empty;
         var text: std.ArrayList(u8) = .empty;
@@ -2840,7 +2884,7 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
     // The case column fits the longest label.
     var width: usize = 12;
     for (w.cases) |*c| width = @max(width, caseColumnText(out.arena, w, c).len);
-    out.p("  {s} {s:>7}  {s:>20}  {s:>20}  {s:>8}  {s:>10}  {s:>10}\n", .{ padTo(out.arena, "case", width), "runs", "instructions ±MAD", "time ±MAD", "allocs", "bytes", "peak live" });
+    if (w.cases.len > 0) out.p("  {s} {s:>7}  {s:>20}  {s:>20}  {s:>8}  {s:>10}  {s:>10}\n", .{ padTo(out.arena, "case", width), "runs", "instructions ±MAD", "time ±MAD", "allocs", "bytes", "peak live" });
     for (w.cases) |c| {
         const s = c.summary;
         const ins = if (!counters.available) "n/a" else if (c.runs < 2) (std.fmt.bufPrint(&b5, "{s} (1 run)", .{human(&b1, s[1].median)}) catch "?") else std.fmt.bufPrint(&b5, "{s} ±{d:.1}%", .{ human(&b1, s[1].median), pct(s[1]) }) catch "?";
@@ -3507,7 +3551,7 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
             try j.endArray();
             try j.objectField("max_growth");
             if (w.plan.max_growth) |c| {
-                try j.write(.{ .declared = c.words(arena), .over = w.ceiling.over, .judged = w.ceiling.judged, .axis = w.ceiling.axis, .growth_ruled_out = w.ceiling.ruled_out, .note = w.ceiling.note });
+                try j.write(.{ .declared = c.words(arena), .over = w.ceiling.over, .judged = w.ceiling.judged, .axis = w.ceiling.axis, .growth_ruled_out = w.ceiling.ruled_out, .cannot_be_checked = w.ceiling.never, .note = w.ceiling.note });
             } else try j.write(null);
             if (w.instances > 1) {
                 try j.objectField("instances");
@@ -3942,6 +3986,8 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
     doc.section("Change since the previous run");
     doc.p("compared with the {s} the previous run left here; time is not judged: one launch of each build does not show a change of time\n", .{source});
     for (workloads) |*w| {
+        // A limit without cases: nothing was measured.
+        if (w.cases.len == 0) continue;
         const old = previousWorkload(previous, w.name) orelse {
             doc.p("- {s}: new workload\n", .{w.name});
             continue;
@@ -4086,8 +4132,10 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
     var over: std.ArrayList(u8) = .empty;
     var over_count: usize = 0;
     var declared: usize = 0;
+    var unchecked: std.ArrayList(u8) = .empty;
     for (workloads) |*w| {
         if (w.plan.max_growth != null) declared += 1;
+        if (w.ceiling.never) unchecked.print(arena, "{s}{s}", .{ if (unchecked.items.len == 0) "" else ", ", w.name }) catch {};
         if (!w.ceiling.over) continue;
         over_count += 1;
         over.print(arena, "{s}{s} ({s} grow {s} against {s}; max_growth {s})", .{ if (over.items.len == 0) "" else "; ", w.name, judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, w.plan.max_growth.?.words(arena) }) catch {};
@@ -4111,8 +4159,10 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         doc.p("verdict: INCONCLUSIVE (exit {d}): {d} case{s} not judged (first: {s} / {s}: {s})\n", .{ ctx.exit_code, unjudged, if (unjudged == 1) "" else "s", first.w.name, sizeLabel(arena, first.c), first.message });
     } else if (over_count > 0) {
         doc.p("verdict: FAIL (exit {d}): {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ ctx.exit_code, over_count, declared, over.items });
+    } else if (unchecked.items.len > 0 and ctx.exit_code != 0) {
+        doc.p("verdict: INCONCLUSIVE (exit {d}): the max_growth of {s} cannot be checked; {s}\n", .{ ctx.exit_code, unchecked.items, benchmark_fault });
     }
-    const growth_label: []const u8 = if (over_count > 0 or failed_cases.items.len > 0) "growth" else "verdict";
+    const growth_label: []const u8 = if (over_count > 0 or failed_cases.items.len > 0 or (unchecked.items.len > 0 and ctx.exit_code != 0)) "growth" else "verdict";
     if (worst_growth) |worst| {
         doc.p("{s}: {d} major and {d} minor finding{s} of super-linear growth or a step in {d} of {d} workloads; worst: {s}: {s} grow {s}{s}\n", .{
             growth_label,                major,                                               minor,       if (major + minor == 1) "" else "s", growing, workloads.len, worst.w.name,
@@ -4123,7 +4173,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
     } else doc.p("{s}: no {s}super-linear growth found{s}\n", .{ growth_label, if (over_count > 0) "other " else "", fittedWords(arena, workloads) });
     if (declared > 0) {
         doc.p("{s}\n", .{limitWords(arena, workloads)});
-        for (workloads) |*w| if (w.plan.max_growth != null and !w.ceiling.judged) doc.p("- not judged: {s}: {s}\n", .{ w.name, w.ceiling.note });
+        for (workloads) |*w| if (w.plan.max_growth != null and !w.ceiling.judged) doc.p("- {s}{s}: {s}\n", .{ if (w.ceiling.never) "" else "not judged: ", w.name, w.ceiling.note });
     }
     if (ctx.super_linear) doc.p("{s}", .{superLinearLines(arena, workloads)});
     doc.p("build: {s}; debug info: {s}; instruction counts: {s}; measured in {d:.1} s\n", .{
@@ -4242,6 +4292,7 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
                 doc.p("- {s}: {s}\n", .{ metricWords(g.metric), growthLine(arena, g) });
             }
         }
+        if (w.cases.len == 0) continue;
         // At most three cases: the smallest, one in the middle, the largest.
         var picks: [3]usize = .{ 0, w.cases.len / 2, w.cases.len - 1 };
         var n_picks: usize = 3;
@@ -4324,10 +4375,6 @@ fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: [
         for (w.growth.items) |g| {
             if (std.mem.eql(u8, g.metric, "cycles") or std.mem.eql(u8, g.metric, "realloc_moved_bytes")) continue;
             if (g.fit.low != g.fit.high) unsettled.print(arena, "{s}{s} {s} ({s})", .{ if (unsettled.items.len == 0) "" else "; ", w.name, metricWords(g.metric), shapeWords(arena, g.fit) catch "?" }) catch {};
-        }
-        if (w.kind == .workload and fitCases(w) < 3) {
-            doc.p("- {s}: {d} sizes are too few to fit growth (needs 3)\n", .{ w.name, w.cases.len });
-            limits += 1;
         }
         for (w.cases) |*c| {
             if (c.failed != null) continue;
@@ -4493,18 +4540,26 @@ fn sizeParams(arena: std.mem.Allocator, cases: []const Case) []const SizeParam {
     return if (typed_varies) typed.items else all.items;
 }
 
-/// Why no size of the cases can be fitted against, whatever is measured.
-fn sizesMissing(arena: std.mem.Allocator, cases: []const Case) ![]const u8 {
-    if (cases.len == 0) return "it has no cases";
+/// Why no size of the cases varies.
+fn sizesMissing(arena: std.mem.Allocator, cases: []const Case) !SizesFault {
+    if (cases.len == 0) return .{ .why = "it has no cases" };
     for (cases[0].params) |p| {
         if (p.value.number() == null or std.mem.eql(u8, p.name, cases_mod.seed_name)) continue;
         for (cases) |*c| {
             const q = cases_mod.find(c.params, p.name) orelse continue;
-            if (q.value == .float) return std.fmt.allocPrint(arena, "sizes must be whole numbers, and {s} is {s} in one case", .{ p.name, try cases_mod.valueText(arena, q.value) });
+            if (q.value == .float) return .{ .why = try std.fmt.allocPrint(arena, "sizes must be whole numbers, and {s} is {s} in one case", .{ p.name, try cases_mod.valueText(arena, q.value) }) };
         }
     }
-    for (cases[0].params) |p| if (cases_mod.isSize(p)) return std.fmt.allocPrint(arena, "every case has the same {s}, {s}", .{ p.name, try cases_mod.valueText(arena, p.value) });
-    return "its cases have no size: make each a whole number, or a record with one";
+    const params = sizeParams(arena, cases);
+    if (params.len > 0) {
+        const values = try arena.alloc(f64, cases.len);
+        for (cases, values) |*c, *value| value.* = @floatFromInt(intParam(c, params[0].name) orelse 0);
+        var fault = (try axisFault(arena, params[0].name, "", false, values)).?;
+        // With several to choose from, which one drives the cost is not known.
+        if (params.len > 1) fault.advice = "";
+        return fault;
+    }
+    return .{ .why = "its cases have no size", .advice = ". Make each a whole number, or a record with one." };
 }
 
 /// The parameter the cases sweep: the size parameter that varies, else the
@@ -4861,36 +4916,172 @@ fn commonSlice(arena: std.mem.Allocator, cases: []const Case, param: []const u8)
     return out;
 }
 
-/// Why these costs have no fit against these sizes. A fit takes three sizes
-/// above 1 that span a factor of four, each with a cost.
-const NoFit = struct { why: []const u8, never: bool = false };
+/// What a growth takes, in words. It names the numbers of `stats.enoughSizes`.
+const sizes_needed = std.fmt.comptimePrint("measuring how a cost grows takes at least {d}, the largest at least {d} times the smallest", .{ stats.min_sizes, stats.min_span });
 
-fn noFit(arena: std.mem.Allocator, xs: []const f64, ys: []const f64, cases: []const Case, m: usize) !NoFit {
-    var sizes: usize = 0;
-    var least = std.math.inf(f64);
-    var most: f64 = 0;
-    var free: usize = 0;
-    var failed: usize = 0;
-    for (xs, 0..) |x, i| {
-        if (x <= 1) continue;
-        if (cases[i].failed != null) {
-            failed += 1;
+/// Why sizes show no growth, as a sentence without its first capital and its
+/// end, and the sentence that says what to declare instead, if that is known.
+const SizesFault = struct {
+    why: []const u8,
+    advice: []const u8 = "",
+
+    /// `why` begins a sentence of its own.
+    fn sentences(f: SizesFault, arena: std.mem.Allocator) ![]const u8 {
+        const text = try std.fmt.allocPrint(arena, "{s}.{s}", .{ f.why, if (f.advice.len > 0) f.advice[1..] else "" });
+        text[0] = std.ascii.toUpper(text[0]);
+        return text;
+    }
+};
+
+/// Why the sizes `values`, one for each case, show no growth; null when they
+/// can. `at` holds the other parameters of the cases.
+fn axisFault(arena: std.mem.Allocator, name: []const u8, at: []const u8, measured: bool, values: []const f64) !?SizesFault {
+    if (stats.enoughSizes(values)) return null;
+    const sorted = try arena.dupe(f64, values);
+    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    var distinct: usize = 0;
+    for (sorted) |value| if (distinct == 0 or sorted[distinct - 1] != value) {
+        sorted[distinct] = value;
+        distinct += 1;
+    };
+    const different = sorted[0..distinct];
+    var small = false;
+    var list: std.ArrayList(u8) = .empty;
+    for (different, 0..) |value, i| {
+        small = small or value <= 1;
+        // A long list is cut: its ends say how far apart the sizes are.
+        if (different.len > 8 and i >= 4 and i + 1 < different.len) {
+            if (i == 4) try list.appendSlice(arena, ", ...");
             continue;
         }
-        const seen = for (xs[0..i], 0..) |y, k| {
-            if (y == x and cases[k].failed == null) break true;
-        } else false;
-        if (!seen) sizes += 1;
-        least = @min(least, x);
-        most = @max(most, x);
-        free += @intFromBool(ys[i] <= 0);
+        try list.print(arena, "{s}{d}", .{ if (i == 0) "" else ", ", value });
     }
-    if (sizes >= 3 and most >= 4 * least and free > 0) {
-        if (m == 0) return .{ .why = try std.fmt.allocPrint(arena, "a run is shorter than one tick of the {d:.0} ns clock at {d} of its sizes, and too few sizes are left: {s}", .{ clock_tick_ns, free, longer_runs }) };
-        return .{ .why = try std.fmt.allocPrint(arena, "a run costs no more than an empty one at {d} of its sizes, and too few sizes are left: {s}", .{ free, longer_runs }) };
+    const plain = std.mem.eql(u8, name, "size");
+    const has = if (different.len == 1 and values.len > 1)
+        try std.fmt.allocPrint(arena, "every case has the same {s}, {s}", .{ name, list.items })
+    else if (plain)
+        try std.fmt.allocPrint(arena, "it has {d} size{s} ({s})", .{ different.len, if (different.len == 1) "" else "s", list.items })
+    else
+        try std.fmt.allocPrint(arena, "it has {d} value{s} of {s} ({s}{s}{s})", .{ different.len, if (different.len == 1) "" else "s", name, list.items, if (at.len > 0) " at " else "", at });
+    const why = try std.fmt.allocPrint(arena, "{s}, and {s}{s}", .{ has, sizes_needed, if (small) ", not counting those up to 1" else "" });
+    // What `measure` reports follows from the input, not from a number to type.
+    if (measured or different.len == 0) return .{ .why = why };
+    const most = different[different.len - 1];
+    if (most <= 1 or most > 1 << 53) return .{ .why = why };
+    const sizes = suggestedSizes(@intFromFloat(most));
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, if (plain) ". Try [" else try std.fmt.allocPrint(arena, ". Try these values of {s}: [", .{name}));
+    for (sizes, 0..) |size, i| try text.print(arena, "{s}{d}", .{ if (i == 0) "" else ", ", size });
+    try text.appendSlice(arena, "].");
+    return .{ .why = why, .advice = text.items };
+}
+
+/// Sizes to declare in place of too few, up to the largest declared one, so
+/// that the bench takes no longer than its author allowed. There is one more
+/// than a fit needs, because a limit on time needs it.
+fn suggestedSizes(largest: u64) [growth_limit.time_sizes]u64 {
+    var sizes: [growth_limit.time_sizes]u64 = undefined;
+    const steps = sizes.len - 1;
+    // Whole numbers below this are too few to choose from.
+    const most = @max(largest, 8);
+    if (most >> steps > 1) {
+        for (&sizes, 0..) |*size, i| size.* = most >> @intCast(steps - i);
+    } else {
+        const least = most / stats.min_span;
+        for (&sizes, 0..) |*size, i| size.* = least + (most - least) * i / steps;
     }
-    if (failed > 0) return .{ .why = try std.fmt.allocPrint(arena, "{d} of its cases gave no measurements, and too few are left: a fit needs three sizes above 1 spanning a factor of four", .{failed}) };
-    return .{ .why = "too few cases along it: a fit needs three sizes above 1 spanning a factor of four", .never = sizes < 3 or most < 4 * least };
+    return sizes;
+}
+
+/// Why no axis of the workload shows a growth, whatever is measured: the fault
+/// of its first axis. A workload with one axis that does can still be found
+/// over its limit, so it has no fault.
+fn sizesFault(arena: std.mem.Allocator, w: *const Workload) !?SizesFault {
+    if (w.kind != .workload) return null;
+    if (w.cases.len == 0) return try sizesMissing(arena, w.cases);
+    // The instances of a case are one case.
+    var cases: std.ArrayList(Case) = .empty;
+    for (w.cases) |c| {
+        // Its sizes are not known.
+        if (w.plan.measure != .case and c.failed != null) return null;
+        if (c.seed != null and cases.items.len > 0 and std.mem.eql(u8, cases.items[cases.items.len - 1].group, c.group)) continue;
+        try cases.append(arena, c);
+    }
+    var first: ?SizesFault = null;
+    for (try axisNames(arena, w)) |name| {
+        const axis = try axisValues(arena, w, cases.items, name);
+        const fault = try axisFault(arena, name, axis.at, w.plan.measure != .case, axis.values) orelse return null;
+        if (first == null or std.mem.eql(u8, name, w.axis)) first = fault;
+    }
+    if (first) |fault| return fault;
+    if (w.plan.measure != .case) return .{ .why = "`measure` gave no number to use as a size" };
+    return try sizesMissing(arena, cases.items);
+}
+
+/// The names of the axes: each size `measure` reports, or each size parameter
+/// that varies.
+fn axisNames(arena: std.mem.Allocator, w: *const Workload) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    if (w.plan.measure != .case) {
+        for (w.cases) |c| if (c.sizes.len > 0) {
+            for (c.sizes) |p| if (p.value.number() != null) try names.append(arena, p.name);
+            break;
+        };
+    } else for (sizeParams(arena, w.cases)) |p| if (p.distinct > 1) try names.append(arena, p.name);
+    return names.items;
+}
+
+const AxisValues = struct {
+    /// The size of each case, 0 when it has none or is off the slice.
+    sizes: []f64,
+    /// Those of the cases that have one.
+    values: []const f64,
+    /// The other size parameters of the slice.
+    at: []const u8,
+};
+
+fn axisValues(arena: std.mem.Allocator, w: *const Workload, cases: []const Case, name: []const u8) !AxisValues {
+    const sizes = try arena.alloc(f64, cases.len);
+    var values: std.ArrayList(f64) = .empty;
+    const slice: []const bool = if (w.plan.measure == .case) commonSlice(arena, cases, name) else &.{};
+    var at: []const u8 = "";
+    for (cases, sizes, 0..) |*c, *size, i| {
+        size.* = 0;
+        if (w.plan.measure != .case) {
+            const p = cases_mod.find(c.sizes, name) orelse continue;
+            size.* = p.value.number() orelse continue;
+        } else {
+            if (!slice[i]) continue;
+            size.* = @floatFromInt(intParam(c, name) orelse 0);
+            if (at.len == 0) {
+                var others: std.ArrayList(cases_mod.Param) = .empty;
+                for (c.params) |p| if (p.value.number() != null and !std.mem.eql(u8, p.name, cases_mod.seed_name) and !std.mem.eql(u8, p.name, name)) try others.append(arena, p);
+                if (others.items.len > 0) at = try cases_mod.label(arena, others.items, true);
+            }
+        }
+        try values.append(arena, size.*);
+    }
+    return .{ .sizes = sizes, .values = values.items, .at = at };
+}
+
+/// Why costs have no fit against sizes that show a growth: too few of them
+/// were measured.
+fn noFit(arena: std.mem.Allocator, sizes: []const f64, costs: []const f64, cases: []const Case, m: usize) ![]const u8 {
+    var failed: usize = 0;
+    var free: usize = 0;
+    var ran: std.ArrayList(f64) = .empty;
+    for (sizes, costs, cases) |size, cost, *c| {
+        if (c.failed != null) failed += 1 else if (size > 1) {
+            free += @intFromBool(cost <= 0);
+            try ran.append(arena, size);
+        }
+    }
+    if (free > 0 and stats.enoughSizes(ran.items)) {
+        if (m == 0) return std.fmt.allocPrint(arena, "a run is shorter than one tick of the {d:.0} ns clock at {d} of its sizes, and too few sizes are left: {s}", .{ clock_tick_ns, free, longer_runs });
+        return std.fmt.allocPrint(arena, "a run costs no more than an empty one at {d} of its sizes, and too few sizes are left: {s}", .{ free, longer_runs });
+    }
+    if (failed > 0) return std.fmt.allocPrint(arena, "{d} of its cases gave no measurements, and too few are left: " ++ sizes_needed, .{failed});
+    return "too few of its sizes were measured: " ++ sizes_needed;
 }
 
 /// What to do about runs too short to measure.
@@ -4902,47 +5093,31 @@ const longer_runs = "give it larger sizes, or have `run` do the work many times"
 fn axisGrowths(arena: std.mem.Allocator, w: *Workload) !void {
     const m = metricIndex(headlineName());
     const too_short = if (m == 0) try timesTooShort(arena, w.cases) else null;
-    var names: std.ArrayList([]const u8) = .empty;
-    const source: []const u8 = @tagName(w.plan.measure);
-    if (w.plan.measure != .case) {
-        for (w.cases) |c| if (c.sizes.len > 0) {
-            for (c.sizes) |p| if (p.value.number() != null) try names.append(arena, p.name);
-            break;
-        };
-    } else for (sizeParams(arena, w.cases)) |p| if (p.distinct > 1) try names.append(arena, p.name);
-    for (names.items) |name| {
-        const xs = try arena.alloc(f64, w.cases.len);
-        const ys = try arena.alloc(f64, w.cases.len);
+    for (try axisNames(arena, w)) |name| {
+        const axis = try axisValues(arena, w, w.cases, name);
+        const costs = try arena.alloc(f64, w.cases.len);
         const noise = try arena.alloc(f64, w.cases.len);
-        const slice: []const bool = if (w.plan.measure == .case) commonSlice(arena, w.cases, name) else &.{};
-        var at: []const u8 = "";
-        for (w.cases, 0..) |*c, i| {
-            xs[i] = 0;
-            ys[i] = if (c.failed != null) 0 else if (m == 0) c.cpu_ns else c.summary[m].median;
-            noise[i] = caseNoise(c, m);
-            if (w.plan.measure != .case) {
-                if (cases_mod.find(c.sizes, name)) |p| xs[i] = p.value.number() orelse 0;
-            } else if (slice[i]) {
-                xs[i] = @floatFromInt(intParam(c, name) orelse 0);
-                if (at.len == 0) {
-                    var others: std.ArrayList(cases_mod.Param) = .empty;
-                    for (c.params) |p| if (p.value.number() != null and !std.mem.eql(u8, p.name, cases_mod.seed_name) and !std.mem.eql(u8, p.name, name)) try others.append(arena, p);
-                    if (others.items.len > 0) at = try cases_mod.label(arena, others.items, true);
-                }
-            }
+        for (w.cases, costs, noise) |*c, *cost, *error_of| {
+            cost.* = if (c.failed != null) 0 else if (m == 0) c.cpu_ns else c.summary[m].median;
+            error_of.* = caseNoise(c, m);
         }
-        const fit = if (too_short != null) null else stats.fitWithNoise(xs, ys, noise);
-        const none: NoFit = if (fit != null) .{ .why = "" } else if (too_short) |why| .{ .why = why } else try noFit(arena, xs, ys, w.cases, m);
+        const fault = if (w.plan.measure != .case and anyFailed(w.cases)) null else try axisFault(arena, name, axis.at, w.plan.measure != .case, axis.values);
+        const fit = if (too_short != null) null else stats.fitWithNoise(axis.sizes, costs, noise);
         try w.axes.append(arena, .{
             .name = name,
-            .source = source,
-            .at = at,
+            .source = @tagName(w.plan.measure),
+            .at = axis.at,
             .fit = fit,
-            .times = if (m == 0) .{ .sizes = xs, .costs = ys } else null,
-            .reason = none.why,
-            .never = none.never and !w.sizes_replaced,
+            .times = if (m == 0) .{ .sizes = axis.sizes, .costs = costs } else null,
+            .reason = if (fit != null) "" else if (fault) |f| f.why else too_short orelse try noFit(arena, axis.sizes, costs, w.cases, m),
         });
     }
+}
+
+fn anyFailed(cases: []const Case) bool {
+    return for (cases) |*c| {
+        if (c.failed != null) break true;
+    } else false;
 }
 
 // ---------------------------------------------------------------------------
@@ -5000,7 +5175,7 @@ fn judgeAxis(arena: std.mem.Allocator, w: *const Workload, a: *const AxisGrowth,
     return switch (growth_limit.judge(g, c, a.times)) {
         .within => .within,
         .over => .over,
-        .few_sizes => .{ .unjudged = .{ .ruled_out = ruled_out, .why = try std.fmt.allocPrint(arena, "{s}, but {d} sizes are too few to judge a time over its limit: add at least {d}", .{ fits, g.points, growth_limit.time_sizes - g.points }) } },
+        .few_sizes => .{ .unjudged = .{ .ruled_out = ruled_out, .why = try std.fmt.allocPrint(arena, "{s}, but {d} sizes are too few to find a time over its limit: add a fifth size, because this machine has no hardware counters", .{ fits, g.points }) } },
         .unsettled => .{ .unjudged = .{ .ruled_out = ruled_out, .why = try std.fmt.allocPrint(arena, "{s}, so the measured sizes do not settle it; {s}", .{ fits, if (a.times == null) "more sizes or a wider range may" else "more sizes, a wider range or a quieter machine may, and so may a system with hardware counters, where instructions are judged and not time" }) } },
     };
 }
@@ -5022,7 +5197,7 @@ fn judgeSuperLinear(arena: std.mem.Allocator, w: *Workload) !void {
         if (!w.ceiling.judged) w.super_linear.unjudged = w.ceiling.note;
         return;
     }
-    if (w.axes.items.len == 0) w.super_linear.unjudged = if (w.plan.measure == .case) try sizesMissing(arena, w.cases) else "`measure` gave no size";
+    if (w.axes.items.len == 0) w.super_linear.unjudged = if (w.sizes_fault) |fault| fault.why else no_measured_size;
     for (w.axes.items) |*a| switch (try judgeAxis(arena, w, a, c)) {
         .within => {},
         .over => w.super_linear.over = try std.fmt.allocPrint(arena, "{s} grow {s} against {s}", .{ judgedName(), try growPhrase(arena, a.fit.?, null), a.name }),
@@ -5081,11 +5256,13 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
         if (f.growth != null and std.mem.eql(u8, f.metric, headlineName())) f.severity = .info;
     };
     if (!w.ceiling.judged) {
-        const sizeless = w.axes.items.len == 0 and w.plan.measure == .case;
-        w.ceiling.never = sizeless and !w.sizes_replaced;
-        for (w.axes.items) |a| w.ceiling.never = w.ceiling.never or a.never;
-        const why = if (unjudged.items.len > 0) unjudged.items else try std.fmt.allocPrint(arena, "{s}; {s}", .{ if (sizeless) try sizesMissing(arena, w.cases) else "`measure` gave no size", nothing_ruled_out });
-        w.ceiling.note = try std.fmt.allocPrint(arena, "max_growth {s} {s}: {s}", .{ c.words(arena), if (w.ceiling.never) "cannot be judged on these cases" else "is not judged", why });
+        if (w.sizes_fault != null and !w.sizes_replaced) {
+            w.ceiling.never = true;
+            w.ceiling.note = try cannotBeChecked(arena, w);
+        } else {
+            const why = if (unjudged.items.len > 0) unjudged.items else try std.fmt.allocPrint(arena, "{s}; {s}", .{ if (w.sizes_fault) |fault| fault.why else no_measured_size, nothing_ruled_out });
+            w.ceiling.note = try std.fmt.allocPrint(arena, "max_growth {s} is not judged: {s}", .{ c.words(arena), why });
+        }
     } else if (w.ceiling.over) {
         w.ceiling.note = try std.fmt.allocPrint(arena, "over max_growth {s}: {s} grow {s} against {s}", .{ c.words(arena), judgedName(), try growPhrase(arena, w.ceiling.growth.?, null), w.ceiling.axis });
     } else if (tighter != null and tighter.? != .exponential) {
@@ -5119,16 +5296,23 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
     }
 }
 
+const no_measured_size = "no case gave a size to fit against";
+
+/// Said of a declared limit that the declared sizes leave open for good. It is
+/// known before anything is measured, unless `measure` gives the sizes.
+fn cannotBeChecked(arena: std.mem.Allocator, w: *const Workload) ![]const u8 {
+    return std.fmt.allocPrint(arena, "max_growth {s} cannot be checked. {s}", .{ w.plan.max_growth.?.words(arena), try w.sizes_fault.?.sentences(arena) });
+}
+
+/// Why `bench` exits with 1 on a limit that cannot be checked.
+const benchmark_fault = "that is a fault in the benchmark, not in the code it measures";
+
 /// How the declared limits ended, in one line. Empty without one.
 fn limitWords(arena: std.mem.Allocator, workloads: []const Workload) []const u8 {
     var tally: growth_limit.Tally = .{};
     for (workloads) |*w| if (w.plan.max_growth != null) tally.add(w.ceiling.judged, w.ceiling.over, w.ceiling.ruled_out);
     return if (tally.declared == 0) "" else tally.words(arena) catch "";
 }
-
-/// Whether a limit that the cases rule out from the start fails the bench. One
-/// that the measurements left open never does.
-const unjudgeable_fails = false;
 
 /// The cases that failed, without those that were not judged.
 fn failures(workloads: []const Workload) usize {
@@ -5139,15 +5323,21 @@ fn failures(workloads: []const Workload) usize {
     return count;
 }
 
-/// 1 for a case that failed or was not judged, a cost over its declared `max_growth`, or (with
-/// `--fail-on=super-linear`) any super-linear growth finding; else 0.
+/// Whether a cost grows faster than it may: over its declared `max_growth`, or
+/// super-linear where `--fail-on=super-linear` asks.
+fn grewTooFast(workloads: []const Workload, o: *const Options) bool {
+    return for (workloads) |*w| {
+        if (o.fail_on.max_growth and w.ceiling.over) break true;
+        if (o.fail_on.super_linear and w.super_linear.over.len > 0) break true;
+    } else false;
+}
+
+/// 1 for a case that failed or was not judged, a cost that grows too fast, or a
+/// declared `max_growth` that its sizes can never check; else 0. A limit that
+/// the measurements left open is no reason to fail.
 fn exitCode(workloads: []const Workload, failed: usize, o: *const Options) u8 {
-    if (failed > 0) return 1;
-    for (workloads) |*w| {
-        if (o.fail_on.max_growth and w.ceiling.over) return 1;
-        if (o.fail_on.super_linear and w.super_linear.over.len > 0) return 1;
-        if (unjudgeable_fails and o.fail_on.max_growth and w.ceiling.never) return 1;
-    }
+    if (failed > 0 or grewTooFast(workloads, o)) return 1;
+    for (workloads) |*w| if (o.fail_on.max_growth and w.ceiling.never) return 1;
     return 0;
 }
 
@@ -5164,6 +5354,7 @@ fn listWorkloads(arena: std.mem.Allocator, workloads: []const Workload, skipped:
         }
         if (w.plan.max_growth) |c| out.p("; max_growth {s}", .{c.words(arena)});
         out.p(")\n", .{});
+        if (w.plan.max_growth != null and w.sizes_fault != null and !w.sizes_replaced) out.p("  {s}\n", .{cannotBeChecked(arena, w) catch "max_growth cannot be checked"});
         if (w.kind == .workload) for (w.cases) |c| out.p("  {s}\n", .{c.label});
     }
     for (skipped) |n| out.p("{s}\n", .{n});
@@ -5284,12 +5475,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             cases[0] = .{ .label = "scenario", .group = "scenario", .size = null, .bytes = &.{} };
             if (o.sizes != null) wnotes.append(arena, "--sizes does not apply: a scenario has one fixed case") catch {};
         }
-        if (cases.len == 0) {
+        if (cases.len == 0 and !limitWithoutCases(kind, plan, &o)) {
             skipped.append(arena, std.fmt.allocPrint(arena, "{s}: not measured: it has no cases{s}", .{ name, if (o.max_size != null or o.where.items.len > 0) " that --max-size and --where keep" else "" }) catch "") catch {};
             skipped_names.append(arena, name) catch {};
             continue;
         }
-        workloads.append(arena, .{ .index = index, .name = name, .kind = kind, .cases = cases, .notes = wnotes, .plan = plan, .sweep = sweep, .axis = sweep orelse "size", .sizes_replaced = o.sizes != null or o.named_sizes.items.len > 0 or o.scale != null or o.max_size != null or o.where.items.len > 0 }) catch fail("out of memory", .{});
+        workloads.append(arena, .{ .index = index, .name = name, .kind = kind, .cases = cases, .notes = wnotes, .plan = plan, .sweep = sweep, .axis = sweep orelse "size", .sizes_replaced = o.replacesSizes() }) catch fail("out of memory", .{});
     }
     if (!any_bench) fail("this executable declares no Bench workloads (see Bench.workload and Bench.scenario)", .{});
     for (o.names.items) |n| {
@@ -5315,6 +5506,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         } else false;
         if (!found) fail("--where={s}=...: no workload here has a case parameter of that name", .{wh.param});
     }
+    for (workloads.items) |*w| if (w.plan.measure == .case or w.cases.len == 0) {
+        w.sizes_fault = sizesFault(arena, w) catch fail("out of memory", .{});
+    };
     if (o.list) listWorkloads(arena, workloads.items, skipped.items);
 
     var popts: profile_command.Options = .{ .unwind = o.unwind };
@@ -5327,6 +5521,11 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
 
     const tty = native.isatty(1) != 0 and !agent.enabled;
     var out: Out = .{ .arena = arena };
+    // Said first, so that nobody waits for an answer that cannot come. A suite
+    // has the same words in its report.
+    if (!suite_wire.active()) for (workloads.items) |*w| if (w.plan.max_growth != null and w.sizes_fault != null and !w.sizes_replaced) {
+        writeFd(2, std.fmt.allocPrint(arena, "bench: {s}: {s}\n", .{ w.name, cannotBeChecked(arena, w) catch "max_growth cannot be checked" }) catch "");
+    };
     if (!agent.enabled) {
         out.p("bench: {d} workload{s}, {s} build{s}\n", .{
             workloads.items.len,
@@ -5447,7 +5646,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         table.deinit();
         const exit = exitCode(workloads.items, failed, &o);
         // Without this the exit status reads as a finding.
-        if (exit == 1 and exitCode(workloads.items, failures(workloads.items), &o) == 0) suite_wire.emit(.verdict, @as(u8, 1));
+        if (exit == 1 and failures(workloads.items) == 0 and !grewTooFast(workloads.items, &o)) suite_wire.emit(.verdict, @as(u8, 1));
         std.c._exit(exit);
     }
     std.Io.Dir.createDirPath(.cwd(), io(), o.output) catch |err| fail("cannot create {s}: {s}", .{ o.output, @errorName(err) });
@@ -5506,7 +5705,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     for (workloads.items) |*w| if (w.ceiling.over) out.p("{s}: OVER its max_growth {s}: {s} grow {s} against {s}{s}\n", .{ w.name, w.plan.max_growth.?.words(arena), judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, if (o.fail_on.max_growth) "; exit 1" else "" });
     const limits = limitWords(arena, workloads.items);
     if (limits.len > 0) out.p("{s}\n", .{limits});
-    for (workloads.items) |*w| if (w.ceiling.never) out.p("\nWARNING: {s}: {s}\n", .{ w.name, w.ceiling.note });
+    for (workloads.items) |*w| if (w.ceiling.never) out.p("\n{s}: {s}\n{s}{s}\n", .{ w.name, w.ceiling.note, benchmark_fault, if (o.fail_on.max_growth) "; exit 1" else "" });
     if (o.fail_on.super_linear) out.p("{s}", .{superLinearLines(arena, workloads.items)});
     writeFd(1, out.buf.items);
     table.deinit();
@@ -5514,12 +5713,18 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     std.c._exit(exitCode(workloads.items, failed, &o));
 }
 
+/// Whether a workload has a limit and declares no case to check it on. That is
+/// reported as every limit that can never be checked, and not only left out.
+fn limitWithoutCases(kind: Kind, plan: Plan, o: *const Options) bool {
+    return kind == .workload and plan.max_growth != null and plan.cases.len == 0 and !o.replacesSizes();
+}
+
 /// What failed in one workload, as a sentence.
 fn failureReason(arena: std.mem.Allocator, w: *const Workload) !?[]const u8 {
     for (w.cases) |c| if (c.failed) |why| if (!c.unfinished) return try reasons_of.benchCase(arena, c.label, why);
     if (!w.ceiling.over) {
         for (w.cases) |c| if (c.failed) |why| return try reasons_of.benchCase(arena, c.label, why);
-        return null;
+        return if (w.ceiling.never) w.ceiling.note else null;
     }
     return try reasons_of.growth(arena, headlineName(), try shapeWords(arena, w.ceiling.growth.?), w.ceiling.axis, w.plan.max_growth.?.words(arena));
 }
@@ -5652,6 +5857,8 @@ test "formatAgent promotes failed cases, shows sentinel_drift across workloads, 
     const workloads = [_]Workload{
         .{ .index = 0, .name = "w0", .kind = .workload, .cases = &cases0, .ranked = w0_ranked, .largest = 0, .sentinel_drift = 0.02 },
         .{ .index = 1, .name = "w1", .kind = .scenario, .cases = &cases1, .sentinel_drift = 0.12 },
+        // A limit without a case still has its part of the report.
+        .{ .index = 2, .name = "w2", .kind = .workload, .cases = &.{} },
     };
 
     const doc = formatAgent(arena, table, &workloads, &.{
@@ -5730,6 +5937,13 @@ test "a case that ran out of time is not judged, and one that crashed has failed
     settleEnd(arena, &cases[1], killed, "measuring\n", "killed");
     try std.testing.expect(cases[1].unfinished);
     try std.testing.expectEqualStrings("stopped from outside: measuring (killed)", cases[1].failed.?);
+    // Roc's own count over the limit is the case's failure; memory that only
+    // the process shows is not.
+    var held: Case = cases[1];
+    settleProcessLimit(arena, &held, "");
+    try std.testing.expect(held.unfinished);
+    settleProcessLimit(arena, &held, memory_limit.mark ++ "Roc held 9 bytes at once\n (in run)");
+    try std.testing.expect(!held.unfinished and std.mem.indexOf(u8, held.failed.?, "in run: " ++ memory_limit.mark ++ "Roc held 9 bytes") != null);
     settleEnd(arena, &cases[1], .{ .exit = 1 }, "[roc crashed] no\n (in run)", "exit code 1");
     try std.testing.expect(!cases[1].unfinished);
     one = aggregate(arena, arena, &cases);
@@ -6001,9 +6215,25 @@ test "the verdict on a growth limit is in words in every state" {
         try judgeCeiling(arena, &w);
         try std.testing.expectEqualStrings(expected, w.ceiling.note);
     }
-    var none: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case } };
-    try judgeCeiling(arena, &none);
-    try std.testing.expectEqualStrings("max_growth Linear cannot be judged on these cases: it has no cases; no growth is ruled out", none.ceiling.note);
+    for ([_]@FieldType(Plan, "measure"){ .case, .input }) |measured| {
+        var none: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = &.{}, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = measured } };
+        none.sizes_fault = try sizesFault(arena, &none);
+        try judgeCeiling(arena, &none);
+        try std.testing.expectEqualStrings("max_growth Linear cannot be checked. It has no cases.", none.ceiling.note);
+        try std.testing.expectEqual(1, exitCode(&.{none}, 0, &.{}));
+    }
+}
+
+test "a limit without a declared case is at fault, unless the command line chose the cases" {
+    const limited: Plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case };
+    const free: Plan = .{ .cases = &.{}, .max_growth = null, .measure = .case };
+    const declared: Plan = .{ .cases = &.{""}, .max_growth = .{ .shape = .linear }, .measure = .case };
+    try std.testing.expect(limitWithoutCases(.workload, limited, &.{}));
+    try std.testing.expect(!limitWithoutCases(.workload, free, &.{}));
+    try std.testing.expect(!limitWithoutCases(.workload, declared, &.{}));
+    try std.testing.expect(!limitWithoutCases(.scenario, limited, &.{}));
+    try std.testing.expect(!limitWithoutCases(.workload, limited, &.{ .max_size = 10 }));
+    try std.testing.expect(!limitWithoutCases(.workload, limited, &.{ .scale = 2 }));
 }
 
 test "a limit that cannot be judged says which of the reasons it is" {
@@ -6031,9 +6261,9 @@ test "a limit that cannot be judged says which of the reasons it is" {
         .{ .{ 163840, 10240, 40960, 2560, 655360 }, @splat(0), "max_growth Constant is not judged: size: each run is shorter than one tick of the 100 ns clock" ++ short },
         .{ .{ 163840, 10240, 40960, 2560, 655360 }, .{ 0, 0, 0, 0, 2000 }, "max_growth Constant is not judged: size: a run is shorter than one tick of the 100 ns clock at 4 of its sizes, and too few sizes are left" ++ short },
         .{ .{ 163840, 10240, 40960, 2560, 655360 }, .{ 100, 100, 200, 200, 300 }, "max_growth Constant is not judged: size: the longest case takes 300 ns, a few ticks of the 100.0 ns clock" ++ short },
-        .{ .{ 20, 30, 20, 30, 20 }, @splat(5000), "max_growth Constant cannot be judged on these cases: size: too few cases along it: a fit needs three sizes above 1 spanning a factor of four" },
-        .{ .{ 5, 10, 15, 95, 105 }, @splat(5000), "max_growth Constant cannot be judged on these cases: sizes must be whole numbers, and size is 0.5 in one case" },
-        .{ @splat(640), @splat(5000), "max_growth Constant cannot be judged on these cases: every case has the same size, 64" },
+        .{ .{ 20, 30, 20, 30, 20 }, @splat(5000), "max_growth Constant cannot be checked. It has 2 sizes (2, 3), and measuring how a cost grows takes at least 4, the largest at least 4 times the smallest. Try [2, 3, 5, 6, 8]." },
+        .{ .{ 5, 10, 15, 95, 105 }, @splat(5000), "max_growth Constant cannot be checked. Sizes must be whole numbers, and size is 0.5 in one case." },
+        .{ @splat(640), @splat(5000), "max_growth Constant cannot be checked. It has 1 size (64), and measuring how a cost grows takes at least 4, the largest at least 4 times the smallest. Try [4, 8, 16, 32, 64]." },
     }) |case| {
         const tenths, const times, const expected = case;
         var cases: [5]Case = undefined;
@@ -6047,10 +6277,11 @@ test "a limit that cannot be judged says which of the reasons it is" {
             if (i > 0) try std.testing.expect(ordered[i - 1].params[0].value.number().? < c.params[0].value.number().?);
         }
         var w: Workload = .{ .index = 0, .name = "w", .kind = .workload, .cases = ordered, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .constant }, .measure = .case }, .axis = sweep orelse "size" };
+        w.sizes_fault = try sizesFault(arena, &w);
         try axisGrowths(arena, &w);
         try judgeCeiling(arena, &w);
         try std.testing.expect(!w.ceiling.judged);
-        try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, "; no growth is ruled out" }), w.ceiling.note);
+        try std.testing.expectEqualStrings(if (w.ceiling.never) expected else try std.mem.concat(arena, u8, &.{ expected, "; no growth is ruled out" }), w.ceiling.note);
         try std.testing.expectEqual(null, w.ceiling.ruled_out);
         try std.testing.expectEqual(std.mem.indexOf(u8, expected, "cannot") != null, w.ceiling.never);
     }
@@ -6079,4 +6310,117 @@ test "the times of a case decide whether it met its deadline, not when it was lo
     const long: Deadline = .{ .started_ns = 0, .limit_ns = std.math.maxInt(u64) };
     try std.testing.expectEqual(100, long.waitMs(5));
     try std.testing.expectEqual(State.open, long.state(5, null));
+}
+
+fn testParam(name: []const u8, value: u64) cases_mod.Param {
+    return .{ .name = name, .value = .{ .int = .{ .value = value, .offset = 0, .width = 8, .signed = false } } };
+}
+
+/// A workload of the cases that `sizes` names, each measured at `cost` times
+/// its size.
+fn testSweep(arena: std.mem.Allocator, sizes: []const u64, cost: f64) !Workload {
+    const cases = try arena.alloc(Case, sizes.len);
+    for (cases, sizes) |*c, n| {
+        const params = try arena.dupe(cases_mod.Param, &.{testParam("size", n)});
+        c.* = .{ .label = try std.fmt.allocPrint(arena, "size {d}", .{n}), .group = "", .size = n, .params = params, .bytes = &.{} };
+        c.cpu_ns = cost * @as(f64, @floatFromInt(n));
+        c.summary[0].median = c.cpu_ns;
+        c.summary[1].median = c.cpu_ns;
+    }
+    return .{ .index = 0, .name = "tidy", .kind = .workload, .cases = cases, .plan = .{ .cases = &.{}, .max_growth = .{ .shape = .linear }, .measure = .case } };
+}
+
+test "a limit that the declared sizes can never check fails the bench, and nothing else that is open does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const available = counters.available;
+    const previous_session = session;
+    defer {
+        counters.available = available;
+        session = previous_session;
+    }
+    var sess: profile_command.Session = undefined;
+    sess.instrumented = false;
+    session = &sess;
+    const needs = ", and measuring how a cost grows takes at least 4, the largest at least 4 times the smallest";
+    const Change = enum { nothing, replaced, crashed, noisy, no_limit, allowed };
+    for ([_]struct { sizes: []const u64, change: Change = .nothing, exit: u8, says: []const u8 = "", timed: ?[]const u8 = null }{
+        .{ .sizes = &.{ 1024, 4096 }, .exit = 1, .says = "max_growth Linear cannot be checked. It has 2 sizes (1024, 4096)" ++ needs ++ ". Try [256, 512, 1024, 2048, 4096]." },
+        .{ .sizes = &.{ 1000, 2000, 4000 }, .exit = 1, .says = "max_growth Linear cannot be checked. It has 3 sizes (1000, 2000, 4000)" ++ needs ++ ". Try [250, 500, 1000, 2000, 4000]." },
+        .{ .sizes = &.{ 1000, 1100, 1200, 1300 }, .exit = 1, .says = "max_growth Linear cannot be checked. It has 4 sizes (1000, 1100, 1200, 1300)" ++ needs ++ ". Try [81, 162, 325, 650, 1300]." },
+        .{ .sizes = &.{ 1, 2, 4, 8 }, .exit = 1, .says = "max_growth Linear cannot be checked. It has 4 sizes (1, 2, 4, 8)" ++ needs ++ ", not counting those up to 1. Try [2, 3, 5, 6, 8]." },
+        .{ .sizes = &.{ 0, 1 }, .exit = 1, .says = "max_growth Linear cannot be checked. It has 2 sizes (0, 1)" ++ needs ++ ", not counting those up to 1." },
+        .{ .sizes = &.{ 1000, 2000, 3000, 4000 }, .exit = 0, .says = "within max_growth Linear", .timed = "max_growth Linear is not judged: size: " },
+        .{ .sizes = &.{ 1024, 4096 }, .change = .replaced, .exit = 0, .says = "max_growth Linear is not judged: size: it has 2 sizes (1024, 4096)" ++ needs ++ "; no growth is ruled out" },
+        // The case fails the bench, and the sizes are not blamed.
+        .{ .sizes = &.{ 1000, 2000, 3000, 4000 }, .change = .crashed, .exit = 1, .says = "max_growth Linear is not judged: size: 1 of its cases gave no measurements" },
+        .{ .sizes = &.{ 1000, 2000, 3000, 4000 }, .change = .noisy, .exit = 0, .says = "max_growth Linear is not judged: size: " },
+        .{ .sizes = &.{ 1024, 4096 }, .change = .no_limit, .exit = 0 },
+        .{ .sizes = &.{ 1024, 4096 }, .change = .allowed, .exit = 0, .says = "max_growth Linear cannot be checked. It has 2 sizes" },
+    }) |case| for ([_]bool{ true, false }) |counted| {
+        counters.available = counted;
+        var w = try testSweep(arena, case.sizes, 1000);
+        var o: Options = .{};
+        var failed: usize = 0;
+        switch (case.change) {
+            .nothing => {},
+            .replaced => w.sizes_replaced = true,
+            .crashed => {
+                w.cases[1].failed = "in run: [roc crashed] too large";
+                failed = 1;
+            },
+            .noisy => for (w.cases, [_]f64{ 1, 3, 1.5, 4 }) |*c, factor| {
+                c.cpu_ns *= factor;
+                c.summary[1].median *= factor;
+            },
+            .no_limit => w.plan.max_growth = null,
+            .allowed => o.fail_on.max_growth = false,
+        }
+        w.sizes_fault = try sizesFault(arena, &w);
+        try axisGrowths(arena, &w);
+        try judgeCeiling(arena, &w);
+        const workloads = [_]Workload{w};
+        errdefer std.log.err("{any} {t}, counted {}: {s}", .{ case.sizes, case.change, counted, w.ceiling.note });
+        try std.testing.expectEqual(case.exit, exitCode(&workloads, failed, &o));
+        try std.testing.expect(std.mem.startsWith(u8, w.ceiling.note, if (counted) case.says else case.timed orelse case.says));
+        try std.testing.expect(!grewTooFast(&workloads, &o));
+        try std.testing.expectEqual(std.mem.indexOf(u8, case.says, "cannot be checked") != null, w.ceiling.never);
+        // A suite gives the same words.
+        if (w.ceiling.never) try std.testing.expectEqualStrings(w.ceiling.note, (try failureReason(arena, &w)).?);
+    };
+}
+
+test "the suggested sizes show a growth, and are not larger than the declared ones" {
+    for (0..3000) |largest| {
+        const sizes = suggestedSizes(largest);
+        var numbers: [sizes.len]f64 = undefined;
+        for (&numbers, sizes) |*number, size| number.* = @floatFromInt(size);
+        try std.testing.expect(stats.enoughSizes(&numbers));
+        try std.testing.expect(std.sort.isSorted(u64, &sizes, {}, std.sort.asc(u64)));
+        try std.testing.expectEqual(@max(largest, 8), sizes[sizes.len - 1]);
+    }
+}
+
+test "a grid is faulted only when none of its parameters shows a growth" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { nodes: []const u64, fault: ?[]const u8 }{
+        .{ .nodes = &.{ 100, 200, 400, 800 }, .fault = null },
+        .{ .nodes = &.{ 100, 200 }, .fault = "it has 2 values of nodes (100, 200 at density 2), and measuring how a cost grows takes at least 4, the largest at least 4 times the smallest" },
+    }) |case| {
+        var cases: std.ArrayList(Case) = .empty;
+        for (case.nodes) |nodes| for ([_]u64{ 2, 3 }) |density| for ([_]u64{ 1, 2 }) |seed| {
+            const params = try arena.dupe(cases_mod.Param, &.{ testParam("nodes", nodes), testParam("density", density) });
+            try cases.append(arena, .{ .label = "", .group = try std.fmt.allocPrint(arena, "{d} {d}", .{ nodes, density }), .size = nodes, .seed = seed, .params = params, .bytes = &.{} });
+        };
+        const w: Workload = .{ .index = 0, .name = "grid", .kind = .workload, .cases = cases.items, .axis = "nodes" };
+        const fault = try sizesFault(arena, &w);
+        try std.testing.expectEqual(case.fault == null, fault == null);
+        if (case.fault) |expected| {
+            try std.testing.expectEqualStrings(expected, fault.?.why);
+            try std.testing.expectEqualStrings(". Try these values of nodes: [12, 25, 50, 100, 200].", fault.?.advice);
+        }
+    }
 }

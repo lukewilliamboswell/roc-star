@@ -1588,6 +1588,7 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
         argv.*[i - 1] = tmp;
     }
     bench_command.run(count, argv.*, .{
+        .hold = &benchHold,
         .target_count = &benchTargetCount,
         .name = &benchName,
         .kind = &benchKind,
@@ -1597,6 +1598,22 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
         .reset = &profileReset,
         .make_input = &makeInput,
     });
+}
+
+/// What Roc held before the case began, and what the case may hold.
+var bench_held_before: u64 = 0;
+var bench_limit: u64 = 0;
+
+fn benchHold(bytes: u64) void {
+    bench_held_before = physical_live_bytes;
+    bench_limit = bytes;
+    memory_limit.stopAt(physical_live_bytes, physical_live_bytes +| bytes, &benchOverLimit);
+}
+
+fn benchOverLimit(held: u64) void {
+    var buffer: [200]u8 = undefined;
+    writeErr(std.fmt.bufPrint(&buffer, memory_limit.mark ++ "Roc held {d} bytes at once for this case, its input included, over the limit of {d} bytes (--memory-limit)\n", .{ held - bench_held_before, bench_limit }) catch unreachable);
+    finishRocFailure();
 }
 
 /// The Bench workloads among the selected targets. They have no property, so a

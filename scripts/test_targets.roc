@@ -1141,23 +1141,65 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 		}
 	}
 
-	# Neither three sizes nor a --fuzz build settles a time.
+	# Neither four sizes nor a --fuzz build fails a time.
 	if quadratic.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns")) {
-		three = plain.output!(["bench", "quadratic on three sizes", "--no-cpu"].concat(short), directory)?
-		three_sizes : GrowthReport
-		three_sizes = Json.parse(report!({})?)?
-		three_text = Str.from_utf8_lossy(three.stdout_bytes)
-		if three.status != Exited(0) or !three_text.contains("is not judged") or !three_sizes.workloads.all(|w| !w.max_growth.judged) {
-			return Err(StepFailed("three sizes settled a limit on time\n${tail(three)}"))
+		four = plain.output!(["bench", "quadratic on four sizes", "--no-cpu"].concat(short), directory)?
+		four_sizes : GrowthReport
+		four_sizes = Json.parse(report!({})?)?
+		four_text = Str.from_utf8_lossy(four.stdout_bytes)
+		if four.status != Exited(0) or !four_text.contains("is not judged") or !four_sizes.workloads.all(|w| !w.max_growth.judged) {
+			return Err(StepFailed("four sizes settled a limit on time\n${tail(four)}"))
 		}
 		# It still says which growth is ruled out, and never the growth it has.
-		if !three_text.contains("0 kept, 0 exceeded, 1 NOT JUDGED") or three_text.contains("growth of n^1.") or three_text.contains("growth of n^2.0") {
-			return Err(StepFailed("quadratic growth was ruled out of quadratic code\n${tail(three)}"))
+		if !four_text.contains("0 kept, 0 exceeded, 1 NOT JUDGED") or four_text.contains("growth of n^1.") or four_text.contains("growth of n^2.0") {
+			return Err(StepFailed("quadratic growth was ruled out of quadratic code\n${tail(four)}"))
 		}
 		fuzz = build!("fuzz", ["--fuzz"])?
 		distorted = fuzz.output!(["bench", "quadratic", "--no-cpu"].concat(short), directory)?
 		if distorted.status != Exited(0) or !Str.from_utf8_lossy(distorted.stdout_bytes).contains("a --fuzz build distorts time") {
 			return Err(StepFailed("a --fuzz build judged a limit on time\n${tail(distorted)}"))
+		}
+	}
+
+	# A limit that its sizes can never check fails before the clock matters, in
+	# the same words everywhere, and never as a fault of the code. The other
+	# workloads still run.
+	never = "three sizes: max_growth Linear cannot be checked. It has 3 sizes (400, 800, 1600), and measuring how a cost grows takes at least 4, the largest at least 4 times the smallest. Try [100, 200, 400, 800, 1600]."
+	for (arguments, says) in [([], "a fault in the benchmark, not in the code it measures; exit 1"), (["--agent"], "verdict: INCONCLUSIVE (exit 1): the max_growth of three sizes cannot be checked")] {
+		few = plain.output!(["bench", "three sizes", "deep", "--no-cpu"].concat(arguments).concat(short), directory)?
+		few_text = Str.from_utf8_lossy(few.stdout_bytes)
+		early = Str.from_utf8_lossy(few.stderr_bytes)
+		if few.status != Exited(1) or !few_text.contains(never) or !few_text.contains(says) or few_text.contains("FAIL") or few_text.contains("OVER") or !early.contains("bench: ${never}") or !few_text.contains("deep") {
+			return Err(StepFailed("a limit that three sizes can never check did not say so\n${tail(few)}"))
+		}
+	}
+	# So does one without cases, and a suite says the same. The second run
+	# compares itself with the first.
+	bare = "no cases: max_growth Linear cannot be checked. It has no cases."
+	for arguments in [["bench", "no cases", "deep", "--no-cpu"], ["bench", "no cases", "deep", "--no-cpu", "--agent"]] {
+		none = plain.output!(arguments.concat(short), directory)?
+		none_text = Str.from_utf8_lossy(none.stdout_bytes)
+		if none.status != Exited(1) or !none_text.contains(bare) or none_text.contains("FAIL") or !none_text.contains("deep") {
+			return Err(StepFailed("a limit without cases did not say so\n${tail(none)}"))
+		}
+	}
+	listed = plain.output!(["suite", "--target=no cases", "--db=none.sqlite"], directory)?
+	if listed.status != Exited(1) or !Str.from_utf8_lossy(listed.stdout_bytes.concat(listed.stderr_bytes)).contains("max_growth Linear cannot be checked. It has no cases.") {
+		return Err(StepFailed("a suite did not say that a limit without cases cannot be checked\n${tail(listed)}"))
+	}
+	# The command line removed or replaced these, so nothing is at fault.
+	for arguments in [["three sizes", "--max-size=10"], ["no cases", "--max-size=10"]] {
+		filtered = plain.output!(["bench", "--no-cpu"].concat(arguments).concat(short), directory)?
+		filtered_text = Str.from_utf8_lossy(filtered.stdout_bytes)
+		if filtered.status != Exited(0) or !filtered_text.contains("not measured: it has no cases") or filtered_text.contains("cannot be checked") {
+			return Err(StepFailed("cases left out on the command line failed a limit\n${tail(filtered)}"))
+		}
+	}
+	# Sizes from the command line are the user's choice, and so is the limit's.
+	for (arguments, says) in [(["--sizes=400,800"], "is not judged: size: it has 2 sizes (400, 800)"), (["--fail-on=none"], "cannot be checked")] {
+		allowed = plain.output!(["bench", "three sizes", "--no-cpu"].concat(arguments).concat(short), directory)?
+		if allowed.status != Exited(0) or !Str.from_utf8_lossy(allowed.stdout_bytes).contains(says) {
+			return Err(StepFailed("${Str.join_with(arguments.map(OsStr.display), " ")} did not keep a limit from failing\n${tail(allowed)}"))
 		}
 	}
 
@@ -1168,7 +1210,7 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 	says = |name, words| sizes.workloads.any(|w| w.name == name and !w.max_growth.judged and w.max_growth.note.contains(words))
 	whole = sizes.workloads.any(|w| w.name == "sizes without a type" and w.cases.map(|c| c.label) == ["size 1024", "size 4096", "size 16384", "size 32768", "size 65536"] and !w.max_growth.note.contains("cannot"))
 	unusual_text = Str.from_utf8_lossy(unusual.stdout_bytes)
-	if !whole or !says("fractions", "sizes must be whole numbers") or !unusual_text.contains("WARNING: fractions: max_growth Constant cannot be judged on these cases") {
+	if unusual.status != Exited(1) or !whole or !says("fractions", "Sizes must be whole numbers") or !unusual_text.contains("fractions: max_growth Constant cannot be checked. ") {
 		return Err(StepFailed("sizes were not read as the numbers they are: ${Str.inspect(sizes)}\n${tail(unusual)}"))
 	}
 	if sizes.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns")) and !says("instant", " clock: give it larger sizes") {
