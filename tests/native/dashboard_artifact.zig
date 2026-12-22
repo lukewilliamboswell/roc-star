@@ -54,6 +54,8 @@ const rules = blk: {
         status("solve", "twice a half is no larger", "verified"),
         status("solve", "every byte is below 200", "finding"),
         status("solve", "some bytes below 100", "verified"),
+        status("solve", "two bytes add up to a byte", "finding"),
+        status("solve", "claims that compare a byte", "finding"),
         status("model_explore", "one worker holds the lock", "verified"),
         status("model_explore", "two workers race", "finding"),
         status("model_explore", "count to six", "inconclusive"),
@@ -75,6 +77,9 @@ const rules = blk: {
         rule("targets", "checks that did not fail and have a reason", "SELECT group_concat(kind || ' \"' || name || '\"', ', ') FROM targets WHERE status IN ('verified','improved') AND failure_reason IS NOT NULL", null),
         rule("targets", "reasons that only name a file or a stage", "SELECT group_concat(kind || ' \"' || name || '\"', ', ') FROM targets WHERE failure_reason IN ('finding','error') OR failure_reason LIKE 'Report:%' OR failure_reason LIKE 'bench: measuring%' OR failure_reason LIKE 'Example %failed'", null),
         reason("solve", "every byte is below 200", "200"),
+        reason("solve", "two bytes add up to a byte", "crashes for input_2 = "),
+        // A signed reading is worth a word only where the claim makes one.
+        rule("solve \"every byte is below 200\"", "its reason says nothing about signed numbers", "SELECT failure_reason LIKE '%signed%' FROM targets WHERE name='every byte is below 200'", "0"),
         reason("model_explore", "two workers race", "at most one worker holds the lock"),
         reason("model_mutants", "rules miss a slow leaver", "wait after leaving"),
         reason("fuzz", "the parser's crash", "LET needs a name"),

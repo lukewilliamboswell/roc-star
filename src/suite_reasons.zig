@@ -151,10 +151,11 @@ pub fn target(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     return if (is(status, "inconclusive")) "The evidence is incomplete, so nothing is decided" else "The run failed without saying why";
 }
 
+/// An input is also given as a signed number where its claim reads one.
 fn solve(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const row = try d.prepare(
         \\SELECT name,verdict,error_message,json_extract(diagnostic_json,'$.summary'),conflict_budget,
-        \\ (SELECT group_concat(v.name || ' = ' || CASE WHEN v.sort='flag' THEN iif(v.value_u64='0','false','true') ELSE v.value_u64 || iif(v.signed_i64<0,' (' || v.signed_i64 || ' if signed)','') END,', ' ORDER BY v.var_order)
+        \\ (SELECT group_concat(v.name || ' = ' || CASE WHEN v.sort='flag' THEN iif(v.value_u64='0','false','true') ELSE v.value_u64 || iif(v.signed_i64<0 AND EXISTS(SELECT 1 FROM solve_eval_nodes n WHERE n.claim_id=c.claim_id AND n.solution_index=0 AND substr(n.op_name,1,7)='signed_'),' (' || v.signed_i64 || ' if signed)','') END,', ' ORDER BY v.var_order)
         \\  FROM solve_variables v WHERE v.claim_id=c.claim_id AND v.solution_index=0 AND v.value_u64 IS NOT NULL)
         \\FROM solve_claims c WHERE target_id=?1
         \\ORDER BY CASE verdict WHEN 'Disagreement' THEN -1 WHEN 'InvalidProof' THEN -1 WHEN 'Refuted' THEN 0 WHEN 'Crashes' THEN 0 WHEN 'Vacuous' THEN 1 WHEN 'GaveUp' THEN 3 WHEN 'Incomplete' THEN 3 ELSE 2 END,claim_id
