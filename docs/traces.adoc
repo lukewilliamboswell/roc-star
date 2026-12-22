@@ -96,6 +96,12 @@ WHERE scope = 'host' AND (name LIKE 'job.%' OR name = 'run.end')
 ORDER BY seq;
 ----
 
+The verdict depends on the order of the rows, so end the query with an
+`ORDER BY` that tells every row apart, such as the record's number. `validate`
+refuses a query that has no `ORDER BY` of its own, or whose rows can tie, when
+a recording has more than one row. With a column named `trace`, write
+`ORDER BY trace, seq`.
+
 `payload ->> 'id'` reads one field of a JSON payload as an SQL value: a JSON
 true or false becomes 1 or 0, and a field that is absent becomes `NULL`. It
 works only when the platform stores that payload as JSON; see <<app-payloads>>
@@ -295,7 +301,7 @@ roc build --fuzz main.roc --output=jobs
 ----
 accepted	capture	9 rows	725 bytes	.roc-star/reports/.../recordings/0001-capture.recording	reached 3 of 3 goals
   reached: a job fails; two jobs run at once; the run ends with every job delivered
-validate: 1 recording from capture.sqlite: 1 accepted, 0 rejected, 0 incomplete, 0 unreadable; reached 3 of 3 goals
+validate: 1 recording from capture.sqlite: 1 accepted, 0 rejected, 0 incomplete, 0 unreadable; reached 3 of 3 goals; the query read 9 rows of 12 records
 Report: .roc-star/reports/.../report.json
 ----
 
@@ -318,8 +324,13 @@ row does not fit the row type, or `decode` refused the rows.
 
 `validate` exits with `0` when every recording is accepted, `1` when one is
 rejected, incomplete or unreadable, and `2` when it could not do all of its
-work. That includes a query that returns no rows and a database that does not
-say whether its recording is whole.
+work. That includes a query that returns no rows or does not fix their order,
+and a database that does not say whether its recording is whole.
+
+If the machine has goals and no accepted recording reached one, the run is
+`inconclusive`, with exit status `1`. The rules held, but over a run in which
+none of what you care about happened. Look at the last line first: it says how
+many of the recorded rows the query read.
 
 A database without `trace_integrity` is not checked, and no option skips that.
 For a database that keeps the same facts elsewhere, supply them:
@@ -356,7 +367,7 @@ Goals reached, with the number of recordings that reached each, out of 2 (the 1 
   1  a job fails
   1  two jobs run at once
   1  the run ends with every job delivered
-validate: 2 recordings from 2 databases: 1 accepted, 1 rejected, 0 incomplete, 0 unreadable; reached 3 of 3 goals
+validate: 2 recordings from 2 databases: 1 accepted, 1 rejected, 0 incomplete, 0 unreadable; reached 3 of 3 goals; the query read 22 rows of 25 records
 ----
 
 A recording is named after its database's file, and with a `trace` column
@@ -435,8 +446,10 @@ A rejection has one of these causes. Check them in this order:
 
 . *The query leaves out a record the machine needs, or the host wrote two
   records in the wrong order.* A recording that lost records never reaches the
-  machine, so look at the query's `WHERE` first. Records in the wrong order are
-  a fault in the recorder, and the fix belongs there.
+  machine, so look at the query's `WHERE` first. When one thread wrote the
+  records, a wrong order is a fault in the recorder, and the fix belongs there.
+  Records from several threads or hosts have no single true order: number them
+  under one lock, or have the machine accept each order that can occur.
 . *The run was driven by a test harness.* A harness that steps the host or
   answers its effects can do what a live run never does. Give the machine an
   event for the harness's step, and say which rules it relaxes.
@@ -446,6 +459,10 @@ A rejection has one of these causes. Check them in this order:
 . *One recorded step is several machine steps, or none.* Add an event for the
   combined step, or let `advance` skip a record that changes nothing, and say
   so in the machine. Do not edit the recording to hide the difference.
+. *Something happened that the recorder cannot see*, such as a message lost on
+  the network. Record it if you can. Do not loosen `allows` until the
+  recording passes: a machine that accepts the loss anywhere also accepts a
+  program that drops the message itself.
 . *The program is wrong.*
 
 [#what-accepted-guarantees]
@@ -463,6 +480,8 @@ target read that before any row. `accepted` means all of this held:
 * the recording was made at a setting your `needs` accepts;
 * the file holds as many rows as `validate` saved, so no row was removed from
   it afterwards;
+* the query fixes the order of its rows. That it is the order in which things
+  happened is for you to choose;
 * every row fit your row type, there was at least one, and `decode` made at
   least one event.
 
@@ -480,7 +499,8 @@ recording unreadable: the recording counts 9 rows and holds 8, so the file was c
 Three things remain yours:
 
 * List in `needs` every setting your machine depends on.
-* Keep in the query's `WHERE` every record the machine depends on.
+* Keep in the query's `WHERE` every record the machine depends on. `validate`
+  says how many of the recorded rows the query read, not which it left out.
 * Read the goals. `validate` and `show` name the goals an accepted recording
   reached; a run that reached none of the goals you care about checked little.
 
@@ -664,7 +684,8 @@ Three helpers support Quint traces and rolling logs in Roc:
   `Model.trace_target_from_snapshot` (or pass the starting state directly to
   `Model.check_trace_from` in `roc test`). Snapshot traces require at least two
   rows (row 1 snapshot plus at least one event row). Invariants hold relative
-  to row 1; reachability from `machine.init` is not checked, and `show` prints
+  to row 1. Whether the machine can reach that state from `machine.init` is not
+  checked: `validate` says so under an accepted recording, and `show` prints
   `sync_mode: snapshot`.
 
 == Limits
