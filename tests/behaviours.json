@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "budget_ms": 200000,
+  "budget_ms": 202000,
   "programs": [
     {
       "name": "battery",
@@ -1950,6 +1950,100 @@
       ],
       "budget_ms": 600,
       "twin": "FUZ-01"
+    },
+    {
+      "id": "FUZ-34",
+      "case": "half",
+      "promise": "A campaign that rejects half of its inputs passes.",
+      "why": "Too few inputs reached the property to say that it holds.",
+      "verdict": "passes",
+      "program": "battery",
+      "run": [
+        "--target=rejects half",
+        "run",
+        "corpus",
+        "--runs=2000"
+      ],
+      "exit": 0,
+      "prints": [
+        "rejects half: passed"
+      ],
+      "budget_ms": 400
+    },
+    {
+      "id": "FUZ-34",
+      "case": "nearly all",
+      "promise": "A campaign that rejects more than nine of ten inputs is inconclusive, and says how many it kept.",
+      "why": "Too few inputs reached the property to say that it holds.",
+      "verdict": "not judged",
+      "program": "battery",
+      "run": [
+        "--target=rejects nearly all",
+        "run",
+        "corpus",
+        "--runs=2000"
+      ],
+      "exit": 1,
+      "prints": [
+        "rejects nearly all: inconclusive",
+        "of 2000 inputs were kept"
+      ],
+      "not_prints": [
+        "passed",
+        "failed"
+      ],
+      "budget_ms": 400
+    },
+    {
+      "id": "FUZ-34",
+      "case": "nearly all, for an agent",
+      "promise": "The agent report says that too few inputs were kept.",
+      "why": "Too few inputs reached the property to say that it holds.",
+      "verdict": "not judged",
+      "program": "battery",
+      "run": [
+        "--target=rejects nearly all",
+        "run",
+        "corpus",
+        "--runs=2000",
+        "--agent"
+      ],
+      "exit": 1,
+      "prints": [
+        "of 2000 inputs were kept",
+        "too few inputs were kept",
+        "rejected most of them"
+      ],
+      "budget_ms": 400
+    },
+    {
+      "id": "FUZ-34",
+      "case": "nearly all, in a suite",
+      "promise": "A suite records such a campaign as inconclusive, with the reason.",
+      "why": "Too few inputs reached the property to say that it holds.",
+      "verdict": "not judged",
+      "program": "battery",
+      "run": [
+        "suite",
+        "--db=r.sqlite",
+        "--only=fuzz",
+        "--target=rejects nearly all",
+        "--runs=2000"
+      ],
+      "exit": 1,
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT status||' '||(failure_reason LIKE 'only % of 2000 inputs were kept%') FROM targets",
+          "is": [
+            "inconclusive 1"
+          ]
+        }
+      ],
+      "not_prints": [
+        "[verified"
+      ],
+      "budget_ms": 600
     },
     {
       "id": "FUZ-01",
