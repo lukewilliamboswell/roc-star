@@ -677,6 +677,9 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 		quadratic = Json.parse(report!({})?)?
 		on_time = quadratic.workloads.any(|w| w.axes.any(|axis| axis.metric == "ns"))
 		launches = if (on_time) 3 else 0
+		if quadratic.workloads.any(|w| w.max_growth.note.is_empty()) {
+			return Err(StepFailed("bench.json gives no words for the verdict on a growth limit"))
+		}
 		if quadratic.workloads.any(|w| w.max_growth.judged and !w.max_growth.over) {
 			return Err(StepFailed("quadratic code kept a linear limit\n${tail(output)}"))
 		}
@@ -730,7 +733,7 @@ GrowthReport : {
 	workloads : List(
 		{
 			axes : List({ metric : Str }),
-			max_growth : { judged : Bool, over : Bool, launches : U64, launches_over : U64 },
+			max_growth : { judged : Bool, over : Bool, note : Str, launches : U64, launches_over : U64 },
 		},
 	),
 }

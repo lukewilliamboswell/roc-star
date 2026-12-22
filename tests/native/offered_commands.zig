@@ -1,8 +1,9 @@
 //! Records tests/targets/fixtures/offeredCommands.roc and runs every command
 //! that its recording offers, unchanged, in the shells of this host, each from
 //! a new empty directory. Arguments: the program with its bugs, the same
-//! program with them fixed, `roc`, and the fixture's source.
-//! scripts/test_commands.roc builds both programs.
+//! program with them fixed, `roc`, the fixture's source, and the program with
+//! its bugs without `--fuzz`, for its benchmark: a --fuzz build does not judge
+//! a limit on time. scripts/test_commands.roc builds the programs.
 const std = @import("std");
 const builtin = @import("builtin");
 const recorded = @import("recorded_commands");
@@ -51,7 +52,7 @@ pub fn main(init: std.process.Init) !void {
     arena = init.arena.allocator();
     io = init.io;
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 5) return error.ExpectedBrokenFixedRocSource;
+    if (args.len != 6) return error.ExpectedBrokenFixedRocSourcePlain;
     var map = try init.environ_map.clone(arena);
     // Each command below says itself whether it is for an agent.
     _ = map.swapRemove("ROC_STAR_AGENT");
@@ -69,9 +70,11 @@ pub fn main(init: std.process.Init) !void {
     const fixed = try std.fs.path.join(arena, &.{ folder, "the program-next" ++ extension });
     try cwd.copyFile(args[1], cwd, program, io, .{ .permissions = .executable_file });
     try cwd.copyFile(args[2], cwd, fixed, io, .{ .permissions = .executable_file });
+    const plain = try std.fs.path.join(arena, &.{ folder, "the plain program" ++ extension });
+    try cwd.copyFile(args[5], cwd, plain, io, .{ .permissions = .executable_file });
     const path = try std.fs.path.joinZ(arena, &.{ folder, "a recording.sqlite" });
 
-    const suite = try run(&.{ program, "suite", try std.fmt.allocPrint(arena, "--db={s}", .{path}), "--time=10", "--shrink-findings", "--only=model,solve,fuzz,bench" });
+    const suite = try run(&.{ program, "suite", try std.fmt.allocPrint(arena, "--db={s}", .{path}), "--time=10", "--shrink-findings", "--only=model,solve,fuzz" });
     check(suite.code == 1, "the suite finds the planted bugs", path, suite);
     // Under each failed target is the reason, which names what broke.
     var reasons: std.ArrayList(u8) = .empty;
@@ -81,14 +84,17 @@ pub fn main(init: std.process.Init) !void {
         check(contains(reasons.items, cause), "the suite says why a target failed", cause, suite);
     }
     // A growth limit is short enough to be on the target's own line.
-    check(contains(suite.stdout, "over the declared Linear limit"), "the suite says why a target failed", "slow sum", suite);
+    const plain_path = try std.fs.path.joinZ(arena, &.{ folder, "a benchmark.sqlite" });
+    const benchmark = try run(&.{ plain, "suite", try std.fmt.allocPrint(arena, "--db={s}", .{plain_path}), "--only=bench" });
+    check(benchmark.code == 1 and contains(benchmark.stdout, "over the declared Linear limit"), "the suite says why a target failed", "slow sum", benchmark);
 
-    const database = try db.Database.openReadOnly(path);
-    defer database.close();
     var ran: usize = 0;
     var replays: usize = 0;
-    for (1..100) |target_id| {
-        const offered = try recorded.rows(arena, database, @intCast(target_id), .{ .database_path = path, .executable = program });
+    var benchmarks: usize = 0;
+    for ([_][:0]const u8{ path, plain_path }, [_][]const u8{ program, plain }) |recording, executable| for (1..100) |target_id| {
+        const database = try db.Database.openReadOnly(recording);
+        defer database.close();
+        const offered = try recorded.rows(arena, database, @intCast(target_id), .{ .database_path = recording, .executable = executable });
         for (offered) |row| {
             const shell = for (shells) |one| {
                 if (one.kind == row.shell) break one;
@@ -97,6 +103,7 @@ pub fn main(init: std.process.Init) !void {
             const script = if (row.shell == .powershell) try std.fmt.allocPrint(arena, "{s}\nexit $LASTEXITCODE", .{row.text}) else row.text;
             const ended = try run(try std.mem.concat(arena, []const u8, &.{ shell.argv, &.{script} }));
             ran += 1;
+            if (executable.ptr == plain.ptr) benchmarks += 1;
             if (contains(row.text, "TARGET")) check(false, "an offered command has nothing to fill in", row.text, ended);
             const failing = row.subject_kind == .finding or row.subject_kind == .target;
             const expected: u8 = switch (row.action) {
@@ -113,9 +120,9 @@ pub fn main(init: std.process.Init) !void {
             const verified = try run(&.{ fixed, "replay", path, try std.fmt.allocPrint(arena, "--finding={d}", .{row.subject_id}) });
             check(verified.code == 0 and contains(verified.stdout, ": passed\n"), "a fixed program passes", row.text, verified);
         }
-    }
-    if (ran < 20 or replays < 3) {
-        std.debug.print("only {d} commands and {d} findings were offered\n", .{ ran, replays });
+    };
+    if (ran < 20 or replays < 3 or benchmarks == 0) {
+        std.debug.print("only {d} commands, {d} of them for a benchmark, and {d} findings were offered\n", .{ ran, benchmarks, replays });
         failures += 1;
     }
     try snippet(program, path, args[3], args[4]);
