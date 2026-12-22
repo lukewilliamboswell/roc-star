@@ -85,9 +85,7 @@ main! = |args| {
 				}
 			}
 			if options.selected.is_empty() {
-				for gap in table.untested {
-					Script.info!("GAP", "${gap.id}: ${gap.promise}")?
-				}
+				Script.info!("NOTE", "${table.without_row.len().to_str()} promises have no row; `without_row` in tests/behaviours.json says why")?
 			}
 			Script.info!("TIME", "${$count.to_str()} rows in ${seconds(Monotonic.elapsed!(started))}, builds included")?
 			if ($wrong.is_empty()) Script.pass!("The commands keep their promises.") else Err(PromisesNotKept($wrong))
@@ -309,7 +307,7 @@ serve! = |executable, arguments, directory, requests| {
 			"none" => Err(NoToken)
 			other => Ok(other)
 		}
-		match server.request_as!(token, request.path) {
+		match server.request_as!(token, request.host ?? "127.0.0.1:${server.port.to_str()}", request.path) {
 			Ok(reply) => {
 				if reply.status != request.status {
 					$wrong = $wrong.append("${request.path} with token `${request.token}` gives ${reply.status.to_str()}, not ${request.status.to_str()}")

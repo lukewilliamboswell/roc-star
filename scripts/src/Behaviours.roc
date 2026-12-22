@@ -34,7 +34,8 @@ Behaviours := [].{
 	## The first column of a query on a recording, a text for each row.
 	RecordedFact : { db : Str, query : Str, is : List(Str) }
 
-	Request : { path : Str, token : Str, status : U16 }
+	## `host` is another name than the server's own in the `Host` header.
+	Request : { path : Str, token : Str, host : Try(Str, [Missing]), status : U16 }
 
 	Row : {
 		id : Str,
@@ -44,7 +45,7 @@ Behaviours := [].{
 		why : Str,
 		verdict : Str,
 		program : Str,
-		budget_s : U64,
+		budget_ms : U64,
 		setup : Try(List(Step), [Missing]),
 		run : List(Str),
 		event : Try({ after : Str, do : Str }, [Missing]),
@@ -58,9 +59,9 @@ Behaviours := [].{
 		known_defect : Try({ waits_for : Str, shows : Str }, [Missing]),
 	}
 
-	Program : { name : Str, source : Str, options : List(Str), budget_s : U64 }
+	Program : { name : Str, source : Str, options : List(Str), budget_ms : U64 }
 
-	Table : { schema : U64, budget_s : U64, programs : List(Program), rows : List(Row), untested : List({ id : Str, promise : Str }) }
+	Table : { schema : U64, budget_ms : U64, programs : List(Program), rows : List(Row), without_row : List({ id : Str, promise : Str, because : Str }) }
 
 	load! : Path => Try(Table, _)
 	load! = |root| {
@@ -101,8 +102,8 @@ Behaviours := [].{
 			if !verdicts.contains(row.verdict) {
 				$found = $found.append("${this}: unknown verdict ${row.verdict}")
 			}
-			if row.budget_s == 0 or row.budget_s > 10 {
-				$found = $found.append("${this}: a row takes 1 to 10 seconds")
+			if row.budget_ms == 0 or row.budget_ms > 10_000 {
+				$found = $found.append("${this}: a row takes at most 10 seconds")
 			}
 			if !table.programs.any(|program| program.name == row.program) {
 				$found = $found.append("${this}: no program is called ${row.program}")
@@ -115,8 +116,8 @@ Behaviours := [].{
 				$found = $found.append("${this}: no twin has the opposite verdict")
 			}
 		}
-		total = table.rows.fold(0, |sum, row| sum + row.budget_s) + table.programs.fold(0, |sum, program| sum + program.budget_s)
-		if (total > table.budget_s) $found.append("the rows and programs may take ${total.to_str()} s, and the table ${table.budget_s.to_str()} s") else $found
+		total = table.rows.fold(0, |sum, row| sum + row.budget_ms) + table.programs.fold(0, |sum, program| sum + program.budget_ms)
+		if (total > table.budget_ms) $found.append("the rows and programs may take ${total.to_str()} ms, and the table ${table.budget_ms.to_str()} ms") else $found
 	}
 }
 
@@ -129,7 +130,7 @@ a_row = |id, case, verdict| {
 	why: "",
 	verdict,
 	program: "battery",
-	budget_s: 1,
+	budget_ms: 1000,
 	setup: Err(Missing),
 	run: [],
 	event: Err(Missing),
@@ -146,10 +147,10 @@ a_row = |id, case, verdict| {
 problems_of : List(Behaviours.Row) -> List(Str)
 problems_of = |rows| Behaviours.problems({
 	schema: 1,
-	budget_s: 5,
-	programs: [{ name: "battery", source: "", options: [], budget_s: 3 }],
+	budget_ms: 5000,
+	programs: [{ name: "battery", source: "", options: [], budget_ms: 3000 }],
 	rows,
-	untested: [],
+	without_row: [],
 })
 
 passes = a_row("A-01", "good", "passes")
@@ -162,12 +163,12 @@ expect problems_of([passes]) == ["A-01 good: no twin has the opposite verdict"]
 expect problems_of([a_row("A-01", "bad", "fails"), a_row("A-01", "open", "not judged")]) == ["A-01 bad: no twin has the opposite verdict"]
 
 # A twin of another promise counts only when it is named.
-expect problems_of([a_row("A-02", "bad", "fails"), passes, a_row("A-01", "bad", "fails")]) == ["A-02 bad: no twin has the opposite verdict", "the rows and programs may take 6 s, and the table 5 s"]
+expect problems_of([a_row("A-02", "bad", "fails"), passes, a_row("A-01", "bad", "fails")]) == ["A-02 bad: no twin has the opposite verdict", "the rows and programs may take 6000 ms, and the table 5000 ms"]
 
 expect problems_of([{ ..a_row("A-02", "bad", "fails"), twin: Ok("A-01 good") }, { ..passes, twin: Ok("A-02 bad") }]) == []
 
 expect problems_of([a_row("A-01", "", "does"), a_row("A-01", "", "does")]) == ["A-01 : two rows have this name", "A-01 : two rows have this name"]
 
-expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_s: 11 }]) == ["A-01 slow: a row takes 1 to 10 seconds", "A-01 slow: no program is called none", "the rows and programs may take 14 s, and the table 5 s"]
+expect problems_of([{ ..a_row("A-01", "slow", "does"), program: "none", budget_ms: 11_000 }]) == ["A-01 slow: a row takes at most 10 seconds", "A-01 slow: no program is called none", "the rows and programs may take 14000 ms, and the table 5000 ms"]
 
 expect problems_of([a_row("A-01", "odd", "maybe")]) == ["A-01 odd: unknown verdict maybe"]
