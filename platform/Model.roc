@@ -332,6 +332,9 @@ Model := [].{
 	## What a search concluded.
 	##
 	## - `Holds`: no rule failed, as far as the extent says.
+	## - `Vacuous`: no rule failed and every goal was met, but the search,
+	##   which left no state unvisited, had nothing to test. `reason` says
+	##   what never happened; see [`Idle`](#Model.Idle).
 	## - `Violated`: an `always` rule failed. `trace` is a shortest list of
 	##   events from `init` to a state, or through a step, that breaks any
 	##   `always` rule. The search stopped there.
@@ -353,6 +356,7 @@ Model := [].{
 	##   preservation, or key-commutativity at `trace`. The search stopped there.
 	Verdict(event) : [
 		Holds(Extent),
+		Vacuous({ reason : Idle }),
 		Violated({ rule : Str, trace : List(event) }),
 		Deadlock({ rule : Str, trace : List(event) }),
 		Stranded({ rule : Str, trace : List(event) }),
@@ -361,6 +365,13 @@ Model := [].{
 		KeyCollision({ trace : List(event) }),
 		PorUnsound(IndependenceViolation(event)),
 	]
+
+	## What never happened in a search that visited every reachable state.
+	##
+	## - `NoStep`: no event is enabled in `init`, so no step was ever taken.
+	## - `NeverTriggered`: no state meets the trigger of these `leads_to`
+	##   rules, so nothing had to follow.
+	Idle : [NoStep, NeverTriggered(List(Str))]
 
 	## A verdict with the size of the search behind it: the number of distinct
 	## states visited, and how many events the farthest of them is from `init`
@@ -712,6 +723,8 @@ Model := [].{
 			KeyCollision({ trace }) => "Invalid reduction. Different states share a key after ${trace.len().to_str()} events. Use full-state keys."
 			Holds(Conditional) => "No failure in the reduced search of ${states} states. Validate the reduction against an exact search."
 			Unreached({ extent: Conditional, .. }) => "Goals missed in the reduced search: ${quoted(report.unreached)}. Check reachability with an exact search."
+			Vacuous({ reason: NoStep }) => "Vacuous: no event is enabled in `init`, so no step was taken and nothing was tested. Check `init` and `enabled`."
+			Vacuous({ reason: NeverTriggered(rules) }) => "Vacuous: no reachable state meets the trigger of ${quoted(rules)}, so nothing had to follow. Correct the trigger, or make the machine reach it. ${exhausted}"
 			Holds(Exhausted) => "Holds for every reachable state. ${exhausted} Goals reached: ${total} of ${total}."
 			Holds(Bounded) => match report.bounded_reason {
 				States => "Holds up to ${states} states visited (depth ${depth} incomplete), and nothing is known beyond that. ${bounded_states} Goals reached: ${total} of ${total}."
@@ -1666,6 +1679,7 @@ Model := [].{
 			Killed(Kill(event)),
 			Survived({ extent : Extent, states : U64, depth : U64 }),
 			Inconclusive(Extent),
+			Vacuous({ reason : Idle }),
 			BoundedMiss({ rule : Str, extent : Extent }),
 			KeyCollision({ trace : List(event) }),
 			PorUnsound(IndependenceViolation(event)),
@@ -1677,7 +1691,8 @@ Model := [].{
 	## Summary of testing a specification against a list of named mutants.
 	## `all_killed` requires an exhausted, successful baseline, a nonempty
 	## inventory and a kill for every mutant. A bounded or conditional
-	## goal miss is inconclusive.
+	## goal miss is inconclusive. A `Vacuous` mutant left the rules nothing to
+	## test, so it is neither killed nor listed in `survived`.
 	MutantReport(event) : {
 		baseline : Report(event),
 		baseline_ok : Bool,
@@ -1706,6 +1721,7 @@ Model := [].{
 			report = explore(mutant.machine, options)
 			outcome = match report.verdict {
 				Holds(extent) if extent != Exhausted => Inconclusive(extent)
+				Vacuous(details) => Vacuous(details)
 				Holds(extent) => {
 					$survived = $survived.append(mutant.name)
 					Survived({ extent, states: report.states, depth: report.depth })
@@ -1764,7 +1780,7 @@ Model := [].{
 			Killed(Unfulfilled({ stem, cycle, .. })) => Ok(stem.concat(cycle))
 			Killed(GoalUnreached(_)) => Err(GoalOnly)
 			PorUnsound(_) | KeyCollision(_) => Err(InvalidReduction)
-			Inconclusive(_) | BoundedMiss(_) => Err(Inconclusive)
+			Inconclusive(_) | BoundedMiss(_) | Vacuous(_) => Err(Inconclusive)
 		}
 	}
 
@@ -1773,6 +1789,17 @@ Model := [].{
 	explain_mutants = |report| {
 		total = report.results.len().to_str()
 		killed = report.killed.to_str()
+		vacuous = report.results.keep_if(
+			|result| match result.outcome {
+				Vacuous(_) => Bool.True
+				_ => Bool.False
+			},
+		).map(|result| result.name)
+		untested = if vacuous.is_empty() {
+			""
+		} else {
+			" Neither killed nor survived, because nothing happened that the rules could test: ${quoted(vacuous)}."
+		}
 		if !report.baseline_ok {
 			"Baseline failed or was incomplete (${explain(report.baseline)})."
 		} else if report.results.is_empty() {
@@ -1780,9 +1807,9 @@ Model := [].{
 		} else if report.all_killed {
 			"All ${killed} of ${total} mutants killed. Baseline: ${explain(report.baseline)}"
 		} else if !report.survived.is_empty() {
-			"Spec quality failure: ${report.survived.len().to_str()} of ${total} mutants survived (${quoted(report.survived)}); ${killed} killed."
+			"Spec quality failure: ${report.survived.len().to_str()} of ${total} mutants survived (${quoted(report.survived)}); ${killed} killed.${untested}"
 		} else {
-			"Mutation validation incomplete or reduction invalid, ${killed} of ${total} killed."
+			"Mutation validation incomplete or reduction invalid, ${killed} of ${total} killed.${untested}"
 		}
 	}
 
@@ -3448,7 +3475,16 @@ finish_search = |machine, options, search, activity| {
 			Ok(issue) => Unfulfilled(issue)
 			Err(_) => match unreached.first() {
 				Ok(rule) => Unreached({ rule, extent })
-				Err(_) => Holds(extent)
+				# What an incomplete search did not see may still happen.
+				Err(_) => if is_bounded {
+					Holds(extent)
+				} else if search.steps == 0 {
+					Vacuous({ reason: NoStep })
+				} else if !idle_rules.is_empty() {
+					Vacuous({ reason: NeverTriggered(idle_rules) })
+				} else {
+					Holds(extent)
+				}
 			}
 		}
 	}
@@ -3729,6 +3765,7 @@ explore_report_with! = |config, key_kind| {
 search_extent : Model.Report(event) -> [Searched(Model.Extent), StoppedEarly]
 search_extent = |report| match report.verdict {
 	Holds(extent) => Searched(extent)
+	Vacuous(_) => Searched(Exhausted)
 	Unreached({ extent, .. }) => Searched(extent)
 	Stranded(_) | Unfulfilled(_) => Searched(if (report.bounded_reason == None) Exhausted else Bounded)
 	_ => StoppedEarly
@@ -3770,9 +3807,9 @@ report_search! : Model.ExploreTarget(state, event, key), Model.Report(event), Ac
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 report_search! = |config, report, activity, extent| {
 	(verdict, status, failure, cycle_start_step) = match report.verdict {
-		Holds(_) if report.steps == 0 => ("Holds", 1, NoFailure, "null")
-		Holds(Exhausted) if !report.untriggered.is_empty() => ("Holds", 1, NoFailure, "null")
+		Vacuous(_) => ("Vacuous", 1, NoFailure, "null")
 		Holds(Exhausted) => ("Holds", 0, NoFailure, "null")
+		Holds(_) if report.steps == 0 => ("Holds", 1, NoFailure, "null")
 		Holds(Bounded) => ("Holds", 4, NoFailure, "null")
 		Holds(Conditional) => ("Holds", 1, NoFailure, "null")
 		KeyCollision({ trace }) => {
