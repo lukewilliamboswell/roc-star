@@ -1364,6 +1364,10 @@ fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void
         else => "The run ended without saying why",
     };
     verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
+    if (evidence.unjudged_stop) |message| {
+        writeErr(message);
+        writeErr("\n");
+    }
     if (verdict == .passed) return;
     writeErr("Next:\n  record the evidence and open it: ");
     writeErr(commands.line(a, &.{ executable_name, "suite", commands.targetOption(a, name), "--serve" }));

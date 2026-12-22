@@ -454,6 +454,11 @@ Model := [].{
 	## - `bounded_reason`: `None` when `Exhausted` or stopped by a safety
 	##   finding, `Depth` when stopped by `depth`, or `States` when stopped by
 	##   `max_states`.
+	## - `resting`: a shortest trace to a state from which no event leads to
+	##   another state, if the search stepped from one. Only an `at_rest` rule
+	##   says whether the machine may stop there.
+	## - `untriggered`: every `leads_to` rule whose trigger held in no state
+	##   visited. When the extent is `Exhausted` none ever will.
 	Report(event) : {
 		verdict : Verdict(event),
 		states : U64,
@@ -463,6 +468,8 @@ Model := [].{
 		reached : List({ rule : Str, trace : List(event) }),
 		unreached : List(Str),
 		bounded_reason : [None, Depth, States],
+		resting : [NoneSeen, After(List(event))],
+		untriggered : List(Str),
 	}
 
 	## The search behind [`check`](#Model.check), with the whole of what it found and a
@@ -678,6 +685,20 @@ Model := [].{
 	## ```
 	explain : Report(event) -> Str
 	explain = |report| {
+		said = explain_verdict(report)
+		unseen = match report.verdict {
+			Holds(_) | Unreached(_) if !report.untriggered.is_empty() => " The trigger of ${quoted(report.untriggered)} never held, so nothing had to follow."
+			_ => ""
+		}
+		idle = match report.verdict {
+			Holds(_) if report.steps == 0 => " No step was taken, so nothing was tested."
+			_ => ""
+		}
+		"${said}${idle}${unseen}"
+	}
+
+	explain_verdict : Report(event) -> Str
+	explain_verdict = |report| {
 		states = report.states.to_str()
 		depth = report.depth.to_str()
 		steps = report.steps.to_str()
@@ -2557,6 +2578,8 @@ make_por_unsound_advance = |{ batch, violation, rule_count }| {
 		reached: witnesses(batch.found, rule_count),
 		unreached: waiting(batch.state_goals, batch.step_goals),
 		bounded_reason: None,
+		resting: batch.resting,
+		untriggered: [],
 	}),
 }
 
@@ -2604,6 +2627,7 @@ SearchState(state, event, key) : {
 	deepest : U64,
 	steps : U64,
 	budget_stopped : Bool,
+	resting : [NoneSeen, After(List(event))],
 }
 
 SearchNode(state, event, key) : { state : state, id_key : DedupId(key), trace : List(event), id : U64, sleep : List(event) }
@@ -2648,6 +2672,8 @@ seed_search = |machine, options, key_kind| {
 				reached: [],
 				unreached: waiting(rules.goals, rules.step_goals),
 				bounded_reason: None,
+				resting: NoneSeen,
+				untriggered: untriggered(rules.liveness, [make_liveness_node([], rules.liveness, init)]),
 			})
 		}
 		Fine => {}
@@ -2682,7 +2708,7 @@ seed_search = |machine, options, key_kind| {
 	check_identity = tracking or !rules.rest.is_empty() or por_active or (options.key_mode == CheckIdentity and !is_fingerprint128(options.dedup))
 	preflight_ok = match (options.independent, por_active) {
 		(ValidateIndependent(independent), Bool.True) => match Model.check_independence(machine, { depth: options.depth, max_states: options.max_states, key: options.key, independent }) {
-			Unsound(e) => return Err({ verdict: PorUnsound(e), states: 1, depth: 0, steps: 0, blamed: [], reached: [], unreached: waiting(rules.goals, rules.step_goals), bounded_reason: None })
+			Unsound(e) => return Err({ verdict: PorUnsound(e), states: 1, depth: 0, steps: 0, blamed: [], reached: [], unreached: waiting(rules.goals, rules.step_goals), bounded_reason: None, resting: NoneSeen, untriggered: [] })
 			Valid({ extent, .. }) => extent == Exhausted
 		}
 		_ => !por_active
@@ -2709,6 +2735,7 @@ seed_search = |machine, options, key_kind| {
 		deepest: 0,
 		steps: 0,
 		budget_stopped: Bool.False,
+		resting: NoneSeen,
 	})
 }
 
@@ -2738,6 +2765,7 @@ BatchAcc(state, event, key) : {
 	deepest : U64,
 	steps : U64,
 	budget_stopped : Bool,
+	resting : [NoneSeen, After(List(event))],
 	next : List(SearchNode(state, event, key)),
 }
 
@@ -2771,6 +2799,7 @@ init_batch_acc = |search, activity| {
 	deepest: search.deepest,
 	steps: search.steps,
 	budget_stopped: search.budget_stopped,
+	resting: search.resting,
 	next: [],
 }
 
@@ -2886,6 +2915,8 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 					reached: witnesses(batch.found, count),
 					unreached: waiting(batch.state_goals, batch.step_goals),
 					bounded_reason: None,
+					resting: batch.resting,
+					untriggered: untriggered(rules.liveness, batch.liveness),
 				}),
 			})
 		}
@@ -2907,6 +2938,8 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 				reached: witnesses(batch.found, count),
 				unreached: waiting(batch.state_goals, batch.step_goals),
 				bounded_reason: None,
+				resting: batch.resting,
+				untriggered: untriggered(rules.liveness, batch.liveness),
 			}),
 		})
 	}
@@ -3041,6 +3074,7 @@ process_transition = |batch, nacc, options, rules, node, event, after, count, co
 			deepest: $deepest,
 			steps: next_steps,
 			budget_stopped: batch.budget_stopped,
+			resting: batch.resting,
 			next: $next,
 		},
 		nacc: {
@@ -3118,6 +3152,8 @@ check_node_rest = |batch, moved, rules, options, node, count| {
 						reached: witnesses(batch.found, count),
 						unreached: waiting(batch.state_goals, batch.step_goals),
 						bounded_reason: None,
+						resting: batch.resting,
+						untriggered: untriggered(rules.liveness, batch.liveness),
 					}),
 				})
 			}
@@ -3172,6 +3208,7 @@ finish_advance = |batch, rules, next_level| {
 		deepest: batch.deepest,
 		steps: batch.steps,
 		budget_stopped: batch.budget_stopped,
+		resting: batch.resting,
 	}),
 }
 
@@ -3253,7 +3290,7 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 				}
 			}
 		}
-		$batch = finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, collect)
+		$batch = note_rest(finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, collect), machine, node, $nacc.moved)
 		match check_node_rest($batch, $nacc.moved, rules, options, node, count) {
 			ContinueRest(updated) => {
 				$batch = updated
@@ -3351,7 +3388,7 @@ advance_search_report! = |machine, options, search, activity, show_state, show_e
 				}
 			}
 		}
-		$batch = finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, Bool.True)
+		$batch = note_rest(finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, Bool.True), machine, node, $nacc.moved)
 		if rests and !$nacc.moved {
 			emit_msnp!(3, depth, state_str, "", trace_str)
 		}
@@ -3404,6 +3441,7 @@ finish_search = |machine, options, search, activity| {
 	} else {
 		[]
 	}
+	idle_rules = untriggered(rules.liveness, search.liveness)
 	verdict = match strands.first() {
 		Ok(strand) => Stranded(strand)
 		Err(_) => match unfulfilled.first() {
@@ -3421,7 +3459,35 @@ finish_search = |machine, options, search, activity| {
 		(Err(_), Ok(_), EveryRule) => unfulfilled.map(|issue| issue.rule)
 		(Err(_), Err(_), _) => []
 	}
-	({ verdict, states: seen_count, depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached, bounded_reason }, final_activity)
+	({ verdict, states: seen_count, depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached, bounded_reason, resting: search.resting, untriggered: idle_rules }, final_activity)
+}
+
+## The `leads_to` rules whose trigger holds in none of these states.
+untriggered : List(LivenessRule(state)), List(LivenessNode(event)) -> List(Str)
+untriggered = |rules, nodes| {
+	var $names = []
+	var $place = 0
+	for rule in rules {
+		place = $place
+		waits = match rule.kind {
+			LeadsTo(_, _) => Bool.True
+			Eventually(_) => Bool.False
+		}
+		if waits and !nodes.any(|node| node.trigger.get(place) ?? Bool.False) {
+			$names = $names.append(rule.name)
+		}
+		$place = $place + 1
+	}
+	$names
+}
+
+## Keep the first resting state stepped from, which is a nearest one. A key
+## may merge states that differ, so equal keys do not show that nothing moved.
+note_rest : BatchAcc(state, event, key), Model.Machine(state, event), SearchNode(state, event, key), Bool -> BatchAcc(state, event, key)
+	where [state.is_eq : state, state -> Bool]
+note_rest = |batch, machine, node, moved| match batch.resting {
+	NoneSeen if !moved and resting(machine, node.state) => { ..batch, resting: After(node.trace) }
+	_ => batch
 }
 
 Activity(key) : {
@@ -3704,6 +3770,8 @@ report_search! : Model.ExploreTarget(state, event, key), Model.Report(event), Ac
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 report_search! = |config, report, activity, extent| {
 	(verdict, status, failure, cycle_start_step) = match report.verdict {
+		Holds(_) if report.steps == 0 => ("Holds", 1, NoFailure, "null")
+		Holds(Exhausted) if !report.untriggered.is_empty() => ("Holds", 1, NoFailure, "null")
 		Holds(Exhausted) => ("Holds", 0, NoFailure, "null")
 		Holds(Bounded) => ("Holds", 4, NoFailure, "null")
 		Holds(Conditional) => ("Holds", 1, NoFailure, "null")
@@ -3783,6 +3851,10 @@ report_search! = |config, report, activity, extent| {
 			("paired_target_name", Telemetry.string(config.paired_target_name)),
 		],
 	)
+	match failure {
+		NoFailure => report_idle!(config, report)
+		Failure(_) => {}
+	}
 	report_rules!(config, report, failure, verdict, activity.goal_hits)
 	report_events!(config.show_event, config.events, activity, failure)
 	if activity.small {
@@ -3790,6 +3862,70 @@ report_search! = |config, report, activity, extent| {
 	}
 	status
 }
+
+## Say what a search without a failure leaves open: that nothing happened, a
+## trigger that never held, a place to stop that no rule judges, and events
+## that could be dead without anyone noticing.
+report_idle! : Model.ExploreTarget(state, event, key), Model.Report(event) => {}
+report_idle! = |config, report| {
+	exhausted = report.bounded_reason == None
+	if report.steps == 0 {
+		reason = if exhausted {
+			"No event is enabled in `init`, so no step was taken and nothing was tested. Check `init` and `enabled`."
+		} else {
+			"The limits stopped the search before its first step, so nothing was tested. Raise `depth` or `max_states`."
+		}
+		note!("caveat", "no_step_taken", reason, [])
+	}
+	if !report.untriggered.is_empty() {
+		message = if exhausted {
+			"No reachable state meets the trigger of ${quoted(report.untriggered)}, so nothing had to follow. Correct the trigger, or make the machine reach it."
+		} else {
+			"No visited state meets the trigger of ${quoted(report.untriggered)}, so nothing had to follow. Raise the limits, or check the trigger."
+		}
+		note!("caveat", "trigger_never_held", message, [("rules", json_names(report.untriggered))])
+	}
+	judged = config.machine.rules.any(
+		|rule| match rule {
+			AtRest(_, _) => Bool.True
+			_ => Bool.False
+		},
+	)
+	match report.resting {
+		After(trace) if !judged and report.steps > 0 => {
+			events = trace.map(config.show_event)
+			path = if events.is_empty() {
+				"in `init`"
+			} else {
+				"after ${Str.join_with(events, ", ")}"
+			}
+			note!("info", "resting_state", "The machine can stop for good ${path}, and no `at_rest` rule says whether it may. Add one to have every stop judged.", [("trace", json_names(events))])
+		}
+		_ => {}
+	}
+	if config.events.is_empty() {
+		note!("info", "events_not_listed", "No `events` list was given, so an event that is never enabled is not reported.", [])
+	}
+}
+
+note! : Str, Str, Str, List((Str, Str)) => {}
+note! = |severity, code, message, details| Telemetry.row!(
+	29,
+	[
+		("severity", Telemetry.string(severity)),
+		("code", Telemetry.string(code)),
+		("message", Telemetry.string(message)),
+		("trust_level", Telemetry.string(if (severity == "info") "full" else "caveat")),
+		("details", json_object(details)),
+	],
+)
+
+json_names : List(Str) -> Str
+json_names = |names| Telemetry.array(names.map(Telemetry.string))
+
+## A JSON object from names to values that are JSON already.
+json_object : List((Str, Str)) -> Str
+json_object = |fields| "{${Str.join_with(fields.map(|(name, value)| "${Telemetry.string(name)}:${value}"), ",")}}"
 
 Failure(event) : [NoFailure, Failure({ rule : Str, trace : List(event), stem_len : U64, is_lasso : Bool })]
 
@@ -3878,6 +4014,8 @@ report_rules! = |config, report, failure, result, goal_hits| {
 				)
 			} else if failed {
 				("unchecked", "null", "null")
+			} else if extent == Searched(Exhausted) and report.untriggered.contains(name) {
+				("vacuous", "null", "null")
 			} else {
 				(unbroken_verdict(extent), "null", "null")
 			}
