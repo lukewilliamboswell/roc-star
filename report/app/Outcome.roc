@@ -1,3 +1,4 @@
+import Clock
 import Decode
 import GrowthLimit
 import Fmt
@@ -1130,6 +1131,27 @@ Outcome := [].{
 		instrumented.concat(debug_host).concat(notes)
 	}
 
+	## The limits of the run in the words of one target: its clock is that of
+	## its kind. A benchmark without CPU times keeps the words of its recording.
+	run_limits_for : Decode.Slice, Decode.Row -> List(Outcome.Limit)
+	run_limits_for = |data, row| {
+		clock = Clock.note(data, row)
+		recorded = Decode.rows(data, "notes").find_first(|n| Decode.text(n, "code") == "no_pmu") ?? []
+		untimed = Decode.text(row, "kind").starts_with("bench") and !Decode.rows(data, "cases").any(|c| !Decode.text(c, "cpu_ns").is_empty())
+		if clock.is_empty() or untimed {
+			Outcome.run_limits(data)
+		} else {
+			was = Outcome.note_limit(recorded).text
+			Outcome.run_limits(data).map(|l| if (l.text == was) { ..l, text: clock } else l)
+		}
+	}
+
+	expect {
+		page = |cases| [("cases", cases), ("notes", [[("note_id", "1"), ("target_id", ""), ("severity", "caveat"), ("code", "no_pmu"), ("message", "Growth is of CPU time.")]])]
+		said = |kind, cases| Outcome.run_limits_for(page(cases), [("kind", kind)]).map(|l| l.text)
+		said("profile", []).all(|t| t.contains("wall time") and !t.contains("rowth")) and said("bench_workload", []) == ["Growth is of CPU time."] and said("bench_workload", [[("cpu_ns", "9")]]).all(|t| t.contains("measured thread"))
+	}
+
 	## What the machine did while this measurement ran.
 	machine_limits : Decode.Row -> List(Outcome.Limit)
 	machine_limits = |row| {
@@ -1169,7 +1191,7 @@ Outcome := [].{
 			if Outcome.measured_nothing(data, row) {
 				[]
 			} else {
-				Outcome.run_limits(data).concat(Outcome.machine_limits(row))
+				Outcome.run_limits_for(data, row).concat(Outcome.machine_limits(row))
 			}
 		} else {
 			[]

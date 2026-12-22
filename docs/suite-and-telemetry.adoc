@@ -301,11 +301,13 @@ Open the browser report with `TARGET serve results.sqlite`:
   *Profile … selected inputs*. A saved report shows the inputs without this offer.
 * For a state machine, *States and events* draws the states and the events
   between them for up to 60 states and 180 transitions. The table lists every
-  transition at any size.
-* *What to do next* has the most useful command for this recording; *Other
-  commands* has the rest. Choose *PowerShell* or
+  transition at any size. A failure shows a small graph first, with the step
+  that fails in red, and the same path as a list below it.
+* *What to do next* first says what to look at or decide after a failure, then
+  has the most useful command for this recording; *Other commands* has the rest. Choose *PowerShell* or
   *Bash* when both are offered; the browser remembers the choice. It also links
-  the targets of the same thing. For a broken rule or a refuted claim it can also
+  the related targets and those of the same name. The same name does not mean
+  that they use the same inputs. For a broken rule or a refuted claim it can also
   offer a test template. Replace `your_machine` or `your_claim` with the name in
   your code, and the test fails until the fault is fixed.
 * The address keeps the open tab, so you can bookmark or reload it. It also

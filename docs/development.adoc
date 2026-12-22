@@ -858,6 +858,8 @@ desktop and phone widths and in both themes, and measures twice on one server;
 checks the SQL page on a phone, with `tests/dashboard/sql.mjs`;
 . steps through every check and compares positions on each frame with
 `tests/dashboard/motion.mjs`;
+. checks what the page of a target says to do about a failure, its links to
+other targets, and the focus after a button, with `tests/dashboard/panes.mjs`;
 . runs one offered command of each shape, in each of its shells and from an
 empty directory, with searches limited to five seconds as in the recording; and
 . compiles every Roc snippet they offer.
