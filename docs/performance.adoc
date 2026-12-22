@@ -368,7 +368,8 @@ with status `1`. Inline `expect` statements do not fail a case because
 `--memory-limit=MB` (default: half the machine's RAM; `0` is no limit) is killed and reported the
 same way. A case that runs past `--timeout=SECONDS` on the clock (default: ten
 times the requested pass budget, at least five minutes) is stopped and reported
-as `NOT JUDGED`, since a busy machine can cause that too. The exit status is then
+as `NOT JUDGED`, since a busy machine can cause that too. So is a case that
+another program stops, or that ends without saying why. The exit status is then
 also `1`, and a suite records the workload as `inconclusive`.
 Pass `--in-process` when attaching a debugger; a crash then ends the bench
 immediately after naming the failing case. `Ctrl-C` or `SIGTERM` stops the

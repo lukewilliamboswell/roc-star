@@ -216,5 +216,5 @@ reduced search. Review any `Conditional` result against the reference run
 and the assumptions recorded in the report.
 
 Read `mutant_results` alongside the mutation score. A bounded miss can
-disappear at a greater depth. A timeout leaves the result unknown, and an
+disappear at a greater depth. `TimedOut` leaves the result unknown, and an
 invalid reduction calls for a fresh search. None establishes a kill.

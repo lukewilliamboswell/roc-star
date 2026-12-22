@@ -768,7 +768,7 @@ verdict_step! = |verbose, roc, root, work| {
 	Path.create_all!(Path.join(directory, "large-corpus"))?
 	Path.write_bytes!(Path.join(directory, "large-corpus/large"), ['M'])?
 	Path.write_utf8!(Path.join(directory, "words"), "\"good\"\nbad\n")?
-	suite = Script.sealed_command!(Path.to_os_str(binary), [])?
+	suite = Script.sealed_command!(Path.to_os_str(binary), ["TEMP", "TMP", "TMPDIR"])?
 	bench = Script.sealed_command!(Path.to_os_str(workload), [])?
 	var $others = []
 	for path in ["tests/targets/fixtures/unrecorded.roc", "tests/targets/bench/jsonBench.roc"] {
@@ -834,17 +834,25 @@ verdict_table = [
 	{ program: Unrecorded, args: ["--target=recorded", "check"], exit: 0, says: ["recorded: passed"], never: ["NIL"] },
 	{ program: Mixed, args: ["check"], exit: 0, says: ["json-round-trip: passed", "NIL to check: encode and parse numbers, "], never: ["NIL targets"] },
 	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--db=mixed.sqlite"], exit: 0, says: ["] fuzz recorded: 1 example only", "[not run] fuzz unrecorded: it declares no example", "[not run] fuzz recording: it declares no recording"], never: ["NIL targets"] },
-	{ program: Unrecorded, args: ["report", "mixed.sqlite", "--agent"], exit: 0, says: ["3 target(s) (1 verified, 0 bounded, 0 improved, 0 finding, 0 inconclusive, 0 error, 2 not run)"], never: ["trust: full"] },
+	{ program: Unrecorded, args: ["report", "mixed.sqlite", "--agent"], exit: 0, says: ["4 target(s) (1 verified, 0 bounded, 0 improved, 0 finding, 0 inconclusive, 0 error, 3 not run)"], never: ["trust: full"] },
+	# A mutant that nothing tried has not survived.
+	{ program: Unrecorded, args: ["suite", "--target=faults", "--db=faults.sqlite"], exit: 0, says: ["NIL targets to check", "[not run] fuzz_mutants faults: no example or saved input tried its mutants"], never: ["finding", "noticed", "killed"] },
 	{ program: Unrecorded, args: ["suite", "--only=fuzz", "--target=unrecorded", "--db=nothing.sqlite"], exit: 0, says: ["NIL targets to check"], never: ["passed", "verified"] },
 	# An input that never ends is slow every time.
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "replay", "endless", "--timeout=1"], exit: 1, says: ["endless: failed", "used more processor time than the limit"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "raw", "-timeout=1", "-runs=0", "endless-corpus"], exit: 77, says: ["[roc-star time limit] used", "Test unit written to"], never: ["libFuzzer: timeout"] },
+	# A crash probe that never ends used its processor time.
+	{ program: Suite, args: ["--target=probed", "replay", "endless", "--crash-probe-timeout-ms=300"], exit: 1, says: ["probed: failed", "ended as TimedOut"], never: [": passed"] },
 	# A memory limit holds for one input too, so an input that broke it can be
 	# replayed under it, and passes without it.
 	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=60", "--report-dir=large-run"], exit: 1, says: ["large: failed", "used more memory than the limit", "--memory-limit=60"], never: [": passed"] },
 	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=60", "--agent"], exit: 1, says: ["(oom)"], never: ["verdict: passed"] },
 	{ program: Suite, args: ["--target=large", "replay", "large"], exit: 0, says: ["large: passed"], never: [] },
+	# The input holds 64 MiB, so only the rest of the process passes this limit.
+	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=64", "--report-dir=large-shared"], exit: 1, says: ["large: inconclusive", "no input is known to be at fault"], never: ["large: failed", ": passed"] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=64"], exit: 1, says: ["large: inconclusive", "no input is known to be at fault"], never: ["large: failed", ": passed"] },
+	{ program: Suite, args: ["--target=large", "raw", "-rss_limit_mb=60", "-runs=0", "large-corpus"], exit: 77, says: ["[roc-star memory limit] one input held 64 MiB", "Test unit written to"], never: ["libFuzzer: out-of-memory"] },
 	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=1"], exit: 2, says: ["--memory-limit cannot be kept"], never: [": passed"] },
 	{ program: Suite, args: ["--target=large", "show", "large", "--memory-limit=60"], exit: 2, says: ["--memory-limit applies only to"], never: [] },
 	{ program: Suite, args: ["--target=large", "replay", "large", "--seed=1"], exit: 2, says: ["--seed applies only to run and explore"], never: [": passed"] },
@@ -951,10 +959,12 @@ bench_growth_step! = |verbose, roc, fixture, work| {
 	}
 
 	# A case stopped by the clock is not judged, and nothing failed.
-	late = plain.output!(["bench", "linear", "--no-cpu", "--timeout=0.001", "--agent"].concat(short), directory)?
-	late_text = Str.from_utf8_lossy(late.stdout_bytes)
-	if late.status != Exited(1) or !late_text.contains("verdict: INCONCLUSIVE (exit 1)") or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") {
-		return Err(StepFailed("a case over its deadline was called a failure\n${tail(late)}"))
+	for (arguments, says) in [(["--agent"], "verdict: INCONCLUSIVE (exit 1)"), ([], "NOT JUDGED and left out of the growth fits")] {
+		late = plain.output!(["bench", "linear", "--no-cpu", "--timeout=0.001"].concat(arguments).concat(short), directory)?
+		late_text = Str.from_utf8_lossy(late.stdout_bytes)
+		if late.status != Exited(1) or !late_text.contains(says) or !late_text.contains("NOT JUDGED") or late_text.contains("FAIL") or late_text.contains("failed") {
+			return Err(StepFailed("a case over its deadline was called a failure\n${tail(late)}"))
+		}
 	}
 
 	# Neither three sizes nor a --fuzz build settles a time.
