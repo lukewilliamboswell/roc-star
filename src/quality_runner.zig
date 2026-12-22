@@ -2210,6 +2210,8 @@ const Configuration = struct {
     leak_detection: bool = true,
     detailed_capture: bool = false,
     corpus: ?[]const u8 = null,
+    /// A goal that no input reached did not fail the run.
+    allow_unreached_goals: bool = false,
     exploration_options: []const []const u8 = &.{},
     /// Budgets and worst-case search options (src/perf/search.zig), as given.
     performance_options: []const []const u8 = &.{},
@@ -2479,6 +2481,7 @@ fn configuration(allocator: Allocator, options: Options) !Configuration {
         .leak_detection = !options.no_detect_leaks,
         .detailed_capture = options.detailed,
         .corpus = if (exploring) options.corpus else null,
+        .allow_unreached_goals = options.allow_unreached_goals,
         .exploration_options = try native_options.toOwnedSlice(allocator),
         .performance_options = try performanceOptions(allocator),
     };

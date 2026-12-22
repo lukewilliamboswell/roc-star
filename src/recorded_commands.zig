@@ -448,9 +448,9 @@ fn recordedOptions(arena: Allocator, config: []const u8, action: Action, out_of_
     return out.items;
 }
 
-/// The limits of a recorded run, as options of `suite`.
+/// What a recorded run was judged by, as options of `suite`.
 fn recordedLimits(arena: Allocator, config: []const u8) ![]const []const u8 {
-    const Config = struct { exploration_options: []const []const u8 = &.{}, performance_options: []const []const u8 = &.{} };
+    const Config = struct { allow_unreached_goals: bool = false, exploration_options: []const []const u8 = &.{}, performance_options: []const []const u8 = &.{} };
     const parsed = std.json.parseFromSliceLeaky(Config, arena, config, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return &.{};
     var out: std.ArrayList([]const u8) = .empty;
     for (parsed.performance_options) |option| {
@@ -459,6 +459,7 @@ fn recordedLimits(arena: Allocator, config: []const u8) ![]const []const u8 {
     for (parsed.exploration_options) |option| {
         if (after(option, "-rss_limit_mb=")) |mb| try out.append(arena, try std.fmt.allocPrint(arena, "--memory-limit={s}", .{mb}));
     }
+    if (parsed.allow_unreached_goals) try out.append(arena, "--allow-unreached-goals");
     return out.items;
 }
 
@@ -660,7 +661,7 @@ test "a command on a recording becomes the same command on the saved input" {
         try database.exec(
             \\UPDATE witnesses SET sha256='039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81' WHERE witness_id=1;
             \\UPDATE witnesses SET sha256='4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a' WHERE witness_id=2;
-            \\UPDATE targets SET config_json='{"performance_options":["--max-allocs=5","--max-growth=allocs:1"],"invocation_deadline_ms":30000}' WHERE target_id=1;
+            \\UPDATE targets SET config_json='{"performance_options":["--max-allocs=5","--max-growth=allocs:1"],"allow_unreached_goals":true,"invocation_deadline_ms":30000}' WHERE target_id=1;
             \\UPDATE targets SET config_json='{"exploration_options":["-runs=1"]}' WHERE target_id=2;
             \\INSERT INTO fuzz_findings(finding_id,target_id,finding_kind,message,witness_id,original_bytes) VALUES (6,2,'oom','',1,3);
             \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (5,5,'timed','profile','verified');
@@ -692,7 +693,7 @@ test "a command on a recording becomes the same command on the saved input" {
         defer database.close();
         const context: Context = .{ .database_path = path, .executable = "app", .shells = &.{.sh} };
         // The whole target runs again under the limits that it broke.
-        try std.testing.expect(std.mem.endsWith(u8, testing.find(try rows(arena, database, 1, context), .rerun, .target, 1, null).?.text, " --only=fuzz --max-allocs=5 --max-growth=allocs:1"));
+        try std.testing.expect(std.mem.endsWith(u8, testing.find(try rows(arena, database, 1, context), .rerun, .target, 1, null).?.text, " --only=fuzz --max-allocs=5 --max-growth=allocs:1 --allow-unreached-goals"));
     }
     // An input of a profile is one of the property of the same name.
     const profiled = (try resolve(arena, io, &.{ "replay", path, "--witness=1", "--target=timed" }, program)).?;
