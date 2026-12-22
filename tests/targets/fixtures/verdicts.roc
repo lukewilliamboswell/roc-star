@@ -68,6 +68,30 @@ endless = |bytes| {
 	if ($steps == 1) 1 else 0
 }
 
+## Its crash probe crashes after some work, and never for an input that starts
+## with `L`.
+probed! : List(U8) => Fuzz.Outcome
+probed! = |bytes| {
+	endless_probe = bytes.first() == Ok('L')
+	report = Star.expect_crash_report!(
+		"slow",
+		"done",
+		|| {
+			var $state = bytes.len()
+			var $left = 300_000_000
+			while $left != 0 {
+				$state = ($state * 3 + $left) % 1_000_003
+				$left = if (endless_probe) $left else $left - 1
+			}
+			crash "done ${$state.to_str()}"
+		},
+	)
+	if report.outcome != CrashedMatched and report.outcome != SkippedInExplore {
+		crash "the probe ended as ${Str.inspect(report.outcome)}"
+	}
+	Fuzz.keep
+}
+
 counter : Model.Machine(U64, [Up, Down])
 counter = {
 	init: 0,
@@ -86,6 +110,13 @@ target = Star.suite([
 	Fuzz.from_bytes({ name: "borrowed-words", examples: [], test: borrowed_words }),
 	Fuzz.from_bytes({ name: "large", examples: [], test: large }),
 	Fuzz.from_bytes({ name: "endless", examples: [], test: endless }),
+	Fuzz.target_with!({
+		name: "probed",
+		examples: [],
+		generator: Fuzz.raw_bytes,
+		show: |bytes| Str.inspect(bytes),
+		test!: probed!,
+	}),
 	Model.walk_target({ name: "walk", machine: counter, examples: [] }),
 	Fuzz.differential_target({
 		name: "differential",

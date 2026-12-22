@@ -28,6 +28,9 @@ pub const unknown = std.math.maxInt(u64);
 /// said why. It runs on the watching thread and does not return.
 pub var progress: ?*Progress = null;
 pub var finish: *const fn () void = &leave;
+/// In a child process that runs one crash probe: what ends it instead, when the
+/// probe used up its time. That is an answer for the parent, and no line says it.
+var probe_over: ?*const fn () void = null;
 
 fn leave() void {
     std.c._exit(1);
@@ -42,6 +45,18 @@ var watched: ?Clock = null;
 /// Hold each input from here on to `milliseconds` of processor time.
 pub fn set(milliseconds: u64) void {
     limit_ms = milliseconds;
+}
+
+/// In a child process, from the crash probe that it runs: hold the probe to
+/// `milliseconds`. A process made by `fork` has no watching thread yet.
+pub fn beginProbe(milliseconds: u64, over: *const fn () void, held: *const fn () void) void {
+    limit_ms = milliseconds;
+    turn = 0;
+    watched = null;
+    progress = null;
+    probe_over = over;
+    finish = held;
+    begin();
 }
 
 /// How long an input may stay unfinished before it is given up, although it
@@ -122,6 +137,7 @@ fn watch(clock: Clock) void {
         publish(used);
         const verdict = judge(limit_ms, used);
         if (verdict == .running or @cmpxchgStrong(u64, &turn, now, claimed, .acq_rel, .acquire) != null) continue;
+        if (verdict == .over) if (probe_over) |answer| answer();
         say(verdict, used);
         finish();
     }
@@ -142,6 +158,11 @@ fn say(verdict: Verdict, used: Progress) void {
     else
         std.fmt.bufPrint(&buffer, held_mark ++ "after {d} ms, {d} ms of processor time\n", .{ used.wall_ms, used.cpu_ms })) catch return;
     _ = native.write(2, line.ptr, line.len);
+}
+
+/// Say that what runs was given up after `wall_ms` without a verdict.
+pub fn giveUp(wall_ms: u64) void {
+    say(.held, .{ .cpu_ms = unknown, .wall_ms = wall_ms });
 }
 
 /// What a line that `say` wrote for a held-up input says.

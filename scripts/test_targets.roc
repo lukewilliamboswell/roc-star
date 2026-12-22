@@ -838,6 +838,8 @@ verdict_table = [
 	{ program: Suite, args: ["--target=endless", "run", "endless-corpus", "--runs=0", "--timeout=1", "--report-dir=endless-run"], exit: 1, says: ["endless: failed", "used more processor time than the limit", "--timeout=1"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "replay", "endless", "--timeout=1"], exit: 1, says: ["endless: failed", "used more processor time than the limit"], never: [": passed"] },
 	{ program: Suite, args: ["--target=endless", "raw", "-timeout=1", "-runs=0", "endless-corpus"], exit: 77, says: ["[roc-star time limit] used", "Test unit written to"], never: ["libFuzzer: timeout"] },
+	# A crash probe that never ends used its processor time.
+	{ program: Suite, args: ["--target=probed", "replay", "endless", "--crash-probe-timeout-ms=300"], exit: 1, says: ["probed: failed", "ended as TimedOut"], never: [": passed"] },
 	# A memory limit holds for one input too, so an input that broke it can be
 	# replayed under it, and passes without it.
 	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=60", "--report-dir=large-run"], exit: 1, says: ["large: failed", "used more memory than the limit", "--memory-limit=60"], never: [": passed"] },
