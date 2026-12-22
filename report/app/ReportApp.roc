@@ -16,6 +16,7 @@ import Live
 import Route
 import SuiteApp
 import SuiteView
+import SqlView
 
 ## The roc-star report of a profile or a bench run. The page is served by
 ## the target itself (`TARGET profile --serve`, `TARGET bench --serve`), by
@@ -58,11 +59,12 @@ ReportApp := [Report].{
 			suite_secondary: Engine.cell(""),
 			suite_focus: Engine.cell(""),
 			suite_moves: Engine.cell({ serial: 0.U64, how: Stay }),
-			suite_followed: Engine.cell({ to: "", how: Back }),
+			suite_followed: Engine.cell({ to: "", how: Back("") }),
 			suite_ahead: Engine.cell(""),
 			suite_tab: Engine.cell(""),
 			suite_menu: Engine.cell(""),
 			suite_panel: Engine.cell(SuiteView.initial),
+			suite_sql: Engine.cell(SqlView.initial),
 			suite_theme: Engine.cell("system"),
 			suite_shell: Engine.cell(""),
 
@@ -165,6 +167,7 @@ ReportApp := [Report].{
 					tab: cells.suite_tab,
 					menu: cells.suite_menu,
 					panel: cells.suite_panel,
+					sql: cells.suite_sql,
 					theme: cells.suite_theme,
 					shell: cells.suite_shell,
 				},

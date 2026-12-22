@@ -5,7 +5,7 @@
     (run-effect 1)
     (expect-text (test-id "check-badge") "Checked in part")
     (expect-visible (text "3 solutions were recorded."))
-    (expect-visible (text "Solutions past the limit of 1 list."))
+    (expect-visible (text "3 solutions recorded. The solver stopped at its limit of 3 assignments, so there may be more."))
     (expect-absent (text "Proved") :never-drawn)
     (expect-absent (text "Passed") :never-drawn)
   ))
