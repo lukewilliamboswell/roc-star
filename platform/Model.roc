@@ -2178,16 +2178,25 @@ Model := [].{
 	}
 
 	## Bounded model checking from `init` up to `depth` symbolic steps within a total conflict `budget`.
+	##
+	## `Holds` carries `longest_run`, the length of the longest run the solver
+	## found. When it is less than `depth`, the machine stopped before the
+	## bound or the budget hid a longer run. The verdict is `Vacuous` when no
+	## action can happen in `init`, and `VacuousAction` when no state that
+	## satisfies the `always` rules enables an action; `vacuity: Ignore` skips
+	## that second check.
 	bmc : SymbolicMachine(state, event), BmcOptions -> Try(BmcVerdict(state, event), SymbolicProblem)
 		where [state.Solve.Symbolic, event.Solve.Symbolic]
 	bmc = |machine, cfg| SymbolicModel.bmc(lower_machine(machine), cfg)
 
-	## Like [`bmc`](#Model.bmc), also returning per-claim certification metrics and checked goals.
+	## Like [`bmc`](#Model.bmc), also returning per-claim certification metrics,
+	## action-guard vacuity results, and checked goals.
 	bmc_detailed : SymbolicMachine(state, event),
 	BmcOptions -> Try(
 		{
 			verdict : BmcVerdict(state, event),
 			claims : List(SymbolicClaimMetric),
+			action_vacuity : List(SymbolicActionVacuity(event)),
 			goals : List(SymbolicGoalCheck(state, event)),
 		},
 		SymbolicProblem,
@@ -2259,6 +2268,7 @@ Model := [].{
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
 		budget : U64 ?? Solve.default_budget,
 		certify : Solve.Certify ?? Auto,
+		vacuity : [Check, Ignore] ?? Check,
 		check_goals : [Ignore, CheckWithin(U64)] ?? Ignore,
 		paired_target_name : Str ?? "",
 	}
@@ -6514,18 +6524,33 @@ run_bmc_target! = |config, certify_override| {
 		depth: config.depth,
 		budget: config.budget,
 		certify: effective_symbolic_certify(config.certify, certify_override),
+		vacuity: config.vacuity,
 		check_goals: config.check_goals,
 	}
 	match SymbolicModel.bmc_with_metrics(lowered, opts) {
 		Err(problem) => report_symbolic_problem!(config, "symbolic_bmc", depth_limit, "null", lowered.actions.len(), problem)
 		Ok(res) => {
 			(verdict, status, safety_held, extent, bounded_reason, max_depth, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
-				Holds(r) => ("Holds", 4, Bool.True, Telemetry.string("Bounded"), Telemetry.string("max_steps"), r.depth.to_str(), "bounded", None, "", [], [])
+				Holds(r) => ("Holds", if (r.longest_run == 0) 1 else 4, Bool.True, Telemetry.string("Bounded"), Telemetry.string("max_steps"), r.longest_run.to_str(), "bounded", None, "", [], [])
+				Vacuous(_) => ("Vacuous", 1, Bool.False, Telemetry.string("Exhausted"), "null", "0", "unchecked", None, "", [], [])
+				VacuousAction(_) => ("VacuousAction", 2, Bool.False, "null", "null", "null", "unchecked", None, "", [], [])
 				Violated(v) => ("Violated", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				Deadlock(v) => ("Deadlock", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
 				Crashes(v) => ("Crashes", 2, Bool.False, "null", "null", v.depth.to_str(), "unchecked", None, "crash", v.states, v.trace)
 				WeakProgressWitness(v) => ("WeakProgressWitness", 1, Bool.False, "null", "null", v.depth.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
 				GaveUp(v) => ("GaveUp", 1, Bool.False, "null", Telemetry.string("budget"), v.depth.to_str(), "unchecked", None, "", [], [])
+			}
+			match res.verdict {
+				Vacuous(_) => note!("caveat", "no_step_taken", "No action can happen in `init`, so no step was taken and nothing was tested. Check `init` and the guards.", [])
+				Holds({ longest_run: 0, .. }) => note!("caveat", "no_step_taken", "The depth limit is 0, so no step was taken and nothing was tested. Raise `depth`.", [])
+				Holds({ depth, longest_run, .. }) if longest_run < depth =>
+					note!(
+						"info",
+						"longest_run",
+						"The longest run found has ${longest_run.to_str()} steps, although the bound is ${depth.to_str()}. The machine may stop there: check that it should.",
+						[("steps", longest_run.to_str()), ("depth", Telemetry.unsigned(depth))],
+					)
+				_ => {}
 			}
 			report_symbolic_run!({
 				mode: "symbolic_bmc",
@@ -6546,7 +6571,7 @@ run_bmc_target! = |config, certify_override| {
 				cx_trace,
 				rules: config.machine.rules,
 				claims: res.claims,
-				action_vacuity: [],
+				action_vacuity: res.action_vacuity,
 				check_goals: config.check_goals,
 				goal_count,
 				goals: res.goals,
