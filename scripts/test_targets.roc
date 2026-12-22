@@ -843,6 +843,10 @@ verdict_table = [
 	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=60", "--report-dir=large-run"], exit: 1, says: ["large: failed", "used more memory than the limit", "--memory-limit=60"], never: [": passed"] },
 	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=60", "--agent"], exit: 1, says: ["(oom)"], never: ["verdict: passed"] },
 	{ program: Suite, args: ["--target=large", "replay", "large"], exit: 0, says: ["large: passed"], never: [] },
+	# The input holds 64 MiB, so only the rest of the process passes this limit.
+	{ program: Suite, args: ["--target=large", "run", "large-corpus", "--runs=0", "--memory-limit=64", "--report-dir=large-shared"], exit: 1, says: ["large: inconclusive", "no input is known to be at fault"], never: ["large: failed", ": passed"] },
+	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=64"], exit: 1, says: ["large: inconclusive", "no input is known to be at fault"], never: ["large: failed", ": passed"] },
+	{ program: Suite, args: ["--target=large", "raw", "-rss_limit_mb=60", "-runs=0", "large-corpus"], exit: 77, says: ["[roc-star memory limit] one input held 64 MiB", "Test unit written to"], never: ["libFuzzer: out-of-memory"] },
 	{ program: Suite, args: ["--target=large", "replay", "large", "--memory-limit=1"], exit: 2, says: ["--memory-limit cannot be kept"], never: [": passed"] },
 	{ program: Suite, args: ["--target=large", "show", "large", "--memory-limit=60"], exit: 2, says: ["--memory-limit applies only to"], never: [] },
 	{ program: Suite, args: ["--target=large", "replay", "large", "--seed=1"], exit: 2, says: ["--seed applies only to run and explore"], never: [": passed"] },

@@ -34,7 +34,7 @@ The most useful campaign limits are:
 |`--runs=N` |Stop after `N` attempted inputs. |Useful for repeatable CI checks.
 |`--max-input-size=N` |Limit corpus input bytes, including framing, for entropy and encoded values. |Start small and raise only when needed.
 |`--timeout=N` |Treat one input that uses more than `N` seconds of processor time as a failure. |A few seconds for a normally fast target.
-|`--memory-limit=N` |Fail an input that takes the process over this many MiB. |Set from the expected working set.
+|`--memory-limit=N` |Fail an input that holds more than this many MiB, and stop when the process does. |Set from the expected working set.
 |`--dictionary=FILE` |Add important byte tokens to mutations. |Useful for text or binary formats.
 |`--seed=N` |Select the engine's random seed. |Useful for repeating a campaign with the same runner build and configuration.
 |`--print-final-stats` |Print final execution and resource counters. |Useful in CI and smoke tests.
@@ -173,9 +173,11 @@ limit, and at least ten seconds. The outcome is then `inconclusive`, because a
 machine that gives the input no time looks the same. The message says how much
 time passed and how much the input used.
 
-libFuzzer blames the input that runs when it sees that a campaign has passed its
-memory limit. roc-star runs that input once more, on its own: the outcome is a
-finding if the input passes the limit again, and `inconclusive` if not.
+`--memory-limit` limits the memory of the whole process, but an input fails only
+if the memory it holds at one time, allocated and not yet freed, passes the limit
+by itself. The process also keeps memory of earlier inputs, of libFuzzer and of
+roc-star. If the process passes the limit and no input did, the run stops, the
+outcome is `inconclusive`, and the message gives both figures.
 
 A wrong answer that breaks none of these checks looks like a pass. As you learn
 the domain, tighten the oracle with stronger invariants, model comparisons,
