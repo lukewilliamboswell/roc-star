@@ -97,6 +97,15 @@ const Options = struct {
     timeout: ?u64 = null,
     serve_options: ?serve.Options = null,
     help: bool = false,
+
+    /// The last `--memory-limit=MB`, which profiles and benchmarks take too.
+    fn memoryLimit(options: *const Options) ?[]const u8 {
+        var limit: ?[]const u8 = null;
+        for (options.fuzz_options[0..options.fuzz_option_count]) |option| {
+            if (std.mem.startsWith(u8, option, "--memory-limit=")) limit = option;
+        }
+        return limit;
+    }
 };
 
 const Status = enum {
@@ -271,6 +280,8 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\Run targets in series and save evidence to a new SQLite database.
             \\--time sets the fuzz campaign duration (default 60 seconds).
             \\--timeout sets the total deadline per target.
+            \\--memory-limit=MB sets the memory that a process running a fuzz, profile or bench target may hold;
+            \\0 is no limit. It has no effect on solve and model targets.
             \\--certify requests LRAT proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
             \\--sentinel reports how much the speed of the machine changed during each benchmark.
@@ -1918,10 +1929,12 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
                 if (try stageWorstWitnesses(a, io, database.*, member, report_dir)) |paths| try args.append(a, paths);
             }
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
+            if (options.memoryLimit()) |limit| try args.append(a, limit);
         },
         .bench_workload, .bench_scenario => {
             try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
+            if (options.memoryLimit()) |limit| try args.append(a, limit);
             if (options.sentinel) try args.append(a, "--drift-sentinel");
             // Recording stacks can take longer than the runs. It must not use
             // up the time that the measurements need.
