@@ -77,6 +77,8 @@ ChartFrame := [].{
 		selected : Str,
 		keys : List(ChartFrame.Key),
 		names : List((Str, Str)),
+		# What the chart cannot show, said below it.
+		aside : Str,
 	}
 
 	axis : Str, Str, List(F64) -> ChartFrame.Axis
@@ -106,7 +108,26 @@ ChartFrame := [].{
 	}
 
 	blank : ChartFrame.Frame
-	blank = { about: "", empty: "No data was recorded for this chart.", height: 200, room: Fill, x: ChartFrame.axis("", "", []), y: ChartFrame.axis("", "", []), marks: [], hits: [], selected: "", keys: [], names: [] }
+	blank = { about: "", empty: "No data was recorded for this chart.", height: 200, room: Fill, x: ChartFrame.axis("", "", []), y: ChartFrame.axis("", "", []), marks: [], hits: [], selected: "", keys: [], names: [], aside: "" }
+
+	## Of `total` recorded points, those that a scale cannot show because their
+	## place along x, or else along y, is zero. They were measured all the same.
+	zeros : { total : U64, x : Str, no_x : U64, y : Str, no_y : U64 } -> Str
+	zeros = |z| {
+		some = |title, n| if n == 0 {
+			""
+		} else {
+			who = if n < z.total {
+				"${n.to_str()} of ${z.total.to_str()} points ${if (n == 1) "is" else "are"}"
+			} else if n == 1 {
+				"the only point is"
+			} else {
+				"all ${n.to_str()} points are"
+			}
+			"${title}: ${who} zero, which this scale cannot show."
+		}
+		Str.join_with([some(z.x, z.no_x), some(z.y, z.no_y)].drop_if(Str.is_empty), " ")
+	}
 
 	## A frame that only says why there is nothing to draw.
 	none : Str -> ChartFrame.Frame
@@ -1226,6 +1247,7 @@ ChartFrame := [].{
 										},
 									),
 								),
+								Engine.when(inner.map(|f| !f.aside.is_empty()), || Html.p_s(inner.map(|f| f.aside), [Engine.class("check-note"), Engine.test_id("chart-aside")]), || Engine.text("")),
 								Engine.when(
 									inner.map(|f| !f.names.is_empty()),
 									|| Engine.element(

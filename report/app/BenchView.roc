@@ -715,7 +715,7 @@ BenchView := [].{
 
 	chart : BenchView.Card, Bench.Workload, Str -> BenchView.Chart
 	chart = |cd, w, metric| {
-		cases = Bench.measured(w).keep_if(|c| c.sized)
+		cases = Bench.measured(w).keep_if(|c| c.sized and Bench.stat(c, metric).is_ok())
 		points = cases.map(
 			|c| {
 				s = Bench.stat(c, metric) ?? Bench.empty_stat
@@ -732,7 +732,7 @@ BenchView := [].{
 		top = if (Bench.is_time_metric(metric)) cd.rows.keep_if(|r| !r.caller and r.share >= 0.05).take_first(3) else []
 		lines = top.map(
 			|r| {
-				ys = List.map2(r.per_case, w.cases, |s, c| if (c.sized and !Bench.is_failed(c)) s * (Bench.stat(c, metric) ?? Bench.empty_stat).median else -1).keep_if(|y| y != -1)
+				ys = List.map2(r.per_case, w.cases, |s, c| if (c.sized and !Bench.is_failed(c) and Bench.stat(c, metric).is_ok()) s * (Bench.stat(c, metric) ?? Bench.empty_stat).median else -1).keep_if(|y| y != -1)
 				{ name: r.name, ys }
 			},
 		)

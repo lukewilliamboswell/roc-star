@@ -297,7 +297,7 @@ export const cut_off_source = `(() => {
   const pane = document.querySelector("[data-testid=suite-pane]");
   if (!pane) return ["the target, which is not shown,"];
   const edge = pane.getBoundingClientRect().left + pane.clientWidth;
-  const name = (e) => e.tagName.toLowerCase() + (e.getAttribute("class") ? "." + e.getAttribute("class").trim().split(/\\s+/)[0] : "");
+  const name = (e) => e.tagName.toLowerCase() + (e.getAttribute("class") ? "." + e.getAttribute("class").trim().split(/\\s+/).join(".") : "");
   const scrolls = (e) => { for (let p = e.parentElement; p && p !== pane; p = p.parentElement) if (["auto", "scroll"].includes(getComputedStyle(p).overflowX)) return true; return false; };
   const out = [...pane.querySelectorAll(":not(svg *)")].filter((e) => e.checkVisibility() && !e.closest(".visually-hidden") && e.getBoundingClientRect().right > edge + 1 && !scrolls(e));
   const charts = [...pane.querySelectorAll(".chart-scroll")].filter((e) => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1);
