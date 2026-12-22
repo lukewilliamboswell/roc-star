@@ -2011,7 +2011,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
         };
         // An inconclusive trace target says why in its report, whose line
         // is the member's summary already.
-        const summary = if (member.recorded and verdict == 1) null else stats.diagnostic;
+        const summary = if (member.recorded and verdict == 1) null else if (member.kind == .profile and verdict == 6) profile.no_input else stats.diagnostic;
         return .{ .status = switch (verdict) {
             0 => .verified,
             1 => .inconclusive,
