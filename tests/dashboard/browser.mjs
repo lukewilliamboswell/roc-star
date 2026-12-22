@@ -283,7 +283,7 @@ async function check_limits(server, target) {
   }
   const kind = top.trim().split(" · ")[0];
   const bar = plain(await evaluate(`document.querySelector(".suite-navigation")?.innerText ?? ""`));
-  if (!bar.includes(`(${kind})`)) fail(at, "outcome", `the page calls the check "${kind}", and the top bar does not`);
+  if (!bar.includes(`(${plain(kind)})`)) fail(at, "outcome", `the page calls the check "${kind}", and the top bar does not`);
   if ((notes.length || target.trust_level !== "full" || (measured && run.instrumented)) && said.includes("lists nothing")) fail(at, "limit", "the page says that nothing was left out, and the recording holds a limit");
   if (target.trust_level === "caveat" && /does not (?:name|say why)/.test(said)) fail(at, "limit", "the page says that no reason is recorded, and there is one");
 }
