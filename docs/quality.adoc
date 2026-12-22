@@ -166,7 +166,8 @@ and upload the resulting SQLite reports as CI artifacts:
 ----
 
 Suite proof targets use `certify: Auto`. To require Binary LRAT checks above
-the automatic limits, pass `--certify` or set `ROC_STAR_SOLVE_CERTIFY=1`.
+the automatic limits, pass `--certify` or set `ROC_STAR_SOLVE_CERTIFY=1`. A
+proof that is too large to check is then `inconclusive`.
 See xref:solve-advanced.adoc#check-the-solver-itself-with-drup-certification[Check the solver with Binary LRAT].
 
 Use `--agent` to print findings and limits in the job log. To review a

@@ -1296,8 +1296,8 @@ SELECT j.target_id,
                            END ||
                            CASE WHEN j.refuted_claims > 0 THEN ' · ' || j.refuted_claims || ' refuted' ELSE '' END ||
                            CASE
-                               WHEN j.certifiable_claims > 0 AND j.certified_claims >= j.certifiable_claims THEN ' · DRUP certified'
-                               WHEN j.certifiable_claims > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.certifiable_claims || ' DRUP certified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims >= j.certifiable_claims THEN ' · LRAT certified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.certifiable_claims || ' LRAT certified'
                                WHEN j.certifiable_claims > 0 THEN ' · uncertified'
                                ELSE ''
                            END ||
@@ -1339,8 +1339,8 @@ SELECT j.target_id,
                                ELSE ''
                            END ||
                            CASE
-                               WHEN j.certifiable_claims > 0 AND j.certified_claims >= j.certifiable_claims THEN ' · DRUP certified'
-                               WHEN j.certifiable_claims > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.certifiable_claims || ' DRUP certified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims >= j.certifiable_claims THEN ' · LRAT certified'
+                               WHEN j.certifiable_claims > 0 AND j.certified_claims > 0 THEN ' · ' || j.certified_claims || '/' || j.certifiable_claims || ' LRAT certified'
                                WHEN j.model_mode LIKE 'symbolic_%' AND j.certifiable_claims > 0 THEN ' · uncertified'
                                ELSE ''
                            END ||

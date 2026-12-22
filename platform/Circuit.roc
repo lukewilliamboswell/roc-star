@@ -331,6 +331,10 @@ Circuit := [].{
 	shift_right : Word, U64 -> Word
 	shift_right = |word, by| word.drop_first(by).concat(List.repeat(no, U64.min(by, word.len())))
 
+	## Shift right and copy the top bit into the places left free.
+	shift_right_signed : Word, U64 -> Word
+	shift_right_signed = |word, by| word.drop_first(by).concat(List.repeat(sign(word), U64.min(by, word.len())))
+
 	rotate_left : Word, U64 -> Word
 	rotate_left = |word, by| {
 		w = word.len()

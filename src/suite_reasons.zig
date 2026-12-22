@@ -176,7 +176,8 @@ pub fn claim(a: Allocator, verdict: []const u8, name: []const u8, values: []cons
     if (is(verdict, "Refuted")) return if (values.len > 0) try print(a, "Claim `{s}` is false for {s}", .{ name, values }) else try print(a, "Claim `{s}` is false", .{name});
     if (is(verdict, "Vacuous")) return try print(a, "Claim `{s}` says nothing, because its assumptions cannot all be true", .{name});
     if (failed.len > 0) return try print(a, "Claim `{s}` was not checked: {s}", .{ name, plain(a, failed) });
-    if (is(verdict, "GaveUp") or is(verdict, "Incomplete")) return try print(a, "Claim `{s}` was not decided within its budget of {s} conflicts", .{ name, conflicts });
+    if (is(verdict, "Incomplete")) return try print(a, "Claim `{s}` was not broken, but its assumptions could not all be checked", .{name});
+    if (is(verdict, "GaveUp")) return try print(a, "Claim `{s}` was not decided within its budget of {s} conflicts", .{ name, conflicts });
     return null;
 }
 

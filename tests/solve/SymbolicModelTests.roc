@@ -661,7 +661,7 @@ expect {
 }
 
 # ===========================================================================
-# Wave 2A: Auto-DRUP Certification, Action-Guard Non-Vacuity, Goal Checking,
+# Wave 2A: Auto-LRAT Certification, Action-Guard Non-Vacuity, Goal Checking,
 # and Zero-SAT Differential `cross_check`
 # ===========================================================================
 
@@ -707,7 +707,7 @@ has_proof_steps = |steps| match steps {
 	Err(NotCertified) => Bool.False
 }
 
-## Auto-DRUP certification across `prove_inductive_detailed`, `bmc_detailed`,
+## Auto-LRAT certification across `prove_inductive_detailed`, `bmc_detailed`,
 ## `prove_k_inductive_detailed` (certifying only the winning UNSAT `k*`), and
 ## `find_goal_detailed` under `Off`, `Auto`, and `Always`.
 expect {

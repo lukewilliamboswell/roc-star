@@ -333,6 +333,7 @@ emit = |state, term| match term {
 		expr = match dir {
 			Left => "(bvshl ${va} ${bv_const(by, w)})"
 			Right => "(bvlshr ${va} ${bv_const(by, w)})"
+			RightSigned => "(bvashr ${va} ${bv_const(by, w)})"
 		}
 		Ok(bind_temp(s1, WordSort(w), expr, da))
 	}
