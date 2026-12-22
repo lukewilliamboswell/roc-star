@@ -151,8 +151,9 @@ roc-star treats all of the following as failures or non-passing outcomes:
   `--max-METRIC-per-byte`;
 * growth-ceiling failures (`--max-growth` during exploration, or `max_growth`
   on a `Bench` workload); and
-* `inconclusive` runs: exploration with zero accepted inputs, exploration
-  without coverage feedback (a build without `--fuzz`), a `--max-growth` limit
+* `inconclusive` runs: exploration that rejected more than nine of ten
+  inputs, exploration without coverage feedback (a build without `--fuzz`), a
+  `--max-growth` limit
   that the search found too few sizes of input to judge, or a campaign that fails
   to reach every declared xref:observations.adoc#grade-goals[goal] (unless
   `--allow-unreached-goals` is passed).

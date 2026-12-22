@@ -86,6 +86,9 @@ roc-star then prints.
   error.
 * Exploring a build made without `--fuzz` and finding nothing is now
   `inconclusive`. Build with `roc build --fuzz`.
+* Exploration that rejects more than nine of ten inputs is now `inconclusive`,
+  with exit status `1`. Make the generator produce values that the property
+  accepts, or check what must happen to an invalid input instead of rejecting it.
 * `max_growth` passes only when every plausible growth of the cost is within
   the limit. A workload near its limit may now be reported as not judged:
   measure larger sizes or for longer. The report then says which growth is ruled
