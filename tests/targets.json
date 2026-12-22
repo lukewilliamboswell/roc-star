@@ -8,7 +8,8 @@
       "libfuzzer_seed": 1038,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "floatMinMax"
     },
     {
       "name": "jsonRoundTrip",
@@ -17,7 +18,8 @@
       "libfuzzer_seed": 1032,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "json-round-trip"
     },
     {
       "name": "listConcatLength",
@@ -26,7 +28,8 @@
       "libfuzzer_seed": 1033,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "list-concat-length"
     },
     {
       "name": "parserRobustness",
@@ -35,7 +38,8 @@
       "libfuzzer_seed": 1034,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "parser-robustness"
     },
     {
       "name": "stack",
@@ -44,7 +48,8 @@
       "libfuzzer_seed": 1035,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "stack-model"
     },
     {
       "name": "stringSplitRoundTrip",
@@ -53,7 +58,8 @@
       "libfuzzer_seed": 1036,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "string-split-round-trip"
     },
     {
       "name": "allocationReport",
@@ -80,7 +86,8 @@
       "libfuzzer_seed": 1040,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "dict-iter-round-trip"
     },
     {
       "name": "lateDropThroughFunctionValue",
@@ -188,7 +195,8 @@
       "libfuzzer_seed": 2245,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "index"
     },
     {
       "name": "queueModel",
@@ -197,7 +205,8 @@
       "libfuzzer_seed": 2246,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "queue"
     },
     {
       "name": "modelWalkGoals",
@@ -242,7 +251,8 @@
       "libfuzzer_seed": 2258,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": true
+      "skip_fuzz": true,
+      "target": "job lifecycle"
     },
     {
       "name": "cartTrace",
@@ -251,7 +261,8 @@
       "libfuzzer_seed": 2259,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": true
+      "skip_fuzz": true,
+      "target": "cart"
     },
     {
       "name": "quintTrace",
@@ -260,7 +271,8 @@
       "libfuzzer_seed": 2261,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": true
+      "skip_fuzz": true,
+      "target": "quint-counter"
     },
     {
       "name": "suiteTrace",
@@ -296,7 +308,8 @@
       "libfuzzer_seed": 2251,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "sliding-window"
     },
     {
       "name": "qualityUnreachedGoal",
