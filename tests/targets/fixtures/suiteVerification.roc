@@ -81,7 +81,8 @@ walk = Model.walk_target({
 
 workload = Bench.workload({
 	name: "scan-list",
-	cases: [64.U64, 256, 1024],
+	# Each run takes many ticks of the slowest clock, 100 ns on Windows.
+	cases: [4096.U64, 16384, 65536],
 	setup: |size| List.repeat(1.U64, size),
 	run: |values| values.fold(0.U64, |sum, value| sum + value),
 })
