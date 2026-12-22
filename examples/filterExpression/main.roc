@@ -17,8 +17,8 @@ app [target] { star: platform "../../platform/main.roc" }
 #     ./main show .roc-star/worst/stack-bytes
 #
 # The search passes. The parser gives up after 16 brackets inside each other,
-# so nothing it tried came near the budget. The worst input it found is a row
-# of brackets, which is the kind of thing to learn before a user does.
+# so nothing it tried came near the budget. The worst input it found goes that
+# deep, which is the kind of thing to learn before a user does.
 #
 # To see it catch a bug, open Filter.roc and raise `max_depth` to 1000, as
 # somebody might when a customer asks for it. The tests in that file still

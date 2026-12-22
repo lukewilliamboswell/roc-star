@@ -94,7 +94,7 @@ follow! = |options, under_test| {
 					for example in examples {
 						directory = Path.join(healthy, parent_of(example.path))
 						for command in example.commands {
-							_ = run!(under_test, shell, directory, command.run, { exit_code: 0, stdout: command.stdout, prints: command.prints ?? [], attempts: command.attempts ?? 1 })?
+							_ = run!(under_test, shell, directory, command.run, { exit_code: 0, stdout: command.stdout, prints: command.prints ?? [], nested: command.nested ?? 0, attempts: command.attempts ?? 1 })?
 						}
 					}
 					if options.selected.is_empty() {
@@ -106,7 +106,7 @@ follow! = |options, under_test| {
 					_ => {}
 				}
 				match under_test {
-					Served(server) if options.selected.is_empty() or options.selected.any(|name| "examples/midpoint.roc".contains(name)) => downloaded_platform!(root, options.archive, server, Path.join(temporary, "downloads"), Path.join(temporary, "home"))?
+					Served(server) if options.selected.is_empty() or options.selected.any(|name| "examples/midpoint.roc".contains(name)) => downloaded_platform!(root, options.archive, server, examples, Path.join(temporary, "downloads"), Path.join(temporary, "home"))?
 					_ => {}
 				}
 			}
@@ -186,7 +186,8 @@ run! = |under_test, shell, directory, line, expected| {
 		Err(Missing) => Bool.True
 	}
 	missing = expected.prints.keep_if(|text| !both.contains(text))
-	if output.status == Exited(expected.exit_code) and exact and missing.is_empty() {
+	nested = ExampleDocs.nesting(stdout)
+	if output.status == Exited(expected.exit_code) and exact and missing.is_empty() and nested >= expected.nested {
 		return Ok(both)
 	}
 	if expected.attempts > 1 {
@@ -201,7 +202,7 @@ run! = |under_test, shell, directory, line, expected| {
 		return run!(under_test, shell, directory, line, { ..expected, attempts: expected.attempts - 1 })
 	}
 	Stdout.line!(both)?
-	Err(NotAsDocumented({ line, directory: Path.display(directory), wanted: { exit_code: expected.exit_code, stdout: expected.stdout, prints: expected.prints }, status: output.status, stdout }))
+	Err(NotAsDocumented({ line, directory: Path.display(directory), wanted: { exit_code: expected.exit_code, stdout: expected.stdout, prints: expected.prints, nested: expected.nested }, status: output.status, stdout }))
 }
 
 ## Windows PowerShell passes a program's lines on with its own line ends.
@@ -209,19 +210,23 @@ portable = |bytes| Str.replace_each(Str.from_utf8_lossy(bytes), "\r\n", "\n")
 
 ## Open the report as the reader does, without a browser window.
 serve! = |shell, directory, line| {
-	quiet = match shell {
-		Posix => "exec ${line} --no-open"
-		PowerShell => "${line} --no-open"
-	}
-	typed = shell_command(shell, quiet)
-	server = SuiteServer.start!(OsStr.from_str(typed.program), typed.args.map(OsStr.from_str), directory)?
+	server = open!(shell, directory, line)?
 	reply = server.get!("/api/suite")
 	server.stop!()?
 	answer = reply?
 	if (answer.status == 200 and answer.body.contains("any-split-is-fair")) Ok("") else Err(ReportNotServed(answer.status))
 }
 
-healthy_run = { exit_code: 0, stdout: Err(Missing), prints: [], attempts: 1 }
+open! = |shell, directory, line| {
+	quiet = match shell {
+		Posix => "exec ${line} --no-open"
+		PowerShell => "${line} --no-open"
+	}
+	typed = shell_command(shell, quiet)
+	SuiteServer.start!(OsStr.from_str(typed.program), typed.args.map(OsStr.from_str), directory)
+}
+
+healthy_run = { exit_code: 0, stdout: Err(Missing), prints: [], nested: 0, attempts: 1 }
 
 ## Apply the bug that the comment names, and require what the comment shows.
 bug! = |under_test, shell, root, example| {
@@ -237,7 +242,7 @@ bug! = |under_test, shell, root, example| {
 	for line in bug.still_passes {
 		_ = run!(under_test, shell, directory, line, healthy_run)?
 	}
-	_ = run!(under_test, shell, directory, bug.caught_by, { exit_code: bug.exit_code, stdout: Err(Missing), prints: bug.prints, attempts: bug.attempts ?? 1 })?
+	_ = run!(under_test, shell, directory, bug.caught_by, { exit_code: bug.exit_code, stdout: Err(Missing), prints: bug.prints, nested: 0, attempts: bug.attempts ?? 1 })?
 	Script.pass!("${example.path} catches its bug.")
 }
 
@@ -274,6 +279,7 @@ block! = |under_test, shell, suite, source, name| {
 	}
 	Script.info!("READ", name)?
 	for commands in found {
+		shows_source(commands, name)?
 		var $directory = suite
 		for line in Str.split_on(commands, "\n").keep_if(|item| !item.is_empty()) {
 			if Script.starts_with(line, "cd ") {
@@ -284,6 +290,11 @@ block! = |under_test, shell, suite, source, name| {
 		}
 	}
 	Ok({})
+}
+
+shows_source = |commands, name| match ExampleDocs.without_source(Str.split_on(commands, "\n")) {
+	[] => Ok({})
+	lines => Err(ProfiledWithoutDebug(name, lines))
 }
 
 ## Work through docs/getting-started.adoc: write the files it gives, type its
@@ -311,6 +322,9 @@ guide! = |root, under_test, shell, suite| {
 			$printed = run!(under_test, shell, directory, line, { ..healthy_run, exit_code })?
 		}
 		Ok($printed)
+	}
+	for commands in ExampleDocs.blocks(text, "[source,sh]\n----", "----") {
+		shows_source(commands, "docs/getting-started.adoc")?
 	}
 	match (ExampleDocs.blocks(text, "[source,roc]\n----", "----"), ExampleDocs.blocks(text, "[source,sh]\n----", "----")) {
 		([stack, target, fixed_push, regression, suite_target], [build, campaign, show, replay, minimize, rebuild, retain, check, test, report]) => {
@@ -341,30 +355,28 @@ guide! = |root, under_test, shell, suite| {
 	}
 }
 
-## A profile shows the source of a platform that Roc downloaded, without being
-## told where it is. The commands get no variable that names a cache except the
-## one that every user of this system has, and that names an empty directory: the
-## only copy of the platform is then the one that Roc puts there.
-downloaded_platform! = |root, archive, server, suite, home| {
+## The documented commands of midpoint record the source of the platform that Roc
+## downloaded, without being told where it is. They get no variable that names a
+## cache except the one that every user of this system has, and that names an
+## empty directory: the only copy of the platform is the one that Roc puts there.
+downloaded_platform! = |root, archive, server, examples, suite, home| {
+	example = examples.keep_if(|item| item.path == "examples/midpoint.roc").first()?
 	prepare!(root, archive, Served(server), suite)?
-	directory = Path.join(suite, "examples")
+	shell = shells!()?.first()?
+	directory = Path.join(suite, parent_of(example.path))
 	(variable, folder) = if (Project.host_target!()? == X64Mingw) ("LOCALAPPDATA", "roc/packages/") else ("HOME", ".cache/roc/packages/")
 	Path.create_all!(home)?
-	names = ["PATH", "PATHEXT", "SystemRoot", "SystemDrive", "ComSpec", "APPDATA", "TEMP", "TMP", "TMPDIR"]
-	compiler = Script.sealed_command!("roc", names)?
-	program = Path.to_os_str(Path.join(directory, "midpoint.exe"))
-	midpoint = Script.sealed_command!(program, names)?
-	cache = OsStr.from_str(variable)
-	child = compiler.base.env(cache, Path.to_os_str(home)).args(["build", "--fuzz", "--debug", "midpoint.roc", "--output=midpoint.exe"]).cwd(directory).stdout(Capture).stderr(Capture).spawn!().map_err(|err| CommandSpawnFailed(err))?
-	compiled = wait!(Served(server), child)?
-	if compiled.status != Exited(0) {
-		return Err(MidpointDoesNotBuild(portable(compiled.stdout_bytes.concat(compiled.stderr_bytes))))
+	# `roc test` measures nothing.
+	for command in example.commands.keep_if(|item| !Script.starts_with(item.run, "roc test")) {
+		typed = shell_command(shell, command.run)
+		sealed = Script.sealed_command!(OsStr.from_str(typed.program), ["PATH", "PATHEXT", "SystemRoot", "SystemDrive", "ComSpec", "APPDATA", "TEMP", "TMP", "TMPDIR"])?
+		child = sealed.base.env(OsStr.from_str(variable), Path.to_os_str(home)).args(typed.args.map(OsStr.from_str)).cwd(directory).stdout(Capture).stderr(Capture).spawn!().map_err(|err| CommandSpawnFailed(err))?
+		output = wait!(Served(server), child)?
+		if output.status != Exited(0) {
+			return Err(FailedWithAnEmptyCache(command.run, portable(output.stdout_bytes.concat(output.stderr_bytes))))
+		}
 	}
-	recorded = midpoint.base.env(cache, Path.to_os_str(home)).cwd(directory).args(["suite", "--time=10", "--db=downloaded.sqlite"]).run!().map_err(|err| CommandRunFailed(err))?
-	if recorded.status != Exited(0) {
-		return Err(MidpointDidNotPass(portable(recorded.stdout_bytes.concat(recorded.stderr_bytes))))
-	}
-	report = SuiteServer.start!(program, ["serve", "downloaded.sqlite", "--no-open"], directory)?
+	report = open!(shell, directory, "./midpoint serve midpoint.sqlite")?
 	reply = profile_of!(report)
 	report.stop!()?
 	profile = reply?
