@@ -5716,7 +5716,7 @@
     },
     {
       "id": "CMD-08",
-      "promise": "Every command that a report, the console or the dashboard offers runs as it is written. A `verify_fix` command fails until the bug is fixed, and then passes.",
+      "promise": "Every command that a report, the console or the dashboard offers runs as it is written. A `verify_fix` command fails until the bug is fixed, and then passes. A target runs again under the limits that judged it, and `--allow-unreached-goals` if it had that.",
       "because": "The commands come out of about seventy runs in two shells, and a new place in the source that offers one must fail until it has a run. scripts/test_commands.roc does both.",
       "tests": [
         {

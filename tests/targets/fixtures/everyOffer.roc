@@ -46,6 +46,10 @@ square = raw("square", [[1, 2, 3, 4]], |bytes| if (copies(bytes, bytes.len()) ==
 
 keeps = raw("keeps", [], |_| Fuzz.keep)
 
+## Holds 12 MiB. That is under a limit that a campaign can start with, but
+## together with what the campaign itself holds it is over.
+holds = raw("holds", [], |bytes| if (List.repeat(1.U8, 12 * 1024 * 1024 + bytes.len()).len() == 1) Fuzz.reject else Fuzz.keep)
+
 fails_when_explored = |bytes| if bytes.len() > 1 {
 	crash "two bytes or more"
 } else {
@@ -115,7 +119,7 @@ saved_run = |event| Str.to_utf8(
 	\\{"seq":1,"payload":"${event}"}
 )
 
-sizes = [64, 128, 256, 512]
+sizes = [64, 256]
 
 workload = |name, run| Bench.workload({ name, cases: sizes, setup: |size| size, run })
 
@@ -123,6 +127,7 @@ target = Star.suite([
 	linear,
 	square,
 	keeps,
+	holds,
 	fails,
 	fails_on_nothing,
 	two_reasons,
