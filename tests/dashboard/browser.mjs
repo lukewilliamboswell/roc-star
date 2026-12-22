@@ -292,7 +292,7 @@ async function check_links(server, target) {
 }
 
 /** A page names every limit its recording holds, and never denies one. */
-async function check_limits(server, target) {
+async function check_limits(server, target, all) {
   const at = `${target.kind} "${target.name}"`;
   // A profile that stopped before its first input has no figure to distort.
   const [{ inputs }] = await server.sql(`SELECT count(*) AS inputs FROM profile_inputs WHERE target_id=${target.target_id}`);
@@ -302,8 +302,13 @@ async function check_limits(server, target) {
   // The page says these in words of its own.
   const reworded = ["solve_redundant_given", "empty_mutant_inventory", "probabilistic_state_dedup", "symbolic_goals_unchecked", "model_crash_recovered", "walk_crash_recovered"];
   const notes = await server.sql(`SELECT code, message FROM notes WHERE severity<>'info' AND (target_id=${target.target_id}${measured ? " OR target_id IS NULL" : ""})`);
-  for (const { code, message } of notes) if (!reworded.includes(code) && !said.includes(plain(message))) fail(at, "limit", `the recording says "${message}" and the page does not`);
-  if (measured && run.instrumented && !said.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
+  // The note about the clock is in the words of the target, and the full text of
+  // a limit that was not judged is among its notes.
+  const held = ({ code, message }) => (code === "no_pmu" ? said.includes("hardware counters were unavailable") && (target.kind !== "profile" || (said.includes("wall time") && !said.includes("growth"))) : code.startsWith("max_growth_") ? plain(all).includes(plain(message)) : said.includes(plain(message)));
+  for (const { code, message } of notes) if (!reworded.includes(code) && !held({ code, message })) fail(at, "limit", `the recording says "${message}" and the page does not`);
+  // Beside the result it is not said a second time.
+  const beside = plain(await evaluate(`document.querySelector("[data-testid=check-sentence]")?.innerText ?? ""`));
+  if (measured && run.instrumented && !`${beside} ${said}`.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
   const top = await evaluate(`document.querySelector("[data-testid=suite-pane]")?.innerText ?? ""`);
   // A trace is stored as a fuzz check with a note, and has words of its own.
   const trace = (await server.sql(`SELECT code FROM notes WHERE target_id=${target.target_id} AND code='trace_target'`)).length > 0;
@@ -353,7 +358,6 @@ async function visit_target(server, target) {
   await settle();
   if (reviewed.includes(target.kind === "profile" ? `profile of ${target.name}` : target.name)) await screenshots(target.kind === "profile" ? `profile ${target.name}` : target.name);
   const first = await body_text();
-  await check_limits(server, target);
   await check_links(server, target);
   let all = "", badges = "";
   const labels = await evaluate(`${shown(tabs)}.map((e) => e.textContent.trim())`);
@@ -366,7 +370,7 @@ async function visit_target(server, target) {
     await audit(where);
     all += ` ${await body_text()}`;
     badges += ` | ${await badge_text()}`;
-    for (const state of await evaluate(drawn_states_source)) states.add(state);
+    for (const state of await evaluate(drawn_states_source)) states.add(state.replace(/,?\s*breaks the rule$/, ""));
     // Beside the list there is less room for the evidence, and least of all in
     // the narrowest window that has a list. A diagram of states keeps its size
     // there, so that its labels stay readable, and scrolls.
@@ -382,6 +386,7 @@ async function visit_target(server, target) {
     clipboard.push(...(await copied()).map((copy) => ({ ...copy, where })));
   }
   where = at;
+  await check_limits(server, target, all);
   await check_facts(server, target, { first, all, badges, states });
   await check_offers(server, target, path, clipboard);
 }
