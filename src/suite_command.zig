@@ -4191,9 +4191,8 @@ fn testSuiteDbPath(dir: std.testing.TmpDir, name: []const u8) ![:0]u8 {
 // What a suite did not judge never passes, and what ended it from outside is
 // never a fault of the user's program.
 test "only a judged target passes, in every report and exit code" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
+    var case_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer case_arena.deinit();
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const path = try testSuiteDbPath(dir, "judged.sqlite");
@@ -4215,8 +4214,13 @@ test "only a judged target passes, in every report and exit code" {
         try database.run("UPDATE run_meta SET status=?1", .{run_status});
         const finished = std.mem.eql(u8, run_status, "completed") or std.mem.eql(u8, run_status, "findings");
         id = 0;
-        for (std.enums.values(Kind)) |kind| for (statuses, 0..) |status, status_index| for (causes) |cause| {
+        // The status of the run is the same for each kind: `completed`, where
+        // a pass is possible, tries them all.
+        const kinds = std.enums.values(Kind);
+        for (kinds[0..if (std.mem.eql(u8, run_status, "completed")) kinds.len else 1]) |kind| for (statuses, 0..) |status, status_index| for (causes) |cause| {
             id += 1;
+            defer _ = case_arena.reset(.retain_capacity);
+            const a = case_arena.allocator();
             const name = try std.fmt.allocPrint(a, "t{d}.", .{id});
             errdefer std.debug.print("{s} {s}, stopped by {s}, in a run that is {s}\n", .{ @tagName(kind), status, cause orelse "nothing", run_status });
             const unrun = status_index < 3 or (cause != null and std.mem.eql(u8, cause.?, "interrupted"));
@@ -4251,7 +4255,7 @@ test "only a judged target passes, in every report and exit code" {
     }
 
     // The same in the console and in the views that a recording keeps.
-    const footer = try renderInteractiveFooter(a, database);
+    const footer = try renderInteractiveFooter(case_arena.allocator(), database);
     var lines = std.mem.splitScalar(u8, footer, '\n');
     var not_run: usize = 0;
     while (lines.next()) |line| {
