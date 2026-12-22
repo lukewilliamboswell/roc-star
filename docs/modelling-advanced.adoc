@@ -59,7 +59,8 @@ live execution can loop forever avoiding it.
 Two temporal liveness rules catch runs that fail to make progress:
 
 `Model.eventually(name, target)`:: Along every complete run from `init`, some
-state must satisfy `target`.
+state must satisfy `target`. A run is complete when it goes on for ever or
+ends where no event is enabled.
 `Model.leads_to(name, trigger, response)`:: Whenever a reachable state
 satisfies `trigger`, every complete continuation from that state must later
 reach a state satisfying `response`.
@@ -71,6 +72,16 @@ loop of events where the machine stays busy forever without ever satisfying the
 rule. If `cycle` is empty (`[]`), the machine halted at the end of `stem`
 without satisfying the rule. Suite reports display both the stem and the
 loop-back point.
+
+A complete run never stops while an event is enabled, whichever event that is.
+So `eventually` passes on a machine whose only event leads to the target. In
+TLA+, by contrast, a run may stop anywhere until you state a fairness
+condition. If the event is one that may never come, such as a click or a reply
+from another machine, add an event that stands for its absence.
+
+If no reachable state satisfies the trigger of a `leads_to` rule, a complete
+search answers `Vacuous`, because the rule was never tested. A search stopped
+by a limit stays `Holds(Bounded)` and its report names the rule.
 
 === Ruling out unfair schedules with `weakly_fair` and `strongly_fair`
 
@@ -95,6 +106,33 @@ Only `Model.explore` (and `explore_target` / `explore_exact_target`) checks
 `always_reachable`, `eventually`, `leads_to`, `weakly_fair`, and
 `strongly_fair`. Single-path fuzz targets ignore temporal rules, and symbolic
 engines reject them with `Err(UnsupportedRule(..))`.
+
+[#liveness-in-a-small-world]
+=== Liveness in a small world
+
+A cap in `enabled`, such as "at most five retries", is harmless to an `always`
+rule: the search sees fewer states. It changes what a liveness rule means,
+because it decides how runs end:
+
+* If only `Deliver` is left after the fifth retry, every run delivers. The rule
+  passes, although the program could retry for ever.
+* If nothing is left after the fifth retry, the run ends undelivered. The rule
+  fails, although `Deliver` would have had its turn.
+
+Keep every event enabled and bound the counter instead. Let it stop at its
+highest value, or wrap, so that the last states form a loop:
+
+[source,roc]
+----
+step: |state, event| match event {
+    Retry => { ..state, tries: if (state.tries < 3) state.tries + 1 else 3 }
+    ...
+}
+----
+
+Then run the search once with a liveness rule that you know is false, such as
+"the request is delivered twice". If that passes too, the runs you meant to
+search are missing.
 
 == Check billions of steps away by induction
 
@@ -288,7 +326,9 @@ and the `always` invariants, and checks `at_rest` over invariant states.
 |`Model.bmc_target`
 |Bounded model checking from `init` up to `depth` steps. Finds shortest
 counterexamples (`Violated`, `Deadlock`, `Crashes`); passing exits with bounded
-status `passed_bounded`.
+status `passed_bounded`. `longest_run` says how many steps the longest run
+within `depth` has. If it is less than `depth`, every run ends by then. If no
+action can happen in `init`, the answer is `Vacuous`.
 
 |`Model.prove_k_inductive`
 |`Model.prove_k_inductive_target`
@@ -319,8 +359,8 @@ or `certify: Always`.) Pass `--certify` to `TARGET suite` (or set
 claim.
 Action-guard non-vacuity (`vacuity`):: A typo in a guard (such as `s.lt(0)` on
 an unsigned counter) disables an action completely; 1-step or `k`-step induction
-would then skip that action and still report `Proved`. Both `prove_inductive`
-and `prove_k_inductive` default to `vacuity: Check`. After safety and `at_rest`
+would then skip that action and still report `Proved`. `prove_inductive`,
+`prove_k_inductive` and `bmc` default to `vacuity: Check`. After safety and `at_rest`
 hold, the engine checks that each action's guard is satisfiable under the
 `always` invariants, returning `VacuousAction({ action_index, effort })` if an
 action can never fire. A satisfying assignment can be unreachable from
