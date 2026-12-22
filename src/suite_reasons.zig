@@ -258,7 +258,8 @@ fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 fn fuzz(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     // Before 0.12 a finding held only its kind, and the summary line the words.
     if (try lookup(a, d, "SELECT iif(message=finding_kind,'',message) FROM fuzz_findings WHERE target_id=?1 ORDER BY finding_id LIMIT 1", id)) |message| return if (message.len > 0) message else null;
-    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome<>'passed' ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "Example `{s}` was rejected", .{name});
+    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome NOT IN ('passed','undecided') ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "Example `{s}` was rejected", .{name});
+    if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome='undecided' ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "The search for hidden steps in example `{s}` reached a limit, so it was not decided", .{name});
     if (try lookup(a, d, "SELECT DISTINCT e.name FROM fuzz_regions r JOIN fuzz_examples e USING(example_id) WHERE r.target_id=?1 AND r.baseline_status='exceeded' LIMIT 1", id)) |name| return try print(a, "Example `{s}` allocates more than its accepted baseline", .{name});
     if (try lookup(a, d, "SELECT name FROM fuzz_goals WHERE target_id=?1 AND required=1 AND reached=0 ORDER BY goal_id LIMIT 1", id)) |name| return try print(a, "Goal `{s}` was never reached", .{name});
     return null;

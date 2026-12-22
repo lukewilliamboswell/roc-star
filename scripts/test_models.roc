@@ -17,7 +17,9 @@ main! = |_args| {
 	Env.with_temp_dir!(
 		|temporary| {
 			idle_models!(temporary)?
-			trace_queries!(temporary)?
+			trace_facts = build!(temporary, "tests/targets/fixtures/traceFacts.roc", "trace-facts")?
+			trace_queries!(temporary, trace_facts)?
+			hidden_steps!(temporary, trace_facts)?
 			Ok({})
 		},
 	)?
@@ -83,8 +85,7 @@ idle_models! = |temporary| {
 
 ## A verdict on a recording depends on the order of its rows and on which
 ## records the query read.
-trace_queries! = |temporary| {
-	binary = build!(temporary, "tests/targets/fixtures/traceFacts.roc", "trace-facts")?
+trace_queries! = |temporary, binary| {
 	capture = Path.join(Env.cwd!()?, "examples/cartTrace/capture.sqlite")
 	validate! = |target, name, sql| binary.output!(["validate", Path.to_os_str(capture), OsStr.from_str("--target=${target}"), OsStr.from_str("--query=${sql}"), OsStr.from_str("--report-dir=${name}")], temporary)
 	select = "SELECT seq, phase FROM trace WHERE name = 'turn'"
@@ -112,6 +113,46 @@ trace_queries! = |temporary| {
 	require!("a recording checked from its first row", synced, 0, ["capture: passed\n"], ["Its start state was read from row 1"])?
 	broken = validate!("turns", "broken", "${select} AND seq <> 3 ORDER BY seq")?
 	require!("a turn that begins inside another", broken, 1, [], ["capture: failed\n", "one turn at a time"])?
+	Ok({})
+}
+
+## A message lost on the way is in no recording. A target that says so accepts
+## the run and shows what it supposed; it still rejects a wrong run, and a
+## search that reached a limit decides nothing.
+hidden_steps! = |temporary, binary| {
+	capture = Path.join(Env.cwd!()?, "examples/cartTrace/capture.sqlite")
+	validate! = |target, name, events, more| {
+		rows = events.map_with_index(|(what, id), at| "SELECT ${(at + 1).to_str()} AS seq, '${what}' AS name, ${id} AS id")
+		sql = "SELECT * FROM (${Str.join_with(rows, " UNION ALL ")}) ORDER BY seq"
+		binary.output!(["validate", Path.to_os_str(capture), OsStr.from_str("--target=${target}"), OsStr.from_str("--query=${sql}"), OsStr.from_str("--report-dir=${name}")].concat(more), temporary)
+	}
+	clean = [("send", "1"), ("deliver", "1")]
+	lossy = [("send", "1"), ("send", "1"), ("deliver", "1")]
+	twice = [("send", "1"), ("send", "1"), ("deliver", "1"), ("send", "1"), ("deliver", "1")]
+	full = "Refused({ at: 1, why: \"the link is full\" })"
+
+	needless = validate!("lossy-link", "hidden-clean", clean, [])?
+	require!("a run without a loss", needless, 0, ["capture: passed\n"], ["It needed no hidden step"])?
+	strict = validate!("link", "hidden-strict", lossy, [])?
+	require!("a loss that no target expects", strict, 1, [], ["capture: failed\n", full])?
+	explained = validate!("lossy-link", "hidden-lossy", lossy, [])?
+	require!("a loss that the target expects", explained, 0, ["capture: passed\n"], ["allowed only with 1 hidden step", "Without it: recording rejected: ${full}", "1 accepted only with hidden steps"])?
+	agent = validate!("lossy-link", "hidden-agent", lossy, ["--agent"])?
+	require!("an agent's report of the loss", agent, 0, [], ["verdict: passed (exit 0)", "allowed only with 1 hidden step"])?
+	wrong = validate!("lossy-link", "hidden-wrong", twice, [])?
+	require!("a second delivery beside a loss", wrong, 1, [], ["capture: failed\n", "a message is delivered once", "at: 4"])?
+	endless = validate!("endless-link", "hidden-endless", lossy, [])?
+	require!("hidden steps without end", endless, 1, [], ["capture: inconclusive\n  recording inconclusive: before event 0 of 3 events more than 10 hidden steps still lead to new states", "0 accepted, 0 rejected, 0 incomplete, 0 unreadable, 1 inconclusive"])?
+	again = binary.output!(["replay", "hidden-endless/recordings/0001-capture.recording", "--target=endless-link"], temporary)?
+	require!("the undecided recording, replayed", again, 1, [], ["endless-link: inconclusive\n"])?
+
+	# The same recording as a target's example.
+	decided = binary.output!(["--target=lossy-link", "check"], temporary)?
+	require!("the loss as an example", decided, 0, ["lossy-link: passed\n"], [])?
+	undecided = binary.output!(["--target=endless-link", "check"], temporary)?
+	require!("an example that a limit left undecided", undecided, 1, [], ["endless-link: inconclusive\n  example a lost message: recording inconclusive: "])?
+	suite = binary.output!(["suite", "--target=endless-link", "--db=hidden.sqlite"], temporary)?
+	require!("a suite with that example", suite, 1, [], ["[inconclusive] fuzz endless-link:"])?
 	Ok({})
 }
 
