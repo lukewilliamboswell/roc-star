@@ -187,18 +187,18 @@ They build `given` and `symbolic` once over the declared free variables.
 * `certify` defaults to `Auto`, and `check_necessity: Bool.True` checks whether
   `given` was actually needed.
 
-Here is the paired midpoint target from `examples/midpoint.roc`, using
+Here is the paired target of `examples/midpoint.roc`, using
 `Solve.prove_and_check_derived`:
 
 [source,roc]
 ----
-midpoint_pair = Solve.prove_and_check_derived({
+target = Solve.prove_and_check_derived({
     name: "midpoint",
     vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
-    given: |v| v.lo.lte(v.hi),
-    symbolic: |v| careful(v.lo, v.hi),
-    claim: |v, mid| Solve.all([v.lo.lte(mid), mid.lte(v.hi)]),
-    concrete: |v| careful(v.lo.value().to_u32_wrap(), v.hi.value().to_u32_wrap()).to_u64(),
+    given: |{ lo, hi }| lo.lte(hi),
+    symbolic: |v| middle(v.lo, v.hi),
+    claim: |{ lo, hi }, mid| Solve.all([lo.lte(mid), mid.lte(hi)]),
+    concrete: |v| middle(v.lo.value().to_u32_wrap(), v.hi.value().to_u32_wrap()).to_u64(),
 })
 ----
 
@@ -361,7 +361,9 @@ the claim once in a top-level constant and query it per input with `Solve.ask`:
   formula cleanly on every call; earlier `ask` calls never leak state into
   later ones.
 
-In `examples/slidingWindow.roc`, the base claim states the window invariant and
+The repository has a target that steers its inputs this way,
+`tests/solve/slidingWindow.roc`. Its base claim states the invariant of a
+sliding window of message numbers, and
 extra claim `0` forces the window across the 16-bit wire wrap. Raw fuzzer bytes
 propose counter values, and `Solve.ask` repairs them into valid wrapping states
 immediately.
@@ -388,7 +390,7 @@ Every `Solve.ask` call invokes the SAT solver, so solver-steered fuzz
 generators are much slower than hand-written constructive generators. On an
 Apple Silicon Mac:
 
-* `examples/slidingWindow.roc` (three counters plus one optional wrap claim)
+* The sliding window above (three counters plus one optional wrap claim)
   runs at roughly 200 inputs per second.
 * A larger full-link state with frames and acknowledgements ran at 15 to 23
   inputs per second via `Solve`, compared to around 138,000 inputs per second

@@ -1,6 +1,7 @@
-name: Fuzz examples
+name: Fuzz targets
 
-# Run each example target against the pinned compiler and retain failing
+# Run each example, and each property, model and solver target under tests/,
+# against the pinned compiler and retain failing
 # inputs for replay. The daily run starts with the last cached corpus.
 on:
   schedule:
@@ -22,7 +23,7 @@ concurrency:
 
 jobs:
   campaign:
-    name: Search the example targets
+    name: Search the targets
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -83,6 +84,8 @@ jobs:
         run: >-
           blueprint run test-targets -- --operation fuzz --max-total-time "$SECONDS_PER_TARGET"
           --campaign-dir "$CAMPAIGN" --path-prefix examples/
+          --path-prefix tests/targets/properties/ --path-prefix tests/targets/bench/
+          --path-prefix tests/model/ --path-prefix tests/solve/ --path-prefix tests/trace/
 
       - name: Save the evolving corpus
         if: always()
@@ -106,11 +109,11 @@ jobs:
           SECONDS_PER_TARGET: ${{ inputs.seconds || '8' }}
         run: |
           {
-            echo "## Example search"
+            echo "## Target search"
             echo
             echo "- \`roc version\`: \`$(roc version)\`"
             echo "- Source commit: \`$GITHUB_SHA\`"
-            echo "- Targets: every case under \`examples/\`, $SECONDS_PER_TARGET seconds each, on x64musl"
+            echo "- Targets: every case under \`examples/\`, \`tests/targets/properties/\`, \`tests/targets/bench/\`, \`tests/model/\`, \`tests/solve/\` and \`tests/trace/\`, $SECONDS_PER_TARGET seconds each, on x64musl"
             echo "- Corpus inputs after the run: $(find "$CAMPAIGN/corpus" -type f 2>/dev/null | wc -l)"
             echo "- Failing inputs kept: $(find "$CAMPAIGN/failures" -type f 2>/dev/null | wc -l)"
           } >> "$GITHUB_STEP_SUMMARY"

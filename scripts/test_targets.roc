@@ -63,7 +63,7 @@ main! = |raw_args| {
 	}
 	suite_root = Path.absolute!(cli_options.suite_root)?
 	inventory = load_inventory!(Path.join(suite_root, "tests/targets.json"))?
-	selected = select_targets(cli_options.selected, cli_options.path_prefix, inventory)?
+	selected = select_targets(cli_options.selected, cli_options.path_prefixes, inventory)?
 	notes = SkipNotes.load!(Path.join(suite_root, "tests/targets.json"))?
 	suites = TargetSuites.load!(Path.join(suite_root, "tests/targets.json"))?
 	outcomes = load_outcomes!(Path.join(suite_root, "tests/targets.json"), inventory, suites)?
@@ -76,19 +76,21 @@ main! = |raw_args| {
 				Err(NoValue) => selected.map(|item| rebase(item, Path.join(suite_root, Path.display(item.path))))
 			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
-			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefix == Err(NoValue) {
+			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
 				fixture_root = match cli_options.platform_url {
 					Ok(_) => work
 					Err(NoValue) => suite_root
 				}
-				fixture = Path.join(fixture_root, "tests/targets/fixtures/suiteVerification.roc")
-				findings_fixture = Path.join(fixture_root, "tests/targets/fixtures/findings")
-				if Path.is_file!(fixture)? {
-					suite_report_step!(settings.verbose, roc, fixture, findings_fixture, work)?
-				}
-				bench_fixture = Path.join(fixture_root, "examples/bench/escapeScan.roc")
-				if Path.is_file!(bench_fixture)? {
-					bench_no_arg_step!(settings.verbose, roc, bench_fixture, work)?
+				# These check the repository, whose files are at known places. An
+				# unpacked examples archive has its own layout, which may be an
+				# older one, and `release.json` at its root says that it is one.
+				if Path.is_file!(Path.join(suite_root, "release.json"))? {
+					Script.info!("SKIP", "Suite report and benchmark checks belong to the repository, not to an examples archive")?
+				} else {
+					fixture = repository_file!(fixture_root, "tests/targets/fixtures/suiteVerification.roc")?
+					_ = repository_file!(fixture_root, "tests/targets/fixtures/findings/main.roc")?
+					suite_report_step!(settings.verbose, roc, fixture, Path.join(fixture_root, "tests/targets/fixtures/findings"), work)?
+					bench_step!(settings.verbose, roc, repository_file!(fixture_root, "examples/dedupeContacts/main.roc")?, work)?
 				}
 			}
 			Ok({})
@@ -104,7 +106,7 @@ cli_parser = Cli.assert_valid(
 			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
-			path_prefix: Opt.maybe_str({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/." }),
+			path_prefixes: Opt.str_list({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/; repeat for several. A prefix that no target has is an error." }),
 			verbose: Opt.flag({ short: "v", long: "verbose", help: "Print commands and runner statistics." }),
 			campaign_dir: Opt.maybe({ short: "", long: "campaign-dir", help: "Keep each fuzz target's corpus in DIR/corpus/NAME and its failures in DIR/failures/NAME across runs, and fuzz every target before reporting the ones that failed.", type: "path", parser: CliValues.path }),
 		}.Cli,
@@ -212,20 +214,31 @@ load_inventory! = |path| {
 	Ok($cases)
 }
 
-select_targets = |requested, prefix, available| {
+select_targets = |requested, prefixes, available| {
 	for name in requested {
 		if !available.any(|item| item.name == name) {
 			return Err(UnknownTestTarget(name))
 		}
 	}
 	named = if (requested.is_empty()) available else available.keep_if(|item| requested.contains(item.name))
-	match prefix {
-		Ok(start) => {
-			under = named.keep_if(|item| Script.starts_with(Path.display(item.path), start))
-			if (under.is_empty()) Err(NoTargetsUnder(start)) else Ok(under)
-		}
-		Err(NoValue) => Ok(named)
+	if prefixes.is_empty() {
+		return Ok(named)
 	}
+	under = |item, start| Script.starts_with(Path.display(item.path), start)
+	# A prefix left behind by a move must not quietly select nothing.
+	for start in prefixes {
+		if !named.any(|item| under(item, start)) {
+			return Err(NoTargetsUnder(start))
+		}
+	}
+	Ok(named.keep_if(|item| prefixes.any(|start| under(item, start))))
+}
+
+## A file that a repository check reads. Skipping the check when the file has
+## moved would look like a pass.
+repository_file! = |root, name| {
+	path = Path.join(root, name)
+	if (Path.is_file!(path)?) Ok(path) else Err(RepositoryFixtureMissing(name))
 }
 
 ## Copy the suite and point every application in it at one platform bundle.
@@ -366,7 +379,9 @@ run_step! = |stage, settings, roc, item, work|
 suite_step! = |stage, roc, item, work, outcomes, members| {
 	selected_members : List((Str, I32))
 	selected_members = members
-	directory = Path.join(Path.join(work, "suite-selection"), stage_name(stage))
+	# Each case has its own directory: two suites may name a member alike.
+	# Keep the path short, since a suite on Windows fails when its paths are long.
+	directory = Path.join(Path.join(Path.join(work, "suites"), item.name), stage_name(stage))
 	Path.create_all!(directory)?
 	executable = Script.command(Path.to_os_str(executable_path(work, item)))
 	plain = Path.join(directory, "suite-plain")
@@ -422,11 +437,20 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 	}
 	if stage == Quality {
 		listed = executable.output!(["--list-targets"], directory)?
-		listed_properties = Str.split_on(Str.from_utf8_lossy(listed.stdout_bytes), "\n").keep_if(|line| !line.is_empty() and !line.contains("\t"))
+		listed_properties = Str.split_on(Str.from_utf8_lossy(listed.stdout_bytes), "\n").map(Script.trim).keep_if(|line| !line.is_empty() and !line.contains("\t"))
 		if listed.status != Exited(0) or listed_properties != selected_members.map(|member| member.0) {
 			return Err(StepFailed("suite inventory changed"))
 		}
-		for args in [["check"], ["--target=missing", "check"], ["--target=numbers", "--target=text", "check"]] {
+		# `check` needs no name when the suite has one property to choose from.
+		unnamed = executable.output!(["check"], directory)?
+		unnamed_code = match selected_members {
+			[only] => only.1
+			_ => 2
+		}
+		if unnamed.status != Exited(unnamed_code) {
+			return Err(StepFailed("check without a target chose the wrong properties\n${tail(unnamed)}"))
+		}
+		for args in [["--target=missing", "check"], ["--target=numbers", "--target=text", "check"]] {
 			rejected = executable.output!(args, directory)?
 			if rejected.status != Exited(2) {
 				return Err(StepFailed("invalid suite selection was accepted"))
@@ -506,11 +530,12 @@ suite_report_step! = |verbose, roc, fixture, findings_fixture, work| {
 	Script.pass!("Suite reporting passed against both fixture builds and the suite of findings.")
 }
 
-## Verify a standalone Bench target invoked with zero arguments exits 0 cleanly.
-bench_no_arg_step! = |verbose, roc, fixture, work| {
-	directory = Path.join(work, "bench-no-arg")
+## Verify that a standalone Bench target exits 0 without arguments, and that a
+## short sweep measures it. Shared runners are too noisy to judge its growth.
+bench_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "bench")
 	Path.create_all!(directory)?
-	binary = Path.join(directory, "escape-scan")
+	binary = Path.join(directory, "workload")
 	run_quiet!(verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
 	cleared = Script.sealed_command!(Path.to_os_str(binary), [])?
 	output = cleared.output!([], directory)?
@@ -518,7 +543,11 @@ bench_no_arg_step! = |verbose, roc, fixture, work| {
 	if output.status != Exited(0) or !stdout.contains("skipped") or !stdout.contains("bench") {
 		return Err(StepFailed("standalone bench target failed on no-arg invocation\n${tail(output)}"))
 	}
-	Ok({})
+	measured = cleared.output!(["bench", "--max-size=2000", "--time=0.2", "--min-time=0.1", "--cpu-time=0.2", "--fail-on=none"], directory)?
+	if measured.status != Exited(0) or !Str.from_utf8_lossy(measured.stdout_bytes).contains("max_growth") {
+		return Err(StepFailed("a short bench sweep failed\n${tail(measured)}"))
+	}
+	Script.pass!("A standalone workload ran without arguments and measured a short sweep.")
 }
 
 ## Verify --policy, ROC_STAR_POLICY, suite worker inheritance, raw passthrough, and invalid policy errors.
