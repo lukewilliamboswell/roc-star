@@ -91,7 +91,8 @@ main! = |raw_args| {
 			}
 			if cli_options.operation == Bench {
 				bench_seed_crash_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchSeedCrash.roc"), work)?
-				return bench_growth_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchGrowth.roc"), work)
+				bench_growth_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/benchGrowth.roc"), work)?
+				return profile_limits_step!(settings.verbose, roc, Path.join(suite_root, "tests/targets/fixtures/profileLimits.roc"), work)
 			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
 			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefixes.is_empty() {
@@ -115,6 +116,7 @@ main! = |raw_args| {
 					solve_verdicts_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/solveVerdicts.roc")?, work)?
 					bench_seed_crash_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchSeedCrash.roc")?, work)?
 					bench_growth_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/benchGrowth.roc")?, work)?
+					profile_limits_step!(settings.verbose, roc, repository_file!(fixture_root, "tests/targets/fixtures/profileLimits.roc")?, work)?
 				}
 			}
 			Ok({})
@@ -886,6 +888,40 @@ bench_seed_crash_step! = |verbose, roc, fixture, work| {
 
 ## A declared growth limit: linear code never fails its own, and quadratic code
 ## always does.
+profile_limits_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "profile-limits")
+	Path.create_all!(directory)?
+	binary = Path.join(directory, "limits")
+	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+	suite! = |name, message_limit, options, status, wanted| {
+		database = Path.join(directory, name)
+		args = ["suite", OsStr.from_str("--db=${Path.display(database)}")].concat(options)
+		output = Cmd.new(Path.to_os_str(binary)).env("ROC_STAR_SUITE_MESSAGE_LIMIT", message_limit).args(args).cwd(directory).run!().map_err(|err| CommandRunFailed(err))?
+		report = Script.command(Path.to_os_str(binary)).output!(["report", Path.to_os_str(database), "--format=json"], directory)?
+		text = Str.from_utf8_lossy(output.stdout_bytes.concat(output.stderr_bytes).concat(report.stdout_bytes))
+		missing = wanted.keep_if(|words| !text.contains(words))
+		if output.status == Exited(status) and missing.is_empty() {
+			Ok({})
+		} else {
+			Err(StepFailed("a suite did not say ${Str.inspect(missing)}\n${tail(output)}"))
+		}
+	}
+	whole = "67108864"
+	kept = "The times and counts there are complete."
+
+	# A profile that passes a limit is left out. The case keeps what was
+	# measured, and does not fail.
+	suite!("memory.sqlite", whole, ["--target=many stacks", "--memory-limit=64"], 0, ["[verified/caveat] bench_workload many stacks", "At size 64, the allocation profile is missing: roc-star's own recording of the stacks exceeded the memory limit", kept])?
+	suite!("message.sqlite", "1000000", ["--target=fewer stacks"], 0, ["[verified/caveat] bench_workload fewer stacks", "At size 4, the allocation profile is missing: roc-star's own recording of the stacks takes ", "which may hold 976.6 KiB", kept])?
+
+	# A profile's process holds every input, so no input is to blame.
+	suite!("profile.sqlite", whole, ["--only=profile", "--memory-limit=1"], 1, ["[inconclusive] profile inputs: Not profiled: the inputs and roc-star's recording of them together held more than the limit of 1 MiB (--memory-limit)"])?
+
+	# What cannot be made shorter says why it was not reported.
+	suite!("refused.sqlite", "0", ["--only=profile", "--memory-limit=1"], 2, ["Did not run to the end: the verdict message to the suite holds 1 bytes, over the limit of 0"])?
+	Script.pass!("A profile over a limit was left out, with its reason, and the measurements stayed.")
+}
+
 bench_growth_step! = |verbose, roc, fixture, work| {
 	directory = Path.join(work, "bench-growth")
 	Path.create_all!(directory)?
