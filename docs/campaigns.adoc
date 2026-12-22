@@ -36,7 +36,7 @@ The most useful campaign limits are:
 |`--timeout=N` |Treat one input that uses more than `N` seconds of processor time as a failure. |A few seconds for a normally fast target.
 |`--memory-limit=N` |Fail an input that holds more than this many MiB, and stop when the process does. |Set from the expected working set.
 |`--dictionary=FILE` |Add important byte tokens to mutations. |Useful for text or binary formats.
-|`--seed=N` |Select the engine's random seed. |Useful for repeating a campaign with the same runner build and configuration.
+|`--seed=N` |Select the engine's random seed. |Vary it to search differently. It does not make a campaign repeat exactly.
 |`--print-final-stats` |Print final execution and resource counters. |Useful in CI and smoke tests.
 |===
 
@@ -48,10 +48,10 @@ limits in property preconditions and return `Fuzz.reject`; see
 xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately].
 
 Do not confuse the campaign `--seed` with a saved *witness* (a single input
-file that reproduces a failure or reaches a goal). Different engine builds,
-coverage layouts, or configurations can produce different mutation sequences
-from the same `--seed`. Always reproduce a failure with its saved witness and
-`replay`, not with the campaign seed alone.
+file that reproduces a failure or reaches a goal). The same `--seed` can produce
+different mutation sequences, even with the same program and `--runs`. Always
+reproduce a failure with its saved witness and `replay`, not with the campaign
+seed.
 
 The captured `run.log` records libFuzzer's compact status lines:
 
