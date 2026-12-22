@@ -57,6 +57,9 @@ CREATE TABLE targets (
         CHECK (status IN ('pending', 'running', 'verified', 'passed_bounded', 'improved', 'inconclusive', 'finding', 'error')),
     trust_level TEXT CHECK (trust_level IN ('full', 'caveat', 'degraded')),
     summary_line TEXT,
+    -- One plain sentence saying what failed or why the target did not run.
+    -- NULL when nothing failed.
+    failure_reason TEXT,
     started_ms INTEGER,
     duration_ms INTEGER,
     config_json TEXT,
@@ -114,6 +117,9 @@ CREATE TABLE source_files (
     sha256 TEXT NOT NULL,
     mtime_mismatch INTEGER NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
+    -- Why this file cannot stand for the module's source. NULL when the file
+    -- matches the build.
+    mismatch_reason TEXT,
     UNIQUE (module, path, sha256)
 );
 
@@ -410,7 +416,14 @@ CREATE TABLE fuzz_findings (
     breadcrumbs_json TEXT,
     input_captured INTEGER NOT NULL DEFAULT 1,
     trace_complete INTEGER NOT NULL DEFAULT 1,
-    dropped_trace_events INTEGER NOT NULL DEFAULT 0
+    dropped_trace_events INTEGER NOT NULL DEFAULT 0,
+    -- What a failed crash contract wanted and what the app crashed with.
+    contract_expected TEXT,
+    contract_actual TEXT,
+    -- The declared budget a performance finding is over.
+    budget_metric TEXT,
+    budget_limit REAL,
+    budget_value REAL
 );
 
 CREATE TABLE fuzz_worst_frontier (
@@ -505,6 +518,9 @@ CREATE TABLE model_trace_steps (
     enabled_events_json TEXT NOT NULL,
     disabled_events_json TEXT NOT NULL,
     rules_triggered_json TEXT NOT NULL,
+    -- 'after' when the two event lists belong to state_after_json. NULL when
+    -- they belong to the state before the step or were not recorded.
+    enabled_state TEXT CHECK (enabled_state IS NULL OR enabled_state = 'after'),
     PRIMARY KEY (trace_id, step_idx)
 );
 
@@ -749,7 +765,7 @@ FROM trace;
 
 CREATE VIEW v_suite_overview AS
 SELECT t.target_id, t.seq_order, t.name, t.kind, t.module_hint, t.status, t.trust_level,
-       t.started_ms, t.duration_ms, t.summary_line
+       t.started_ms, t.duration_ms, t.summary_line, t.failure_reason
 FROM targets t
 ORDER BY t.seq_order;
 

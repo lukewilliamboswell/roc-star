@@ -86,7 +86,7 @@ pub const State = struct {
             .model_events => try insert(a, d, "model_events", "target_id", target, "event_name times_enabled times_taken times_disabled self_loops rules_violated_json rules_reached_json", parsed),
             .model_trace_steps => {
                 const trace = try self.traceId(d, get(parsed, "trace_id")) orelse return error.MissingTraceId;
-                try insert(a, d, "model_trace_steps", "target_id,trace_id", .{ target, trace }, "trace_purpose rule_name step_idx event_name state_before_json state_after_json diff_json enabled_events_json disabled_events_json rules_triggered_json", parsed);
+                try insert(a, d, "model_trace_steps", "target_id,trace_id", .{ target, trace }, "trace_purpose rule_name step_idx event_name state_before_json state_after_json diff_json enabled_events_json disabled_events_json rules_triggered_json enabled_state", parsed);
             },
             .model_abstract_edges => try insert(a, d, "model_abstract_edges", "target_id", target, "from_state_id from_label from_depth to_state_id to_label to_depth event_name transition_count is_init is_at_rest is_stranded_scc on_counterexample", parsed),
             .solve_start => {
