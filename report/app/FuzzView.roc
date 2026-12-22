@@ -114,6 +114,9 @@ FuzzView := [].{
 	advice : Decode.Slice -> Str
 	advice = |d| {
 		row = Decode.first(d, "target")
+		if Outcome.extent_of(d, row) == "ExamplesOnly" and Decode.text(row, "status") == "verified" {
+			return "Build with `--fuzz`, then run this target again, to try random inputs as well as the examples."
+		}
 		if Outcome.status_of(d, row) != "nothing_to_check" or !FuzzView.is_trace_target(d) {
 			return ""
 		}
