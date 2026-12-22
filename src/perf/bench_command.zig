@@ -4396,6 +4396,19 @@ pub fn overCeiling(g: stats.Growth, c: Ceiling) bool {
     return g.power_low > ceilingPower(c);
 }
 
+/// Whether growth `g` stays within ceiling `c` in every way the measurements
+/// allow. Growth that is neither this nor over is not judged: noisy sizes
+/// must not read as a kept limit.
+pub fn withinCeiling(g: stats.Growth, c: Ceiling) bool {
+    if (c.shape == .exponential) return true;
+    if (g.low == .irregular or g.high == .irregular or overCeiling(g, c)) return false;
+    if (classRank(g.high) <= shapeRank(c.shape) and c.shape != .power) return true;
+    return switch (g.high) {
+        .exponential, .exponential_or_worse => false,
+        else => g.power_high <= ceilingPower(c),
+    };
+}
+
 /// The named ceiling a growth comfortably meets, when it is tighter than
 /// the declared one: what `max_growth` could be tightened to.
 fn tighterCeiling(g: stats.Growth, c: Ceiling) ?Shape {
@@ -4434,9 +4447,14 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
             try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
             continue;
         };
-        w.ceiling.judged = true;
+        const over = overCeiling(g, c);
+        if (!over and !withinCeiling(g, c)) {
+            a.unjudged = try std.fmt.allocPrint(arena, "{s}, so the measured sizes do not settle it", .{try shapeWords(arena, g)});
+            try unjudged.print(arena, "{s}{s}: {s}", .{ if (unjudged.items.len == 0) "" else "; ", a.name, a.unjudged });
+            continue;
+        }
         a.judged = true;
-        if (overCeiling(g, c)) {
+        if (over) {
             a.over = true;
             if (!w.ceiling.over) {
                 w.ceiling.over = true;
@@ -4447,6 +4465,9 @@ fn judgeCeiling(arena: std.mem.Allocator, w: *Workload) !void {
             if (tighter == null or shapeRank(s) > shapeRank(tighter.?)) tighter = s;
         } else tighter = .exponential;
     }
+    // One axis over its limit settles the question. Keeping the limit takes
+    // every axis.
+    w.ceiling.judged = w.ceiling.over or (w.axes.items.len > 0 and unjudged.items.len == 0);
     // Growth within the declared ceiling is what the author expects: not a
     // finding of its own.
     if (w.ceiling.judged and !w.ceiling.over) for (w.ranked.items) |*f| {
@@ -4996,4 +5017,34 @@ test "formatAgent promotes failed cases, shows sentinel_drift across workloads, 
     const o: Options = .{};
     const json = try buildJson(arena, table, &workloads, &o, &.{});
     try std.testing.expect(std.mem.indexOf(u8, json, "\"sentinel_drift\":0.12") != null);
+}
+
+test "a growth limit is kept only when every plausible growth keeps it" {
+    const growth = struct {
+        fn of(low: stats.Class, high: stats.Class, power_low: f64, power_high: f64) stats.Growth {
+            return .{ .exponent = power_low, .r2 = 1, .points = 5, .fixed = 0, .scale = 1, .shape = low, .power = (power_low + power_high) / 2, .power_low = power_low, .power_high = power_high, .low = low, .high = high, .class = low, .max_size = 8000, .fixed_share = 0 };
+        }
+    }.of;
+    const Expected = enum { within, over, unsettled };
+    const n_log_n: Ceiling = .{ .shape = .n_log_n };
+    const linear: Ceiling = .{ .shape = .linear };
+    const power: Ceiling = .{ .shape = .power, .power = 1.5 };
+    for ([_]struct { stats.Growth, Ceiling, Expected }{
+        // A quadratic cost measured on a busy machine.
+        .{ growth(.n_log_n, .cubic, 1.1, 2.9), n_log_n, .unsettled },
+        .{ growth(.quadratic, .quadratic, 1.95, 2.05), n_log_n, .over },
+        .{ growth(.linear, .n_log_n, 0.98, 1.2), n_log_n, .within },
+        .{ growth(.linear, .linear, 0.98, 1.02), linear, .within },
+        .{ growth(.linear, .n_log_n, 0.98, 1.2), linear, .unsettled },
+        .{ growth(.linear, .n_log_n, 0.98, 1.04), linear, .within },
+        .{ growth(.linear, .linear, 0.98, 1.02), power, .within },
+        .{ growth(.linear, .quadratic, 1, 2), power, .unsettled },
+        .{ growth(.quadratic, .quadratic, 1.95, 2.05), power, .over },
+        .{ growth(.linear, .exponential, 1, 1.2), linear, .unsettled },
+        .{ growth(.cubic, .exponential, 3, 9), .{ .shape = .exponential }, .within },
+    }) |case| {
+        const g, const ceiling, const expected = case;
+        const actual: Expected = if (overCeiling(g, ceiling)) .over else if (withinCeiling(g, ceiling)) .within else .unsettled;
+        try std.testing.expectEqual(expected, actual);
+    }
 }
