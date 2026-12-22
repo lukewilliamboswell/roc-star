@@ -195,10 +195,10 @@ run_commands! = |work, commands| {
 		}
 		for shell in shells {
 			$count = $count + 1
-			place = Path.join(work, "commands/${$count.to_str()}")
-			empty = Path.join(place, "empty")
+			# Short, because Windows limits how long a path may be.
+			empty = Path.join(work, "run/${$count.to_str()}")
 			Path.create_all!(empty)?
-			file = Path.join(place, script.name)
+			file = Path.join(work, "run/${$count.to_str()}-${script.name}")
 			Path.write_utf8!(file, script.source)?
 			invocation = Script.command(OsStr.from_str(shell)).cmd(DashboardOffers.arguments(shell, Path.display(file)).map(OsStr.from_str)).cwd(empty).timeout(minutes(5))
 			wanted_exit = DashboardOffers.expected_exit(command)
