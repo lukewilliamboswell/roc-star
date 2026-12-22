@@ -14,6 +14,7 @@ test {
     _ = @import("perf/report.zig");
     _ = @import("perf/sampler.zig");
     _ = @import("perf/search.zig");
+    _ = @import("perf/source_files.zig");
     _ = @import("perf/suite_serve.zig");
     _ = @import("commands.zig");
     _ = @import("recorded_commands.zig");

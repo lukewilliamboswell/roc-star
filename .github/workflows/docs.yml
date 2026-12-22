@@ -33,6 +33,7 @@ jobs:
       - name: Install Nix and the verified blueprint binary
         uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc # 0.16.0
           install-nix: 'true'
           cache: 'true'
           cache-workload: dev

@@ -7,6 +7,7 @@ const native = @import("../native.zig");
 const capture = @import("capture.zig");
 const symbols = @import("symbols.zig");
 const origins = @import("origins.zig");
+const source_files = @import("source_files.zig");
 
 pub const schema = "roc-star-profile/0";
 
@@ -715,7 +716,14 @@ fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-pub const Source = struct { path: []const u8, text: []const u8 };
+pub const Source = struct {
+    path: []const u8,
+    text: []const u8,
+    /// Whether the build's checksum says that this is the text that was
+    /// compiled; false when the build only gives the file's path, and null when
+    /// it gives neither, as builds of an older compiler do.
+    verified: ?bool = null,
+};
 pub const SourceMap = std.StringArrayHashMapUnmanaged(Source);
 
 fn writeSourceMap(j: *std.json.Stringify, located: *const SourceMap) !void {
@@ -743,6 +751,31 @@ fn writeSourceMap(j: *std.json.Stringify, located: *const SourceMap) !void {
         try j.write(source.path);
     }
     try j.endObject();
+    try j.objectField("source_verified");
+    try j.beginObject();
+    for (located.keys(), located.values()) |module, source| if (source.verified) |verified| {
+        try j.objectField(module);
+        try j.write(verified);
+    };
+    try j.endObject();
+    var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+    defer arena.deinit();
+    if (unverifiedNote(arena.allocator(), located) catch null) |note| {
+        try j.objectField("source_unverified");
+        try j.write(note);
+    }
+}
+
+/// What a report says of sources found by their path alone; null when there
+/// are none.
+pub fn unverifiedNote(arena: std.mem.Allocator, located: *const SourceMap) !?[]const u8 {
+    var names: std.ArrayList(u8) = .empty;
+    for (located.keys(), located.values()) |module, source| if (source.verified == false) {
+        if (names.items.len > 0) try names.appendSlice(arena, ", ");
+        try names.appendSlice(arena, module);
+    };
+    if (names.items.len == 0) return null;
+    return try std.fmt.allocPrint(arena, "the version of these sources is not verified, because this build states no checksums: {s}", .{names.items});
 }
 
 /// How deep below each search root `<Module>.roc` is looked for, and how
@@ -823,26 +856,37 @@ test "the package cache is where this system's compiler keeps it" {
 pub const Evidence = struct {
     functions: []const symbols.Function = &.{},
     rows: []const symbols.LineRow = &.{},
+    files: []const source_files.File = &.{},
 
     pub fn of(symbolizer: ?*const symbols.Symbolizer) Evidence {
         const sym = symbolizer orelse return .{};
-        return .{ .functions = sym.declaredFunctions(), .rows = sym.lineRows() };
+        return .{ .functions = sym.declaredFunctions(), .rows = sym.lineRows(), .files = sym.sourceFiles() };
+    }
+
+    /// The module's file, when the build gives its path.
+    fn fileOf(evidence: Evidence, module: []const u8) ?source_files.File {
+        for (evidence.files) |f| if (f.hasPath() and std.mem.eql(u8, f.label, module)) return f;
+        return null;
     }
 };
 
 /// Find the source file of each module: `<Module>.roc` under the given
 /// directories, then the current directory, then the executable's
-/// directory, each searched `search_depth` levels down. Roc's debug info
-/// names a module but not its file (the compile directory is "."), so a
-/// module name can match several files: every multi-file example has a
+/// directory, each searched `search_depth` levels down. A build that gives the
+/// file's path or checksum says which it is (see `chooseByFile`). An older
+/// compiler names a module but not its file, so a module name can match several files: every multi-file example has a
 /// `main.roc`, and so does the platform. A file is used only when it declares
 /// the module's functions where the debug info has them (see `Fit.of`); the
 /// others are recorded in `mismatched`.
 pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, evidence: Evidence) !SourceMap {
     var wanted: std.StringArrayHashMapUnmanaged(std.ArrayList(Found)) = .empty;
+    // The names of the files to look for, each for one or more modules.
+    var named: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (modules) |m| {
         const e = try wanted.getOrPut(arena, m);
-        if (!e.found_existing) e.value_ptr.* = .empty;
+        if (e.found_existing) continue;
+        e.value_ptr.* = .empty;
+        try named.put(arena, if (evidence.fileOf(m)) |f| f.base else m, {});
     }
     var result: SourceMap = .empty;
     if (wanted.count() == 0) return result;
@@ -878,20 +922,39 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
                     continue;
                 }
                 if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".roc")) continue;
-                const list = wanted.getPtr(entry.name[0 .. entry.name.len - 4]) orelse continue;
-                try list.append(arena, .{ .path = try joinDisplay(arena, at.path, entry.name), .given = root_index < extra.len });
+                const name = entry.name[0 .. entry.name.len - 4];
+                if (!named.contains(name)) continue;
+                const found: Found = .{ .path = try joinDisplay(arena, at.path, entry.name), .real = try std.fs.path.join(arena, &.{ real, entry.name }), .given = root_index < extra.len };
+                for (wanted.keys(), wanted.values()) |module, *list| {
+                    if (std.mem.eql(u8, name, if (evidence.fileOf(module)) |f| f.base else module)) try list.append(arena, found);
+                }
             }
         }
     }
 
+    const folders = try rootFolders(arena, wanted.keys(), wanted.values(), evidence);
     const built = if (executable.len > 0) modified(executable) else 0;
     for (wanted.keys(), wanted.values()) |module, paths| {
         var candidates: std.ArrayList(Candidate) = .empty;
-        for (paths.items) |file| {
+        var files: std.ArrayList(Found) = .empty;
+        try files.appendSlice(arena, paths.items);
+        const relative = if (evidence.fileOf(module)) |f| f.path[0] != '<' else false;
+        if (relative) for (folders) |folder| {
+            // Also where the search does not look, as `../../platform` may be.
+            const real = try std.fs.path.resolve(arena, &.{ folder.real, evidence.fileOf(module).?.path });
+            for (files.items) |file| {
+                if (std.mem.eql(u8, file.real, real)) break;
+            } else try files.append(arena, .{ .path = real, .real = real, .given = folder.given });
+        };
+        for (files.items) |file| {
             const text = readSource(arena, file.path) orelse continue;
-            try candidates.append(arena, .{ .path = file.path, .text = text, .newer = built != 0 and modified(file.path) > built, .given = file.given });
+            const placed = if (evidence.fileOf(module)) |f| (if (relative and folders.len > 0) for (folders) |folder| {
+                if (std.mem.eql(u8, file.real, try std.fs.path.resolve(arena, &.{ folder.real, f.path }))) break true;
+            } else false else (if (f.onDisk()) |end| endsPath(file.real, end) else false)) else false;
+            try candidates.append(arena, .{ .path = file.path, .text = text, .placed = placed, .newer = built != 0 and modified(file.path) > built, .given = file.given });
         }
-        switch (try chooseSource(arena, module, candidates.items, evidence)) {
+        const choice = if (evidence.fileOf(module)) |file| try chooseByFile(arena, module, file, candidates.items, evidence) else try chooseSource(arena, module, candidates.items, evidence);
+        switch (choice) {
             .none => {},
             .found => |source| try result.put(arena, module, source),
             .refused => |r| {
@@ -903,11 +966,43 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
     return result;
 }
 
-const Found = struct { path: []const u8, given: bool };
+const Found = struct { path: []const u8, real: []const u8, given: bool };
+const Folder = struct { real: []const u8, given: bool };
+
+/// The folders that may be the root file's: the build gives most files by
+/// their path from it. They are those that hold the most of these files, since
+/// a `main.roc` alone is in many folders.
+fn rootFolders(arena: std.mem.Allocator, modules: []const []const u8, found: []const std.ArrayList(Found), evidence: Evidence) ![]const Folder {
+    var folders: std.StringArrayHashMapUnmanaged(bool) = .empty;
+    for (modules, found) |module, files| {
+        const path = (evidence.fileOf(module) orelse continue).path;
+        if (path[0] == '<' or std.mem.startsWith(u8, path, "../")) continue;
+        for (files.items) |file| if (endsPath(file.real, path) and file.real.len > path.len) {
+            const e = try folders.getOrPut(arena, file.real[0 .. file.real.len - path.len - 1]);
+            e.value_ptr.* = file.given or (e.found_existing and e.value_ptr.*);
+        };
+    }
+    var best: std.ArrayList(Folder) = .empty;
+    var most: usize = 0;
+    for (folders.keys(), folders.values()) |real, given| {
+        var held: usize = 0;
+        for (evidence.files) |file| if (file.hasPath() and file.path[0] != '<') {
+            const path = try std.fs.path.resolve(arena, &.{ real, file.path });
+            if (std.Io.Dir.cwd().statFile(io(), path, .{})) |_| held += 1 else |_| {}
+        };
+        if (held < most) continue;
+        if (held > most) best.clearRetainingCapacity();
+        most = held;
+        try best.append(arena, .{ .real = real, .given = given });
+    }
+    return best.items;
+}
 
 const Candidate = struct {
     path: []const u8,
     text: []const u8,
+    /// Whether the file is where the build says that the module's is.
+    placed: bool = false,
     /// Written after the executable was.
     newer: bool = false,
     /// Under a directory given with --source-dir. This settles which of
@@ -1015,6 +1110,31 @@ fn sameWhereCompiled(arena: std.mem.Allocator, a: []const u8, b: []const u8, com
     return true;
 }
 
+fn endsPath(path: []const u8, end: []const u8) bool {
+    if (path.len < end.len) return false;
+    for (path[path.len - end.len ..], end) |a, b| if (a != b and !(a == '\\' and b == '/')) return false;
+    return path.len == end.len or path[path.len - end.len - 1] == '/' or path[path.len - end.len - 1] == '\\';
+}
+
+/// The source of a module whose file the build describes. With a checksum it
+/// is the file that has it, and no other. Without one it is a file at the
+/// path the build gives which also declares what the build has; that does not
+/// show whether it is the version that was compiled. Where the build does not say
+/// where the file is, only a checksum finds it.
+fn chooseByFile(arena: std.mem.Allocator, module: []const u8, file: source_files.File, candidates: []const Candidate, evidence: Evidence) !Choice {
+    var at_path: std.ArrayList(Candidate) = .empty;
+    for (candidates) |c| if (c.placed) try at_path.append(arena, c);
+    if (file.md5) |md5| {
+        for ([_][]const Candidate{ at_path.items, candidates }) |list| for (list) |c| {
+            if (std.mem.eql(u8, &source_files.digestOf(c.text), &md5)) return .{ .found = .{ .path = c.path, .text = c.text, .verified = true } };
+        };
+    }
+    const choice = try chooseSource(arena, module, at_path.items, evidence);
+    if (choice != .found) return choice;
+    if (file.md5 != null) return .{ .refused = .{ .path = choice.found.path, .changed = true, .reason = "This file is not the version that was built: its checksum differs. Rebuild and record again to see the lines that ran." } };
+    return .{ .found = .{ .path = choice.found.path, .text = choice.found.text, .verified = false } };
+}
+
 fn chooseSource(arena: std.mem.Allocator, module: []const u8, candidates: []const Candidate, evidence: Evidence) !Choice {
     if (candidates.len == 0) return .none;
     const compiled: Compiled = try .of(arena, module, evidence);
@@ -1105,6 +1225,79 @@ test "a file is a module's source only when it declares what the build has" {
     const nameless: Evidence = .{ .rows = &.{.{ .pc = 1, .module = "main", .line = 3 }} };
     try std.testing.expect((try chooseSource(arena, "main", &.{app}, nameless)) == .refused);
     try std.testing.expect((try chooseSource(arena, "main", &.{}, nameless)) == .none);
+}
+
+test "a checksum or a path says which file is the source" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "Term := [].{\n  mix = |q| q\n}\n";
+    const evidence: Evidence = .{
+        .functions = &.{testFunction("Term.mix", "platform Term", 2, .platform)},
+        .rows = &.{.{ .pc = 1, .module = "platform Term", .line = 2, .kind = .platform }},
+    };
+    // The application's file fits the build as well as the platform's does.
+    const app: Candidate = .{ .path = "Term.roc", .text = text };
+    const own: Candidate = .{ .path = "../platform/Term.roc", .placed = true, .text = text ++ "# the platform's\n" };
+    var file: source_files.File = .init("../platform/Term.roc", source_files.digestOf(own.text));
+    for ([_][]const Candidate{ &.{ app, own }, &.{ own, app } }) |candidates| {
+        const found = (try chooseByFile(arena, "platform Term", file, candidates, evidence)).found;
+        try std.testing.expectEqualStrings(own.path, found.path);
+        try std.testing.expectEqual(true, found.verified);
+    }
+    // The compiled text is enough, wherever it is now.
+    try std.testing.expectEqual(true, (try chooseByFile(arena, "platform Term", file, &.{.{ .path = "old/Term.roc", .text = own.text }}, evidence)).found.verified);
+    // Another version of it, although it declares all that the build has.
+    var edited = own;
+    edited.text = text ++ "# edited\n";
+    const refused = (try chooseByFile(arena, "platform Term", file, &.{ app, edited }, evidence)).refused;
+    try std.testing.expectEqualStrings(own.path, refused.path);
+    try std.testing.expect(refused.changed and std.mem.indexOf(u8, refused.reason, "checksum") != null);
+    // Another file of the name says nothing about this one.
+    try std.testing.expect((try chooseByFile(arena, "platform Term", file, &.{app}, evidence)) == .none);
+    // By the path alone, and only while the file fits.
+    file.md5 = null;
+    const by_path = (try chooseByFile(arena, "platform Term", file, &.{ app, edited }, evidence)).found;
+    try std.testing.expectEqualStrings(own.path, by_path.path);
+    try std.testing.expectEqual(false, by_path.verified);
+    edited.text = "Term := [].{\n  other = |q| q\n}\n";
+    try std.testing.expect((try chooseByFile(arena, "platform Term", file, &.{edited}, evidence)) == .refused);
+    try std.testing.expect(!endsPath("/work/xplatform/Term.roc", "platform/Term.roc"));
+    try std.testing.expect(endsPath("C:\\work\\platform\\Term.roc", "platform/Term.roc"));
+
+    var located: SourceMap = .empty;
+    try std.testing.expectEqual(null, try unverifiedNote(arena, &located));
+    try located.put(arena, "main", .{ .path = "main.roc", .text = "", .verified = true });
+    try located.put(arena, "Term", by_path);
+    try std.testing.expect(std.mem.endsWith(u8, (try unverifiedNote(arena, &located)).?, "states no checksums: Term"));
+}
+
+test "an executable's own sources are found, and an edited one is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = symbols.TwoSides.folder;
+    const modules = [_][]const u8{ "main", "Text", "platform main", "platform Text" };
+    const paths = [_][]const u8{ "main.roc", "Text.roc", "platform/main.roc", "platform/Text.roc" };
+    for ([_]struct { []const u8, bool }{ .{ "paths-checksums.elf", true }, .{ "paths-checksums.exe", true }, .{ "paths.macho", false }, .{ "paths-dev.elf", false } }) |program_of| {
+        errdefer std.debug.print("in {s}\n", .{program_of[0]});
+        var program = try symbols.TwoSides.open(arena, program_of[0]);
+        defer program.symbolizer.deinit();
+        const evidence: Evidence = .of(&program.symbolizer);
+        const located = try locateSources(arena, &.{folder}, "", &modules, evidence);
+        for (modules, paths) |module, path| {
+            const source = located.get(module) orelse return error.SourceNotFound;
+            try std.testing.expect(endsPath(source.path, path));
+            try std.testing.expectEqualStrings(try std.Io.Dir.cwd().readFileAlloc(io(), try std.fs.path.join(arena, &.{ folder, path }), arena, .limited(1 << 16)), source.text);
+            try std.testing.expectEqual(program_of[1], source.verified);
+        }
+        // An edit that keeps every function on its line shows only in the
+        // checksum.
+        const text = located.get("platform Text").?.text;
+        const edited: Candidate = .{ .path = "Text.roc", .placed = true, .text = try std.mem.replaceOwned(u8, arena, text, "13", "14") };
+        const choice = try chooseByFile(arena, "platform Text", evidence.fileOf("platform Text").?, &.{edited}, evidence);
+        try std.testing.expect(if (program_of[1]) choice == .refused and choice.refused.changed else choice.found.verified == false);
+    }
 }
 
 test "copies of a source are told apart, or refused" {
