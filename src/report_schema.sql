@@ -519,7 +519,8 @@ CREATE TABLE model_trace_steps (
     disabled_events_json TEXT NOT NULL,
     rules_triggered_json TEXT NOT NULL,
     -- 'after' when the two event lists belong to state_after_json. NULL when
-    -- they belong to the state before the step or were not recorded.
+    -- they belong to state_before_json. Both lists are empty when the run did
+    -- not record them.
     enabled_state TEXT CHECK (enabled_state IS NULL OR enabled_state = 'after'),
     PRIMARY KEY (trace_id, step_idx)
 );

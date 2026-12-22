@@ -965,7 +965,7 @@ const MutantCapture = struct {
                 const name = jsonStr(parsed, "name") orelse return;
                 const blamed = (jsonInt(parsed, "blamed") orelse 0) != 0;
                 const verdict = jsonStr(parsed, "verdict") orelse "";
-                if (blamed or std.mem.eql(u8, verdict, "violated") or std.mem.eql(u8, verdict, "unfulfilled") or std.mem.eql(u8, verdict, "unreached") or std.mem.eql(u8, verdict, "failed")) {
+                if (blamed or std.mem.eql(u8, verdict, "violated") or std.mem.eql(u8, verdict, "unfulfilled") or std.mem.eql(u8, verdict, "unreached") or (std.mem.eql(u8, verdict, "unreached_bounded") and std.mem.eql(u8, self.model_verdict orelse "", "Unreached")) or std.mem.eql(u8, verdict, "failed")) {
                     try self.blamed_rules.append(self.a, name);
                     if (self.blamed_trace_id == null) self.blamed_trace_id = jsonInt(parsed, "shortest_trace_id");
                 }
