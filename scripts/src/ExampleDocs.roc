@@ -8,8 +8,9 @@ import Script
 ExampleDocs := [].{
 
 	## `stdout` is compared exactly. `prints` lists text that must appear on
-	## either stream, for a command whose output varies.
-	Command : { run : Str, stdout : Try(Str, [Missing]), prints : Try(List(Str), [Missing]), attempts : Try(U64, [Missing]) }
+	## either stream, for a command whose output varies. `nested` is how many
+	## round brackets must stand inside each other on standard output.
+	Command : { run : Str, stdout : Try(Str, [Missing]), prints : Try(List(Str), [Missing]), nested : Try(U64, [Missing]), attempts : Try(U64, [Missing]) }
 
 	## `find` occurs once in `file`, beside the example. The comment contains
 	## every part in `named`, and every text in `prints`.
@@ -63,10 +64,13 @@ ExampleDocs := [].{
 			$found = $found.append("the comment runs ${Str.inspect(written)}, and tests/examples.json has ${Str.inspect(recorded)}")
 		}
 		for command in example.commands {
-			unstated = !stated(command.stdout) and !stated(command.prints)
+			unstated = !stated(command.stdout) and !stated(command.prints) and command.nested == Err(Missing)
 			if unstated and !Script.starts_with(command.run, "roc ") and !ExampleDocs.serves(command.run) {
 				$found = $found.append("nothing says what `${command.run}` prints")
 			}
+		}
+		for line in ExampleDocs.without_source(recorded.concat(example.bug.still_passes).append(example.bug.caught_by)) {
+			$found = $found.append("`${line}` shows no source, because the build before it has no `--debug`")
 		}
 		for part in example.bug.named {
 			if !text.contains(part) or !example.bug.replace.contains(part) {
@@ -82,6 +86,39 @@ ExampleDocs := [].{
 			$found = $found.append("nothing says what the bug prints")
 		}
 		$found
+	}
+
+	## The commands that profile a program whose last build has no `--debug`: the
+	## report then has neither the names nor the source of Roc functions.
+	without_source : List(Str) -> List(Str)
+	without_source = |lines| {
+		var $built = "--debug"
+		var $found = []
+		for line in lines {
+			words = Str.split_on(line, " ")
+			if Script.starts_with(line, "roc build ") {
+				$built = line
+			} else if Script.starts_with(line, "./") and ["suite", "profile", "bench"].contains(words.get(1) ?? "") and !$built.contains("--debug") {
+				$found = $found.append(line)
+			}
+		}
+		$found
+	}
+
+	## The most round brackets that are open at once.
+	nesting : Str -> U64
+	nesting = |text| {
+		var $open = 0
+		var $most = 0
+		for byte in text.to_utf8() {
+			if byte == '(' {
+				$open = $open + 1
+				$most = if ($open > $most) $open else $most
+			} else if byte == ')' and $open > 0 {
+				$open = $open - 1
+			}
+		}
+		$most
 	}
 
 	## A command that keeps serving a report until it is stopped.
@@ -151,14 +188,16 @@ fixture_example : ExampleDocs.Example
 fixture_example = {
 	path: "examples/x/main.roc",
 	commands: [
-		{ run: "roc build --fuzz main.roc", stdout: Err(Missing), prints: Err(Missing), attempts: Err(Missing) },
-		{ run: "./main check", stdout: Ok("x: passed\n"), prints: Err(Missing), attempts: Err(Missing) },
+		{ run: "roc build --fuzz main.roc", stdout: Err(Missing), prints: Err(Missing), nested: Err(Missing), attempts: Err(Missing) },
+		{ run: "./main check", stdout: Ok("x: passed\n"), prints: Err(Missing), nested: Err(Missing), attempts: Err(Missing) },
 	],
 	bug: { file: "X.roc", find: "x = 1", replace: "x = 2", named: ["x = 2"], still_passes: [], caught_by: "./main check", exit_code: 1, prints: ["a finding of two"], attempts: Err(Missing) },
 }
 
 ## The commands stop at the remark beside them, and at the first import.
 expect ExampleDocs.commands(ExampleDocs.opening_comment(fixture_source)) == ["roc build --fuzz main.roc", "./main check"]
+
+expect ["", "()()()", "a and (b or ( (c", ")((x)"].map(ExampleDocs.nesting) == [0, 1, 3, 2]
 
 ## A record that says what the comment says has no problems.
 expect ExampleDocs.problems(fixture_example, fixture_source) == []
@@ -171,6 +210,10 @@ expect ExampleDocs.problems(fixture_example, Str.replace_each(fixture_source, "a
 
 ## A bug that the comment no longer names is reported.
 expect ExampleDocs.problems(fixture_example, Str.replace_each(fixture_source, "x = 2", "x = 3")).len() == 1
+
+## What is profiled is built with `--debug`.
+expect ExampleDocs.without_source(["roc build --fuzz main.roc", "./main check", "./main suite --time=5", "roc build --fuzz --debug main.roc", "./main suite", "./main profile x"]) == ["./main suite --time=5"]
+expect ExampleDocs.without_source(["./main suite"]) == []
 
 ## Only a command of the built program with exact output is archived.
 expect fixture_example.commands.keep_oks(ExampleDocs.archived_args) == [["check"]]
