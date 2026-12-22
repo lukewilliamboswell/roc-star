@@ -535,7 +535,7 @@ jobs:
       - name: Look for what users rely on and no behaviour test names
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: zig run src/promises.zig -lc
+        run: roc scripts/check_promises.roc
 
       - name: Check what each command promises, on programs with a known answer
         if: ${{ !cancelled() }}

@@ -1,6 +1,5 @@
 // Keep the test root in src so the report server can import the shared host and database modules.
 test {
-    _ = @import("promises.zig");
     _ = @import("perf/bench_cases.zig");
     _ = @import("perf/bench_command.zig");
     _ = @import("perf/bench_serve.zig");
