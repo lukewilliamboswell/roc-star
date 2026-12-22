@@ -212,6 +212,17 @@ const runs = [_]Query{
         \\ WHERE EXISTS (SELECT 1 FROM bench_cases c WHERE c.case_id=?2 AND c.target_id=?1) ORDER BY r.run_idx
         ,
     },
+    // The step above can pass over the runs that matter most.
+    .{
+        .key = "slowest",
+        .statement =
+        \\SELECT r.run_idx,r.ns,r.instructions,r.cycles,1.0*r.instructions/nullif(r.cycles,0) AS ipc,
+        \\ 1.0*r.cycles/nullif(r.ns,0) AS effective_ghz
+        \\FROM bench_run_samples r JOIN bench_cases c USING(case_id)
+        \\ WHERE c.target_id=?1 AND r.case_id=?2 AND (SELECT count(*) FROM bench_run_samples n WHERE n.case_id=?2)>2000
+        \\ ORDER BY r.ns DESC,r.run_idx LIMIT 10
+        ,
+    },
     .{
         .key = "histogram",
         .statement =
@@ -925,6 +936,12 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     const display = run_read.value.object.get("runs").?.array.items;
     try std.testing.expect(display.len <= 2000);
     try std.testing.expectEqual(@as(i64, 3999), display[display.len - 1].object.get("run_idx").?.integer);
+    try std.testing.expectEqual(@as(usize, 10), run_read.value.object.get("slowest").?.array.items.len);
+    // A slow run that the display path does not sample is still sent.
+    try writer.exec("UPDATE bench_run_samples SET ns=20000 WHERE case_id=1 AND run_idx=2002");
+    const outlier = try std.json.parseFromSlice(std.json.Value, reply, State.handle(&state, reply, "bench/4/runs", runs_req).body, .{});
+    try std.testing.expectEqual(@as(i64, 2002), outlier.value.object.get("slowest").?.array.items[0].object.get("run_idx").?.integer);
+    try writer.exec("UPDATE bench_run_samples SET ns=20 WHERE case_id=1 AND run_idx=2002");
     var count: i64 = 0;
     for (run_read.value.object.get("histogram").?.array.items) |bin| count += bin.object.get("count").?.integer;
     try std.testing.expectEqual(@as(i64, 4000), count);
