@@ -565,15 +565,14 @@ SourcePane := [].{
 				shown = { place: place.signal(), focus, costs, count }.Engine.Signal.map(|s| SourcePane.window(s.place, s.focus, s.costs.open_at, s.count))
 				rows = text.map2(shown, |lines, w| lines.sublist({ start: w.first, len: SourcePane.page }).map_with_index(|code, i| { line: w.first + i + 1, code, anchor: w.first + i + 1 == w.anchor }))
 				wrong = file.lift().map(SourcePane.mismatch)
-				jumps = costs.map2(
-					focus,
-					|g, line| (
+				jumps = { costs, focus, count }.Engine.Signal.map(
+					|{ costs: g, focus: line, count: lines }| (
 						if line > 0 {
 							[{ label: "Function", line }]
 						} else {
 							[]
 						}
-					).concat(g.jumps),
+					).concat(g.jumps).keep_if(|j| j.line <= lines),
 				)
 				later = shown.map2(count, |w, n| w.first + SourcePane.page < n)
 				line_ref = |line| "${uid}-line-${line.to_str()}"

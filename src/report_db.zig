@@ -97,6 +97,25 @@ pub const Database = struct {
         return db;
     }
 
+    /// Whether a new measurement can be written here. A recording of an older
+    /// version lacks columns that this version fills.
+    pub fn takesMeasurements(db: Database) Error!bool {
+        const fresh = try open(":memory:", sqlite.open_readwrite | sqlite.open_create);
+        defer fresh.close();
+        try fresh.exec(@embedFile("report_schema.sql"));
+        const wanted = try fresh.prepare("SELECT t.name,c.name FROM sqlite_schema t JOIN pragma_table_info(t.name) c WHERE t.type='table'");
+        defer wanted.finalize();
+        const held = try db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2");
+        defer held.finalize();
+        while (try wanted.step() == .row) {
+            try held.bindText(1, wanted.column(0).text);
+            try held.bindText(2, wanted.column(1).text);
+            if (try held.step() != .row) return false;
+            try held.reset();
+        }
+        return true;
+    }
+
     /// Append probes to a suite whose original writer has finished.
     pub fn openProbeWriter(path: [:0]const u8) Error!Database {
         const db = try open(path, sqlite.open_readwrite);

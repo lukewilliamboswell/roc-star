@@ -224,6 +224,8 @@ FuzzView := [].{
 		match Decode.text(f, "finding_kind") {
 			"roc_crash" => FuzzView.on_crash(at)
 			"assertion" => "Decide which one is wrong for ${at}: the expectation or the code."
+			# A recording before 0.12.0 does not say which budget it was.
+			"performance_budget" => "Run ${at} again to see which budget it is over. Look at that cost before you raise the budget."
 			"leak" => "Look for memory that is still held after ${at} has run."
 			"timeout" => "Look for work that does not end for ${at}, before you raise the time limit."
 			"oom" => "Look for memory that grows without a bound for ${at}, before you raise the memory limit."
@@ -237,7 +239,8 @@ FuzzView := [].{
 	expect {
 		let_ = [("byte_len", "3"), ("hex_preview", "4c4554"), ("shown_text", "LET")]
 		crash_ = [("finding_kind", "roc_crash")]
-		FuzzView.decide(crash_, let_).contains("must do with `LET` instead") and FuzzView.decide(crash_, []).contains("with this input instead")
+		FuzzView.decide([("finding_kind", "performance_budget")], let_).starts_with("Run `LET` again")
+			and FuzzView.decide(crash_, let_).contains("must do with `LET` instead") and FuzzView.decide(crash_, []).contains("with this input instead")
 			and FuzzView.decide(crash_.concat([("contract_expected", "a"), ("contract_actual", "b")]), let_).starts_with("Compare the two messages.")
 			and FuzzView.decide([("finding_kind", "performance_budget"), ("budget_metric", "allocs"), ("budget_value", "15"), ("budget_limit", "1")], let_).starts_with("Decide whether `LET` needs 15 allocation calls.")
 	}

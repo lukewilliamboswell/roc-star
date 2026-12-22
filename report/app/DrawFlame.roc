@@ -638,9 +638,10 @@ DrawFlame := [].{
 	}
 
 	## Boxes are tints of the panel, so one ink reads on all of them in both
-	## themes. At most half colour keeps the text at 4.5:1 or better.
+	## themes. At most two fifths of colour keep the text at 4.5:1 or better
+	## on both surfaces.
 	tint : Str, F64 -> Str
-	tint = |color, percent| "color-mix(in srgb, ${color} ${Fmt.fixed(percent.min(50), 0)}%, var(--surface, var(--panel)))"
+	tint = |color, percent| "color-mix(in srgb, ${color} ${Fmt.fixed(percent.min(40), 0)}%, var(--surface, var(--panel)))"
 
 	## The narrowest box that is drawn, as a part of the width. It is 4 pixels
 	## in the usual column. A narrower one cannot be read or hit, and turned
@@ -831,6 +832,8 @@ matches = |f, query| {
 
 node_key : U64, Flame.Fn -> Str
 node_key = |id, f| "${id.to_str()}@${Flame.fn_key(f)}"
+
+expect DrawFlame.tint("red", 90).contains("red 40%,") and DrawFlame.tint("red", 18).contains("red 18%,")
 
 expect {
 	fixture = [
