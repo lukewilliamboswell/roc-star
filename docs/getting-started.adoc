@@ -326,7 +326,7 @@ push_pop_target = Fuzz.target_with!({
 
 drain_workload = Bench.workload({
     name: "stack-drain",
-    cases: [250, 500, 1000, 2000],
+    cases: [250, 500, 1000, 2000, 4000],
     setup: |n| List.repeat(1, n),
     run: |items| drain(items),
     max_growth: Linear,
