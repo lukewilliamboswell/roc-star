@@ -169,9 +169,9 @@ DrawStateGraph := [].{
 
 	style : DrawStateGraph.Kind -> { label : Str, fill : Str, line : Str, width : F64, dash : Str }
 	style = |kind| match kind {
-		Start => { label: "Start state", fill: "var(--info-bg)", line: "var(--c0)", width: 3, dash: "" }
-		AtRest => { label: "State at rest", fill: "var(--ok-bg)", line: "var(--ok)", width: 2, dash: "7 3" }
-		Stranded => { label: "State that cannot get out", fill: "var(--warn-bg)", line: "var(--warnc)", width: 2, dash: "2 3" }
+		Start => { label: "Start", fill: "var(--info-bg)", line: "var(--c0)", width: 3, dash: "" }
+		AtRest => { label: "No further events", fill: "var(--ok-bg)", line: "var(--ok)", width: 2, dash: "7 3" }
+		Stranded => { label: "Cannot get out", fill: "var(--warn-bg)", line: "var(--warnc)", width: 2, dash: "2 3" }
 		Other => { label: "State", fill: "var(--panel)", line: "var(--muted)", width: 1.2, dash: "" }
 	}
 
@@ -258,7 +258,7 @@ DrawStateGraph := [].{
 						id: event,
 						label: "${event}: ${Decode.text(e, "from_label")} → ${Decode.text(e, "to_label")}, ${Fmt.plural(Decode.uint(e, "transition_count"), "time", "times")}${
 							if failing {
-								", on the counterexample"
+								", on the failing path"
 							} else {
 								""
 							}
@@ -285,7 +285,7 @@ DrawStateGraph := [].{
 			hits: boxes.map(|b| b.hit).concat(joins.map(|j| j.hit)),
 			keys: kinds.concat(
 				if joins.any(|j| j.failing) {
-					[{ label: "On the counterexample", symbol: Line, color: "var(--bad)" }]
+					[{ label: "On the failing path", symbol: Line, color: "var(--bad)" }]
 				} else {
 					[]
 				},
