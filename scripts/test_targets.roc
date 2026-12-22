@@ -378,7 +378,8 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 	selected_members : List((Str, I32))
 	selected_members = members
 	# Each case has its own directory: two suites may name a member alike.
-	directory = Path.join(Path.join(Path.join(work, "suite-selection"), item.name), stage_name(stage))
+	# Keep the path short, since a suite on Windows fails when its paths are long.
+	directory = Path.join(Path.join(Path.join(work, "suites"), item.name), stage_name(stage))
 	Path.create_all!(directory)?
 	executable = Script.command(Path.to_os_str(executable_path(work, item)))
 	plain = Path.join(directory, "suite-plain")
@@ -438,7 +439,16 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 		if listed.status != Exited(0) or listed_properties != selected_members.map(|member| member.0) {
 			return Err(StepFailed("suite inventory changed"))
 		}
-		for args in [["check"], ["--target=missing", "check"], ["--target=numbers", "--target=text", "check"]] {
+		# `check` needs no name when the suite has one property to choose from.
+		unnamed = executable.output!(["check"], directory)?
+		unnamed_code = match selected_members {
+			[only] => only.1
+			_ => 2
+		}
+		if unnamed.status != Exited(unnamed_code) {
+			return Err(StepFailed("check without a target chose the wrong properties\n${tail(unnamed)}"))
+		}
+		for args in [["--target=missing", "check"], ["--target=numbers", "--target=text", "check"]] {
 			rejected = executable.output!(args, directory)?
 			if rejected.status != Exited(2) {
 				return Err(StepFailed("invalid suite selection was accepted"))
