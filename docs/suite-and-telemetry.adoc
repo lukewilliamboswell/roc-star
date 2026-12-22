@@ -303,8 +303,9 @@ Open the browser report with `TARGET serve results.sqlite`:
 * Use *Query with SQL* to inspect the saved rows. Select *Checks needing
   attention* or *Goals not reached* to run a preset immediately. To run an edited `SELECT`,
   choose *Run query*, press Command+Enter on macOS, or press Ctrl+Enter on
-  Linux or Windows. *Restore last query* recovers the SQL that produced the
-  current table.
+  Linux or Windows. *Revert to displayed query* recovers the SQL that produced
+  the current table. A query that you wrote is kept when a preset replaces it:
+  *Restore saved draft* brings it back.
 
 The words describe how much was shown:
 
