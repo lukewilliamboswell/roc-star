@@ -697,7 +697,7 @@ Validate := [].{
 		[Clz, Ctz, Popcount].all(|op| agrees(pair, Compare(Eq, BitCount(op, x), z), Thorough))
 	}
 
-	## Verify `Engine.check_certified` produces valid DRUP proofs on UNSAT queries
+	## Verify `Engine.check_certified` produces valid LRAT proofs on UNSAT queries
 	## (both proved theorems via `Failing` and unsatisfiable claims via `Holding`).
 	certified_unsat_ok : List(Engine.Decl), Term, [Holding, Failing] -> Bool
 	certified_unsat_ok = |decls, raw, wanted| match Engine.compile(decls, raw) {
@@ -1790,7 +1790,7 @@ expect Validate.bit_count_agrees(1)
 	and Validate.bit_count_agrees(3)
 	and Validate.bit_count_agrees(4)
 
-## `Engine.check_certified` produces verified DRUP proofs on UNSAT queries across operators.
+## `Engine.check_certified` produces verified LRAT proofs on UNSAT queries across operators.
 expect {
 	d4_2 = List.repeat({ sort: Number(4), lo: 0, hi: 15 }, 2)
 	d5_2 = List.repeat({ sort: Number(5), lo: 0, hi: 31 }, 2)

@@ -227,7 +227,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\Run targets in series and save evidence to a new SQLite database.
             \\--time sets the fuzz campaign duration (default 60 seconds).
             \\--timeout sets the total deadline per target.
-            \\--certify requests DRUP proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
+            \\--certify requests LRAT proof certification for Solve and symbolic Model claims (also ROC_STAR_SOLVE_CERTIFY=1).
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
             \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
             \\--shrink-findings requests a short minimization of captured fuzz failures.
@@ -3328,7 +3328,7 @@ fn renderSolveClaimsDetails(doc: *agent.Doc, a: Allocator, claims: []const Solve
         if (c.vacuity_status) |vs| if (vs.len > 0 and !std.mem.eql(u8, vs, "not_applicable")) doc.p(" [vacuity={s}]", .{vs});
         if (c.necessity_status) |ns| if (ns.len > 0 and !std.mem.eql(u8, ns, "not_checked")) doc.p(" [necessity={s}]", .{ns});
         if (c.certified) {
-            if (c.proof_steps) |ps| doc.p(" [DRUP-certified: {d} steps]", .{ps}) else doc.raw(" [DRUP-certified]");
+            if (c.proof_steps) |ps| doc.p(" [LRAT-certified: {d} steps]", .{ps}) else doc.raw(" [LRAT-certified]");
         }
         if (c.clauses) |cl| doc.p(" | clauses={d}", .{cl});
         if (c.conflicts) |cf| doc.p(" | conflicts={d}/{s}", .{ cf, c.conflict_budget });
@@ -3784,7 +3784,7 @@ pub fn renderSuiteReport(a: Allocator, database: db.Database, db_path: []const u
     }
     if (uncertified_claims > 0) {
         any_limit = true;
-        doc.p("- {d} uncertified claim(s) across {d} target(s): re-run with `--certify` for independent DRUP proof checking\n", .{ uncertified_claims, uncertified_targets });
+        doc.p("- {d} uncertified claim(s) across {d} target(s): re-run with `--certify` for independent LRAT proof checking\n", .{ uncertified_claims, uncertified_targets });
     }
     if (vacuity_ignored_claims > 0) {
         any_limit = true;
@@ -4400,7 +4400,7 @@ test "renderSuiteReport handles both roc-star-db/1 and roc-star-db/2 databases u
         defer v2_ro.close();
         const v2_md = try renderSuiteReport(a, v2_ro, v2_path, "TARGET", .{ .command = "suite", .format = .md });
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "schema: roc-star-db/2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, v2_md, "[DRUP-certified: 42 steps]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, v2_md, "[LRAT-certified: 42 steps]") != null);
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "unsat_core: `[\"lo <= hi\",\"lo > 10\"]`") != null);
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "dropped_hypotheses: `[\"unused_h\"]`") != null);
         try std.testing.expect(std.mem.indexOf(u8, v2_md, "stem: [Send] | cycle: [Drop] (loops back to step 2)") != null);
@@ -4465,7 +4465,7 @@ test "parse accepts --certify and report enriches Passed, Limits, JSON assurance
 
     const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
     // Passed line uses evidence_summary rather than bare ": verified".
-    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): 1/1 proved · DRUP certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): 1/1 proved · LRAT certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "- `checked_solve` (solve): verified\n") == null);
     // Limits includes uncertified, vacuity: Ignore, standalone, Fingerprint128, and NewStates counts.
     try std.testing.expect(std.mem.indexOf(u8, md, "uncertified claim(s)") != null);
@@ -4491,7 +4491,7 @@ test "parse accepts --certify and report enriches Passed, Limits, JSON assurance
 
     // Interactive footer lists compact per-target verdict + evidence_summary.
     const footer = try renderInteractiveFooter(a, ro);
-    try std.testing.expect(std.mem.indexOf(u8, footer, "[verified] solve checked_solve: 1/1 proved · DRUP certified") != null);
+    try std.testing.expect(std.mem.indexOf(u8, footer, "[verified] solve checked_solve: 1/1 proved · LRAT certified") != null);
     try std.testing.expect(std.mem.indexOf(u8, footer, "[verified/caveat] solve redundant_solve:") != null);
 }
 
