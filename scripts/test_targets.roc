@@ -886,8 +886,8 @@ bench_seed_crash_step! = |verbose, roc, fixture, work| {
 	Script.pass!("A benchmark with one crashed seed failed everywhere it is reported.")
 }
 
-## A declared growth limit: linear code never fails its own, and quadratic code
-## always does.
+## A profile that cannot be kept or reported says which limit it met, and costs
+## no measurement.
 profile_limits_step! = |verbose, roc, fixture, work| {
 	directory = Path.join(work, "profile-limits")
 	Path.create_all!(directory)?
@@ -909,10 +909,10 @@ profile_limits_step! = |verbose, roc, fixture, work| {
 	whole = "67108864"
 	kept = "The times and counts there are complete."
 
-	# A profile that passes a limit is left out. The case keeps what was
-	# measured, and does not fail.
-	suite!("memory.sqlite", whole, ["--target=many stacks", "--memory-limit=64"], 0, ["[verified/caveat] bench_workload many stacks", "At size 64, the allocation profile is missing: roc-star's own recording of the stacks exceeded the memory limit", kept])?
-	suite!("message.sqlite", "1000000", ["--target=fewer stacks"], 0, ["[verified/caveat] bench_workload fewer stacks", "At size 4, the allocation profile is missing: roc-star's own recording of the stacks takes ", "which may hold 976.6 KiB", kept])?
+	# A profile too long to report is left out. The case keeps what was
+	# measured, and does not fail. BEN-15 in tests/behaviours.json does the
+	# same for a recording that outgrows its memory.
+	suite!("message.sqlite", "1000000", ["--target=many stacks"], 0, ["[verified/caveat] bench_workload many stacks", "At size 4, the allocation profile is missing: roc-star's own recording of the stacks takes ", "which may hold 976.6 KiB", kept])?
 
 	# A profile's process holds every input, so no input is to blame.
 	suite!("profile.sqlite", whole, ["--only=profile", "--memory-limit=1"], 1, ["[inconclusive] profile inputs: Not profiled: the inputs and roc-star's recording of them together held more than the limit of 1 MiB (--memory-limit)"])?
@@ -922,6 +922,8 @@ profile_limits_step! = |verbose, roc, fixture, work| {
 	Script.pass!("A profile over a limit was left out, with its reason, and the measurements stayed.")
 }
 
+## A declared growth limit: linear code never fails its own, and quadratic code
+## always does.
 bench_growth_step! = |verbose, roc, fixture, work| {
 	directory = Path.join(work, "bench-growth")
 	Path.create_all!(directory)?
