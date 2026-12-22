@@ -97,11 +97,11 @@ trace_queries! = |temporary, binary| {
 	require!("a query of one row", one_row, 0, ["capture: passed\n"], ["the query read 1 row of 28 records"])?
 
 	unordered = validate!("turns", "unordered", select)?
-	require!("a query without an order", unordered, 2, ["capture: error\n  the database could not be read\n"], ["the query has no ORDER BY of its own", "such as ORDER BY seq"])?
+	require!("a query without an order", unordered, 2, [], ["capture: error\n  the query has no ORDER BY of its own", "such as ORDER BY seq"])?
 	inner = validate!("turns", "inner", "SELECT * FROM (${select} ORDER BY seq)")?
 	require!("a query ordered inside", inner, 2, [], ["the query has no ORDER BY of its own"])?
 	tied = validate!("turns", "tied", "${select} ORDER BY name")?
-	require!("a query whose rows tie", tied, 2, ["capture: error\n  the database could not be read\n"], ["does not fix the order of its rows", "differ from row 1 on"])?
+	require!("a query whose rows tie", tied, 2, [], ["capture: error\n  ", "does not fix the order of its rows", "differ from row 1 on"])?
 
 	# Only the first record of a turn: the rules hold, and no turn ends.
 	idle = validate!("turns", "no-goal", "${select} AND seq = 1")?
