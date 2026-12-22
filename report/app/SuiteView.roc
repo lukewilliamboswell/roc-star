@@ -6,6 +6,7 @@ import SqlView
 import Fmt
 import Outcome
 import CheckPage
+import ProfileView
 
 SuiteView := [].{
 	measurement : Decode.Row -> Str
@@ -251,7 +252,8 @@ SuiteView := [].{
 				Html.span_s(data.map2(item, |doc, row| {
 					kind = Outcome.kind_name(Outcome.kind_of(doc, row))
 					module_ = Decode.text(row, "module_hint")
-					if module_.is_empty() { kind } else { "${kind} · ${module_}" }
+					measured = ProfileView.overview_line(doc, Decode.text(row, "target_id"))
+					Str.join_with([kind, module_, measured].drop_if(Str.is_empty), " · ")
 				}), [Engine.class("suite-kind")]),
 			]),
 			CheckPage.badge(reading),
