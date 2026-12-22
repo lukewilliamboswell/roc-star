@@ -24,4 +24,6 @@ test {
     _ = @import("trace_validate.zig");
     _ = @import("verdict.zig");
     _ = @import("crash_probe.zig");
+    _ = @import("coverage.zig");
+    _ = @import("windows_job.zig");
 }

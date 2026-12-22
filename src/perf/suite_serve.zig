@@ -500,6 +500,31 @@ fn runFinished(database: db.Database) !bool {
 const ProbeRequest = struct { target_id: i64, sizes: ?[]const u64 = null, witness_ids: ?[]const i64 = null };
 const CancelRequest = struct { id: i64 };
 
+/// A measurement holds the database alone for a moment while it opens and
+/// closes its write-ahead log, and a request that arrives then finds it busy
+/// or finds the log gone. Wait that out, so the page never sees it.
+const settle_ns = 2 * std.time.ns_per_s;
+
+fn openSnapshot(path: [:0]const u8) db.Error!db.Database {
+    const deadline = serve.nowNs() + settle_ns;
+    while (true) {
+        return trySnapshot(path) catch |err| {
+            if (err == error.UnsupportedSchema or serve.nowNs() >= deadline) return err;
+            serve.napMs(20);
+            continue;
+        };
+    }
+}
+
+/// One view of the database until it is closed. The read in it takes the
+/// shared lock, which `BEGIN` alone does not.
+fn trySnapshot(path: [:0]const u8) db.Error!db.Database {
+    const database = try db.Database.openReadOnly(path);
+    errdefer database.close();
+    try database.exec("BEGIN; SELECT id FROM run_meta;");
+    return database;
+}
+
 const State = struct {
     path: [:0]const u8,
     /// The program for new measurements, when the report is live.
@@ -603,7 +628,7 @@ const State = struct {
         if ((sql or start_probe or cancel_probe) and !req.isPost()) return serve.methodNotAllowed(arena, "POST");
         if (cancel_probe) return self.cancel(arena, req.body) catch |err| probeError(arena, err);
         if (!sql and !start_probe and !req.isGet()) return serve.methodNotAllowed(arena, "GET, HEAD");
-        const database = db.Database.openReadOnly(self.path) catch return serve.errorJson(arena, 503, "The suite database is unavailable.");
+        const database = openSnapshot(self.path) catch return serve.errorJson(arena, 503, "The suite database is unavailable.");
         defer database.close();
         if (start_probe) return self.start(arena, database, api, req.body) catch |err| probeError(arena, err);
         if (eql(u8, api, "probes")) return self.list(arena, database, req) catch |err| probeError(arena, err);
@@ -616,8 +641,6 @@ const State = struct {
             });
             return .{ .body = body };
         }
-        database.exec("BEGIN") catch return serve.errorJson(arena, 503, "Could not read the suite snapshot.");
-        defer database.exec("ROLLBACK") catch {};
         return read(arena, database, api, req, self.source) catch |err| switch (err) {
             error.NotFound => serve.errorJson(arena, 404, "No matching suite data."),
             error.BadId => serve.errorJson(arena, 400, "Supply a positive numeric ID."),
@@ -880,6 +903,83 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     try std.testing.expectEqual(@as(i64, 6), decoded.value.object.get("rows").?.array.items[0].array.items[0].integer);
     sql.body = "DELETE FROM targets";
     try std.testing.expectEqual(@as(u16, 400), State.handle(&state, reply, "sql", sql).status);
+}
+
+const TestSuite = struct {
+    dir: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    path: [:0]const u8,
+
+    fn init() !TestSuite {
+        var self: TestSuite = .{ .dir = std.testing.tmpDir(.{}), .arena = .init(std.testing.allocator), .path = undefined };
+        self.path = try std.fmt.allocPrintSentinel(self.arena.allocator(), ".zig-cache/tmp/{s}/report.sqlite", .{self.dir.sub_path}, 0);
+        const writer = try db.Database.create(self.path);
+        defer writer.close();
+        try writer.exec(
+            \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'bench','bench_workload','verified');
+            \\UPDATE run_meta SET finished_at_utc='2026-01-01T00:00:00.000Z';
+        );
+        try writer.finish();
+        return self;
+    }
+
+    fn deinit(self: *TestSuite) void {
+        self.arena.deinit();
+        self.dir.cleanup();
+    }
+};
+
+test "one server measures again after a measurement" {
+    const fixture = std.c.getenv("ROC_STAR_SUITE_WORKER_FIXTURE") orelse return error.SkipZigTest;
+    var suite: TestSuite = try .init();
+    defer suite.deinit();
+    const arena = suite.arena.allocator();
+    // The fixture stands in for a probe: it runs for a moment and exits 0.
+    var state: State = .{ .path = suite.path, .executable = std.mem.span(fixture), .source = .{ .database_path = suite.path } };
+    const post: serve.Request = .{ .method = "POST", .path = "", .target = "", .query = "", .keep_alive = true, .body = "{\"target_id\":1}" };
+    for (0..3) |_| {
+        try std.testing.expectEqual(@as(u16, 202), State.handle(&state, arena, "bench/runs", post).status);
+        const started = serve.nowNs();
+        // The next look must find it running, not finished like the last one.
+        State.tick(&state);
+        try std.testing.expect(state.probe_id != 0 and state.job.running());
+        try std.testing.expectEqual(@as(u16, 409), State.handle(&state, arena, "bench/runs", post).status);
+        while (state.probe_id != 0 and serve.nowNs() - started < 20 * std.time.ns_per_s) {
+            State.tick(&state);
+            serve.napMs(5);
+        }
+        try std.testing.expectEqual(@as(i64, 0), state.probe_id);
+        // A probe that was stopped or failed is recorded by the server.
+        const database = try db.Database.openReadOnly(suite.path);
+        defer database.close();
+        const stmt = try database.prepare("SELECT count(*) FROM probes");
+        defer stmt.finalize();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectEqual(@as(i64, 0), stmt.column(0).integer);
+    }
+}
+
+test "a request waits for a measurement that holds the database" {
+    var suite: TestSuite = try .init();
+    defer suite.deinit();
+    var state: State = .{ .path = suite.path, .source = .{ .database_path = suite.path } };
+    const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "target=1", .keep_alive = true };
+    const writer = try db.Database.openProbeWriter(suite.path);
+    try writer.finish();
+    // Longer than SQLite itself waits for a reader.
+    try writer.exec("BEGIN EXCLUSIVE");
+    const release = struct {
+        fn release(held: db.Database) void {
+            serve.napMs(1200);
+            held.exec("COMMIT") catch {};
+        }
+    }.release;
+    const thread = try std.Thread.spawn(.{}, release, .{writer});
+    const suite_status = State.handle(&state, suite.arena.allocator(), "suite", get).status;
+    thread.join();
+    writer.close();
+    try std.testing.expectEqual(@as(u16, 200), suite_status);
+    try std.testing.expectEqual(@as(u16, 200), State.handle(&state, suite.arena.allocator(), "probes", get).status);
 }
 
 fn rowsOf(value: std.json.Value, key: []const u8) []const std.json.Value {

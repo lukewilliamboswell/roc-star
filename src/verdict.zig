@@ -24,16 +24,8 @@ pub fn format(arena: Allocator, name: []const u8, verdict: Verdict, why: ?[]cons
     return out.items;
 }
 
-extern "c" fn _setmode(c_int, c_int) c_int;
-const binary = 0x8000;
-
-/// Write what `format` made to stdout, with the same line ends everywhere.
+/// Write what `format` made to stdout.
 pub fn say(text: []const u8) void {
-    const windows = @import("builtin").os.tag == .windows;
-    const before = if (windows) _setmode(1, binary) else 0;
-    defer if (windows and before != -1) {
-        _ = _setmode(1, before);
-    };
     var left = text;
     while (left.len > 0) {
         const written = native.write(1, left.ptr, left.len);

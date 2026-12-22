@@ -376,7 +376,9 @@ its regions against the baseline. `TARGET accept` runs the same inventory once
 and atomically writes the accepted baseline file. By default the file is
 `<declared-target-name>_baseline.json` in the working directory (override with
 `--baseline=PATH`), with separate entries per host target and
-`--profile=NAME`. When no baseline entry exists yet, the run reports
+`--profile=NAME`. A character that some system does not allow in a file name
+is written as `%` and two hexadecimal digits, so the baseline of
+`encode/decode` is `encode%2Fdecode_baseline.json` everywhere. When no baseline entry exists yet, the run reports
 `unbaselined` and proceeds normally.
 
 === Read the comparison
