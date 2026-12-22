@@ -585,6 +585,8 @@ pub const UnwindQuality = struct {
     guessed: u64 = 0,
     /// Samples whose walk stopped at `unwind.max_walk` frames.
     too_deep: u64 = 0,
+    /// Time the measured thread waited for a CPU, where the sampler knows it.
+    waited_ns: u64 = 0,
     mode: []const u8 = "",
 };
 
@@ -947,7 +949,8 @@ fn cpuPass(gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *const Workload, 
         .rule_misses = folded.unwind_stats.rule_misses,
         .read_failures = folded.unwind_stats.read_failures,
         .guessed = folded.unwind_stats.by_source[@backingInt(unwind.Source.frame_record_guess)],
-        .too_deep = folded.unwind_stats.depth_limit,
+        .too_deep = folded.unwind_stats.depth_limit + st.too_deep,
+        .waited_ns = st.waited_ns,
         .mode = if (s.use_tables) "unwind tables" else "frame pointers",
     };
     sampler.release(gpa);
@@ -1032,7 +1035,7 @@ const Reader = struct {
     }
 };
 
-const unwind_fields = .{ "signals", "ticks", "rooted", "incomplete", "dropped", "elided", "max_depth", "max_stack_bytes", "handler_ns", "rule_misses", "read_failures", "guessed", "too_deep" };
+const unwind_fields = .{ "signals", "ticks", "rooted", "incomplete", "dropped", "elided", "max_depth", "max_stack_bytes", "handler_ns", "rule_misses", "read_failures", "guessed", "too_deep", "waited_ns" };
 
 fn encodeCase(gpa: std.mem.Allocator, raw: *const capture.RawStacks, c: *const Case) []const u64 {
     var w: Wire = .{ .gpa = gpa };
@@ -3901,7 +3904,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
 
 /// Why this run's times are not to be trusted, when the machine looked busy.
 var busy: ?[]const u8 = null;
-var busy_measurements: struct { median_relative_time_mad: ?f64 = null, taken_signal_fraction: ?f64 = null } = .{};
+var busy_measurements: struct { median_relative_time_mad: ?f64 = null, taken_signal_fraction: ?f64 = null, waited_fraction: ?f64 = null } = .{};
 
 /// A busy machine shows as runs whose times vary much more than their
 /// instruction counts, and as sampling signals that arrive coalesced
@@ -3910,8 +3913,12 @@ fn busyWords(arena: std.mem.Allocator, workloads: []const Workload) ?[]const u8 
     var spreads: std.ArrayList(f64) = .empty;
     var signals: u64 = 0;
     var ticks: u64 = 0;
+    var waited: u64 = 0;
+    var wall: u64 = 0;
     for (workloads) |*w| for (w.cases) |*c| {
         if (c.failed != null) continue;
+        waited += c.unwind.waited_ns;
+        wall += c.cpu_wall_ns;
         if (c.summary[0].median > 0 and c.instances.len == 0) spreads.append(arena, c.summary[0].mad / c.summary[0].median) catch {};
         signals += c.unwind.signals;
         ticks += c.unwind.ticks;
@@ -3928,6 +3935,11 @@ fn busyWords(arena: std.mem.Allocator, workloads: []const Workload) ?[]const u8 
     if (ticks > 1000 and @as(f64, @floatFromInt(signals)) < 0.8 * @as(f64, @floatFromInt(ticks))) {
         busy_measurements.taken_signal_fraction = @as(f64, @floatFromInt(signals)) / @as(f64, @floatFromInt(ticks));
         reasons.print(arena, "{s}only {d:.0}% of the sampling signals sent were taken, so the measured thread was often waiting for a CPU", .{ if (reasons.items.len == 0) "" else "; ", 100 * @as(f64, @floatFromInt(signals)) / @as(f64, @floatFromInt(ticks)) }) catch {};
+    }
+    // The thread's CPU time is known to a tick of 1/64 s.
+    if (wall > std.time.ns_per_s / 2 and waited * 5 > wall) {
+        busy_measurements.waited_fraction = @as(f64, @floatFromInt(waited)) / @as(f64, @floatFromInt(wall));
+        reasons.print(arena, "{s}the measured thread waited for a CPU {d:.0}% of the time", .{ if (reasons.items.len == 0) "" else "; ", 100 * @as(f64, @floatFromInt(waited)) / @as(f64, @floatFromInt(wall)) }) catch {};
     }
     if (reasons.items.len == 0) return null;
     return std.fmt.allocPrint(arena, "the machine looked busy: {s}; time figures and their growth are unreliable in this run (instructions and allocations are not affected); re-run on a quiet machine to judge time", .{reasons.items}) catch null;
