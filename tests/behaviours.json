@@ -4506,6 +4506,159 @@
       ]
     },
     {
+      "id": "PRO-09",
+      "case": "interval",
+      "promise": "`--interval-us` decides how often the CPU is sampled: never, when the interval is longer than `--cpu-time`.",
+      "why": "Samples decide which function gets the blame, so they must be taken as asked.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_ms": 1000,
+      "run": [
+        "--target=steady",
+        "bench",
+        "--sizes=1000",
+        "--time=0.05",
+        "--cpu-time=0.1",
+        "--interval-us=60000000",
+        "--output=out"
+      ],
+      "exit": 0,
+      "prints": [
+        "too few CPU samples to show shares at n=1000 (0)"
+      ],
+      "files": [
+        {
+          "file": "out/bench.json",
+          "contains": "or 0.10 s per case"
+        }
+      ]
+    },
+    {
+      "id": "PRO-09",
+      "case": "samples",
+      "promise": "`--cpu-samples` ends the sampling once there are that many.",
+      "why": "Samples decide which function gets the blame, so they must be taken as asked.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_ms": 1000,
+      "run": [
+        "--target=steady",
+        "bench",
+        "--sizes=1000",
+        "--time=0.05",
+        "--cpu-samples=1",
+        "--cpu-time=10",
+        "--interval-us=1000",
+        "--output=out"
+      ],
+      "exit": 0,
+      "prints": [
+        "CPU samples reach the entry point",
+        "samples are too few to show"
+      ]
+    },
+    {
+      "id": "PRO-10",
+      "case": "frame pointers",
+      "promise": "`--unwind=frame-pointers` finds the callers by frame pointers.",
+      "why": "Samples decide which function gets the blame, so they must be taken as asked.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_ms": 1000,
+      "run": [
+        "--target=steady",
+        "bench",
+        "--sizes=1000",
+        "--time=0.05",
+        "--cpu-samples=1",
+        "--cpu-time=10",
+        "--unwind=frame-pointers",
+        "--output=out"
+      ],
+      "exit": 0,
+      "files": [
+        {
+          "file": "out/bench.json",
+          "contains": "\"mode\":\"frame pointers\""
+        }
+      ],
+      "not_on": {
+        "windows": "Windows has only one way, and refuses the other."
+      }
+    },
+    {
+      "id": "PRO-10",
+      "case": "Windows",
+      "promise": "Windows refuses `--unwind=frame-pointers`.",
+      "why": "Samples decide which function gets the blame, so they must be taken as asked.",
+      "verdict": "refuses",
+      "program": "recorded",
+      "budget_ms": 300,
+      "run": [
+        "--target=steady",
+        "bench",
+        "--sizes=1000",
+        "--time=0.05",
+        "--unwind=frame-pointers"
+      ],
+      "exit": 2,
+      "prints": [
+        "Windows requires --unwind=auto or tables"
+      ],
+      "not_on": {
+        "linux": "It has frame pointers.",
+        "macos": "It has frame pointers."
+      }
+    },
+    {
+      "id": "PRO-11",
+      "case": "itimer",
+      "promise": "`profile --timer=itimer` samples with the timer of the system.",
+      "why": "Samples decide which function gets the blame, so they must be taken as asked.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_ms": 600,
+      "run": [
+        "--target=linear",
+        "profile",
+        "--iterations=5",
+        "--timer=itimer",
+        "--output=out"
+      ],
+      "exit": 0,
+      "files": [
+        {
+          "file": "out/profile.json",
+          "contains": "cpu: itimer timer delivered"
+        }
+      ],
+      "not_on": {
+        "windows": "Windows has only one way, and refuses the other."
+      }
+    },
+    {
+      "id": "PRO-11",
+      "case": "Windows",
+      "promise": "Windows refuses `--timer=itimer`.",
+      "why": "Samples decide which function gets the blame, so they must be taken as asked.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_ms": 300,
+      "run": [
+        "--target=linear",
+        "profile",
+        "--timer=itimer"
+      ],
+      "exit": 2,
+      "prints": [
+        "Windows requires --timer=ticker"
+      ],
+      "not_on": {
+        "linux": "It has this timer.",
+        "macos": "It has this timer."
+      }
+    },
+    {
       "id": "BEN-11",
       "promise": "What `setup` allocates and takes is not counted.",
       "why": "A costly setup would hide what is measured.",
@@ -4767,8 +4920,13 @@
     {
       "id": "BUD-13",
       "promise": "Noisy metrics fail only when the minimum of five runs is over.",
-      "because": "Only noise shows it, and a row must not depend on noise.",
-      "untested": "Only noise shows it. The runs that are compared are measured in the same function that takes their minimum, so a unit test cannot give it made-up times."
+      "because": "Only noise shows it, and a row must not depend on noise. The test judges made-up times.",
+      "tests": [
+        {
+          "file": "src/perf/search.zig",
+          "name": "a noisy cost is over its budget only when the least of five runs is"
+        }
+      ]
     },
     {
       "id": "BEN-16",
@@ -4969,11 +5127,20 @@
     {
       "id": "SUI-15",
       "promise": "A suite that the host could not record says that the host stopped it.",
-      "because": "Only a full disk or a fault of the host shows it.",
+      "because": "Only a full disk or a fault of the host shows it. The tests refuse what a worker sends, and what the database is given.",
       "names": [
         "stopped by:host"
       ],
-      "untested": "No test makes the recording fail while a member runs."
+      "tests": [
+        {
+          "file": "src/suite_command.zig",
+          "name": "a passing worker that could not be recorded was stopped by the host"
+        },
+        {
+          "file": "src/suite_command.zig",
+          "name": "a supervised worker's stream is recorded in order and its member graded by the first reason that applies"
+        }
+      ]
     },
     {
       "id": "SUI-17",
@@ -5082,26 +5249,18 @@
       ]
     },
     {
-      "id": "PRO-09",
-      "promise": "The options of the CPU sampler decide how long and how often it samples, and how it finds the callers.",
-      "because": "How many samples arrive depends on the system and its load.",
-      "names": [
-        "--cpu-time",
-        "--cpu-samples",
-        "--interval-us",
-        "--unwind",
-        "--timer"
-      ],
-      "untested": "`--cpu-time` is used by other tests. Nothing compares the samples with what was asked for."
-    },
-    {
       "id": "CIU-08",
       "promise": "`--cost-feedback=off` records the costliest inputs without steering the search to them.",
-      "because": "It changes which inputs are tried, and no output says so.",
+      "because": "Both searches may find the same inputs, so no output shows the difference.",
       "names": [
         "--cost-feedback"
       ],
-      "untested": "A test would compare two searches, and both may find the same inputs."
+      "tests": [
+        {
+          "file": "src/perf/search.zig",
+          "name": "without cost feedback a dearer input is recorded and does not steer"
+        }
+      ]
     }
   ]
 }
