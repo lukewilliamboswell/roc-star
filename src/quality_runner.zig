@@ -182,6 +182,9 @@ pub const Health = extern struct {
     /// seen to read when its first input started (see coverage.zig).
     coverage_built: u64 = 0,
     coverage_read: u64 = 0,
+    /// The most enabled events that one byte of a `Model.walk` chose among,
+    /// recorded only when there were more than a byte can tell apart.
+    walk_events_listed: u64 = 0,
 };
 
 pub const ModelSnapshot = struct {
@@ -871,6 +874,12 @@ pub fn healthModel(tag: u8, steps: u32) void {
     health.model_trace_bins[@min(bin, model_histogram_bins - 1)] += 1;
 }
 
+/// A walk stood in a state with more enabled events than one byte can choose.
+pub fn healthWalkChoices(listed: u32) void {
+    const health = worker_health orelse return;
+    health.walk_events_listed = @max(health.walk_events_listed, listed);
+}
+
 fn emitModelStats(health: *const Health) void {
     if (!suite_wire.active()) return;
     const mode = switch (health.model_mode) {
@@ -1491,6 +1500,8 @@ const Report = struct {
     preparation: PreparationReport = .{},
     configuration: Configuration = .{},
     goals: GoalsReport = .{},
+    /// What the target cannot try, however long it runs.
+    limits: []const []const u8 = &.{},
 };
 
 const ShownMismatch = struct {
@@ -1506,6 +1517,7 @@ const ExampleDiagnostics = struct {
     shown_mismatch: ?ShownMismatch = null,
     walk_snapshot: ?ModelSnapshot = null,
     raw_breadcrumbs: ?[]const u8 = null,
+    walk_events_listed: u64 = 0,
 };
 
 const ExplorationDiagnostics = struct {
@@ -1521,6 +1533,7 @@ const ExplorationDiagnostics = struct {
     raw_breadcrumbs: ?[]const u8 = null,
     /// Set when the campaign ran blind (see `missingFeedback`).
     missing_feedback: ?[]const u8 = null,
+    walk_events_listed: u64 = 0,
 };
 
 const ReportDiagnostics = struct {
@@ -2045,7 +2058,7 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     emitModelStats(health);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed", .termination = termination, .duration_ms = if (suite_wire.active()) monotonicMilliseconds() - started else null, .finding_kind = try classifyFinding(allocator, log_path, log_span, termination), .log = log_span };
-    var diag: ExampleDiagnostics = .{};
+    var diag: ExampleDiagnostics = .{ .walk_events_listed = health.walk_events_listed };
     if (health.observation_initialized != 0) if (adapter.original_snapshot) |snapshot| {
         const snapshot_json = try snapshot(allocator, &health.observation_storage);
         const trace_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}-original-trace.json", .{ report_dir, index });
@@ -2337,6 +2350,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         out.property_rejected = report.rejected - decode_rej;
         out.model_mode = health.model_mode;
         out.model_outside = health.model_outside;
+        out.walk_events_listed = health.walk_events_listed;
         out.model_outside_rules = health.model_outside_rules;
         out.last_new_edge_ms = progress.last_new_edge_ms;
         out.elapsed_ms = progress.elapsed_ms;
@@ -2360,6 +2374,15 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
 /// How many unreached goals the console names; the report names them all.
 const printed_goal_limit = 8;
 
+/// Which events the walks of this target cannot choose, or null when a byte
+/// can choose any of them.
+fn walkLimit(allocator: Allocator, diag: ReportDiagnostics) !?[]const u8 {
+    var listed = diag.exploration.walk_events_listed;
+    for (diag.examples) |example| listed = @max(listed, example.walk_events_listed);
+    if (listed <= 256) return null;
+    return try std.fmt.allocPrint(allocator, "A state of the walk enables {d} events, and a byte can choose only the first 256 of them. The others were not tried from there. Use `Model.apply_target`, whose `decode` can make any event", .{listed});
+}
+
 fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
     var message: std.ArrayList(u8) = .empty;
     try message.print(allocator, "{s}: {s}; baseline {s}; examples {d}; exploration {s} (attempted {d}, accepted {d}, rejected {d})", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
@@ -2382,6 +2405,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, dia
     if (highRejectionRate(report.exploration)) {
         try message.print(allocator, "Caveat: exploration rejected {d} of {d} inputs ({d} decode, {d} property)\n", .{ report.exploration.rejected, report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected });
     }
+    for (report.limits) |limit| try message.print(allocator, "Limit: {s}\n", .{limit});
     if (report.goals.unreached.len != 0) try message.print(allocator, "Never reached ({d}):\n", .{report.goals.unreached.len});
     for (report.goals.unreached, 0..) |goal, index| {
         if (index == printed_goal_limit) {
@@ -2572,6 +2596,7 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     if (diag.exploration.decode_rejected != 0 or diag.exploration.property_rejected != 0 or diag.exploration.model_outside != 0) {
         try diag_section.print(allocator, "\nRejection breakdown: decode={d}, property={d}, model_outside={d}.\n", .{ diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
     }
+    for (report.limits) |limit| try diag_section.print(allocator, "\nLimit: {s}.\n", .{limit});
     for (diag.examples) |ex| {
         if (ex.shown_mismatch) |drift| {
             if (drift.show_failed) {
@@ -2721,6 +2746,7 @@ fn emitSuiteDiagnosticNotes(allocator: Allocator, report: Report, diag: ReportDi
             suite_wire.emit(.worker_note, .{ .severity = "caveat", .code = "model_outside_storm", .trust_level = "caveat", .message = msg, .details = .{ .top_rule_index = hot.rule_index, .top_rule_count = hot.count, .outside_rejects = diag.exploration.model_outside } });
         }
     }
+    for (report.limits) |limit| suite_wire.emit(.worker_note, .{ .severity = "caveat", .code = "walk_events_beyond_byte", .trust_level = "caveat", .message = limit });
     if (explorationPlateau(report, diag.exploration)) {
         const msg = std.fmt.allocPrint(allocator, "Coverage plateaued ({d} ms elapsed; last new edge at {d} ms) with {d} unreached goal(s).", .{ diag.exploration.elapsed_ms, diag.exploration.last_new_edge_ms orelse 0, report.goals.unreached.len }) catch return;
         suite_wire.emit(.worker_note, .{ .severity = "info", .code = "coverage_plateau", .trust_level = "full", .message = msg });
@@ -2742,8 +2768,10 @@ fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !voi
     return saveReportWith(allocator, report, report_dir, .{});
 }
 
-fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, evidence_diag: ReportDiagnostics) !void {
+fn saveReportWith(allocator: Allocator, given: Report, report_dir: []const u8, evidence_diag: ReportDiagnostics) !void {
     var diag = evidence_diag;
+    var report = given;
+    if (try walkLimit(allocator, diag)) |limit| report.limits = try allocator.dupe([]const u8, &.{limit});
     diag.failure = describeFailure(allocator, report, report_dir, !suite_wire.active()) catch null;
     if (suite_wire.active()) {
         if (diag.failure) |failure| sayWorkerFailure(allocator, failure.reason);
@@ -3298,7 +3326,7 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
     doc.raw("\n");
     if (diag.exploration.missing_feedback != null) {
         doc.raw("trust: degraded (no_coverage_feedback)\n");
-    } else if (drift_count > 0 or high_reject or outside_storm or !report.exploration.breadcrumb_complete) {
+    } else if (drift_count > 0 or high_reject or outside_storm or report.limits.len != 0 or !report.exploration.breadcrumb_complete) {
         doc.raw("trust: caveat (");
         var first_cav = true;
         if (drift_count > 0) {
@@ -3311,6 +3339,10 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
         }
         if (outside_storm) {
             doc.p("{s}model_outside_storm", .{if (first_cav) "" else ","});
+            first_cav = false;
+        }
+        if (report.limits.len != 0) {
+            doc.p("{s}walk_events_beyond_byte", .{if (first_cav) "" else ","});
             first_cav = false;
         }
         if (!report.exploration.breadcrumb_complete) doc.p("{s}incomplete_breadcrumbs", .{if (first_cav) "" else ","});
@@ -3507,6 +3539,10 @@ fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u
             doc.p("- `Model.step_target` `Outside` rejection storm: `always` rule #{d} rejected {d} of {d} `Outside` attempts\n", .{ hot.rule_index, hot.count, diag.exploration.model_outside });
             limits += 1;
         }
+    }
+    for (report.limits) |limit| {
+        doc.p("- {s}\n", .{limit});
+        limits += 1;
     }
     if (!report.exploration.breadcrumb_complete) {
         doc.raw("- the breadcrumbs of the failing run are incomplete\n");
@@ -4907,6 +4943,24 @@ test "formatAgentReport renders decode_failed, drift, breadcrumbs, 3-way rejects
     try std.testing.expect(std.mem.indexOf(u8, md, "possible typo for `parsed`: observed unmatched mark/region `parse`") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "coverage plateau: no new edges/features after 200 ms of 1000 ms elapsed") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "always` rule #4 rejected 48 of 60") != null);
+}
+
+test "a walk among more events than a byte can choose says which are left out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var health: Health = .{};
+    worker_health = &health;
+    defer worker_health = null;
+    healthWalkChoices(400);
+    healthWalkChoices(257);
+    try std.testing.expectEqual(@as(u64, 400), health.walk_events_listed);
+
+    try std.testing.expect(try walkLimit(a, .{}) == null);
+    try std.testing.expect(try walkLimit(a, .{ .exploration = .{ .walk_events_listed = 256 } }) == null);
+    // The examples and the exploration are separate workers; either may tell.
+    const limit = (try walkLimit(a, .{ .examples = &.{.{ .walk_events_listed = 400 }}, .exploration = .{ .walk_events_listed = 257 } })).?;
+    try std.testing.expect(std.mem.indexOf(u8, limit, "enables 400 events") != null);
 }
 
 test "a trace target that declares no recording has checked nothing" {

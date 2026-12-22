@@ -719,6 +719,10 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
         quality.healthModel(@intCast(compact_tag), tag_number >> 8);
         return;
     }
+    if (compact_tag == 31) {
+        quality.healthWalkChoices(tag_number >> 8);
+        return;
+    }
     if ((tag_number >= 1 and tag_number <= 11) or tag_number == 29) {
         suite_wire.emitRaw(@fromBackingInt(@intCast(tag_number)), encoded.items());
         return;

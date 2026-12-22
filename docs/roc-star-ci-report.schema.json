@@ -23,6 +23,13 @@
     "goals"
   ],
   "properties": {
+    "limits": {
+      "description": "What this target cannot try, however long it runs. Empty when nothing is known to be left out.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "format": {
       "const": "roc-star-quality/2"
     },

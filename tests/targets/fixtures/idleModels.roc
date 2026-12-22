@@ -86,6 +86,21 @@ proved_by_k = |name, actions| Model.prove_k_inductive_target({
 	show_event: |event| Str.inspect(event),
 })
 
+## Any number below `size` can come next. A walk picks each one with a byte.
+pick_one : U64 -> Model.Machine(U64, U64)
+pick_one = |size| {
+	init: 0,
+	enabled: |_| List.repeat(0, size).map_with_index(|_, index| index),
+	step: |_, event| event,
+	rules: [Model.always("below the size", |state| state < size)],
+}
+
+walked = |name, size| Model.walk_target({
+	name,
+	machine: pick_one(size),
+	examples: [Model.walk_example(pick_one(size), { name: "last a byte picks", revision: "1", trace: [255] })],
+})
+
 target = Star.suite([
 	search("tested", { ..exchange, rules: exchange.rules.append(answered) }, 9, [Send, Ack, Wrap]),
 	search("no-step", silent, 9, [Send, Ack, Wrap]),
@@ -123,4 +138,6 @@ target = Star.suite([
 	proved_by_k("k-proof-no-step", [unreached]),
 	proved_by_k("k-proof-unreached-guard", [leave, unreached]),
 	proved_by_k("k-proof-dead-guard", [count_up, dead]),
+	walked("walk-256", 256),
+	walked("walk-257", 257),
 ])
