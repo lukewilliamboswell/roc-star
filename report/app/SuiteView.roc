@@ -1151,9 +1151,9 @@ SuiteView := [].{
 
 	## One mark for each target, always in number order. It stays in sight while
 	## the page scrolls.
-	strip : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, U64), Signal(ctx, Str), Engine.Cell(st, SuiteView.Strip), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+	strip : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, U64), Signal(ctx, Str), Signal(ctx, Bool), Engine.Cell(st, SuiteView.Leap), Engine.Cell(st, SuiteView.Strip), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	strip = |data, inventory, shown, current, token, place, ahead, seen, follow| {
+	strip = |data, inventory, shown, current, token, beside, leap, place, ahead, seen, follow| {
 		Engine.derive(
 			inventory.map2(shown, SuiteView.marks_of),
 			|marks| Engine.derive(
@@ -1165,7 +1165,8 @@ SuiteView := [].{
 					},
 				),
 				|stop| SuiteView.strip_marks(
-					{ data: data.lift().lift(), inventory: inventory.lift().lift(), shown: shown.lift().lift(), current: current.lift().lift(), token: token.lift().lift(), marks: marks.lift(), stop },
+					{ data: data.lift().lift(), inventory: inventory.lift().lift(), shown: shown.lift().lift(), current: current.lift().lift(), token: token.lift().lift(), marks: marks.lift(), stop, beside: beside.lift().lift() },
+					leap,
 					place,
 					ahead,
 					seen.lift().lift(),
@@ -1205,12 +1206,12 @@ SuiteView := [].{
 		marks.map(|m| m.id) == [1, 2, 7, 10] and SuiteView.open_ids(marks) == [1, 7]
 	}
 
-	Marked(ctx) : { data : Signal(ctx, Decode.Slice), inventory : Signal(ctx, List(Decode.Row)), shown : Signal(ctx, List(Decode.Row)), current : Signal(ctx, U64), token : Signal(ctx, Str), marks : Signal(ctx, List(SuiteView.Mark)), stop : Signal(ctx, U64) }
+	Marked(ctx) : { data : Signal(ctx, Decode.Slice), inventory : Signal(ctx, List(Decode.Row)), shown : Signal(ctx, List(Decode.Row)), current : Signal(ctx, U64), token : Signal(ctx, Str), marks : Signal(ctx, List(SuiteView.Mark)), stop : Signal(ctx, U64), beside : Signal(ctx, Bool) }
 
-	strip_marks : SuiteView.Marked(ctx), Engine.Cell(st, SuiteView.Strip), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+	strip_marks : SuiteView.Marked(ctx), Engine.Cell(st, SuiteView.Leap), Engine.Cell(st, SuiteView.Strip), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	strip_marks = |v, place, ahead, seen, follow| {
-		{ data, inventory, shown, current, token, marks, stop } = v
+	strip_marks = |v, leap, place, ahead, seen, follow| {
+		{ data, inventory, shown, current, token, marks, stop, beside } = v
 		# Only the mark that the reader leaves and the one they reach change.
 		tab_stop = Engine.keyed(stop.map(|id| id.to_str()), "0", "-1")
 		on_screen = Engine.keyed(current.map(|id| id.to_str()), Present("true"), Absent)
@@ -1306,6 +1307,8 @@ SuiteView := [].{
 						),
 					],
 				),
+				# The list stands between the strip and the target beside it.
+				Engine.when(beside, || SuiteView.leap_button(current, leap, ToEvidence), || Engine.text("")),
 				# The name is also that of the mark, so a screen reader has it already.
 				Engine.when(
 					tip.map(|t| !t.text.is_empty()),
@@ -1319,13 +1322,34 @@ SuiteView := [].{
 		)
 	}
 
+	## A jump between a row and its target, past all that stands between them.
+	Leap : { serial : U64, to : [ToEvidence, ToList], id : U64 }
+
+	name_of : U64 -> Str
+	name_of = |id| Outcome.numbered([("target_id", id.to_str())])
+
+	## Seen only while it has the focus. In its row, in the strip and in the bar
+	## of the target it lies over what is there, so that nothing moves.
+	leap_button : Signal(ctx, U64), Engine.Cell(st, SuiteView.Leap), [ToEvidence, ToList] -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	leap_button = |id, leap, to| Engine.element(
+		"button",
+		[
+			Engine.attr("type", "button"),
+			Engine.class("suite-leap"),
+			Engine.test_id(if (to == ToEvidence) "leap-evidence" else "leap-list"),
+			Engine.on_click(Engine.handle_by(id, |n, _| [leap.update(|l| { serial: l.serial + 1, to, id: n })])),
+		],
+		[Engine.text_s(id.map(|n| if (to == ToEvidence) "Go to ${SuiteView.name_of(n)} evidence" else "Back to ${SuiteView.name_of(n)} in the list"))],
+	)
+
 	mark_label : Decode.Slice, Decode.Row -> Str
 	mark_label = |data, row| "${Outcome.numbered(row)} · ${Decode.text(row, "name")} (${Outcome.kind_name(Outcome.kind_of(data, row))}) · ${Outcome.target(data, row).badge}"
 
 	## One row for each target that the filters leave.
-	ledger : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, U64), Signal(ctx, Str), Engine.State(ctx, SuiteView.Panel), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+	ledger : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, U64), Signal(ctx, Str), Engine.State(ctx, SuiteView.Panel), Engine.Cell(st, SuiteView.Leap), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	ledger = |data, inventory, shown, current, token, panel, ahead, seen, follow| Engine.element(
+	ledger = |data, inventory, shown, current, token, panel, leap, ahead, seen, follow| Engine.element(
 		"section",
 		[Engine.class("suite-ledger"), Engine.attr("aria-label", "Targets")],
 		[
@@ -1348,15 +1372,37 @@ SuiteView := [].{
 				on_screen = Engine.keyed(current.map(|id| id.to_str()), Present("true"), Absent)
 				Engine.each(
 					shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
-					|entry| SuiteView.check_row(data.lift_row(), entry.item(), on_screen.select(), token.lift_row(), ahead, seen.lift_row(), follow),
+					|entry| SuiteView.check_row(data.lift_row(), entry.item(), on_screen.select(), token.lift_row(), leap, ahead, seen.lift_row(), follow),
 				)
 			},
 		],
 	)
 
-	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, [Present(Str), Absent]), Signal(ctx, Str), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, [Present(Str), Absent]), Signal(ctx, Str), Engine.Cell(st, SuiteView.Leap), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	check_row = |data, item, current, token, ahead, seen, follow| {
+	check_row = |data, item, current, token, leap, ahead, seen, follow| Html.div(
+		"suite-row",
+		[
+			SuiteView.row_link(data, item, current, token, ahead, seen, follow),
+			# The other rows stand between the selected one and its target. Every row
+			# has the button, and the style sheet leaves out all but that of the
+			# selected one: a condition or a name here is work in each row.
+			Engine.element(
+				"button",
+				[
+					Engine.attr("type", "button"),
+					Engine.class("suite-leap"),
+					Engine.test_id("leap-evidence"),
+					Engine.on_click(Engine.handle(|_| [leap.update(|l| { ..l, serial: l.serial + 1, to: ToEvidence })])),
+				],
+				[Engine.text("Go to the evidence of this target")],
+			),
+		],
+	)
+
+	row_link : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, [Present(Str), Absent]), Signal(ctx, Str), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	row_link = |data, item, current, token, ahead, seen, follow| {
 		href = item.map2(token, SuiteView.target_href)
 		Engine.element(
 			"a",

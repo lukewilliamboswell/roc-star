@@ -63,6 +63,7 @@ SuiteApp := [].{
 		## The target that was shown last, for an address that names none.
 		picked : Engine.Cell(st, U64),
 		strip : Engine.Cell(st, SuiteView.Strip),
+		leap : Engine.Cell(st, SuiteView.Leap),
 
 		## The open detail tab and the open menu of the top bar.
 		tab : Engine.Cell(st, Str),
@@ -652,6 +653,7 @@ SuiteApp := [].{
 				SuiteApp.main_area({ token, location, at, run_answer, run, inventory, all, shown, answer, about, here, peers, stale, mode, shortcut, cells }),
 				# After the menus, which take the focus back when they close.
 				Engine.watch_changes(cells.moves.signal(), SuiteApp.arrival, Engine.ignore({})),
+				Engine.watch_changes(cells.leap.signal(), SuiteApp.landing, Engine.ignore({})),
 				Engine.watch_changes(
 					mode,
 					|m| match m {
@@ -662,6 +664,20 @@ SuiteApp := [].{
 				),
 			],
 		)
+	}
+
+	## Where a jump between a row and its target leads. The first name is where
+	## the focus stays while the evidence is on its way, or when the filters
+	## leave the row out.
+	landing : { serial : U64, to : [ToEvidence, ToList], id : U64 } -> List(Engine.Ask({}, error))
+	landing = |leap| {
+		focus = |name| Engine.command(FocusInPlace(name))
+		scroll = |name| Engine.command(Engine.scroll_into_view(name, { behavior: Instant }))
+		row = SuiteView.row_ref(leap.id.to_str())
+		match leap.to {
+			ToEvidence => [focus("suite-pane"), focus("check-evidence"), scroll("suite-pane-top")]
+			ToList => [focus(SuiteView.count_ref), focus(row), scroll(row)]
+		}
 	}
 
 	## Where the focus and the scroll position go after a move. Beside the list
@@ -854,7 +870,7 @@ SuiteApp := [].{
 						),
 						Engine.when(over, || SuiteView.summary(run, inventory, cells.panel.state()), || Engine.text("")),
 						Engine.when(over.map2(inventory, |yes, rows| yes and rows.len() > 1), || SuiteView.tools(run, inventory, cells.panel.state()), || Engine.text("")),
-						Engine.when(is_in(["list", "split", "full", "page"]).map2(inventory, |yes, rows| yes and rows.len() > 1), || SuiteView.strip(run, inventory, shown, current, token, cells.strip, cells.ahead, picking, |seen, click| SuiteApp.pick(cells, seen, click)), || Engine.text("")),
+						Engine.when(is_in(["list", "split", "full", "page"]).map2(inventory, |yes, rows| yes and rows.len() > 1), || SuiteView.strip(run, inventory, shown, current, token, mode.map(|m| m == "split"), cells.leap, cells.strip, cells.ahead, picking, |seen, click| SuiteApp.pick(cells, seen, click)), || Engine.text("")),
 						Engine.switch(
 							front,
 							["none", "waiting", "error", "unknown", "modules", "sql"],
@@ -870,16 +886,28 @@ SuiteApp := [].{
 						Html.div(
 							"suite-layout",
 							[
-								Engine.when(listing, || SuiteView.ledger(run, inventory, shown, current, token, cells.panel.state(), cells.ahead, picking, |seen, click| SuiteApp.pick(cells, seen, click)), || Engine.text("")),
+								Engine.when(listing, || SuiteView.ledger(run, inventory, shown, current, token, cells.panel.state(), cells.leap, cells.ahead, picking, |seen, click| SuiteApp.pick(cells, seen, click)), || Engine.text("")),
 								Engine.when({ in_mode: is_in(["page", "split", "full"]), current, framed }.Engine.Signal.map(|v| v.in_mode and v.current != 0 and v.framed), || SuiteApp.pane(p), || Engine.text("")),
 							],
 						),
 						Engine.when(listing, || SuiteView.about(run, inventory, token), || Engine.text("")),
 					],
 				),
+				# One key takes away one thing: first the name above the page, then
+				# the full view.
 				Engine.when(
-					is_in(["full"]),
-					|| Engine.element("div", [Engine.attr("hidden", ""), Engine.on_document_key({ keymap: Engine.const(Engine.Keymap.prevent([Engine.Chord.plain("Escape")])) }, Engine.handle(|_| [cells.expanded.set(False)]))], []),
+					mode.map2(cells.strip.signal(), |m, s| m == "full" or s.tip != 0),
+					|| Engine.element(
+						"div",
+						[
+							Engine.attr("hidden", ""),
+							Engine.on_document_key(
+								{ keymap: Engine.const(Engine.Keymap.prevent([Engine.Chord.plain("Escape")])) },
+								Engine.handle_by(cells.strip.signal(), |s, _| if (s.tip != 0) [cells.strip.set({ ..s, tip: 0 })] else [cells.expanded.set(False)]),
+							),
+						],
+						[],
+					),
 					|| Engine.text(""),
 				),
 			],
@@ -1027,6 +1055,7 @@ SuiteApp := [].{
 					|| Engine.text(""),
 				),
 				SuiteApp.pager({ all, shown, current: at.map(|loc| Route.id_of(loc.page)), run, token, cells }),
+				Engine.when(mode.map(|m| m == "split"), || SuiteView.leap_button(at.map(|loc| Route.id_of(loc.page)), cells.leap, ToList), || Engine.text("")),
 			],
 		)
 	}

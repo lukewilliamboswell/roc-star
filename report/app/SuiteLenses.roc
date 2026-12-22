@@ -8,6 +8,14 @@ SuiteLenses := [].{
 	left = Engine.Chord.plain("ArrowLeft")
 	right = Engine.Chord.plain("ArrowRight")
 
+	## The names by which a tab and its panel point at each other. The panel is
+	## one element, whichever tab fills it.
+	tab_id : Str, Str -> Str
+	tab_id = |group, id| "tab-${group}-${id}"
+
+	panel_id : Str -> Str
+	panel_id = |group| "panel-${group}"
+
 	strip : {
 		label : Str,
 		group : Str,
@@ -24,7 +32,7 @@ SuiteLenses := [].{
 		"",
 		[
 			# Focus follows the chosen tab, so a second arrow press moves on.
-			Engine.remount_on(props.of, || Engine.watch_changes(props.current, |id| [Engine.command(Focus("tab-${props.group}-${id}"))], Engine.ignore({}))),
+			Engine.remount_on(props.of, || Engine.watch_changes(props.current, |id| [Engine.command(Focus(SuiteLenses.tab_id(props.group, id)))], Engine.ignore({}))),
 			Html.div_attrs(
 				[
 					Engine.class("tabs"),
@@ -39,7 +47,9 @@ SuiteLenses := [].{
 							tab.label,
 							[
 								Engine.attr("role", "tab"),
-								Engine.ref("tab-${props.group}-${tab.id}"),
+								Engine.ref(SuiteLenses.tab_id(props.group, tab.id)),
+								Engine.attr("id", SuiteLenses.tab_id(props.group, tab.id)),
+								Engine.attr("aria-controls", SuiteLenses.panel_id(props.group)),
 								Engine.class_s(
 									props.current.map(
 										|current| if current == tab.id {

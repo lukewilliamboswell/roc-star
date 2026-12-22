@@ -250,12 +250,12 @@
         .suite-fold .suite-table td:first-child { font-weight: var(--strong); }
         .suite-fold .suite-table td:nth-child(n + 3) { grid-column: 1 / -1; }
       }
+      [data-next-in-view] .check-jump { display: none; }
       .suite-report .suite-quiet.check-jump { padding: 6px 0; color: var(--accent); }
       html:has(.suite-report[data-suite-theme=light]) { color-scheme: light; }
       html:has(.suite-report[data-suite-theme=dark]) { color-scheme: dark; }
       html:has(.suite-report[data-suite-theme=system]) { color-scheme: light dark; }
       .check-section { scroll-margin-top: var(--pin); }
-      .check-section:focus { outline: none; }
       .bench-metrics > details { padding: 8px 0; border-bottom: 1px solid var(--line); }
       .suite-report .bench-metrics summary { width: auto; margin-left: 18px; list-style-position: outside; }
       .bench-metric-row { display: grid; grid-template-columns: minmax(0, 1fr) 76px 132px; gap: 0 10px; align-items: baseline; }
@@ -346,7 +346,9 @@
       .suite-nav-popover .check-facts { display: grid; margin-bottom: 12px; }
 
       /* A page is a column of sections, set apart by space alone. */
-      .suite-report :is(.suite-main, .suite-pane):focus { outline: none; }
+      /* The focus lands on these when a link or an arrow has led there. */
+      .suite-report :is(.suite-main, .suite-pane, .check-section):focus { outline: none; }
+      .suite-report :is(.suite-main, .suite-pane, .check-section, .check-detail):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
       /* A short view has no scroll bar and a long one does. Neither may move the text. */
       html:has(.suite-report) { scrollbar-gutter: stable; }
       /* The answer is late: keep the room of a full view, and say so after a moment. */
@@ -367,6 +369,9 @@
       .suite-report .tab:is(:hover, .active) { color: var(--ink); }
       .suite-report .tab.active { border-bottom-color: var(--accent); font-weight: inherit; }
       .check-details .tabs { margin-bottom: 16px; }
+      /* With its tab, the first lines of a panel are in sight. */
+      .suite-report .tabs { scroll-margin: calc(var(--pin) + 8px) 0 96px; }
+      .in-split .suite-pane .tabs { scroll-margin-top: 12px; }
 
       /* A result is said once: a sign, a word and a colour. */
       .suite-badge, .suite-result { font-weight: var(--strong); color: var(--muted); }
@@ -428,13 +433,27 @@
       .suite-mark.bad > i { --hue: var(--bad); }
       .suite-mark.is-passed > i { height: 6px; }
       .suite-mark.is-measured > i { --hue: var(--accent); height: 9px; }
-      .suite-mark:is(.is-unclear, .is-partial, .is-nothing) > i { border: 1px solid var(--hue); background: repeating-linear-gradient(-45deg, var(--hue) 0 2px, transparent 2px 5px); }
+      .suite-mark.is-partial > i { border: 1px solid var(--hue); background: repeating-linear-gradient(-45deg, var(--hue) 0 2px, transparent 2px 5px); }
+      /* No colour is needed to tell these from the striped ones: a diamond, as on the badge, and a broken frame. */
+      .suite-mark.is-unclear > i { width: 15px; justify-self: center; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+      .suite-mark.is-nothing > i { border: 1px dashed var(--hue); background: none; }
       .suite-mark:is(.is-stopped, .is-open) > i { border: 2px solid var(--hue); background: none; }
       .suite-report .suite-mark:is([href]:hover, [aria-current]) { color: var(--ink); background: var(--sel); }
       .suite-mark[aria-current] { font-weight: var(--strong); outline: 2px solid var(--accent); outline-offset: -2px; }
       .suite-report .suite-mark:focus-visible { outline: 2px dotted var(--ink); outline-offset: -2px; }
       .suite-mark[aria-disabled] { opacity: .3; }
       .suite-tip { position: absolute; top: calc(100% + 4px); max-width: 95%; padding: 6px 10px; border-radius: 4px; background: var(--ink); color: var(--panel); font-size: var(--small); pointer-events: none; }
+
+      /* Below the bar with the arrows of the target, which stays in use. */
+      :is(.in-page, .in-split, .in-full) .suite-tip { top: calc(100% + 52px); }
+      .suite-leap { position: absolute; z-index: 1; }
+      .suite-report .suite-leap:not(:focus) { width: 1px; height: 1px; min-height: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); }
+      .suite-report .suite-leap:focus { background: var(--panel); outline: 2px solid var(--accent); outline-offset: 0; }
+      .suite-row { position: relative; }
+      .suite-target:not([aria-current]) + .suite-leap { display: none; }
+      .suite-report .suite-row > .suite-leap:focus { left: 40px; bottom: 2px; min-height: 26px; padding: 2px 8px; font-size: var(--small); }
+      .suite-strip > .suite-leap { left: 0; }
+      .suite-pane-bar > .suite-leap { left: 0; }
 
       /* The list, and the selected target beside it. */
       .in-split .suite-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.14fr); gap: clamp(22px, 3.3vw, 48px); align-items: start; }
@@ -455,9 +474,9 @@
       .suite-duration { text-align: right; white-space: nowrap; }
       .suite-nothing { padding: 24px 0; }
       .suite-pane { container-type: inline-size; min-width: 0; padding: 12px 0 28px; scroll-margin-top: var(--pin); }
-      .in-split .suite-pane { position: sticky; top: var(--pin); max-height: calc(100dvh - var(--pin)); overflow: hidden auto; padding: 12px 8px 28px 4px; scrollbar-width: thin; scrollbar-gutter: stable; }
+      .in-split .suite-pane { position: sticky; top: var(--pin); max-height: max(16rem, 100dvh - max(var(--pin), var(--pane-top, 0px))); overflow: hidden auto; padding: 12px 8px 28px 4px; scrollbar-width: thin; scrollbar-gutter: stable; }
       .in-full .suite-pane { max-width: 1132px; margin: auto; }
-      .suite-pane-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 14px; scroll-margin-top: 12px; }
+      .suite-pane-bar { position: relative; display: flex; align-items: center; gap: 6px; margin-bottom: 14px; scroll-margin-top: 12px; }
       .suite-pane-number { margin-right: auto; color: var(--muted); font: var(--strong) var(--small) var(--mono); text-transform: uppercase; letter-spacing: .05em; }
       .in-page .suite-pane-number { flex: 1; text-align: center; }
       .suite-pager { display: flex; gap: 6px; }
@@ -790,6 +809,33 @@
       } finally {
         document.getElementById("boot-status")?.remove();
       }
+      const app = document.getElementById("app");
+      // What only the finished page tells: where the target beside the list
+      // starts, which gives its height, and whether a phone shows what to do
+      // next without the jump to it. It is measured before each picture.
+      let jump_height = 0;
+      const measure = () => {
+        const root = document.documentElement;
+        const pane = document.querySelector(".in-split .suite-pane");
+        if (pane) root.style.setProperty("--pane-top", `${Math.round(pane.getBoundingClientRect().top)}px`);
+        const jump = document.querySelector(".check-jump")?.parentElement;
+        const next = document.querySelector("[data-testid=check-next]");
+        if (!jump || !next) return;
+        const height = jump.getBoundingClientRect().height;
+        if (height) jump_height = height;
+        const lead = [...next.children].slice(1).find((e) => e.getBoundingClientRect().height > 0) ?? next;
+        const end = lead.getBoundingClientRect().bottom + scrollY + (height ? 0 : jump_height);
+        root.toggleAttribute("data-next-in-view", end <= innerHeight);
+      };
+      new MutationObserver(measure).observe(app, { subtree: true, childList: true, characterData: true, attributeFilter: ["class", "open"] });
+      for (const kind of ["scroll", "resize"]) addEventListener(kind, measure, { passive: true });
+      measure();
+      // A tab near the end of the window opens a panel below it.
+      const reveal = ({ target }) => {
+        const tabs = target.closest?.(".tab") && target.closest(".tabs");
+        if (tabs) requestAnimationFrame(() => tabs.scrollIntoView({ block: "nearest", behavior: "instant" }));
+      };
+      for (const kind of ["click", "keydown"]) app.addEventListener(kind, (event) => { if (kind === "click" || event.key.startsWith("Arrow")) reveal(event); });
       // The list goes away while one target fills the window. When it is back,
       // so is the place in it.
       const report = document.querySelector(".suite-main");

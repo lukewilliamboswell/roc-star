@@ -82,7 +82,7 @@ CheckPage := [].{
 			[
 				Engine.element(
 					"section",
-					[Engine.class("check-section"), Engine.test_id("check-evidence")],
+					[Engine.class("check-section"), Engine.test_id("check-evidence"), Engine.ref("check-evidence"), Engine.attr("tabindex", "-1"), Engine.attr_s("aria-label", props.evidence_title)],
 					[
 						Engine.when(
 							props.has_figure,
@@ -372,6 +372,10 @@ CheckPage := [].{
 						"div",
 						[
 							Engine.class("check-detail"),
+							Engine.attr("id", SuiteLenses.panel_id("details")),
+							# A text alone has nothing that takes the focus.
+							Engine.attr_presence("tabindex", visible.map(|ids| if (ids.len() < 2) Absent else Present("0"))),
+							Engine.attr_presence("aria-labelledby", visible.map2(current, |ids, id| if (ids.len() < 2) Absent else Present(SuiteLenses.tab_id("details", id)))),
 							Engine.attr_presence(
 								"role",
 								visible.map(
