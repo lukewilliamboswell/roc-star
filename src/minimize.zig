@@ -41,6 +41,7 @@ const lists = [_]List{
     .{ .count = &Anywhere.count, .make = &Anywhere.make },
     .{ .count = &Prefixed.count, .make = &Prefixed.make },
     .{ .count = &Pairs.count, .make = &Pairs.make },
+    .{ .count = &Exchanged.count, .make = &Exchanged.make },
 };
 
 /// The size of each block that is removed, by its place, largest first.
@@ -190,6 +191,48 @@ const Pairs = struct {
         return first + middle.len + rest.len;
     }
 };
+
+/// Remove up to four bytes and give one other byte any value. Joining two lists
+/// needs this: the bytes between them go, and the length of one grows.
+const Exchanged = struct {
+    const most = 300_000;
+    const sizes = 4;
+    const values = 256;
+
+    /// The bytes nearest before the removal come first, then those behind it.
+    fn all(n: usize) usize {
+        return if (n < 2) 0 else 2 * (n - 1) *| (n * sizes * values);
+    }
+
+    fn count(n: usize) usize {
+        return @min(all(n), most);
+    }
+
+    fn make(index: usize, payload: []const u8, out: []u8) ?usize {
+        const n = payload.len;
+        const value: u8 = @intCast(index % values);
+        const size = index / values % sizes + 1;
+        const at = index / (values * sizes) % n;
+        const place = index / (values * sizes * n);
+        if (at + size > n) return null;
+        const changed = if (place < n - 1)
+            (if (place + 1 > at) return null else at - (place + 1))
+        else
+            at + size + (place - (n - 1));
+        // Its own value is a removal alone, which is tried before.
+        if (changed >= n or payload[changed] == value) return null;
+        const length = remove(payload, out, at, size).?;
+        out[if (changed < at) changed else changed - size] = value;
+        return length;
+    }
+};
+
+/// Whether the lists leave out some changes, because this input is too long to
+/// try all of them.
+pub fn leavesOut(input: []const u8) bool {
+    const n = input.len - frameLength(input);
+    return Exchanged.all(n) > Exchanged.most or Pairs.widths(n) == 0 or n > Anywhere.small;
+}
 
 fn remove(payload: []const u8, out: []u8, at: usize, size: usize) ?usize {
     @memcpy(out[0..at], payload[0..at]);
@@ -423,6 +466,11 @@ test "the lists have every single removal, a length with its data, and pairs of 
     try expectCandidate(&.{ 9, 2, 1, 1, 1, 2, 2, 2, 9 }, &.{ 9, 1, 2, 2, 2, 9 });
     // Two bytes that are not next to each other.
     try expectCandidate("a1b2c", "abc");
+    // Two lists of two and three become one of five: no byte is lower.
+    try expectCandidate(&.{ 2, 7, 7, 3, 8, 8, 8 }, &.{ 5, 7, 7, 8, 8, 8 });
+    // The byte may also come after what is removed.
+    try expectCandidate(&.{ 7, 7, 3, 8, 8, 8, 2 }, &.{ 7, 7, 8, 8, 8, 5 });
+    try std.testing.expect(!leavesOut("twelve bytes") and leavesOut("thirteen more"));
 }
 
 test "every candidate is shorter, keeps the frame and is the same each time" {

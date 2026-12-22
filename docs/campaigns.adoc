@@ -416,12 +416,14 @@ another reason, `minimize` prints both messages and keeps that input beside the
 result as `OUTPUT.other`.
 
 It removes blocks of bytes, lowers a length together with the data it counts,
-and in a short input also removes two blocks at once. When it has tried every
-such change of the input it holds, and some random ones, it stops and says
-`no smaller input in a complete pass`. An input that needs another kind of change
-can still have a smaller form. When `--time` or `--runs` ends the search first,
-or an input got no verdict, `minimize` says that instead, and a longer search may
-find more. `Ctrl-C` ends it with exit status `130` and keeps what it found.
+removes two blocks at once, and removes up to four bytes while another byte takes
+any value. When it has tried every such change of the input it holds, and some
+random ones, it stops and says `no smaller input in a complete pass`. For an input
+of more than twelve bytes it tries only a part of these changes and says so. An
+input that needs another kind of change can still have a smaller form. When
+`--time` or `--runs` ends the search first, or an input got no verdict,
+`minimize` says that instead, and a longer search may find more. `Ctrl-C` ends it
+with exit status `130` and keeps what it found.
 
 `minimize` and `reduce-corpus` accept `--time`, `--runs`, `--timeout`, and
 `--report-dir`. They default to a 60-second budget and require a positive
