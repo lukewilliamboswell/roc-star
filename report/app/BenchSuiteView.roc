@@ -862,7 +862,7 @@ BenchSuiteView := [].{
 			# Where the top of the page says it, say what holds the cost.
 			Exceeds(limit) => if BenchSuiteView.top_names(data, limit) {
 				match BenchSuiteView.holder(data, metric) {
-					Ok(f) => "At the largest size, ${Fmt.share(f.share)} of the CPU samples are in `${f.name}` or in what it calls."
+					Ok(f) => "At the largest size, ${if (f.share >= 1) "all" else Fmt.share(f.share)} of the CPU samples are in `${f.name}` or in what it calls."
 					Err(NoneStandsOut) => ""
 				}
 			} else {

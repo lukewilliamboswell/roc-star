@@ -250,7 +250,7 @@
         .suite-fold .suite-table td:first-child { font-weight: var(--strong); }
         .suite-fold .suite-table td:nth-child(n + 3) { grid-column: 1 / -1; }
       }
-      .suite-report .check-jump { padding: 6px 0; color: var(--accent); }
+      .suite-report .suite-quiet.check-jump { padding: 6px 0; color: var(--accent); }
       html:has(.suite-report[data-suite-theme=light]) { color-scheme: light; }
       html:has(.suite-report[data-suite-theme=dark]) { color-scheme: dark; }
       html:has(.suite-report[data-suite-theme=system]) { color-scheme: light dark; }
@@ -414,14 +414,14 @@
       /* Room for the longest count, so a filter does not move the marks. */
       :is(.in-split, .in-full) .suite-match-count { min-width: 17ch; }
       .suite-marks { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(var(--marks), minmax(30px, 1fr)); gap: 2px; padding: 3px 1px; overflow-x: auto; scrollbar-width: thin; }
-      .suite-mark { display: grid; grid-template-rows: 11px auto; align-items: end; gap: 5px; height: 42px; padding: 6px 4px 4px; border-radius: 3px; text-align: center; text-decoration: none; font: var(--small)/1.2 var(--mono); }
+      .suite-mark { display: grid; grid-template-rows: 13px auto; align-items: end; gap: 4px; height: 42px; padding: 5px 4px 4px; border-radius: 3px; text-align: center; text-decoration: none; font: var(--small)/1.2 var(--mono); }
       .suite-report .suite-mark { color: var(--muted); }
-      .suite-mark > i { --hue: var(--muted); height: 10px; background: var(--hue); }
+      .suite-mark > i { --hue: var(--muted); height: 13px; background: var(--hue); }
       .suite-mark.good > i { --hue: var(--ok); }
       .suite-mark.limited > i { --hue: var(--warn); }
       .suite-mark.bad > i { --hue: var(--bad); }
-      .suite-mark.is-passed > i { height: 4px; }
-      .suite-mark.is-measured > i { --hue: var(--accent); height: 7px; }
+      .suite-mark.is-passed > i { height: 6px; }
+      .suite-mark.is-measured > i { --hue: var(--accent); height: 9px; }
       .suite-mark:is(.is-unclear, .is-partial, .is-nothing) > i { border: 1px solid var(--hue); background: repeating-linear-gradient(-45deg, var(--hue) 0 2px, transparent 2px 5px); }
       .suite-mark:is(.is-stopped, .is-open) > i { border: 2px solid var(--hue); background: none; }
       .suite-report .suite-mark:is([href]:hover, [aria-current]) { color: var(--ink); background: var(--sel); }
@@ -744,8 +744,18 @@
         .suite-theme > span { display: none; }
         .suite-views { order: 1; flex: 1 1 100%; margin-left: -8px; }
         .in-page .suite-views { display: none; }
+        .suite-views > * { white-space: nowrap; }
         .suite-nav-menu { position: static; }
         .suite-nav-popover { top: calc(100% + 4px); left: 12px; right: 12px; width: auto; max-width: none; }
+      }
+      /* The views and the outcomes stay on one line each. */
+      @media (max-width: 360px) {
+        .suite-report .suite-views, .suite-report .suite-views > *, .suite-report .suite-views button { font-size: var(--small); }
+        .suite-report .suite-views :is(a, button) { padding-left: 4px; padding-right: 4px; }
+        .suite-report .suite-run-heading h1 { font-size: 21px; }
+        .suite-report .suite-outcomes { gap: 4px; }
+        .suite-report .suite-outcomes button { padding: 4px 2px; font-size: var(--small); }
+        .suite-order > span { display: none; }
       }
     </style>
   </head>
