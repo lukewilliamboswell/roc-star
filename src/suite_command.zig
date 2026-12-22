@@ -4585,6 +4585,31 @@ test "an interrupted suite records what it did not finish" {
     try std.testing.expectEqual(0, query.column(1).integer);
 }
 
+test "a passing worker that could not be recorded was stopped by the host" {
+    const fixture = std.mem.span(std.c.getenv("ROC_STAR_SUITE_WORKER_FIXTURE") orelse return error.SkipZigTest);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const scratch = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const path = try testSuiteDbPath(dir, "full.sqlite");
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    // As a disk that is full when the claim arrives.
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'pass','solve','pending');" ++
+        "CREATE TRIGGER full BEFORE INSERT ON solve_claims BEGIN SELECT RAISE(FAIL,'disk is full'); END");
+    const host: Host = .{ .count = probeHostCount, .name = probeHostName, .kind = probeHostKind, .instrumented = false };
+    try std.testing.expectEqual(Status.@"error", try superviseMember(a, fixture, scratch, .{ .id = 1, .name = "pass", .kind = .solve }, &database, .{}, profile.nowNs(), host));
+    var query = try database.prepare("SELECT coalesce(stopped_by,''),coalesce(summary_line,''),(SELECT count(*) FROM v_repair_queue WHERE repair_class='code_defect') FROM targets");
+    defer query.finalize();
+    _ = try query.step();
+    try std.testing.expectEqualStrings("host", query.column(0).text);
+    try std.testing.expect(std.mem.startsWith(u8, query.column(1).text, "Could not record solve_claims"));
+    try std.testing.expectEqual(0, query.column(2).integer);
+}
+
 test "a failed target says why, and one that did not run never blames its rows" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4825,29 +4850,29 @@ test "a supervised worker's stream is recorded in order and its member graded by
     var database = try db.Database.create(path);
     defer database.close();
 
-    const Case = struct { name: []const u8, status: Status, reason: Reason, timeout: ?u64 = null };
+    const Case = struct { name: []const u8, status: Status, reason: Reason, timeout: ?u64 = null, stopped_by: ?StopCause = null };
     const cases = [_]Case{
         .{ .name = "pass", .status = .verified, .reason = .verdict },
         .{ .name = "finding", .status = .finding, .reason = .verdict },
         // A worker that contradicts its verdict, repeats it or sends none broke
         // its protocol: the member is an error, never a pass or a finding.
         .{ .name = "passing-verdict-then-exit-3", .status = .@"error", .reason = .verdict_exit_mismatch },
-        .{ .name = "two-verdicts", .status = .@"error", .reason = .record_error },
+        .{ .name = "two-verdicts", .status = .@"error", .reason = .record_error, .stopped_by = .host },
         .{ .name = "no-verdict-exit-0", .status = .@"error", .reason = .no_verdict },
         .{ .name = "finding-verdict-then-exit-0", .status = .@"error", .reason = .verdict_exit_mismatch },
         // It named no failure, so another program may have ended it.
-        .{ .name = "no-verdict-exit-1", .status = .@"error", .reason = .exit_code },
+        .{ .name = "no-verdict-exit-1", .status = .@"error", .reason = .exit_code, .stopped_by = .signal },
         .{ .name = "truncated", .status = .@"error", .reason = .truncated_frame },
-        .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error },
-        .{ .name = "too-large", .status = .@"error", .reason = .host_error },
-        .{ .name = "unknown-claim", .status = .@"error", .reason = .record_error },
-        .{ .name = "missing-witness", .status = .@"error", .reason = .record_error },
-        .{ .name = "unsent-goal-witness", .status = .@"error", .reason = .record_error },
+        .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error, .stopped_by = .host },
+        .{ .name = "too-large", .status = .@"error", .reason = .host_error, .stopped_by = .host },
+        .{ .name = "unknown-claim", .status = .@"error", .reason = .record_error, .stopped_by = .host },
+        .{ .name = "missing-witness", .status = .@"error", .reason = .record_error, .stopped_by = .host },
+        .{ .name = "unsent-goal-witness", .status = .@"error", .reason = .record_error, .stopped_by = .host },
         .{ .name = "witness-then-example", .status = .verified, .reason = .verdict },
-        .{ .name = "bad-json", .status = .@"error", .reason = .record_error },
+        .{ .name = "bad-json", .status = .@"error", .reason = .record_error, .stopped_by = .host },
         .{ .name = "crash", .status = .@"error", .reason = .signaled },
-        .{ .name = "hang", .status = .@"error", .reason = .deadline, .timeout = 600 },
-        .{ .name = "flood", .status = .@"error", .reason = .deadline, .timeout = 600 },
+        .{ .name = "hang", .status = .@"error", .reason = .deadline, .timeout = 600, .stopped_by = .deadline },
+        .{ .name = "flood", .status = .@"error", .reason = .deadline, .timeout = 600, .stopped_by = .deadline },
     };
     const host: Host = .{ .count = probeHostCount, .name = probeHostName, .kind = probeHostKind, .instrumented = false };
     recording.start(database, .frames, .{ .app = "suite_worker_fixture" });
@@ -4866,7 +4891,7 @@ test "a supervised worker's stream is recorded in order and its member graded by
 
     // Every member's grade is on its `member` record, with the reason for it.
     var graded = try database.prepare(
-        \\SELECT t.name, e.payload ->> 'status', e.payload ->> 'reason', t.status
+        \\SELECT t.name, e.payload ->> 'status', e.payload ->> 'reason', t.status, t.stopped_by
         \\FROM targets t JOIN trace b ON b.target_id = t.target_id AND b.name = 'member' AND b.phase = 'begin'
         \\JOIN trace e ON e.span = b.seq AND e.phase = 'end' ORDER BY t.target_id
     );
@@ -4877,6 +4902,9 @@ test "a supervised worker's stream is recorded in order and its member graded by
         try std.testing.expectEqualStrings(@tagName(case.status), graded.column(1).text);
         try std.testing.expectEqualStrings(@tagName(case.reason), graded.column(2).text);
         try std.testing.expectEqualStrings(@tagName(case.status), graded.column(3).text);
+        // What the host could not record or read is never blamed on the program.
+        const cause = graded.column(4);
+        try std.testing.expectEqualStrings(if (case.stopped_by) |by| @tagName(by) else "", if (cause == .text) cause.text else "");
     }
     try std.testing.expectEqual(.done, try graded.step());
 

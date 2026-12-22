@@ -213,17 +213,21 @@ var coverage_saved: []u8 = &.{};
 /// The minimum over `runs` runs (the first already taken) for the noisy
 /// metrics; exact metrics keep the first run's values.
 pub fn confirm(input: []const u8, first: Costs, runs: u32) Costs {
-    var best = first;
     const live = sancovCounters();
     if (coverage_saved.len != live.len) coverage_saved = std.heap.c_allocator.alloc(u8, live.len) catch &.{};
     const save = coverage_saved.len == live.len;
     if (save) @memcpy(coverage_saved, live);
-    var i: u32 = 1;
-    while (i < runs) : (i += 1) {
-        const again = rerun(input);
-        inline for (.{ Metric.instructions, Metric.ns }) |m| best.set(m, @min(best.get(m), again.costs.get(m)));
-    }
+    const best = least(input, first, runs, rerun);
     if (save) @memcpy(live, coverage_saved);
+    return best;
+}
+
+fn least(input: []const u8, first: Costs, runs: u32, run: *const fn ([]const u8) Measured) Costs {
+    var best = first;
+    for (1..runs) |_| {
+        const again = run(input).costs;
+        inline for (.{ Metric.instructions, Metric.ns }) |m| best.set(m, @min(best.get(m), again.get(m)));
+    }
     return best;
 }
 
@@ -472,21 +476,71 @@ var progress_arg: [32]u8 = undefined;
 // ---------------------------------------------------------------------------
 // Budgets
 
-/// Judge a kept input against every budget. A noisy metric over budget is
-/// measured again and judged on the minimum of `budget.confirm_runs` runs.
-/// A violation prints the finding and takes the host's failure path.
+/// Judge a kept input against every budget. A violation prints the finding
+/// and takes the host's failure path.
 pub fn enforce(input: []const u8, costs: Costs) void {
     if (!budget.active()) return;
-    var violation = budget.check(costs, input.len) orelse return;
-    if (noisy(violation.budget.metric)) {
-        const confirmed = confirm(input, costs, budget.confirm_runs);
-        violation = budget.check(confirmed, input.len) orelse return;
-        violation.runs = budget.confirm_runs;
-    }
+    const violation = overBudget(input, costs, confirm) orelse return;
     flushWitnesses();
     var buffer: [512]u8 = undefined;
     writeFd(2, budget.describe(&buffer, violation));
     host.?.fail();
+}
+
+/// A noisy metric over budget is measured again and judged on the minimum of
+/// `budget.confirm_runs` runs.
+fn overBudget(input: []const u8, costs: Costs, again: *const fn ([]const u8, Costs, u32) Costs) ?budget.Violation {
+    var violation = budget.check(costs, input.len) orelse return null;
+    if (!noisy(violation.budget.metric)) return violation;
+    violation = budget.check(again(input, costs, budget.confirm_runs), input.len) orelse return null;
+    if (noisy(violation.budget.metric)) violation.runs = budget.confirm_runs;
+    return violation;
+}
+
+test "a noisy cost is over its budget only when the least of five runs is" {
+    const runs = struct {
+        var times: []const u64 = &.{};
+        var used: usize = 0;
+
+        fn next(_: []const u8) Measured {
+            var costs: Costs = .{};
+            costs.set(.ns, times[used]);
+            used += 1;
+            return .{ .status = 0, .costs = costs };
+        }
+
+        fn again(input: []const u8, first: Costs, count: u32) Costs {
+            return least(input, first, count, next);
+        }
+
+        fn judge(metric: Metric, first: u64, later: []const u64) ?budget.Violation {
+            times = later;
+            used = 0;
+            var costs: Costs = .{};
+            costs.set(metric, first);
+            return overBudget("input", costs, again);
+        }
+    };
+    const saved = budget.count;
+    defer budget.count = saved;
+    budget.count = 0;
+    try budget.addDeclared(.ns, false, 500);
+    try budget.addDeclared(.allocs, false, 10);
+
+    // One run within the limit is enough, and the fifth still counts.
+    try std.testing.expect(runs.judge(.ns, 900, &.{ 800, 700, 600, 500 }) == null);
+    try std.testing.expectEqual(4, runs.used);
+
+    // A sixth is never asked for.
+    const over = runs.judge(.ns, 900, &.{ 800, 501, 600, 700, 1 }).?;
+    try std.testing.expectEqual(501, over.measured);
+    var text: [512]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, budget.describe(&text, over), "minimum of 5 runs") != null);
+
+    // Within the limit, and for an exact metric, the first run decides.
+    try std.testing.expect(runs.judge(.ns, 500, &.{}) == null);
+    const exact = runs.judge(.allocs, 11, &.{}).?;
+    try std.testing.expect(std.mem.indexOf(u8, budget.describe(&text, exact), "minimum") == null);
 }
 
 // ---------------------------------------------------------------------------
@@ -871,6 +925,38 @@ pub fn observe(input: []const u8, costs: Costs) void {
             const step = feedbackStep(s.metric);
             st.threshold = if (s.per_byte or noisy(s.metric)) v * (1 + step) else @max(v + 1, v * (1 + step));
         }
+    }
+}
+
+test "without cost feedback a dearer input is recorded and does not steer" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const before = .{ worst_dir, feedback, spec_count, specs[0], searching };
+    worst_dir = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer {
+        std.testing.allocator.free(@as([:0]const u8, @ptrCast(worst_dir)));
+        worst_dir, feedback, spec_count, specs[0], searching = before;
+        reservoir_len = 0;
+        execs = 0;
+    }
+    specs[0] = .{ .metric = .allocs, .per_byte = false };
+    spec_count = 1;
+    searching = true;
+    for ([_]bool{ false, true }) |steers| {
+        feedback = steers;
+        states[0] = .{ .printed = std.math.inf(f64) };
+        for ([_]u64{ 5, 3, 9 }, [_]bool{ true, false, true }) |allocs, dearer| {
+            var costs: Costs = .{};
+            costs.set(.allocs, allocs);
+            observe("input", costs);
+            // A slot that is set is what libFuzzer sees as new coverage.
+            try std.testing.expectEqual(steers and dearer, std.mem.indexOfScalar(u8, &slot_counters, 1) != null);
+        }
+        try std.testing.expectEqual(9, states[0].best);
+        clearSlots();
+        states[0].best_input.deinit(std.heap.c_allocator);
+        states[0].history.deinit(std.heap.c_allocator);
+        states[0] = .{};
     }
 }
 
