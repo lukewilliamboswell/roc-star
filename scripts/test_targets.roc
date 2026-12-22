@@ -842,11 +842,24 @@ settled! = |server| {
 killed_suite_step! = |binary, work| {
 	directory = Path.join(work, "suite-killed")
 	Path.create_all!(directory)?
+	_ = Script.command(Path.to_os_str(binary)).output!(["suite", "--db=whole.sqlite", "--only=solve"], directory)?
+	# A second server says that the port is taken, and shows no other address.
+	port_in_use! = |port| {
+		output = Script.command(Path.to_os_str(binary)).output!(["serve", "whole.sqlite", "--no-open", OsStr.from_str("--port=${port.to_str()}")], directory)?
+		printed = "${Str.from_utf8_lossy(output.stdout_bytes)}${Str.from_utf8_lossy(output.stderr_bytes)}"
+		if output.status == Exited(2) and printed.contains("cannot listen on 127.0.0.1:${port.to_str()}") and !printed.contains("token=") {
+			Ok({})
+		} else {
+			Err(StepFailed("`serve --port` with a port in use did not end with exit status 2\n${printed}"))
+		}
+	}
 	ended_early! = |name, end!, verdict| {
 		# With port 0 the printed address has the port that the system chose.
 		server = SuiteServer.start!(Path.to_os_str(binary), ["suite", OsStr.from_str("--db=${name}.sqlite"), "--serve", "--no-open", "--port=0"], directory)?
 		reached = server.get!("/api/suite")
+		taken = port_in_use!(server.port)
 		end!(server)?
+		taken?
 		if (reached.map_ok(|reply| reply.status) ?? 0) != 200 {
 			return Err(StepFailed("the server is not at the address it printed: ${Str.inspect(reached)}"))
 		}
