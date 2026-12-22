@@ -17,7 +17,8 @@ import WitnessView
 ## the source of that code.
 ProfileView := [].{
 	col = ReportTable.column
-	tabs = ["Inputs", "Stacks & source"]
+	# Where the cost went is the question; the inputs say what was run.
+	tabs = ["Stacks & source", "Inputs"]
 
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
@@ -175,16 +176,10 @@ ProfileView := [].{
 	panes : ProfileView.Inputs(ctx, st), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	panes = |p, subject, source, focus| Engine.state(
-		{ of: "", name: "Inputs" },
+		{ of: "", name: "" },
 		|lens| {
-			shown = lens.signal().map2(
-				subject.lift(),
-				|l, id| if l.of == id {
-					l.name
-				} else {
-					"Inputs"
-				},
-			)
+			first = p.document.map(|d| if (ProfileView.series_keys(d).is_empty()) "Inputs" else "Stacks & source")
+			shown = { l: lens.signal(), id: subject.lift(), first: first.lift() }.Engine.Signal.map(|v| if (v.l.of == v.id) v.l.name else v.first)
 			Html.div(
 				"suite-lenses",
 				[
@@ -590,7 +585,7 @@ ProfileView := [].{
 							displayed = offered.map2(series.signal(), ProfileView.series_shown)
 							Html.section(
 								"Profile stacks",
-								"suite-panel",
+								"suite-panel check-figure",
 								[
 									Html.div(
 										"bench-section-head",
@@ -611,7 +606,10 @@ ProfileView := [].{
 											),
 										],
 									),
-									Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")]),
+									Html.div("", [
+										Html.p_s(document.lift().map2(displayed, ProfileView.sampled), [Engine.class("chart-readout"), Engine.test_id("profile-samples")]),
+										Html.p_s(document.lift().map2(displayed, ProfileView.coverage), [Engine.class("check-note"), Engine.test_id("profile-coverage")]),
+									]),
 									DrawFlame.bench_graph(document.lift(), displayed, focus),
 								],
 							)
@@ -639,6 +637,13 @@ ProfileView := [].{
 				),
 			],
 		)
+	}
+
+	## How much was recorded, before how it is shared out.
+	sampled : Decode.Slice, Str -> Str
+	sampled = |data, series| {
+		total = Decode.rows(data, "weights").keep_if(|r| Decode.text(r, "series") == series).fold(0.U64, |n, r| n + Decode.uint(r, "weight"))
+		"${DrawFlame.amount(total, series)} · callers above callees"
 	}
 
 	series_keys : Decode.Slice -> List(Str)

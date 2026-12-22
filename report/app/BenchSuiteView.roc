@@ -454,6 +454,7 @@ BenchSuiteView := [].{
 				Html.div(
 					"narrow-only bench-metrics",
 					[
+						Html.div("bench-metric-row bench-metric-head", ["Metric", "Median", "95% interval"].map(|head| Engine.element("span", [], [Engine.text(head)]))),
 						Engine.each(
 							ready.map(Engine.Rows.by_position),
 							|entry| {
@@ -466,9 +467,15 @@ BenchSuiteView := [].{
 											"summary",
 											[],
 											[
-												Engine.text_s(row.map(|r| Decode.text(r, "metric_label"))),
-												Engine.element("strong", [Engine.class("mono")], [Engine.text_s(row.map(|r| Decode.text(r, "median_fmt")))]),
-												Engine.element("small", [], [Engine.text_s(row.map(BenchSuiteView.interval))]),
+												Engine.element(
+													"span",
+													[Engine.class("bench-metric-row")],
+													[
+														Html.span_s(row.map(|r| Decode.text(r, "metric_label")), []),
+														Html.span_s(row.map(|r| Decode.text(r, "median_fmt")), [Engine.class("mono")]),
+														Html.span_s(row.map(BenchSuiteView.interval), []),
+													],
+												),
 											],
 										),
 										CheckPage.facts(
@@ -490,7 +497,7 @@ BenchSuiteView := [].{
 	interval = |r| if BenchPlots.is_exact(Decode.text(r, "metric")) {
 		"Exact"
 	} else {
-		"95% interval ${Decode.text(r, "ci_low_fmt")} to ${Decode.text(r, "ci_high_fmt")}"
+		"${Decode.text(r, "ci_low_fmt")} to ${Decode.text(r, "ci_high_fmt")}"
 	}
 
 	measurement_table : Signal(ctx, List(Decode.Row)) -> Elem(ctx)

@@ -257,8 +257,11 @@
       .check-section { scroll-margin-top: var(--pin); }
       .check-section:focus { outline: none; }
       .bench-metrics > details { padding: 8px 0; border-bottom: 1px solid var(--line); }
-      .bench-metrics small { display: block; padding-left: 16px; color: var(--muted); }
-      .bench-metrics strong { float: right; }
+      .suite-report .bench-metrics summary { width: auto; margin-left: 18px; list-style-position: outside; }
+      .bench-metric-row { display: grid; grid-template-columns: minmax(0, 1fr) 76px 132px; gap: 0 10px; align-items: baseline; }
+      .bench-metric-row > :nth-child(n + 2) { text-align: right; font-variant-numeric: tabular-nums; }
+      .bench-metric-row > :last-child { color: var(--muted); font-size: var(--small); }
+      .bench-metric-head { margin-left: 18px; color: var(--muted); font-size: var(--small); }
       /* The picture of the evidence, on a surface of its own. What stands on it
          takes the colour of the page. */
       .check-figure { min-width: 0; padding: 16px 18px; border-radius: 4px; background: var(--bg); --surface: var(--bg); }
@@ -634,8 +637,8 @@
       .chart-svg .tick, .chart-svg .title { fill: var(--muted); }
       .chart-svg .title { font-weight: 600; }
       .chart-svg .cell { font-family: var(--mono); pointer-events: none; }
-      .chart-svg .caption { paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke-linejoin: round; font-weight: 600; }
-      .chart-svg .note { paint-order: stroke; stroke: var(--panel); stroke-width: 3px; }
+      .chart-svg .caption { paint-order: stroke; stroke: var(--surface, var(--panel)); stroke-width: 4px; stroke-linejoin: round; font-weight: 600; }
+      .chart-svg .note { paint-order: stroke; stroke: var(--surface, var(--panel)); stroke-width: 3px; }
       .chart-svg .grid { stroke: var(--line); fill: none; }
       .chart-svg .base { stroke: var(--muted); fill: none; opacity: .6; }
       .chart-pin { scroll-margin: 12px; position: absolute; pointer-events: none; border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }

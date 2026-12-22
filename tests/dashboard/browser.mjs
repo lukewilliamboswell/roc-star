@@ -148,7 +148,7 @@ async function check_rules() {
   await press_tab();
   const found = [...failures.splice(0).map((f) => f.rule), ...(await evaluate(audit_source)).map((d) => `${d.rule}: ${d.at}`)].sort();
   const expected = [
-    "axis labels: chart \"repeated ticks\"", "broken word: td.broken", "chart text: chart \"small text\"", "console error",
+    "axis labels: chart \"repeated ticks\"", "broken word: td.broken", "columns: div.bench-metrics.ragged", "chart text: chart \"small text\"", "console error",
     "contrast: chart \"dark bar\"", "contrast: p.faint", "control name: button.nameless", "exception",
     "focus: button.faint-ring", "focus: button.unmarked", "overflow: p.wide", "request",
     "state names: chart \"same names\"", "state overlap: chart \"overlapping states\"", "target size: button.tiny", "text size: p.odd-size",
