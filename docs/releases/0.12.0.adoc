@@ -57,6 +57,15 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
   A profile that is too large or passes a limit is left out, with the reason,
   and the times and counts of its benchmark stay.
 
+=== Compare two recordings
+
+* `TARGET report new.sqlite --against=old.sqlite` lists what a suite no longer
+  checks: targets, examples, goals, rules, claims and mutants that are gone,
+  limits that were loosened, with both values, and smaller bounds. Slower
+  times, another machine and chance are never a loss.
+* It only informs, unless `--fail-on=loss` makes CI fail. Recordings of 0.10 and
+  0.11 can be compared too.
+
 === Dashboard
 
 * Every check page has the same structure: the result and its reason, the

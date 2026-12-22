@@ -699,7 +699,8 @@ no other can hold the target. One that only has to start, or whose speed does
 not matter, builds in less than a second with `"options": ["--opt=dev"]`.
 
 A row must give the same answer on a machine four times slower. End a campaign
-with `--runs` or with its finding, not with `--time`. For a limit, use work that
+with `--runs` or with its finding, not with `--time`, unless the row is about a
+campaign that time ends. For a limit, use work that
 never ends, or a limit several times away from what the work needs on both
 sides. No row runs twice. `setup` prepares files,
 recordings and baselines, and `event` kills a worker or interrupts the program

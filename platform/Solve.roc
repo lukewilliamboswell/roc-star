@@ -4607,6 +4607,23 @@ evaluate_claim_config = |config, certify_override| {
 	evaluate_claim_plan(compiled, given_terms, config, certify_override)
 }
 
+# The values each variable can take. A reader compares them as decimal text,
+# which holds every U64.
+ranges_json : List(Engine.Decl) -> Str
+ranges_json = |decls| Telemetry.array(
+	decls.map(
+		|decl| {
+			(low, high) = match decl.sort {
+				Flag => (0, 1)
+				Number(_) => (decl.lo, decl.hi)
+			}
+			Telemetry.array([Telemetry.string(low.to_str()), Telemetry.string(high.to_str())])
+		},
+	),
+)
+
+expect ranges_json([{ sort: Number(8), lo: 3, hi: 99 }, { sort: Flag, lo: 0, hi: 0 }]) == "[[\"3\",\"99\"],[\"0\",\"1\"]]"
+
 # The status of the claim, and the values that break it.
 ClaimEnd : { status : U8, broken_by : [Broken(List(U64)), Unbroken] }
 
@@ -4646,6 +4663,7 @@ run_claim! = |config, index, certify_override| {
 				("input_bits", size.bits.to_str()),
 				("solver_variables", size.solver_variables.to_str()),
 				("clauses", size.clauses.to_str()),
+				("ranges_json", ranges_json(compiled.decls)),
 			])
 			proposed = match config.query {
 				Find(values) => values

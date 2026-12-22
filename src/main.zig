@@ -979,27 +979,43 @@ fn loadBudgets() void {
     const declared = abi.roc_star_budgets(heldTarget(), selected_target);
     defer declared.decref(&roc_host);
     for (declared.items()) |b| {
-        const Tag = @TypeOf(b.tag);
-        const metric: perf_budget.Metric, const per_byte: bool = switch (b.tag) {
-            Tag.MaxInstructions => .{ .instructions, false },
-            Tag.MaxInstructionsPerByte => .{ .instructions, true },
-            Tag.MaxAllocs => .{ .allocs, false },
-            Tag.MaxAllocsPerByte => .{ .allocs, true },
-            Tag.MaxAllocBytes => .{ .alloc_bytes, false },
-            Tag.MaxAllocBytesPerByte => .{ .alloc_bytes, true },
-            Tag.MaxPeakLiveBytes => .{ .peak_live_bytes, false },
-            Tag.MaxReallocMovedBytes => .{ .realloc_moved_bytes, false },
-            Tag.MaxStackBytes => .{ .stack_bytes, false },
-        };
-        // Every payload is the U64 limit.
-        const limit = b.payload_max_instructions();
-        perf_budget.addDeclared(metric, per_byte, limit) catch |err| {
+        const one = declaredBudget(b);
+        perf_budget.addDeclared(one.metric, one.per_byte, one.limit) catch |err| {
             writeErr("roc-star: invalid budgets declared by Target.with_budget: ");
             writeErr(@errorName(err));
             writeErr("\n");
             std.c._exit(2);
         };
     }
+}
+
+fn declaredBudget(b: anytype) perf_budget.Budget {
+    const Tag = @TypeOf(b.tag);
+    const metric: perf_budget.Metric, const per_byte: bool = switch (b.tag) {
+        Tag.MaxInstructions => .{ .instructions, false },
+        Tag.MaxInstructionsPerByte => .{ .instructions, true },
+        Tag.MaxAllocs => .{ .allocs, false },
+        Tag.MaxAllocsPerByte => .{ .allocs, true },
+        Tag.MaxAllocBytes => .{ .alloc_bytes, false },
+        Tag.MaxAllocBytesPerByte => .{ .alloc_bytes, true },
+        Tag.MaxPeakLiveBytes => .{ .peak_live_bytes, false },
+        Tag.MaxReallocMovedBytes => .{ .realloc_moved_bytes, false },
+        Tag.MaxStackBytes => .{ .stack_bytes, false },
+    };
+    // Every payload is the U64 limit.
+    return .{ .metric = metric, .per_byte = per_byte, .limit = b.payload_max_instructions(), .source = .declared };
+}
+
+/// The same budgets for the recording of a suite, as command-line options.
+fn suiteBudgets(allocator: std.mem.Allocator, index: u64) []const []const u8 {
+    const declared = abi.roc_star_budgets(heldTarget(), index);
+    defer declared.decref(&roc_host);
+    const flags = allocator.alloc([]const u8, declared.items().len) catch outOfMemory();
+    for (flags, declared.items()) |*flag, b| {
+        var buffer: [96]u8 = undefined;
+        flag.* = allocator.dupe(u8, perf_budget.flag(&buffer, declaredBudget(b))) catch outOfMemory();
+    }
+    return flags;
 }
 
 fn goalInventoryError(err: goals.Error, name: []const u8) noreturn {
@@ -1265,6 +1281,7 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
             .mutant_name = &suiteMutantName,
             .mutant_seconds = &suiteMutantSeconds,
             .paired_target = &suitePairedTarget,
+            .budgets = &suiteBudgets,
         });
     } else if (std.mem.eql(u8, command, "report")) {
         recorded_commands.serving_target = &hasTarget;
@@ -1731,6 +1748,8 @@ fn printHelp() void {
         \\                                     run the suite in series and record evidence in SQLite
         \\  TARGET report RESULTS.sqlite [--agent] [--format=json|md] [--target=NAME]
         \\                                     render a saved suite database for an agent or script
+        \\  TARGET report NEW.sqlite --against=OLD.sqlite [--fail-on=loss]
+        \\                                     list what a suite no longer checks compared with an earlier recording
         \\  TARGET serve RESULTS.sqlite [--port=N] [--no-open]
         \\                                     open a saved suite report
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls
