@@ -36,6 +36,21 @@ Decode := [].{
 	rows : Decode.Slice, Str -> List(Decode.Row)
 	rows = |data, key| data.find_first(|(k, _)| k == key).map_ok(|(_, list)| list) ?? []
 
+	## Sections this page needs that the server did not send. The server sends
+	## every section, empty when the recording has no such data, so an absent
+	## one is a fault to show and never the same as "none".
+	missing : Decode.Slice, List(Str) -> List(Str)
+	missing = |data, keys| keys.keep_if(|key| data.find_first(|(k, _)| k == key).is_err())
+
+	expect Decode.missing([("target", []), ("claims", [])], ["target", "claims", "commands"]) == ["commands"]
+
+	## A column written only by newer versions of roc-star.
+	recorded : Decode.Row, Str -> Str
+	recorded = |row, key| {
+		value = Decode.text(row, key)
+		if value.is_empty() { "Not recorded" } else { value }
+	}
+
 	first : Decode.Slice, Str -> Decode.Row
 	first = |data, key| Decode.rows(data, key).first() ?? []
 
