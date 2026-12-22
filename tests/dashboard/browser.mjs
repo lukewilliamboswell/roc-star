@@ -319,7 +319,7 @@ async function check_overview(server, when) {
     const row = rows[target.target_id];
     if (!row) { fail(at, "fact", `no row for ${target.kind} "${target.name}"`); continue; }
     if (!row.includes(target.name)) fail(at, "fact", `the row for target ${target.target_id} does not name "${target.name}"`);
-    if (!row.includes(`Target ${String(target.target_id).padStart(2, "0")} `)) fail(at, "fact", `the row for "${target.name}" does not have its number ${target.target_id}: "${row}"`);
+    if (!row.startsWith(`Target ${String(target.target_id).padStart(2, "0")}${target.name}`)) fail(at, "fact", `the row for "${target.name}" does not have its number ${target.target_id}: "${row}"`);
     if (target.kind === "solve") {
       const other = await server.sql(`SELECT verdict FROM solve_claims WHERE target_id=${target.target_id} AND verdict<>'Proved'`);
       if (other.length && /✓ ?Proved|\bProved\b/.test(row)) fail(at, "verdict", `the row for "${target.name}" says Proved, and its verdict is ${other[0].verdict}`);
@@ -357,9 +357,13 @@ async function visit_target(server, target) {
     all += ` ${await body_text()}`;
     badges += ` | ${await badge_text()}`;
     for (const state of await evaluate(drawn_states_source)) states.add(state);
-    // Beside the list there is the least room for the evidence.
-    await look({ ...views[0], width: 1000 });
-    for (const cut of await evaluate(cut_off_source)) fail(where, "cut off", `${cut} is wider than its place beside the list`);
+    // Beside the list there is less room for the evidence, and least of all in
+    // the narrowest window that has a list. A diagram of states keeps its size
+    // there, so that its labels stay readable, and scrolls.
+    for (const width of [views[0].width, 1000]) {
+      await look({ ...views[0], width });
+      for (const cut of await evaluate(cut_off_source)) if (width > 1000 || !cut.includes(".tall")) fail(`${where} (${width} px)`, "cut off", `${cut} is wider than its place beside the list`);
+    }
     await look(views[0]);
     const alert = await evaluate("[...document.querySelectorAll('[role=alert],.status.error')].filter((e) => e.checkVisibility()).map((e) => e.innerText)[0] ?? null");
     if (alert) fail(where, "error shown", clean(alert));

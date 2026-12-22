@@ -385,7 +385,7 @@ BenchSuiteView := [].{
 
 	measurements : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 	measurements = |rows| {
-		ready = rows.map(BenchSuiteView.with_words)
+		ready = rows.map(|rs| rs.map(BenchSuiteView.with_cells))
 		Html.div(
 			"",
 			[
@@ -449,24 +449,31 @@ BenchSuiteView := [].{
 		rows,
 	)
 
-	with_words : List(Decode.Row) -> List(Decode.Row)
-	with_words = |rs| rs.map(
-		|r| {
-			m = Decode.text(r, "metric")
-			fmt = |k| BenchSuiteView.format_measure(Decode.number(r, k).map_err(|_| Missing), m)
-			bound = |k| if (BenchPlots.is_exact(m)) "not applicable" else fmt(k)
-			r.concat([
-				("metric_label", friendly(m)),
-				("accuracy", BenchSuiteView.accuracy(m)),
-				("median_fmt", fmt("median")),
-				("q1_fmt", fmt("q1")),
-				("q3_fmt", fmt("q3")),
-				("mad_fmt", fmt("mad")),
-				("ci_low_fmt", bound("ci_low")),
-				("ci_high_fmt", bound("ci_high")),
-			])
-		},
-	)
+	## The cells of one metric. A count is exact, so it has no interval.
+	with_cells : Decode.Row -> Decode.Row
+	with_cells = |r| {
+		m = Decode.text(r, "metric")
+		fmt = |k| BenchSuiteView.format_measure(Decode.number(r, k).map_err(|_| Missing), m)
+		bound = |k| if (BenchPlots.is_exact(m)) "not applicable" else fmt(k)
+		r.concat([
+			("metric_label", friendly(m)),
+			("accuracy", BenchSuiteView.accuracy(m)),
+			("median_fmt", fmt("median")),
+			("q1_fmt", fmt("q1")),
+			("q3_fmt", fmt("q3")),
+			("mad_fmt", fmt("mad")),
+			("ci_low_fmt", bound("ci_low")),
+			("ci_high_fmt", bound("ci_high")),
+		])
+	}
+
+	expect {
+		row = |metric| [("metric", metric), ("median", "4"), ("q1", "4"), ("q3", "4"), ("ci_low", "3"), ("ci_high", "5")]
+		ends = |metric| ["ci_low_fmt", "ci_high_fmt"].map(|key| Decode.text(BenchSuiteView.with_cells(row(metric)), key))
+		last = |metric| BenchSuiteView.scenario_cells(row(metric)).last()
+		ends("allocs") == ["not applicable", "not applicable"] and ends("ns") == ["3 ns", "5 ns"]
+			and last("allocs") == Ok("not applicable") and last("ns") == Ok("3 ns to 5 ns")
+	}
 
 	accuracy : Str -> Str
 	accuracy = |metric| if metric == "instructions" or metric == "cycles" {
@@ -682,6 +689,18 @@ BenchSuiteView := [].{
 		{ rate, text: "${Fmt.share(rate)} of samples reached the benchmark entry${caveat} · ${Decode.uint(r, "unwind_dropped").to_str()} dropped · ${Decode.uint(r, "unwind_too_deep").to_str()} too deep · ${Decode.uint(r, "unwind_rule_misses").to_str()} unwind rule misses" }
 	}
 
+	scenario_cells : Decode.Row -> List(Str)
+	scenario_cells = |r| {
+		name = Decode.text(r, "metric")
+		render = |key| BenchSuiteView.format_measure(Decode.number(r, key).map_err(|_| Missing), name)
+		range = |lo, hi| if Decode.text(r, lo).is_empty() or Decode.text(r, hi).is_empty() {
+			"—"
+		} else {
+			"${render(lo)} to ${render(hi)}"
+		}
+		[friendly(name), BenchSuiteView.accuracy(name), render("median"), range("q1", "q3"), if (BenchPlots.is_exact(name)) "not applicable" else range("ci_low", "ci_high")]
+	}
+
 	scenario_summary : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	scenario_summary = |metrics| Html.div(
@@ -694,18 +713,7 @@ BenchSuiteView := [].{
 					ReportTable.view(
 						["Metric", "Accuracy", "Median", "Middle 50%", "95% interval"],
 						metrics.map(
-							|rows| rows.map(
-								|r| {
-									name = Decode.text(r, "metric")
-									render = |key| BenchSuiteView.format_measure(Decode.number(r, key).map_err(|_| Missing), name)
-									range = |lo, hi| if Decode.text(r, lo).is_empty() or Decode.text(r, hi).is_empty() {
-										"—"
-									} else {
-										"${render(lo)} to ${render(hi)}"
-									}
-									[friendly(name), BenchSuiteView.accuracy(name), render("median"), range("q1", "q3"), if (BenchPlots.is_exact(name)) "not applicable" else range("ci_low", "ci_high")]
-								},
-							),
+							|rows| rows.map(BenchSuiteView.scenario_cells),
 						),
 					),
 				],
@@ -819,6 +827,8 @@ BenchSuiteView := [].{
 	expect {
 		data = [("run_meta", [[("instrumented", "1")]])]
 		BenchSuiteView.provenance(data, "cpu_ns").contains("instrumentation") and !BenchSuiteView.provenance(data, "alloc_bytes").contains("instrumentation") and !BenchSuiteView.provenance([], "ns").contains("instrumentation")
+			# Two clocks, and the reader sees which of them counts the waits.
+			and BenchSuiteView.provenance([], "cpu_ns").contains("without waits") and BenchSuiteView.provenance([], "ns").contains("waits included")
 	}
 
 	## Another cost that grows faster than the plotted one and than linearly.

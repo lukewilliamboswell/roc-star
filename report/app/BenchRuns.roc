@@ -66,8 +66,13 @@ BenchRuns := [].{
 									"suite-lenses",
 									[
 										Engine.element("h4", [Engine.test_id("bench-runs-shown")], [Engine.text_s({ sent: sent.lift().lift(), slowest: slowest.lift().lift(), timing: timing.lift().lift() }.Engine.Signal.map(|v| BenchRuns.scope(v.sent, v.slowest, v.timing)))]),
-										Html.p("Point at a run, or move to it with the arrow keys, to follow it in every chart. The dashed line is the median of all runs.", "muted"),
-										Html.p_s({ sent: sent.lift().lift(), timing: timing.lift().lift() }.Engine.Signal.map(|v| BenchRuns.sample_words(v.sent, v.timing)), [Engine.class("muted"), Engine.test_id("bench-sample-note")]),
+										Html.div(
+											"",
+											[
+												Html.p("Point at a run, or move to it with the arrow keys, to follow it in every chart.", "muted"),
+												Html.p_s({ sent: sent.lift().lift(), timing: timing.lift().lift() }.Engine.Signal.map(|v| BenchRuns.sample_words(v.sent, v.timing)), [Engine.class("muted"), Engine.test_id("bench-sample-note")]),
+											],
+										),
 										Engine.when(
 											middle.map(|m| m.is_ok()),
 											|| Html.div(
@@ -315,7 +320,7 @@ BenchRuns := [].{
 			height: 90,
 			x: { ..ChartFrame.axis("Run", "", points.map(|p| p.x)), whole: True },
 			y: ChartFrame.axis(name.title, unit, ys),
-			marks: [RuleY(middle, "Median ${BenchRuns.format_cell(key, middle)}", "var(--muted)")].concat(parts.map(|part| Poly(part, ChartFrame.line("var(--c0)", 1.5)))).concat(named_point).concat(current.map(|p| RuleX(p.x, "", "var(--ink)"))).concat(
+			marks: [RuleY(middle, "", "var(--muted)")].concat(parts.map(|part| Poly(part, ChartFrame.line("var(--c0)", 1.5)))).concat(named_point).concat(current.map(|p| RuleX(p.x, "", "var(--ink)"))).concat(
 				points.map(
 					|p| Sign(
 						p.x,
@@ -331,6 +336,8 @@ BenchRuns := [].{
 			),
 			hits: points.map(|p| { id: p.id, label: "Run ${p.id} · ${name.title} ${BenchRuns.format_cell(key, p.y)}", x: p.x, y: p.y, reach: Above }),
 			selected: picked,
+			# In the plot this text would lie on the runs, which are most dense here.
+			keys: [{ label: "Median of all runs: ${BenchRuns.format_cell(key, middle)}", symbol: Dashed, color: "var(--muted)" }],
 		}
 	}
 
@@ -477,14 +484,13 @@ expect {
 		[],
 		|out, m| match m {
 			Note(_, _, text, _) => out.append(text)
-			RuleY(_, text, _) => out.append(text)
 			_ => out
 		},
 	)
 	whole = drawn(Err(Nothing))
 	zoomed = drawn(middle)
-	lines(whole) == [5] and notes(whole) == ["Median 6 ns", "Run 2: 900 ns"]
-		and lines(zoomed) == [2, 2] and notes(zoomed) == ["Median 6 ns"] and zoomed.hits.len() == 4
+	lines(whole) == [5] and notes(whole) == ["Run 2: 900 ns"] and whole.keys.map(|k| k.label) == ["Median of all runs: 6 ns"]
+		and lines(zoomed) == [2, 2] and notes(zoomed).is_empty() and zoomed.hits.len() == 4
 		and BenchRuns.zoom_words(middle, True) == "The wall-time chart shows 5 ns to 7 ns. 921 runs are outside this range."
 		and BenchRuns.zoom_words(middle, False).is_empty()
 		and BenchRuns.middle_of([("middle", [[("lo", "5"), ("hi", "7"), ("below", "0"), ("above", "0")]])]).is_err() and BenchRuns.middle_of([]).is_err()

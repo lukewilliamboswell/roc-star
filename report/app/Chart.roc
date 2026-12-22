@@ -88,8 +88,12 @@ Chart := [].{
 	layout_ext : Str, Str, Str, Chart.Scale, Chart.Style, List(Chart.Point), Str, Try({ y : F64, label : Str }, [NoCeiling]) -> Chart.Layout
 	layout_ext = |_, x_label, y_label, scale_, style, points, selected_id, ceiling| {
 		ps = points.fold([], |out, p| out.concat(Chart.scale(p, scale_)))
+		x_name = Chart.unit_of(x_label)
+		y_name = Chart.unit_of(y_label.replace_each(" / byte", "").replace_each(" / unit", ""))
+		no_x = if (scale_ == Linear) 0 else points.keep_if(|p| p.x <= 0).len()
+		zeros = ChartFrame.zeros({ total: points.len(), x: x_name.title, no_x, y: y_name.title, no_y: points.len() - ps.len() - no_x })
 		if ps.is_empty() {
-			return ChartFrame.none("No measurements for this view.")
+			return ChartFrame.none(if (points.is_empty()) "No measurements for this view." else zeros)
 		}
 		xs = ps.map(|p| p.x)
 		ys = ps.map(|p| p.y)
@@ -101,8 +105,6 @@ Chart := [].{
 			}
 			Err(NoCeiling) => []
 		}
-		x_name = Chart.unit_of(x_label)
-		y_name = Chart.unit_of(y_label.replace_each(" / byte", "").replace_each(" / unit", ""))
 		per = if y_label.ends_with(" / byte") {
 			" per byte"
 		} else if y_label.ends_with(" / unit") {
@@ -150,15 +152,10 @@ Chart := [].{
 				Sign(p.x, p.y, Chart.symbol(p.series), Chart.color(p.series))
 			},
 		)
-		omitted = points.len() - ps.len()
-		note = if omitted == 0 {
-			""
-		} else {
-			" ${Fmt.plural(omitted, "value", "values")} of zero cannot be shown on this scale."
-		}
 		{
 			..ChartFrame.blank,
-			about: "${Chart.about(ps.len(), x_name, xs, "${y_name.title}${per}", y_name.unit, ys)}${note}",
+			about: Chart.about(ps.len(), x_name, xs, "${y_name.title}${per}", y_name.unit, ys),
+			aside: zeros,
 			x: { ..bare_x, log: x_log, whole: Chart.is_whole(xs) },
 			y: { ..bare_y, log: scale_ == Log10, whole: Chart.is_whole(ys) and scale_ != NormalizedPerX },
 			marks: lines.concat(limit.map(|c| RuleY(c.y, c.label, "var(--bad)"))).concat(marks),
@@ -225,5 +222,15 @@ expect {
 	frame.y.whole and laid.ticks.map(|t| t.label) == ["17", "18"]
 }
 
-## Zero has no place on a log axis, and the summary says it was left out.
-expect Chart.layout("t", "Clauses", "Conflicts", Log10, Dots, [{ x: 1, y: 0, label: "", id: "a", series: 0 }, { x: 2, y: 8, label: "", id: "b", series: 0 }]).about.contains("1 value of zero")
+## A zero is a measurement. A scale without a place for it says so below the
+## chart, and says it instead of "no measurements" when nothing is left.
+expect {
+	at = |scale_, sizes| Chart.layout("t", "Input size (bytes)", "Requested bytes", scale_, Dots, sizes.map(|(x, y)| { x, y, label: "", id: "a", series: 0 }))
+	shown = |frame| (frame.hits.len(), frame.aside, if (frame.marks.is_empty()) frame.empty else "")
+	shown(at(Log10, [(1, 0), (2, 8), (0, 8)])) == (1, "Input size: 1 of 3 points is zero, which this scale cannot show. Requested bytes: 1 of 3 points is zero, which this scale cannot show.", "")
+		and shown(at(Log10, [(1, 0), (2, 0)])) == (0, "", "Requested bytes: all 2 points are zero, which this scale cannot show.")
+		and shown(at(Log10, [(0, 0)])) == (0, "", "Input size: the only point is zero, which this scale cannot show.")
+		and shown(at(NormalizedPerX, [(1, 0), (0, 5)])) == (1, "Input size: 1 of 2 points is zero, which this scale cannot show.", "")
+		and shown(at(Linear, [(1, 0), (0, 5)])) == (2, "", "")
+		and shown(at(Log10, [])) == (0, "", "No measurements for this view.")
+}

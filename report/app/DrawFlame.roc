@@ -337,22 +337,31 @@ DrawFlame := [].{
 							|| Engine.text(""),
 						),
 						Engine.when(
-							Engine.const(!diff),
-							|| Html.p_s({ trees, zoom, series: series.lift() }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")]),
-							|| Engine.text(""),
-						),
-						Engine.when(
-							opts.map(|o| o.fold),
-							|| Html.p_s(
-								{ data: data.lift(), series: series.lift() }.Engine.Signal.map(
-									|d| if diff {
-										DrawFlame.kept_weight
+							opts.map(|o| o.fold or !diff),
+							|| Html.div(
+								"",
+								[
+									if diff {
+										Engine.text("")
 									} else {
-										whole = DrawFlame.tree(DrawFlame.indexed(d.data), d.series, |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
-										"${DrawFlame.kept_weight} ${DrawFlame.attribution(whole, d.series)}"
+										Html.p_s({ trees, zoom, series: series.lift() }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")])
 									},
-								),
-								[Engine.class("muted"), Engine.test_id("flame-attribution")],
+									Engine.when(
+										opts.map(|o| o.fold),
+										|| Html.p_s(
+											{ data: data.lift(), series: series.lift() }.Engine.Signal.map(
+												|d| if diff {
+													DrawFlame.kept_weight
+												} else {
+													whole = DrawFlame.tree(DrawFlame.indexed(d.data), d.series, |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
+													"${DrawFlame.kept_weight} ${DrawFlame.attribution(whole, d.series)}"
+												},
+											),
+											[Engine.class("muted"), Engine.test_id("flame-attribution")],
+										),
+										|| Engine.text(""),
+									),
+								],
 							),
 							|| Engine.text(""),
 						),
@@ -430,7 +439,7 @@ DrawFlame := [].{
 		} else if rest == 0 {
 			"All of it, ${said(total)}, passed through named app functions."
 		} else {
-			"${said(named_)} of ${said(total)} (${Fmt.share(named_.to_f64() / total.to_f64())}) passed through named app functions, and ${said(rest)} did not.${maybe}"
+			"${if (series.contains("bytes")) said(named_) else Fmt.grouped(named_)} of ${said(total)} (${Fmt.share(named_.to_f64() / total.to_f64())}) passed through named app functions, and ${said(rest)} did not.${maybe}"
 		}
 	}
 
@@ -812,7 +821,7 @@ expect {
 	folded = built([("1", "6"), ("2", "3"), ("3", "1")], True)
 	said([("1", "6")], "cpu") == "All of it, 6 samples, passed through named app functions."
 		and said([("3", "2")], "allocs") == "No allocation calls were attributed to named app functions. 2 allocation calls were recorded elsewhere."
-		and said([("1", "6"), ("2", "3"), ("3", "1")], "cpu") == "6 samples of 10 samples (60.0%) passed through named app functions, and 4 samples did not. For 3 samples the recording has code of unknown origin."
+		and said([("1", "6"), ("2", "3"), ("3", "1")], "cpu") == "6 of 10 samples (60.0%) passed through named app functions, and 4 samples did not. For 3 samples the recording has code of unknown origin."
 		# Collapsing keeps the whole weight, and the two addresses of one stack count once.
 		and folded.grand_total == 10 and DrawFlame.nameless(folded, 2) == "2 addresses without a name, in 30.0% of the total"
 		and DrawFlame.ranked(folded).keep_if(|r| r.address).len() == 2 and DrawFlame.ranked(folded).len() == 4
