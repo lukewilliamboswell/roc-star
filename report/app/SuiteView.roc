@@ -60,22 +60,6 @@ SuiteView := [].{
 		{ id: Unrecorded, title: "Not recorded", one: "has no recorded result", many: "have no recorded result" },
 	]
 
-	## The parts of the list, in order. The first is the work to do.
-	parts : List({ title : Str, of : List(Outcome.Group) })
-	parts = [
-		{ title: SuiteView.attention, of: SuiteView.needs_attention },
-		{ title: "Running", of: [Running] },
-		{ title: "Pending", of: [Pending] },
-		{ title: "No result", of: [NoResult] },
-		{ title: "Not run", of: [NotRun] },
-		{ title: "No recording to replay", of: [NoRecording] },
-		{ title: "NIL targets to check", of: [Nil] },
-		{ title: "With limits", of: [Limited] },
-		{ title: "Not recorded", of: [Unrecorded] },
-		{ title: "Passed", of: [Passed] },
-		{ title: "Measured", of: [Measured] },
-	]
-
 	attention = "Needs attention"
 
 	needs_attention : List(Outcome.Group)
@@ -155,17 +139,6 @@ SuiteView := [].{
 		}
 	}
 
-	## Every result that there is, so that each target is counted once.
-	counts : Decode.Slice, List(Decode.Row) -> Str
-	counts = |data, rows| {
-		all = SuiteView.tally(data, rows)
-		if all.len() < 2 {
-			""
-		} else {
-			"Of ${Fmt.plural(rows.len(), "target", "targets")}, ${SuiteView.said(all, "")}."
-		}
-	}
-
 	## The headline where there is room for a few words, such as a browser tab.
 	short_headline : Decode.Slice, List(Decode.Row) -> Str
 	short_headline = |data, rows| {
@@ -196,19 +169,51 @@ SuiteView := [].{
 			and found("Needs attention") == found("Failed") + found("Inconclusive") + found("Stopped early")
 			and ["Failed", "Inconclusive", "Stopped early", "Not run", "NIL targets to check", "Not recorded"].all(|word| SuiteView.visible(data, rows, "", word, "").all(|r| Outcome.target(data, r).badge == word))
 			and SuiteView.headline(data, rows) == "4 targets need attention"
-			and SuiteView.counts(data, rows) == "Of 8 targets, 2 failed, 1 was inconclusive, 1 stopped early, 1 had limits, 1 was not run, 1 had nothing to check and 1 has no recorded result."
+			and SuiteView.outcomes(data, rows) == [{ word: "Failed", label: "2 failed", sign: "is-failed bad" }, { word: "Inconclusive", label: "1 inconclusive", sign: "is-unclear limited" }, { word: "Stopped early", label: "1 stopped early", sign: "is-stopped bad" }]
 			and SuiteView.short_headline(data, rows) == "4 of 8 targets need attention"
 	}
 
 	expect {
 		row = |id, status, trust| [("target_id", id), ("kind", "profile"), ("status", status), ("trust_level", trust)]
-		words = |rows| [SuiteView.headline([("targets", rows)], rows), SuiteView.counts([("targets", rows)], rows), SuiteView.short_headline([("targets", rows)], rows)]
-		words([row("1", "passed_bounded", "full")]) == ["Nothing failed, but 1 target had limits", "", "Nothing failed, but 1 target had limits"]
+		words = |rows| [SuiteView.headline([("targets", rows)], rows), SuiteView.short_headline([("targets", rows)], rows)]
+		words([row("1", "passed_bounded", "full")]) == ["Nothing failed, but 1 target had limits", "Nothing failed, but 1 target had limits"]
 			and words([row("1", "from_the_future", "full")]).first() == Ok("1 target has no recorded result")
-			and words([row("1", "verified", "full"), row("2", "verified", "full")]) == ["Every target was measured", "", "Every target was measured"]
-			and words([row("1", "finding", "full")]) == ["1 target needs attention", "", "1 of 1 target needs attention"]
-			and words([row("1", "finding", "full"), row("2", "verified", "full")]).get(1) == Ok("Of 2 targets, 1 failed and 1 was measured.")
+			and words([row("1", "verified", "full"), row("2", "verified", "full")]) == ["Every target was measured", "Every target was measured"]
+			and words([row("1", "finding", "full")]) == ["1 target needs attention", "1 of 1 target needs attention"]
 	}
+
+	## The results behind the headline, each with its count. They add up to it.
+	outcomes : Decode.Slice, List(Decode.Row) -> List({ word : Str, label : Str, sign : Str })
+	outcomes = |data, rows| SuiteView.tally(data, rows).keep_if(|c| SuiteView.needs_attention.contains(c.id)).map(
+		|c| {
+			tone = match c.id {
+				Failed | Stopped => "bad"
+				_ => "limited"
+			}
+			{ word: c.title, label: "${Fmt.grouped(c.count)} ${Outcome.lower_first(c.title)}", sign: "${Outcome.sign(c.id)} ${tone}" }
+		},
+	)
+
+	## The choices of the kind filter that the run has, each with what it finds
+	## together with the other filters.
+	kind_choices : Decode.Slice, List(Decode.Row), SuiteView.Panel -> List(Str)
+	kind_choices = |data, rows, s| {
+		found = SuiteView.visible(data, rows, "", s.outcome, s.query)
+		of = |list, prefix| list.keep_if(|r| Outcome.kind_of(data, r).starts_with(prefix)).len()
+		SuiteView.filters.keep_if(|(prefix, _)| prefix.is_empty() or of(rows, prefix) > 0).map(
+			|(prefix, label)| if prefix.is_empty() {
+				SuiteView.every_kind
+			} else {
+				"${label} (${Fmt.grouped(of(found, prefix))})"
+			},
+		)
+	}
+
+	every_kind = "All kinds"
+
+	## The kind that a choice stands for.
+	kind_of_choice : Str -> Str
+	kind_of_choice = |label| SuiteView.filters.find_first(|(_, name)| name == SuiteView.choice(label)).map_ok(|(prefix, _)| prefix) ?? ""
 
 	## The choices of the result filter: the work to do, then each result that
 	## `rows` have. Those are the rows that the other filters leave. The one that
@@ -292,12 +297,12 @@ SuiteView := [].{
 		page = |status, first| {
 			rows = [[("target_id", "1"), ("kind", "fuzz"), ("status", first)], [("target_id", "2"), ("kind", "profile"), ("status", "pending")]]
 			data = [("run_meta", [[("status", status)]]), ("targets", rows)]
-			(SuiteView.headline(data, rows), SuiteView.counts(data, rows), SuiteView.run_state(data, rows))
+			(SuiteView.headline(data, rows), SuiteView.run_state(data, rows))
 		}
-		page("running", "running") == ("2 targets have no result", "", "The run did not finish, or is still going.")
-			and page("interrupted", "error") == ("1 target needs attention", "Of 2 targets, 1 stopped early and 1 was not run.", "The run was stopped before every target ran.")
-			and page("error", "running") == ("2 targets were not run", "", "The run ended before every target ran.")
-			and page("ok", "finding").2 == "The run ended before every target ran."
+		page("running", "running") == ("2 targets have no result", "The run did not finish, or is still going.")
+			and page("interrupted", "error") == ("1 target needs attention", "The run was stopped before every target ran.")
+			and page("error", "running") == ("2 targets were not run", "The run ended before every target ran.")
+			and page("ok", "finding").1 == "The run ended before every target ran."
 	}
 	expect {
 		page = |gone| {
@@ -308,18 +313,6 @@ SuiteView := [].{
 		page("0") == ("1 target is running and 1 has not started", "The run is still going. New results appear here.", ["This target is running now.", "This target has not started yet."])
 			and page("1") == ("2 targets were not run", "The run ended before every target ran.", ["The run ended before this target did, so it has no result.", "The run ended before this target did, so it has no result."])
 	}
-
-	## A control that keeps its room while it has nothing to do.
-	shown_when : Signal(ctx, Bool) -> Engine.Attr(ctx)
-	shown_when = |useful| Engine.class_s(
-		useful.map(
-			|yes| if yes {
-				""
-			} else {
-				"suite-idle"
-			},
-		),
-	)
 
 	row_time : Decode.Row -> Str
 	row_time = |row| {
@@ -415,101 +408,6 @@ SuiteView := [].{
 				],
 			),
 			|| Engine.text(""),
-		)
-	}
-
-	## The rows of one part of the list. `said` is a cause that several of them
-	## have in common. It is said once, above them.
-	Part : { said : Str, rows : List(Decode.Row) }
-
-	split_shared : Decode.Slice, List(Decode.Row) -> { apart : SuiteView.Part, together : SuiteView.Part }
-	split_shared = |data, rows| {
-		causes = Outcome.run_limits(data).keep_if(|l| l.weight != Scope).map(|l| l.says)
-		shares = |row| {
-			reading = Outcome.target(data, row)
-			reading.is == Limited and causes.contains(reading.sentence)
-		}
-		alike = rows.keep_if(shares)
-		cause = alike.first().map_ok(|r| Outcome.target(data, r).sentence) ?? ""
-		if alike.len() > 1 and alike.all(|r| Outcome.target(data, r).sentence == cause) {
-			{ apart: { said: "", rows: rows.drop_if(shares) }, together: { said: cause, rows: alike } }
-		} else {
-			{ apart: { said: "", rows }, together: { said: "", rows: [] } }
-		}
-	}
-
-	## What a row says below its result. What is said above the row is left
-	## out, and a limit that only this check has takes its place.
-	row_reason : Decode.Slice, Decode.Row, Str -> Str
-	row_reason = |data, row, told| {
-		sentence = Outcome.target(data, row).sentence
-		if told.is_empty() or sentence != told {
-			sentence
-		} else {
-			Str.join_with(Outcome.own_limits(data, row).keep_if(|l| l.weight != Scope).map(|l| l.says), " ")
-		}
-	}
-
-	## One cause is said once for the rows that share it, and on the row when
-	## there is only one. A limit of the row's own is never left out.
-	expect {
-		row = |id| [("target_id", id), ("kind", "profile"), ("status", "verified"), ("trust_level", "full")]
-		note = [("target_id", "2"), ("severity", "caveat"), ("code", "stacks_incomplete"), ("message", "Only 58% of the CPU samples have a stack.")]
-		data = [("run_meta", [[("instrumented", "1")]]), ("notes", [note])]
-		both = SuiteView.split_shared(data, [row("1"), row("2")]).together
-		alone = SuiteView.split_shared(data, [row("2")])
-		both.said.starts_with("Fuzzing instrumentation was on")
-			and both.rows.map(|r| SuiteView.row_reason(data, r, both.said)) == ["", "Only 58% of the CPU samples have a stack."]
-			and alone.together.rows.is_empty()
-			and alone.apart.rows.map(|r| SuiteView.row_reason(data, r, alone.apart.said).starts_with("Fuzzing instrumentation was on")) == [True]
-	}
-
-	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str), Engine.Cell(st, Str), Signal(ctx, Str) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	check_row = |data, item, token, ahead, told| {
-		href = item.map2(token, SuiteView.target_href)
-		reading = data.map2(item, Outcome.target)
-		limit = data.map2(item, Outcome.limit_beside_failure)
-		Engine.element(
-			"a",
-			[
-				Engine.attr_s("href", href),
-				Engine.class("suite-target"),
-				Engine.ref_s(item.map(|r| SuiteView.row_ref(Decode.text(r, "target_id")))),
-				Engine.test_id("suite-target"),
-				Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)])),
-				Engine.on("focus", Engine.handle_by(href, |to, _| [ahead.set(to)])),
-			],
-			[
-				Html.div(
-					"suite-target-identity",
-					[
-						Html.span_s(item.map(|row| Decode.text(row, "name")), [Engine.class("suite-target-name")]),
-						Html.span_s(
-							data.map2(
-								item,
-								|doc, row| {
-									kind = Outcome.kind_name(Outcome.kind_of(doc, row))
-									module_ = Decode.text(row, "module_hint")
-									measured = ProfileView.overview_line(doc, Decode.text(row, "target_id"))
-									Str.join_with([kind, module_, measured].drop_if(Str.is_empty), " · ")
-								},
-							),
-							[Engine.class("suite-kind")],
-						),
-					],
-				),
-				CheckPage.badge(reading),
-				Engine.element(
-					"span",
-					[Engine.class("suite-summary"), Engine.test_id("suite-reason")],
-					[
-						CheckPage.rich({ data, item, told }.Engine.Signal.map(|v| SuiteView.row_reason(v.data, v.item, v.told))),
-						Engine.when(limit.map(|text| !text.is_empty()), || Engine.element("span", [Engine.class("check-limit")], [CheckPage.rich(limit)]), || Engine.text("")),
-					],
-				),
-				Html.span_s(item.map(SuiteView.row_time), [Engine.class("suite-duration")]),
-			],
 		)
 	}
 
@@ -696,7 +594,7 @@ SuiteView := [].{
 		Html.div(
 			"",
 			[
-				Html.h2("What each module is checked with", ""),
+				Engine.element("h1", [], [Engine.text("What each module is checked with")]),
 				Engine.when(
 					modules.map(|names| names.is_empty()),
 					|| Html.p_s(
@@ -949,317 +847,464 @@ SuiteView := [].{
 		],
 	)
 
-	## `held` keeps the order of the run after a run that the reader watched, so
-	## that no row moves until they ask for it.
-	Panel : { filter : Str, outcome : Str, query : Str, held : Bool }
+	## The filters, the order and `asked`: the target a link led to, which is
+	## shown also when the filters leave it out, until one of them changes.
+	Panel : { filter : Str, outcome : Str, query : Str, order : [ByNumber, AttentionFirst], asked : U64 }
 
 	initial : SuiteView.Panel
-	initial = { filter: "", outcome: SuiteView.every_result, query: "", held: False }
+	initial = { filter: "", outcome: SuiteView.every_result, query: "", order: ByNumber, asked: 0 }
 
 	is_filtered : SuiteView.Panel -> Bool
-	is_filtered = |s| { ..s, held: False } != SuiteView.initial
+	is_filtered = |s| !s.filter.is_empty() or s.outcome != SuiteView.every_result or !s.query.is_empty()
+
+	without_filters : SuiteView.Panel -> SuiteView.Panel
+	without_filters = |s| { ..SuiteView.initial, order: s.order }
+
+	## A click on an outcome chooses it, and a second click takes it back. The
+	## kind and the search stay.
+	toggled : SuiteView.Panel, Str -> SuiteView.Panel
+	toggled = |s, word| {
+		..s,
+		outcome: if s.outcome == word {
+			SuiteView.every_result
+		} else {
+			word
+		},
+		asked: 0,
+	}
+
+	id_of : Decode.Row -> U64
+	id_of = |row| Decode.uint(row, "target_id")
+
+	by_number : List(Decode.Row) -> List(Decode.Row)
+	by_number = |rows| rows.sort_with(
+		|a, b| if SuiteView.id_of(a) < SuiteView.id_of(b) {
+			Before
+		} else if SuiteView.id_of(a) > SuiteView.id_of(b) {
+			After
+		} else {
+			Same
+		},
+	)
+
+	## Every target in the order of the list. A number stays with its target.
+	in_order : Decode.Slice, List(Decode.Row), SuiteView.Panel -> List(Decode.Row)
+	in_order = |data, rows, s| {
+		numbered = SuiteView.by_number(rows)
+		match s.order {
+			ByNumber => numbered
+			AttentionFirst => {
+				open = |r| SuiteView.needs_attention.contains(SuiteView.group_of(data, r))
+				numbered.keep_if(open).concat(numbered.drop_if(open))
+			}
+		}
+	}
 
 	shown_rows : Decode.Slice, List(Decode.Row), SuiteView.Panel -> List(Decode.Row)
-	shown_rows = |data, rows, s| SuiteView.visible(data, rows, s.filter, s.outcome, s.query)
+	shown_rows = |data, rows, s| SuiteView.visible(data, SuiteView.in_order(data, rows, s), s.filter, s.outcome, s.query)
+
+	## The target to show before the reader chooses one: the first in number
+	## order that needs attention, or the first.
+	first_choice : Decode.Slice, List(Decode.Row) -> U64
+	first_choice = |data, rows| SuiteView.in_order(data, rows, { ..SuiteView.initial, order: AttentionFirst }).first().map_ok(SuiteView.id_of) ?? 0
+
+	expect {
+		row = |id, status| [("target_id", id), ("kind", "solve"), ("status", status), ("trust_level", "full"), ("name", "c")]
+		rows = [row("10", "finding"), row("2", "error"), row("1", "verified")]
+		data = [("targets", rows)]
+		ids = |s| SuiteView.shown_rows(data, rows, s).map(SuiteView.id_of)
+		failed = SuiteView.toggled(SuiteView.initial, "Failed")
+		ids(SuiteView.initial) == [1, 2, 10]
+			and ids({ ..SuiteView.initial, order: AttentionFirst }) == [2, 10, 1]
+			and ids(failed) == [10] and SuiteView.toggled(failed, "Failed") == SuiteView.initial
+			and SuiteView.first_choice(data, rows) == 2
+	}
 
 	## The names of elements that take the focus when the reader comes back.
 	row_ref : Str -> Str
 	row_ref = |id| "check-${id}"
 
+	mark_ref : Str -> Str
+	mark_ref = |id| "mark-${id}"
+
 	count_ref = "suite-match-count"
 
-	## What the way back from a check leads to.
-	way_back : Decode.Slice, List(Decode.Row), SuiteView.Panel -> Str
-	way_back = |data, rows, s| if SuiteView.is_filtered(s) and !rows.is_empty() {
-		"Back to ${Fmt.plural(SuiteView.shown_rows(data, rows, s).len(), "match", "matches")}"
+	## How many targets the filters leave.
+	count_line : U64, U64 -> Str
+	count_line = |shown, all| if shown == all {
+		Fmt.plural(all, "target", "targets")
 	} else {
-		"All targets"
+		"${Fmt.grouped(shown)} of ${Fmt.plural(all, "target", "targets")}"
 	}
 
-	expect {
-		rows = ["count to six", "count four", "sort"].map_with_index(|name, i| [("target_id", i.to_str()), ("kind", "fuzz"), ("name", name)])
-		["count", "sort", ""].map(|query| SuiteView.way_back([], rows, { ..SuiteView.initial, query })) == ["Back to 2 matches", "Back to 1 match", "All targets"]
+	pressed : Bool -> Str
+	pressed = |yes| if yes {
+		"true"
+	} else {
+		"false"
 	}
 
-	without_filters : SuiteView.Panel -> SuiteView.Panel
-	without_filters = |s| { ..SuiteView.initial, held: s.held }
-
-	reset : Engine.State(ctx, SuiteView.Panel) -> Elem(ctx)
-	reset = |panel| Html.button("Reset filters", [Engine.test_id("suite-reset-empty")], panel.update(SuiteView.without_filters))
-
-	overview_tab : Route.Page -> Str
-	overview_tab = |page| match page {
-		Modules => "coverage"
-		Sql => "sql"
-		_ => "checks"
+	## The state of the whole suite. Each result behind the headline is a filter.
+	summary : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Engine.State(ctx, SuiteView.Panel) -> Elem(ctx)
+	summary = |data, inventory, panel| {
+		state = panel.signal()
+		Engine.element(
+			"header",
+			[Engine.class("suite-run-heading")],
+			[
+				Html.div(
+					"",
+					[
+						Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(data.map2(inventory, SuiteView.headline))]),
+						Html.p_s(data.map2(inventory, SuiteView.run_state), [Engine.test_id("suite-run-state")]),
+					],
+				),
+				Html.div_attrs(
+					[Engine.class("suite-outcomes"), Engine.test_id("suite-outcomes"), Engine.attr("role", "group"), Engine.attr("aria-label", "Filter the targets by result")],
+					[
+						Engine.each(
+							data.map2(inventory, |d, rows| Engine.Rows.distinct(SuiteView.outcomes(d, rows), |o| o.word)),
+							|entry| {
+								chosen = state.lift_row().map2(entry.item(), |s, o| s.outcome == o.word)
+								Engine.element(
+									"button",
+									[
+										Engine.attr("type", "button"),
+										Engine.class_s(entry.item().map(|o| "suite-sign ${o.sign}")),
+										Engine.attr_s("aria-pressed", chosen.map(SuiteView.pressed)),
+										Engine.on_click(panel.lift_row().update_by(entry.item(), |s, o| SuiteView.toggled(s, o.word))),
+									],
+									[Html.span_s(entry.item().map(|o| o.label), [])],
+								)
+							},
+						),
+					],
+				),
+			],
+		)
 	}
 
-	overview_tab_link : Route.Page, Str, Signal(ctx, Str), Signal(ctx, Str), Str, (Route.Location -> List(Engine.Write(st))) -> Elem(ctx)
+	tools : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Engine.State(ctx, SuiteView.Panel) -> Elem(ctx)
+	tools = |data, inventory, panel| {
+		state = panel.signal()
+		Html.div(
+			"suite-check-tools",
+			[
+				Html.select(
+					Engine.const("Filter by kind"),
+					state.map(|s| s.filter),
+					{ data, inventory, state }.Engine.Signal.map(|v| Engine.Rows.distinct(SuiteView.kind_choices(v.data, v.inventory, v.state), SuiteView.kind_of_choice)),
+					{ key: SuiteView.kind_of_choice, label: |v| v },
+					[Engine.test_id("suite-kind-pick")],
+					panel.set_value(
+						|s, event| match event {
+							Chose(kind) => { ..s, filter: SuiteView.kind_of_choice(kind), asked: 0 }
+							NotOffered => s
+						},
+					),
+				),
+				Html.select(
+					Engine.const("Filter by result"),
+					state.map(|s| s.outcome),
+					{ data, inventory, state }.Engine.Signal.map(|v| Engine.Rows.distinct(SuiteView.choices(v.data, SuiteView.visible(v.data, v.inventory, v.state.filter, SuiteView.every_result, v.state.query), v.state.outcome), SuiteView.choice)),
+					{ key: SuiteView.choice, label: |v| v },
+					[Engine.test_id("suite-outcome")],
+					panel.set_value(
+						|s, event| match event {
+							Chose(label) => { ..s, outcome: SuiteView.choice(label), asked: 0 }
+							NotOffered => s
+						},
+					),
+				),
+				Html.text_input(
+					Engine.const("Search targets by name, module or result"),
+					"search",
+					state.map(|s| s.query),
+					[
+						Engine.class("suite-search"),
+						Engine.test_id("suite-search"),
+						Engine.attr("placeholder", "Name, module or result"),
+					],
+					panel.set_value(|s, query| { ..s, query, asked: 0 }),
+				),
+				# Always there, so that the controls beside it stay in place.
+				Html.button(
+					"Reset filters",
+					[
+						Engine.test_id("suite-reset"),
+						Engine.class_s(
+							state.map(
+								|s| if SuiteView.is_filtered(s) {
+									"suite-quiet"
+								} else {
+									"suite-quiet suite-idle"
+								},
+							),
+						),
+					],
+					panel.update(SuiteView.without_filters),
+				),
+				Engine.element(
+					"label",
+					[Engine.class("suite-order")],
+					[
+						Engine.element("span", [Engine.attr("aria-hidden", "true")], [Engine.text("Order")]),
+						Html.select(
+							Engine.const("Order"),
+							state.map(
+								|s| match s.order {
+									ByNumber => "Target number"
+									AttentionFirst => "Needs attention first"
+								},
+							),
+							Engine.const(Engine.Rows.distinct(["Target number", "Needs attention first"], |v| v)),
+							{ key: |v| v, label: |v| v },
+							[Engine.class("suite-quiet"), Engine.test_id("suite-order")],
+							panel.set_value(
+								|s, event| match event {
+									Chose("Needs attention first") => { ..s, order: AttentionFirst }
+									Chose(_) => { ..s, order: ByNumber }
+									NotOffered => s
+								},
+							),
+						),
+					],
+				),
+			],
+		)
+	}
+
+	## Where the keyboard is in the strip, and the mark whose name is shown.
+	Strip : { on : U64, tip : U64 }
+
+	## Where a key of the strip leads. It visits only the marks that the filters
+	## leave.
+	strip_key : List(U64), U64, Engine.Chord -> U64
+	strip_key = |ids, on, chord| {
+		is = |name| chord == Engine.Chord.plain(name)
+		at = ids.find_first_index(|id| id == on) ?? 0
+		found = if is("Home") {
+			ids.first()
+		} else if is("End") {
+			ids.last()
+		} else if is("ArrowLeft") {
+			if at == 0 {
+				ids.first()
+			} else {
+				ids.get(at - 1)
+			}
+		} else {
+			ids.get(at + 1)
+		}
+		found ?? on
+	}
+
+	expect ["ArrowLeft", "ArrowRight", "Home", "End"].map(|name| SuiteView.strip_key([2, 5, 9], 5, Engine.Chord.plain(name))) == [2, 9, 2, 9]
+	expect SuiteView.strip_key([2, 5, 9], 9, Engine.Chord.plain("ArrowRight")) == 9 and SuiteView.strip_key([], 9, Engine.Chord.plain("End")) == 9
+
+	## One mark for each target, always in number order. It stays in sight while
+	## the page scrolls.
+	strip : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, U64), Signal(ctx, Str), Engine.Cell(st, SuiteView.Strip), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	overview_tab_link = |page, id, active_tab, token, label, go| {
-		href = token.map(|tok| Route.link(page, tok))
+	strip = |data, inventory, shown, current, token, place, ahead, seen, follow| {
+		rows = inventory.map(SuiteView.by_number)
+		ids = shown.map(|xs| SuiteView.by_number(xs).map(SuiteView.id_of))
+		# One mark is in the tab order: where the keyboard was, or the one shown.
+		stop = { ids, current, place: place.signal() }.Engine.Signal.map(|v| [v.place.on, v.current].find_first(|id| v.ids.contains(id)) ?? (v.ids.first() ?? 0))
+		tip = { data, rows, place: place.signal() }.Engine.Signal.map(
+			|v| match v.rows.find_first_index(|r| SuiteView.id_of(r) == v.place.tip) {
+				Err(_) => { text: "", part: 0.U64 }
+				Ok(i) => { text: SuiteView.mark_label(v.data, v.rows.get(i) ?? []), part: (i * 100) // v.rows.len() }
+			},
+		)
+		Engine.element(
+			"nav",
+			[Engine.class("suite-strip"), Engine.test_id("suite-strip"), Engine.attr("aria-label", "Targets by number")],
+			[
+				Engine.watch_changes(place.signal().map(|p| p.on), |id| [Engine.command(Focus(SuiteView.mark_ref(id.to_str())))], Engine.ignore({})),
+				Engine.watch(
+					current,
+					|id| if id == 0 {
+						[]
+					} else {
+						[Engine.command(Engine.scroll_into_view(SuiteView.mark_ref(id.to_str()), { inline: Center, behavior: Instant }))]
+					},
+					Engine.ignore({}),
+				),
+				Html.span_s(
+					shown.map2(inventory, |xs, all| SuiteView.count_line(xs.len(), all.len())),
+					[
+						Engine.class("suite-match-count"),
+						Engine.test_id("suite-match-count"),
+						Engine.ref(SuiteView.count_ref),
+						Engine.attr("tabindex", "-1"),
+						Engine.attr("role", "status"),
+					],
+				),
+				Html.div_attrs(
+					[
+						Engine.class("suite-marks"),
+						Engine.attr_s("style", inventory.map(|all| "--marks:${all.len().to_str()}")),
+						Engine.on("pointerleave", Engine.handle(|_| [place.update(|p| { ..p, tip: 0 })])),
+						Engine.on_key(
+							{ keymap: Engine.const(Engine.Keymap.prevent(["ArrowLeft", "ArrowRight", "Home", "End"].map(Engine.Chord.plain))) },
+							Engine.handle_by(ids.map2(stop, |xs, on| (xs, on)), |(xs, on), key| [place.update(|p| { ..p, on: SuiteView.strip_key(xs, on, key.heard) })]),
+						),
+					],
+					[
+						Engine.each(
+							rows.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
+							|entry| {
+								row = entry.item()
+								id = row.map(SuiteView.id_of)
+								open = ids.lift_row().map2(id, |xs, n| xs.contains(n))
+								here = current.lift_row().map2(id, |at, n| at == n)
+								href = row.map2(token.lift_row(), SuiteView.target_href)
+								reading = data.lift_row().map2(row, Outcome.target)
+								when_ = |cond, value| cond.map(
+									|yes| if yes {
+										Present(value)
+									} else {
+										Absent
+									},
+								)
+								Engine.element(
+									"a",
+									[
+										Engine.class_s(reading.map(|r| "suite-mark ${Outcome.sign(r.is)} ${Outcome.tone_class(r.tone)}")),
+										Engine.ref_s(row.map(|r| SuiteView.mark_ref(Decode.text(r, "target_id")))),
+										Engine.test_id("suite-mark"),
+										Engine.attr("role", "link"),
+										Engine.attr_presence(
+											"href",
+											open.map2(
+												href,
+												|yes, to| if yes {
+													Present(to)
+												} else {
+													Absent
+												},
+											),
+										),
+										Engine.attr_presence("aria-disabled", when_(open.map(|yes| !yes), "true")),
+										Engine.attr_presence("aria-current", when_(here, "true")),
+										Engine.attr_s("aria-label", data.lift_row().map2(row, SuiteView.mark_label)),
+										Engine.attr_s(
+											"tabindex",
+											stop.lift_row().map2(
+												id,
+												|at, n| if at == n {
+													"0"
+												} else {
+													"-1"
+												},
+											),
+										),
+										Engine.on("pointerenter", Engine.handle_by(id.map2(href, |n, to| (n, to)), |(n, to), _| [place.update(|p| { ..p, tip: n }), ahead.set(to)])),
+										Engine.on("focus", Engine.handle_by(id, |n, _| [place.set({ on: n, tip: n })])),
+										Engine.on("blur", Engine.handle(|_| [place.update(|p| { ..p, tip: 0 })])),
+										Engine.on_click(Engine.handle_by(seen.lift_row(), follow)),
+									],
+									[
+										Engine.element("i", [Engine.attr("aria-hidden", "true")], []),
+										Engine.text_s(row.map(Outcome.number)),
+									],
+								)
+							},
+						),
+					],
+				),
+				# The name is also that of the mark, so a screen reader has it already.
+				Engine.when(
+					tip.map(|t| !t.text.is_empty()),
+					|| Html.div_attrs(
+						[Engine.class("suite-tip"), Engine.test_id("suite-tip"), Engine.attr("aria-hidden", "true"), Engine.attr_s("style", tip.map(|t| "left:${t.part.to_str()}%;transform:translateX(-${t.part.to_str()}%)"))],
+						[Engine.text_s(tip.map(|t| t.text))],
+					),
+					|| Engine.text(""),
+				),
+			],
+		)
+	}
+
+	mark_label : Decode.Slice, Decode.Row -> Str
+	mark_label = |data, row| "${Outcome.numbered(row)} · ${Decode.text(row, "name")} (${Outcome.kind_name(Outcome.kind_of(data, row))}) · ${Outcome.target(data, row).badge}"
+
+	## One row for each target that the filters leave.
+	ledger : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, U64), Signal(ctx, Str), Engine.State(ctx, SuiteView.Panel), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	ledger = |data, inventory, shown, current, token, panel, ahead, seen, follow| Engine.element(
+		"section",
+		[Engine.class("suite-ledger"), Engine.attr("aria-label", "Targets")],
+		[
+			Engine.when(
+				shown.map2(inventory, |rows, all| rows.is_empty() and !all.is_empty()),
+				|| Html.div(
+					"suite-nothing",
+					[
+						Html.h2("No targets found", ""),
+						Html.p_s(inventory.map(|all| "Try another name, or reset the filters to see all ${Fmt.plural(all.len(), "target", "targets")}."), []),
+						Html.button("Reset filters", [Engine.test_id("suite-reset-empty")], panel.update(SuiteView.without_filters)),
+					],
+				),
+				|| Html.div_attrs(
+					[Engine.class("suite-target suite-target-head"), Engine.attr("aria-hidden", "true")],
+					["#", "Name", "Result", "Time"].map(|word| Engine.element("span", [], [Engine.text(word)])),
+				),
+			),
+			Engine.each(
+				shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
+				|entry| SuiteView.check_row(data.lift_row(), entry.item(), current.lift_row(), token.lift_row(), ahead, seen.lift_row(), follow),
+			),
+		],
+	)
+
+	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, U64), Signal(ctx, Str), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	check_row = |data, item, current, token, ahead, seen, follow| {
+		href = item.map2(token, SuiteView.target_href)
 		Engine.element(
 			"a",
 			[
 				Engine.attr_s("href", href),
+				Engine.class("suite-target"),
+				Engine.ref_s(item.map(|r| SuiteView.row_ref(Decode.text(r, "target_id")))),
+				Engine.test_id("suite-target"),
 				Engine.attr_presence(
 					"aria-current",
-					active_tab.map(
-						|t| if t == id {
-							Present("page")
+					current.map2(
+						item,
+						|at, r| if at == SuiteView.id_of(r) {
+							Present("true")
 						} else {
 							Absent
 						},
 					),
 				),
-				Engine.class_s(
-					active_tab.map(
-						|t| if t == id {
-							"tab active"
-						} else {
-							"tab"
-						},
-					),
-				),
-				Engine.on_click(
-					Engine.handle_by(
-						href,
-						|url, click| if click.ctrl or click.meta or click.shift or click.alt {
-							[]
-						} else {
-							go(Route.parse(url))
-						},
-					),
-				),
+				Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)])),
+				Engine.on("focus", Engine.handle_by(href, |to, _| [ahead.set(to)])),
+				Engine.on_click(Engine.handle_by(seen, follow)),
 			],
-			[Engine.text(label)],
-		)
-	}
-
-	rows_of : Signal(ctx, Decode.Slice), Signal(ctx, SuiteView.Part), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	rows_of = |data, part, token, ahead| Html.div(
-		"",
-		[
-			Engine.when(part.map(|p| !p.said.is_empty()), || Engine.element("p", [Engine.class("suite-shared"), Engine.test_id("suite-shared")], [CheckPage.rich(part.map(|p| "The next ${Fmt.plural(p.rows.len(), "target", "targets")}: ${Outcome.lower_first(p.said)}"))]), || Engine.text("")),
-			Engine.each(part.map(|p| Engine.Rows.distinct(p.rows, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift_row(), r.item(), token.lift_row(), ahead, part.lift_row().map(|p| p.said))),
-		],
-	)
-
-	overview : Signal(ctx, Decode.Slice), Signal(ctx, Route.Location), Engine.State(ctx, SuiteView.Panel), Engine.State(ctx, SqlView.State), Engine.Cell(st, Str), Str, (Route.Location -> List(Engine.Write(st))) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	overview = |data, location, panel, sql, ahead, shortcut, go| {
-		inventory = data.map(|d| Decode.rows(d, "targets"))
-		token = location.map(|loc| loc.token)
-		active_tab = location.map(|loc| SuiteView.overview_tab(loc.page))
-		state = panel.signal()
-		open = data.map(|d| Outcome.run_of(d) == Going)
-		in_order = open.map2(state, |going, s| going or s.held)
-		shown = { data, inventory, state }.Engine.Signal.map(|v| SuiteView.shown_rows(v.data, v.inventory, v.state))
-		Html.div(
-			"",
 			[
+				Engine.element("span", [Engine.class("suite-number")], [Engine.element("span", [Engine.class("visually-hidden")], [Engine.text("Target ")]), Engine.text_s(item.map(Outcome.number))]),
 				Engine.element(
-					"header",
+					"span",
+					[Engine.class("suite-target-identity")],
 					[
-						Engine.class_s(
-							in_order.map(
-								|live| if live {
-									"suite-run-heading suite-live"
-								} else {
-									"suite-run-heading"
-								},
-							),
+						Html.span_s(item.map(|row| Decode.text(row, "name")), [Engine.class("suite-target-name")]),
+						Html.span_s(
+							data.map2(item, |doc, row| Str.join_with([Outcome.kind_name(Outcome.kind_of(doc, row)), Decode.text(row, "module_hint")].drop_if(Str.is_empty), " · ")),
+							[Engine.class("suite-kind")],
 						),
 					],
-					[
-						Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(data.map2(inventory, SuiteView.headline))]),
-						Html.p_s(data.map2(inventory, SuiteView.run_state), [Engine.test_id("suite-run-state")]),
-						Html.p_s(data.map2(inventory, SuiteView.counts), [Engine.test_id("suite-counts")]),
-					],
 				),
-				Engine.element(
-					"nav",
-					[Engine.class("tabs suite-lens-tabs"), Engine.attr("aria-label", "Report views")],
-					[
-						SuiteView.overview_tab_link(Suite, "checks", active_tab, token, "Targets", go),
-						SuiteView.overview_tab_link(Modules, "coverage", active_tab, token, "By module", go),
-						SuiteView.overview_tab_link(Sql, "sql", active_tab, token, "Query with SQL", go),
-					],
-				),
-				Engine.switch(
-					active_tab,
-					["checks", "coverage", "sql"],
-					|tab| if tab == "sql" {
-						SqlView.view(token, shortcut, data, sql)
-					} else if tab == "coverage" {
-						Html.div("suite-checks", [SuiteView.matrix(data, inventory, token), SuiteView.experimental({})])
-					} else {
-						Html.div(
-							"suite-checks",
-							[
-								Engine.when(
-									inventory.map(|all| all.len() > 2),
-									|| Html.div(
-										"suite-check-tools",
-										[
-											Html.div(
-												"suite-filters",
-												SuiteView.filters.map(
-													|(kind, label)| Engine.when(
-														data.map2(inventory, |d, all| kind.is_empty() or all.any(|r| Outcome.kind_of(d, r).starts_with(kind))),
-														|| Html.button(
-															label,
-															[
-																Engine.class_s(
-																	state.map(
-																		|s| if s.filter == kind {
-																			"active"
-																		} else {
-																			""
-																		},
-																	),
-																),
-																Engine.attr_s(
-																	"aria-pressed",
-																	state.map(
-																		|s| if s.filter == kind {
-																			"true"
-																		} else {
-																			"false"
-																		},
-																	),
-																),
-															],
-															panel.update(|s| { ..s, filter: kind }),
-														),
-														|| Engine.text(""),
-													),
-												),
-											),
-											# The same choice as the buttons, where they would take several rows.
-											Html.div(
-												"suite-kind-pick",
-												[
-													Html.select(
-														Engine.const("Filter by kind"),
-														state.map(|s| s.filter),
-														data.map2(inventory, |d, all| Engine.Rows.distinct(SuiteView.filters.keep_if(|(kind, _)| kind.is_empty() or all.any(|r| Outcome.kind_of(d, r).starts_with(kind))).map(|(kind, _)| kind), |v| v)),
-														{ key: |v| v, label: |v| (SuiteView.filters.find_first(|(kind, _)| kind == v and !v.is_empty()).map_ok(|(_, label)| label)) ?? "All kinds" },
-														[Engine.test_id("suite-kind-pick")],
-														panel.set_value(
-															|s, event| match event {
-																Chose(filter) => { ..s, filter }
-																NotOffered => s
-															},
-														),
-													),
-												],
-											),
-											Html.select(
-												Engine.const("Filter by result"),
-												state.map(|s| s.outcome),
-												{ data, inventory, state }.Engine.Signal.map(|v| Engine.Rows.distinct(SuiteView.choices(v.data, SuiteView.visible(v.data, v.inventory, v.state.filter, SuiteView.every_result, v.state.query), v.state.outcome), SuiteView.choice)),
-												{ key: SuiteView.choice, label: |v| v },
-												[Engine.test_id("suite-outcome")],
-												panel.set_value(
-													|s, event| match event {
-														Chose(label) => { ..s, outcome: SuiteView.choice(label) }
-														NotOffered => s
-													},
-												),
-											),
-											Html.text_input(
-												Engine.const("Search targets by name, module or result"),
-												"search",
-												state.map(|s| s.query),
-												[
-													Engine.class("suite-search"),
-													Engine.test_id("suite-search"),
-													Engine.attr("placeholder", "Name, module or result"),
-												],
-												panel.set_value(|s, query| { ..s, query }),
-											),
-											Html.span_s(
-												shown.map2(inventory, |rows, all| "${rows.len().to_str()} of ${Fmt.plural(all.len(), "target", "targets")} shown"),
-												[
-													Engine.class("suite-match-count"),
-													Engine.test_id("suite-match-count"),
-													Engine.ref(SuiteView.count_ref),
-													Engine.attr("tabindex", "-1"),
-													Engine.attr("role", "status"),
-													Engine.attr_s("style", inventory.map(|all| "min-width:${(all.len().to_str().count_utf8_bytes() * 2 + 17).to_str()}ch")),
-												],
-											),
-											# Always there, so that the controls beside it stay in place.
-											Html.button(
-												"Reset filters",
-												[
-													Engine.test_id("suite-reset"),
-													SuiteView.shown_when(state.map2(shown, |s, rows| SuiteView.is_filtered(s) and !rows.is_empty())),
-												],
-												panel.update(SuiteView.without_filters),
-											),
-										],
-									),
-									|| Engine.text(""),
-								),
-								Engine.when(
-									shown.map2(inventory, |rows, all| rows.is_empty() and !all.is_empty()),
-									|| Html.div("toolbar", [Html.p("No targets match these filters.", "muted"), SuiteView.reset(panel)]),
-									|| Engine.text(""),
-								),
-								Engine.when(
-									in_order,
-									|| Html.div(
-										"suite-group suite-live",
-										[
-											Html.div(
-												"suite-live-head",
-												[
-													Html.h2("In the order of the run", ""),
-													Html.button("Group by result", [Engine.test_id("suite-group"), SuiteView.shown_when(open.map(|going| !going))], panel.update(|s| { ..s, held: False })),
-												],
-											),
-											Html.div("", [Engine.each(shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))), |r| SuiteView.check_row(data.lift_row(), r.item(), token.lift_row(), ahead, Engine.const("")))]),
-										],
-									),
-									|| Html.div(
-										"",
-										SuiteView.parts.map(
-											|g| {
-												rows = data.map2(shown, |d, all| all.keep_if(|row| g.of.contains(SuiteView.group_of(d, row))))
-												Engine.when(
-													rows.map(|rs| !rs.is_empty()),
-													|| Html.div(
-														"suite-group",
-														[
-															Html.div(
-																"suite-group-head",
-																[
-																	Engine.element("h2", [], [Engine.text_s(rows.map(|rs| "${g.title} (${rs.len().to_str()})"))]),
-																	Engine.element("span", [Engine.class("suite-kind")], [Engine.text("Target time")]),
-																],
-															),
-															SuiteView.rows_of(data, data.map2(rows, |d, rs| SuiteView.split_shared(d, rs).apart), token, ahead),
-															SuiteView.rows_of(data, data.map2(rows, |d, rs| SuiteView.split_shared(d, rs).together), token, ahead),
-														],
-													),
-													|| Engine.text(""),
-												)
-											},
-										),
-									),
-								),
-								SuiteView.not_checked(data, inventory, token),
-								SuiteView.about_run(data, inventory, token),
-								SuiteView.experimental({}),
-							],
-						)
-					},
-				),
-
+				CheckPage.badge(data.map2(item, Outcome.target)),
+				Html.span_s(item.map(SuiteView.row_time), [Engine.class("suite-duration")]),
 			],
 		)
 	}
+
+	## What is about the whole run, below the list.
+	about : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
+	about = |data, inventory, token| Html.div("suite-checks", [SuiteView.not_checked(data, inventory, token), SuiteView.about_run(data, inventory, token), SuiteView.experimental({})])
 }

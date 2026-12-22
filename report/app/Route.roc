@@ -57,6 +57,13 @@ Route := [].{
 		Unknown => "/suite"
 	}
 
+	## The number of the target that a page is about, or 0.
+	id_of : Route.Page -> U64
+	id_of = |page| match page {
+		Bench(id) | Fuzz(id) | Model(id) | Solve(id) | Profile(id) | Mutants(id) => id
+		Suite | Modules | Sql | Unknown => 0
+	}
+
 	link : Route.Page, Str -> Str
 	link = |page, token| "#${Route.path(page)}?token=${token}"
 

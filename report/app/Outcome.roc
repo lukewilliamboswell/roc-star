@@ -181,6 +181,20 @@ Outcome := [].{
 
 	## The number of a target in this recording. It is the recorded id, so it
 	## stays the same in every order and under every filter.
+	## The CSS class of the sign beside a result. Each sign has its own shape, so
+	## that a result is never told by colour alone.
+	sign : Outcome.Group -> Str
+	sign = |group| match group {
+		Failed => "is-failed"
+		Inconclusive => "is-unclear"
+		Stopped => "is-stopped"
+		Partial | Limited => "is-partial"
+		Passed => "is-passed"
+		Measured => "is-measured"
+		Running | Pending => "is-open"
+		NoResult | NotRun | NoRecording | Nil | Unrecorded => "is-nothing"
+	}
+
 	number : Decode.Row -> Str
 	number = |row| {
 		id = Decode.text(row, "target_id")

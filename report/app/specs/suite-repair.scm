@@ -1,5 +1,5 @@
 (test "A failed report request can be retried, and a report path is never the reason"
-  (setup (initial-location "/#/suite?token=abcd"))
+  (setup (initial-media "(min-width: 1000px)" true) (initial-location "/#/suite?token=abcd"))
   (steps
     (stub-http "r7" :url "/api/suite" :status 503 :body "{}")
     (run-effect 1)
@@ -9,6 +9,6 @@
     (click (test-id "suite-retry"))
     (run-effect 2)
     (expect-absent (test-id "suite-retry"))
-    (expect-visible (text "The code crashed or failed on an input."))
+    (expect-text (test-id "check-sentence") "The code crashed or failed on an input.")
     (expect-absent (text "Report: roc-star-suite-8c104f/7/report.json.") :never-drawn)
   ))

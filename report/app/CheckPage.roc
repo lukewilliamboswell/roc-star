@@ -125,8 +125,10 @@ CheckPage := [].{
 
 	## The name, the result as one badge and one sentence. Every kind of check
 	## uses it, so the overview and the page never disagree.
-	header : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
-	header = |data, row| {
+	## `inside` is for a target beside the list, where the headline of the suite
+	## is the first heading.
+	header : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Bool) -> Elem(ctx)
+	header = |data, row, inside| {
 		reading = data.map2(row, Outcome.target)
 		limit = data.map2(row, Outcome.limit_beside_failure)
 		Engine.element(
@@ -134,15 +136,25 @@ CheckPage := [].{
 			# The arrows keep the focus, so say what they led to.
 			[Engine.class("check-header"), Engine.attr("aria-live", "polite")],
 			[
-				Html.p_s(data.map2(row, CheckPage.kind_line), [Engine.class("suite-kind")]),
-				Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
-				Html.div(
-					"check-result",
+				Html.div("check-result", [CheckPage.badge(reading), Html.span_s(data.map2(row, CheckPage.kind_line), [Engine.class("suite-kind")])]),
+				Engine.element(
+					"h1",
 					[
-						CheckPage.badge(reading),
-						Engine.element("p", [Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
+						Engine.test_id("suite-target-title"),
+						Engine.attr_presence(
+							"aria-level",
+							inside.map(
+								|yes| if yes {
+									Present("2")
+								} else {
+									Absent
+								},
+							),
+						),
 					],
+					[Engine.text_s(row.map(|r| Decode.text(r, "name")))],
 				),
+				Engine.element("p", [Engine.class("check-sentence"), Engine.test_id("check-sentence")], [CheckPage.rich(reading.map(|r| r.sentence))]),
 				Engine.when(limit.map(|text| !text.is_empty()), || Engine.element("p", [Engine.class("check-limit"), Engine.test_id("check-limit")], [CheckPage.rich(limit)]), || Engine.text("")),
 			],
 		)
@@ -152,7 +164,7 @@ CheckPage := [].{
 	badge = |reading| Html.span_s(
 		reading.map(|r| r.badge),
 		[
-			Engine.class_s(reading.map(|r| "suite-badge ${Outcome.tone_class(r.tone)}")),
+			Engine.class_s(reading.map(|r| "suite-badge ${Outcome.tone_class(r.tone)} ${Outcome.sign(r.is)}")),
 			Engine.test_id("check-badge"),
 		],
 	)
