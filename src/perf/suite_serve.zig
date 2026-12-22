@@ -115,17 +115,17 @@ const related_links: Query = .{
     ,
 };
 
-/// The source rows of one target, with an empty reason for recordings made
-/// before reasons were stored.
+/// The source rows of one target, with nothing for the reason and the check
+/// of recordings made before they were stored.
 fn sources(comptime where: []const u8) Query {
     const select = "SELECT source_id,module,path,mtime_mismatch,";
     // A file that matches the build comes before one that does not.
     const order = " ORDER BY mtime_mismatch,(CASE WHEN path LIKE 'platform/%' OR path LIKE '%/platform/%' THEN 1 ELSE 0 END),path";
     return .{
         .key = "sources",
-        .statement = select ++ "mismatch_reason FROM source_files WHERE " ++ where ++ order,
-        .requires_column = .{ .table = "source_files", .name = "mismatch_reason" },
-        .fallback_statement = select ++ "NULL AS mismatch_reason FROM source_files WHERE " ++ where ++ order,
+        .statement = select ++ "mismatch_reason,verified FROM source_files WHERE " ++ where ++ order,
+        .requires_column = .{ .table = "source_files", .name = "verified" },
+        .fallback_statement = select ++ "NULL AS mismatch_reason,NULL AS verified FROM source_files WHERE " ++ where ++ order,
     };
 }
 
@@ -1086,7 +1086,7 @@ test "sources carry the reason a file was refused, and recordings without one st
     const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
     const now = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
     try std.testing.expectEqualStrings("declares nothing the build has", rowsOf(now, "sources")[0].object.get("mismatch_reason").?.string);
-    try writer.exec("ALTER TABLE source_files DROP COLUMN mismatch_reason");
+    try writer.exec("ALTER TABLE source_files DROP COLUMN mismatch_reason; ALTER TABLE source_files DROP COLUMN verified");
     const before = try std.json.parseFromSliceLeaky(std.json.Value, arena, State.handle(&state, arena, "profile/1", get).body, .{});
     try std.testing.expect(rowsOf(before, "sources")[0].object.get("mismatch_reason").? == .null);
 }

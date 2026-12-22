@@ -54,7 +54,7 @@ Use the https://lukewilliamboswell.github.io/roc-automation/documentation.html#w
 Install https://nixos.org/download[Nix] and the release of
 https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] named
 in the platform URL at the top of `Blueprint.roc`. For example, run
-`nix profile install github:lukewilliamboswell/roc-blueprint/0.15.0`
+`nix profile install github:lukewilliamboswell/roc-blueprint/0.16.0`
 or verify the prebuilt binary against its published SHA-256. Windows uses
 no Nix: see xref:development.adoc#run-tasks-on-windows[Run tasks on Windows].
 
@@ -95,7 +95,7 @@ and `rm` from the machine. `check-glue` also needs `gh`. Blueprint fetches
 Roc, Zig, `roc-docs`, `roc-policy` and `release-package` by the digests in
 `Blueprint.lock`.
 
-Blueprint 0.15.0 copies a fetched program into a task's `PATH` on Windows
+Blueprint 0.16.0 copies a fetched program into a task's `PATH` on Windows
 without the files beside it, so the fetched `zig` cannot find its standard
 library: `zig version` and `zig fmt` work, and compiling fails with `unable to
 find zig installation directory`. On Windows today:
