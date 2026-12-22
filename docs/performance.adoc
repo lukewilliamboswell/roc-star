@@ -203,6 +203,8 @@ measured independently, and the case reports the median instance along with the
 spread across instances. Use seeds whenever cost varies across inputs of the
 same size (such as shuffled dictionary keys or random formulas) so one unlucky
 instance does not distort the scaling curve.
+If any instance crashes or fails, the case fails and names the seed: the
+command exits 1, and the case is left out of the growth fit.
 `Bench.seeded(sizes, count)` builds `count` seeded instances for every size:
 
 [source,roc]
