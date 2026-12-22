@@ -830,7 +830,8 @@ compared with the bench-summary.json the previous run left here (plain build the
   closure's code.
 * Source excerpts come from matching `.roc` files located under the working
   directory, the executable's directory, `--source-dir`, and Roc's package
-  cache (`$ROC_CACHE_DIR/packages`, or `~/.cache/roc/packages`). A file whose
+  cache (`$ROC_CACHE_DIR/packages`, `$XDG_CACHE_HOME/roc/packages`,
+  `%LOCALAPPDATA%\roc\packages` on Windows, or `~/.cache/roc/packages`). A file whose
   lines do not match the executable's debug info or that was modified after the
   build is skipped, and the report states which file and why.
 * A function's line number points to its definition. For a function that exists
