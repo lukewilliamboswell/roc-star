@@ -122,6 +122,7 @@ const rules = blk: {
         rule("fuzz \"tidy within one allocation\"", "budget_value is over the limit", of("fuzz_findings", "budget_value>1", "tidy within one allocation", ""), "1"),
 
         // Workloads.
+        rule("bench_cases", "measured cases without the CPU time that their growth is fitted to", "SELECT group_concat(label, ', ') FROM bench_cases WHERE failed_reason IS NULL AND runs>0 AND (cpu_ns IS NULL OR cpu_ns_error IS NULL OR cpu_rounds IS NULL)", null),
         rule("bench_workload \"tidy two sizes\"", "a row says its limit was not judged", "SELECT count(*)>0 FROM bench_growth_fits JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND max_growth_declared='Linear' AND max_growth_judged=0", "1"),
         rule("bench_workload \"tidy two sizes\"", "a caveat says its limit was not judged", "SELECT count(*)>0 FROM notes n JOIN targets t USING(target_id) WHERE t.name='tidy two sizes' AND n.code='max_growth_not_judged' AND n.severity='caveat'", "1"),
         rule("bench_workload \"tidy two sizes\"", "it has full trust", "SELECT trust_level='full' FROM targets WHERE name='tidy two sizes'", "0"),
