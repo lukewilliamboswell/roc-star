@@ -1761,6 +1761,8 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
         return;
     }
 
+    // Options given before the command are gone by now.
+    refuseUnknownCommand(argc.*, original);
     // A single leading dash is native libFuzzer too, without the word `raw`.
 }
 
@@ -1809,6 +1811,28 @@ fn listTargets(count: u64) void {
     }
 }
 
+fn asksForHelp(argc: c_int, argv: [*][*:0]u8) bool {
+    if (argc != 2) return false;
+    for ([_][]const u8{ "--help", "-h", "help" }) |word| if (std.mem.eql(u8, std.mem.span(argv[1]), word)) return true;
+    return false;
+}
+
+/// A word in the place of the command that is no command is a mistake, never
+/// a run that found nothing.
+fn refuseUnknownCommand(argc: c_int, argv: [*][*:0]u8) void {
+    if (argc < 2) return;
+    const command = std.mem.span(argv[1]);
+    if (std.mem.startsWith(u8, command, "-") or std.mem.startsWith(u8, command, "__")) return;
+    for ([_][]const u8{
+        "run",      "check",         "accept",  "explore", "examples", "show",  "replay", "validate", "measure", "retain",
+        "minimize", "reduce-corpus", "profile", "cost",    "bench",    "suite", "report", "serve",    "raw",     "help",
+    }) |known| if (std.mem.eql(u8, command, known)) return;
+    writeErr("roc-star: unknown command ");
+    writeErr(command);
+    writeErr("; TARGET --help lists the commands\n");
+    std.c._exit(2);
+}
+
 // Selection happens before the quality supervisor or libFuzzer sees argv.
 // The inherited name keeps the same property selected across supervisor,
 // replay, minimization and raw libFuzzer exec workers.
@@ -1842,6 +1866,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         listTargets(count);
         std.c._exit(0);
     }
+    refuseUnknownCommand(argc.*, argv.*);
     if (requested == null) {
         if (getenv("ROC_STAR_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
     }
@@ -1855,12 +1880,12 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
             properties += 1;
             only = @intCast(index);
         }
-        if (properties == 0 and output >= 2 and !std.mem.startsWith(u8, std.mem.span(argv.*[1]), "-")) {
+        if (properties == 0 and !asksForHelp(argc.*, argv.*)) {
             var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-            writeErr("nothing to check: this suite has no property targets; run it with: ");
+            writeErr("roc-star: nothing was checked: this suite has no property targets; run it with: ");
             writeErr(commands.line(arena.allocator(), &.{ executable_name, "suite" }));
             writeErr("\n");
-            std.c._exit(0);
+            std.c._exit(2);
         }
         if (properties == 1) {
             const name = abi.roc_star_name(heldTarget(), only.?);
@@ -1869,7 +1894,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         }
     }
     if (requested == null and count > 1) {
-        if (output == 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "--help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "-h"))) {
+        if (asksForHelp(argc.*, argv.*)) {
             writeOut("Select a property with --target=NAME, then use its normal runner commands.\n");
             listTargets(count);
             std.c._exit(0);

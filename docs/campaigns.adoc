@@ -234,6 +234,10 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET raw [LIBFUZZER_ARG...]` |Pass flags directly to the embedded libFuzzer engine; see xref:internals.adoc#use-the-libfuzzer-interface[Use the libFuzzer interface].
 |===
 
+A word that is not a command is refused with exit status `2`. So are the
+commands for one property, such as `check` and `run`, in a suite that has no
+fuzz property: use `suite` there.
+
 [#read-the-verdict]
 === Verdict lines
 
