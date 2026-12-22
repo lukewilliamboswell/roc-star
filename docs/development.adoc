@@ -494,6 +494,7 @@ blueprint run test-targets -- --operation check --verbose
 blueprint run test-targets -- --operation build --verbose
 blueprint run test-targets -- --operation seed
 blueprint run test-targets -- --operation fuzz --max-total-time 2
+blueprint run test-targets -- --operation serve
 ----
 
 `blueprint run check` needs no native inputs: it formats, tests the scripts,
@@ -502,7 +503,8 @@ supervisor lifecycle suite, type-checks the platform and runs its
 `expect` tests from `platform/main.roc`, runs the compiler rejection contracts
 in `tests/compiler-contracts.json`, and type-checks every case in
 `tests/targets.json`. After native inputs are prepared, `test-targets`
-provides the focused operations shown above.
+provides the focused operations shown above. `serve` measures a workload twice
+through one `suite --serve` process.
 
 For an application built with `Star.suite`, add a `suites` entry in
 `tests/targets.json` with the case name and its `members`, each containing

@@ -13,6 +13,7 @@ import cli.Env
 import cli.Monotonic
 import cli.OsStr
 import cli.Path
+import cli.Sleep
 import cli.Stdout
 import weaver.Cli
 import weaver.Opt
@@ -23,10 +24,11 @@ import src/Report
 import src/RocSource
 import src/Script
 import src/SkipNotes
+import src/SuiteServer
 import src/TargetSuites
 import src/WeaverCli
 
-Operation : [All, Build, Check, Fuzz, Seed, Test]
+Operation : [All, Build, Check, Fuzz, Seed, Serve, Test]
 
 RawCase : { expected_failure : Bool, name : Str, path : Str, seed_hex : Str, skip_fuzz : Bool, skip_seed : Bool }
 
@@ -75,6 +77,12 @@ main! = |raw_args| {
 				Ok(url) => prepare_platform_tests!(work, selected, url.to_str(), suite_root)?
 				Err(NoValue) => selected.map(|item| rebase(item, Path.join(suite_root, Path.display(item.path))))
 			}
+			if cli_options.operation == Serve {
+				fixture = Path.join(suite_root, "tests/targets/fixtures/suiteVerification.roc")
+				binary = Path.join(work, "suite")
+				run_quiet!(settings.verbose, roc, ["build", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(binary)}")], 0)?
+				return measure_twice_step!(binary, work)
+			}
 			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
 			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefix == Err(NoValue) {
 				fixture_root = match cli_options.platform_url {
@@ -84,6 +92,7 @@ main! = |raw_args| {
 				fixture = Path.join(fixture_root, "tests/targets/fixtures/suiteVerification.roc")
 				if Path.is_file!(fixture)? {
 					suite_report_step!(settings.verbose, roc, fixture, work)?
+					measure_twice_step!(Path.join(work, "suite-report/plain"), work)?
 				}
 				bench_fixture = Path.join(fixture_root, "examples/bench/escapeScan.roc")
 				if Path.is_file!(bench_fixture)? {
@@ -100,7 +109,7 @@ cli_parser = Cli.assert_valid(
 		{
 			suite_root: Opt.single({ short: "", long: "suite-root", help: "Root containing examples and tests/targets.json. [default: .]", type: "path", parser: CliValues.path, default: Value(Path.utf8(".")) }),
 			max_total_time: Opt.u64({ short: "", long: "max-total-time", help: "Seconds allocated to each fuzz target. [default: 5]", default: Value(5) }),
-			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
+			operation: Opt.single({ short: "", long: "operation", help: "One of check, test, build, seed, fuzz, serve, or all. [default: all]", type: "operation", default: Value(All), parser: parse_operation }),
 			platform_url: Opt.maybe({ short: "", long: "platform-url", help: "Rewrite copied examples to use this platform bundle URL.", type: "url", parser: parse_url }),
 			selected: Opt.str_list({ short: "", long: "target", help: "Target name to run; repeat for multiple targets." }),
 			path_prefix: Opt.maybe_str({ short: "", long: "path-prefix", help: "Run only the targets whose path starts with this prefix, such as examples/." }),
@@ -118,7 +127,7 @@ cli_parser = Cli.assert_valid(
 )
 
 parse_operation : _ -> Try(Operation, [InvalidNumStr, InvalidValue(Str), InvalidUtf8])
-parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, or all")
+parse_operation = |argument| CliValues.parse(argument, operation_from_str, "expected check, test, build, seed, fuzz, serve, or all")
 
 operation_from_str = |value|
 	match value {
@@ -127,6 +136,7 @@ operation_from_str = |value|
 		"check" => Ok(Check)
 		"fuzz" => Ok(Fuzz)
 		"seed" => Ok(Seed)
+		"serve" => Ok(Serve)
 		"test" => Ok(Test)
 		other => Err(UnknownOperation(other))
 	}
@@ -253,6 +263,7 @@ stages_for = |operation|
 		Build => [Build]
 		Seed => [Build, Seed, Measure, Quality]
 		Fuzz => [Build, Fuzz]
+		Serve => []
 		All => [Check, Test, Build, Seed, Measure, Quality, Fuzz]
 	}
 
@@ -495,6 +506,54 @@ suite_report_step! = |verbose, roc, fixture, work| {
 	)?
 	run_quiet!(verbose, Script.command(Path.to_os_str(verifier)), [Path.to_os_str(plain_db), Path.to_os_str(instrumented_db)], 0)?
 	Script.pass!("Suite reporting passed against both fixture builds.")
+}
+
+## One `suite --serve` process measures a workload twice. Each run completes,
+## and the suite is readable at every moment in between.
+measure_twice_step! = |binary, work| {
+	directory = Path.join(work, "suite-serve")
+	Path.create_all!(directory)?
+	server = SuiteServer.start!(Path.to_os_str(binary), ["suite", "--only=bench", "--db=served.sqlite", "--serve", "--no-open"], directory)?
+	result = measure_twice!(server)
+	server.stop!()?
+	result?
+	Script.pass!("One suite server measured a workload twice.")
+}
+
+measure_twice! = |server| {
+	_ = settled!(server)?
+	for expected in [1, 2] {
+		started = server.post!("/api/bench/runs", "{\"target_id\":1}")?
+		if started.status != 202 {
+			return Err(StepFailed("measurement ${U64.to_str(expected)} did not start: ${started.status.to_str()} ${started.body}"))
+		}
+		statuses = settled!(server)?
+		if statuses.len() != expected or !statuses.all(|status| status == "verified") {
+			return Err(StepFailed("measurement ${expected.to_str()} did not complete: ${Str.inspect(statuses)}"))
+		}
+	}
+	Ok({})
+}
+
+## Wait until the server measures nothing, and return the status of every
+## measurement so far. No request may fail meanwhile.
+settled! = |server| {
+	var $polls = 0.U64
+	while $polls < 1200 {
+		suite = server.get!("/api/suite")?
+		listed = server.get!("/api/probes?target=1")?
+		if suite.status != 200 or listed.status != 200 {
+			return Err(StepFailed("a request during a measurement failed: ${suite.status.to_str()} ${suite.body}, ${listed.status.to_str()} ${listed.body}"))
+		}
+		state : { live : List({ busy : U64 }), probes : List({ status : Str }) }
+		state = Json.parse(listed.body)?
+		if !state.live.any(|live| live.busy == 1) {
+			return Ok(state.probes.map(|probe| probe.status))
+		}
+		$polls = $polls + 1
+		Sleep.millis!(50)?
+	}
+	Err(StepFailed("the server was still measuring after a minute"))
 }
 
 ## Verify a standalone Bench target invoked with zero arguments exits 0 cleanly.
