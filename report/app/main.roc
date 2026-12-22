@@ -17,6 +17,7 @@ import BenchView
 import BenchDraw
 import Live
 import Chart
+import ChartFrame
 import Route
 import Decode
 import SuiteView
