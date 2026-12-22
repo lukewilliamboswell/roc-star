@@ -1005,6 +1005,9 @@ fn kindOfOrigin(origin: origins.Origin) Kind {
 fn compilerModule(module: []const u8) ?Kind {
     if (std.mem.eql(u8, module, "Builtin")) return .builtin;
     if (std.mem.eql(u8, module, "<roc-generated>")) return .runtime;
+    // The compiler records no file for some functions, most of them its own
+    // and the platform's. Nothing then says whose they are.
+    if (module.len == 0) return .unknown;
     return null;
 }
 
@@ -2047,6 +2050,7 @@ test "classify symbols" {
 test "module kinds" {
     try std.testing.expectEqual(Kind.builtin, compilerModule("Builtin").?);
     try std.testing.expectEqual(Kind.runtime, compilerModule("<roc-generated>").?);
+    try std.testing.expectEqual(Kind.unknown, compilerModule("").?);
     try std.testing.expectEqual(null, compilerModule("Fuzz"));
     try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("./Fuzz"));
     try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("/a/b/Fuzz.roc"));

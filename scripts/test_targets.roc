@@ -894,6 +894,7 @@ quality_step! = |roc, item, work, stated| {
 	if item.name == "coverageGuided" {
 		coverage_feedback!(roc, item, work, directory)?
 		guide_commands!(executable, directory)?
+		engine_merge!(executable, directory)?
 	}
 	if item.name == "starCounters" {
 		cleared = Script.sealed_command!(Path.to_os_str(executable_path(work, item)), [])?
@@ -935,16 +936,12 @@ quality_step! = |roc, item, work, stated| {
 }
 
 ## libFuzzer starts its own workers. Each keeps the selected target, writes its
-## own log, and is reported when it fails. On Windows this holds in any folder
-## and for a program built without an `.exe` suffix; elsewhere the engine hands
-## a shell the unquoted path.
+## own log, and is reported when it fails. This holds in any folder, and on
+## Windows for a program built without an `.exe` suffix.
 engine_workers! = |built, directory| {
-	(folder_name, names) = match Project.host_target!()? {
-		X64Mingw => ("workers' folder (é) & co", ["suite", "suite.exe"])
-		_ => ("workers", ["suite"])
-	}
+	names = if (Project.host_target!()? == X64Mingw) ["suite", "suite.exe"] else ["suite"]
 	for name in names {
-		folder = Path.join(Path.join(directory, "${name}-workers"), folder_name)
+		folder = Path.join(Path.join(directory, "${name}-workers"), "workers' folder (é) & co")
 		Path.create_all!(folder)?
 		program = Path.join(folder, name)
 		Path.copy!(Path.from_os_str(built.program), program)?
@@ -1130,6 +1127,41 @@ guide_commands! = |built, directory| {
 	}
 	if Path.list!(Path.join(folder, "reduced corpus"))?.is_empty() {
 		return Err(StepFailed("reduce-corpus kept nothing"))
+	}
+	Ok({})
+}
+
+## libFuzzer's own merge, with the corpora before its flags: the worker does not
+## take a folder for a command, the input that reaches more is kept, and the one
+## that reaches nothing new is not. A merge whose worker cannot read an input
+## fails.
+engine_merge! = |built, directory| {
+	folder = Path.join(directory, "a merge (é) & co")
+	program = Path.join(folder, "merge-target")
+	kept = Path.join(folder, "kept inputs")
+	found = Path.join(folder, "found inputs")
+	Path.create_all!(kept)?
+	Path.create_all!(found)?
+	Path.copy!(Path.from_os_str(built.program), program)?
+	Path.write_bytes!(Path.join(kept, "old"), "xx".to_utf8())?
+	Path.write_bytes!(Path.join(found, "same"), "yy".to_utf8())?
+	Path.write_bytes!(Path.join(found, "new"), "ROCx".to_utf8())?
+	executable = Script.command(Path.to_os_str(program))
+	merged = executable.output!(["raw", "kept inputs", "found inputs", "-merge=1"], folder)?
+	var $contents = []
+	for path in Path.list!(kept)? {
+		$contents = $contents.append(Path.read_bytes!(path)?)
+	}
+	if merged.status != Exited(0) or $contents.len() != 2 or !$contents.contains("ROCx".to_utf8()) {
+		return Err(StepFailed("merge did not keep exactly the input that reaches more\n${tail(merged)}"))
+	}
+	unreadable = Path.join(found, "another")
+	Path.write_bytes!(unreadable, "RO".to_utf8())?
+	(tool, args) = if (Project.host_target!()? == X64Mingw) ("icacls", [Path.to_os_str(unreadable), "/deny", "*S-1-1-0:(RD)"]) else ("chmod", ["000", Path.to_os_str(unreadable)])
+	run_quiet!(Bool.False, Script.command(tool), args, 0)?
+	broken = executable.output!(["raw", "kept inputs", "found inputs", "-merge=1"], folder)?
+	if broken.status == Exited(0) {
+		return Err(StepFailed("a merge whose worker failed looked successful\n${tail(broken)}"))
 	}
 	Ok({})
 }

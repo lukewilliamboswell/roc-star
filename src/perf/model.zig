@@ -173,7 +173,7 @@ const Builder = struct {
             const resolved = sym.resolve(address, &out);
             // The symbolizer covers the executable only; name shared-library
             // frames (libsystem malloc, memmove) from the dynamic symbol table.
-            if (resolved.len == 1 and resolved[0].kind == .unknown) {
+            if (resolved.len == 1 and resolved[0].kind == .unknown and !sym.isRoc(address)) {
                 if (capture.symbolName(address)) |name| {
                     try ids.append(self.arena, try self.frame(.{ .name = name, .module = "", .line = 0, .kind = .host, .inlined = false }));
                 }

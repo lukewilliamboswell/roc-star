@@ -39,7 +39,7 @@ main! = |_args| {
 			documented = "{\"schema\":1,\"examples\":[{\"path\":\"examples/nested/main.roc\",\"commands\":[{\"run\":\"roc build --fuzz main.roc\"},{\"run\":\"./main check\",\"stdout\":\"nested: passed\\n\"}],\"bug\":{\"file\":\"main.roc\",\"find\":\"value = 1\",\"replace\":\"value = 2\",\"named\":[\"value = 2\"],\"still_passes\":[],\"caught_by\":\"./main check\",\"exit_code\":1,\"prints\":[\"nested: failed\"]}}]}"
 			AutomationIO.write!(Path.join(source, "tests/examples.json"), documented.to_utf8())?
 			AutomationIO.write!(Path.join(source, "scripts/native-deps.json"), Path.read_bytes!(Path.join(root, "scripts/native-deps.json"))?)?
-			for name in ["src/macos_fuzzer_ext_functions.cpp", "src/windows_fuzzer_command.cpp", "src/macos_compat/sys/syscall.h"] {
+			for name in ["src/macos_fuzzer_ext_functions.cpp", "src/fuzzer_command.cpp", "src/macos_compat/sys/syscall.h"] {
 				AutomationIO.write!(Path.join(source, name), Path.read_bytes!(Path.join(root, name))?)?
 			}
 			AutomationIO.write!(Path.join(source, "Blueprint.lock"), "locked tools\n".to_utf8())?
@@ -205,7 +205,7 @@ native_tests! = |root, source, temp| {
 		AutomationIO.write!(Path.join(source, name), "edited\n".to_utf8())?
 		Script.require!(LinkInputs.fingerprint!(source)? == fingerprint, "${name} must not invalidate native inputs")?
 	}
-	for name in ["scripts/native-deps.json", "LICENSE", "src/macos_fuzzer_ext_functions.cpp", "src/windows_fuzzer_command.cpp"] {
+	for name in ["scripts/native-deps.json", "LICENSE", "src/macos_fuzzer_ext_functions.cpp", "src/fuzzer_command.cpp"] {
 		original = Path.read_bytes!(Path.join(source, name))?
 		AutomationIO.write!(Path.join(source, name), original.concat("changed\n".to_utf8()))?
 		Script.require!(LinkInputs.fingerprint!(source)? != fingerprint, "${name} must invalidate native inputs")?
