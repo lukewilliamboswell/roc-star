@@ -145,6 +145,7 @@ BenchSuiteView := [].{
 					},
 				)
 				chosen = case_.map(|r| Decode.text(r, "case_id"))
+				gaps = { data: d, metric, scale: own.map(|s| s.scale), allowed }.Engine.Signal.map(|v| BenchPlots.gaps(v.data, v.metric, v.scale, v.allowed))
 				Html.section(
 					"Benchmark analysis",
 					"suite-lenses suite-benchmark",
@@ -282,18 +283,7 @@ BenchSuiteView := [].{
 													],
 												),
 												Html.p_s(d.map2(metric, BenchSuiteView.provenance), [Engine.class("check-note"), Engine.test_id("bench-provenance")]),
-												Html.p_s(
-													own.map(
-														|s| if s.scale == NormalizedPerX {
-															"A flat line means the cost grows in proportion to the size. Select a point to choose that case."
-														} else if s.scale == Log10 {
-															"On this scale a power of the size is a straight line, and the dotted lines show common ones. Select a point to choose that case."
-														} else {
-															"Select a point to choose that case."
-														},
-													),
-													[Engine.class("check-note")],
-												),
+												Html.p_s(gaps.map(BenchPlots.guide), [Engine.class("check-note"), Engine.test_id("bench-guide")]),
 												Engine.when(
 													own.map(|s| !s.slice.0.is_empty()),
 													|| Html.div(
@@ -306,6 +296,19 @@ BenchSuiteView := [].{
 													|| Engine.text(""),
 												),
 												BenchSuiteView.scaling(d, metric, own.map(|s| s.scale), allowed, chosen, active),
+												# What the scale left out, with the way to see it. An empty
+												# chart says it itself.
+												Engine.when(
+													gaps.map(|g| g.drawn < g.total),
+													|| Html.div(
+														"toolbar",
+														[
+															Html.p_s(gaps.map(|g| if (g.drawn == 0) "" else BenchPlots.left_out(g)), [Engine.class("check-note"), Engine.test_id("bench-left-out")]),
+															Engine.when(gaps.map(BenchPlots.linear_shows_more), || Html.button("Use Linear", [Engine.test_id("bench-use-linear")], controls.update_by(own, |_, s| { ..s, scale: Linear })), || Engine.text("")),
+														],
+													),
+													|| Engine.text(""),
+												),
 											],
 										),
 										Html.div(
@@ -447,6 +450,7 @@ BenchSuiteView := [].{
 				|r| {
 					m = Decode.text(r, "metric")
 					fmt = |k| BenchSuiteView.format_measure(Decode.number(r, k).map_err(|_| Missing), m)
+					bound = |k| if (BenchPlots.is_exact(m)) "not applicable" else fmt(k)
 					r.concat([
 						("metric_label", friendly(m)),
 						("accuracy", BenchSuiteView.accuracy(m)),
@@ -454,8 +458,8 @@ BenchSuiteView := [].{
 						("q1_fmt", fmt("q1")),
 						("q3_fmt", fmt("q3")),
 						("mad_fmt", fmt("mad")),
-						("ci_low_fmt", fmt("ci_low")),
-						("ci_high_fmt", fmt("ci_high")),
+						("ci_low_fmt", bound("ci_low")),
+						("ci_high_fmt", bound("ci_high")),
 					])
 				},
 			),
@@ -697,7 +701,7 @@ BenchSuiteView := [].{
 									} else {
 										"${render(lo)} to ${render(hi)}"
 									}
-									[friendly(name), BenchSuiteView.accuracy(name), render("median"), range("q1", "q3"), range("ci_low", "ci_high")]
+									[friendly(name), BenchSuiteView.accuracy(name), render("median"), range("q1", "q3"), if (BenchPlots.is_exact(name)) "not applicable" else range("ci_low", "ci_high")]
 								},
 							),
 						),
@@ -762,16 +766,8 @@ BenchSuiteView := [].{
 		Str.join_with([own, BenchSuiteView.steeper(data, metric)].drop_if(Str.is_empty), " ")
 	}
 
-	## A label inside a sentence. "CPU time" keeps its capitals.
 	in_sentence : Str -> Str
-	in_sentence = |metric| {
-		label = friendly(metric)
-		if label.starts_with("CPU") {
-			label
-		} else {
-			Outcome.lower_first(label)
-		}
-	}
+	in_sentence = BenchPlots.in_sentence
 
 	expect BenchSuiteView.in_sentence("cpu_ns") == "CPU time" and BenchSuiteView.in_sentence("alloc_bytes") == "requested bytes"
 
@@ -1205,29 +1201,12 @@ BenchSuiteView := [].{
 
 	allocation_bars : Str, Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 	allocation_bars = |label, metrics| {
-		bars = metrics.map(
-			|rows| {
-				get = |key| BenchSuiteView.median_of(rows, key) ?? 0
-				requested = get("requested_bytes").max(get("alloc_bytes"))
-				peak = get("peak_live_bytes")
-				values = [
-					{ title: "Total bytes requested", key: "requested", color: "requested", value: requested },
-					{ title: "Bytes copied while growing buffers", key: "copied", color: "copied", value: get("realloc_moved_bytes") },
-					{ title: "Peak live memory", key: "live", color: "live", value: peak },
-				]
-				high = values.fold(0.F64, |largest, row| largest.max(row.value))
-				if high == 0 {
-					[]
-				} else {
-					values.map(|r| { title: r.title, key: r.key, color: r.color, value: r.value, fraction: Fmt.share(r.value / high) })
-				}
-			},
-		)
+		bars = metrics.map(BenchSuiteView.memory_bars)
 		Html.div(
 			"",
 			[
 				Html.h3(label, ""),
-				Engine.when(bars.map(|rs| rs.is_empty()), || Html.p("No allocation traffic was recorded for this case.", "muted"), || Engine.text("")),
+				Html.p_s(bars.map(BenchSuiteView.memory_note), [Engine.class("muted"), Engine.test_id("bench-memory-note")]),
 				Engine.each(
 					bars.map(|xs| Engine.Rows.distinct(xs, |r| r.key)),
 					|bar| Html.div(
@@ -1257,6 +1236,41 @@ BenchSuiteView := [].{
 				),
 			],
 		)
+	}
+
+	MemoryBar : { title : Str, key : Str, color : Str, value : F64, fraction : Str }
+
+	## A counter that was not recorded has no bar. One that counted zero has.
+	memory_bars : List(Decode.Row) -> List(BenchSuiteView.MemoryBar)
+	memory_bars = |rows| {
+		of = |title, key, color, names| match names.keep_oks(|name| BenchSuiteView.median_of(rows, name)) {
+			[] => []
+			found => [{ title, key, color, value: Stats.max(found) }]
+		}
+		values = of("Total bytes requested", "requested", "requested", ["requested_bytes", "alloc_bytes"])
+			.concat(of("Bytes copied while growing buffers", "copied", "copied", ["realloc_moved_bytes"]))
+			.concat(of("Peak live memory", "live", "live", ["peak_live_bytes"]))
+		high = values.fold(0.F64, |largest, row| largest.max(row.value))
+		values.map(|r| { title: r.title, key: r.key, color: r.color, value: r.value, fraction: Fmt.share(if (high > 0) r.value / high else 0) })
+	}
+
+	memory_note : List(BenchSuiteView.MemoryBar) -> Str
+	memory_note = |bars| if bars.is_empty() {
+		"The allocation counters were not recorded for this case."
+	} else if bars.all(|b| b.value == 0) {
+		"This case allocated no memory."
+	} else {
+		""
+	}
+
+	expect {
+		row = |name, n| [("metric", name), ("median", n)]
+		none = BenchSuiteView.memory_bars([row("ns", "5")])
+		zero = BenchSuiteView.memory_bars([row("alloc_bytes", "0"), row("peak_live_bytes", "0")])
+		some = BenchSuiteView.memory_bars([row("alloc_bytes", "8"), row("realloc_moved_bytes", "0")])
+		none.is_empty() and BenchSuiteView.memory_note(none) == "The allocation counters were not recorded for this case."
+			and zero.map(|b| (b.key, b.fraction)) == [("requested", "0.0%"), ("live", "0.0%")] and BenchSuiteView.memory_note(zero) == "This case allocated no memory."
+			and some.map(|b| b.value) == [8, 0] and BenchSuiteView.memory_note(some).is_empty()
 	}
 
 	churn : List(Decode.Row) -> Str
