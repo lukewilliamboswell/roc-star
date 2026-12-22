@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "budget_ms": 200000,
+  "budget_ms": 215000,
   "programs": [
     {
       "name": "battery",
@@ -2939,6 +2939,449 @@
         "over its budget of 2"
       ],
       "twin": "SUI-04 within",
+      "budget_ms": 600
+    },
+    {
+      "id": "CMP-01",
+      "case": "timed",
+      "promise": "Two runs of the same build have no loss, also when time ends their fuzzing.",
+      "why": "A false alarm teaches people to ignore the comparison.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=old.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--time=1"
+          ],
+          "exit": 0
+        },
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--time=1"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 0,
+      "prints": [
+        "verdict: no loss"
+      ],
+      "not_prints": [
+        "Checks less",
+        "Left out"
+      ],
+      "budget_ms": 6000
+    },
+    {
+      "id": "CMP-01",
+      "case": "raised",
+      "promise": "A limit that is higher than in the earlier recording is a loss, with both values.",
+      "why": "A check that disappears leaves the suite green, so nobody notices what is no longer checked.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=old.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--runs=500",
+            "--max-allocs=50"
+          ],
+          "exit": 0
+        },
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--runs=500",
+            "--max-allocs=60"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 1,
+      "prints": [
+        "the limit `--max-allocs` is 60, was 50"
+      ],
+      "not_prints": [
+        "no loss"
+      ],
+      "budget_ms": 2500
+    },
+    {
+      "id": "CMP-02",
+      "case": "machine",
+      "promise": "A recording of another machine that checks as much has no loss.",
+      "why": "A false alarm teaches people to ignore the comparison.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=model",
+            "--target=three steps"
+          ],
+          "exit": 0
+        },
+        {
+          "copy": "new.sqlite",
+          "to": "old.sqlite"
+        },
+        {
+          "sql": "old.sqlite",
+          "script": "UPDATE run_meta SET cpu_model='another',binary_sha256='another'; UPDATE targets SET duration_ms=0"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 0,
+      "prints": [
+        "verdict: no loss"
+      ],
+      "not_prints": [
+        "Checks less"
+      ],
+      "budget_ms": 800
+    },
+    {
+      "id": "CMP-02",
+      "case": "gone",
+      "promise": "A rule that the earlier recording has is a loss when it is gone.",
+      "why": "A check that disappears leaves the suite green, so nobody notices what is no longer checked.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=model",
+            "--target=three steps"
+          ],
+          "exit": 0
+        },
+        {
+          "copy": "new.sqlite",
+          "to": "old.sqlite"
+        },
+        {
+          "sql": "old.sqlite",
+          "script": "INSERT INTO model_rules(target_id,name,rule_kind,verdict) SELECT target_id,'another rule','always','held' FROM model_runs"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 1,
+      "prints": [
+        "rule `another rule` (always) is gone"
+      ],
+      "not_prints": [
+        "no loss"
+      ],
+      "budget_ms": 800
+    },
+    {
+      "id": "CMP-02",
+      "case": "informs",
+      "promise": "Without `--fail-on` a loss is listed and the exit status is 0.",
+      "why": "A check that disappears leaves the suite green, so nobody notices what is no longer checked.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=model",
+            "--target=three steps"
+          ],
+          "exit": 0
+        },
+        {
+          "copy": "new.sqlite",
+          "to": "old.sqlite"
+        },
+        {
+          "sql": "old.sqlite",
+          "script": "INSERT INTO model_rules(target_id,name,rule_kind,verdict) SELECT target_id,'another rule','always','held' FROM model_runs"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite"
+      ],
+      "exit": 0,
+      "prints": [
+        "verdict: checks less: 1 loss (exit 0)"
+      ],
+      "budget_ms": 800
+    },
+    {
+      "id": "CMP-03",
+      "case": "partial",
+      "promise": "A target that a filtered run left out is neither lost nor passed.",
+      "why": "A partial run must not read as a whole one.",
+      "verdict": "not judged",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=old.sqlite",
+            "--only=solve"
+          ],
+          "exit": 1
+        },
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=solve",
+            "--target=possible premise"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 1,
+      "prints": [
+        "verdict: partial",
+        "`sum commutes` (solve): NEW did not run it"
+      ],
+      "not_prints": [
+        "is gone",
+        "verdict: no loss",
+        "does not say whether"
+      ],
+      "budget_ms": 1500,
+      "twin": "CMP-02 machine"
+    },
+    {
+      "id": "CMP-04",
+      "case": "budget",
+      "promise": "A budget that the program declares is recorded, so that a higher one is a loss.",
+      "why": "A check that disappears leaves the suite green, so nobody notices what is no longer checked.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=fuzz",
+            "--target=declared limit",
+            "--runs=100"
+          ],
+          "exit": 1
+        },
+        {
+          "copy": "new.sqlite",
+          "to": "old.sqlite"
+        },
+        {
+          "sql": "old.sqlite",
+          "script": "UPDATE targets SET budgets_json='[\"--max-allocs=1\"]'"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 1,
+      "prints": [
+        "the limit `--max-allocs` is 2, was 1"
+      ],
+      "not_prints": [
+        "no loss"
+      ],
+      "budget_ms": 1000,
+      "twin": "CMP-02 machine"
+    },
+    {
+      "id": "CMP-04",
+      "case": "range",
+      "promise": "The range of a proof is recorded, so that a narrower one is a loss.",
+      "why": "A check that disappears leaves the suite green, so nobody notices what is no longer checked.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=solve",
+            "--target=possible premise"
+          ],
+          "exit": 0
+        },
+        {
+          "copy": "new.sqlite",
+          "to": "old.sqlite"
+        },
+        {
+          "sql": "old.sqlite",
+          "script": "UPDATE solve_claims SET ranges_json='[[\"0\",\"99999\"],[\"0\",\"65535\"]]'"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 1,
+      "prints": [
+        "is 0 to 65535, was 0 to 99999"
+      ],
+      "not_prints": [
+        "no loss"
+      ],
+      "budget_ms": 800,
+      "twin": "CMP-02 machine"
+    },
+    {
+      "id": "CMP-05",
+      "case": "0.11",
+      "promise": "A recording of 0.11 can be compared, and the output says what it does not record.",
+      "why": "A check that disappears leaves the suite green, so nobody notices what is no longer checked.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "new.sqlite",
+          "file": "tests/behaviours/recording-0.11.0.sql"
+        },
+        {
+          "sql": "old.sqlite",
+          "file": "tests/behaviours/recording-0.11.0.sql"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 0,
+      "prints": [
+        "verdict: no loss",
+        "OLD was made by an earlier release"
+      ],
+      "not_prints": [
+        "Checks less"
+      ],
+      "budget_ms": 800
+    },
+    {
+      "id": "CMP-05",
+      "case": "0.11 less",
+      "promise": "A check that a recording of 0.11 no longer has is a loss.",
+      "why": "A check that disappears leaves the suite green, so nobody notices what is no longer checked.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "new.sqlite",
+          "file": "tests/behaviours/recording-0.11.0.sql"
+        },
+        {
+          "sql": "old.sqlite",
+          "file": "tests/behaviours/recording-0.11.0.sql"
+        },
+        {
+          "sql": "new.sqlite",
+          "script": "DELETE FROM model_rules WHERE rule_id=(SELECT min(rule_id) FROM model_rules)"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 1,
+      "prints": [
+        "is gone"
+      ],
+      "not_prints": [
+        "no loss"
+      ],
+      "budget_ms": 800
+    },
+    {
+      "id": "CMP-06",
+      "promise": "`--fail-on` without `--against` is refused, and the error names what is missing.",
+      "why": "A CI job that compares nothing must not pass.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "sql": "new.sqlite",
+          "file": "tests/behaviours/recording-0.11.0.sql"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 2,
+      "prints": [
+        "--against=OLD.sqlite"
+      ],
       "budget_ms": 600
     },
     {

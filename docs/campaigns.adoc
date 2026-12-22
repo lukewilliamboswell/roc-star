@@ -253,6 +253,7 @@ These flags apply before or alongside a subcommand on any target executable:
 |`TARGET cost [PATH...] [--runs=N]` |Measure the performance cost of saved inputs (defaults to `.roc-star/worst`).
 |`TARGET suite [OPTIONS]` |Run a `Star.suite` in series (Solve, Model, Fuzz, Profile, Bench) and store all evidence in one SQLite database; see xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
 |`TARGET report RESULTS.sqlite [--agent] [--format=FORMAT] [--target=NAME]` |Render a saved `roc-star-db/1` or `roc-star-db/2` suite database (`FORMAT` is `json` or `md`) for an agent or script without re-running targets; see xref:suite-and-telemetry.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
+|`TARGET report NEW.sqlite --against=OLD.sqlite [--fail-on=loss]` |List what a suite no longer checks compared with an earlier recording; see xref:suite-and-telemetry.adoc#compare-two-recordings[See what a suite no longer checks].
 |`TARGET serve RESULTS.sqlite [--port=N] [--no-open]` |Serve a saved SQLite suite report over `127.0.0.1` in a browser.
 |`TARGET raw [LIBFUZZER_ARG...]` |Pass flags directly to the embedded libFuzzer engine; see xref:internals.adoc#use-the-libfuzzer-interface[Use the libFuzzer interface].
 |===

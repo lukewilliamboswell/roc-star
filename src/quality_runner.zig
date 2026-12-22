@@ -2220,7 +2220,7 @@ const Provenance = struct {
     platform_sha256: ?[]const u8 = null,
 };
 
-const default_memory_limit = 2048;
+pub const default_memory_limit = 2048;
 
 /// Why this option cannot be used, or null. libFuzzer reads its numbers into
 /// 32 bits and cuts off what does not fit, or stops at the first letter, so a

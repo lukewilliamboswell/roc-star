@@ -9,6 +9,10 @@ CREATE TABLE run_meta (
     -- A recording that says 'running' and is not locked has lost its suite.
     -- NULL or no column: not recorded, so a reader cannot tell.
     writer_lock INTEGER,
+    -- Every target of the program that checks something, run or not, as
+    -- [["NAME","KIND"],...]. NULL or no column: not recorded, so a target that
+    -- is missing from `targets` was either left out or is gone.
+    declared_targets_json TEXT,
     command TEXT NOT NULL,
     git_rev TEXT,
     git_branch TEXT,
@@ -73,7 +77,11 @@ CREATE TABLE targets (
     started_ms INTEGER,
     duration_ms INTEGER,
     config_json TEXT,
-    validity_json TEXT
+    validity_json TEXT,
+    -- The budgets of Target.with_budget as the options that set the same
+    -- limit, such as ["--max-allocs=6"]. An option of the run comes first; it
+    -- is in config_json. NULL or no column: not recorded.
+    budgets_json TEXT
 );
 
 CREATE TABLE probes (
@@ -587,6 +595,9 @@ CREATE TABLE solve_claims (
     proof_steps INTEGER,
     unsat_core_json TEXT,
     dropped_hypotheses_json TEXT,
+    -- The range of each variable in declaration order, as [["LOW","HIGH"],...].
+    -- A flag is 0 to 1. NULL or no column: not recorded.
+    ranges_json TEXT,
     vacuous INTEGER NOT NULL DEFAULT 0,
     vacuity_status TEXT,
     necessity_status TEXT,

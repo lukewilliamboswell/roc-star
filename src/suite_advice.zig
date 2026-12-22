@@ -23,6 +23,9 @@ pub const all: []const Advice = &.{
     .{ .err = error.DatabaseCorrupt, .text = "the file is not a recording, or it is damaged. A copy of a recording must include its -wal file if there is one" },
     .{ .err = error.UnsupportedSchema, .text = "the file is a database, but not a recording that `suite` made" },
     .{ .err = error.NewerSchema, .text = "a newer release of roc-star made this recording. Open it with a program that was built with that release" },
+    .{ .err = error.CannotCompareSchema, .text = "one of the recordings is of roc-star 0.9 or earlier, which does not record enough to compare. Give recordings of 0.10 or later" },
+    .{ .err = error.InvalidFailOn, .command = "report", .text = "--fail-on is either loss or none" },
+    .{ .err = error.FailOnWithoutAgainst, .text = "--fail-on belongs to a comparison. Name the earlier recording with --against=OLD.sqlite" },
     .{ .err = error.NoMatchingTargets, .command = "report", .text = "the recording has no target of that name. Leave --target out to see all of them" },
     .{ .err = error.NoMatchingTargets, .text = "no target matches. Check the names given to --target and --only", .label = "list the targets", .arguments = &.{"--list-targets"} },
 };
