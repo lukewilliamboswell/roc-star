@@ -2472,6 +2472,7 @@ fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, 
             try evidence.put(allocator, key, data);
         }
         try report_json.object.put(allocator, "suite_finding_evidence", .{ .object = evidence });
+        try report_json.object.put(allocator, "failure_messages", try failureMessages(allocator, report, report_dir));
         if (current_paired_target.len > 0) try report_json.object.put(allocator, "paired_target_name", .{ .string = current_paired_target });
         emitSuiteDiagnosticNotes(allocator, report, diag);
         suite_wire.emit(.fuzz_report, report_json);
@@ -2646,6 +2647,22 @@ const LogFacts = struct {
     tail: []const []const u8 = &.{},
 };
 
+/// The failure lines of each example that failed, by name, and of exploration
+/// under "", for the suite's recording.
+fn failureMessages(allocator: Allocator, report: Report, report_dir: []const u8) !std.json.Value {
+    const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
+    var by_input: std.json.ObjectMap = .empty;
+    for (report.examples) |example| if (example.finding_kind != null) try by_input.put(allocator, example.name, try messageList(allocator, log_path, example.log));
+    if (report.exploration.finding_kind != null) if (report.exploration.log) |span| try by_input.put(allocator, "", try messageList(allocator, log_path, span));
+    return .{ .object = by_input };
+}
+
+fn messageList(allocator: Allocator, log_path: []const u8, span: LogSpan) !std.json.Value {
+    var list = std.json.Array.init(allocator);
+    for (logFacts(allocator, log_path, span).messages) |message| try list.append(.{ .string = message });
+    return .{ .array = list };
+}
+
 fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     const limit: u64 = 1024 * 1024;
     const start = span.offset + (span.length -| limit);
@@ -2663,6 +2680,7 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
         "[roc-star trace violation]",     "[roc-star invalid observation]",
         "[roc-star observation failure]", "roc-star: ",
         "ERROR: libFuzzer",               "ALARM: working on the last Unit",
+        "[roc-star crash probe]",
     };
     var messages: std.ArrayList([]const u8) = .empty;
     var witness: ?[]const u8 = null;

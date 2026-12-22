@@ -6,6 +6,7 @@ const std = @import("std");
 const native = @import("../native.zig");
 const capture = @import("capture.zig");
 const symbols = @import("symbols.zig");
+const origins = @import("origins.zig");
 
 pub const schema = "roc-star-profile/0";
 
@@ -75,7 +76,16 @@ pub const Input = struct {
     instrumented: bool = false,
     /// Extra directories searched for `<Module>.roc` sources.
     source_dirs: []const []const u8 = &.{},
+    /// The shares of CPU samples and of allocations whose stack reaches the
+    /// Roc entry point; null when there is no such profile.
+    complete: Complete = .{},
 };
+
+pub const Complete = struct { cpu: ?f64 = null, alloc: ?f64 = null };
+
+/// Below this share of complete stacks a profile does not say where a cost
+/// comes from: the callers of the other stacks are missing.
+pub const stacks_needed = 0.8;
 
 pub const FrameKey = struct {
     name: []const u8,
@@ -336,9 +346,7 @@ pub const Table = struct {
         if (self.located) |*m| return m;
         var modules: std.ArrayList([]const u8) = .empty;
         for (self.builder.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
-        const hints: []const symbols.Function = if (self.builder.symbolizer) |s| s.functions() else &.{};
-        const rows: []const symbols.LineRow = if (self.builder.symbolizer) |s| s.lineRows() else &.{};
-        self.located = try locateSources(arena, source_dirs, executable, modules.items, hints, rows);
+        self.located = try locateSources(arena, source_dirs, executable, modules.items, .of(self.builder.symbolizer));
         return &self.located.?;
     }
 
@@ -482,6 +490,8 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
         if (symbolizer) |sym| {
             const rows = sym.lineRows();
             if (rows.len > 0) {
+                var app_modules: std.StringHashMapUnmanaged(void) = .empty;
+                for (rows) |r| if (r.kind == .roc) try app_modules.put(arena, r.module, {});
                 var map: std.HashMapUnmanaged(LineKey, u32, struct {
                     pub fn hash(_: @This(), k: LineKey) u64 {
                         var h = std.hash.Wyhash.init(0);
@@ -499,6 +509,8 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
                     // or below this edge's pc.
                     while (row + 1 < rows.len and rows[row + 1].pc <= edge.pc) row += 1;
                     if (rows[row].pc > edge.pc or rows[row].line == 0) continue;
+                    // The app's file, not the platform's of the same name.
+                    if (rows[row].kind == .platform and app_modules.contains(rows[row].module)) continue;
                     const entry = try map.getOrPut(arena, .{ .module = rows[row].module, .line = rows[row].line });
                     if (!entry.found_existing) entry.value_ptr.* = 0;
                     entry.value_ptr.* = @max(entry.value_ptr.*, edge.hit);
@@ -526,7 +538,7 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
                 const entry = try fn_index.getOrPut(arena, .{ .name = f.name, .module = f.module });
                 if (!entry.found_existing) {
                     entry.value_ptr.* = function_cov.items.len;
-                    try function_cov.append(arena, .{ .name = f.name, .module = f.module, .line = f.decl_line, .kind = @tagName(symbols.kindForFrame(f.module, f.name)), .edges = 0, .edges_hit = 0 });
+                    try function_cov.append(arena, .{ .name = f.name, .module = f.module, .line = f.decl_line, .kind = @tagName(f.kind), .edges = 0, .edges_hit = 0 });
                 }
             }
             var out_frames: [symbols.max_frames_per_pc]symbols.Frame = undefined;
@@ -610,6 +622,9 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
     try j.objectField("stacks");
     try j.write(b.stacks.items);
 
+    try j.objectField("complete");
+    try j.write(input.complete);
+
     try j.objectField("profiles");
     try j.beginObject();
     for (profiles.items) |p| {
@@ -667,10 +682,8 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
     {
         var modules: std.ArrayList([]const u8) = .empty;
         for (b.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
-        for (line_hits.items) |l| if (l.module.len > 0 and symbols.kindForModule(l.module) != .builtin) try modules.append(arena, l.module);
-        const hints: []const symbols.Function = if (symbolizer) |sym| sym.functions() else &.{};
-        const rows: []const symbols.LineRow = if (symbolizer) |sym| sym.lineRows() else &.{};
-        const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, hints, rows);
+        for (line_hits.items) |l| if (l.module.len > 0 and !std.mem.eql(u8, l.module, "Builtin")) try modules.append(arena, l.module);
+        const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, .of(symbolizer));
         try writeSourceMap(&j, &located);
     }
 
@@ -703,9 +716,9 @@ fn writeSourceMap(j: *std.json.Stringify, located: *const SourceMap) !void {
     if (mismatched.count() > 0) {
         try j.objectField("source_mismatches");
         try j.beginObject();
-        for (mismatched.keys(), mismatched.values()) |module, path| {
+        for (mismatched.keys(), mismatched.values()) |module, refusal| {
             try j.objectField(module);
-            try j.write(path);
+            try j.write(refusal);
         }
         try j.endObject();
     }
@@ -738,17 +751,17 @@ fn skippedDirectory(name: []const u8) bool {
     return false;
 }
 
-/// Find the source file of each module: `<Module>.roc` under the given
-/// directories, then the current directory, then the executable's
-/// directory, each searched `search_depth` levels down. Roc's debug info
-/// names a module but not its file (the compile directory is "."), so a
-/// module name can match several files: every multi-file example has a
-/// `main.roc`, and so does the platform. The file whose lines declare the
-/// most of the module's functions at their debug-info lines wins, the first
-/// found on a tie.
-/// Why no file was used for a module that had candidates, by module: the
-/// reports say an excerpt was refused, which file and why.
-pub var mismatched: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+/// Why no file is used for a module that had candidates. `path` is the file
+/// that came closest.
+pub const Refusal = struct {
+    path: []const u8,
+    reason: []const u8,
+    /// The file is the module's source, edited since the build.
+    changed: bool = false,
+};
+
+/// By module.
+pub var mismatched: std.StringArrayHashMapUnmanaged(Refusal) = .empty;
 
 /// Seconds since the epoch of a file's last change, 0 when unknown.
 fn modified(path: []const u8) i128 {
@@ -765,8 +778,27 @@ fn packageCache(arena: std.mem.Allocator) ?[]const u8 {
     return null;
 }
 
-pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, hints: []const symbols.Function, rows: []const symbols.LineRow) !SourceMap {
-    var wanted: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
+/// What the debug info says about the modules' sources.
+pub const Evidence = struct {
+    functions: []const symbols.Function = &.{},
+    rows: []const symbols.LineRow = &.{},
+
+    pub fn of(symbolizer: ?*const symbols.Symbolizer) Evidence {
+        const sym = symbolizer orelse return .{};
+        return .{ .functions = sym.declaredFunctions(), .rows = sym.lineRows() };
+    }
+};
+
+/// Find the source file of each module: `<Module>.roc` under the given
+/// directories, then the current directory, then the executable's
+/// directory, each searched `search_depth` levels down. Roc's debug info
+/// names a module but not its file (the compile directory is "."), so a
+/// module name can match several files: every multi-file example has a
+/// `main.roc`, and so does the platform. A file is used only when it declares
+/// the module's functions where the debug info has them (see `Fit.of`); the
+/// others are recorded in `mismatched`.
+pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, evidence: Evidence) !SourceMap {
+    var wanted: std.StringArrayHashMapUnmanaged(std.ArrayList(Found)) = .empty;
     for (modules) |m| {
         const e = try wanted.getOrPut(arena, m);
         if (!e.found_existing) e.value_ptr.* = .empty;
@@ -785,7 +817,7 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
     var queue: std.ArrayList(Pending) = .empty;
     var visited: std.StringHashMapUnmanaged(void) = .empty;
     var opened: usize = 0;
-    for (roots.items) |root| {
+    for (roots.items, 0..) |root, root_index| {
         queue.clearRetainingCapacity();
         try queue.append(arena, .{ .path = root, .depth = 0 });
         var next: usize = 0;
@@ -806,79 +838,171 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
                 }
                 if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".roc")) continue;
                 const list = wanted.getPtr(entry.name[0 .. entry.name.len - 4]) orelse continue;
-                try list.append(arena, try joinDisplay(arena, at.path, entry.name));
+                try list.append(arena, .{ .path = try joinDisplay(arena, at.path, entry.name), .given = root_index < extra.len });
             }
         }
     }
 
-    for (wanted.keys(), wanted.values()) |module, candidates| {
-        var best: ?Source = null;
-        var best_score: usize = 0;
-        var refused: ?[]const u8 = null;
-        const built = if (executable.len > 0) modified(executable) else 0;
-        for (candidates.items) |path| {
-            const text = readSource(arena, path) orelse continue;
-            // A copy of the source that is not what was compiled puts the
-            // code's lines on blank lines, comments or past the end.
-            if (!linesMatch(text, module, rows)) {
-                refused = try std.fmt.allocPrint(arena, "{s} has the module's name, but its lines do not match the debug info (another copy of the source, or edited since the build)", .{path});
-                continue;
-            }
-            // Edited after the build: its lines may have moved.
-            if (built != 0 and modified(path) > built) {
-                refused = try std.fmt.allocPrint(arena, "{s} changed after this executable was built; rebuild for excerpts that match", .{path});
-                continue;
-            }
-            const score = declarationMatches(text, module, hints);
-            if (best == null or score > best_score) {
-                best = .{ .path = path, .text = text };
-                best_score = score;
-            }
+    const built = if (executable.len > 0) modified(executable) else 0;
+    for (wanted.keys(), wanted.values()) |module, paths| {
+        var candidates: std.ArrayList(Candidate) = .empty;
+        for (paths.items) |file| {
+            const text = readSource(arena, file.path) orelse continue;
+            try candidates.append(arena, .{ .path = file.path, .text = text, .newer = built != 0 and modified(file.path) > built, .given = file.given });
         }
-        if (best) |found| try result.put(arena, module, found) else if (refused) |why| try mismatched.put(std.heap.c_allocator, module, try std.heap.c_allocator.dupe(u8, why));
+        switch (try chooseSource(arena, module, candidates.items, evidence)) {
+            .none => {},
+            .found => |source| try result.put(arena, module, source),
+            .refused => |r| {
+                const keep = std.heap.c_allocator;
+                try mismatched.put(keep, try keep.dupe(u8, module), .{ .path = try keep.dupe(u8, r.path), .reason = try keep.dupe(u8, r.reason), .changed = r.changed });
+            },
+        }
     }
     return result;
 }
 
-/// Whether the lines the line table gives for `module`'s code are lines of
-/// code in `text`: no more than a tenth of them blank, comments or past the
-/// end. Too few lines to tell count as a match.
-fn linesMatch(text: []const u8, module: []const u8, rows: []const symbols.LineRow) bool {
-    var starts: std.ArrayList(usize) = .empty;
-    defer starts.deinit(std.heap.c_allocator);
-    starts.append(std.heap.c_allocator, 0) catch return true;
-    for (text, 0..) |c, i| if (c == '\n') starts.append(std.heap.c_allocator, i + 1) catch return true;
-    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer seen.deinit(std.heap.c_allocator);
-    var checked: usize = 0;
-    var off: usize = 0;
-    for (rows) |r| {
-        if (r.line == 0 or !std.mem.eql(u8, r.module, module)) continue;
-        if ((seen.getOrPut(std.heap.c_allocator, r.line) catch return true).found_existing) continue;
-        checked += 1;
-        if (r.line > starts.items.len) {
-            off += 1;
-            continue;
-        }
-        const start = starts.items[r.line - 1];
-        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
-        const line = std.mem.trim(u8, text[start..end], " \t\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "#")) off += 1;
+const Found = struct { path: []const u8, given: bool };
+
+const Candidate = struct {
+    path: []const u8,
+    text: []const u8,
+    /// Written after the executable was.
+    newer: bool = false,
+    /// Under a directory given with --source-dir. This settles which of
+    /// several files that fit equally well is meant; it never makes one fit.
+    given: bool = false,
+};
+const Choice = union(enum) { none, found: Source, refused: Refusal };
+
+/// How well a file fits what the debug info says about its module.
+const FileFit = struct {
+    /// Functions the build has, and those the file declares over the line the
+    /// build gives. Closures stand in for a module that has nothing else.
+    functions: usize = 0,
+    declared: usize = 0,
+    /// Those the file declares, wherever.
+    named: usize = 0,
+    /// Lines the build has code on, and those that hold none in the file.
+    lines: usize = 0,
+    off: usize = 0,
+
+    /// Half of the functions must be where the build has them: an older copy
+    /// of the file has some of them, an unrelated file next to none.
+    fn accepted(f: FileFit) bool {
+        return f.declared > 0 and f.declared * 2 >= f.functions and f.off * 10 <= f.lines;
     }
-    return checked < 20 or off * 10 <= checked;
+
+    fn better(f: FileFit, than: FileFit) bool {
+        if (f.accepted() != than.accepted()) return f.accepted();
+        if (f.declared != than.declared) return f.declared > than.declared;
+        if (f.off != than.off) return f.off < than.off;
+        return f.named > than.named;
+    }
+};
+
+/// What the build has of one module: the application's when the application
+/// has a module of this name, else the platform's.
+const Compiled = struct {
+    functions: []const symbols.Function,
+    /// Whether `functions` are closures, for want of anything else.
+    closures: bool,
+    lines: []const u32,
+
+    fn of(arena: std.mem.Allocator, module: []const u8, evidence: Evidence) !Compiled {
+        var kind: symbols.Kind = .platform;
+        for (evidence.functions) |f| if (f.kind == .roc and std.mem.eql(u8, f.module, module)) {
+            kind = .roc;
+        };
+        for (evidence.rows) |r| if (r.kind == .roc and std.mem.eql(u8, r.module, module)) {
+            kind = .roc;
+        };
+        var functions: std.StringArrayHashMapUnmanaged(symbols.Function) = .empty;
+        var closures: std.StringArrayHashMapUnmanaged(symbols.Function) = .empty;
+        for (evidence.functions) |f| {
+            if (f.kind != kind or !std.mem.eql(u8, f.module, module)) continue;
+            const list = if (origins.isDeclarable(f.name)) &functions else if (f.decl_line != 0 and std.mem.indexOfScalar(u8, f.name, '#') != null) &closures else continue;
+            try list.put(arena, f.name, f);
+        }
+        var lines: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        for (evidence.rows) |r| if (r.line != 0 and r.kind == kind and std.mem.eql(u8, r.module, module)) try lines.put(arena, r.line, {});
+        const closures_only = functions.count() == 0;
+        return .{ .functions = if (closures_only) closures.values() else functions.values(), .closures = closures_only, .lines = lines.keys() };
+    }
+};
+
+fn lineOf(lines: []const []const u8, number: u32) []const u8 {
+    return if (number == 0 or number > lines.len) "" else std.mem.trim(u8, lines[number - 1], " \t\r");
 }
 
-test "line-table lines tell the compiled file from another copy" {
-    var rows: [30]symbols.LineRow = undefined;
-    for (&rows, 0..) |*r, i| r.* = .{ .pc = i, .module = "M", .line = @intCast(i + 1) };
-    var code: std.ArrayList(u8) = .empty;
-    defer code.deinit(std.testing.allocator);
-    for (0..30) |i| try code.print(std.testing.allocator, "x{d} = {d}\n", .{ i, i });
-    try std.testing.expect(linesMatch(code.items, "M", &rows));
-    var other: std.ArrayList(u8) = .empty;
-    defer other.deinit(std.testing.allocator);
-    for (0..30) |i| try other.appendSlice(std.testing.allocator, if (i % 3 == 0) "\n" else "# note\n");
-    try std.testing.expect(!linesMatch(other.items, "M", &rows));
+fn fileFit(arena: std.mem.Allocator, text: []const u8, compiled: Compiled) !FileFit {
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| try lines.append(arena, line);
+    const declared = try origins.declaredIn(arena, text);
+    var f: FileFit = .{ .functions = compiled.functions.len, .lines = compiled.lines.len };
+    for (compiled.functions) |function| {
+        if (compiled.closures) {
+            // Its arguments are on the line the build gives or just above.
+            const at = function.decl_line;
+            if (std.mem.indexOfScalar(u8, lineOf(lines.items, at), '|') != null or std.mem.indexOfScalar(u8, lineOf(lines.items, at -| 1), '|') != null) f.declared += 1;
+            continue;
+        }
+        // A function that exists only inlined may have no line of its own;
+        // then some line of the module's code must be its.
+        const placed = if (function.decl_line != 0) origins.declares(&declared, function.name, function.decl_line) else for (compiled.lines) |line| {
+            if (origins.declares(&declared, function.name, line)) break true;
+        } else false;
+        if (placed) f.declared += 1;
+        if (declared.contains(origins.bareName(function.name))) f.named += 1;
+    }
+    for (compiled.lines) |number| {
+        const line = lineOf(lines.items, number);
+        if (line.len == 0 or line[0] == '#') f.off += 1;
+    }
+    return f;
+}
+
+/// Whether two files read the same wherever the build has code.
+fn sameWhereCompiled(arena: std.mem.Allocator, a: []const u8, b: []const u8, compiled: Compiled) !bool {
+    var texts: [2]std.ArrayList([]const u8) = .{ .empty, .empty };
+    for ([_][]const u8{ a, b }, &texts) |text, *lines| {
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| try lines.append(arena, line);
+    }
+    for (compiled.lines) |n| if (!std.mem.eql(u8, lineOf(texts[0].items, n), lineOf(texts[1].items, n))) return false;
+    return true;
+}
+
+fn chooseSource(arena: std.mem.Allocator, module: []const u8, candidates: []const Candidate, evidence: Evidence) !Choice {
+    if (candidates.len == 0) return .none;
+    const compiled: Compiled = try .of(arena, module, evidence);
+    var best: usize = 0;
+    var fits: std.ArrayList(FileFit) = .empty;
+    for (candidates, 0..) |c, i| {
+        try fits.append(arena, try fileFit(arena, c.text, compiled));
+        const unchanged = !c.newer and candidates[best].newer and !fits.items[best].better(fits.items[i]);
+        const given = c.given and !candidates[best].given and c.newer == candidates[best].newer and !fits.items[best].better(fits.items[i]);
+        if (fits.items[i].better(fits.items[best]) or unchanged or given) best = i;
+    }
+    const found = candidates[best];
+    const f = fits.items[best];
+    if (compiled.functions.len == 0) return .{ .refused = .{ .path = found.path, .reason = try std.fmt.allocPrint(arena, "The build has no function of `{s}` to check this file by, so it may be another module of the same name.", .{module}) } };
+    // Edited since the build: its functions are there, their lines may not be.
+    if (found.newer and (f.accepted() or f.named * 2 > f.functions)) return .{ .refused = .{ .path = found.path, .changed = true, .reason = "This file changed since the build. Rebuild and record again to see the lines that ran." } };
+    if (f.declared == 0) return .{ .refused = .{ .path = found.path, .reason = if (compiled.closures)
+        try std.fmt.allocPrint(arena, "This file has the name of `{s}` but none of the code the build has in that module, so it belongs to something else.", .{module})
+    else
+        try std.fmt.allocPrint(arena, "This file has the name of `{s}` but does not declare `{s}`{s}, which the build has in that module.", .{ module, origins.bareName(compiled.functions[0].name), if (compiled.functions.len > 1) " or any other function" else "" }) } };
+    if (!f.accepted()) return .{ .refused = .{ .path = found.path, .reason = if (f.declared * 2 < f.functions)
+        try std.fmt.allocPrint(arena, "This file is not the `{s}` that was built: {d} of its {d} functions are on other lines or missing.", .{ module, f.functions - f.declared, f.functions })
+    else
+        try std.fmt.allocPrint(arena, "This file is not the `{s}` that was built: {d} of the {d} lines the build has code on are blank or comments here.", .{ module, f.off, f.lines }) } };
+    for (candidates, fits.items, 0..) |c, other, i| {
+        if (i == best or (found.given and !c.given) or f.better(other) or other.better(f) or try sameWhereCompiled(arena, found.text, c.text, compiled)) continue;
+        return .{ .refused = .{ .path = found.path, .reason = try std.fmt.allocPrint(arena, "This file and {s} fit the build equally well and differ. Name the directory of the right one with --source-dir.", .{c.path}) } };
+    }
+    return .{ .found = .{ .path = found.path, .text = found.text } };
 }
 
 /// `dir/name`, without a leading `./`.
@@ -902,34 +1026,77 @@ fn readSource(arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
     return bytes.items;
 }
 
-/// How many of `module`'s functions `text` declares at the line debug info
-/// gives for them.
-fn declarationMatches(text: []const u8, module: []const u8, hints: []const symbols.Function) usize {
-    var starts: std.ArrayList(usize) = .empty;
-    defer starts.deinit(std.heap.c_allocator);
-    starts.append(std.heap.c_allocator, 0) catch return 0;
-    for (text, 0..) |c, i| if (c == '\n') starts.append(std.heap.c_allocator, i + 1) catch return 0;
-    var matches: usize = 0;
-    for (hints) |f| {
-        if (f.decl_line == 0 or f.decl_line > starts.items.len or !std.mem.eql(u8, f.module, module)) continue;
-        const name = if (std.mem.lastIndexOfScalar(u8, f.name, '.')) |dot| f.name[dot + 1 ..] else f.name;
-        if (name.len == 0 or std.mem.indexOfAny(u8, name, ":#~ ") != null) continue;
-        const start = starts.items[f.decl_line - 1];
-        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
-        const line = std.mem.trimStart(u8, text[start..end], " \t");
-        if (!std.mem.startsWith(u8, line, name)) continue;
-        const rest = line[name.len..];
-        if (rest.len == 0 or rest[0] == ' ' or rest[0] == '=' or rest[0] == ':') matches += 1;
-    }
-    return matches;
+fn testFunction(name: []const u8, module: []const u8, line: u32, kind: symbols.Kind) symbols.Function {
+    return .{ .name = name, .module = module, .decl_line = line, .low_pc = 0, .high_pc = 0, .kind = kind };
 }
 
-test "declaration lines choose between files of the same module name" {
-    const hints = [_]symbols.Function{
-        .{ .name = "push", .module = "main", .decl_line = 2, .low_pc = 0, .high_pc = 0 },
-        .{ .name = "pop", .module = "main", .decl_line = 3, .low_pc = 0, .high_pc = 0 },
-        .{ .name = "other", .module = "Other", .decl_line = 1, .low_pc = 0, .high_pc = 0 },
+test "a file is a module's source only when it declares what the build has" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A platform's `main` with a handful of rows, all on code in the example.
+    const wrapper: Evidence = .{
+        .functions = &.{ testFunction("run_for_host!", "main", 5, .platform), testFunction("main:6#1", "main", 6, .platform) },
+        .rows = &.{ .{ .pc = 1, .module = "main", .line = 5, .kind = .platform }, .{ .pc = 2, .module = "main", .line = 6, .kind = .platform } },
     };
-    try std.testing.expectEqual(@as(usize, 2), declarationMatches("app\npush = |q| q\npop : Q -> Q\n", "main", &hints));
-    try std.testing.expectEqual(@as(usize, 0), declarationMatches("platform\nrequires\npushed = 1\n", "main", &hints));
+    const example: Candidate = .{ .path = "examples/cartTrace/main.roc", .text = "app [target] {}\nimport Cart\ntarget = Cart.trace({\n  name: \"cart\",\n  start: |x| x,\n  step: |x| x,\n})\n" };
+    const own: Candidate = .{ .path = "platform/main.roc", .text = "platform \"\"\n\n# hosted\nrun_for_host! = |n|\n  match n {\n    0 => |x| x\n  }\n" };
+    {
+        const choice = try chooseSource(arena, "main", &.{example}, wrapper);
+        try std.testing.expectEqualStrings(example.path, choice.refused.path);
+        try std.testing.expect(!choice.refused.changed);
+        try std.testing.expectEqualStrings("This file has the name of `main` but does not declare `run_for_host!`, which the build has in that module.", choice.refused.reason);
+    }
+    // The right one wins in any order.
+    try std.testing.expectEqualStrings(own.path, (try chooseSource(arena, "main", &.{ example, own }, wrapper)).found.path);
+    try std.testing.expectEqualStrings(own.path, (try chooseSource(arena, "main", &.{ own, example }, wrapper)).found.path);
+
+    // The app's functions choose the app's file when the platform has the name.
+    const both: Evidence = .{ .functions = &.{ testFunction("run_for_host!", "main", 5, .platform), testFunction("trace_all", "main", 2, .roc) }, .rows = wrapper.rows };
+    const app: Candidate = .{ .path = "main.roc", .text = "app [target] {}\ntrace_all = |x| x\n" };
+    try std.testing.expectEqualStrings("main.roc", (try chooseSource(arena, "main", &.{ own, app }, both)).found.path);
+
+    // A function known only by the lines of its code.
+    const inlined: Evidence = .{ .functions = &.{testFunction("trace_all", "main", 0, .roc)}, .rows = &.{.{ .pc = 1, .module = "main", .line = 2 }} };
+    try std.testing.expectEqualStrings("main.roc", (try chooseSource(arena, "main", &.{ example, app }, inlined)).found.path);
+
+    // Nothing to check a file by.
+    const nameless: Evidence = .{ .rows = &.{.{ .pc = 1, .module = "main", .line = 3 }} };
+    try std.testing.expect((try chooseSource(arena, "main", &.{app}, nameless)) == .refused);
+    try std.testing.expect((try chooseSource(arena, "main", &.{}, nameless)) == .none);
+}
+
+test "copies of a source are told apart, or refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const evidence: Evidence = .{
+        .functions = &.{ testFunction("Queue.push", "Queue", 2, .roc), testFunction("Queue.pop", "Queue", 3, .roc) },
+        .rows = &.{ .{ .pc = 1, .module = "Queue", .line = 2 }, .{ .pc = 2, .module = "Queue", .line = 3 } },
+    };
+    const built = "Queue := [].{\n  push = |q| q\n  pop = |q| q\n}\n";
+    const a: Candidate = .{ .path = "a/Queue.roc", .text = built };
+    // Same code, other comments: either will do.
+    const commented: Candidate = .{ .path = "b/Queue.roc", .text = built ++ "# more\n" };
+    try std.testing.expectEqualStrings("a/Queue.roc", (try chooseSource(arena, "Queue", &.{ a, commented }, evidence)).found.path);
+    // Another body on a line that ran.
+    const other: Candidate = .{ .path = "c/Queue.roc", .text = "Queue := [].{\n  push = |q| q.rest\n  pop = |q| q\n}\n" };
+    const tie = (try chooseSource(arena, "Queue", &.{ a, other }, evidence)).refused;
+    try std.testing.expect(std.mem.indexOf(u8, tie.reason, "c/Queue.roc fit the build equally well and differ") != null);
+    // --source-dir settles it, but does not make a file fit.
+    var given = other;
+    given.given = true;
+    try std.testing.expectEqualStrings("c/Queue.roc", (try chooseSource(arena, "Queue", &.{ a, given }, evidence)).found.path);
+    try std.testing.expectEqualStrings("c/Queue.roc", (try chooseSource(arena, "Queue", &.{ given, a }, evidence)).found.path);
+    given.text = "Queue := [].{\n  size = |q| q\n}\n";
+    try std.testing.expectEqualStrings("a/Queue.roc", (try chooseSource(arena, "Queue", &.{ given, a }, evidence)).found.path);
+    // Edited since the build, whether or not its lines moved.
+    for ([_][]const u8{ built, "# note\n# note\n# note\n" ++ built }) |text| {
+        const edited = (try chooseSource(arena, "Queue", &.{.{ .path = "a/Queue.roc", .text = text, .newer = true }}, evidence)).refused;
+        try std.testing.expect(edited.changed);
+        try std.testing.expect(std.mem.indexOf(u8, edited.reason, "changed since the build") != null);
+    }
+    // A version with other lines.
+    const moved = (try chooseSource(arena, "Queue", &.{.{ .path = "old/Queue.roc", .text = "#\n#\n" ++ built }}, evidence)).refused;
+    try std.testing.expect(!moved.changed);
 }

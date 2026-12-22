@@ -527,6 +527,16 @@ and suite reports show Roc source lines whenever they find matching `.roc`
 files under the working directory, the executable's directory, or
 `--source-dir=DIR`.
 
+A file is shown only if it declares the functions the build has for that module.
+If several different files fit equally well, none is shown and the report gives
+the reason; pass `--source-dir=DIR` with the directory that holds the right one.
+A file edited since the build is marked as changed, because its line numbers may
+no longer match.
+
+Costs on a source line are those of the stacks whose nearest function in your
+own code is on that line. Time spent in the platform or in `Builtin` therefore
+counts on the line of yours that called it.
+
 [#performance-budgets]
 == Guard per-input performance budgets
 

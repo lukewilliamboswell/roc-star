@@ -3651,14 +3651,42 @@ explore_report_with! = |config, key_kind| {
 		frontier_row!($search.level, $search.frontier.len(), 0, 0, deadlocks)
 	}
 
-	extent = match report.verdict {
-		Holds(value) => Telemetry.string(Str.inspect(value))
-		Unreached({ extent: value, .. }) => Telemetry.string(Str.inspect(value))
-		Stranded(_) | Unfulfilled(_) => Telemetry.string(if (report.bounded_reason == None) "Exhausted" else "Bounded")
-		_ => "null"
+	extent = match search_extent(report) {
+		Searched(value) => Telemetry.string(Str.inspect(value))
+		StoppedEarly => "null"
 	}
 	report_search!(config, report, final_activity, extent)
 }
+
+## How much of the reachable graph a finished report speaks for. A search that
+## ended at a broken rule left the rest of the graph unvisited.
+search_extent : Model.Report(event) -> [Searched(Model.Extent), StoppedEarly]
+search_extent = |report| match report.verdict {
+	Holds(extent) => Searched(extent)
+	Unreached({ extent, .. }) => Searched(extent)
+	Stranded(_) | Unfulfilled(_) => Searched(if (report.bounded_reason == None) Exhausted else Bounded)
+	_ => StoppedEarly
+}
+
+## The verdict of a check that no visited state or step broke. Only a search
+## of the whole graph shows that the rule holds.
+unbroken_verdict : [Searched(Model.Extent), StoppedEarly] -> Str
+unbroken_verdict = |extent| match extent {
+	Searched(Exhausted) => "held"
+	Searched(Bounded) => "bounded"
+	Searched(Conditional) => "conditional"
+	StoppedEarly => "unchecked"
+}
+
+## The verdict of a goal that no visited state or step met. Only a search of
+## the whole graph shows that nothing reaches it.
+unmet_verdict : [Searched(Model.Extent), StoppedEarly] -> Str
+unmet_verdict = |extent| if (extent == Searched(Exhausted)) "unreached" else "unreached_bounded"
+
+# Only an exhaustive search supports a verdict about every reachable state.
+expect [Searched(Exhausted), Searched(Bounded), Searched(Conditional), StoppedEarly].map(unbroken_verdict) == ["held", "bounded", "conditional", "unchecked"]
+
+expect [Searched(Exhausted), Searched(Bounded), Searched(Conditional), StoppedEarly].map(unmet_verdict) == ["unreached", "unreached_bounded", "unreached_bounded", "unreached_bounded"]
 
 frontier_row! : U64, U64, U64, U64, U64 => {}
 frontier_row! = |depth, count, revisited, self_loops, deadlocks| Telemetry.row!(
@@ -3796,13 +3824,19 @@ emit_rule_row! = |name, kind, verdict, hit_count, blamed, trace_id| Telemetry.ro
 
 report_rules! : Model.ExploreTarget(state, event, key), Model.Report(event), Failure(event), Str, Dict(U64, U64) => {}
 report_rules! = |config, report, failure, result, goal_hits| {
+	extent = search_extent(report)
+	# These verdicts end at a state the search asked `enabled` about.
+	failure_expanded = match report.verdict {
+		Deadlock(_) | Stranded(_) | Unfulfilled(_) => Bool.True
+		_ => Bool.False
+	}
 	match failure {
-		Failure({ rule, trace, stem_len, is_lasso }) => report_trace!(config, 1, rule, "counterexample", trace, report.blamed, stem_len, is_lasso)
+		Failure({ rule, trace, stem_len, is_lasso }) => report_trace!(config, 1, rule, "counterexample", trace, report.blamed, stem_len, is_lasso, failure_expanded)
 		NoFailure => {}
 	}
 	var $id = 2
 	for met in report.reached {
-		report_trace!(config, $id, met.rule, "goal_witness", met.trace, [met.rule], 0, Bool.False)
+		report_trace!(config, $id, met.rule, "goal_witness", met.trace, [met.rule], 0, Bool.False, extent == Searched(Exhausted))
 		$id = $id + 1
 	}
 	var $rule_index = 0
@@ -3824,7 +3858,7 @@ report_rules! = |config, report, failure, result, goal_hits| {
 				$trace_index = $trace_index + 1
 				("reached", count.to_str(), witness_id.to_str())
 			} else {
-				("unreached", "0", "null")
+				(unmet_verdict(extent), "0", "null")
 			}
 			Check => if blamed {
 				(
@@ -3845,7 +3879,7 @@ report_rules! = |config, report, failure, result, goal_hits| {
 			} else if failed {
 				("unchecked", "null", "null")
 			} else {
-				("held", "null", "null")
+				(unbroken_verdict(extent), "null", "null")
 			}
 		}
 		emit_rule_row!(name, kind, verdict, hit_count, blamed, trace_id)
@@ -3904,8 +3938,10 @@ step_trace_purpose = |purpose, is_lasso, stem_len, step_idx| {
 	}
 }
 
-report_trace! : Model.ExploreTarget(state, event, key), U64, Str, Str, List(event), List(Str), U64, Bool => {}
-report_trace! = |config, trace_id, rule, purpose, trace, triggered, stem_len, is_lasso| {
+## `last_expanded` says that the search asked `enabled` about the state the
+## trace ends in. Every earlier state was expanded to take the next step.
+report_trace! : Model.ExploreTarget(state, event, key), U64, Str, Str, List(event), List(Str), U64, Bool, Bool => {}
+report_trace! = |config, trace_id, rule, purpose, trace, triggered, stem_len, is_lasso, last_expanded| {
 	machine = config.machine
 	var $before = machine.init
 	var $step_idx = 0
@@ -3914,7 +3950,7 @@ report_trace! = |config, trace_id, rule, purpose, trace, triggered, stem_len, is
 	} else {
 		[]
 	}
-	trace_row!(config, trace_id, rule, step_trace_purpose(purpose, is_lasso, stem_len, $step_idx), $step_idx, "null", $before, $before, empty)
+	trace_row!(config, trace_id, rule, step_trace_purpose(purpose, is_lasso, stem_len, $step_idx), $step_idx, "null", $before, $before, empty, last_expanded or !trace.is_empty())
 	for event in trace {
 		$step_idx = $step_idx + 1
 		after = (machine.step)($before, event)
@@ -3923,13 +3959,13 @@ report_trace! = |config, trace_id, rule, purpose, trace, triggered, stem_len, is
 		} else {
 			[]
 		}
-		trace_row!(config, trace_id, rule, step_trace_purpose(purpose, is_lasso, stem_len, $step_idx), $step_idx, Telemetry.string((config.show_event)(event)), $before, after, hits)
+		trace_row!(config, trace_id, rule, step_trace_purpose(purpose, is_lasso, stem_len, $step_idx), $step_idx, Telemetry.string((config.show_event)(event)), $before, after, hits, last_expanded or $step_idx < trace.len())
 		$before = after
 	}
 }
 
-emit_trace_step_row! : U64, Str, Str, U64, Str, Str, List(Field), Str, List(Field), List(Str), List(Str), List(Str) => {}
-emit_trace_step_row! = |trace_id, purpose, rule, index, event, before_sum, before_fields, after_sum, after_fields, enabled, disabled, triggered| Telemetry.row!(
+emit_trace_step_row! : U64, Str, Str, U64, Str, Str, List(Field), Str, List(Field), List(Str), List(Str), Str, List(Str) => {}
+emit_trace_step_row! = |trace_id, purpose, rule, index, event, before_sum, before_fields, after_sum, after_fields, enabled, disabled, enabled_state, triggered| Telemetry.row!(
 	5,
 	[
 		("trace_id", trace_id.to_str()),
@@ -3943,20 +3979,24 @@ emit_trace_step_row! = |trace_id, purpose, rule, index, event, before_sum, befor
 		("enabled_events_json", json_words(enabled)),
 		("disabled_events_json", json_words(disabled)),
 		("rules_triggered_json", json_words(triggered)),
+		("enabled_state", enabled_state),
 	],
 )
 
-trace_row! : Model.ExploreTarget(state, event, key), U64, Str, Str, U64, Str, state, state, List(Str) => {}
-trace_row! = |config, trace_id, rule, purpose, index, event, before, after, triggered| {
+## The events listed are those of the state after the step. `enabled` need not
+## accept a state that broke a rule, and a crash there would replace the
+## finding, so a state the search never expanded is not asked: the row then
+## lists the events of the state before, or none at the start of a trace.
+trace_row! : Model.ExploreTarget(state, event, key), U64, Str, Str, U64, Str, state, state, List(Str), Bool => {}
+trace_row! = |config, trace_id, rule, purpose, index, event, before, after, triggered, after_expanded| {
 	before_fields = (config.state_fields)(before)
 	after_fields = (config.state_fields)(after)
-	# A failure in init can occur before the machine's enabled callback ever runs.
-	enabled = if index == 0 and !triggered.is_empty() {
-		[]
+	(enabled, disabled) = if index == 0 and !after_expanded {
+		([], [])
 	} else {
-		(config.machine.enabled)(before).map(config.show_event)
+		listed = (config.machine.enabled)(if (after_expanded) after else before).map(config.show_event)
+		(listed, config.events.map(config.show_event).drop_if(|name| listed.contains(name)))
 	}
-	disabled = config.events.map(config.show_event).drop_if(|name| enabled.contains(name))
 	emit_trace_step_row!(
 		trace_id,
 		purpose,
@@ -3969,6 +4009,7 @@ trace_row! = |config, trace_id, rule, purpose, index, event, before, after, trig
 		after_fields,
 		enabled,
 		disabled,
+		if (after_expanded) Telemetry.string("after") else "null",
 		triggered,
 	)
 }
@@ -6486,7 +6527,7 @@ emit_symbolic_trace! = |{ trace_id, purpose, rule_name, states, trace, same, sho
 	} else {
 		[]
 	}
-	emit_trace_step_row!(trace_id, purpose, rule_name, 0, "null", sum0, f0, sum0, f0, [], [], triggers0)
+	emit_trace_step_row!(trace_id, purpose, rule_name, 0, "null", sum0, f0, sum0, f0, [], [], "null", triggers0)
 	var $prev_sum = sum0
 	var $prev_fields = f0
 	var $step_idx = 0
@@ -6500,7 +6541,7 @@ emit_symbolic_trace! = |{ trace_id, purpose, rule_name, states, trace, same, sho
 		} else {
 			[]
 		}
-		emit_trace_step_row!(trace_id, purpose, rule_name, $step_idx + 1, Telemetry.string(show_event(ev)), $prev_sum, $prev_fields, next_sum, next_fields, [], [], hits)
+		emit_trace_step_row!(trace_id, purpose, rule_name, $step_idx + 1, Telemetry.string(show_event(ev)), $prev_sum, $prev_fields, next_sum, next_fields, [], [], "null", hits)
 		$prev_sum = next_sum
 		$prev_fields = next_fields
 		$step_idx = $step_idx + 1
@@ -6668,7 +6709,8 @@ report_symbolic_run! = |info| {
 			Assumption => ("assumption", "null", "null")
 			Goal => match goal_plan.goal_statuses.get(name) {
 				Ok(ReachedGoal(tid)) => ("reached", "1", tid.to_str())
-				Ok(UnreachedGoal) => ("unreached", "0", "null")
+				# The solver looks for a goal within a depth, never beyond it.
+				Ok(UnreachedGoal) => ("unreached_bounded", "0", "null")
 				Err(_) => ("unchecked", "null", "null")
 			}
 			Check => if is_blamed {
