@@ -1398,7 +1398,6 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
             selectionError("standalone Model or Solve targets support only `check` or `run`");
         }
     }
-    var health_path: ?[]const u8 = null;
     var certify = if (getenv("ROC_STAR_SOLVE_CERTIFY")) |val| std.mem.eql(u8, std.mem.span(val), "1") else false;
     const arg_start: usize = if (argc >= 2 and !std.mem.startsWith(u8, std.mem.span(argv[1]), "-")) 2 else 1;
     if (argc > arg_start) {
@@ -1406,27 +1405,16 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
             const arg = std.mem.span(argv[i]);
             if (std.mem.eql(u8, arg, "--certify")) {
                 certify = true;
-            } else if (std.mem.startsWith(u8, arg, "--health=")) {
-                if (arg.len > 9) health_path = arg[9..];
+            } else if (suite_worker and std.mem.startsWith(u8, arg, "--health=")) {
+                quality.attachHealth(arg[9..]) catch selectionError("cannot attach verification health");
             } else if (suite_worker and std.mem.startsWith(u8, arg, "--time-limit=")) {
                 time_limit.set(std.fmt.parseUnsigned(u64, arg[13..], 10) catch selectionError("invalid time limit"));
             } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
                 return;
-            } else if (!std.mem.startsWith(u8, arg, "-")) {
-                health_path = arg;
             } else if (!suite_worker) {
-                selectionError("unknown option for standalone Model or Solve target; expected `check` or `run` with optional `--certify` or `--health=PATH`");
+                selectionError(std.fmt.allocPrint(std.heap.c_allocator, "a Model or Solve target does not take `{s}`; use `check` or `run`, with `--certify` to check the proofs", .{arg}) catch outOfMemory());
             }
         }
-    }
-    if (health_path == null) {
-        if (getenv("ROC_STAR_HEALTH_PATH")) |env_path| {
-            const path = std.mem.span(env_path);
-            if (path.len > 0) health_path = path;
-        }
-    }
-    if (health_path) |path| {
-        quality.attachHealth(path) catch selectionError("cannot attach verification health");
     }
     standalone_worker = true;
     if (!suite_worker) {
