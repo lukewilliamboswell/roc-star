@@ -8,7 +8,8 @@
       "libfuzzer_seed": 2262,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "csv-round-trip"
     },
     {
       "name": "undoHistory",
@@ -17,7 +18,8 @@
       "libfuzzer_seed": 2263,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "undo-history"
     },
     {
       "name": "midpoint",
@@ -35,7 +37,8 @@
       "libfuzzer_seed": 2265,
       "expected_failure": false,
       "skip_seed": true,
-      "skip_fuzz": true
+      "skip_fuzz": true,
+      "target": "remove duplicate contacts"
     },
     {
       "name": "filterExpression",
@@ -44,7 +47,8 @@
       "libfuzzer_seed": 2266,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": false
+      "skip_fuzz": false,
+      "target": "filter-box"
     },
     {
       "name": "cartTrace",
@@ -53,7 +57,8 @@
       "libfuzzer_seed": 2267,
       "expected_failure": false,
       "skip_seed": false,
-      "skip_fuzz": true
+      "skip_fuzz": true,
+      "target": "shop-orders"
     },
     {
       "name": "invoiceSuite",

@@ -1,4 +1,4 @@
-import pf.Engine exposing [Elem, Signal, Table, In]
+import pf.Engine exposing [Elem, In, Signal, Table]
 import pf.Html
 import pf.Order
 import pf.Url
@@ -62,6 +62,7 @@ ReportApp := [Report].{
 			suite_panel: Engine.cell(SuiteView.initial),
 			suite_theme: Engine.cell("system"),
 			suite_welcome_dismissed: Engine.cell(False),
+
 			## The full profile while a re-profile of some inputs is shown.
 			full: Engine.cell(NoFull),
 			tab: Engine.cell("flame"),
@@ -72,6 +73,7 @@ ReportApp := [Report].{
 			hover: Engine.cell(NoHover),
 			width: Engine.cell(1200.U64),
 			inputs: Engine.table(Table.empty({})),
+
 			## The inputs' metric columns, worked out once per profile: a
 			## signal mapped from the document would run again for every row
 			## a table view draws.
@@ -86,11 +88,14 @@ ReportApp := [Report].{
 			reprofiles: Engine.cell(Engine.outbox({})),
 			polls: Engine.cell(Engine.outbox({})),
 			reprofile_status: Engine.cell(""),
+
 			## The access token the page was opened with (`#token=...`).
 			token: Engine.cell(""),
+
 			## Whether a target answers (`GET /api/info`): a saved report
 			## answers 503, and the page hides what needs the target.
 			live: Engine.cell(Checking),
+
 			## A bench report: the page shown, the metric its chart and
 			## statistics show, the case and profile its flame graph shows,
 			## and the function picked out in the flame graph.
@@ -101,6 +106,7 @@ ReportApp := [Report].{
 			focus: Engine.cell(""),
 			copies: Engine.cell(Engine.outbox({})),
 			copy_status: Engine.cell(""),
+
 			## A live bench: the document the target started with, the
 			## re-runs fetched so far (merged into `doc`), the runs the
 			## target reports, which results were asked for, and whether one
@@ -114,6 +120,7 @@ ReportApp := [Report].{
 			run_posts: Engine.cell(Engine.outbox({})),
 			cancels: Engine.cell(Engine.outbox({})),
 			result_asks: Engine.cell(Engine.outbox({})),
+
 			## The size list editor of the open workload, and what the
 			## target said to the last request.
 			size_text: Engine.cell(""),
@@ -140,19 +147,25 @@ ReportApp := [Report].{
 		},
 		|boot| if Route.is_suite(boot.url) {
 			cells = ReportApp.cell_set
-			SuiteApp.view({
-				location: cells.suite_location,
-				cache: cells.suite_cache,
-				refresh: cells.suite_refresh,
-				active: cells.suite_active,
-				secondary: cells.suite_secondary,
-				focus: cells.suite_focus,
-				tab: cells.suite_tab,
-				menu: cells.suite_menu,
-				panel: cells.suite_panel,
-				theme: cells.suite_theme,
-				welcome_dismissed: cells.suite_welcome_dismissed,
-			}, match boot.primary_modifier { Meta => "⌘+Enter", Ctrl => "Ctrl+Enter" })
+			SuiteApp.view(
+				{
+					location: cells.suite_location,
+					cache: cells.suite_cache,
+					refresh: cells.suite_refresh,
+					active: cells.suite_active,
+					secondary: cells.suite_secondary,
+					focus: cells.suite_focus,
+					tab: cells.suite_tab,
+					menu: cells.suite_menu,
+					panel: cells.suite_panel,
+					theme: cells.suite_theme,
+					welcome_dismissed: cells.suite_welcome_dismissed,
+				},
+				match boot.primary_modifier {
+					Meta => "⌘+Enter"
+					Ctrl => "Ctrl+Enter"
+				},
+			)
 		} else {
 			ReportApp.view({})
 		},
@@ -667,10 +680,15 @@ ReportApp := [Report].{
 								Engine.class("flame"),
 								Html.aria_label("Flame graph"),
 								Html.on_pointer_move_paced(Engine.handle_by(layout, |l, p| [cells.hover.set(ReportApp.pointed(l, p))])),
-								Html.on_pointer_down(Engine.handle_by(layout, |l, p| match ReportApp.pointed(l, p) {
-									Over({ node, .. }) => [cells.zoom.set(node)]
-									NoHover => []
-								})),
+								Html.on_pointer_down(
+									Engine.handle_by(
+										layout,
+										|l, p| match ReportApp.pointed(l, p) {
+											Over({ node, .. }) => [cells.zoom.set(node)]
+											NoHover => []
+										},
+									),
+								),
 								Engine.on("pointerleave", Engine.handle(|_| [cells.hover.set(NoHover)])),
 							],
 							[
@@ -784,11 +802,23 @@ ReportApp := [Report].{
 					[Html.span_s(Engine.const("Function"), [Engine.class("th")]), Html.span_s(Engine.const("Module"), [Engine.class("th")]), sorter("Self", BySelf), Html.span_s(Engine.const("Self %"), [Engine.class("th num")]), sorter("Total", ByTotal), Html.span_s(Engine.const("Total %"), [Engine.class("th num")])],
 				),
 				ReportApp.scroller(
-					cells.hot.signal().map2(cells.hot_query.signal().map(|q| q.kind), |table, kind| {
-						if kind == "all" { table.len() } else {
-							table.fold(0.U64, |n, _, r| if Profile.kind_name(r.fn.kind) == kind { n + 1 } else { n })
-						}
-					}),
+					cells.hot.signal().map2(
+						cells.hot_query.signal().map(|q| q.kind),
+						|table, kind| {
+							if kind == "all" {
+								table.len()
+							} else {
+								table.fold(
+									0.U64,
+									|n, _, r| if Profile.kind_name(r.fn.kind) == kind {
+										n + 1
+									} else {
+										n
+									},
+								)
+							}
+						},
+					),
 					cells.hot_window,
 					Engine.table_view(
 						cells.hot,
@@ -909,11 +939,23 @@ ReportApp := [Report].{
 					],
 				),
 				ReportApp.scroller(
-					cells.inputs.signal().map2(cells.input_query.signal().map(|q| q.show), |table, show| {
-						if show == All { table.len() } else {
-							table.fold(0.U64, |n, _, r| if ReportApp.input_accepts(show, r) { n + 1 } else { n })
-						}
-					}),
+					cells.inputs.signal().map2(
+						cells.input_query.signal().map(|q| q.show),
+						|table, show| {
+							if show == All {
+								table.len()
+							} else {
+								table.fold(
+									0.U64,
+									|n, _, r| if ReportApp.input_accepts(show, r) {
+										n + 1
+									} else {
+										n
+									},
+								)
+							}
+						},
+					),
 					cells.input_window,
 					Engine.table_view(
 						cells.inputs,
@@ -955,8 +997,13 @@ ReportApp := [Report].{
 	metric_head = |key| {
 		cells = ReportApp.cell_set
 		Html.button_s(
-			key.map2(cells.input_query.signal(), |k, q| { label = k.replace_each("_", " ")
-				if (q.metric == k) (if (q.desc) "${label} ▼" else "${label} ▲") else label }),
+			key.map2(
+				cells.input_query.signal(),
+				|k, q| {
+					label = k.replace_each("_", " ")
+					if (q.metric == k) (if (q.desc) "${label} ▼" else "${label} ▲") else label
+				},
+			),
 			[Engine.class_s(key.map2(cells.input_query.signal(), |k, q| if (q.metric == k) "th sort num active" else "th sort num"))],
 			Engine.handle_by(key, |k, _| [cells.input_query.update(|q| if (q.metric == k) { ..q, desc: !q.desc } else { ..q, metric: k, desc: True }), cells.input_window.update(|w| { ..w, start: 0 })]),
 		)
@@ -1064,10 +1111,10 @@ ReportApp := [Report].{
 		frame = ReportApp.scatter(m.inputs, fit.map_ok(|f| (f.exponent, f.intercept)), metric)
 		slowest =
 			m.inputs
-			.keep_oks(|x| Profile.metric(x, metric).map_ok(|v| { name: x.name, v }))
-			.sort_with(|a, b| if (a.v > b.v) Before else if (a.v < b.v) After else Same)
-			.take_first(10)
-			.map(|x| { name: x.name, text: Fmt.unit(x.v, Fmt.field_unit(metric)) })
+				.keep_oks(|x| Profile.metric(x, metric).map_ok(|v| { name: x.name, v }))
+				.sort_with(|a, b| if (a.v > b.v) Before else if (a.v < b.v) After else Same)
+				.take_first(10)
+				.map(|x| { name: x.name, text: Fmt.unit(x.v, Fmt.field_unit(metric)) })
 		{ metric, sentence, host_sentence, frame, slowest }
 	}
 
@@ -1185,8 +1232,8 @@ ReportApp := [Report].{
 						_ => []
 					}
 					ReportApp.loaded(m)
-					.concat(keep)
-					.append(ReportApp.cell_set.reprofile_status.set("Showing a fresh profile of ${Str.join_with(names, ", ")} (${Fmt.grouped(m.profiles.fold(0, |a, p| if (p.key == "cpu") a + p.total else a))} cpu samples)."))
+						.concat(keep)
+						.append(ReportApp.cell_set.reprofile_status.set("Showing a fresh profile of ${Str.join_with(names, ", ")} (${Fmt.grouped(m.profiles.fold(0, |a, p| if (p.key == "cpu") a + p.total else a))} cpu samples)."))
 				}
 				Err(why) => [ReportApp.cell_set.reprofile_status.set(why)]
 			}
@@ -1645,20 +1692,30 @@ ReportApp := [Report].{
 							Engine.element("label", [Engine.class("label")], [Engine.text("Sizes")]),
 							Html.text_input(Engine.const("Sizes to run"), "text", cells.size_text.signal(), [Engine.class("size-input mono"), Engine.test_id("size-input")], Engine.handle(|text| [cells.size_text.set(text)])),
 							Html.button_s(
-								parsed.map(|r| match r {
-									Ok(z) => "Run ${z.len().to_str()} size${if (z.len() == 1) "" else "s"}"
-									Err(_) => "Run these sizes"
-								}),
+								parsed.map(
+									|r| match r {
+										Ok(z) => "Run ${z.len().to_str()} size${if (z.len() == 1) "" else "s"}"
+										Err(_) => "Run these sizes"
+									},
+								),
 								[Engine.test_id("run-sizes"), Html.disabled({ busy, parsed }.Engine.Signal.map(|r| r.busy or r.parsed.is_err()))],
-								Engine.handle_by({ s, parsed }.Engine.Signal, |q, _| match q.parsed {
-									Ok(z) => ReportApp.start_run(q.s.w.name, z)
-									Err(_) => []
-								}),
+								Engine.handle_by(
+									{ s, parsed }.Engine.Signal,
+									|q, _| match q.parsed {
+										Ok(z) => ReportApp.start_run(q.s.w.name, z)
+										Err(_) => []
+									},
+								),
 							),
-							Html.span_s(parsed.map(|r| match r {
-								Ok(_) => "Comma-separated, 4k and 2M work too. The run replaces this workload's sizes: list the ones to keep."
-								Err(why) => why
-							}), [Engine.class("muted")]),
+							Html.span_s(
+								parsed.map(
+									|r| match r {
+										Ok(_) => "Comma-separated, 4k and 2M work too. The run replaces this workload's sizes: list the ones to keep."
+										Err(why) => why
+									},
+								),
+								[Engine.class("muted")],
+							),
 						],
 					),
 					|| Engine.text(""),

@@ -14,6 +14,9 @@ CREATE TABLE run_meta (
     platform_sha256 TEXT,
     executable TEXT,
     binary_sha256 TEXT,
+    -- The mode that Star.lowering_policy! reported. An input replays the same
+    -- way only under it. No column: recorded by 0.11 or earlier.
+    lowering_policy TEXT,
     debug_info INTEGER,
     instrumented INTEGER,
     -- Host Environment

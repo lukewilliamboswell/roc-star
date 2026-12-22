@@ -36,6 +36,7 @@ Profile := [].{
 		target : Str,
 		executable : Str,
 		debug_info : Bool,
+
 		## Built with `--fuzz`: coverage instrumentation inflates CPU time.
 		instrumented : Bool,
 		workload : List(Profile.Field),
@@ -225,7 +226,7 @@ Profile := [].{
 				[],
 				|xs, s, i| Scan.object(s, i, { name: "?", mod_name: "", line: 0, edges: 0, edges_hit: 0 }, Profile.fn_coverage).map_ok(|r| { value: xs.append(r.value), at: r.at }),
 			)
-			.map_ok(|r| { value: { ..c, functions: r.value }, at: r.at })
+				.map_ok(|r| { value: { ..c, functions: r.value }, at: r.at })
 		} else if key == "lines" {
 			Scan.array(
 				src,
@@ -267,7 +268,7 @@ Profile := [].{
 			Scan.bool(src, at).map_ok(|r| { value: { ..m, instrumented: r.value }, at: r.at })
 		} else if key == "workload" {
 			Scan.object(src, at, [], |xs, k, s, i| Scan.raw(s, i).map_ok(|r| { value: xs.append({ key: k, value: r.value }), at: r.at }))
-			.map_ok(|r| { value: { ..m, workload: r.value }, at: r.at })
+				.map_ok(|r| { value: { ..m, workload: r.value }, at: r.at })
 		} else if key == "frames" {
 			Profile.frames(src, at).map_ok(|r| { value: { ..m, frames: r.value }, at: r.at })
 		} else if key == "stacks" {
@@ -278,10 +279,10 @@ Profile := [].{
 			Profile.inputs(src, at).map_ok(|r| { value: { ..m, inputs: r.value }, at: r.at })
 		} else if key == "coverage" {
 			Scan.object(src, at, { edges_total: 0, edges_hit: 0, lines: 0, lines_hit: 0, functions: [] }, Profile.coverage_field)
-			.map_ok(|r| { value: { ..m, coverage: Covered(r.value) }, at: r.at })
+				.map_ok(|r| { value: { ..m, coverage: Covered(r.value) }, at: r.at })
 		} else if key == "scaling" {
 			Scan.array(src, at, [], |xs, s, i| Scan.object(s, i, { metric: "", exponent: 0, r2: 0, points: 0 }, Profile.fit_field).map_ok(|r| { value: xs.append(r.value), at: r.at }))
-			.map_ok(|r| { value: { ..m, scaling: r.value }, at: r.at })
+				.map_ok(|r| { value: { ..m, scaling: r.value }, at: r.at })
 		} else if key == "notes" {
 			Scan.strs(src, at).map_ok(|r| { value: { ..m, notes: r.value }, at: r.at })
 		} else {

@@ -26,6 +26,7 @@ const std = @import("std");
 const native = @import("native.zig");
 const report_db = @import("report_db.zig");
 const quality = @import("quality_runner.zig");
+const verdicts = @import("verdict.zig");
 const agent = @import("perf/agent.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -1947,7 +1948,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
             readSource(allocator, source, sql.?, integrity_sql, options, limits, origin, &output, &sink)) catch {
             unread += 1;
             // An agent's report names it among the findings.
-            if (!agent.enabled) writeProblem(source.problem.?);
+            if (!agent.enabled) {
+                writeProblem(source.problem.?);
+                sayVerdict(allocator, label, .@"error", if (is_itf) "the trace file could not be read" else "the database could not be read");
+            }
             continue;
         };
         source.first = recordings.items.len;
@@ -2082,7 +2086,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
         var summary: std.ArrayList(u8) = .empty;
         appendGoalSummary(&summary, allocator, goals, options.detailed);
         appendRunSummary(&summary, allocator, report, sources, report_path);
-        writeFd(1, summary.items);
+        writeFd(2, summary.items);
     }
     std.c._exit(exit_code);
 }
@@ -2137,10 +2141,45 @@ fn replayCommand(allocator: Allocator, target_name: []const u8, path: []const u8
 /// `VERDICT<TAB>NAME<TAB>N rows<TAB>N bytes<TAB>SAVED FILE<TAB>NOTE`. Under
 /// an accepted recording, the goals it reached; under any other, the
 /// target's failure message and the command that repeats it. All indented.
+/// These lines go to stderr, and the recording's verdict to stdout.
 fn printVerdict(allocator: Allocator, checked: Checked, target_name: []const u8, inventory: []const []const u8, log_path: []const u8, options: Options) void {
     var out: std.ArrayList(u8) = .empty;
-    appendVerdict(&out, allocator, checked, inventory, options.detailed, options.resolved_format == .itf, reasons(allocator, checked, options.timeout_ms, log_path), replayCommand(allocator, target_name, checked.path, false));
-    writeFd(1, out.items);
+    const why = reasons(allocator, checked, options.timeout_ms, log_path);
+    appendVerdict(&out, allocator, checked, inventory, options.detailed, options.resolved_format == .itf, why, replayCommand(allocator, target_name, checked.path, false));
+    writeFd(2, out.items);
+    sayVerdict(allocator, displayName(allocator, checked.recording.name), stdoutVerdict(checked.verdict()), stdoutReason(allocator, checked, why));
+}
+
+fn sayVerdict(allocator: Allocator, name: []const u8, verdict: verdicts.Verdict, why: []const u8) void {
+    verdicts.say(verdicts.format(allocator, name, verdict, why, null) catch return);
+}
+
+/// A recording that is not whole decides nothing about the program.
+fn stdoutVerdict(verdict: []const u8) verdicts.Verdict {
+    if (std.mem.eql(u8, verdict, "accepted")) return .passed;
+    if (std.mem.eql(u8, verdict, "rejected")) return .failed;
+    if (std.mem.eql(u8, verdict, "incomplete")) return .inconclusive;
+    return .@"error";
+}
+
+fn stdoutReason(allocator: Allocator, checked: Checked, why: []const []const u8) []const u8 {
+    if (checked.accepted()) return "";
+    // The target's own words, or the database's account of its recording.
+    if (checked.told()) |line| return line;
+    if (!checked.integrity.complete()) {
+        var buffer: [160]u8 = undefined;
+        const fault = checked.integrity.fault(&buffer);
+        if (fault.len > 0) return allocator.dupe(u8, fault) catch "the recording is not whole";
+    }
+    return verdicts.reason(allocator, checked.kind(), why) catch "out of memory";
+}
+
+test "a recording that is not whole never reads as passed" {
+    try std.testing.expectEqual(verdicts.Verdict.passed, stdoutVerdict("accepted"));
+    try std.testing.expectEqual(verdicts.Verdict.failed, stdoutVerdict("rejected"));
+    try std.testing.expectEqual(verdicts.Verdict.inconclusive, stdoutVerdict("incomplete"));
+    try std.testing.expectEqual(verdicts.Verdict.@"error", stdoutVerdict("unreadable"));
+    try std.testing.expectEqual(verdicts.Verdict.@"error", stdoutVerdict("error"));
 }
 
 fn appendVerdict(out: *std.ArrayList(u8), allocator: Allocator, checked: Checked, inventory: []const []const u8, detailed: bool, is_itf: bool, why: []const []const u8, replay: []const u8) void {
@@ -2173,7 +2212,7 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         const first = for (checked) |one| {
             if (!one.accepted()) break one;
         } else checked[0];
-        doc.p("{d} of {d} {s} not accepted ({d} rejected, {d} incomplete, {d} unreadable), first {s} ({s})", .{ refused, total, plural(total, "recording", "recordings"), report.rejected, report.incomplete, report.unreadable, agent.shellWord(allocator, displayName(allocator, first.recording.name)), first.note() });
+        doc.p("{d} of {d} {s} not accepted ({d} rejected, {d} incomplete, {d} unreadable), first '{s}' ({s})", .{ refused, total, plural(total, "recording", "recordings"), report.rejected, report.incomplete, report.unreadable, displayName(allocator, first.recording.name), first.note() });
     }
     if (report.databases_unread != 0) doc.p("; {d} of {d} {s} not read", .{ report.databases_unread, sources.len, src_many });
     if (report.goals.declared != 0) doc.p("; {d} of {d} goals reached", .{ report.goals.reached, report.goals.declared });
@@ -2199,7 +2238,7 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         refused_shown += 1;
         if (refused_shown > shown_limit) continue;
         shown += 1;
-        doc.p("{d}. recording {s} {s} ({s})\n", .{ shown, agent.shellWord(allocator, displayName(allocator, one.recording.name)), one.verdict(), one.note() });
+        doc.p("{d}. recording '{s}' {s} ({s})\n", .{ shown, displayName(allocator, one.recording.name), one.verdict(), one.note() });
         for (reasons(allocator, one, options.timeout_ms, log_path)) |message| doc.p("- message: {s}\n", .{message});
         doc.p("- saved recording: `{s}` ({d} rows, {d} bytes)\n", .{ one.path, one.recording.rows, one.recording.bytes });
         if (!one.unguarded()) doc.command(if (is_itf) "reproduce standalone" else "reproduce without the database", replayCommand(allocator, target_name, one.path, true));
@@ -2248,7 +2287,7 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
             if (listed > shown_limit) continue;
             var names: std.ArrayList(u8) = .empty;
             appendNames(&names, allocator, one.goalsReached(), line_goal_limit);
-            doc.p("- {s} was accepted and reached {d} of {d} goals{s}{s}; it did not exercise the others.\n", .{ agent.shellWord(allocator, displayName(allocator, one.recording.name)), one.goalsReached().len, goals.declared, if (names.items.len != 0) ": " else "", names.items });
+            doc.p("- '{s}' was accepted and reached {d} of {d} goals{s}{s}; it did not exercise the others.\n", .{ displayName(allocator, one.recording.name), one.goalsReached().len, goals.declared, if (names.items.len != 0) ": " else "", names.items });
         }
         if (listed > shown_limit) doc.p("- and {d} more accepted recordings left goals unreached; `{s}` lists what each reached.\n", .{ listed - shown_limit, report_path });
     }

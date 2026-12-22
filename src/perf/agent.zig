@@ -112,7 +112,10 @@ pub const Doc = struct {
 
     /// A list item holding a command, in backticks.
     pub fn command(self: *Doc, label: []const u8, text: []const u8) void {
-        self.p("- {s}: `{s}`\n", .{ label, text });
+        // Text that holds a backtick needs a longer fence, or it ends there.
+        const fence: []const u8 = if (std.mem.indexOfScalar(u8, text, '`') != null) "`` " else "`";
+        const close: []const u8 = if (fence.len > 1) " ``" else "`";
+        self.p("- {s}: {s}{s}{s}\n", .{ label, fence, text, close });
     }
 
     /// A multi-line text as an indented block, each line cut at `max_line`
@@ -144,40 +147,6 @@ pub fn cut(text: []const u8, max: usize) []const u8 {
     var end = max;
     while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
     return text[0..end];
-}
-
-fn plainShellWord(s: []const u8) bool {
-    if (s.len == 0) return false;
-    for (s) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_./=:,+-@%", c) != null)) return false;
-    }
-    return true;
-}
-
-/// `s` as one POSIX shell word.
-pub fn shellWord(arena: Allocator, s: []const u8) []const u8 {
-    if (plainShellWord(s)) return s;
-    var out: std.ArrayList(u8) = .empty;
-    out.append(arena, '\'') catch return s;
-    for (s) |c| {
-        if (c == '\'') out.appendSlice(arena, "'\\''") catch return s else out.append(arena, c) catch return s;
-    }
-    out.append(arena, '\'') catch return s;
-    return out.items;
-}
-
-/// `exe` with a `-next` suffix (or `-next2` when `exe` already ends in
-/// `-next`): where to build the next version so the running binary is not
-/// replaced in place.
-pub fn freshPath(arena: Allocator, exe: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, exe, "-next")) return std.fmt.allocPrint(arena, "{s}2", .{exe}) catch exe;
-    return std.fmt.allocPrint(arena, "{s}-next", .{exe}) catch exe;
-}
-
-/// `--target=NAME` as one shell word, for a suite member.
-pub fn targetWord(arena: Allocator, name: []const u8) []const u8 {
-    const arg = std.fmt.allocPrint(arena, "--target={s}", .{name}) catch return "--target=?";
-    return shellWord(arena, arg);
 }
 
 // ---------------------------------------------------------------------------
@@ -375,14 +344,12 @@ test "environment values" {
     try std.testing.expect(envEnabled("yes"));
 }
 
-test "shell words" {
+test "a command that holds a backtick stays one code span" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    try std.testing.expectEqualStrings("./queue-bench", shellWord(a, "./queue-bench"));
-    try std.testing.expectEqualStrings("'fill then drain'", shellWord(a, "fill then drain"));
-    try std.testing.expectEqualStrings("'it'\\''s'", shellWord(a, "it's"));
-    try std.testing.expectEqualStrings("'--target=fill then drain'", targetWord(a, "fill then drain"));
+    var doc = Doc.init(arena.allocator());
+    doc.command("run", "app 'a`b'");
+    try std.testing.expectEqualStrings("- run: `` app 'a`b' ``\n", doc.buf.items);
 }
 
 test "definitions and closures in source" {

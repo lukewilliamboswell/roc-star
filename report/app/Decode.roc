@@ -48,7 +48,11 @@ Decode := [].{
 	recorded : Decode.Row, Str -> Str
 	recorded = |row, key| {
 		value = Decode.text(row, key)
-		if value.is_empty() { "Not recorded" } else { value }
+		if value.is_empty() {
+			"Not recorded"
+		} else {
+			value
+		}
 	}
 
 	first : Decode.Slice, Str -> Decode.Row
@@ -65,18 +69,20 @@ Decode := [].{
 	}
 
 	related_links : Decode.Slice -> List(Decode.RelatedLink)
-	related_links = |data| Decode.rows(data, "related_links").map(|row| {
-		link_id: Decode.text(row, "link_id"),
-		link_kind: Decode.text(row, "link_kind"),
-		direction: Decode.text(row, "direction"),
-		note: Decode.text(row, "note"),
-		peer_target_id: Decode.uint(row, "peer_target_id"),
-		peer_name: Decode.text(row, "peer_name"),
-		peer_kind: Decode.text(row, "peer_kind"),
-		peer_status: Decode.text(row, "peer_status"),
-		peer_trust_level: Decode.text(row, "peer_trust_level"),
-		peer_mutation_score_pct: Decode.number(row, "peer_mutation_score_pct"),
-	})
+	related_links = |data| Decode.rows(data, "related_links").map(
+		|row| {
+			link_id: Decode.text(row, "link_id"),
+			link_kind: Decode.text(row, "link_kind"),
+			direction: Decode.text(row, "direction"),
+			note: Decode.text(row, "note"),
+			peer_target_id: Decode.uint(row, "peer_target_id"),
+			peer_name: Decode.text(row, "peer_name"),
+			peer_kind: Decode.text(row, "peer_kind"),
+			peer_status: Decode.text(row, "peer_status"),
+			peer_trust_level: Decode.text(row, "peer_trust_level"),
+			peer_mutation_score_pct: Decode.number(row, "peer_mutation_score_pct"),
+		},
+	)
 
 	describe : Scan.Problem -> Str
 	describe = |Bad(at, why)| "Invalid response at byte ${at.to_str()}. ${why}."
@@ -94,25 +100,45 @@ Decode := [].{
 	}
 
 	read_row : List(U8), U64 -> Try({ value : Decode.Row, at : U64 }, Scan.Problem)
-	read_row = |src, at| Scan.object(src, at, [], |fields, name, b, i| {
-		v = Decode.read_value(b, i)?
-		Ok({ value: fields.append((name, v.value)), at: v.at })
-	})
+	read_row = |src, at| Scan.object(
+		src,
+		at,
+		[],
+		|fields, name, b, i| {
+			v = Decode.read_value(b, i)?
+			Ok({ value: fields.append((name, v.value)), at: v.at })
+		},
+	)
 
 	slice : Str -> Try(Decode.Slice, Str)
-	slice = |body| Scan.object(body.to_utf8(), 0, [], |sections, name, src, at| {
-		rs = Scan.array(src, at, [], |list, b, i| {
-			r = Decode.read_row(b, i)?
-			Ok({ value: list.append(r.value), at: r.at })
-		})?
-		Ok({ value: sections.append((name, rs.value)), at: rs.at })
-	}).map_ok(|decoded| decoded.value).map_err(Decode.describe)
+	slice = |body| Scan.object(
+		body.to_utf8(),
+		0,
+		[],
+		|sections, name, src, at| {
+			rs = Scan.array(
+				src,
+				at,
+				[],
+				|list, b, i| {
+					r = Decode.read_row(b, i)?
+					Ok({ value: list.append(r.value), at: r.at })
+				},
+			)?
+			Ok({ value: sections.append((name, rs.value)), at: rs.at })
+		},
+	).map_ok(|decoded| decoded.value).map_err(Decode.describe)
 
 	values : List(U8), U64 -> Try({ value : List(Str), at : U64 }, Scan.Problem)
-	values = |src, at| Scan.array(src, at, [], |xs, b, i| {
-		v = Decode.read_value(b, i)?
-		Ok({ value: xs.append(v.value), at: v.at })
-	})
+	values = |src, at| Scan.array(
+		src,
+		at,
+		[],
+		|xs, b, i| {
+			v = Decode.read_value(b, i)?
+			Ok({ value: xs.append(v.value), at: v.at })
+		},
+	)
 
 	list_text : Str -> List(Str)
 	list_text = |json| (Decode.values(json.to_utf8(), 0).map_ok(|r| r.value)) ?? []
@@ -126,21 +152,38 @@ Decode := [].{
 	## Only the query editor needs to distinguish a null from an empty string.
 	## Named report rows retain their usual empty-field convention.
 	sql_cells : Str -> Try(Decode.SqlResult(Decode.SqlCell), Str)
-	sql_cells = |body| Decode.sql_with(body, |value, is_null| if is_null { Null } else { Value(value) })
+	sql_cells = |body| Decode.sql_with(
+		body,
+		|value, is_null| if is_null {
+			Null
+		} else {
+			Value(value)
+		},
+	)
 
 	sql_with : Str, (Str, Bool -> a) -> Try(Decode.SqlResult(a), Str)
 	sql_with = |body, cell| {
 		blank = { columns: [], rows: [], elapsed_ms: 0, truncated: False }
 		read_field = |result, name, src, at| match name {
 			"columns" => Decode.values(src, at).map_ok(|v| { value: { ..result, columns: v.value }, at: v.at })
-			"rows" => Scan.array(src, at, [], |list, b, i| {
-				row_ = Scan.array(b, i, [], |cells, bytes, j| {
-					v = Decode.read_value(bytes, j)?
-					is_null = Scan.peek(bytes, Scan.ws(bytes, j)) == 'n'
-					Ok({ value: cells.append(cell(v.value, is_null)), at: v.at })
-				})?
-				Ok({ value: list.append(row_.value), at: row_.at })
-			}).map_ok(|v| { value: { ..result, rows: v.value }, at: v.at })
+			"rows" => Scan.array(
+				src,
+				at,
+				[],
+				|list, b, i| {
+					row_ = Scan.array(
+						b,
+						i,
+						[],
+						|cells, bytes, j| {
+							v = Decode.read_value(bytes, j)?
+							is_null = Scan.peek(bytes, Scan.ws(bytes, j)) == 'n'
+							Ok({ value: cells.append(cell(v.value, is_null)), at: v.at })
+						},
+					)?
+					Ok({ value: list.append(row_.value), at: row_.at })
+				},
+			).map_ok(|v| { value: { ..result, rows: v.value }, at: v.at })
 			"elapsed_ms" => Scan.uint(src, at).map_ok(|v| { value: { ..result, elapsed_ms: v.value }, at: v.at })
 			"truncated" => Scan.bool(src, at).map_ok(|v| { value: { ..result, truncated: v.value }, at: v.at })
 			_ => Scan.skip(src, at).map_ok(|end| { value: result, at: end })
@@ -156,13 +199,19 @@ Decode := [].{
 
 	error_message : Str -> Str
 	error_message = |body|
-		(Scan.object(body.to_utf8(), 0, "", |message, name, src, at|
-			if name == "error" {
-				Scan.str(src, at)
-			} else {
-				Scan.skip(src, at).map_ok(|end| { value: message, at: end })
-			}
-		).map_ok(|result| result.value)) ?? ""
+		(
+			Scan.object(
+				body.to_utf8(),
+				0,
+				"",
+				|message, name, src, at|
+					if name == "error" {
+						Scan.str(src, at)
+					} else {
+						Scan.skip(src, at).map_ok(|end| { value: message, at: end })
+					},
+			).map_ok(|result| result.value)
+		) ?? ""
 
 	expect Decode.slice("{\"t\":[{\"value\":\"18446744073709551615\",\"empty\":null}]}") == Ok([("t", [[("value", "18446744073709551615"), ("empty", "")]])])
 	expect Decode.sql("{\"columns\":[\"x\"],\"rows\":[[0]],\"elapsed_ms\":1,\"truncated\":true}") == Ok({ columns: ["x"], rows: [["0"]], elapsed_ms: 1, truncated: True })

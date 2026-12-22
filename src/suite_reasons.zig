@@ -9,6 +9,9 @@ const print = std.fmt.allocPrint;
 /// What the log of one failing input says.
 pub const Finding = struct {
     message: []const u8,
+    /// `message` without a measured value, which can differ from run to run.
+    /// Null when `message` holds none.
+    steady: ?[]const u8 = null,
     contract_expected: ?[]const u8 = null,
     contract_actual: ?[]const u8 = null,
     budget_metric: ?[]const u8 = null,
@@ -30,6 +33,7 @@ pub fn finding(a: Allocator, kind: []const u8, messages: []const []const u8) !Fi
     if (is(kind, "trace_violation")) return .{ .message = "A trace rule does not hold" };
     if (is(kind, "invalid_observation")) return .{ .message = "The measurements of this input are incomplete or invalid" };
     if (is(kind, "native_crash")) return .{ .message = "The program was stopped by a native crash" };
+    if (after(messages, "roc-star: ")) |text| return .{ .message = plain(a, text) };
     if (messages.len > 0) return .{ .message = plain(a, messages[0]) };
     return .{ .message = "The program ended without saying why" };
 }
@@ -62,7 +66,9 @@ fn contract(a: Allocator, messages: []const []const u8) !?Finding {
 fn budget(a: Allocator, text: []const u8) !Finding {
     if (std.mem.startsWith(u8, text, "growth of ")) {
         const metric = text["growth of ".len .. std.mem.indexOfScalar(u8, text, ':') orelse text.len];
-        return .{ .message = try print(a, "`{s}` grows faster than the limit given for it", .{metric}), .budget_metric = metric };
+        const claimed = " claimed at most ";
+        const at = std.mem.indexOf(u8, text, claimed) orelse return .{ .message = try print(a, "`{s}` grows faster than its limit", .{metric}), .budget_metric = metric };
+        return .{ .message = try print(a, "`{s}` grows faster than its limit of {s}", .{ metric, untilSpace(text[at + claimed.len ..]) }), .budget_metric = metric };
     }
     const measured = ": measured ";
     const at = std.mem.indexOf(u8, text, measured) orelse return .{ .message = "A cost is over its budget" };
@@ -72,10 +78,37 @@ fn budget(a: Allocator, text: []const u8) !Finding {
     const limit = if (std.mem.indexOf(u8, text, limit_mark)) |l| untilSpace(text[l + limit_mark.len ..]) else return .{ .message = try print(a, "`{s}` is over its budget", .{metric}), .budget_metric = metric };
     return .{
         .message = try print(a, "`{s}` is {s}, over its budget of {s}", .{ metric, value, limit }),
+        .steady = try print(a, "`{s}` is over its budget of {s}", .{ metric, limit }),
         .budget_metric = metric,
         .budget_limit = std.fmt.parseFloat(f64, limit) catch null,
         .budget_value = std.fmt.parseFloat(f64, value) catch null,
     };
+}
+
+/// The first rule of a recorded trace that did not hold.
+pub fn brokenTraceRule(a: Allocator, trace: ?std.json.Value) !?[]const u8 {
+    const all = member(trace orelse return null, "rules") orelse return null;
+    if (all != .array) return null;
+    for (all.array.items) |one| {
+        const passed = member(one, "passed") orelse continue;
+        if (passed != .bool or passed.bool) continue;
+        return try traceRule(a, textOf(one, "kind"), textOf(one, "a"), textOf(one, "b"), countOf(one, "expected"), countOf(one, "observed_a"));
+    }
+    return null;
+}
+
+fn member(value: std.json.Value, key: []const u8) ?std.json.Value {
+    return if (value == .object) value.object.get(key) else null;
+}
+
+fn textOf(value: std.json.Value, key: []const u8) []const u8 {
+    const found = member(value, key) orelse return "";
+    return if (found == .string) found.string else "";
+}
+
+fn countOf(value: std.json.Value, key: []const u8) i64 {
+    const found = member(value, key) orelse return 0;
+    return if (found == .integer) found.integer else 0;
 }
 
 /// A trace rule that did not hold, from what it wants and what it saw.
@@ -131,18 +164,25 @@ fn solve(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
         const failed = try copy(a, row, 2);
         const said = try copy(a, row, 3);
         const values = try copy(a, row, 5);
-        if (is(verdict, "Refuted")) return if (values.len > 0) try print(a, "Claim `{s}` is false for {s}", .{ name, values }) else try print(a, "Claim `{s}` is false", .{name});
-        if (is(verdict, "Vacuous")) return try print(a, "Claim `{s}` says nothing, because its assumptions cannot all be true", .{name});
-        if (failed.len > 0) return try print(a, "Claim `{s}` was not checked: {s}", .{ name, plain(a, failed) });
-        if (is(verdict, "GaveUp") or is(verdict, "Incomplete")) return try print(a, "Claim `{s}` was not decided within its budget of {s} conflicts", .{ name, try copy(a, row, 4) });
+        if (try claim(a, verdict, name, values, failed, try copy(a, row, 4))) |why| return why;
         if (said.len > 0) return said;
     }
     return null;
 }
 
+/// Why a claim with this verdict did not pass, or null when its verdict does
+/// not say. `values` refute it, and are empty when they are shown elsewhere.
+pub fn claim(a: Allocator, verdict: []const u8, name: []const u8, values: []const u8, failed: []const u8, conflicts: []const u8) !?[]const u8 {
+    if (is(verdict, "Refuted")) return if (values.len > 0) try print(a, "Claim `{s}` is false for {s}", .{ name, values }) else try print(a, "Claim `{s}` is false", .{name});
+    if (is(verdict, "Vacuous")) return try print(a, "Claim `{s}` says nothing, because its assumptions cannot all be true", .{name});
+    if (failed.len > 0) return try print(a, "Claim `{s}` was not checked: {s}", .{ name, plain(a, failed) });
+    if (is(verdict, "GaveUp") or is(verdict, "Incomplete")) return try print(a, "Claim `{s}` was not decided within its budget of {s} conflicts", .{ name, conflicts });
+    return null;
+}
+
 fn model(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const run = try d.prepare(
-        \\SELECT verdict,extent,bounded_reason,depth_limit,
+        \\SELECT verdict,
         \\ (SELECT max(step_idx) FROM model_trace_steps s WHERE s.target_id=m.target_id AND trace_purpose='counterexample')
         \\FROM model_runs m WHERE target_id=?1
     );
@@ -150,7 +190,7 @@ fn model(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     try run.bindInt(1, id);
     if (try run.step() != .row) return null;
     const verdict = try copy(a, run, 0);
-    const steps = if (run.column(4) == .integer) try print(a, " after {d} {s}", .{ run.column(4).integer, if (run.column(4).integer == 1) "step" else "steps" }) else "";
+    const steps: ?i64 = if (run.column(1) == .integer) run.column(1).integer else null;
     // The summary line holds the app's message.
     if (is(verdict, "Crashed")) return null;
     const rules = try d.prepare(
@@ -160,16 +200,28 @@ fn model(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     defer rules.finalize();
     try rules.bindInt(1, id);
     if (try rules.step() == .row) {
-        const name = try copy(a, rules, 0);
-        const said = try copy(a, rules, 1);
-        if (is(said, "unreached")) return try print(a, "Goal `{s}` is out of reach: no state the machine can get to satisfies it", .{name});
-        if (is(said, "unreached_bounded")) return try print(a, "Goal `{s}` was not reached, and the search did not cover every state", .{name});
-        if (is(said, "stranded")) return try print(a, "A run can get to a state from which `{s}` is out of reach", .{name});
-        if (is(said, "unfulfilled")) return try print(a, "A run can go on for ever without `{s}`", .{name});
-        return try print(a, "Rule `{s}` is broken{s}", .{ name, steps });
+        return try rule(a, try copy(a, rules, 1), try copy(a, rules, 0), steps);
     }
-    if (is(verdict, "Deadlock")) return try print(a, "The machine is stuck{s}: no event is possible and the state is not at rest", .{steps});
+    if (is(verdict, "Deadlock")) return try deadlock(a, steps);
     return null;
+}
+
+/// Why a rule with this verdict did not hold.
+pub fn rule(a: Allocator, said: []const u8, name: []const u8, steps: ?i64) ![]const u8 {
+    if (is(said, "unreached")) return try print(a, "Goal `{s}` is out of reach: no state the machine can get to satisfies it", .{name});
+    if (is(said, "unreached_bounded")) return try print(a, "Goal `{s}` was not reached, and the search did not cover every state", .{name});
+    if (is(said, "stranded")) return try print(a, "A run can get to a state from which `{s}` is out of reach", .{name});
+    if (is(said, "unfulfilled")) return try print(a, "A run can go on for ever without `{s}`", .{name});
+    return try print(a, "Rule `{s}` is broken{s}", .{ name, try afterSteps(a, steps) });
+}
+
+pub fn deadlock(a: Allocator, steps: ?i64) ![]const u8 {
+    return try print(a, "The machine is stuck{s}: no event is possible and the state is not at rest", .{try afterSteps(a, steps)});
+}
+
+fn afterSteps(a: Allocator, steps: ?i64) ![]const u8 {
+    const count = steps orelse return "";
+    return try print(a, " after {d} {s}", .{ count, if (count == 1) "step" else "steps" });
 }
 
 fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
@@ -194,7 +246,8 @@ fn mutants(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
 }
 
 fn fuzz(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
-    if (try lookup(a, d, "SELECT message FROM fuzz_findings WHERE target_id=?1 ORDER BY finding_id LIMIT 1", id)) |message| return message;
+    // Before 0.12 a finding held only its kind, and the summary line the words.
+    if (try lookup(a, d, "SELECT iif(message=finding_kind,'',message) FROM fuzz_findings WHERE target_id=?1 ORDER BY finding_id LIMIT 1", id)) |message| return if (message.len > 0) message else null;
     if (try lookup(a, d, "SELECT name FROM fuzz_examples WHERE target_id=?1 AND outcome<>'passed' ORDER BY example_id LIMIT 1", id)) |name| return try print(a, "Example `{s}` was rejected", .{name});
     if (try lookup(a, d, "SELECT DISTINCT e.name FROM fuzz_regions r JOIN fuzz_examples e USING(example_id) WHERE r.target_id=?1 AND r.baseline_status='exceeded' LIMIT 1", id)) |name| return try print(a, "Example `{s}` allocates more than its accepted baseline", .{name});
     if (try lookup(a, d, "SELECT name FROM fuzz_goals WHERE target_id=?1 AND required=1 AND reached=0 ORDER BY goal_id LIMIT 1", id)) |name| return try print(a, "Goal `{s}` was never reached", .{name});
@@ -205,12 +258,21 @@ fn bench(a: Allocator, d: db.Database, id: i64) !?[]const u8 {
     const failed = try d.prepare("SELECT label,failed_reason FROM bench_cases WHERE target_id=?1 AND probe_seq=0 AND failed_reason IS NOT NULL ORDER BY case_index LIMIT 1");
     defer failed.finalize();
     try failed.bindInt(1, id);
-    if (try failed.step() == .row) return try print(a, "Case `{s}` failed: {s}", .{ try copy(a, failed, 0), plain(a, try copy(a, failed, 1)) });
+    if (try failed.step() == .row) return try benchCase(a, try copy(a, failed, 0), try copy(a, failed, 1));
     const over = try d.prepare("SELECT metric,class,max_growth_declared,axis_name FROM bench_growth_fits WHERE target_id=?1 AND max_growth_over=1 ORDER BY fit_id LIMIT 1");
     defer over.finalize();
     try over.bindInt(1, id);
     if (try over.step() != .row) return null;
-    return try print(a, "`{s}` grows as {s} with {s}, over the declared {s} limit", .{ try copy(a, over, 0), className(try copy(a, over, 1)), try copy(a, over, 3), try copy(a, over, 2) });
+    return try growth(a, try copy(a, over, 0), try copy(a, over, 1), try copy(a, over, 3), try copy(a, over, 2));
+}
+
+pub fn benchCase(a: Allocator, label: []const u8, failed: []const u8) ![]const u8 {
+    return try print(a, "Case `{s}` failed: {s}", .{ label, plain(a, failed) });
+}
+
+/// `class` is the fitted growth of `metric` along `axis`.
+pub fn growth(a: Allocator, metric: []const u8, class: []const u8, axis: []const u8, limit: []const u8) ![]const u8 {
+    return try print(a, "`{s}` grows as {s} with {s}, over the declared {s} limit", .{ metric, className(class), axis, limit });
 }
 
 /// `n^2.03 (quadratic)` is `quadratic`.

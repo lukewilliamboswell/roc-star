@@ -6,6 +6,7 @@
 const std = @import("std");
 const native = @import("../native.zig");
 const agent = @import("agent.zig");
+const commands = @import("../commands.zig");
 const Allocator = std.mem.Allocator;
 
 extern "c" fn fflush(?*std.c.FILE) c_int;
@@ -913,7 +914,7 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
         concerning += 1;
         out.print("- {s} grows as size^{d:.2} (r2 {d:.2}, {s})\n", .{ string(field(s, "metric")) orelse "?", k, r2, shapeOf(k) });
     }
-    if (concerning > 0) out.print("- find the worst input of each size: `{s} explore --maximize={s} --agent`\n", .{ agent.shellWord(arena, info.executable), cost_metric });
+    if (concerning > 0) out.print("- find the worst input of each size: `{s}`\n", .{commands.line(arena, try std.mem.concat(arena, []const u8, &.{ &.{info.executable}, if (info.target.len > 0) &.{commands.targetOption(arena, info.target)} else &.{}, &.{ "explore", try std.fmt.allocPrint(arena, "--maximize={s}", .{cost_metric}), agent.flag } }))});
     if (field(v, "coverage")) |cov| {
         var never: std.ArrayList([]const u8) = .empty;
         for (array(field(cov, "functions"))) |f| {
@@ -961,13 +962,9 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
     for (limits.items) |l| out.print("- {s}\n", .{l});
 
     out.raw("\n## Next commands\n");
-    var rerun: std.ArrayList(u8) = .empty;
-    try rerun.print(arena, "{s}", .{agent.shellWord(arena, info.executable)});
-    if (info.target.len > 0) try rerun.print(arena, " {s}", .{agent.targetWord(arena, info.target)});
-    try rerun.appendSlice(arena, " profile");
-    for (info.arguments) |a| try rerun.print(arena, " {s}", .{agent.shellWord(arena, a)});
-    try rerun.appendSlice(arena, " --agent");
-    var app: []const u8 = "APP.roc";
+    const selected: []const []const u8 = if (info.target.len > 0) &.{commands.targetOption(arena, info.target)} else &.{};
+    const rerun = commands.line(arena, try std.mem.concat(arena, []const u8, &.{ &.{info.executable}, selected, &.{"profile"}, info.arguments, &.{agent.flag} }));
+    var app: ?[]const u8 = null;
     if (sources.paths) |paths| if (paths == .object) {
         var it = paths.object.iterator();
         while (it.next()) |entry| {
@@ -977,9 +974,10 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
     };
     // A fresh path: macOS can kill a process whose binary was replaced in
     // place while the old one is cached.
-    const fresh = agent.freshPath(arena, info.executable);
-    out.print("- rebuild after a change, to a fresh path: `roc build --debug {s} --output={s}`\n", .{ agent.shellWord(arena, app), agent.shellWord(arena, fresh) });
-    out.print("- re-run: `{s}` (with the new path after a rebuild)\n", .{rerun.items});
+    if (app) |path| {
+        out.print("- rebuild after a change, to a fresh path: `{s}`\n", .{commands.rebuild(arena, false, path, info.executable)});
+    } else out.print("- rebuild after a change, to a fresh path: build your app with `--debug` and the output {s}\n", .{commands.nextBuild(arena, info.executable)});
+    out.print("- re-run: `{s}` (with the new path after a rebuild)\n", .{rerun});
     out.print("- full report: `{s}` (format roc-star-profile/0; frames, stacks, per-input metrics, sources)\n", .{info.json_path});
 }
 

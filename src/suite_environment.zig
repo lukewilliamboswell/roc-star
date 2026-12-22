@@ -85,7 +85,7 @@ fn git(a: Allocator, io: std.Io, args: []const []const u8) ?[]const u8 {
     return std.mem.trim(u8, result.stdout, " \r\t\n");
 }
 
-fn binaryDigest(a: Allocator, path: []const u8) ?[]const u8 {
+pub fn binaryDigest(a: Allocator, path: []const u8) ?[]const u8 {
     const terminated = a.dupeSentinel(u8, path, 0) catch return null;
     const file = std.c.fopen(terminated, "rb") orelse return null;
     defer _ = std.c.fclose(file);

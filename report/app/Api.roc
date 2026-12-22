@@ -32,7 +32,13 @@ Api := [].{
 			Err(Api.not_found)
 		} else {
 			message = Decode.error_message(response.body)
-			Err(if message.is_empty() { "The server answered HTTP ${response.status.to_str()}." } else { message })
+			Err(
+				if message.is_empty() {
+					"The server answered HTTP ${response.status.to_str()}."
+				} else {
+					message
+				},
+			)
 		}
 		Err(Network(_)) => Err("Could not reach the report server.")
 		Err(Timeout) => Err("The report request timed out.")
@@ -48,27 +54,58 @@ Api := [].{
 	}
 
 	contents : Api.Load -> Decode.Slice
-	contents = |state| match state { Loaded(data) => data, _ => [] }
+	contents = |state| match state {
+		Loaded(data) => data
+		_ => []
+	}
 
 	## Watch a nested slice only while it has an active URL. A saved run's
 	## source or sample set is read when its inspector is opened.
 	slice : Signal(ctx, Str), Signal(ctx, Str), (Signal(Engine.In(ctx, Api.Load), Decode.Slice) -> Elem(Engine.In(ctx, Api.Load))) -> Elem(ctx)
-	slice = |token, url, view| Engine.state(Waiting, |state| {
-		request = url.lift().map2(token.lift(), |u, t| (u, t))
-		Html.div("", [
-			Engine.keep_current(request, |(u, t)| if u.is_empty() { [] } else { [Api.get(t, u)] }, state.on_result(|_, _, result| Api.loaded(result))),
-			Api.display(state.signal(), view),
-		])
-	})
+	slice = |token, url, view| Engine.state(
+		Waiting,
+		|state| {
+			request = url.lift().map2(token.lift(), |u, t| (u, t))
+			Html.div(
+				"",
+				[
+					Engine.keep_current(
+						request,
+						|(u, t)| if u.is_empty() {
+							[]
+						} else {
+							[Api.get(t, u)]
+						},
+						state.on_result(|_, _, result| Api.loaded(result)),
+					),
+					Api.display(state.signal(), view),
+				],
+			)
+		},
+	)
 
 	display : Signal(ctx, Api.Load), (Signal(ctx, Decode.Slice) -> Elem(ctx)) -> Elem(ctx)
 	display = |state, view| Engine.switch(
-		state.map(|s| match s { Waiting => "loading", Failed(_) => "error", Loaded(_) => "ready" }),
+		state.map(
+			|s| match s {
+				Waiting => "loading"
+				Failed(_) => "error"
+				Loaded(_) => "ready"
+			},
+		),
 		["loading", "error", "ready"],
 		|status| if status == "ready" {
 			view(state.map(Api.contents))
 		} else if status == "error" {
-			Html.p_s(state.map(|s| match s { Failed(why) => why, _ => "" }), [Engine.class("status error")])
+			Html.p_s(
+				state.map(
+					|s| match s {
+						Failed(why) => why
+						_ => ""
+					},
+				),
+				[Engine.class("status error")],
+			)
 		} else {
 			Html.p("Loading report data…", "muted")
 		},
