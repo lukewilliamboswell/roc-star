@@ -191,6 +191,10 @@ FuzzView := [].{
 		page("", "0").starts_with("No recording that was checked reaches `two wait`.") and page("", "1").is_empty() and page("the trace target declares no recording, so nothing was checked", "0").starts_with("Add a recording")
 	}
 
+	## The same words on the page of a profile that the crash stopped.
+	on_crash : Str -> Str
+	on_crash = |at| "Decide what the code must do with ${at} instead of crashing. If the crash is right, declare it as expected."
+
 	## What to decide about a failure and the input that caused it.
 	decide : Decode.Row, Decode.Row -> Str
 	decide = |f, input| {
@@ -218,7 +222,7 @@ FuzzView := [].{
 			_ => {}
 		}
 		match Decode.text(f, "finding_kind") {
-			"roc_crash" => "Decide what the code must do with ${at} instead of crashing. If the crash is right, declare it as expected."
+			"roc_crash" => FuzzView.on_crash(at)
 			"assertion" => "Decide which one is wrong for ${at}: the expectation or the code."
 			"leak" => "Look for memory that is still held after ${at} has run."
 			"timeout" => "Look for work that does not end for ${at}, before you raise the time limit."

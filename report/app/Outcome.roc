@@ -1243,11 +1243,32 @@ Outcome := [].{
 
 	Shared : { limit : Outcome.Limit, checks : List({ row : Decode.Row, figure : Str }) }
 
+	## A limit on growth that was not judged comes with a long reason, which the
+	## page of the target has. A list says it as the target's own sentence does.
+	in_short : Decode.Slice, Decode.Row, Outcome.Limit -> Outcome.Limit
+	in_short = |data, row, gap| {
+		id = Decode.text(row, "target_id")
+		growth = Decode.rows(data, "notes").any(|n| Decode.text(n, "target_id") == id and Decode.text(n, "code").starts_with("max_growth_") and Outcome.note_limit(n).text == gap.text)
+		reading = Outcome.target(data, row)
+		if growth and reading.is != Failed and !reading.sentence.is_empty() {
+			{ ..Outcome.sentence_limit(gap.weight, reading.sentence), says: gap.says }
+		} else {
+			gap
+		}
+	}
+
+	expect {
+		row = [("target_id", "26"), ("kind", "bench_workload"), ("status", "verified"), ("trust_level", "caveat")]
+		note = [("target_id", "26"), ("severity", "caveat"), ("code", "max_growth_not_judged"), ("message", "The declared Linear limit was not judged against size: the times do not settle it; more sizes may.")]
+		data = [("run_meta", [[("status", "ok")]]), ("notes", [note])]
+		Outcome.shared_limits(data, [row]).map(|g| g.limit.text) == [Outcome.target(data, row).sentence]
+	}
+
 	## The limits of many checks, each said once with the checks that have it.
 	## A limit that only one check has keeps its full text.
 	shared_limits : Decode.Slice, List(Decode.Row) -> List(Outcome.Shared)
 	shared_limits = |data, rows| {
-		each = rows.map(|row| Outcome.own_limits(data, row).map(|l| { row, limit: l })).join()
+		each = rows.map(|row| Outcome.own_limits(data, row).map(|l| { row, limit: Outcome.in_short(data, row, l) })).join()
 		found = each.fold(
 			[],
 			|out, e| {

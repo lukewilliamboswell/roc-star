@@ -81,7 +81,7 @@ ModelView := [].{
 				}),
 			],
 			details: [
-				{ id: "search", label: "How the search went", hidden: Engine.const(False), body: || ModelView.search_detail(data, run) },
+				{ id: "search", label: "How the search went", hidden: Engine.const(False), body: || ModelView.search_detail(data, run, failures.map(|xs| !xs.is_empty())) },
 				{ id: "goals", label: "Paths to goals", hidden: options.map2(failures, |all, bad| all.is_empty() or !bad.is_empty()), body: || ModelView.trace_panel(options, chosen, trace, run, active) },
 				{ id: "states", label: "States and events", hidden: data.map(|d| Decode.rows(d, "edges").is_empty() and Decode.rows(d, "events").is_empty()), body: || ModelView.states_detail(data) },
 				{ id: "solver", label: "Solver", hidden: data.map(|d| Decode.rows(d, "claims").is_empty()), body: || ModelView.solver_detail(data) },
@@ -717,13 +717,14 @@ ModelView := [].{
 
 	# ------------------------------------------------------------- details
 
-	search_detail : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row) -> Elem(ctx)
+	## `apart` is whether the evidence shows something else than this chart.
+	search_detail : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Bool) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	search_detail = |data, run| Html.div(
+	search_detail = |data, run, apart| Html.div(
 		"suite-lenses",
 		[
 			CheckPage.facts(data.map(ModelView.search_facts)),
-			Engine.when(data.map(|d| !Decode.rows(d, "frontier").is_empty()), || Chart.view("model-frontier", "New states at each distance from the start", data.map2(run, |d, r| DrawModel.frontier(Decode.rows(d, "frontier"), r)), |_| []), || Engine.text("")),
+			Engine.when(data.map2(apart, |d, yes| yes and !Decode.rows(d, "frontier").is_empty()), || Chart.view("model-frontier", "New states at each distance from the start", data.map2(run, |d, r| DrawModel.frontier(Decode.rows(d, "frontier"), r)), |_| []), || Engine.text("")),
 		],
 	)
 

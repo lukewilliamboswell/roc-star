@@ -158,9 +158,9 @@ GrowthLimit := [].{
 			} else {
 				""
 			}
-			"Try more sizes over a wider range, on a quieter machine.${counters}"
+			"More sizes, a wider range or a quieter machine may settle it.${counters}"
 		} else {
-			"Try more sizes over a wider range."
+			"More sizes or a wider range may settle it."
 		}
 		Str.join_with([build, enough, more].drop_if(Str.is_empty), " ")
 	}
@@ -199,7 +199,7 @@ expect {
 	fit = Decode.first(data, "growth")
 	GrowthLimit.short(data, "7") == "Linear limit unresolved. Measured growth: between linear and n log n."
 		and GrowthLimit.beside_plot(data, fit) == "At these sizes, the measurements rule out growth of n^1.3 or faster. They do not settle the Linear limit."
-		and GrowthLimit.advice(data) == "Try more sizes over a wider range, on a quieter machine. On a system with hardware counters, roc-star judges instruction counts instead of time."
+		and GrowthLimit.advice(data) == "More sizes, a wider range or a quieter machine may settle it. On a system with hardware counters, roc-star judges instruction counts instead of time."
 		and GrowthLimit.short(data, "8").is_empty()
 }
 
@@ -212,7 +212,7 @@ expect {
 	GrowthLimit.short(five, "7") == "Linear limit unresolved. Measured growth: quadratic. A time can fail a limit only with 5 sizes or more."
 		and GrowthLimit.advice(five) == "Measure at least 5 sizes, the largest at least 4 times the smallest. With 4 a time can pass a limit, but not fail it."
 		and GrowthLimit.advice(built("6", "ns")).starts_with("Measure at least 6 sizes")
-		and GrowthLimit.advice(built("5", "instructions")) == "Try more sizes over a wider range."
+		and GrowthLimit.advice(built("5", "instructions")) == "More sizes or a wider range may settle it."
 		and GrowthLimit.beside_plot(five, Decode.first(five, "growth")) == "The measurements do not settle the Linear limit, and cannot rule out any growth rate."
 }
 
