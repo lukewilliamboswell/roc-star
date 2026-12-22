@@ -924,7 +924,7 @@ pub fn run(app: App, options: Options) noreturn {
     std.c._exit(0);
 }
 
-fn napMs(ms: u64) void {
+pub fn napMs(ms: u64) void {
     if (native.windows) return native.Sleep(@intCast(ms));
     const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ms * std.time.ns_per_ms) };
     _ = std.c.nanosleep(&ts, null);
@@ -1034,8 +1034,9 @@ test "a job's result arrives over its pipe and a cancelled one is reaped" {
         try std.testing.expectEqualStrings("was cancelled", hung.outcome(&buf));
         hung.deinit(gpa);
 
-        var timed: Job = .{ .deadline_ns = native.nowNs() + 50 * std.time.ns_per_ms };
+        var timed: Job = .{};
         try timed.exec(arena, &.{ "cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul" }, &.{});
+        timed.deadline_ns = timed.started_ns + 50 * std.time.ns_per_ms;
         turns = 0;
         while (!timed.finished() and turns < 500) : (turns += 1) {
             timed.poll(gpa);

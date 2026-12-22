@@ -252,6 +252,21 @@ pub fn main(init: std.process.Init) !void {
     try expectString(recorded, "baseline_status", "accepted");
     try expectString((try field(try field(recorded, "baseline_comparison"), "changed_examples")).array.items[0], "reason", "revision");
     _ = try suite.run("accept-restored", &.{"accept"}, "", 0);
+    // Whatever a target is called, its baseline is accepted and found again.
+    inline for (.{ "is it ok?", "a <b>", "say \"hi\"", "encode/decode", "json: round trip" }, .{ "is it ok%3F", "a %3Cb%3E", "say %22hi%22", "encode%2Fdecode", "json%3A round trip" }, 0..) |name, file, index| {
+        const label = std.fmt.comptimePrint("named-{d}", .{index});
+        try expectString(try suite.run(label ++ "-first", &.{"check"}, "name:" ++ name, 0), "baseline_status", "unbaselined");
+        try expectString(try suite.run(label ++ "-accept", &.{"accept"}, "name:" ++ name, 0), "baseline_status", "accepted");
+        try expectString(try suite.run(label ++ "-check", &.{"check"}, "name:" ++ name, 0), "baseline_status", "matched");
+        try expectContains(try suite.read(file ++ "_baseline.json"), "\"target\"");
+    }
+    // A baseline accepted under a name that only Windows refuses stays in use.
+    if (!is_windows) {
+        const plain = try allocator.dupeSentinel(u8, try suite.path("is it ok?_baseline.json"), 0);
+        const encoded = try allocator.dupeSentinel(u8, try suite.path("is it ok%3F_baseline.json"), 0);
+        if (std.c.rename(encoded.ptr, plain.ptr) != 0) return error.CannotRenameBaseline;
+        try expectString(try suite.run("named-plain", &.{"check"}, "name:is it ok?", 0), "baseline_status", "matched");
+    }
     try suite.expectBaselineUnchanged(baseline);
 
     for ([_][]const u8{ "reject", "invalid", "trace", "unfinished", "crash", "timeout", "assertion", "roc-crash", "leak", "oom" }) |mode| {
@@ -306,6 +321,7 @@ pub fn main(init: std.process.Init) !void {
     try expectString(run, "baseline_status", "matched");
     const campaign = try field(run, "exploration");
     try expectString(campaign, "status", "passed");
+    try std.testing.expectEqual(@as(i64, 40), (try field(campaign, "coverage_counters")).integer);
     try std.testing.expectEqual(@as(i64, 1), (try field(campaign, "accepted")).integer);
     try std.testing.expectEqualStrings("one", try suite.read(".roc-star/corpus/7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed"));
     try std.testing.expectEqualStrings("two", try suite.read(".roc-star/corpus/3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"));
@@ -352,6 +368,24 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expectEqual(@as(i64, 1), (try field(rejected_campaign, "attempted")).integer);
     try std.testing.expectEqual(@as(i64, 0), (try field(rejected_campaign, "accepted")).integer);
     try std.testing.expectEqual(@as(i64, 1), (try field(rejected_campaign, "rejected")).integer);
+    // A campaign that libFuzzer could not guide is no evidence that a property
+    // holds: it never passes, and it says which build would be guided.
+    inline for (.{ "no-counters", "unread-counters" }) |mode| {
+        const blind = try suite.run(mode, &.{ "run", "--runs=5" }, mode, 1);
+        try expectString(blind, "outcome", "inconclusive");
+        const search = try field(blind, "exploration");
+        try expectString(search, "status", "inconclusive");
+        try std.testing.expectEqual(@as(i64, 1), (try field(search, "accepted")).integer);
+        try std.testing.expectEqual(@as(i64, 0), (try field(search, "coverage_counters")).integer);
+        try expectContains((try field(blind, "error_message")).string, "without coverage feedback");
+        const said = try suite.console(mode ++ "-console", &.{ "explore", "--runs=5" }, mode, 1);
+        try expectContains(said, if (std.mem.eql(u8, mode, "no-counters")) "build the target with `roc build --fuzz`" else "libFuzzer did not read the coverage counters");
+        const told = try suite.console(mode ++ "-agent", &.{ "explore", "--runs=5", "--agent" }, mode, 1);
+        try expectContains(told, "verdict: inconclusive (exit 1): exploration ran without coverage feedback");
+        try expectContains(told, "trust: degraded (no_coverage_feedback)");
+    }
+    // What a blind campaign finds is still a finding.
+    try expectString(try suite.run("unread-crash", &.{ "explore", "--runs=5" }, "unread-crash", 1), "outcome", "finding");
     const crashed = try suite.run("explore-crash", &.{ "explore", "--runs=5" }, "explore-crash", 1);
     try expectString(crashed, "outcome", "finding");
     try std.testing.expect((try field(try field(crashed, "exploration"), "original_trace_input_matches")).bool);
@@ -511,20 +545,38 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expect(std.mem.indexOf(u8, failed_listing.stderr, "infrastructure_error") != null);
 
     // Minimize always has a campaign bound. A successful no-op still produces
-    // OUTPUT, while native failure preserves any existing destination.
+    // OUTPUT, while an input that does not fail preserves the destination.
     try suite.command(&.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1", "--report-dir=minimize-report" }, "", 0);
     try std.testing.expectEqualStrings("one", try suite.read("minimum.bin"));
     try std.testing.expectEqualStrings("one", try suite.read("run/example-0.bin"));
-    const minimize_log = try std.json.parseFromSlice([]const []const u8, allocator, try suite.read("minimize-report/run.log"), .{});
-    try expectArgument(minimize_log.value, "-max_total_time=1");
-    try expectArgument(minimize_log.value, "-timeout=10");
+    const minimize_steps = try engineSteps(allocator, try suite.read("minimize-report/run.log"));
+    // The input on its own, then one search.
+    try std.testing.expectEqual(@as(usize, 2), minimize_steps.len);
+    for (minimize_steps) |arguments| try expectArgument(arguments, "-timeout=10");
+    try expectArgument(minimize_steps[1], "-max_total_time=1");
     try suite.command(&.{ "minimize", "run/example-0.bin", "minimum-runs.bin", "--runs=3", "--report-dir=minimize-runs-report" }, "minimize-smaller", 0);
-    try std.testing.expectEqualStrings("m", try suite.read("minimum-runs.bin"));
-    const runs_log = try std.json.parseFromSlice([]const []const u8, allocator, try suite.read("minimize-runs-report/run.log"), .{});
-    try expectArgument(runs_log.value, "-max_total_time=60");
-    try expectArgument(runs_log.value, "-runs=3");
-    try suite.command(&.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1", "--report-dir=minimize-failure-report" }, "raw-failure", 1);
+    try std.testing.expectEqualStrings("o", try suite.read("minimum-runs.bin"));
+    // three bytes, search, two bytes, search, one byte, search
+    const runs_steps = try engineSteps(allocator, try suite.read("minimize-runs-report/run.log"));
+    try std.testing.expectEqual(@as(usize, 6), runs_steps.len);
+    for ([_]usize{ 1, 3, 5 }) |step| {
+        try expectArgument(runs_steps[step], "-max_total_time=60");
+        try expectArgument(runs_steps[step], "-runs=3");
+    }
+    const passes = try suite.console("minimize-passes", &.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1" }, "minimize-passes", 1);
+    try expectContains(passes, "the input did not fail when it was run again");
     try std.testing.expectEqualStrings("one", try suite.read("minimum.bin"));
+    // An engine that cannot start is not a failing input.
+    const broken = try suite.console("minimize-broken", &.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1" }, "minimize-broken", 2);
+    try expectContains(broken, "EngineDidNotRunTheInput");
+    // An input that fails only within a search is not a smaller failure.
+    try suite.command(&.{ "minimize", "run/example-0.bin", "minimum-stable.bin", "--time=1" }, "minimize-unstable", 0);
+    try std.testing.expectEqualStrings("on", try suite.read("minimum-stable.bin"));
+    // Arguments reach every step whole, whatever is in the paths.
+    try std.Io.Dir.cwd().createDirPath(init.io, try suite.path("a folder & more"));
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try suite.path("a folder & more/an input"), .data = "one" });
+    try suite.command(&.{ "minimize", "a folder & more/an input", "a folder & more/an output", "--time=5" }, "minimize-smaller", 0);
+    try std.testing.expectEqualStrings("o", try suite.read("a folder & more/an output"));
     try suite.command(&.{ "minimize", "run/example-0.bin", "run/../run/example-0.bin", "--time=1" }, "", 2);
     try suite.command(&.{ "minimize", "run/example-0.bin", "run/missing-parent/../example-0.bin", "--time=1" }, "", 2);
     const original_path = try allocator.dupeSentinel(u8, try suite.path("run/example-0.bin"), 0);
@@ -536,8 +588,20 @@ pub fn main(init: std.process.Init) !void {
     }
     try suite.command(&.{ "minimize", "run/example-0.bin", "input-alias.bin", "--time=1" }, "", 2);
     try std.testing.expectEqualStrings("one", try suite.read("run/example-0.bin"));
-    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1", "--report-dir=reduce-report" }, "reduce-copy", 0);
-    try std.testing.expectEqualStrings("useful", try suite.read("reduced-corpus/retained"));
+    // The step after a failing input goes on with the next one. What is kept
+    // is named by its SHA-1, as libFuzzer names a corpus file.
+    try std.Io.Dir.cwd().createDirPath(init.io, try suite.path("some inputs/more"));
+    for ([_][2][]const u8{ .{ "some inputs/a", "useful" }, .{ "some inputs/more/b", "failing" }, .{ "some inputs/c", "longest one" }, .{ "some inputs/empty", "" } }) |file| {
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try suite.path(file[0]), .data = file[1] });
+    }
+    for ([_][2][]const u8{ .{ "reduce-broken", "libFuzzer could not start" }, .{ "reduce-blind", "no input reached a coverage counter" } }) |case| {
+        const failed = try suite.console(case[0], &.{ "reduce-corpus", "some inputs", "reduced-corpus", "--time=5" }, case[0], 1);
+        try expectContains(failed, case[1]);
+    }
+    const reduced = try suite.console("reduce-console", &.{ "reduce-corpus", "some inputs", "reduced-corpus", "--time=5" }, "", 0);
+    try expectContains(reduced, "kept 2 of 3 inputs; left out 1 that make the target fail");
+    try std.testing.expectEqualStrings("useful", try suite.read("reduced-corpus/" ++ comptime sha1("useful")));
+    try std.testing.expectEqualStrings("longest one", try suite.read("reduced-corpus/" ++ comptime sha1("longest one")));
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1" }, "", 2);
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star/corpus/descendant", "--time=1" }, "", 2);
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star", "--time=1" }, "", 2);
@@ -559,6 +623,23 @@ fn expectContains(text: []const u8, expected: []const u8) !void {
     }
     std.debug.print("expected output to contain:\n{s}\nbut it was:\n{s}\n", .{ expected, text });
     return error.MissingOutput;
+}
+
+/// The arguments of each engine step the fixture recorded in a run's log.
+fn engineSteps(allocator: std.mem.Allocator, log: []const u8) ![]const []const []const u8 {
+    var steps: std.ArrayList([]const []const u8) = .empty;
+    var lines = std.mem.tokenizeAny(u8, log, "\r\n");
+    while (lines.next()) |line| {
+        if (line[0] == '[') try steps.append(allocator, (try std.json.parseFromSlice([]const []const u8, allocator, line, .{})).value);
+    }
+    return steps.items;
+}
+
+fn sha1(bytes: []const u8) [40]u8 {
+    @setEvalBranchQuota(100_000);
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 fn expectArgument(arguments: []const []const u8, expected: []const u8) !void {
