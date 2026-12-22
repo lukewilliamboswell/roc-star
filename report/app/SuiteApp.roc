@@ -84,7 +84,13 @@ SuiteApp := [].{
 
 	## Keep the last good answer when a refresh fails and asking again can help.
 	store : List(SuiteApp.Entry), SuiteApp.Entry -> List(SuiteApp.Entry)
-	store = |cache, fresh| {
+	store = |cache, asked| {
+		# The list reads each result many times: on its row, its mark, and in
+		# every count of the filters.
+		fresh = match asked.content {
+			Loaded(data) if asked.path == Route.run_api => { ..asked, content: Loaded(Outcome.prepared(data)) }
+			_ => asked
+		}
 		same = |e| e.path == fresh.path and e.token == fresh.token
 		before = cache.find_first(same).map_ok(|e| e.content) ?? Waiting
 		entry = match (fresh.content, before) {
