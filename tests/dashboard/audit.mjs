@@ -74,6 +74,13 @@ function audit({ least_contrast, least_ring_contrast, least_target, least_chart_
     }
   }
 
+  // Rows drawn as columns without a table line up like one.
+  for (const list of document.querySelectorAll(".bench-metrics")) {
+    const rows = [...list.querySelectorAll(".bench-metric-row")].filter(visible).map((row) => [...row.children].map((cell) => cell.getBoundingClientRect()));
+    const uneven = rows.find((cells) => cells.some((cell, i) => Math.abs(cell.right - (rows[0][i]?.right ?? Infinity)) > 1 || (i > 0 && cell.left < cells[i - 1].right)));
+    if (uneven) report("columns", name(list), "the cells of its rows do not stand under each other");
+  }
+
   // Colours, read back from a canvas so that any CSS colour works.
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = 1;
