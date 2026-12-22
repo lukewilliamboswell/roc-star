@@ -5,13 +5,17 @@
   <meta charset="utf-8">
   <title>Known defects</title>
   <style>
+    :root { --small: 12px; --text: 14px; --title: 26px; }
     body { margin: 0; background: #fff; color: #111; font: 14px sans-serif; }
+    h1, button, input { font: inherit; }
+    h1 { font-size: 26px; }
     td { width: 40px; overflow-wrap: anywhere; }
     table { table-layout: fixed; width: 80px; }
   </style>
   <h1>Known defects</h1>
   <p class="faint" style="color: #999">faint text</p>
   <p class="layered" style="background: #111"><span style="color: #eee">light on dark</span></p>
+  <p class="odd-size" style="font-size: 13px">a size of its own</p>
   <p class="wide" style="width: 2000px">wide</p>
   <table><tr><td class="broken">Reached</td><td>a b c</td></tr></table>
   <!-- Beside each bad control are ones that are fine: a name from a label, a

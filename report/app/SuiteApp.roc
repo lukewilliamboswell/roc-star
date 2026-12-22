@@ -25,8 +25,9 @@ SuiteApp := [].{
 
 	## How the reader came to what is shown, which decides where the focus and
 	## the scroll position go. `Stay` leaves the focus where it is. `Back` names
-	## the element to focus, or nothing for the start of the view.
-	Move : [ToContent, Stay, Back(Str)]
+	## the element to focus, or nothing for the start of the view; the browser
+	## scrolls. `ToRow` is a link to a list: it scrolls to that element too.
+	Move : [ToContent, Stay, Back(Str), ToRow(Str)]
 
 	Cells(st) : {
 		location : Engine.Cell(st, Route.Location),
@@ -390,6 +391,7 @@ SuiteApp := [].{
 						match move.how {
 							ToContent => [Engine.command(FocusInPlace("suite-main")), top]
 							Stay => [top]
+							ToRow(name) => [Engine.command(FocusInPlace(name)), Engine.command(Engine.scroll_into_view(name, { block: Center, behavior: Instant }))]
 							# The browser puts the scroll position back.
 							Back(name) => [
 								Engine.command(
@@ -872,10 +874,20 @@ SuiteApp := [].{
 									Engine.class("tab"),
 									Engine.attr_s("href", token.map(|key| Route.link(Suite, key))),
 									Engine.on_click(
-										Engine.handle(
-											|click| match SuiteApp.destination(click) {
+										Engine.handle_by(
+											{ run, now: location, panel: cells.panel.signal() }.Engine.Signal.map(|v| v),
+											|seen, click| match SuiteApp.destination(click) {
 												# Its address is always the same.
-												Ok(to) => SuiteApp.go(cells, Route.parse(to), ToContent)
+												Ok(href) => {
+													to = Route.parse(href)
+													row = SuiteApp.return_to(seen.run, seen.panel, seen.now, to)
+													how = if row.is_empty() {
+														ToContent
+													} else {
+														ToRow(row)
+													}
+													SuiteApp.go(cells, to, how)
+												}
 												Err(_) => []
 											},
 										),

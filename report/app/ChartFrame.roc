@@ -1,5 +1,6 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
+import Draw
 import Fmt
 import Stats
 
@@ -731,7 +732,7 @@ ChartFrame := [].{
 		}
 		clip = "clip-${Fmt.xml(uid)}"
 		height_u = height.ceiling_to_u64_try() ?? 0
-		svg = "<svg class=\"chart-svg\" aria-hidden=\"true\" width=\"${width_u.to_str()}\" height=\"${height_u.to_str()}\" viewBox=\"0 0 ${width_u.to_str()} ${height_u.to_str()}\"><defs><clipPath id=\"${clip}\"><rect x=\"${ChartFrame.px(left)}\" y=\"${ChartFrame.px(top - 1)}\" width=\"${ChartFrame.px(plot_w)}\" height=\"${ChartFrame.px(plot_h + 1)}\"/></clipPath></defs>${Str.join_with(grid_y, "")}${Str.join_with(x_labels.out, "")}<g clip-path=\"url(#${clip})\">${painted.under}</g>${base}${painted.over}${chosen}${painted.text}${titles}</svg>"
+		svg = Draw.svg(width_u, height_u, "class=\"chart-svg\" aria-hidden=\"true\"", "<defs><clipPath id=\"${clip}\"><rect x=\"${ChartFrame.px(left)}\" y=\"${ChartFrame.px(top - 1)}\" width=\"${ChartFrame.px(plot_w)}\" height=\"${ChartFrame.px(plot_h + 1)}\"/></clipPath></defs>${Str.join_with(grid_y, "")}${Str.join_with(x_labels.out, "")}<g clip-path=\"url(#${clip})\">${painted.under}</g>${base}${painted.over}${chosen}${painted.text}${titles}")
 
 		share = |v, whole| ((v / whole).max(0).min(1) * 10000).round_to_u64_try() ?? 0
 		spots = f.hits.map(
@@ -903,7 +904,9 @@ ChartFrame := [].{
 		}
 		match move {
 			Err(_) => held
+			# The first arrow starts at the selected point; Home and End do not.
 			Ok(m) => match held.cursor {
+				Resting if m == First or m == Last => { ..held, steps: held.steps + 1, cursor: Reading(ChartFrame.advance(d.spots, 0, m)) }
 				Reading(i) => { ..held, steps: held.steps + 1, cursor: Reading(ChartFrame.advance(d.spots, i, m)) }
 				Resting => { ..held, steps: held.steps + 1, cursor: Reading(ChartFrame.start_at(d, selected)) }
 			}
@@ -1332,6 +1335,15 @@ expect {
 expect {
 	d = ChartFrame.draw(sample, "t", 400)
 	[ChartFrame.advance(d.spots, 0, After), ChartFrame.advance(d.spots, 1, After), ChartFrame.advance(d.spots, 0, Before), ChartFrame.advance(d.spots, 1, Up), ChartFrame.advance(d.spots, 0, Down)] == [1, 1, 0, 0, 1]
+}
+
+## Home and End read the first and the last point also when no point is read
+## yet, and the first arrow starts at the selected one.
+expect {
+	d = ChartFrame.draw(sample, "t", 400)
+	resting = { width: 400, measured: True, steps: 0, cursor: Resting, drag: Still }
+	reads = |name| ChartFrame.id_at(d, ChartFrame.moved(resting, d, "b", { heard: Engine.Chord.plain(name), key: name, code: name, repeat: False, alt: False, ctrl: False, meta: False, shift: False, composing: False }).cursor)
+	["Home", "End", "ArrowRight"].map(reads) == ["a", "b", "b"]
 }
 
 ## Labels that want the same place end up apart, inside the plot, and off the

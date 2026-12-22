@@ -12,9 +12,6 @@ BenchDraw := [].{
 	px : F64 -> Str
 	px = |x| Draw.px(x)
 
-	svg : U64, U64, Str, Str -> Str
-	svg = |w, h, cls, body| "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w.to_str()}\" height=\"${h.to_str()}\" viewBox=\"0 0 ${w.to_str()} ${h.to_str()}\" class=\"${cls}\">${body}</svg>"
-
 	## A log-log line through (size, cost) points, `cls` naming its tone.
 	## Both axes share one scale (an exponent of 2.5 fills the height over
 	## the size range), so the slope reads as the exponent; faint guides
@@ -23,7 +20,7 @@ BenchDraw := [].{
 	spark = |points, cls, width, height| {
 		pts = points.keep_if(|p| p.x > 0 and p.y > 0)
 		if pts.len() < 2 {
-			return BenchDraw.svg(width, height, "spark ${cls}", "<line class=\"base\" x1=\"2\" y1=\"${(height // 2).to_str()}\" x2=\"${(width - 2).to_str()}\" y2=\"${(height // 2).to_str()}\"/>")
+			return Draw.svg(width, height, "class=\"spark ${cls}\"", "<line class=\"base\" x1=\"2\" y1=\"${(height // 2).to_str()}\" x2=\"${(width - 2).to_str()}\" y2=\"${(height // 2).to_str()}\"/>")
 		}
 		lx = pts.map(|p| Stats.ln(p.x))
 		ly = pts.map(|p| Stats.ln(p.y))
@@ -39,7 +36,7 @@ BenchDraw := [].{
 		coords = List.map2(lx, ly, |a, b| "${BenchDraw.px(sx(a))},${BenchDraw.px(sy(b))}")
 		last_x = sx(lx.last() ?? 0)
 		last_y = sy(ly.last() ?? 0)
-		BenchDraw.svg(width, height, "spark ${cls}", "<title>log-log: the faint lines are n and n²</title>${guide(1)}${guide(2)}<polyline points=\"${Str.join_with(coords, " ")}\"/><circle cx=\"${BenchDraw.px(last_x)}\" cy=\"${BenchDraw.px(last_y)}\" r=\"2.5\"/>")
+		Draw.svg(width, height, "class=\"spark ${cls}\"", "<title>log-log: the faint lines are n and n²</title>${guide(1)}${guide(2)}<polyline points=\"${Str.join_with(coords, " ")}\"/><circle cx=\"${BenchDraw.px(last_x)}\" cy=\"${BenchDraw.px(last_y)}\" r=\"2.5\"/>")
 	}
 
 	Point : { x : F64, y : F64, lo : F64, hi : F64, label : Str }
@@ -180,7 +177,7 @@ BenchDraw := [].{
 		bars = counts.map_with_index(|c, i| if (c == 0) "" else bar("bin", i, c))
 		tail = if (over > 0) "<g><title>${over.to_str()} run${if (over == 1) "" else "s"} beyond the upper fence, up to ${Fmt.compact(top_v)}</title>${bar("bin out", bins - 1, over)}</g>" else ""
 		mx = if (hi > lo) (median - lo) / (hi - lo) * (main_bins.to_f64() * bw) else w / 2
-		BenchDraw.svg(width, height, "hist-svg", "${Str.join_with(bars, "")}${tail}<line class=\"median\" x1=\"${BenchDraw.px(mx)}\" y1=\"0\" x2=\"${BenchDraw.px(mx)}\" y2=\"${BenchDraw.px(h + 1)}\"/>")
+		Draw.svg(width, height, "class=\"hist-svg\"", "${Str.join_with(bars, "")}${tail}<line class=\"median\" x1=\"${BenchDraw.px(mx)}\" y1=\"0\" x2=\"${BenchDraw.px(mx)}\" y2=\"${BenchDraw.px(h + 1)}\"/>")
 	}
 
 	## A function's share of each case as a strip of bars, smallest size
@@ -202,7 +199,7 @@ BenchDraw := [].{
 				"<g><title>${Fmt.xml(label)}: ${Fmt.share(f)}</title><rect class=\"track\" x=\"${BenchDraw.px(i.to_f64() * bw)}\" y=\"0\" width=\"${BenchDraw.px((bw - 2).max(1))}\" height=\"${BenchDraw.px(h)}\"/><rect class=\"${cls}\" x=\"${BenchDraw.px(i.to_f64() * bw)}\" y=\"${BenchDraw.px(h - bh)}\" width=\"${BenchDraw.px((bw - 2).max(1))}\" height=\"${BenchDraw.px(bh)}\"/></g>"
 			},
 		)
-		BenchDraw.svg(width, height, "share-svg", Str.join_with(bars, ""))
+		Draw.svg(width, height, "class=\"share-svg\"", Str.join_with(bars, ""))
 	}
 }
 

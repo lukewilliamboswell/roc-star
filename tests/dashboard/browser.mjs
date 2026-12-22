@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { findChrome, openPage, sleep } from "../../report/dev/chrome.mjs";
 import { audit_source, drawn_states_source } from "./audit.mjs";
 import { check_motion, check_overview_motion } from "./motion.mjs";
+import { reader } from "./reader.mjs";
 
 const [executable, recording, output, chrome] = process.argv.slice(2);
 if (!output) { console.error("usage: node tests/dashboard/browser.mjs EXECUTABLE RECORDING OUTPUT_DIR [CHROME]"); process.exit(2); }
@@ -143,7 +144,7 @@ async function check_rules() {
     "axis labels: chart \"repeated ticks\"", "broken word: td.broken", "chart text: chart \"small text\"", "console error",
     "contrast: chart \"dark bar\"", "contrast: p.faint", "control name: button.nameless", "exception",
     "focus: button.faint-ring", "focus: button.unmarked", "overflow: p.wide", "request",
-    "state names: chart \"same names\"", "state overlap: chart \"overlapping states\"", "target size: button.tiny",
+    "state names: chart \"same names\"", "state overlap: chart \"overlapping states\"", "target size: button.tiny", "text size: p.odd-size",
   ].sort();
   if (JSON.stringify(found) !== JSON.stringify(expected)) throw new Error(`the page checks do not find the known defects\nexpected ${JSON.stringify(expected, null, 1)}\nfound ${JSON.stringify(found, null, 1)}`);
   server.close();
@@ -473,6 +474,7 @@ async function check_measurements() {
     if (kind === "bench_workload" && target) {
       const repeated = await server.sql(`SELECT label FROM bench_cases WHERE target_id=${target.target_id} AND probe_seq=0`);
       if (repeated.length !== 2) fail(where, "measurement", `the original run now has ${repeated.length} cases, not 2`);
+      await read.check_fit(server, target);
     }
   }
   where = "suite after measuring again";
@@ -481,6 +483,8 @@ async function check_measurements() {
   await settle();
   await check_overview(server, " after measuring again");
 }
+
+const read = reader({ page, until, settle, fail, at: (name) => { where = name; }, route_of, look, wide: views[0] });
 
 let broken = null;
 try {
@@ -493,6 +497,9 @@ try {
   const { moves, preloaded } = await check_motion(tools);
   console.log(`Paged through every check: ${moves} moves, ${preloaded} without a request for the check.`);
   await check_overview_motion(tools);
+  await read.check_focus(server, targets);
+  console.log(`Read the charts of ${await read.check_chart_keys(server, targets)} kinds of check with the keyboard, and jumped to ${await read.check_line_jumps(server, targets)} source lines.`);
+  await read.check_stopped_run({ executable: resolve(executable), output: resolve(output), serve });
   await look(views[0]);
   if (process.env.ONLY === "motion") throw "stop";
   where = "suite";

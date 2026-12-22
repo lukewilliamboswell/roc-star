@@ -696,14 +696,14 @@ SolveView := [].{
 					""
 				}
 			}"
-			$rects = $rects.append("<g><title>${tip}</title><rect x=\"${x.to_str()}\" y=\"4\" width=\"12\" height=\"16\" rx=\"2\" fill=\"${fill}\"${stroke}/>${hatch}${msb_cap}<text x=\"${(x + 6).to_str()}\" y=\"16\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--ink)\">${text}</text></g>")
+			$rects = $rects.append("<g><title>${tip}</title><rect x=\"${x.to_str()}\" y=\"4\" width=\"12\" height=\"16\" rx=\"2\" fill=\"${fill}\"${stroke}/>${hatch}${msb_cap}<text x=\"${(x + 6).to_str()}\" y=\"16\" text-anchor=\"middle\" fill=\"var(--ink)\">${text}</text></g>")
 			$value = $value // 2
 			$other = $other // 2
 			$max = $max // 2
 			$i = $i + 1
 		}
-		tape_width = (width * 13 + total_groups * 5 + 2).to_str()
-		"<svg class=\"suite-tape\" width=\"${tape_width}\" height=\"24\" viewBox=\"0 0 ${tape_width} 24\" role=\"img\" aria-label=\"${width.to_str()}-bit value\">${Str.join_with($rects, "")}</svg>"
+		tape_width = width * 13 + total_groups * 5 + 2
+		Draw.svg(tape_width, 24, "class=\"suite-tape\" role=\"img\" aria-label=\"${width.to_str()}-bit value\"", Str.join_with($rects, ""))
 	}
 
 	tree : List(Decode.Row) -> Str
