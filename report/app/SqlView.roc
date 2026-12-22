@@ -8,22 +8,27 @@ import Route
 
 SqlView := [].{
 
-	## `query` is the draft and `execute` the statement that was run last, with
-	## its name. Both outlive the view, so that a look at another part of the
-	## report loses nothing. `replaced` is a draft that a saved query replaced.
+	## `query` is the text in the editor and `execute` the statement that was
+	## run last, with its name. Both outlive the view, so that a look at another
+	## part of the report loses nothing.
+	##
+	## `written` holds every text that the report put in the editor, exactly as
+	## it did. Any other text is the reader's, and goes into `drafts` when
+	## something replaces it. The newest is the first.
 	State : {
 		query : Str,
 		execute : Str,
 		label : Str,
 		serial : U64,
 		result : [Idle, Running, Failed(Str), Done(Decode.SqlResult(Decode.SqlCell))],
-		replaced : Str,
+		written : List(Str),
+		drafts : List(Str),
 		case : Str,
 		as_lists : Bool,
 	}
 
 	initial : SqlView.State
-	initial = { query: SqlView.overview, execute: "", label: "", serial: 0, result: Idle, replaced: "", case: "", as_lists: False }
+	initial = { query: SqlView.overview, execute: "", label: "", serial: 0, result: Idle, written: [SqlView.overview], drafts: [], case: "", as_lists: False }
 
 	Preset : { label : Str, sql : Str, note : Str }
 
@@ -90,42 +95,84 @@ SqlView := [].{
 	name_of : List(SqlView.Preset), Str -> Str
 	name_of = |saved, sql| saved.find_first(|p| p.sql == sql).map_ok(|p| p.label) ?? "custom query"
 
-	## Put a saved query in the editor. Text that the reader wrote is kept.
-	load : SqlView.State, List(SqlView.Preset), SqlView.Preset -> SqlView.State
-	load = |s, saved, preset| {
-		own = !s.query.trim().is_empty() and s.query != preset.sql and !saved.any(|p| p.sql == s.query) and !SqlView.is_runs(s.query)
+	## Whether the reader wrote the text in the editor.
+	is_own : SqlView.State -> Bool
+	is_own = |s| !s.query.trim().is_empty() and !s.written.contains(s.query)
+
+	## Put `text` in the editor, and keep the reader's own text that was there.
+	put : SqlView.State, Str -> SqlView.State
+	put = |s, text| {
+		others = s.drafts.drop_if(|draft| draft == text or draft == s.query)
 		{
 			..s,
-			query: preset.sql,
-			replaced: if own {
-				s.query
+			query: text,
+			drafts: if SqlView.is_own(s) and s.query != text {
+				others.prepend(s.query)
 			} else {
-				s.replaced
+				others
 			},
 		}
 	}
 
-	is_runs : Str -> Bool
-	is_runs = |sql| match sql.split_first("WHERE case_id = ") {
-		Ok({ after, .. }) => sql == SqlView.runs_of(after.split_first("\n").map_ok(|p| p.before) ?? "").sql
-		Err(_) => False
+	## Put a query of the report in the editor.
+	load : SqlView.State, SqlView.Preset -> SqlView.State
+	load = |s, preset| {
+		kept = SqlView.put(s, preset.sql)
+		if s.written.contains(preset.sql) {
+			kept
+		} else {
+			{ ..kept, written: kept.written.append(preset.sql) }
+		}
 	}
 
+	## Put the newest draft back. The reader's own text in the editor waits
+	## last, so that doing this again leads through all of them.
 	restore : SqlView.State -> SqlView.State
-	restore = |s| { ..s, query: s.replaced, replaced: "" }
+	restore = |s| match s.drafts {
+		[draft, .. as others] => {
+			..s,
+			query: draft,
+			drafts: if SqlView.is_own(s) {
+				others.append(s.query)
+			} else {
+				others
+			},
+		}
+		[] => s
+	}
 
-	## A saved query never costs a draft, and putting the draft back runs nothing.
+	## The statement that the result on screen belongs to.
+	revert : SqlView.State -> SqlView.State
+	revert = |s| SqlView.put(s, s.execute)
+
+	## Nothing that puts a text in the editor costs a draft or runs a query.
 	expect {
 		saved = SqlView.presets([])
-		first = saved.first() ?? SqlView.runs_of("1")
-		other = saved.get(1) ?? first
-		draft = { ..SqlView.initial, query: "SELECT 42 AS unsaved_draft" }
-		after = SqlView.load(SqlView.run(SqlView.load(draft, saved, other), other.label), saved, first)
-		after.query == first.sql and after.replaced == draft.query and after.execute == other.sql
-			and SqlView.restore(after).query == draft.query
-			and SqlView.restore(after).serial == after.serial
-			and SqlView.load({ ..SqlView.initial, query: other.sql }, saved, first).replaced.is_empty()
-			and SqlView.load({ ..SqlView.initial, query: SqlView.runs_of("6").sql }, saved, first).replaced.is_empty()
+		(first, other) = match saved {
+			[a, b, ..] => (a, b)
+			_ => (SqlView.runs_of("1"), SqlView.runs_of("2"))
+		}
+		typed = |s, query| { ..s, query }
+		one = typed(load(typed(SqlView.initial, "SELECT 1"), other), "SELECT 2")
+		back = restore(one)
+		# A third draft, while two wait.
+		three = load(typed(load(one, first), "SELECT 3"), other)
+		turns = [restore(three), restore(restore(three)), restore(restore(restore(three)))].map(|s| s.query)
+		(back.query, back.drafts) == ("SELECT 1", ["SELECT 2"])
+			and (restore(back).query, restore(back).drafts) == ("SELECT 2", ["SELECT 1"])
+			and restore(back).serial == one.serial
+			and turns == ["SELECT 3", "SELECT 2", "SELECT 1"]
+			and SqlView.revert(typed(SqlView.run(typed(SqlView.initial, "SELECT 1"), ""), "SELECT 2")).drafts == ["SELECT 2"]
+			and load(load(SqlView.initial, other), first).drafts.is_empty()
+	}
+
+	## The report's text for a case is not a draft, and the same text with an
+	## edit in any line is.
+	expect {
+		runs = SqlView.runs_of("14")
+		after = |query| SqlView.load({ ..SqlView.load(SqlView.initial, runs), query }, SqlView.runs_of("6")).drafts
+		edited = runs.sql.replace_each("= 14", "= 14 AND ns > 5000")
+		after(runs.sql).is_empty() and after(edited) == [edited] and after("${runs.sql}\nLIMIT 5").len() == 1
 	}
 
 	cell : (Decode.SqlCell, Str) -> ReportTable.Cell
@@ -255,7 +302,7 @@ SqlView := [].{
 										),
 										Engine.attr_s("title", preset.map(|p| p.sql)),
 									],
-									panel.lift_row().update_by(preset.map2(saved.lift_row(), |p, all| (p, all)), |s, (p, all)| SqlView.run(SqlView.load(s, all, p), p.label)),
+									panel.lift_row().update_by(preset, |s, p| SqlView.run(SqlView.load(s, p), p.label)),
 								)
 							},
 						),
@@ -283,7 +330,7 @@ SqlView := [].{
 								saved,
 								|s, all, event| match event {
 									Chose(name) => match all.find_first(|p| p.label == name) {
-										Ok(p) => SqlView.load(s, all, p)
+										Ok(p) => SqlView.load(s, p)
 										Err(_) => s
 									}
 									NotOffered => s
@@ -322,8 +369,8 @@ SqlView := [].{
 							Err(_) => Engine.element("kbd", [Engine.class("suite-sql-keys")], [Engine.text(shortcut)])
 						},
 						Engine.when(
-							state.map(|s| !s.replaced.is_empty()),
-							|| Html.button("Restore draft", [Engine.test_id("suite-sql-restore"), Engine.attr_s("title", state.map(|s| s.replaced))], panel.update(SqlView.restore)),
+							state.map(|s| !s.drafts.is_empty()),
+							|| Html.button("Restore saved draft", [Engine.test_id("suite-sql-restore"), Engine.attr_s("title", state.map(|s| s.drafts.first() ?? ""))], panel.update(SqlView.restore)),
 							|| Engine.text(""),
 						),
 						Engine.when(
@@ -332,7 +379,7 @@ SqlView := [].{
 								[Engine.class("banner warn"), Engine.attr("id", "suite-sql-stale")],
 								[
 									Engine.text("Edits haven’t run yet. The output below belongs to the last query."),
-									Html.button("Restore last query", [], panel.update_by(saved, |s, all| SqlView.load(s, all, { label: "", sql: s.execute, note: "" }))),
+									Html.button("Revert to displayed query", [Engine.test_id("suite-sql-revert")], panel.update(SqlView.revert)),
 								],
 							),
 							|| Engine.text(""),
@@ -407,10 +454,10 @@ SqlView := [].{
 											"View runs for this case",
 											[Engine.test_id("suite-sql-runs")],
 											panel.update_by(
-												chosen.map2(saved, |id, all| (id, all)),
-												|s, (id, all)| {
+												chosen,
+												|s, id| {
 													preset = SqlView.runs_of(id)
-													SqlView.run(SqlView.load(s, all, preset), preset.label)
+													SqlView.run(SqlView.load(s, preset), preset.label)
 												},
 											),
 										),
