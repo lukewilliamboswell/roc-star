@@ -12,10 +12,13 @@
 //!
 //! This file keeps the upstream C wrapper logic (adapted from zig's
 //! lib/c/malloc.zig, MIT licensed) but backs it with a single-arena variant of
-//! SmpAllocator: one set of size-class freelists behind a blocking mutex, so
+//! SmpAllocator: one set of size-class freelists behind a blocking lock, so
 //! freed slots are always found again regardless of scheduling. Fuzz targets
 //! are single-threaded apart from libFuzzer's once-a-second RSS watchdog, so
-//! the shared mutex is uncontended in practice.
+//! the shared lock is uncontended in practice.
+//!
+//! libFuzzer's timeout, interrupt and crash handlers allocate, and their signal
+//! can arrive while the thread they run on holds that lock. See `lock`.
 const builtin = @import("builtin");
 
 const std = @import("std");
@@ -40,9 +43,11 @@ comptime {
 
 /// Single-arena size-class allocator. Slot layout, size classes, and the
 /// large-allocation path match std.heap.SmpAllocator; the per-CPU slot
-/// rotation is replaced by one mutex-protected arena.
+/// rotation is replaced by one arena behind a lock.
 const StableAllocator = struct {
-    mutex: std.atomic.Mutex = .unlocked,
+    /// The thread that holds the arena, or 0. Taking the lock and saying who
+    /// has it is one step, so a signal handler never sees one without the other.
+    owner: std.atomic.Value(usize) = .init(0),
     /// For each size class, the next address to be returned when the
     /// freelist is empty.
     next_addrs: [size_class_count]usize = @splat(0),
@@ -66,8 +71,26 @@ const StableAllocator = struct {
     /// The fuzzing thread is the only frequent allocator; libFuzzer's RSS
     /// watchdog thread allocates at most a handful of times, so spinning on
     /// contention is cheaper than a full futex-based mutex.
-    fn lockGlobal() void {
-        while (!global.mutex.tryLock()) std.atomic.spinLoopHint();
+    ///
+    /// False when this thread holds the lock already: the caller is a signal
+    /// handler that interrupted `alloc` or `allocatorFree`. It must leave the
+    /// half-changed arena alone, and waiting would never end.
+    fn lock() bool {
+        const me = currentThread();
+        while (global.owner.cmpxchgWeak(0, me, .acquire, .monotonic)) |holder| {
+            if (holder == me) return false;
+            std.atomic.spinLoopHint();
+        }
+        return true;
+    }
+
+    fn unlock() void {
+        global.owner.store(0, .release);
+    }
+
+    fn currentThread() usize {
+        const self = std.c.pthread_self();
+        return if (@typeInfo(@TypeOf(self)) == .pointer) @intFromPtr(self) else @intCast(self);
     }
 
     fn alloc(context: *anyopaque, len: usize, a: Alignment, ra: usize) ?[*]u8 {
@@ -82,8 +105,9 @@ const StableAllocator = struct {
         const slot_size = slotSize(class);
         assert(slab_len % slot_size == 0);
 
-        lockGlobal();
-        defer global.mutex.unlock();
+        // Pages of its own: a later free adds them to the freelist as a slot.
+        if (!lock()) return PageAllocator.map(slot_size, .fromByteUnits(slot_size));
+        defer unlock();
 
         const top_free_ptr = global.frees[class];
         if (top_free_ptr != 0) {
@@ -141,8 +165,9 @@ const StableAllocator = struct {
 
         const node: *usize = @ptrCast(@alignCast(memory.ptr));
 
-        lockGlobal();
-        defer global.mutex.unlock();
+        // Lost, once, in a process whose handler is about to end it.
+        if (!lock()) return;
+        defer unlock();
 
         node.* = global.frees[class];
         global.frees[class] = @intFromPtr(node);
@@ -315,4 +340,64 @@ fn nomem() ?[*]align(alignment_bytes) u8 {
     @branchHint(.cold);
     std.c._errno().* = @backingInt(std.c.E.NOMEM);
     return null;
+}
+
+test "a signal handler allocates while its own thread holds the arena" {
+    // A regression waits for itself forever; end the test instead.
+    const deadline = struct {
+        extern "c" fn alarm(c_uint) c_uint;
+    };
+    _ = deadline.alarm(20);
+    defer _ = deadline.alarm(0);
+
+    const before = malloc(40) orelse return error.OutOfMemory;
+    const class = StableAllocator.sizeClassIndex(40 + alignment_bytes, alignment);
+    try std.testing.expect(StableAllocator.lock());
+    const next = StableAllocator.global.next_addrs[class];
+    const top = StableAllocator.global.frees[class];
+
+    // What a handler does: allocate, grow in place and by moving, free.
+    var small = malloc(40) orelse return error.OutOfMemory;
+    @memset(small[0..40], 0xa5);
+    small = realloc(small, 41) orelse return error.OutOfMemory;
+    small = realloc(small, 5000) orelse return error.OutOfMemory;
+    try std.testing.expectEqualSlices(u8, &@as([40]u8, @splat(0xa5)), small[0..40]);
+    const large = malloc(1 << 20) orelse return error.OutOfMemory;
+    @memset(large[0 .. 1 << 20], 1);
+    free(large);
+    free(before);
+
+    // The arena is as the interrupted call left it, and still held.
+    try std.testing.expectEqual(next, StableAllocator.global.next_addrs[class]);
+    try std.testing.expectEqual(top, StableAllocator.global.frees[class]);
+    try std.testing.expect(!StableAllocator.lock());
+    StableAllocator.unlock();
+
+    // A block that the handler mapped is an ordinary slot from here on.
+    free(small);
+    const again = malloc(5000) orelse return error.OutOfMemory;
+    try std.testing.expectEqual(small, again);
+    free(again);
+}
+
+test "another thread waits for the arena instead of going around it" {
+    const Other = struct {
+        var done: std.atomic.Value(bool) = .init(false);
+        fn run() void {
+            free(malloc(40));
+            done.store(true, .release);
+        }
+    };
+    const pause: std.c.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+    try std.testing.expect(StableAllocator.lock());
+    const thread = std.Thread.spawn(.{ .allocator = std.heap.page_allocator }, Other.run, .{}) catch |err| {
+        StableAllocator.unlock();
+        return err;
+    };
+    _ = std.c.nanosleep(&pause, null);
+    const went_around = Other.done.load(.acquire);
+    StableAllocator.unlock();
+    thread.join();
+    try std.testing.expect(!went_around);
+    try std.testing.expect(Other.done.load(.acquire));
 }
