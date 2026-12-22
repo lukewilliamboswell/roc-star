@@ -186,7 +186,7 @@ BenchSuiteView := [].{
 		} else {
 			own = Decode.rows(data, "metrics").keep_if(|r| Decode.text(r, "case_id") == Decode.text(case_, "case_id"))
 			at = match BenchSuiteView.median_of(own, metric) {
-				Ok(n) => " At ${BenchPlots.case_label(case_)} it is ${BenchSuiteView.format_measure(Ok(n), metric)}."
+				Ok(n) => " ${BenchSuiteView.format_measure(Ok(n), metric)} at ${BenchPlots.case_label(case_)}."
 				Err(_) => ""
 			}
 			is_mem = metric.ends_with("bytes") or metric == "allocs"
@@ -196,7 +196,7 @@ BenchSuiteView := [].{
 			}
 			{
 				tone: if over(worst) and trusted { "banner bad" } else { "banner warn" },
-				text: "${friendly(metric)} grows as ${Decode.text(worst, "class")}${limit}.${at}",
+				text: "${friendly(metric)}: ${Decode.text(worst, "class")} growth${limit}.${at}",
 				metric,
 				lens: if is_mem { "Memory" } else { "Scaling" },
 				action: if is_mem { "Open Memory" } else { "Plot ${friendly(metric)}" },
@@ -846,9 +846,8 @@ BenchSuiteView := [].{
 			get = |key| BenchSuiteView.median_of(rows, key) ?? 0
 			requested = get("requested_bytes").max(get("alloc_bytes"))
 			peak = get("peak_live_bytes")
-			req_color = if peak > 0 and requested >= peak * 4 { "requested-high" } else { "requested" }
 			values = [
-				{ title: "Total bytes requested", key: "requested", color: req_color, value: requested },
+				{ title: "Total bytes requested", key: "requested", color: "requested", value: requested },
 				{ title: "Bytes copied while growing buffers", key: "copied", color: "copied", value: get("realloc_moved_bytes") },
 				{ title: "Peak live memory", key: "live", color: "live", value: peak },
 			]
@@ -1090,7 +1089,7 @@ expect {
 	case_ = [("case_id", "1"), ("label", "size 64")]
 	found = BenchSuiteView.finding(growth_page("full", limit), case_)
 	limited = BenchSuiteView.finding(growth_page("caveat", limit), case_)
-	found.tone == "banner bad" and found.text == "Wall time grows as n^1.91 (quadratic), above the declared limit of Linear. At size 64 it is ${Fmt.unit(2000, "ns")}." and limited.tone == "banner warn"
+	found.tone == "banner bad" and found.text == "Wall time: n^1.91 (quadratic) growth, above the declared limit of Linear. ${Fmt.unit(2000, "ns")} at size 64." and limited.tone == "banner warn"
 }
 
 ## Without a limit steep growth is a caution, not a failure.

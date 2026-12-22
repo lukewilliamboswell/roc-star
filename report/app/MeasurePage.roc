@@ -36,7 +36,16 @@ MeasurePage := [].{
 					[
 						Engine.when(
 							gaps.map(|xs| xs.is_empty()),
-							|| Html.p("The recording lists nothing that was left out.", ""),
+							|| Html.p_s(
+								props.row.map(
+									|r| if Decode.text(r, "trust_level") == "full" {
+										"The recording lists nothing that was left out."
+									} else {
+										"This result has limits, but the recording does not say which. The notes below may."
+									},
+								),
+								[],
+							),
 							|| Engine.element("ul", [Engine.class("check-list")], [Engine.each(gaps.map(|xs| Engine.Rows.by_position(xs)), |gap| Engine.element("li", [], [Engine.text_s(gap.item().map(|t| t.replace_each("`", "")))]))]),
 						),
 					],
@@ -119,6 +128,7 @@ MeasurePage := [].{
 						],
 					),
 				),
+				Engine.when(rows.lift().map(|rs| rs.is_empty()), || Html.p("This recording has no command for this check.", "muted"), || Engine.text("")),
 				Html.p_s(state.signal().map(|s| s.said), [Engine.class("muted"), Engine.attr("role", "status")]),
 			],
 		),

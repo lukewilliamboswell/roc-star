@@ -9,13 +9,24 @@ import Fmt
 ## they are reached, joined by the events that lead between them.
 DrawStateGraph := [].{
 
-	## Most states and transitions drawn. Above either, the layout takes long
-	## enough to notice and the picture is too large to follow.
+	## Most states and transitions drawn. A graph of this size takes about
+	## 0.8 seconds to lay out in the browser, during which the page does not
+	## respond. The time grows with the number of transitions: 100 states with
+	## 293 took 1.3 seconds and 250 states with 743 took 4.
 	max_states = 60.U64
-	max_edges = 150.U64
+	max_edges = 180.U64
 
 	Kind : [Start, AtRest, Stranded, Other]
-	State : { id : Str, title : Str, kind : DrawStateGraph.Kind }
+	State : { id : Str, title : Str, depth : U64, kind : DrawStateGraph.Kind }
+
+	## Whether an edge goes back towards the start states. The layout is given
+	## such an edge turned around, so the states stay in the order the search
+	## reached them, and its route is turned back when it is drawn.
+	returns : List(DrawStateGraph.State), U64, U64 -> Bool
+	returns = |nodes, from, to| {
+		depth = |i| nodes.get(i).map_ok(|n| n.depth) ?? 0
+		depth(to) < depth(from) or (depth(to) == depth(from) and to < from)
+	}
 
 	state : Decode.Row, Str -> DrawStateGraph.State
 	state = |edge, side| {
@@ -24,6 +35,7 @@ DrawStateGraph := [].{
 		{
 			id: Decode.text(edge, "${side}_state_id"),
 			title: Decode.text(edge, "${side}_label"),
+			depth: Decode.uint(edge, "${side}_depth"),
 			kind: if here("is_stranded_scc") {
 				Stranded
 			} else if here("is_at_rest") {
@@ -181,7 +193,13 @@ DrawStateGraph := [].{
 			..Layered.default_input,
 			graph: {
 				nodes: named.lines.map(ChartFrame.tag_size),
-				edges: edges.map(|e| { from: at(e, "from_state_id"), to: at(e, "to_state_id") }),
+				edges: edges.map(
+					|e| if DrawStateGraph.returns(nodes, at(e, "from_state_id"), at(e, "to_state_id")) {
+						{ from: at(e, "to_state_id"), to: at(e, "from_state_id") }
+					} else {
+						{ from: at(e, "from_state_id"), to: at(e, "to_state_id") }
+					},
+				),
 			},
 			edge_labels: edges.map_with_index(|e, i| { edge: i, width: label_box(e).width, height: label_box(e).height, placement: Center }),
 		}
@@ -207,6 +225,8 @@ DrawStateGraph := [].{
 				}
 			},
 		)
+		index = Dict.from_list(nodes.map_with_index(|n, i| (n.id, i)))
+		at = |e, key| index.get(Decode.text(e, key)) ?? 0
 		joins = edges.map_with_index(
 			|e, i| {
 				event = Decode.text(e, "event_name")
@@ -217,10 +237,15 @@ DrawStateGraph := [].{
 					"var(--muted)"
 				}
 				anchor = result.label_anchors.get(i) ?? { x: 0, y: 0 }
+				route = result.layout.routes.get(i).map_ok(DrawStateGraph.points) ?? []
 				(half, y) = (ChartFrame.text_px(event) / 2 + 5, 0 - anchor.y)
 				{
 					way: Way({
-						points: result.layout.routes.get(i).map_ok(DrawStateGraph.points) ?? [],
+						points: if DrawStateGraph.returns(nodes, at(e, "from_state_id"), at(e, "to_state_id")) {
+							route.fold([], |out, point| [point].concat(out))
+						} else {
+							route
+						},
 						color,
 						width: if failing {
 							2.4
@@ -295,6 +320,23 @@ ways_of = |frame| frame.marks.fold(
 expect {
 	frame = DrawStateGraph.graph([row("0", "Go", "1"), row("1", "Back", "0")])
 	boxes_of(frame) == ["S0", "S1"] and ways_of(frame).len() == 2 and ways_of(frame).all(|w| w.len() >= 2)
+}
+
+## The start state is in the top row, and the arrow of an edge that returns
+## to it ends there. Left to itself, the layout put another state on top.
+expect {
+	frame = DrawStateGraph.graph([row("0", "Arrive", "1"), row("1", "Arrive", "2"), row("1", "Enter", "3"), row("2", "Enter", "4"), row("3", "Arrive", "4"), row("3", "Leave", "0"), row("4", "Arrive", "5"), row("4", "Leave", "1"), row("5", "Leave", "2")])
+	heights = frame.marks.fold(
+		[],
+		|out, m| match m {
+			Tag(_, y, _) => out.append(y)
+			_ => out
+		},
+	)
+	start = heights.first() ?? 0
+	back = ways_of(frame).get(5) ?? []
+	(first, last) = (back.first() ?? (0, 0), back.last() ?? (0, 0))
+	heights.len() == 6 and heights.drop_first(1).all(|y| y < start) and first.1 < last.1
 }
 
 ## A self-loop has length: it leaves its box and returns.

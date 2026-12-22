@@ -815,7 +815,8 @@ ChartFrame := [].{
 	Position : { x : U64, y : U64 }
 
 	## `cursor` is the point being read: under the pointer, or reached by key.
-	Held : { width : U64, cursor : [Resting, Reading(U64)], drag : [Still, From(ChartFrame.Position, ChartFrame.Position)] }
+	## `steps` counts the moves made with keys.
+	Held : { width : U64, steps : U64, cursor : [Resting, Reading(U64)], drag : [Still, From(ChartFrame.Position, ChartFrame.Position)] }
 
 	## The context of a chart's own handlers: the caller's, then the held
 	## width and cursor, then the drawn picture.
@@ -876,8 +877,8 @@ ChartFrame := [].{
 		match move {
 			Err(_) => held
 			Ok(m) => match held.cursor {
-				Reading(i) => { ..held, cursor: Reading(ChartFrame.advance(d.spots, i, m)) }
-				Resting => { ..held, cursor: Reading(ChartFrame.start_at(d, selected)) }
+				Reading(i) => { ..held, steps: held.steps + 1, cursor: Reading(ChartFrame.advance(d.spots, i, m)) }
+				Resting => { ..held, steps: held.steps + 1, cursor: Reading(ChartFrame.start_at(d, selected)) }
 			}
 		}
 	}
@@ -1062,7 +1063,7 @@ ChartFrame := [].{
 	mount : Str, Str, Signal(ctx, ChartFrame.Frame), (Signal(ChartFrame.Inner(ctx), ChartFrame.Drawn), Engine.State(ChartFrame.Inner(ctx), ChartFrame.Held), Signal(ChartFrame.Inner(ctx), Str) -> List(Engine.Attr(ChartFrame.Inner(ctx)))) -> Elem(ctx)
 	mount = |uid, title, frame, handlers| {
 		start : ChartFrame.Held
-		start = { width: 640, cursor: Resting, drag: Still }
+		start = { width: 640, steps: 0, cursor: Resting, drag: Still }
 		Engine.state(
 			start,
 			|state| {
@@ -1105,6 +1106,9 @@ ChartFrame := [].{
 									),
 									[Engine.class("visually-hidden")],
 								),
+								# A chart can be larger than its frame, so a point reached
+								# with the keys is scrolled to.
+								Engine.watch_changes(held.signal().map(|h| h.steps), |_| [Engine.command(Engine.scroll_into_view("${uid}-pin", { block: Nearest }))], Engine.ignore({})),
 								Html.div_attrs(
 									[
 										Engine.class_s(
@@ -1165,7 +1169,7 @@ ChartFrame := [].{
 											].concat(handlers(drawn, held, selected)),
 											[
 												Html.unsafe_html("div", [], drawn.map(|d| d.svg)),
-												Html.div_attrs([Engine.class("chart-pin"), Engine.attr("aria-hidden", "true"), Engine.attr_s("style", drawn.map2(held.signal(), |d, h| ChartFrame.pin_style(d, h.cursor)))], []),
+												Html.div_attrs([Engine.class("chart-pin"), Engine.ref("${uid}-pin"), Engine.attr("aria-hidden", "true"), Engine.attr_s("style", drawn.map2(held.signal(), |d, h| ChartFrame.pin_style(d, h.cursor)))], []),
 												Html.div_attrs([Engine.class("chart-region"), Engine.attr("aria-hidden", "true"), Engine.attr_s("style", held.signal().map(ChartFrame.drag_style))], []),
 											],
 										),
