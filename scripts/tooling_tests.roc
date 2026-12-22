@@ -11,6 +11,7 @@ app [main!] {
 
 import cli.Stdout
 import src/ApiCoverage
+import src/Promises
 import src/ReleaseExamples
 import src/LinkInputs
 import src/Archive

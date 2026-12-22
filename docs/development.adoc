@@ -100,13 +100,13 @@ without the files beside it, so the fetched `zig` cannot find its standard
 library: `zig version` and `zig fmt` work, and compiling fails with `unable to
 find zig installation directory`. On Windows today:
 
-* `check-supply-chain`, `compiler-contracts`, `check-glue`, `docs`,
-  `check-docs` and `site` work, and so does `blueprint shell`.
+* `check-promises`, `check-supply-chain`, `compiler-contracts`, `check-glue`,
+  `docs`, `check-docs` and `site` work, and so does `blueprint shell`.
 * `check-report` works.
 * `test-targets` runs once `scripts\build_windows.ps1` has built the host
   with the Zig on `PATH`; see
   xref:development.adoc#generate-platform-inputs[Generate platform inputs].
-* `check` passes its script, pin and policy checks and stops at
+* `check` passes its promise, script, pin and policy checks and stops at
   `test-quality`, which compiles with Zig. Run the Roc tests that follow it
   from `blueprint shell`, as the Windows job in `ci.yml` lists them.
 * `build-platform` and `run-target`, which build the host, `bundle` and the
@@ -648,9 +648,10 @@ a fault of the system shows it. Then add the promise to `without_row` with its
 `names` and `tests`. Each test is a `file` and the `name` of its `test` or Roc
 definition, or the `row` that covers it; the name must exist. A promise that
 nothing tests has `untested` with the reason instead, and every run prints how
-many there are.
+many there are. A string that reads like an option and that no user gives, such
+as one for a worker, goes into `not_offered` in `scripts/src/Promises.roc`.
 
-`blueprint run check-promises` makes only this comparison. It reads the option
+`blueprint run check-promises` makes only this comparison, without compiling the host. It reads the option
 strings, enumerations and type annotations in the source, so renaming or
 moving code needs no change to the table. It cannot see the wording of a
 message, the fields of a report, the verdict words of `Model` and `Solve`,

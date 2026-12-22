@@ -10,8 +10,8 @@ import src/Script
 import src/Files
 
 main! = |_args| {
-	check_promises!()?
 	stable = Script.roc_stable!()?
+	check_promises!(stable)?
 	roc = Script.roc!()?
 	check_tooling!(stable)?
 	(Script.roc_stable!()?).run!(["scripts/test_quality.roc"])?
@@ -21,11 +21,11 @@ main! = |_args| {
 	Script.pass!("Repository checks completed successfully.")
 }
 
-## This is first, and needs no linker input: it takes seconds, and no other
+## This is first, and compiles nothing: it takes seconds, and no other
 ## failure can hide it.
-check_promises! = || {
+check_promises! = |stable| {
 	Script.info!("CHECK", "Looking for what users rely on and no behaviour test names")?
-	Script.command("zig").run!(["run", "src/promises.zig", "-lc"])
+	stable.run!(["scripts/check_promises.roc"])
 }
 
 check_tooling! = |stable| {
