@@ -14,6 +14,7 @@ import src/ApiCoverage
 import src/ReleaseExamples
 import src/LinkInputs
 import src/Archive
+import src/Behaviours
 import src/DashboardOffers
 import src/ExampleDocs
 import src/Glue
