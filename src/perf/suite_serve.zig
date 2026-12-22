@@ -564,7 +564,7 @@ const State = struct {
 
     fn probeError(arena: std.mem.Allocator, err: anyerror) serve.Response {
         return switch (err) {
-            error.ArchiveOnly => serve.errorJson(arena, 409, "Open the report with TARGET suite --serve to run new measurements."),
+            error.ArchiveOnly => serve.errorJson(arena, 409, "Run the suite with --serve to take new measurements."),
             error.Busy => serve.errorJson(arena, 409, "Wait for the current suite or probe to finish."),
             error.BadProbe, error.BadId => serve.errorJson(arena, 400, "Supply a target ID and valid probe inputs."),
             error.NotFound => serve.errorJson(arena, 404, "No matching target, witness or probe."),

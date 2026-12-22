@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const commands = @import("commands.zig");
 const db = @import("report_db.zig");
+const environment = @import("suite_environment.zig");
+const quality = @import("quality_runner.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Action = enum { replay, minimize, retain, rerun, show };
@@ -140,16 +142,9 @@ fn addRow(arena: Allocator, target: Target, row: Row, arguments: []const []const
     }
 }
 
-/// Whether the minimizer can keep a failure of this kind: it runs the input
-/// in one process and keeps what ends that process.
-pub fn canMinimize(kind: []const u8) bool {
-    for ([_][]const u8{ "roc_crash", "assertion", "performance_budget", "leak", "trace_violation", "invalid_observation", "native_crash" }) |known| if (std.mem.eql(u8, kind, known)) return true;
-    return false;
-}
-
 fn findingRows(arena: Allocator, database: db.Database, target_id: i64, target: Target, out: *std.ArrayList(Row)) !void {
     const query = try database.prepare(
-        \\SELECT finding_id,coalesce(minimized_witness_id,f.witness_id),finding_kind,byte_len,substr(sha256,1,12)
+        \\SELECT finding_id,coalesce(minimized_witness_id,f.witness_id),finding_kind,byte_len,substr(sha256,1,12),message
         \\FROM fuzz_findings f JOIN witnesses w ON w.witness_id=coalesce(f.minimized_witness_id,f.witness_id)
         \\WHERE target_id=?1 AND input_captured<>0 ORDER BY finding_id
     );
@@ -157,9 +152,10 @@ fn findingRows(arena: Allocator, database: db.Database, target_id: i64, target: 
     try query.bindInt(1, target_id);
     while (try query.step() == .row) {
         const input: Input = .{ .kind = .finding, .id = query.column(0).integer, .witness = query.column(1).integer, .digest = try arena.dupe(u8, query.column(4).text) };
-        try input.add(arena, target, .replay, "Replay this failure", out);
+        const alone = beyondReplay(query.column(2).text, query.column(5).text) == null;
+        if (alone) try input.add(arena, target, .replay, "Replay this failure", out);
         try input.add(arena, target, .show, "Show the failing input", out);
-        if (!target.recorded_runs and query.column(3).integer > 0 and canMinimize(query.column(2).text)) {
+        if (alone and !target.recorded_runs and query.column(3).integer > 0 and quality.canMinimize(query.column(2).text)) {
             try input.add(arena, target, .minimize, "Find a smaller failing input", out);
         }
         try input.add(arena, target, .retain, "Keep this input as an example", out);
@@ -201,6 +197,244 @@ pub fn rerunArguments(arena: Allocator, database: db.Database, target_id: i64, n
     try arguments.appendSlice(arena, &.{ "suite", commands.targetOption(arena, name), try std.fmt.allocPrint(arena, "--only={s}", .{filter}) });
     if (try hasColumn(database, "solve_claims", "certify_requested") and try exists(database, "SELECT 1 FROM solve_claims WHERE target_id=?1 AND certify_requested<>0", target_id)) try arguments.append(arena, "--certify");
     return arguments.items;
+}
+
+/// Why `resolve` failed, as a sentence for the person who ran the command.
+pub var problem: []const u8 = "";
+
+fn refuse(arena: Allocator, comptime format: []const u8, arguments: anytype) error{Refused} {
+    problem = std.fmt.allocPrint(arena, format, arguments) catch "out of memory";
+    return error.Refused;
+}
+
+/// A command on a recorded input, turned into the same command on a file.
+pub const Resolved = struct {
+    /// The arguments to run instead, after the program.
+    arguments: []const []const u8,
+    /// `replay` of a finding: the input as it was found, when `arguments`
+    /// name the smaller one made from it.
+    original: ?[]const u8 = null,
+    /// Null when the command is about a witness and not a failure.
+    finding: ?Finding = null,
+    /// The lowering policy recorded, or null when the recording is too old.
+    policy: ?[]const u8 = null,
+    /// Null when the recording does not say which program made it.
+    same_program: ?bool = null,
+};
+
+pub const Finding = struct {
+    id: i64,
+    /// Why one replayed input cannot show this failure, or null when it can.
+    beyond_replay: ?[]const u8,
+};
+
+/// Why replaying one input cannot decide a failure of this kind.
+pub fn beyondReplay(kind: []const u8, message: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, kind, "oom")) return "a replay has no memory limit, so it cannot show that an out-of-memory failure is fixed";
+    if (std.mem.eql(u8, kind, "performance_budget") and std.mem.indexOf(u8, message, "growth of ") != null) return "a growth limit is broken by many inputs together, so one input cannot show that it is fixed";
+    return null;
+}
+
+const input_folder = ".roc-star/inputs";
+
+/// Read `COMMAND DATABASE --finding=N` or `--witness=N --target=NAME` out of
+/// `arguments` (after the program), save the input to a file, and give the
+/// arguments that run the command on that file. Null when the command does not
+/// name a recording. On `error.Refused`, `problem` says why.
+pub fn resolve(arena: Allocator, io: std.Io, arguments: []const []const u8, program: []const u8) !?Resolved {
+    var command: ?[]const u8 = null;
+    var path: ?[]const u8 = null;
+    var finding_text: ?[]const u8 = null;
+    var witness_text: ?[]const u8 = null;
+    var target_name: ?[]const u8 = null;
+    var positional: usize = 0;
+    var rest: std.ArrayList([]const u8) = .empty;
+    var at: usize = 0;
+    while (at < arguments.len) : (at += 1) {
+        const arg = arguments[at];
+        if (after(arg, "--finding=")) |value| {
+            if (finding_text != null) return refuse(arena, "give one --finding=N", .{});
+            finding_text = value;
+        } else if (after(arg, "--witness=")) |value| {
+            if (witness_text != null) return refuse(arena, "give one --witness=N", .{});
+            witness_text = value;
+        } else if (after(arg, "--target=")) |value| {
+            target_name = value;
+        } else if (std.mem.eql(u8, arg, "--target") and at + 1 < arguments.len) {
+            at += 1;
+            target_name = arguments[at];
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            try rest.append(arena, arg);
+        } else if (command == null) {
+            command = arg;
+        } else if (path == null) {
+            path = arg;
+        } else {
+            positional += 1;
+            try rest.append(arena, arg);
+        }
+    }
+    const action = std.meta.stringToEnum(Action, command orelse return null) orelse return null;
+    if (action == .rerun) return null;
+    const selected = finding_text != null or witness_text != null;
+    const from = path orelse return if (selected) refuse(arena, "name the recording: {s} RESULTS.sqlite --finding=N", .{@tagName(action)}) else null;
+    if (!isSqlite(arena, io, from)) {
+        if (!selected) return null;
+        return refuse(arena, "{s} is not a recording made by the suite command", .{from});
+    }
+    const from_z = try arena.dupeSentinel(u8, from, 0);
+    const database = db.Database.openReadOnly(from_z) catch return if (selected) refuse(arena, "cannot open the recording {s}", .{from}) else null;
+    defer database.close();
+    if (!(hasColumn(database, "fuzz_findings", "finding_id") catch false)) return if (selected) refuse(arena, "{s} is not a recording made by the suite command", .{from}) else null;
+    if (!selected) return refuse(arena, "{s} is a suite recording: say which input with --finding=N{s}", .{ from, try findingList(arena, database) });
+    if (finding_text != null and witness_text != null) return refuse(arena, "give --finding=N or --witness=N, not both", .{});
+
+    var result: Resolved = .{ .arguments = &.{} };
+    var witness: i64 = undefined;
+    var original: ?i64 = null;
+    var recorded_target: ?[]const u8 = null;
+    if (finding_text) |text| {
+        const id = std.fmt.parseInt(i64, text, 10) catch return refuse(arena, "--finding={s} is not a number", .{text});
+        const query = try database.prepare(
+            \\SELECT t.name,f.finding_kind,f.message,f.witness_id,f.minimized_witness_id,f.input_captured
+            \\FROM fuzz_findings f JOIN targets t USING(target_id) WHERE finding_id=?1
+        );
+        defer query.finalize();
+        try query.bindInt(1, id);
+        if (try query.step() != .row) return refuse(arena, "{s} has no finding {d}{s}", .{ from, id, try findingList(arena, database) });
+        recorded_target = try arena.dupe(u8, query.column(0).text);
+        if (query.column(5).integer == 0) return refuse(arena, "finding {d} has no complete input: the recording holds only part of it", .{id});
+        const found = integer(query.column(3));
+        const smaller = integer(query.column(4));
+        witness = smaller orelse found orelse return refuse(arena, "finding {d} has no saved input", .{id});
+        if (smaller != null and found != null and smaller.? != found.?) original = found;
+        result.finding = .{ .id = id, .beyond_replay = beyondReplay(query.column(1).text, query.column(2).text) };
+        if (target_name) |asked| if (!std.mem.eql(u8, asked, recorded_target.?)) return refuse(arena, "finding {d} is of the target {s}, not {s}", .{ id, recorded_target.?, asked });
+    } else {
+        const text = witness_text.?;
+        witness = std.fmt.parseInt(i64, text, 10) catch return refuse(arena, "--witness={s} is not a number", .{text});
+        recorded_target = target_name orelse return refuse(arena, "name the target that reads this input: --witness={d} --target=NAME", .{witness});
+    }
+    const name = recorded_target.?;
+
+    const settings = try database.prepare("SELECT config_json FROM targets WHERE name=?1 AND kind='fuzz'");
+    defer settings.finalize();
+    try settings.bindText(1, name);
+    if (try settings.step() != .row) return refuse(arena, "{s} has no property target named {s}", .{ from, name });
+    var recorded: []const []const u8 = &.{};
+    if (settings.column(0) == .text) recorded = try recordedOptions(arena, settings.column(0).text, action);
+
+    const input = try extract(arena, io, database, from, witness);
+    if (action == .replay) if (original) |id| {
+        result.original = (try extract(arena, io, database, from, id)).path;
+    };
+
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.appendSlice(arena, &.{ @tagName(action), input.path });
+    if (action == .minimize and positional == 0) try out.append(arena, try freeOutput(arena, io, if (result.finding) |finding| try std.fmt.allocPrint(arena, "finding-{d}-{s}", .{ finding.id, input.digest[0..12] }) else try std.fmt.allocPrint(arena, "witness-{s}", .{input.digest[0..12]})));
+    try out.appendSlice(arena, rest.items);
+    if (action == .retain) {
+        const placed = for (rest.items) |arg| {
+            if (std.mem.startsWith(u8, arg, "--output")) break true;
+        } else false;
+        if (!placed) try out.append(arena, "--output=.roc-star/retained");
+    }
+    // An option given now replaces the one recorded.
+    for (recorded) |option| {
+        const key = option[0 .. (std.mem.indexOfScalar(u8, option, '=') orelse option.len - 1) + 1];
+        const replaced = for (rest.items) |arg| {
+            if (std.mem.startsWith(u8, arg, key)) break true;
+        } else false;
+        if (!replaced) try out.append(arena, option);
+    }
+    try out.append(arena, commands.targetOption(arena, name));
+    result.arguments = out.items;
+
+    if (try hasColumn(database, "run_meta", "lowering_policy")) result.policy = try textOf(arena, database, "SELECT lowering_policy FROM run_meta WHERE id=1", null);
+    if (try textOf(arena, database, "SELECT binary_sha256 FROM run_meta WHERE id=1", null)) |made_by| {
+        if (environment.binaryDigest(arena, program)) |digest| result.same_program = std.mem.eql(u8, made_by, digest);
+    }
+    return result;
+}
+
+fn after(arg: []const u8, prefix: []const u8) ?[]const u8 {
+    return if (std.mem.startsWith(u8, arg, prefix)) arg[prefix.len..] else null;
+}
+
+fn integer(value: db.Value) ?i64 {
+    return if (value == .integer) value.integer else null;
+}
+
+fn isSqlite(arena: Allocator, io: std.Io, path: []const u8) bool {
+    const magic = "SQLite format 3\x00";
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    defer file.close(io);
+    const head = arena.alloc(u8, magic.len) catch return false;
+    const count = file.readPositionalAll(io, head, 0) catch return false;
+    return std.mem.eql(u8, head[0..count], magic);
+}
+
+/// `: 1 (roc_crash in parser), 2 (...)`, so the reader need not open the report.
+fn findingList(arena: Allocator, database: db.Database) ![]const u8 {
+    const query = try database.prepare("SELECT finding_id,finding_kind,name FROM fuzz_findings JOIN targets USING(target_id) ORDER BY finding_id LIMIT 9");
+    defer query.finalize();
+    var out: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    while (try query.step() == .row) : (count += 1) {
+        if (count == 8) {
+            try out.appendSlice(arena, ", and more");
+            break;
+        }
+        try out.print(arena, "{s}{d} ({s} in {s})", .{ if (count == 0) "; it holds " else ", ", query.column(0).integer, query.column(1).text, query.column(2).text });
+    }
+    return if (count == 0) "; it holds no findings" else out.items;
+}
+
+/// The recorded options that decide whether an input fails.
+fn recordedOptions(arena: Allocator, config: []const u8, action: Action) ![]const []const u8 {
+    if (action != .replay and action != .minimize) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, config, .{ .allocate = .alloc_always }) catch return &.{};
+    if (parsed != .object) return &.{};
+    if (parsed.object.get("performance_options")) |options| if (options == .array) for (options.array.items) |option| {
+        if (option != .string) continue;
+        const budget = std.mem.startsWith(u8, option.string, "--max-") and !std.mem.startsWith(u8, option.string, "--max-growth=");
+        if (budget or std.mem.startsWith(u8, option.string, "--per-byte-floor=")) try out.append(arena, option.string);
+    };
+    if (parsed.object.get("invocation_deadline_ms")) |deadline| if (deadline == .integer and deadline.integer >= 1000 and deadline.integer != 10_000) {
+        try out.append(arena, try std.fmt.allocPrint(arena, "--timeout={d}", .{@divFloor(deadline.integer, 1000)}));
+    };
+    if (action == .replay) if (parsed.object.get("leak_detection")) |leaks| if (leaks == .bool and !leaks.bool) try out.append(arena, "--no-detect-leaks");
+    return out.items;
+}
+
+const Saved = struct { path: []const u8, digest: []const u8 };
+
+/// Save a recorded input under its own SHA-256, so it is never another input.
+fn extract(arena: Allocator, io: std.Io, database: db.Database, from: []const u8, witness: i64) !Saved {
+    const query = try database.prepare("SELECT raw_bytes,sha256 FROM witnesses WHERE witness_id=?1");
+    defer query.finalize();
+    try query.bindInt(1, witness);
+    if (try query.step() != .row) return refuse(arena, "{s} has no witness {d}", .{ from, witness });
+    const bytes = query.column(0).blob;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const name = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+    if (!std.mem.eql(u8, name, query.column(1).text)) return refuse(arena, "witness {d} in {s} is damaged: its bytes do not match their checksum", .{ witness, from });
+    const cwd = std.Io.Dir.cwd();
+    const path = try std.fmt.allocPrint(arena, input_folder ++ "/{s}.bin", .{name});
+    cwd.createDirPath(io, input_folder) catch return refuse(arena, "cannot create {s} in this directory to save the input in", .{input_folder});
+    cwd.writeFile(io, .{ .sub_path = path, .data = bytes }) catch return refuse(arena, "cannot write the input to {s}", .{path});
+    return .{ .path = path, .digest = name };
+}
+
+/// A file in `.roc-star/minimized` that is not there yet.
+fn freeOutput(arena: Allocator, io: std.Io, name: []const u8) ![]const u8 {
+    for (1..1000) |n| {
+        const path = if (n == 1) try std.fmt.allocPrint(arena, ".roc-star/minimized/{s}.bin", .{name}) else try std.fmt.allocPrint(arena, ".roc-star/minimized/{s}-{d}.bin", .{ name, n });
+        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| if (err == error.FileNotFound) return path else return err;
+    }
+    return refuse(arena, "too many results for this input in .roc-star/minimized; name an output file", .{});
 }
 
 fn exists(database: db.Database, sql: [:0]const u8, id: i64) !bool {
@@ -249,6 +483,11 @@ const testing = struct {
             \\INSERT INTO solve_claims(claim_id,target_id,name,query_kind,verdict,conflict_budget,certify_requested) VALUES (1,3,'c','prove','Refuted',100,1);
         );
         return database;
+    }
+
+    fn expectArguments(expected: []const []const u8, actual: []const []const u8) !void {
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |one, other| try std.testing.expectEqualStrings(one, other);
     }
 
     fn find(all: []const Row, action: Action, subject: Subject, id: i64, metric: ?[]const u8) ?Row {
@@ -324,4 +563,61 @@ test "commands name a program that is there and can run them" {
     defer serving_target = null;
     try std.testing.expectEqualStrings("/serving", (try executable(arena, io, database, 2, "/serving")).?);
     try std.testing.expect(try executable(arena, io, database, 1, "/serving") == null);
+}
+
+test "a command on a recording becomes the same command on the saved input" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/report.sqlite", .{dir.sub_path});
+    const digests = [_][]const u8{
+        "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81", // 01 02 03
+        "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a", // 01
+    };
+    const program = "no such program";
+    {
+        const database = try testing.create(arena, std.fs.path.dirname(path).?);
+        defer database.close();
+        try database.exec(
+            \\UPDATE witnesses SET sha256='039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81' WHERE witness_id=1;
+            \\UPDATE witnesses SET sha256='4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a' WHERE witness_id=2;
+            \\UPDATE targets SET config_json='{"performance_options":["--max-allocs=5","--max-growth=allocs:1"],"invocation_deadline_ms":30000}' WHERE target_id=1;
+        );
+    }
+    const target = "--target=it's \"a\" $parser";
+    const small = try std.fmt.allocPrint(arena, ".roc-star/inputs/{s}.bin", .{digests[1]});
+    const large = try std.fmt.allocPrint(arena, ".roc-star/inputs/{s}.bin", .{digests[0]});
+
+    const replay = (try resolve(arena, io, &.{ "replay", path, "--finding=1" }, program)).?;
+    try testing.expectArguments(&.{ "replay", small, "--max-allocs=5", "--timeout=30", target }, replay.arguments);
+    try std.testing.expectEqualStrings(large, replay.original.?);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, large, arena, .limited(100));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, saved);
+
+    // An option given with the command replaces the recorded one.
+    const looser = (try resolve(arena, io, &.{ "replay", path, "--finding=1", "--max-allocs=9" }, program)).?;
+    try testing.expectArguments(&.{ "replay", small, "--max-allocs=9", "--timeout=30", target }, looser.arguments);
+
+    const smaller = (try resolve(arena, io, &.{ "minimize", path, "--finding=1", "out.bin" }, program)).?;
+    try testing.expectArguments(&.{ "minimize", small, "out.bin", "--max-allocs=5", "--timeout=30", target }, smaller.arguments);
+    const unnamed = (try resolve(arena, io, &.{ "minimize", path, "--finding=1" }, program)).?;
+    try std.testing.expect(std.mem.startsWith(u8, unnamed.arguments[2], ".roc-star/minimized/finding-1-4bf5122f3445"));
+    const kept = (try resolve(arena, io, &.{ "retain", path, "--witness=1", target, "--name=x" }, program)).?;
+    try testing.expectArguments(&.{ "retain", large, "--name=x", "--output=.roc-star/retained", target }, kept.arguments);
+
+    // A file that is no recording goes to the command as it is.
+    try std.testing.expect(try resolve(arena, io, &.{ "replay", small }, program) == null);
+    for ([_][]const []const u8{
+        &.{ "replay", path }, // which input?
+        &.{ "replay", path, "--finding=9" },
+        &.{ "replay", path, "--finding=4" }, // no saved input
+        &.{ "replay", path, "--finding=3" }, // damaged: another checksum
+        &.{ "replay", path, "--witness=1" }, // which target?
+        &.{ "replay", path, "--witness=1", "--target=other" },
+        &.{ "replay", path, "--witness=1", "--finding=1" },
+        &.{ "replay", small, "--finding=1" },
+    }) |arguments| try std.testing.expectError(error.Refused, resolve(arena, io, arguments, program));
 }
