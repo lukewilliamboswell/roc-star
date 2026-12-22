@@ -432,6 +432,24 @@ ChartFrame := [].{
 		height: lines.len().max(1).to_f64() * 16 + 8,
 	}
 
+	## How far to move `box` up or down, by the least that keeps it off every
+	## box of `taken` and between `top` and `bottom`. 0 when there is no room.
+	clear_of : List(ChartFrame.Extent), ChartFrame.Extent, F64, F64 -> F64
+	clear_of = |taken, box, top, bottom| {
+		free = |by| box.y0 + by >= top and box.y1 + by <= bottom and !taken.any(|t| box.x0 < t.x1 and box.x1 > t.x0 and box.y0 + by < t.y1 and box.y1 + by > t.y0)
+		if free(0) {
+			return 0
+		}
+		# The nearest free place touches a box, above or below it.
+		taken.fold([], |out, t| out.concat([t.y0 - box.y1, t.y1 - box.y0])).keep_if(free).fold(
+			Err(Full),
+			|best, by| match best {
+				Ok(b) if b.abs() <= by.abs() => best
+				_ => Ok(by)
+			},
+		) ?? 0
+	}
+
 	symbol : F64, F64, ChartFrame.Symbol, Str -> Str
 	symbol = |x, y, kind, color| {
 		at = |dx, dy| "${ChartFrame.px(x + dx)} ${ChartFrame.px(y + dy)}"
@@ -578,12 +596,27 @@ ChartFrame := [].{
 				" stroke-dasharray=\"${s.dash}\""
 			}
 		}"
-		beside = |x, y, text, color| {
+		# Text beside a mark, moved off the labels before it and the ring of
+		# the selected point.
+		beside = |out, x, y, text, color| {
 			wide = ChartFrame.text_px(text)
-			"<text class=\"note\" x=\"${ChartFrame.px(x.max(left + 2).min(w - right - wide))}\" y=\"${ChartFrame.px(y.max(top + 11).min(top + plot_h - 3))}\" fill=\"${color}\">${Fmt.xml(text)}</text>"
+			x0 = x.max(left + 2).min(w - right - wide)
+			wanted = y.max(top + 11).min(top + plot_h - 3)
+			box = { x0, x1: x0 + wide, y0: wanted - 11, y1: wanted + 3 }
+			by = ChartFrame.clear_of(out.labels, box, top, top + plot_h)
+			{
+				..out,
+				text: "${out.text}<text class=\"note\" x=\"${ChartFrame.px(x0)}\" y=\"${ChartFrame.px(wanted + by)}\" fill=\"${color}\">${Fmt.xml(text)}</text>",
+				labels: out.labels.append({ ..box, y0: box.y0 + by, y1: box.y1 + by }),
+			}
+		}
+		rings = if f.selected.is_empty() {
+			[]
+		} else {
+			f.hits.keep_if(|h| h.id == f.selected and h.reach == Near).map(|h| { x0: sx(h.x) - 11, x1: sx(h.x) + 11, y0: sy(h.y) - 11, y1: sy(h.y) + 11 })
 		}
 		painted = f.marks.fold(
-			{ under: "", over: "", text: "" },
+			{ under: "", over: "", text: "", labels: rings },
 			|out, mark| {
 				under = |svg| { ..out, under: "${out.under}${svg}" }
 				over = |svg| { ..out, over: "${out.over}${svg}" }
@@ -618,40 +651,33 @@ ChartFrame := [].{
 					Sign(x, y, kind, color) => over(ChartFrame.symbol(sx(x), sy(y), kind, color))
 					RuleX(x, text, color) => {
 						at = sx(x)
-						{
-							..out,
-							under: "${out.under}<path d=\"M ${ChartFrame.px(at)} ${ChartFrame.px(top)} V ${ChartFrame.px(top + plot_h)}\" stroke=\"${color}\" stroke-width=\"1.5\" stroke-dasharray=\"5 4\"/>",
-							text: if text.is_empty() {
-								out.text
-							} else {
-								"${out.text}${
-									beside(
-										if at > left + plot_w * 0.6 {
-											at - ChartFrame.text_px(text) - 4
-										} else {
-											at + 5
-										},
-										top + 11,
-										text,
-										color,
-									)
-								}"
-							},
+						ruled = under("<path d=\"M ${ChartFrame.px(at)} ${ChartFrame.px(top)} V ${ChartFrame.px(top + plot_h)}\" stroke=\"${color}\" stroke-width=\"1.5\" stroke-dasharray=\"5 4\"/>")
+						if text.is_empty() {
+							ruled
+						} else {
+							beside(
+								ruled,
+								if at > left + plot_w * 0.6 {
+									at - ChartFrame.text_px(text) - 4
+								} else {
+									at + 5
+								},
+								top + 11,
+								text,
+								color,
+							)
 						}
 					}
 					RuleY(y, text, color) => {
 						at = sy(y)
-						{
-							..out,
-							under: "${out.under}<path d=\"M ${ChartFrame.px(left)} ${ChartFrame.px(at)} H ${ChartFrame.px(w - right)}\" stroke=\"${color}\" stroke-width=\"1.5\" stroke-dasharray=\"5 4\"/>",
-							text: if text.is_empty() {
-								out.text
-							} else {
-								"${out.text}${beside(w, at - 5, text, color)}"
-							},
+						ruled = under("<path d=\"M ${ChartFrame.px(left)} ${ChartFrame.px(at)} H ${ChartFrame.px(w - right)}\" stroke=\"${color}\" stroke-width=\"1.5\" stroke-dasharray=\"5 4\"/>")
+						if text.is_empty() {
+							ruled
+						} else {
+							beside(ruled, w, at - 5, text, color)
 						}
 					}
-					Note(x, y, text, color) => { ..out, text: "${out.text}${beside(sx(x) + 6, sy(y) - 6, text, color)}" }
+					Note(x, y, text, color) => beside(out, sx(x) + 6, sy(y) - 6, text, color)
 					Cell(b, style) => {
 						r = box_px(b)
 						room = r.w - 8
@@ -1296,6 +1322,29 @@ expect {
 expect {
 	d = ChartFrame.draw(sample, "t", 400)
 	[ChartFrame.advance(d.spots, 0, After), ChartFrame.advance(d.spots, 1, After), ChartFrame.advance(d.spots, 0, Before), ChartFrame.advance(d.spots, 1, Up), ChartFrame.advance(d.spots, 0, Down)] == [1, 1, 0, 0, 1]
+}
+
+## Labels that want the same place end up apart, inside the plot, and off the
+## ring of the selected point.
+expect {
+	want = { x0: 0, x1: 40, y0: 0, y1: 14 }
+	boxes = [1.U64, 2, 3, 4].fold(
+		[{ x0: 10, x1: 32, y0: 5, y1: 27 }],
+		|taken, _| {
+			by = ChartFrame.clear_of(taken, want, 0, 200)
+			taken.append({ ..want, y0: want.y0 + by, y1: want.y1 + by })
+		},
+	)
+	boxes.map(|b| b.y0) == [5, 27, 41, 55, 69]
+}
+
+expect ChartFrame.clear_of([{ x0: 0, x1: 9, y0: 0, y1: 14 }], { x0: 0, x1: 9, y0: 0, y1: 14 }, 0, 20) == 0
+
+expect {
+	notes = ["one", "two", "three"].map(|t| Note(20, 50, t, "red"))
+	svg = ChartFrame.draw({ ..sample, marks: sample.marks.concat(notes) }, "t", 400).svg
+	heights = svg.split_on("class=\"note\"").drop_first(1).map(|part| part.split_on(" y=\"").get(1) ?? "").map(|part| part.split_on("\"").first() ?? "")
+	heights.len() == 3 and Set.from_list(heights).len() == 3
 }
 
 expect ChartFrame.draw(ChartFrame.none("Nothing yet."), "t", 400).svg.contains("Nothing yet.")
