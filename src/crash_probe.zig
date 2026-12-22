@@ -7,6 +7,7 @@ const native = @import("native.zig");
 const observation = @import("observation.zig");
 const goals = @import("goals.zig");
 const time_limit = @import("time_limit.zig");
+const exit_cause = @import("exit_cause.zig");
 
 pub const frame_magic = "RCP1";
 pub const frame_header_size: usize = 24;
@@ -722,6 +723,17 @@ fn probeTimedOut(tag: []const u8) ProbeOutcome {
     return .{ .status = status_timed_out };
 }
 
+/// How a child ended that gave no answer. Only a fault is one of the probe's.
+fn endedOtherwise(tag: []const u8, status: ?exit_cause.Status) ProbeOutcome {
+    if (exit_cause.cause(status, false) != .target) return .{ .host = std.fmt.bufPrint(&replay_message, "crash probe \"{s}\" was not checked: its process ended without an answer, or something outside stopped it", .{tag}) catch "a crash probe was not checked: its process ended without an answer" };
+    var buf: [256]u8 = undefined;
+    writeErr(switch (status.?) {
+        .exit => |code| std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died with status 0x{X}\n", .{ tag, code }),
+        .signal => |signal| std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died from signal {d}\n", .{ tag, signal }),
+    } catch "[roc-star crash probe] child died\n");
+    return .{ .status = status_signaled };
+}
+
 fn mapExitCode(tag: []const u8, exit_code: u8, captured: []const u8) ProbeOutcome {
     return switch (exit_code) {
         exit_matched => .{ .status = status_matched },
@@ -738,11 +750,7 @@ fn mapExitCode(tag: []const u8, exit_code: u8, captured: []const u8) ProbeOutcom
         exit_timed_out => probeTimedOut(tag),
         exit_held => .held,
         exit_nondeterminism => .{ .fail = "crash probe child reported nondeterminism or forbidden nesting" },
-        else => blk: {
-            var buf: [256]u8 = undefined;
-            writeErr(std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" exited unexpectedly with status {d}\n", .{ tag, exit_code }) catch "[roc-star crash probe] child exited unexpectedly\n");
-            break :blk .{ .status = status_signaled };
-        },
+        else => endedOtherwise(tag, .{ .exit = exit_code }),
     };
 }
 
@@ -835,7 +843,7 @@ fn runForkProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOu
         if (reaped > 0) break;
         if (reaped < 0) {
             if (std.posix.errno(reaped) == .INTR) continue;
-            return .{ .status = status_signaled };
+            return endedOtherwise(tag, null);
         }
         const waited = nowMs() - started;
         if (waited >= probeDeadline()) {
@@ -855,12 +863,7 @@ fn runForkProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOu
     if (std.c.W.IFEXITED(bits)) {
         return mapExitCode(tag, @intCast(std.c.W.EXITSTATUS(bits)), status_buf[0..status_len]);
     }
-    if (std.c.W.IFSIGNALED(bits)) {
-        var buf: [256]u8 = undefined;
-        writeErr(std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died from signal {d}\n", .{ tag, @backingInt(std.c.W.TERMSIG(bits)) }) catch "[roc-star crash probe] child died from signal\n");
-        return .{ .status = status_signaled };
-    }
-    return .{ .status = status_signaled };
+    return endedOtherwise(tag, exit_cause.Status.of(bits));
 }
 
 fn tempBaseDir(buf: []u8) []const u8 {
@@ -996,7 +999,7 @@ fn runReexecCommand(
                     var raw_code: u32 = 1;
                     const got_code = native.GetExitCodeProcess(child.id.?, &raw_code) != 0;
                     _ = child.wait(io()) catch {};
-                    if (!got_code or raw_code > 255) return .{ .status = status_signaled };
+                    if (!got_code or raw_code > 255) return endedOtherwise(tag, if (got_code) .{ .exit = raw_code } else null);
                     return mapExitCode(tag, @intCast(raw_code), exchange.said(&status_buf));
                 },
                 258 => switch (deadline.check(nowMs(), exchange.atProbe())) {
@@ -1004,7 +1007,7 @@ fn runReexecCommand(
                     .replay_over => return replayTooSlow(tag),
                     .probe_over => return giveUp(probeDeadline()),
                 },
-                else => return .{ .status = status_signaled },
+                else => return endedOtherwise(tag, null),
             }
         }
     }
@@ -1019,7 +1022,7 @@ fn runReexecCommand(
         if (reaped < 0) {
             if (std.posix.errno(reaped) == .INTR) continue;
             child.kill(io());
-            return .{ .status = status_signaled };
+            return endedOtherwise(tag, null);
         }
         const late = deadline.check(nowMs(), exchange.atProbe());
         if (late != .running) {
@@ -1039,12 +1042,7 @@ fn runReexecCommand(
     if (std.c.W.IFEXITED(bits)) {
         return mapExitCode(tag, @intCast(std.c.W.EXITSTATUS(bits)), exchange.said(&status_buf));
     }
-    if (std.c.W.IFSIGNALED(bits)) {
-        var buf: [256]u8 = undefined;
-        writeErr(std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died from signal {d}\n", .{ tag, @backingInt(std.c.W.TERMSIG(bits)) }) catch "[roc-star crash probe] child died from signal\n");
-        return .{ .status = status_signaled };
-    }
-    return .{ .status = status_signaled };
+    return endedOtherwise(tag, exit_cause.Status.of(bits));
 }
 
 fn runReexecProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOutcome {
@@ -1406,6 +1404,10 @@ test "Deadline gives the replay and the probe a limit each" {
 test "a crash probe times out only when its child says that it used its time" {
     try std.testing.expectEqual(ProbeOutcome{ .status = status_timed_out }, mapExitCode("slow", exit_timed_out, ""));
     try std.testing.expectEqual(ProbeOutcome.held, mapExitCode("blocked", exit_held, ""));
+    // A child that was killed says nothing about the probe.
+    try std.testing.expect(mapExitCode("killed", 1, "") == .host);
+    if (!native.windows) try std.testing.expect(endedOtherwise("killed", .{ .signal = @backingInt(std.c.SIG.KILL) }) == .host);
+    try std.testing.expectEqual(ProbeOutcome{ .status = status_signaled }, endedOtherwise("fault", .{ .signal = @backingInt(std.c.SIG.SEGV) }));
     // The clock alone never says so.
     try std.testing.expect(probeDeadline() > time_limit.patience(configured_timeout_ms));
     try std.testing.expectEqual(ProbeOutcome.held, giveUp(probeDeadline()));

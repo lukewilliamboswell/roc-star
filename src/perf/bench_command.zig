@@ -47,6 +47,7 @@ const counters = @import("counters.zig");
 const model = @import("model.zig");
 const suite_wire = @import("../suite_wire.zig");
 const verdicts = @import("../verdict.zig");
+const exit_cause = @import("../exit_cause.zig");
 const reasons_of = @import("../suite_reasons.zig");
 const profile_command = @import("profile_command.zig");
 const stats = @import("bench_stats.zig");
@@ -1420,7 +1421,11 @@ fn windowsCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.R
         var buf: [128]u8 = undefined;
         c.limited = job.timed_out or job.over_limit;
         c.unfinished = job.timed_out;
-        c.failed = if (job.timed_out) try std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)}) else failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
+        if (job.timed_out) {
+            c.failed = try std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)});
+        } else if (job.over_limit) {
+            c.failed = failureWords(arena, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
+        } else settleEnd(arena, c, if (job.status) |code| .{ .exit = code } else null, job.messages.items, try arena.dupe(u8, job.outcome(&buf)));
         return;
     }
     if (job.out.items.len % 8 != 0) return error.Truncated;
@@ -1528,11 +1533,37 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         const aligned = arena.alloc(u64, words.len) catch fail("out of memory", .{});
         for (words, 0..) |v, i| aligned[i] = v;
         if (decodeCase(arena, gpa, raw, c, aligned)) |_| return else |e| {
-            c.failed = std.fmt.allocPrint(arena, "the case's process sent incomplete results ({s})", .{@errorName(e)}) catch "incomplete results";
+            c.failed = std.fmt.allocPrint(arena, "ended without an answer: the case's process sent incomplete results ({s})", .{@errorName(e)}) catch "ended without an answer: incomplete results";
+            c.unfinished = true;
             return;
         }
     }
-    c.failed = stopped orelse failureWords(arena, messages.items, exitWords(arena, st));
+    if (stopped) |why| {
+        c.failed = why;
+    } else settleEnd(arena, c, exit_cause.Status.of(st), messages.items, exitWords(arena, st));
+}
+
+/// A case whose process ended by itself, and not with status 0. It has failed
+/// only if the process said so or its own code broke.
+fn settleEnd(arena: std.mem.Allocator, c: *Case, status: ?exit_cause.Status, messages: []const u8, how: []const u8) void {
+    const words = failureWords(arena, messages, how);
+    const cause = exit_cause.cause(status, failureLine(messages) != null);
+    c.unfinished = cause != .target;
+    c.failed = switch (cause) {
+        .target => words,
+        .outside => std.fmt.allocPrint(arena, "stopped from outside: {s}", .{words}) catch "stopped from outside: it did not end by itself",
+        .clean, .unknown => std.fmt.allocPrint(arena, "ended without an answer: {s}", .{words}) catch "ended without an answer: it did not say why",
+    };
+}
+
+/// The line in which a case's process names its own failure.
+fn failureLine(messages: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, messages, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \r\t");
+        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "roc-star bench:" }) |start| if (std.mem.startsWith(u8, line, start)) return line;
+    }
+    return null;
 }
 
 /// Seconds one case may take: `--timeout`, else ten times the time the
@@ -1619,16 +1650,14 @@ fn exitWords(arena: std.mem.Allocator, status: u32) []const u8 {
 /// Where a child was, the line of its stderr that says why it stopped, and
 /// `how` it stopped.
 fn failureWords(arena: std.mem.Allocator, stderr_text: []const u8, how: []const u8) []const u8 {
-    var reason: ?[]const u8 = null;
     var last: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, stderr_text, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \r\t");
         if (line.len == 0 or std.mem.startsWith(u8, line, "[roc-star bench] the case that failed")) continue;
-        if (reason == null and (std.mem.startsWith(u8, line, "[roc crashed]") or std.mem.startsWith(u8, line, "[roc expect failed]") or std.mem.startsWith(u8, line, "roc-star bench:"))) reason = line;
         last = line;
     }
-    const text = reason orelse last orelse return how;
+    const text = failureLine(stderr_text) orelse last orelse return how;
     const capped = if (text.len > 400) text[0..400] else text;
     const where: []const u8 = if (std.mem.indexOf(u8, stderr_text, " (in setup)") != null) "in setup: " else if (std.mem.indexOf(u8, stderr_text, " (in run)") != null) "in run: " else "";
     return std.fmt.allocPrint(arena, "{s}{s} ({s})", .{ where, capped, how }) catch capped;
@@ -5344,7 +5373,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     };
     out.p("\nmeasured in {d:.1} s; wrote {s}, {d} folded stack files in {s}", .{ @as(f64, @floatFromInt(total_ns)) / 1e9, json_path, folded_files, folded_dir });
     out.p("\n", .{});
-    if (failed > 0) out.p("{d} case{s} FAILED and left out of the growth fits; see the FAILED rows above\n", .{ failed, if (failed == 1) "" else "s" });
+    const broken = failures(workloads.items);
+    if (broken > 0) out.p("{d} case{s} FAILED and left out of the growth fits; see the FAILED rows above\n", .{ broken, if (broken == 1) "" else "s" });
+    if (failed > broken) out.p("{d} case{s} NOT JUDGED and left out of the growth fits; see the NOT JUDGED rows above\n", .{ failed - broken, if (failed - broken == 1) "" else "s" });
     for (workloads.items) |*w| if (w.ceiling.over) out.p("{s}: OVER its max_growth {s}: {s} grow {s} against {s}{s}\n", .{ w.name, w.plan.max_growth.?.words(arena), judgedName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, if (o.fail_on.max_growth) "; exit 1" else "" });
     for (workloads.items) |*w| if (w.ceiling.never) out.p("\nWARNING: {s}: {s}\n", .{ w.name, w.ceiling.note });
     if (o.fail_on.super_linear) out.p("{s}", .{superLinearLines(arena, workloads.items)});
@@ -5565,7 +5596,13 @@ test "a case that ran out of time is not judged, and one that crashed has failed
     try std.testing.expectEqual(0, failures(&.{w}));
     try std.testing.expectEqualStrings("NOT JUDGED", failedWord(&one));
     try std.testing.expect(std.mem.indexOf(u8, (try failureReason(arena, &w)).?, "failed") == null);
-    cases[1].failed = "in run: [roc crashed] no";
+    // A process that is killed has not failed either, and one that crashed has.
+    const killed: exit_cause.Status = if (native.windows) .{ .exit = 1 } else .{ .signal = @backingInt(std.c.SIG.KILL) };
+    settleEnd(arena, &cases[1], killed, "measuring\n", "killed");
+    try std.testing.expect(cases[1].unfinished);
+    try std.testing.expectEqualStrings("stopped from outside: measuring (killed)", cases[1].failed.?);
+    settleEnd(arena, &cases[1], .{ .exit = 1 }, "[roc crashed] no\n (in run)", "exit code 1");
+    try std.testing.expect(!cases[1].unfinished);
     one = aggregate(arena, arena, &cases);
     try std.testing.expectEqual(1, failures(&.{w}));
     try std.testing.expectEqualStrings("FAILED", failedWord(&one));
