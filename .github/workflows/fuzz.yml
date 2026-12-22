@@ -85,6 +85,7 @@ jobs:
           blueprint run test-targets -- --operation fuzz --max-total-time "$SECONDS_PER_TARGET"
           --campaign-dir "$CAMPAIGN" --path-prefix examples/
           --path-prefix tests/targets/properties/ --path-prefix tests/targets/bench/
+          --path-prefix tests/targets/repros/
           --path-prefix tests/model/ --path-prefix tests/solve/ --path-prefix tests/trace/
 
       - name: Save the evolving corpus

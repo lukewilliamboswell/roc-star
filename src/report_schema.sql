@@ -130,6 +130,10 @@ CREATE TABLE source_files (
     -- Why this file cannot stand for the module's source. NULL when the file
     -- matches the build.
     mismatch_reason TEXT,
+    -- 1 when the build's checksum says this is the text that was compiled, 0
+    -- when the build gives only the file's path. NULL when it gives neither,
+    -- or when the file does not match.
+    verified INTEGER,
     UNIQUE (module, path, sha256)
 );
 
