@@ -542,15 +542,19 @@ pub fn main(init: std.process.Init) !void {
     const grown = try suite.console("growth-exceeded", &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, "growth-exceeded", 1);
     try expectContains(grown, "- reproduce: many inputs broke this limit together");
     try std.testing.expect(std.mem.indexOf(u8, grown, "TARGET replay ") == null and std.mem.indexOf(u8, grown, "fixture.exe' replay ") == null);
-    // A campaign that ran out of memory names the input that was running, which
-    // is the cause only if it uses as much on its own.
+    // Only the memory that an input held itself is evidence against it.
     const memory = try suite.console("explore-memory", &.{ "run", "--runs=5", "--memory-limit=64", "--agent" }, "explore-memory", 1);
     try expectContains(memory, "### 1. exploration: oom");
     try expectContains(memory, "--memory-limit=64 --agent");
-    const innocent = try suite.run("explore-memory-once", &.{ "run", "--runs=5", "--memory-limit=64" }, "explore-memory-once", 1);
+    const innocent = try suite.run("explore-memory-unclear", &.{ "run", "--runs=5", "--memory-limit=64" }, "explore-memory-unclear", 1);
     try expectString(innocent, "outcome", "inconclusive");
-    try expectContains((try field(innocent, "error_message")).string, "did not do so on its own");
+    try expectContains((try field(innocent, "error_message")).string, "held at most 3 MiB of it");
     try std.testing.expect((try field(try field(innocent, "exploration"), "finding_kind")) == .null);
+    // Ctrl-C ends the command as it ends a suite, with what was checked.
+    const interrupted = try suite.run("explore-interrupted", &.{"run"}, "explore-interrupted", 130);
+    try expectString(interrupted, "outcome", "inconclusive");
+    try expectContains((try field(interrupted, "error_message")).string, "it was interrupted");
+    for ((try field(interrupted, "examples")).array.items) |example| try expectString(example, "outcome", "passed");
     // What ended a run from outside is no finding against the program, and no
     // pass either: the input that was running is only a lead.
     for ([_][]const u8{ "check", "run" }) |command| {

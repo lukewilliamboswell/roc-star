@@ -450,14 +450,18 @@ SuiteStream := [].{
 	## The supervisor's grading, checked against a recording: the grade a
 	## member got is the first reason that applies to what its worker did. A
 	## model run that crashed may be graded a finding from the health record
-	## it left, which the recording does not hold.
+	## it left, which the recording does not hold. A worker that ends with
+	## status 1 and names no failure is an error, and the recording does not
+	## hold what it said either.
 	follows_precedence : Model.Rule(State, Event, Bool)
 	follows_precedence = Model.step_always(
 		"a member's grade is the first reason that applies",
 		|taken| match graded_worker(taken) {
 			Ok({ worker, grade: given }) => {
 				crash_finding = given == { status: Finding, reason: ModelCrash } and worker.kind == Explore and worker.exit != Known(Code(0)) and !worker.refused and worker.stop == Running and !worker.broke
-				crash_finding or given == grade([], worker)
+				by_grade = grade([], worker)
+				unnamed = given == { status: Failed, reason: ByExitCode } and by_grade == { status: Finding, reason: ByExitCode }
+				crash_finding or unnamed or given == by_grade
 			}
 			Err(_) => Bool.True
 		},
