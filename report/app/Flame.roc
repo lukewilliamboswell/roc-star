@@ -58,6 +58,34 @@ Flame := [].{
 	is_app : Profile.Kind -> Bool
 	is_app = |k| k == Roc or k == Unknown
 
+	## Whether a name is only an address: the recording could not name the code.
+	is_address : Str -> Bool
+	is_address = |name| match name.split_first("0x") {
+		Ok({ before, after }) => before.is_empty() and !after.is_empty() and after.to_utf8().all(|b| (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F'))
+		Err(_) => False
+	}
+
+	expect Flame.is_address("0x7ffa12bc") and !Flame.is_address("0x") and !Flame.is_address("0xray") and !Flame.is_address("at 0x12") and !Flame.is_address("scan")
+
+	## The weight of the stacks with at least one function that `is_one` picks,
+	## each stack once.
+	weight : Flame.Tree, (Flame.Fn -> Bool) -> U64
+	weight = |t, is_one| {
+		picked = t.fns.map(is_one)
+		var $sum = 0.U64
+		var $stack = t.children.get(0) ?? []
+		while !$stack.is_empty() {
+			node = $stack.last() ?? 0
+			$stack = $stack.drop_last(1)
+			if picked.get(t.node_fn.get(node) ?? 0) ?? False {
+				$sum = $sum + (t.total.get(node) ?? 0)
+			} else {
+				$stack = $stack.concat(t.children.get(node) ?? [])
+			}
+		}
+		$sum
+	}
+
 	## A stack as function ids in the order the tree is built. Folding
 	## drops every frame outside the app's code, so its weight lands on its
 	## nearest app caller; a stack with no app frame keeps its root.

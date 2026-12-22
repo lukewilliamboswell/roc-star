@@ -285,60 +285,23 @@ DrawFlame := [].{
 							"toolbar",
 							[
 								Html.text_input(Engine.const("Search stacks"), Search, query, [Engine.class("chart-search"), Engine.attr("placeholder", "Search functions")], cfg.set_value(|s, value| { ..s, search: value })),
-								Html.button(
-									"App code only",
-									[
-										Engine.class_s(
-											opts.map(
-												|o| if o.fold {
-													"chip active"
-												} else {
-													"chip"
-												},
-											),
-										),
-									],
-									cfg.update(|s| { ..s, fold: !s.fold }),
-								),
-								Html.button(
-									"Inverted",
-									[
-										Engine.class_s(
-											opts.map(
-												|o| if o.inverted {
-													"chip active"
-												} else {
-													"chip"
-												},
-											),
-										),
-									],
-									cfg.update(|s| { ..s, inverted: !s.inverted }),
-								),
-								Html.button(
-									"Trim outer harness",
-									[
-										Engine.class_s(
-											trim_on.map(
-												|on| if on {
-													"chip active"
-												} else {
-													"chip"
-												},
-											),
-										),
-									],
-									cfg.update(|s| { ..s, trim: !s.trim }),
-								),
+								DrawFlame.toggle("Collapse library frames", "chip", opts.map(|o| o.fold), Engine.const(False), cfg.update(|s| { ..s, fold: !s.fold })),
+								DrawFlame.toggle("Inverted", "chip", opts.map(|o| o.inverted), Engine.const(False), cfg.update(|s| { ..s, inverted: !s.inverted })),
+								# Upside down there is no outer end to trim. The choice is kept for
+								# the way back, and it does not look active while it does nothing.
+								DrawFlame.toggle("Trim outer harness", "chip", cfg.signal().map(|s| s.trim and !s.inverted), opts.map(|o| o.inverted), cfg.update(|s| { ..s, trim: !s.trim })),
 								Html.p_s(
-									trees.map(
-										|d| if d.dropped > 0 {
+									trees.map2(
+										opts,
+										|d, o| if o.inverted {
+											"Trim outer harness is available in normal view."
+										} else if d.dropped > 0 {
 											"Collapsed ${Fmt.plural(d.dropped, "outer frame", "outer frames")} (${d.first} … ${d.last})."
 										} else {
 											""
 										},
 									),
-									[Engine.class("muted")],
+									[Engine.class("muted"), Engine.test_id("flame-trimmed")],
 								),
 								Html.p_s(
 									trees.map2(
@@ -378,6 +341,21 @@ DrawFlame := [].{
 							|| Html.p_s({ trees, zoom, series: series.lift() }.Engine.Signal.map(|d| DrawFlame.readout(d.trees.right, d.zoom, d.series)), [Engine.class("suite-flame-readout"), Engine.test_id("flame-readout")]),
 							|| Engine.text(""),
 						),
+						Engine.when(
+							opts.map(|o| o.fold),
+							|| Html.p_s(
+								{ data: data.lift(), series: series.lift() }.Engine.Signal.map(
+									|d| if diff {
+										DrawFlame.kept_weight
+									} else {
+										whole = DrawFlame.tree(DrawFlame.indexed(d.data), d.series, |r| Decode.uint(r, "weight"), { fold: False, inverted: False })
+										"${DrawFlame.kept_weight} ${DrawFlame.attribution(whole, d.series)}"
+									},
+								),
+								[Engine.class("muted"), Engine.test_id("flame-attribution")],
+							),
+							|| Engine.text(""),
+						),
 						Chart.view(
 							if diff {
 								"suite-flame-diff"
@@ -401,6 +379,59 @@ DrawFlame := [].{
 				)
 			},
 		)
+	}
+
+	## A switch that shows and tells its state from one value.
+	toggle : Str, Str, Signal(ctx, Bool), Signal(ctx, Bool), Engine.HandlerOf(ctx, Engine.Click) -> Elem(ctx)
+	toggle = |label, class, on, disabled, change| Html.action_button(
+		Engine.const(label),
+		disabled,
+		[
+			Engine.class_s(on.map(|yes| Str.join_with([class, if (yes) "active" else ""].drop_if(Str.is_empty), " "))),
+			Engine.attr_s("aria-pressed", on.map(|yes| if (yes) "true" else "false")),
+		],
+		change,
+	)
+
+	kept_weight : Str
+	kept_weight = "Unknown frames and stacks without app code remain in the total."
+
+	## How much of the whole is known to pass through the app's own functions.
+	## The rest is said too, and what of it may be app code.
+	attribution : Flame.Tree, Str -> Str
+	attribution = |whole, series| {
+		is_named = |f| f.kind == Roc and !Flame.is_address(f.name)
+		total = whole.grand_total
+		named_ = Flame.weight(whole, is_named)
+		rest = total - named_.min(total)
+		unclear = Flame.weight(whole, |f| is_named(f) or f.kind == Unknown or Flame.is_address(f.name)).max(named_) - named_
+		said = |n| DrawFlame.amount(n, series)
+		maybe = if unclear == 0 {
+			""
+		} else {
+			" For ${said(unclear)} the recording has code of unknown origin."
+		}
+		if total == 0 {
+			""
+		} else if named_ == 0 {
+			noun = if series.starts_with("cpu") {
+				"samples"
+			} else if series.contains("bytes") {
+				"requested bytes"
+			} else {
+				"allocation calls"
+			}
+			be = if total == 1 and !series.contains("bytes") {
+				"was"
+			} else {
+				"were"
+			}
+			"No ${noun} were attributed to named app functions. ${said(total)} ${be} recorded elsewhere.${maybe}"
+		} else if rest == 0 {
+			"All of it, ${said(total)}, passed through named app functions."
+		} else {
+			"${said(named_)} of ${said(total)} (${Fmt.share(named_.to_f64() / total.to_f64())}) passed through named app functions, and ${said(rest)} did not.${maybe}"
+		}
 	}
 
 	amount : U64, Str -> Str
@@ -437,7 +468,7 @@ DrawFlame := [].{
 	named : Flame.Fn -> Str
 	named = |f| Str.join_with([Fmt.pretty_fn(f.name), f.mod_name].drop_if(Str.is_empty), " in ")
 
-	Ranked : { id : Str, key : Str, label : Str, share : F64 }
+	Ranked : { id : Str, key : Str, label : Str, share : F64, address : Bool }
 
 	## Every function with the weight of the stacks it is in, each stack once.
 	## `id` is its largest box.
@@ -475,7 +506,7 @@ DrawFlame := [].{
 		$sums.to_list().map(
 			|(_, r)| {
 				f = Flame.fn_of(tree_, r.node)
-				{ id: node_key(r.node, f), key: Flame.fn_key(f), label: DrawFlame.named(f), share: r.sum.to_f64() / tree_.grand_total.to_f64() }
+				{ id: node_key(r.node, f), key: Flame.fn_key(f), label: DrawFlame.named(f), share: r.sum.to_f64() / tree_.grand_total.to_f64(), address: Flame.is_address(f.name) }
 			},
 		).sort_with(
 			|a, b| if a.share > b.share {
@@ -489,43 +520,32 @@ DrawFlame := [].{
 	}
 
 	## The same calls as a list, for a reader who cannot read or hit the boxes.
+	## Code without a name is one group, which opens to each exact address.
 	ranking : Signal(ctx, DrawFlame.Diff), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	ranking = |trees, focused, selection| {
 		rows = trees.map(|d| DrawFlame.ranked(d.right))
+		with_name = rows.map(|rs| rs.drop_if(|r| r.address))
+		addresses = rows.map(|rs| rs.keep_if(|r| r.address))
 		Engine.when(
 			rows.map(|rs| !rs.is_empty()),
 			|| Engine.element(
 				"details",
 				[Engine.class("suite-flame-ranking"), Engine.test_id("flame-ranking")],
 				[
-					Engine.element("summary", [], [Engine.text_s(rows.map(|rs| "Functions by share (${rs.len().to_str()})"))]),
-					Html.div(
-						"bench-case-list",
-						[
-							Engine.each(
-								rows.map(|rs| Engine.Rows.distinct(rs, |r| r.key)),
-								|row| Engine.element(
-									"button",
-									[
-										Engine.attr("type", "button"),
-										Engine.attr_s(
-											"aria-pressed",
-											row.field(|r| r.key).map2(
-												focused.lift_row(),
-												|key, now| if key == now {
-													"true"
-												} else {
-													"false"
-												},
-											),
-										),
-										Engine.on_click(Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)])),
-									],
-									[Html.span_s(row.field(|r| r.label), []), Html.span_s(row.field(|r| Fmt.share(r.share)), [Engine.class("mono")])],
-								),
-							),
-						],
+					Engine.element("summary", [Engine.test_id("flame-ranking-count")], [Engine.text_s(with_name.map(|rs| "Functions by share (${rs.len().to_str()})"))]),
+					ranking_list(with_name, focused, selection),
+					Engine.when(
+						addresses.map(|rs| !rs.is_empty()),
+						|| Engine.element(
+							"details",
+							[Engine.test_id("flame-addresses")],
+							[
+								Engine.element("summary", [Engine.test_id("flame-addresses-total")], [Engine.text_s(trees.map2(addresses, |d, rs| DrawFlame.nameless(d.right, rs.len())))]),
+								ranking_list(addresses, focused, selection),
+							],
+						),
+						|| Engine.text(""),
 					),
 				],
 			),
@@ -533,26 +553,17 @@ DrawFlame := [].{
 		)
 	}
 
+	nameless : Flame.Tree, U64 -> Str
+	nameless = |tree_, count| {
+		n = Flame.weight(tree_, |f| Flame.is_address(f.name))
+		"${Fmt.plural(count, "address", "addresses")} without a name, in ${Fmt.share(n.to_f64() / tree_.grand_total.max(1).to_f64())} of the total"
+	}
+
 	matched : Flame.Tree, Str -> F64
-	matched = |tree_, query| {
-		if query.is_empty() or tree_.grand_total == 0 {
-			return 0
-		}
-		var $weight = 0.U64
-		var $node = 1.U64
-		while $node < tree_.node_fn.len() {
-			if matches(Flame.fn_of(tree_, $node), query) {
-				var $parent = tree_.parent.get($node) ?? 0
-				while $parent > 0 and !matches(Flame.fn_of(tree_, $parent), query) {
-					$parent = tree_.parent.get($parent) ?? 0
-				}
-				if $parent == 0 {
-					$weight = $weight + (tree_.total.get($node) ?? 0)
-				}
-			}
-			$node = $node + 1
-		}
-		$weight.to_f64() / tree_.grand_total.to_f64()
+	matched = |tree_, query| if query.is_empty() or tree_.grand_total == 0 {
+		0
+	} else {
+		Flame.weight(tree_, |f| matches(f, query)).to_f64() / tree_.grand_total.to_f64()
 	}
 
 	## The colour of a frame by who owns the code.
@@ -688,6 +699,26 @@ DrawFlame := [].{
 	}
 }
 
+ranking_list : Signal(ctx, List(DrawFlame.Ranked)), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	where [ctx.store : () -> Engine.Reach(ctx, st)]
+ranking_list = |rows, focused, selection| Html.div(
+	"bench-case-list",
+	[
+		Engine.each(
+			rows.map(|rs| Engine.Rows.distinct(rs, |r| r.key)),
+			|row| Engine.element(
+				"button",
+				[
+					Engine.attr("type", "button"),
+					Engine.attr_s("aria-pressed", row.field(|r| r.key).map2(focused.lift_row(), |key, now| if (key == now) "true" else "false")),
+					Engine.on_click(Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)])),
+				],
+				[Html.span_s(row.field(|r| r.label), []), Html.span_s(row.field(|r| Fmt.share(r.share)), [Engine.class("mono")])],
+			),
+		),
+	],
+)
+
 ascii_lower : Str -> Str
 ascii_lower = |s| Str.from_utf8_lossy(
 	s.to_utf8().map(
@@ -766,4 +797,23 @@ expect {
 	rows = DrawFlame.choices(frames)
 	box = node_key(12, { name: "step", mod_name: "A", kind: Roc })
 	rows.map(|r| Decode.text(r, "choice")) == ["No function selected", "step · B:4", "step · A:9"] and DrawFlame.choice_id(frames, rows, box) == "3" and DrawFlame.choice_id(frames, rows, "2") == "2" and DrawFlame.choice_id(frames, rows, "").is_empty()
+}
+
+## What a collapsed graph may say about the app: a stack with names, one
+## without, and one of the host alone.
+expect {
+	page = |weights| [
+		("frames", [[("frame_id", "1"), ("name", "run"), ("module", "main"), ("kind", "platform")], [("frame_id", "2"), ("name", "scan"), ("module", "Main"), ("kind", "roc")], [("frame_id", "3"), ("name", "0x7ff01"), ("kind", "unknown")], [("frame_id", "4"), ("name", "0x7ff02"), ("kind", "unknown")], [("frame_id", "5"), ("name", "[host] outside the Roc call"), ("kind", "host")]]),
+		("stacks", [[("stack_id", "1"), ("frame_ids_json", "[1,2]")], [("stack_id", "2"), ("frame_ids_json", "[1,3,4]")], [("stack_id", "3"), ("frame_ids_json", "[5]")]]),
+		("weights", weights.map(|(stack, n)| [("stack_id", stack), ("weight", n)])),
+	]
+	built = |weights, fold| DrawFlame.tree(DrawFlame.indexed(page(weights)), "", |r| Decode.uint(r, "weight"), { fold, inverted: False })
+	said = |weights, series| DrawFlame.attribution(built(weights, False), series)
+	folded = built([("1", "6"), ("2", "3"), ("3", "1")], True)
+	said([("1", "6")], "cpu") == "All of it, 6 samples, passed through named app functions."
+		and said([("3", "2")], "allocs") == "No allocation calls were attributed to named app functions. 2 allocation calls were recorded elsewhere."
+		and said([("1", "6"), ("2", "3"), ("3", "1")], "cpu") == "6 samples of 10 samples (60.0%) passed through named app functions, and 4 samples did not. For 3 samples the recording has code of unknown origin."
+		# Collapsing keeps the whole weight, and the two addresses of one stack count once.
+		and folded.grand_total == 10 and DrawFlame.nameless(folded, 2) == "2 addresses without a name, in 30.0% of the total"
+		and DrawFlame.ranked(folded).keep_if(|r| r.address).len() == 2 and DrawFlame.ranked(folded).len() == 4
 }
