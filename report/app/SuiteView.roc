@@ -1000,8 +1000,14 @@ SuiteView := [].{
 	}
 
 	tools : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Engine.State(ctx, SuiteView.Panel) -> Elem(ctx)
-	tools = |data, inventory, panel| {
-		state = panel.signal()
+	tools = |data, inventory, panel| Engine.derive(
+		# Another target changes nothing here.
+		panel.signal().map(|s| { ..s, asked: 0 }),
+		|chosen| SuiteView.filter_bar(data.lift(), inventory.lift(), chosen, panel.lift()),
+	)
+
+	filter_bar : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, SuiteView.Panel), Engine.State(ctx, SuiteView.Panel) -> Elem(ctx)
+	filter_bar = |data, inventory, state, panel| {
 		Html.div(
 			"suite-check-tools",
 			[
@@ -1122,14 +1128,70 @@ SuiteView := [].{
 	strip : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, U64), Signal(ctx, Str), Engine.Cell(st, SuiteView.Strip), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	strip = |data, inventory, shown, current, token, place, ahead, seen, follow| {
-		rows = inventory.map(SuiteView.by_number)
-		ids = shown.map(|xs| SuiteView.by_number(xs).map(SuiteView.id_of))
-		# One mark is in the tab order: where the keyboard was, or the one shown.
-		stop = { ids, current, place: place.signal() }.Engine.Signal.map(|v| [v.place.on, v.current].find_first(|id| v.ids.contains(id)) ?? (v.ids.first() ?? 0))
-		tip = { data, rows, place: place.signal() }.Engine.Signal.map(
-			|v| match v.rows.find_first_index(|r| SuiteView.id_of(r) == v.place.tip) {
+		Engine.derive(
+			inventory.map2(shown, SuiteView.marks_of),
+			|marks| Engine.derive(
+				# One mark is in the tab order: where the keyboard was, or the one shown.
+				{ marks, current: current.lift(), place: place.signal() }.Engine.Signal.map(
+					|v| {
+						ids = SuiteView.open_ids(v.marks)
+						[v.place.on, v.current].find_first(|id| ids.contains(id)) ?? (ids.first() ?? 0)
+					},
+				),
+				|stop| SuiteView.strip_marks(
+					{ data: data.lift().lift(), inventory: inventory.lift().lift(), shown: shown.lift().lift(), current: current.lift().lift(), token: token.lift().lift(), marks: marks.lift(), stop },
+					place,
+					ahead,
+					seen.lift().lift(),
+					follow,
+				),
+			),
+		)
+	}
+
+	## A target in the strip, and whether the filters leave it.
+	Mark : { row : Decode.Row, id : U64, open : Bool }
+
+	marks_of : List(Decode.Row), List(Decode.Row) -> List(SuiteView.Mark)
+	marks_of = |all, shown| {
+		first = { left: SuiteView.by_number(shown).map(SuiteView.id_of), marks: List.with_capacity(all.len()) }
+		SuiteView.by_number(all).fold(
+			first,
+			|acc, row| {
+				id = SuiteView.id_of(row)
+				open = acc.left.first() == Ok(id)
+				left = if open {
+					acc.left.drop_first(1)
+				} else {
+					acc.left
+				}
+				{ left, marks: acc.marks.append({ row, id, open }) }
+			},
+		).marks
+	}
+
+	open_ids : List(SuiteView.Mark) -> List(U64)
+	open_ids = |marks| marks.keep_if(|m| m.open).map(|m| m.id)
+
+	expect {
+		rows = |ids| ids.map(|id| [("target_id", id)])
+		marks = SuiteView.marks_of(rows(["10", "2", "7", "1"]), rows(["7", "1"]))
+		marks.map(|m| m.id) == [1, 2, 7, 10] and SuiteView.open_ids(marks) == [1, 7]
+	}
+
+	Marked(ctx) : { data : Signal(ctx, Decode.Slice), inventory : Signal(ctx, List(Decode.Row)), shown : Signal(ctx, List(Decode.Row)), current : Signal(ctx, U64), token : Signal(ctx, Str), marks : Signal(ctx, List(SuiteView.Mark)), stop : Signal(ctx, U64) }
+
+	strip_marks : SuiteView.Marked(ctx), Engine.Cell(st, SuiteView.Strip), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	strip_marks = |v, place, ahead, seen, follow| {
+		{ data, inventory, shown, current, token, marks, stop } = v
+		# Only the mark that the reader leaves and the one they reach change.
+		tab_stop = Engine.keyed(stop.map(|id| id.to_str()), "0", "-1")
+		on_screen = Engine.keyed(current.map(|id| id.to_str()), Present("true"), Absent)
+		tip = { data, marks, place: place.signal() }.Engine.Signal.map(
+			|w| match w.marks.find_first_index(|m| m.id == w.place.tip) {
 				Err(_) => { text: "", part: 0.U64 }
-				Ok(i) => { text: SuiteView.mark_label(v.data, v.rows.get(i) ?? []), part: (i * 100) // v.rows.len() }
+				Ok(i) => { text: SuiteView.mark_label(w.data, w.marks.get(i).map_ok(|m| m.row) ?? []), part: (i * 100) // w.marks.len() }
 			},
 		)
 		Engine.element(
@@ -1163,17 +1225,16 @@ SuiteView := [].{
 						Engine.on("pointerleave", Engine.handle(|_| [place.update(|p| { ..p, tip: 0 })])),
 						Engine.on_key(
 							{ keymap: Engine.const(Engine.Keymap.prevent(["ArrowLeft", "ArrowRight", "Home", "End"].map(Engine.Chord.plain))) },
-							Engine.handle_by(ids.map2(stop, |xs, on| (xs, on)), |(xs, on), key| [place.update(|p| { ..p, on: SuiteView.strip_key(xs, on, key.heard) })]),
+							Engine.handle_by(marks.map2(stop, |xs, on| (SuiteView.open_ids(xs), on)), |(xs, on), key| [place.update(|p| { ..p, on: SuiteView.strip_key(xs, on, key.heard) })]),
 						),
 					],
 					[
 						Engine.each(
-							rows.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
+							marks.map(|xs| Engine.Rows.distinct(xs, |m| m.id.to_str())),
 							|entry| {
-								row = entry.item()
-								id = row.map(SuiteView.id_of)
-								open = ids.lift_row().map2(id, |xs, n| xs.contains(n))
-								here = current.lift_row().map2(id, |at, n| at == n)
+								row = entry.item().map(|m| m.row)
+								id = entry.item().map(|m| m.id)
+								open = entry.item().map(|m| m.open)
 								href = row.map2(token.lift_row(), SuiteView.target_href)
 								reading = data.lift_row().map2(row, Outcome.target)
 								when_ = |cond, value| cond.map(
@@ -1202,19 +1263,9 @@ SuiteView := [].{
 											),
 										),
 										Engine.attr_presence("aria-disabled", when_(open.map(|yes| !yes), "true")),
-										Engine.attr_presence("aria-current", when_(here, "true")),
+										Engine.attr_presence("aria-current", on_screen.select()),
 										Engine.attr_s("aria-label", data.lift_row().map2(row, SuiteView.mark_label)),
-										Engine.attr_s(
-											"tabindex",
-											stop.lift_row().map2(
-												id,
-												|at, n| if at == n {
-													"0"
-												} else {
-													"-1"
-												},
-											),
-										),
+										Engine.attr_s("tabindex", tab_stop.select()),
 										Engine.on("pointerenter", Engine.handle_by(id.map2(href, |n, to| (n, to)), |(n, to), _| [place.update(|p| { ..p, tip: n }), ahead.set(to)])),
 										Engine.on("focus", Engine.handle_by(id, |n, _| [place.set({ on: n, tip: n })])),
 										Engine.on("blur", Engine.handle(|_| [place.update(|p| { ..p, tip: 0 })])),
@@ -1267,14 +1318,17 @@ SuiteView := [].{
 					["#", "Name", "Result", "Time"].map(|word| Engine.element("span", [], [Engine.text(word)])),
 				),
 			),
-			Engine.each(
-				shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
-				|entry| SuiteView.check_row(data.lift_row(), entry.item(), current.lift_row(), token.lift_row(), ahead, seen.lift_row(), follow),
-			),
+			{
+				on_screen = Engine.keyed(current.map(|id| id.to_str()), Present("true"), Absent)
+				Engine.each(
+					shown.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "target_id"))),
+					|entry| SuiteView.check_row(data.lift_row(), entry.item(), on_screen.select(), token.lift_row(), ahead, seen.lift_row(), follow),
+				)
+			},
 		],
 	)
 
-	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, U64), Signal(ctx, Str), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
+	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, [Present(Str), Absent]), Signal(ctx, Str), Engine.Cell(st, Str), Signal(ctx, p), (p, Engine.Click -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	check_row = |data, item, current, token, ahead, seen, follow| {
 		href = item.map2(token, SuiteView.target_href)
@@ -1285,17 +1339,7 @@ SuiteView := [].{
 				Engine.class("suite-target"),
 				Engine.ref_s(item.map(|r| SuiteView.row_ref(Decode.text(r, "target_id")))),
 				Engine.test_id("suite-target"),
-				Engine.attr_presence(
-					"aria-current",
-					current.map2(
-						item,
-						|at, r| if at == SuiteView.id_of(r) {
-							Present("true")
-						} else {
-							Absent
-						},
-					),
-				),
+				Engine.attr_presence("aria-current", current),
 				Engine.on("pointerenter", Engine.handle_by(href, |to, _| [ahead.set(to)])),
 				Engine.on("focus", Engine.handle_by(href, |to, _| [ahead.set(to)])),
 				Engine.on_click(Engine.handle_by(seen, follow)),

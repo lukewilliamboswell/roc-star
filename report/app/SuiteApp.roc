@@ -21,7 +21,7 @@ SuiteApp := [].{
 	## One answer of the server. `problem` says why `content` is older than the
 	## last request. The answer for the run is one entry, and each check has its
 	## own: the state of the run is never read out of the answer for a check.
-	Entry : { path : Str, token : Str, revision : U64, content : Api.Load, problem : Str }
+	Entry : { path : Str, token : Str, revision : U64, content : Api.Load, problem : Str, version : U64 }
 
 	## How the reader came to what is shown, which decides where the focus and
 	## the scroll position go. `Stay` leaves the focus where it is. `Back` names
@@ -92,14 +92,24 @@ SuiteApp := [].{
 			_ => asked
 		}
 		same = |e| e.path == fresh.path and e.token == fresh.token
-		before = cache.find_first(same).map_ok(|e| e.content) ?? Waiting
-		entry = match (fresh.content, before) {
+		held_before = cache.find_first(same)
+		before = held_before.map_ok(|e| e.content) ?? Waiting
+		filled = match (fresh.content, before) {
 			(Failed(why), Loaded(_)) => if Api.can_retry(why) {
 				{ ..fresh, content: before, problem: why }
 			} else {
 				fresh
 			}
 			_ => fresh
+		}
+		number = held_before.map_ok(|e| e.version) ?? 0
+		entry = {
+			..filled,
+			version: if number > 0 and filled.content == before {
+				number
+			} else {
+				number + 1
+			},
 		}
 		# An answer that is already there keeps its place: the first is the oldest.
 		if cache.any(same) {
@@ -141,8 +151,8 @@ SuiteApp := [].{
 	}
 
 	expect {
-		check = |n| { path: "/api/solve/${n.to_str()}", token: "k", revision: 0, content: Loaded([]), problem: "" }
-		run = |status| { path: Route.run_api, token: "k", revision: 0, content: Loaded([("run_meta", [[("status", status)]])]), problem: "" }
+		check = |n| { path: "/api/solve/${n.to_str()}", token: "k", revision: 0, content: Loaded([]), problem: "", version: 0 }
+		run = |status| { path: Route.run_api, token: "k", revision: 0, content: Loaded([("run_meta", [[("status", status)]])]), problem: "", version: 0 }
 		names = |cache| cache.map(|e| e.path)
 		full = [run("ok")].concat([1.U64, 2, 3, 4, 5, 6, 7, 8].map(check))
 		first = Route.parse("#/solve/1?token=k")
@@ -196,8 +206,8 @@ SuiteApp := [].{
 
 	expect {
 		listed = [1.U64, 2, 3].map(|n| [("target_id", n.to_str()), ("kind", "solve"), ("name", "c")])
-		run = |status| { path: Route.run_api, token: "k", revision: 0, content: Loaded([("run_meta", [[("status", status)]]), ("targets", listed)]), problem: "" }
-		own = { path: "/api/solve/2", token: "k", revision: 0, content: Loaded([]), problem: "" }
+		run = |status| { path: Route.run_api, token: "k", revision: 0, content: Loaded([("run_meta", [[("status", status)]]), ("targets", listed)]), problem: "", version: 0 }
+		own = { path: "/api/solve/2", token: "k", revision: 0, content: Loaded([]), problem: "", version: 0 }
 		paths = |cache| SuiteApp.asks({ loc: Route.parse("#/solve/2?token=k"), cache, refresh: 0, ahead: "", all: listed, shown: listed }).map(|a| a.path)
 		paths([]) == ["/api/solve/2", Route.run_api]
 			and paths([run("ok"), own]) == ["/api/solve/2", Route.run_api, "/api/solve/3", "/api/solve/1"]
@@ -378,26 +388,80 @@ SuiteApp := [].{
 	view : SuiteApp.Cells(st), Str -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st), ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	view = |cells, shortcut| {
+		kept = |path_of| |loc, cache| SuiteApp.keep(cache, path_of(loc), loc.token)
+		# Each value here is read in many places, and a signal alone is worked out
+		# again for every reader. `derive` does it once, and only for a change.
+		Engine.derive(
+			cells.location.signal().map2(cells.cache.signal(), kept(|_| Route.run_api)),
+			|whole| Engine.derive(
+				cells.panel.signal().map(|s| { ..s, asked: 0 }),
+				|filters| Engine.derive(
+					whole.lift().map2(filters, SuiteApp.lists_of),
+					|lists| Engine.derive(
+						{ loc: cells.location.signal(), run: whole.lift().lift().map(|k| Api.contents(k.load)), lists, panel: cells.panel.signal(), wide: cells.wide.signal(), picked: cells.picked.signal() }.Engine.Signal.map(
+							|v| SuiteApp.place({ loc: v.loc, run: v.run, all: v.lists.all, shown: v.lists.shown, panel: v.panel, wide: v.wide, picked: v.picked }),
+						),
+						|at| Engine.derive(
+							at.map2(cells.cache.signal(), kept(Route.api)),
+							|own| {
+								run = whole.lift().lift().lift().lift()
+								Engine.derive(
+									{ at: at.lift(), own, run }.Engine.Signal.map(|v| SuiteApp.current_target(SuiteApp.nearest(v.own.load, Api.contents(v.run.load)), v.at)),
+									|here| SuiteApp.report(cells, shortcut, { run_answer: run.lift().map(|k| k.load), token: run.lift().map(|k| k.token), lists: lists.lift().lift().lift(), at: at.lift().lift(), answer: own.lift().map(|k| k.load), here }),
+								)
+							},
+						),
+					),
+				),
+			),
+		)
+	}
+
+	## An answer and which one it is. Two of them are the same when nothing new
+	## was stored, so nobody compares the rows of a large run to find that out.
+	Kept := { path : Str, token : Str, version : U64, load : Api.Load }.{
+		is_eq : SuiteApp.Kept, SuiteApp.Kept -> Bool
+		is_eq = |a, b| a.version == b.version and a.path == b.path and a.token == b.token
+	}
+
+	keep : List(SuiteApp.Entry), Str, Str -> SuiteApp.Kept
+	keep = |cache, path, token| match SuiteApp.lookup(cache, path, token) {
+		Ok(e) => { path, token, version: e.version, load: e.content }
+		Err(_) => { path, token, version: 0, load: Waiting }
+	}
+
+	Lists : { inventory : List(Decode.Row), all : List(Decode.Row), shown : List(Decode.Row) }
+
+	lists_of : SuiteApp.Kept, SuiteView.Panel -> SuiteApp.Lists
+	lists_of = |whole, s| {
+		run = Api.contents(whole.load)
+		inventory = Decode.rows(run, "targets")
+		all = SuiteView.in_order(run, inventory, s)
+		{ inventory, all, shown: SuiteView.visible(run, all, s.filter, s.outcome, s.query) }
+	}
+
+	## The header is right before the target's own answer is there.
+	nearest : Api.Load, Decode.Slice -> Decode.Slice
+	nearest = |own, run| match own {
+		Loaded(data) => data
+		_ => run
+	}
+
+	Seen(ctx) : { run_answer : Signal(ctx, Api.Load), token : Signal(ctx, Str), lists : Signal(ctx, SuiteApp.Lists), at : Signal(ctx, Route.Location), answer : Signal(ctx, Api.Load), here : Signal(ctx, Decode.Row) }
+
+	report : SuiteApp.Cells(st), Str, SuiteApp.Seen(ctx) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st), ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
+	report = |cells, shortcut, seen_by_all| {
+		{ run_answer, token, lists, at, answer, here } = seen_by_all
 		location = cells.location.signal()
 		cache = cells.cache.signal()
 		panel = cells.panel.signal()
 		wide = cells.wide.signal()
-		run_answer = location.map2(cache, |loc, stored| SuiteApp.held(stored, Route.run_api, loc.token))
 		run = run_answer.map(Api.contents)
-		inventory = run.map(|doc| Decode.rows(doc, "targets"))
-		all = { run, inventory, panel }.Engine.Signal.map(|v| SuiteView.in_order(v.run, v.inventory, v.panel))
-		shown = { run, all, panel }.Engine.Signal.map(|v| SuiteView.visible(v.run, v.all, v.panel.filter, v.panel.outcome, v.panel.query))
-		at = { loc: location, run, all, shown, panel, wide, picked: cells.picked.signal() }.Engine.Signal.map(SuiteApp.place)
-		answer = at.map2(cache, |loc, stored| SuiteApp.held(stored, Route.api(loc), loc.token))
-		# The header is right before the target's own answer is there.
-		about = answer.map2(
-			run,
-			|own, whole| match own {
-				Loaded(data) => data
-				_ => whole
-			},
-		)
-		here = about.map2(at, SuiteApp.current_target)
+		inventory = lists.map(|l| l.inventory)
+		all = lists.map(|l| l.all)
+		shown = lists.map(|l| l.shown)
+		about = answer.map2(run, SuiteApp.nearest)
 		mode = { loc: location, at, run: run_answer, all, wide, expanded: cells.expanded.signal() }.Engine.Signal.map(SuiteApp.mode_of)
 		frame = mode.map(SuiteApp.frame_of)
 		stale = at.map2(cache, |loc, stored| [Route.api(loc), Route.run_api].map(|p| SuiteApp.lookup(stored, p, loc.token).map_ok(|entry| entry.problem) ?? "").find_first(|why| !why.is_empty()) ?? "")
@@ -545,7 +609,7 @@ SuiteApp := [].{
 										},
 										Engine.react(
 											|a, result| {
-												fresh = { path: a.path, token: a.token, revision: a.revision, content: Api.from(a.path, result), problem: "" }
+												fresh = { path: a.path, token: a.token, revision: a.revision, content: Api.from(a.path, result), problem: "", version: 0 }
 												[cells.cache.update(|xs| SuiteApp.store(xs, fresh))]
 											},
 										),
@@ -562,7 +626,7 @@ SuiteApp := [].{
 				Engine.watch_changes(cells.shell.signal(), |shell| [Engine.command(Engine.storage_set(Local, { key: SuiteApp.shell_key, value: shell }))], Engine.ignore({})),
 				Engine.watch(title, |text| [Engine.command(Engine.title(text))], Engine.ignore({})),
 				SuiteApp.navigation(location, run, mode, cells),
-				SuiteApp.main_area({ location, at, run_answer, run, inventory, all, shown, answer, about, here, stale, mode, shortcut, cells }),
+				SuiteApp.main_area({ token, location, at, run_answer, run, inventory, all, shown, answer, about, here, stale, mode, shortcut, cells }),
 				# After the menus, which take the focus back when they close.
 				Engine.watch_changes(cells.moves.signal(), SuiteApp.arrival, Engine.ignore({})),
 				Engine.watch_changes(
@@ -661,6 +725,9 @@ SuiteApp := [].{
 	}
 
 	Area(ctx, st) : {
+		# The token of the run's answer. Each row reads it, so it must not change
+		# with the address.
+		token : Signal(ctx, Str),
 		location : Signal(ctx, Route.Location),
 		at : Signal(ctx, Route.Location),
 		run_answer : Signal(ctx, Api.Load),
@@ -697,8 +764,7 @@ SuiteApp := [].{
 	main_area : SuiteApp.Area(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st), ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	main_area = |p| {
-		{ location, at, run_answer, run, inventory, shown, stale, mode, shortcut, cells, .. } = p
-		token = location.map(|loc| loc.token)
+		{ token, location, at, run_answer, run, inventory, shown, stale, mode, shortcut, cells, .. } = p
 		is_in = |names| mode.map(|m| names.contains(m))
 		front = mode.map2(
 			run_answer,
@@ -1153,16 +1219,26 @@ SuiteApp := [].{
 	pager : SuiteApp.Pager(ctx, st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	pager = |p| {
-		near = { all: p.all, shown: p.shown, current: p.current }.Engine.Signal.map(|v| SuiteApp.neighbours(v.all, v.shown, v.current))
-		beyond = |row, side| { all: p.all, shown: p.shown, row }.Engine.Signal.map(|v| !side(SuiteApp.neighbours(v.all, v.shown, SuiteView.id_of(v.row))).is_empty())
-		previous = near.map(|n| n.previous)
-		next = near.map(|n| n.next)
-		Html.div(
-			"suite-pager",
-			[
-				SuiteApp.step_link({ id: "previous", symbol: "←", label: "Previous", row: previous, beyond: beyond(previous, |n| n.previous), run: p.run, token: p.token, cells: p.cells }),
-				SuiteApp.step_link({ id: "next", symbol: "→", label: "Next", row: next, beyond: beyond(next, |n| n.next), run: p.run, token: p.token, cells: p.cells }),
-			],
+		near = { all: p.all, shown: p.shown, current: p.current }.Engine.Signal.map(
+			|v| {
+				{ previous, next } = SuiteApp.neighbours(v.all, v.shown, v.current)
+				{
+					previous,
+					next,
+					before: !SuiteApp.neighbours(v.all, v.shown, SuiteView.id_of(previous)).previous.is_empty(),
+					after: !SuiteApp.neighbours(v.all, v.shown, SuiteView.id_of(next)).next.is_empty(),
+				}
+			},
+		)
+		Engine.derive(
+			near,
+			|n| Html.div(
+				"suite-pager",
+				[
+					SuiteApp.step_link({ id: "previous", symbol: "←", label: "Previous", row: n.map(|x| x.previous), beyond: n.map(|x| x.before), run: p.run.lift(), token: p.token.lift(), cells: p.cells }),
+					SuiteApp.step_link({ id: "next", symbol: "→", label: "Next", row: n.map(|x| x.next), beyond: n.map(|x| x.after), run: p.run.lift(), token: p.token.lift(), cells: p.cells }),
+				],
+			),
 		)
 	}
 
