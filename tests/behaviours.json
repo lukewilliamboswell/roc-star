@@ -6288,6 +6288,17 @@
       ]
     },
     {
+      "id": "REL-01",
+      "promise": "Release notes preserve the heading hierarchy and leave code blocks intact on GitHub.",
+      "because": "The publisher renders the notes before uploading them.",
+      "tests": [
+        {
+          "file": "scripts/render_release_notes.roc",
+          "name": "release_subsections"
+        }
+      ]
+    },
+    {
       "id": "HAR-01",
       "promise": "The behaviour runner checks each requested row name, runs measurements alone and excuses only the mismatches a known defect describes.",
       "because": "A row cannot check the runner that decides whether it passed.",
