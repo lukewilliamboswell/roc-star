@@ -1048,6 +1048,10 @@ SELECT CASE t.status
                EXISTS (SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code = 'fuzz_build_required')
                OR EXISTS (SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'fuzz_build_required')
            ) THEN 'artifact_or_environment_drift'
+           -- The benchmark declares a limit that its own sizes cannot check.
+           WHEN t.kind = 'bench_workload' AND EXISTS (
+               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'max_growth_cannot_be_checked'
+           ) THEN 'spec_or_invariant_defect'
            WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
                SELECT 1 FROM v_bench_health b WHERE b.target_id = t.target_id AND (b.machine_busy = 1 OR abs(coalesce(b.sentinel_drift, 0.0)) > 0.05)
            ) THEN 'artifact_or_environment_drift'
@@ -1055,10 +1059,6 @@ SELECT CASE t.status
                SELECT 1 FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage = 'setup'
            ) THEN 'spec_or_invariant_defect'
            WHEN t.kind IN ('bench_workload', 'bench_scenario') AND t.status = 'finding' THEN 'code_defect'
-           -- The benchmark declares a limit that its own sizes cannot check.
-           WHEN t.kind = 'bench_workload' AND EXISTS (
-               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'max_growth_cannot_be_checked'
-           ) THEN 'spec_or_invariant_defect'
            WHEN t.status NOT IN ('error', 'finding') AND EXISTS (
                SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'stacks_incomplete'
            ) THEN 'artifact_or_environment_drift'

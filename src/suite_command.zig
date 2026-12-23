@@ -3622,14 +3622,14 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             "unsettled_growth_fit"
         else
             t.status;
-        t.repair_class = if (t.machine_busy or (t.sentinel_drift != null and @abs(t.sentinel_drift.?) > 0.05) or caveatHasCode(caveats.items, "instrumented"))
+        t.repair_class = if (caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
+            "spec_or_invariant_defect"
+        else if (t.machine_busy or (t.sentinel_drift != null and @abs(t.sentinel_drift.?) > 0.05) or caveatHasCode(caveats.items, "instrumented"))
             "artifact_or_environment_drift"
         else if (setup_fail)
             "spec_or_invariant_defect"
         else if (std.mem.eql(u8, t.status, "finding"))
             "code_defect"
-        else if (caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
-            "spec_or_invariant_defect"
         else
             "resource_or_horizon_ceiling";
         return;
@@ -5366,6 +5366,33 @@ test "Skipped, mixed and incomplete evidence remains visible in SQL, footer, Mar
     for ([_][]const u8{ "necessity_skipped_claims", "vacuity_incomplete_claims", "conditional_models" }) |key| {
         try std.testing.expectEqual(@as(i64, 1), summary.get(key).?.integer);
     }
+}
+
+test "uncheckable growth limit stays a spec defect in reports even when instrumented or noisy" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try testSuiteDbPath(dir, "busy-uncheckable.sqlite");
+    defer std.testing.allocator.free(path);
+    {
+        var writer = try db.Database.create(path);
+        defer writer.close();
+        try writer.exec(
+            \\UPDATE run_meta SET status='findings', executable='./suite', instrumented=1 WHERE id=1;
+            \\INSERT INTO targets(target_id,seq_order,name,kind,status,trust_level,validity_json) VALUES
+            \\ (1,1,'too few sizes','bench_workload','inconclusive','caveat','{"machine_busy":true,"sentinel_drift":0.12}');
+            \\INSERT INTO notes(target_id,severity,code,message) VALUES
+            \\ (1,'caveat','instrumented','instrumented'),
+            \\ (1,'caveat','max_growth_cannot_be_checked','max_growth Linear cannot be checked.');
+        );
+        try writer.finish();
+    }
+    var ro = try db.Database.openReadOnly(path);
+    defer ro.close();
+    const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
+    try std.testing.expect(std.mem.indexOf(u8, md, "[spec_or_invariant_defect] too few sizes (bench_workload)") != null);
 }
 
 test "the files of a run do not depend on the length of the working directory" {
