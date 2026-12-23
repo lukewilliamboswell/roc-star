@@ -60,7 +60,7 @@ pub fn endWithSupervisor(stop: ?*const fn () callconv(.c) void) void {
     _ = std.c.sigfillset(&every);
     _ = pthread_sigmask(std.c.SIG.BLOCK, &every, &before);
     defer _ = pthread_sigmask(std.c.SIG.SETMASK, &before, null);
-    const thread = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, watch, .{ above.?, stop }) catch return;
+    const thread = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, watch, .{ above.?, stop }) catch return;
     thread.detach();
 }
 
