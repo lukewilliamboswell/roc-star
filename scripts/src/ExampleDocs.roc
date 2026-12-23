@@ -141,11 +141,12 @@ ExampleDocs := [].{
 			_ => Err(NotExact)
 		}
 
-	## The options of the `roc build` that an example documents.
+	## The shared suite's schema accepts build modes but excludes debug symbols.
+	## test-examples runs the documented commands verbatim for source profiles.
 	build_args : Example -> List(Str)
 	build_args = |example|
 		match example.commands.keep_if(|command| Script.starts_with(command.run, "roc build ")) {
-			[first, ..] => Str.split_on(first.run, " ").keep_if(|word| Script.starts_with(word, "--"))
+			[first, ..] => Str.split_on(first.run, " ").keep_if(|word| Script.starts_with(word, "--") and word != "--debug")
 			[] => []
 		}
 

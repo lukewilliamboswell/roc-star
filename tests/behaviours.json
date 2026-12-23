@@ -6319,6 +6319,19 @@
       ]
     },
     {
+      "id": "REL-03",
+      "promise": "The shared examples archive preserves the fuzz build mode, runs ten-second campaigns and checks the benchmark listing without skipping cases.",
+      "because": "The packaging test checks the generated spec and the release dry run exercises the archive and the original commands separately.",
+      "tests": [
+        {
+          "file": "scripts/tooling_integration_tests.roc"
+        },
+        {
+          "file": ".github/workflows/release.yml"
+        }
+      ]
+    },
+    {
       "id": "HAR-01",
       "promise": "The behaviour runner checks each requested row name, runs measurements alone and excuses only the mismatches a known defect describes.",
       "because": "A row cannot check the runner that decides whether it passed.",

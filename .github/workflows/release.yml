@@ -481,6 +481,8 @@ jobs:
           RP_NAME: roc-star
           RP_OUTPUT: ${{ github.workspace }}/.release/shared-suite
           RP_DIRECTORY: ${{ runner.temp }}/shared-suite-evidence
+          # The examples request ten seconds of exploration before reporting.
+          RP_CASE_TIMEOUT_MS: '20000'
           SHARED_TESTER: ${{ steps.shared-suite.outputs.binary }}
         run: |
           mkdir -p "$RP_OUTPUT"

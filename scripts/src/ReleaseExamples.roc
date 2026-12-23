@@ -148,6 +148,11 @@ ReleaseExamples := [].{
 					members = TargetSuites.members(suites, item.name)
 					selections = if (members.is_empty()) [{ name: "", expected_failure: item.expected_failure }] else members
 					var $checks = []
+					replay_skip = shared_skip(item.skip_seed, item.name, "seed", notes)?
+					fuzz_skip = shared_skip(item.skip_fuzz, item.name, "fuzz", notes)?
+					# Only a standalone workload has no input. Keep issue-backed
+					# skips visible so they still block compatibility.
+					workload = members.is_empty() and workload_note(replay_skip) and workload_note(fuzz_skip)
 					for member in selections {
 						corpus_name = if (member.name.is_empty()) item.name else "${item.name}/${member.name}"
 						seed = "${metadata}/corpus/${corpus_name}/seed"
@@ -161,12 +166,12 @@ ReleaseExamples := [].{
 							return Err(ArchivedExampleMustPass(corpus_name))
 						}
 						target = if (!member.name.is_empty()) member.name else item.target.map_err(|_| MissingTargetName(item.name))?
-						replay_skip = shared_skip(item.skip_seed, item.name, "seed", notes)?
-						fuzz_skip = shared_skip(item.skip_fuzz, item.name, "fuzz", notes)?
-						$checks = $checks.concat([
-							{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: replay_skip },
-							shared_campaign_case(selector, suffix, corpus, target, fuzz_skip),
-						])
+						if !workload {
+							$checks = $checks.concat([
+								{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: replay_skip },
+								shared_campaign_case(selector, suffix, corpus, target, fuzz_skip),
+							])
+						}
 					}
 					example = examples.keep_if(|entry| entry.path == item.path).first()?
 					# What the comment tells a reader to run, with the output it prints.
@@ -180,6 +185,9 @@ ReleaseExamples := [].{
 							}
 							_ => {}
 						}
+					}
+					if workload and !$checks.any(|check| check.args == ["bench", "--list"] and !check.stdout.is_empty()) {
+						return Err(MissingBenchmarkListing(item.name))
 					}
 					$apps = $apps.append({ path: item.path, build_args: ExampleDocs.build_args(example), cases: $checks })
 				}
@@ -448,6 +456,11 @@ shared_campaign_case = |selector, suffix, corpus, target, fuzz_skip|
 		_ =>
 			{ name: "smoke${suffix}", args: selector.concat(["run", corpus, "--time=1", "--seed=1"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: fuzz_skip }
 	}
+
+workload_note = |skip| match skip {
+	Ok(note) => note.issue == "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/performance.adoc"
+	Err(Missing) => Bool.False
+}
 
 shared_skip = |disabled, name, operation, notes| {
 	if !disabled {
