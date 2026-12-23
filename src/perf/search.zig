@@ -844,6 +844,10 @@ fn clearSlots() void {
 
 /// After each kept input of the exploration process.
 pub fn observe(input: []const u8, costs: Costs) void {
+    observeWith(input, costs, confirm);
+}
+
+fn observeWith(input: []const u8, costs: Costs, again: *const fn ([]const u8, Costs, u32) Costs) void {
     if (!searching) return;
     clearSlots();
     execs += 1;
@@ -865,7 +869,7 @@ pub fn observe(input: []const u8, costs: Costs) void {
             var class_value = v;
             if (suite_frontier and v > st.class_cost[c] and noisy(s.metric)) {
                 if (confirmed == null) {
-                    confirmed = confirm(input, costs, 3);
+                    confirmed = again(input, costs, 3);
                     confirmations += 1;
                 }
                 class_value = specValue(s, confirmed.?, len);
@@ -884,7 +888,7 @@ pub fn observe(input: []const u8, costs: Costs) void {
         var used = costs;
         if (noisy(s.metric)) {
             if (confirmed == null) {
-                confirmed = confirm(input, costs, 3);
+                confirmed = again(input, costs, 3);
                 confirmations += 1;
             }
             used = confirmed.?;
@@ -919,6 +923,11 @@ pub fn observe(input: []const u8, costs: Costs) void {
 }
 
 test "without cost feedback a dearer input is recorded and does not steer" {
+    const noConfirm = struct {
+        fn call(_: []const u8, _: Costs, _: u32) Costs {
+            unreachable;
+        }
+    }.call;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const before = .{ worst_dir, feedback, spec_count, specs[0], searching };
@@ -938,7 +947,7 @@ test "without cost feedback a dearer input is recorded and does not steer" {
         for ([_]u64{ 5, 3, 9 }, [_]bool{ true, false, true }) |allocs, dearer| {
             var costs: Costs = .{};
             costs.set(.allocs, allocs);
-            observe("input", costs);
+            observeWith("input", costs, noConfirm);
             // A slot that is set is what libFuzzer sees as new coverage.
             try std.testing.expectEqual(steers and dearer, std.mem.indexOfScalar(u8, &slot_counters, 1) != null);
         }
