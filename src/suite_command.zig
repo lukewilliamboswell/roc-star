@@ -4883,9 +4883,11 @@ test "model mutation worker distinguishes reductions, bounded misses, crashes an
     {
         var script: std.ArrayList(u8) = .empty;
         try script.appendSlice(a, "#!/bin/sh\nif test \"$2\" = check; then\ncase \"$4\" in\n");
+        try testMutantFrames(a, &script, 0, .fuzz_report, "{\"outcome\":\"passed\"}", 0, "d=${6#--report-dir=}; mkdir -p \"$d\" && printf m1 > \"$d/example-0.bin\"; exit 0");
+        try testMutantFrames(a, &script, 1, .fuzz_report, "{\"outcome\":\"finding\",\"examples\":[{\"outcome\":\"timeout\",\"finding_kind\":\"timeout\"}]}", 2, "d=${6#--report-dir=}; mkdir -p \"$d\" && printf m1 > \"$d/example-0.bin\"; exit 1");
+        try testMutantFrames(a, &script, 2, .fuzz_report, "{\"outcome\":\"finding\",\"examples\":[{\"outcome\":\"failed\",\"finding_kind\":\"assertion\"}]}", 2, "d=${6#--report-dir=}; mkdir -p \"$d\" && printf m2 > \"$d/example-0.bin\"; exit 1");
+        try script.appendSlice(a, "esac\nelif test \"$2\" = replay; then\ncase \"$5\" in\n");
         try testMutantFrames(a, &script, 0, .fuzz_report, "{\"outcome\":\"passed\"}", 0, "exit 0");
-        try testMutantFrames(a, &script, 1, .fuzz_report, "{\"outcome\":\"finding\",\"examples\":[{\"outcome\":\"timeout\",\"finding_kind\":\"timeout\"}]}", 2, "exit 1");
-        try testMutantFrames(a, &script, 2, .fuzz_report, "{\"outcome\":\"finding\",\"examples\":[{\"outcome\":\"failed\",\"finding_kind\":\"assertion\"}]}", 2, "exit 1");
         try script.appendSlice(a, "esac\nfi\ncase \"$4\" in\n");
         try testModelFrames(a, &script, 0, "Holds", "Exhausted", 0, "exit 0");
         try testModelFrames(a, &script, 1, "PorUnsound", "", 2, "exit 1");
@@ -4973,8 +4975,9 @@ test "a supervised worker's stream is recorded in order and its member graded by
         .{ .name = "two-verdicts", .status = .@"error", .reason = .record_error, .stopped_by = .host },
         .{ .name = "no-verdict-exit-0", .status = .@"error", .reason = .no_verdict },
         .{ .name = "finding-verdict-then-exit-0", .status = .@"error", .reason = .verdict_exit_mismatch },
-        // It named no failure, so another program may have ended it.
-        .{ .name = "no-verdict-exit-1", .status = .@"error", .reason = .exit_code, .stopped_by = .signal },
+        // It named no failure: on Windows `taskkill` ends with exit status 1
+        // (`outside`), while on POSIX an unadorned `exit(1)` has unknown cause.
+        .{ .name = "no-verdict-exit-1", .status = .@"error", .reason = .exit_code, .stopped_by = if (native.windows) .signal else null },
         .{ .name = "truncated", .status = .@"error", .reason = .truncated_frame },
         .{ .name = "invalid-tag", .status = .@"error", .reason = .host_error, .stopped_by = .host },
         .{ .name = "too-large", .status = .@"error", .reason = .host_error, .stopped_by = .host },
