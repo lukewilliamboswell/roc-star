@@ -2,6 +2,8 @@
 //! always bound as data. Only this module chooses tables and columns.
 const std = @import("std");
 const db = @import("report_db.zig");
+const reasons = @import("suite_reasons.zig");
+const stacks_needed = @import("perf/model.zig").stacks_needed;
 const wire = @import("suite_wire.zig");
 const Tag = wire.Tag;
 const Allocator = std.mem.Allocator;
@@ -86,7 +88,7 @@ pub const State = struct {
             .model_events => try insert(a, d, "model_events", "target_id", target, "event_name times_enabled times_taken times_disabled self_loops rules_violated_json rules_reached_json", parsed),
             .model_trace_steps => {
                 const trace = try self.traceId(d, get(parsed, "trace_id")) orelse return error.MissingTraceId;
-                try insert(a, d, "model_trace_steps", "target_id,trace_id", .{ target, trace }, "trace_purpose rule_name step_idx event_name state_before_json state_after_json diff_json enabled_events_json disabled_events_json rules_triggered_json", parsed);
+                try insert(a, d, "model_trace_steps", "target_id,trace_id", .{ target, trace }, "trace_purpose rule_name step_idx event_name state_before_json state_after_json diff_json enabled_events_json disabled_events_json rules_triggered_json enabled_state", parsed);
             },
             .model_abstract_edges => try insert(a, d, "model_abstract_edges", "target_id", target, "from_state_id from_label from_depth to_state_id to_label to_depth event_name transition_count is_init is_at_rest is_stranded_scc on_counterexample", parsed),
             .solve_start => {
@@ -106,7 +108,7 @@ pub const State = struct {
                     "solve_claims",
                     "target_id,wall_ns,certified,certify_requested,vacuous",
                     .{ target, wall_ns orelse 0, certified, certify_requested, vacuous },
-                    "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message proof_steps unsat_core_json dropped_hypotheses_json vacuity_status necessity_status expect_mode diagnostic_json",
+                    "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message proof_steps unsat_core_json dropped_hypotheses_json ranges_json vacuity_status necessity_status expect_mode diagnostic_json",
                     parsed,
                 );
                 try self.claims.putNoClobber(gpa, index, d.lastInsertRowId());
@@ -141,7 +143,8 @@ pub const State = struct {
                 "UPDATE run_meta SET floor_insns=?1,floor_cycles=?2,floor_ns=?3,floor_insns_mad=?4,floor_tolerance=?5,instruction_jitter=?6,large_blocks_enabled=?7,debug_info=?8 WHERE id=1",
                 .{ int(get(parsed, "floor_insns")), int(get(parsed, "floor_cycles")), number(get(parsed, "floor_ns")), number(get(parsed, "floor_insns_mad")), number(get(parsed, "floor_tolerance")), number(get(parsed, "instruction_jitter")), boolean(get(parsed, "large_blocks_enabled")), boolean(get(parsed, "debug_info")) },
             ),
-            .worker_note => try workerNote(a, d, target, parsed),
+            // A repeated measurement says nothing about the recorded one.
+            .worker_note => if (self.probe_seq == 0) try workerNote(a, d, target, parsed),
             .mutant_summary => try mutantSummary(d, target, parsed),
             .mutant_result => try mutantResult(a, d, target, parsed),
             else => unreachable,
@@ -200,7 +203,8 @@ pub const State = struct {
                 \\ OR EXISTS (SELECT 1 FROM fuzz_worst_frontier WHERE target_id=f.target_id AND witness_id=?2))
             , .{ target, witness });
         }
-        try saveWeights(d, "profile_weights", "target_id", target, self.probe_seq, assets.stacks, get(report, "profiles"));
+        const profiles = get(report, "profiles");
+        try saveWeights(d, "profile_weights", "target_id", target, self.probe_seq, assets.stacks, profiles);
         const coverage = get(report, "coverage");
         for (rows(get(coverage, "lines"))) |line| {
             const module = str(get(line, "module")) orelse continue;
@@ -211,22 +215,11 @@ pub const State = struct {
             const frame = try saveFrame(d, f);
             try d.run("INSERT OR IGNORE INTO profile_coverage_functions(target_id,frame_id,edges_total,edges_hit,probe_seq) VALUES (?1,?2,?3,?4,?5)", .{ target, frame, int(get(f, "edges")), int(get(f, "edges_hit")), self.probe_seq });
         }
-        try d.run(
-            \\INSERT INTO profile_coverage_lines(target_id,probe_seq,source_id,line,hits,cpu_samples,alloc_bytes)
-            \\SELECT ?1,?2,s.source_id,f.line,NULL,
-            \\       sum(CASE WHEN w.series='cpu' THEN w.weight ELSE 0 END),
-            \\       sum(CASE WHEN w.series='alloc_bytes' THEN w.weight ELSE 0 END)
-            \\FROM profile_weights AS w
-            \\JOIN stacks AS k USING(stack_id)
-            \\JOIN frames AS f ON f.frame_id=json_extract(k.frame_ids_json,'$[#-1]')
-            \\JOIN source_files AS s ON s.module=f.module
-            \\WHERE w.target_id=?1 AND w.probe_seq=?2 AND f.line>0 AND w.series IN ('cpu','alloc_bytes')
-            \\AND s.source_id=(SELECT s2.source_id FROM source_files s2 WHERE s2.module=f.module ORDER BY (CASE WHEN s2.path LIKE 'platform/%' OR s2.path LIKE '%/platform/%' THEN 1 ELSE 0 END), s2.source_id DESC LIMIT 1)
-            \\GROUP BY s.source_id,f.line
-            \\ON CONFLICT(target_id,probe_seq,source_id,line) DO UPDATE SET cpu_samples=excluded.cpu_samples,alloc_bytes=excluded.alloc_bytes
-        , .{ target, self.probe_seq });
+        try saveLineCosts(a, d, target, self.probe_seq, assets, report);
         if (self.probe_seq != 0) return;
         try saveNotes(d, target, get(report, "notes"));
+        const complete = get(report, "complete");
+        try noteIncompleteStacks(a, d, target, get(complete, "cpu"), get(complete, "alloc"));
         try d.run("UPDATE run_meta SET debug_info=coalesce(debug_info,?) WHERE id=1", .{boolean(get(report, "debug_info"))});
         try attributeModule(d, target);
         try d.run(
@@ -540,6 +533,11 @@ fn saveAssets(a: Allocator, d: db.Database, report: Json) !Assets {
     for (rows(get(report, "frames")), frames) |frame, *id| id.* = try saveFrame(d, frame);
     const stacks = try a.alloc(i64, rows(get(report, "stacks")).len);
     for (rows(get(report, "stacks")), stacks) |stack, *id| {
+        // Left out with its profile. No row has the id 0, so a use of it fails.
+        if (rows(stack).len == 0) {
+            id.* = 0;
+            continue;
+        }
         const members = try a.alloc(i64, rows(stack).len);
         for (rows(stack), members) |f, *member| {
             member.* = atIndex(frames, f) orelse return error.BadStackFrameId;
@@ -553,13 +551,14 @@ fn saveAssets(a: Allocator, d: db.Database, report: Json) !Assets {
     var sources: std.StringHashMapUnmanaged(i64) = .empty;
     const source_map = get(report, "sources");
     const paths = get(report, "source_paths");
+    const verified = get(report, "source_verified");
     if (source_map == .object) {
         var iter = source_map.object.iterator();
         while (iter.next()) |entry| {
             const module = entry.key_ptr.*;
             const content = str(entry.value_ptr.*) orelse continue;
             const path = str(get(paths, module)) orelse module;
-            const id = try storeSource(d, module, path, content, false);
+            const id = try storeSource(d, module, path, content, null, if (get(verified, module) == .bool) get(verified, module).bool else null);
             try sources.put(a, module, id);
         }
     }
@@ -569,23 +568,27 @@ fn saveAssets(a: Allocator, d: db.Database, report: Json) !Assets {
         while (iter.next()) |entry| {
             const module = entry.key_ptr.*;
             if (sources.contains(module)) continue;
-            const path = str(entry.value_ptr.*) orelse continue;
-            const content = @import("perf/profile_command.zig").readFile(a, path) catch continue;
-            const id = try storeSource(d, module, path, content, true);
+            const path = str(get(entry.value_ptr.*, "path")) orelse continue;
+            const reason = str(get(entry.value_ptr.*, "reason")) orelse continue;
+            // An edited source is still the module's; another file is not.
+            const content = if (boolean(get(entry.value_ptr.*, "changed"))) @import("perf/profile_command.zig").readFile(a, path) catch "" else "";
+            const id = try storeSource(d, module, path, content, reason, null);
             try sources.put(a, module, id);
         }
     }
     return .{ .frames = frames, .stacks = stacks, .sources = sources };
 }
 
-fn storeSource(d: db.Database, module: []const u8, path: []const u8, content: []const u8, mismatch: bool) !i64 {
+fn storeSource(d: db.Database, module: []const u8, path: []const u8, content: []const u8, mismatch_reason: ?[]const u8, verified: ?bool) !i64 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
     return writeId(d,
-        \\INSERT INTO source_files(module,path,sha256,content,mtime_mismatch) VALUES (?,?,?,?,?)
-        \\ON CONFLICT(module,path,sha256) DO UPDATE SET mtime_mismatch=max(source_files.mtime_mismatch,excluded.mtime_mismatch)
+        \\INSERT INTO source_files(module,path,sha256,content,mtime_mismatch,mismatch_reason,verified) VALUES (?1,?2,?3,?4,?5 IS NOT NULL,?5,?6)
+        \\ON CONFLICT(module,path,sha256) DO UPDATE SET mtime_mismatch=max(source_files.mtime_mismatch,excluded.mtime_mismatch),
+        \\ mismatch_reason=coalesce(source_files.mismatch_reason,excluded.mismatch_reason),
+        \\ verified=coalesce(max(source_files.verified,excluded.verified),source_files.verified,excluded.verified)
         \\RETURNING source_id
-    , .{ module, path, &std.fmt.bytesToHex(digest, .lower), content, mismatch });
+    , .{ module, path, &std.fmt.bytesToHex(digest, .lower), content, mismatch_reason, verified });
 }
 
 fn atIndex(ids: []const i64, index: Json) ?i64 {
@@ -672,10 +675,11 @@ fn fuzzReport(state: *const State, a: Allocator, d: db.Database, target: i64, re
         try fuzzTrace(d, target, id, "example", trace);
         if (str(get(example, "finding_kind"))) |kind| {
             const witness = try witnessId(d, get(example, "input_sha256")) orelse return error.MissingExampleWitness;
+            const said = try findingOf(a, kind, get(get(report, "failure_messages"), name), trace);
             try d.run(
-                \\INSERT INTO fuzz_findings(target_id,finding_kind,message,witness_id,original_bytes,breadcrumbs_json,input_captured,trace_complete,dropped_trace_events)
-                \\VALUES (?1,?2,?3,?4,(SELECT byte_len FROM witnesses WHERE witness_id=?4),?5,1,?6,?7)
-            , .{ target, kind, try std.fmt.allocPrint(a, "Example {s} failed", .{name}), witness, try asSql(a, get(example, "breadcrumbs")), boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0 });
+                \\INSERT INTO fuzz_findings(target_id,finding_kind,message,witness_id,original_bytes,breadcrumbs_json,input_captured,trace_complete,dropped_trace_events,contract_expected,contract_actual,budget_metric,budget_limit,budget_value)
+                \\VALUES (?1,?2,?3,?4,(SELECT byte_len FROM witnesses WHERE witness_id=?4),?5,1,?6,?7,?8,?9,?10,?11,?12)
+            , .{ target, kind, said.message, witness, try asSql(a, get(example, "breadcrumbs")), boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0, said.contract_expected, said.contract_actual, said.budget_metric, said.budget_limit, said.budget_value });
         }
     }
     const goals = get(report, "goals");
@@ -685,10 +689,11 @@ fn fuzzReport(state: *const State, a: Allocator, d: db.Database, target: i64, re
         const evidence = get(report, "suite_finding_evidence");
         const trace = get(evidence, "trace");
         const breadcrumbs = try asSql(a, get(evidence, "breadcrumbs"));
+        const said = try findingOf(a, kind, get(get(report, "failure_messages"), ""), trace);
         try d.run(
-            \\INSERT INTO fuzz_findings(target_id,finding_kind,message,witness_id,original_bytes,breadcrumbs_json,input_captured,trace_complete,dropped_trace_events)
-            \\VALUES (?,?,?,?,?,?,?,?,?)
-        , .{ target, kind, str(get(report, "error_message")) orelse kind, try state.named(d, wire.findingWitness(exploration)), int(get(exploration, "original_input_length")) orelse 0, breadcrumbs, boolean(get(exploration, "original_input_complete")), boolean(get(exploration, "original_trace_input_matches")) and boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0 });
+            \\INSERT INTO fuzz_findings(target_id,finding_kind,message,witness_id,original_bytes,breadcrumbs_json,input_captured,trace_complete,dropped_trace_events,contract_expected,contract_actual,budget_metric,budget_limit,budget_value)
+            \\VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        , .{ target, kind, said.message, try state.named(d, wire.findingWitness(exploration)), int(get(exploration, "original_input_length")) orelse 0, breadcrumbs, boolean(get(exploration, "original_input_complete")), boolean(get(exploration, "original_trace_input_matches")) and boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0, said.contract_expected, said.contract_actual, said.budget_metric, said.budget_limit, said.budget_value });
         if (boolean(get(exploration, "original_trace_input_matches"))) {
             try fuzzRegions(a, d, target, null, "finding", "", get(trace, "regions"), "unbaselined", .null);
             try fuzzTrace(d, target, null, "finding", trace);
@@ -804,7 +809,7 @@ fn fuzzTrace(d: db.Database, target: i64, example: ?i64, scope: []const u8, trac
 }
 
 fn benchCase(a: Allocator, d: db.Database, target: i64, probe_seq: i64, record: Json) !void {
-    try insert(a, d, "bench_cases", "target_id,probe_seq", .{ target, probe_seq }, "case_index label size_value x_value axis_name axis_source in_fit is_sentinel at_floor single_run wall_capped seed runs warmup_runs wall_ns cpu_runs cpu_wall_ns start_offset_ms minor_page_faults major_page_faults failed_stage failed_reason unwind_mode unwind_samples unwind_rooted unwind_incomplete unwind_dropped unwind_elided unwind_too_deep unwind_signals unwind_ticks unwind_rule_misses unwind_read_failures", record);
+    try insert(a, d, "bench_cases", "target_id,probe_seq", .{ target, probe_seq }, "case_index label size_value x_value axis_name axis_source in_fit is_sentinel at_floor single_run wall_capped seed runs warmup_runs wall_ns cpu_ns cpu_ns_error cpu_rounds cpu_runs cpu_wall_ns start_offset_ms minor_page_faults major_page_faults failed_stage failed_reason unwind_mode unwind_samples unwind_rooted unwind_incomplete unwind_dropped unwind_elided unwind_too_deep unwind_signals unwind_ticks unwind_rule_misses unwind_read_failures", record);
     const id = d.lastInsertRowId();
     const params = get(record, "params");
     const sizes = get(record, "sizes");
@@ -875,6 +880,7 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, probe_seq: i64, report
         if (try stmt.step() != .row) continue;
         const id = stmt.column(0).integer;
         stored_id.* = id;
+        if (str(get(c, "profile_missing"))) |why| try addCaveat(d, target, "profile_missing", try std.fmt.allocPrint(a, "At {s}, {s}. The times and counts there are complete.", .{ label, why }));
         try d.run("UPDATE bench_cases SET x_value=?,axis_name=?,axis_source=?,in_fit=?,at_floor=?,seed_spread_json=? WHERE case_id=?", .{ number(get(c, "x")), axis_name, axis_source, boolean(get(c, "in_fit")), boolean(get(c, "at_floor")), try asSql(a, get(c, "instances")), id });
         try benchParams(d, id, get(c, "sizes"), true);
         try saveWeights(d, "bench_profile_weights", "case_id", id, probe_seq, assets.stacks, get(c, "profiles"));
@@ -885,12 +891,9 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, probe_seq: i64, report
         }
     }
     if (probe_seq != 0) return;
-    for (rows(get(w, "growth"))) |fit| try saveGrowth(a, d, target, axis_name, ceiling, fit);
-    for (rows(get(w, "axes"))) |fit| {
-        const name = str(get(fit, "name")) orelse continue;
-        if (std.mem.eql(u8, name, axis_name)) continue;
-        try saveGrowth(a, d, target, name, ceiling, fit);
-    }
+    try saveCeiling(a, d, target, axis_name, ceiling, w);
+    const stacks = get(w, "stacks");
+    try noteIncompleteStacks(a, d, target, get(stacks, "cpu_complete"), get(stacks, "alloc_complete"));
     for ([_][]const u8{ "functions", "alloc_functions" }, [_][]const u8{ "cpu", "alloc_bytes" }) |field, series| {
         for (rows(get(w, field))) |f| {
             const frame = atIndex(assets.frames, get(f, "frame")) orelse continue;
@@ -925,10 +928,119 @@ fn attributeModule(d: db.Database, target: i64) !void {
     , .{target});
 }
 
-fn saveGrowth(a: Allocator, d: db.Database, target: i64, axis: []const u8, ceiling: Json, fit: Json) !void {
+/// Store the fits. Only the headline metric is held to the declared limit, on
+/// each axis; a fit of another metric carries no limit. An axis that could not
+/// be judged gets a row that says so, and the target a caveat. A limit that the
+/// declared sizes can never check has a code of its own: the benchmark is at
+/// fault there, not the measurements.
+fn saveCeiling(a: Allocator, d: db.Database, target: i64, axis_name: []const u8, ceiling: Json, w: Json) !void {
+    const axes = rows(get(w, "axes"));
+    var main: Json = .null;
+    for (axes) |axis| if (std.mem.eql(u8, str(get(axis, "name")) orelse "", axis_name)) {
+        main = axis;
+    };
+    const headline = if (axes.len > 0) str(get(axes[0], "metric")) orelse "ns" else "ns";
+    var main_saved = false;
+    for (rows(get(w, "growth"))) |fit| {
+        const judged = std.mem.eql(u8, str(get(fit, "metric")) orelse "", headline);
+        main_saved = main_saved or judged;
+        try saveGrowth(a, d, target, axis_name, if (judged) ceiling else .null, main, fit);
+    }
+    for (axes) |axis| {
+        const name = str(get(axis, "name")) orelse continue;
+        if (std.mem.eql(u8, name, axis_name) and main_saved) continue;
+        try saveGrowth(a, d, target, name, ceiling, axis, axis);
+    }
+    const declared = str(get(ceiling, "declared")) orelse return;
+    const note = str(get(ceiling, "note")) orelse "";
+    const never = boolean(get(ceiling, "cannot_be_checked"));
+    if (axes.len == 0 and !main_saved) {
+        // "max_growth Linear is not judged: WHY"
+        const why = if (never) note else if (std.mem.indexOf(u8, note, ": ")) |at| note[at + 2 ..] else "no axis to fit";
+        try d.run(
+            "INSERT INTO bench_growth_fits(target_id,axis_name,slice_at_json,metric,points,class,max_growth_declared,max_growth_judged,unsettled_reason) VALUES (?1,?2,'null',?3,0,'unsettled',?4,0,?5)",
+            .{ target, axis_name, headline, declared, why },
+        );
+    }
+    if (never) return addCaveat(d, target, "max_growth_cannot_be_checked", note);
+    const unjudged = try d.prepare("SELECT axis_name,unsettled_reason FROM bench_growth_fits WHERE target_id=?1 AND max_growth_declared IS NOT NULL AND max_growth_judged=0 ORDER BY fit_id LIMIT 1");
+    defer unjudged.finalize();
+    try unjudged.bindInt(1, target);
+    if (try unjudged.step() != .row) return;
+    const why = if (unjudged.column(1) == .text) unjudged.column(1).text else "the fit is not settled";
+    try addCaveat(d, target, "max_growth_not_judged", try std.fmt.allocPrint(a, "The declared {s} limit was not judged against {s}: {s}.", .{ declared, unjudged.column(0).text, why }));
+}
+
+/// A caveat the reader must see: a note, and trust that is not full.
+fn addCaveat(d: db.Database, target: i64, code: []const u8, message: []const u8) !void {
+    try d.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'caveat',?2,?3)", .{ target, code, message });
+    try escalateTrustLevel(d, target, "caveat");
+}
+
+/// Where a cost comes from is known only from stacks that reach the entry
+/// point. `cpu` and `alloc` are the shares that do, null without a profile.
+fn noteIncompleteStacks(a: Allocator, d: db.Database, target: i64, cpu: Json, alloc: Json) !void {
+    for ([_]Json{ cpu, alloc }, [_][]const u8{ "CPU samples", "allocations" }) |share, unit| {
+        const complete = number(share) orelse continue;
+        if (complete >= stacks_needed) continue;
+        try addCaveat(d, target, "stacks_incomplete", try std.fmt.allocPrint(a, "Only {d:.0}% of the {s} have a stack that reaches the Roc entry point, so shares of functions and lines are lower bounds.", .{ @floor(complete * 100), unit }));
+    }
+}
+
+/// Charge every stack to the line of the application nearest its leaf, once.
+/// Time in a builtin or the platform is time that line's call took. A series
+/// that was not recorded stays NULL. So does a line without a cost when a stack
+/// that may have stopped short reached no line: its cost could belong to any.
+fn saveLineCosts(a: Allocator, d: db.Database, target: i64, probe_seq: i64, assets: Assets, report: Json) !void {
+    const frames = rows(get(report, "frames"));
+    const stacks = rows(get(report, "stacks"));
+    inline for (.{ "cpu", "alloc_bytes" }, .{ "cpu_samples", "alloc_bytes" }, .{ "cpu", "alloc" }) |series, column, share| {
+        const profile = get(get(report, "profiles"), series);
+        if (profile == .object) {
+            const whole = (number(get(get(report, "complete"), share)) orelse 0) >= 1;
+            var all_placed = true;
+            var costs: std.AutoArrayHashMapUnmanaged([2]i64, i64) = .empty;
+            for (rows(get(profile, "weights"))) |pair| {
+                const values = rows(pair);
+                if (values.len != 2) return error.BadStackWeight;
+                const stack = std.math.cast(usize, int(values[0]) orelse -1) orelse return error.BadWeightStackId;
+                if (stack >= stacks.len) return error.BadWeightStackId;
+                const members = rows(stacks[stack]);
+                var at = members.len;
+                while (at > 0) {
+                    at -= 1;
+                    const frame = frames[std.math.cast(usize, int(members[at]) orelse -1) orelse return error.BadStackFrameId];
+                    const line = int(get(frame, "line")) orelse 0;
+                    if (line <= 0 or !std.mem.eql(u8, str(get(frame, "kind")) orelse "", "roc")) continue;
+                    const source = assets.sources.get(str(get(frame, "module")) orelse "") orelse continue;
+                    const cost = try costs.getOrPutValue(a, .{ source, line }, 0);
+                    cost.value_ptr.* += int(values[1]) orelse 0;
+                    break;
+                } else all_placed = false;
+            }
+            for (costs.keys(), costs.values()) |place, cost| try d.run(
+                "INSERT INTO profile_coverage_lines(target_id,probe_seq,source_id,line," ++ column ++ ") VALUES (?1,?2,?3,?4,?5) ON CONFLICT(target_id,probe_seq,source_id,line) DO UPDATE SET " ++ column ++ "=excluded." ++ column,
+                .{ target, probe_seq, place[0], place[1], cost },
+            );
+            if (whole or all_placed) try d.run("UPDATE profile_coverage_lines SET " ++ column ++ "=coalesce(" ++ column ++ ",0) WHERE target_id=?1 AND probe_seq=?2", .{ target, probe_seq });
+        }
+    }
+}
+
+/// The reason one input failed, from its log lines and its trace.
+fn findingOf(a: Allocator, kind: []const u8, messages: Json, trace: Json) !reasons.Finding {
+    if (std.mem.eql(u8, kind, "trace_violation")) if (try reasons.brokenTraceRule(a, trace)) |why| return .{ .message = why };
+    const lines = try a.alloc([]const u8, rows(messages).len);
+    for (rows(messages), lines) |message, *line| line.* = str(message) orelse "";
+    return reasons.finding(a, kind, lines);
+}
+
+fn saveGrowth(a: Allocator, d: db.Database, target: i64, axis: []const u8, ceiling: Json, verdict: Json, fit: Json) !void {
+    const limited = ceiling == .object;
+    const reason = str(get(fit, "reason")) orelse if (limited and !boolean(get(verdict, "judged"))) str(get(verdict, "reason")) else null;
     const slice = try std.json.Stringify.valueAlloc(a, get(fit, "at"), .{});
-    try insert(a, d, "bench_growth_fits", "target_id,axis_name,slice_at_json,points,class,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason", .{
-        target, axis, slice, int(get(fit, "points")) orelse 0, str(get(fit, "class")) orelse "unsettled", str(get(ceiling, "declared")), boolean(get(ceiling, "over")), boolean(get(ceiling, "judged")), str(get(fit, "reason")),
+    try insert(a, d, "bench_growth_fits", "target_id,axis_name,slice_at_json,points,class,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason,growth_ruled_out", .{
+        target, axis, slice, int(get(fit, "points")) orelse 0, str(get(fit, "class")) orelse "unsettled", if (limited) str(get(ceiling, "declared")) else null, limited and boolean(get(verdict, "over")), limited and boolean(get(verdict, "judged")), reason, if (limited) number(get(verdict, "growth_ruled_out")) else null,
     }, "metric exponent r2 class_low class_high shape fixed scale power power_low power_high fixed_share misfit spread step_from step_to", fit);
 }
 
@@ -998,6 +1110,143 @@ test "worker_note and escalateTrustLevel maintain monotonic trust severity" {
     defer t3.finalize();
     try std.testing.expectEqual(.row, try t3.step());
     try std.testing.expectEqualStrings("full", t3.column(0).text);
+}
+
+fn testQuery(d: db.Database, sql: [:0]const u8, expected: []const u8) !void {
+    const stmt = try d.prepare(sql);
+    defer stmt.finalize();
+    try std.testing.expectEqual(.row, try stmt.step());
+    const value = stmt.column(0);
+    try std.testing.expectEqualStrings(expected, if (value == .text) value.text else "(null)");
+}
+
+test "a declared limit is judged on the headline fit alone, and an unjudged one is a caveat" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\ (1,1,'over','bench_workload','finding'),(2,2,'within','bench_workload','verified'),
+        \\ (3,3,'unjudged','bench_workload','verified'),(4,4,'no axis','bench_workload','verified'),
+        \\ (5,5,'too few sizes','bench_workload','inconclusive');
+    );
+    var state: State = .{};
+    defer state.deinit();
+    const growth = "\"growth\":[{\"metric\":\"ns\",\"class\":\"n^2.03 (quadratic)\"},{\"metric\":\"instructions\",\"class\":\"n^2.00 (quadratic)\"},{\"metric\":\"allocs\",\"class\":\"constant\"}],\"axis\":{\"name\":\"size\"}";
+    try state.record(&database, 1, .bench_report, "{\"workloads\":[{" ++ growth ++ ",\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":true,\"over\":true}],\"max_growth\":{\"declared\":\"Linear\",\"judged\":true,\"over\":true},\"stacks\":{\"cpu_complete\":0.8,\"alloc_complete\":null}}]}");
+    try state.record(&database, 2, .bench_report, "{\"workloads\":[{" ++ growth ++ ",\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":true,\"over\":false}],\"max_growth\":{\"declared\":\"Quadratic\",\"judged\":true,\"over\":false},\"stacks\":{\"cpu_complete\":0.79,\"alloc_complete\":1}}]}");
+    try state.record(&database, 3, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[{\"name\":\"size\",\"metric\":\"instructions\",\"judged\":false,\"over\":false,\"growth_ruled_out\":1.3,\"reason\":\"too few cases\"}],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false}}]}");
+    try state.record(&database, 4, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false}}]}");
+    try state.record(&database, 5, .bench_report, "{\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false,\"cannot_be_checked\":true,\"note\":\"max_growth Linear cannot be checked. Try these values of n: [2, 4].\"}}]}");
+    try testQuery(database, "SELECT group_concat(target_id || metric || coalesce(max_growth_declared,'-') || max_growth_judged || max_growth_over,' ') FROM bench_growth_fits", "1ns-00 1instructionsLinear11 1allocs-00 2ns-00 2instructionsQuadratic10 2allocs-00 3instructionsLinear00 4nsLinear00 5nsLinear00");
+    // What was ruled out has a column of its own, and changes no verdict.
+    try testQuery(database, "SELECT group_concat(target_id || ' ' || growth_ruled_out,' ') FROM bench_growth_fits", "3 1.3");
+    // Eighty per cent of whole stacks is the least a fully trusted profile has.
+    try testQuery(database, "SELECT group_concat(trust_level,' ') FROM targets", "full caveat caveat caveat caveat");
+    try testQuery(database, "SELECT group_concat(target_id || code,' ') FROM notes WHERE severity='caveat'", "2stacks_incomplete 3max_growth_not_judged 4max_growth_not_judged 5max_growth_cannot_be_checked");
+    try testQuery(database, "SELECT group_concat(failure_mode,' ') FROM v_repair_queue WHERE status='verified'", "stacks_incomplete max_growth_not_judged max_growth_not_judged");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("The instruction count grows quadratically with size (n^2.00), over the declared Linear limit", (try reasons.target(arena.allocator(), database, 1)).?);
+    try std.testing.expectEqual(null, try reasons.target(arena.allocator(), database, 3));
+    // The benchmark is at fault, and nothing is said of the code.
+    try testQuery(database, "SELECT failure_mode || ' ' || repair_class FROM v_repair_queue WHERE target_id=5", "max_growth_cannot_be_checked spec_or_invariant_defect");
+    try std.testing.expectEqualStrings("max_growth Linear cannot be checked. Try these values of n: [2, 4].", (try reasons.target(arena.allocator(), database, 5)).?);
+}
+
+test "an uncheckable growth limit remains a spec defect even when the machine looks busy" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'too few sizes','bench_workload','inconclusive')");
+    var state: State = .{};
+    defer state.deinit();
+    try state.record(
+        &database,
+        1,
+        .bench_report,
+        "{\"instrumented\":false,\"validity\":{\"machine_busy\":true,\"sentinel_drift\":0.12},\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false,\"cannot_be_checked\":true,\"note\":\"max_growth Linear cannot be checked.\"}}]}",
+    );
+    try testQuery(database, "SELECT failure_mode || ' ' || repair_class FROM v_repair_queue WHERE target_id=1", "max_growth_cannot_be_checked spec_or_invariant_defect");
+}
+
+test "a case keeps the CPU time that its growth is fitted to, and none when it was not measured" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'t','bench_workload','verified')");
+    var state: State = .{};
+    defer state.deinit();
+    const counts = "\"in_fit\":1,\"is_sentinel\":0,\"at_floor\":0,\"single_run\":0,\"wall_capped\":0,\"runs\":9,\"warmup_runs\":1,\"wall_ns\":10,\"cpu_runs\":0,\"cpu_wall_ns\":0,\"start_offset_ms\":0,\"unwind_samples\":0,\"unwind_rooted\":0,\"unwind_incomplete\":0,\"unwind_dropped\":0,\"unwind_elided\":0,\"unwind_too_deep\":0,\"unwind_signals\":0,\"unwind_ticks\":0,\"unwind_rule_misses\":0,\"unwind_read_failures\":0";
+    try state.record(&database, 1, .bench_case, "{\"case_index\":0,\"label\":\"new\",\"cpu_ns\":4700.5,\"cpu_ns_error\":0.02,\"cpu_rounds\":3," ++ counts ++ "}");
+    try state.record(&database, 1, .bench_case, "{\"case_index\":1,\"label\":\"old\"," ++ counts ++ "}");
+    try testQuery(database, "SELECT group_concat(label || ' ' || coalesce(cpu_ns,'-') || ' ' || coalesce(cpu_ns_error,'-') || ' ' || coalesce(cpu_rounds,'-'),', ') FROM bench_cases", "new 4700.5 0.02 3, old - - -");
+}
+
+test "a line is charged once per stack, and a series that was not recorded stays unknown" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'p','profile','running'),(2,2,'q','profile','running')");
+    const report =
+        \\{"complete":{"cpu":0.5,"alloc":null},"inputs":[],
+        \\ "frames":[{"name":"run","module":"main","line":9,"kind":"platform"},{"name":"outer","module":"main","line":3,"kind":"roc"},{"name":"walk","module":"main","line":5,"kind":"roc"},
+        \\  {"name":"List.map","module":"Builtin","line":70,"kind":"builtin"},{"name":"roc_alloc","module":"","line":0,"kind":"host"},{"name":"other","module":"Lost","line":4,"kind":"roc"}],
+        \\ "stacks":[[0,1,2,2,3,4],[0,1],[0,3],[0,1,5]],
+        \\ "sources":{"main":"app"},"source_paths":{"main":"main.roc"},
+        \\ "coverage":{"lines":[{"module":"main","line":3,"hits":2},{"module":"main","line":8,"hits":0}]},
+        \\ "profiles":{"cpu":{"weights":[[0,7],[1,2],[2,5],[3,1]]}
+    ;
+    var state: State = .{};
+    defer state.deinit();
+    try state.record(&database, 1, .profile_report, report ++ "}}");
+    try state.record(&database, 2, .profile_report, report ++ ",\"alloc_bytes\":{\"weights\":[[0,64]]}}}");
+    // The recursive `walk` counts its stack once; a stack without code of the
+    // application counts nowhere; a file that was not found passes the cost up.
+    // Line 8 has no known cost: half the CPU stacks stop short, and one of them
+    // reached no line, so its samples may belong here.
+    try testQuery(database, "SELECT group_concat(line || ':' || coalesce(hits,'-') || ':' || coalesce(cpu_samples,'-') || ':' || coalesce(alloc_bytes,'-'),' ') FROM (SELECT * FROM profile_coverage_lines WHERE target_id=1 ORDER BY line)", "3:2:3:- 5:-:7:- 8:0:-:-");
+    try testQuery(database, "SELECT group_concat(line || ':' || alloc_bytes,' ') FROM (SELECT * FROM profile_coverage_lines WHERE target_id=2 ORDER BY line)", "3:0 5:64 8:0");
+    try testQuery(database, "SELECT trust_level FROM targets WHERE target_id=1", "caveat");
+
+    // A repeated measurement leaves the recorded target's evidence alone.
+    state.probe_seq = 1;
+    try state.record(&database, 2, .worker_note, "{\"severity\":\"error\",\"code\":\"broken\",\"message\":\"m\",\"trust_level\":\"degraded\"}");
+    try testQuery(database, "SELECT trust_level || (SELECT count(*) FROM worker_notes) FROM targets WHERE target_id=2", "caveat0");
+}
+
+test "a refused source keeps its path, its reason and only its own text" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "Edited.roc", .data = "edited" });
+    const edited = try dir.dir.realPathFileAlloc(std.testing.io, "Edited.roc", std.testing.allocator);
+    defer std.testing.allocator.free(edited);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const report = try std.json.Stringify.valueAlloc(a, .{ .source_mismatches = .{
+        .main = .{ .path = edited, .reason = "does not declare `run`", .changed = false },
+        .Edited = .{ .path = edited, .reason = "changed since the build", .changed = true },
+    }, .sources = .{ .Sum = "a", .Path = "b", .Old = "c" }, .source_verified = .{ .Sum = true, .Path = false } }, .{});
+    _ = try saveAssets(a, database, try std.json.parseFromSliceLeaky(Json, a, report, .{}));
+    try testQuery(database, "SELECT group_concat(module || ':' || (length(path)>10) || mtime_mismatch || ':' || mismatch_reason || ':' || content,' ') FROM (SELECT * FROM source_files WHERE mtime_mismatch ORDER BY module)", "Edited:11:changed since the build:edited main:11:does not declare `run`:");
+    try testQuery(database, "SELECT group_concat(module || coalesce(verified,'-'),' ') FROM (SELECT * FROM source_files WHERE NOT mtime_mismatch ORDER BY module)", "Old- Path0 Sum1");
 }
 
 test "ingest handles v2 solve_claims, model_runs, evidence links, and mutant tags 30 and 31" {

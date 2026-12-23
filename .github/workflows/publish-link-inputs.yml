@@ -24,7 +24,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Publish the exact attested PR candidate and adopt its lock
-        uses: lukewilliamboswell/roc-automation/actions/publish-build-inputs@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/publish-build-inputs@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         env:
           GH_TOKEN: ${{ github.token }}
         with:

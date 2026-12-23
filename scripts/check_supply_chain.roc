@@ -16,7 +16,9 @@ import src/AutomationIO
 import src/Files
 import src/LinkInputs
 import src/NativeDeps
+import src/Notices
 import src/Project
+import src/SbomPackages
 import src/Script
 import src/SkipNotes
 import src/Tooling
@@ -40,6 +42,7 @@ main! = |raw_args| {
 	validate_recipe_paths!(root)?
 	validate_script_headers!(root)?
 	validate_platform_packages!(root)?
+	validate_notices!(root)?
 	validate_unpinned_sources!(root)?
 	validate_targets!(root)?
 	Script.pass!("Supply-chain metadata is pinned and internally consistent.")
@@ -72,32 +75,16 @@ validate_script_headers! = |root| {
 	Ok({})
 }
 
-Composition : { components : List({ id : Str, download : Str, license : Str, origin : Str }), relationships : List({ from : Str, to : Str, relation : Str }) }
-
 ## Every application built against the platform fetches and compiles the
 ## packages its header names, so each one must be a reviewed component of
 ## sbom/composition.json, at exactly that URL, that the subject depends on.
-## THIRD_PARTY_LICENSES.md is not the place: it is a linker input, and it
-## covers what the bundle contains, which these packages are not.
+## The dashboard's packages are compiled into the module the host embeds, so the
+## subject contains those; `check-report` holds their own dependencies to it too.
 validate_platform_packages! = |root| {
 	urls = Tooling.platform_packages(Path.read_utf8!(Path.join(root, "platform/main.roc"))?)?
-	composition : Composition
-	composition = Json.parse(Path.read_utf8!(Path.join(root, "sbom/composition.json"))?).map_err(|err| InvalidSbomComposition(err))?
-	for url in urls {
-		if !Script.starts_with(url, "https://github.com/") or !url.contains("/releases/download/") or !Script.ends_with(url, ".tar.zst") {
-			return Err(PlatformPackageMustBeAReleaseBundle(url))
-		}
-		reviewed = composition.components.keep_if(|component| component.download == url and component.origin == "reviewed" and !component.license.is_empty())
-		match reviewed {
-			[component] => {
-				id = component.id
-				if !composition.relationships.any(|edge| edge.from == "Subject" and edge.to == id and edge.relation == "dependsOn") {
-					return Err(PlatformPackageMustBeADependency(url))
-				}
-			}
-			_ => return Err(PlatformPackageNotReviewed(url))
-		}
-	}
+	composition = SbomPackages.load!(root)?
+	SbomPackages.check(composition, urls, "dependsOn")?
+	SbomPackages.check(composition, Tooling.header_urls(Path.read_utf8!(Path.join(root, "report/app/main.roc"))?), "contains")?
 	# platform/solver.roc exposes the solver's internals to tests/solve/validate
 	# and repeats the platform's dependency. Hold the copy to the header.
 	for url in Tooling.header_urls(Path.read_utf8!(Path.join(root, "platform/solver.roc"))?) {
@@ -109,6 +96,26 @@ validate_platform_packages! = |root| {
 	# zero external dependencies.
 	for url in Tooling.header_urls(Path.read_utf8!(Path.join(root, "platform/checker.roc"))?) {
 		return Err(CheckerPackageMustHaveNoDependencies(url))
+	}
+	Ok({})
+}
+
+## The notices in the bundle must list what `sbom/composition.json` says it
+## contains, and every native library of every target.
+validate_notices! = |root| {
+	read! = |name| Path.read_utf8!(Path.join(root, name))
+	var $libraries = []
+	for target in Project.all_targets {
+		$libraries = $libraries.concat(Project.library_names(target.spec()))
+	}
+	Notices.check(
+		SbomPackages.load!(root)?,
+		$libraries,
+		{ native: read!(Notices.native)?, dashboard: read!(Notices.dashboard)?, sqlite: read!(Notices.sqlite)? },
+	)?
+	# A dashboard package changes often, and must not ask for a publication.
+	if read!(".github/workflows/link-inputs.yml")?.contains(Notices.dashboard) {
+		return Err(DashboardNoticesMustNotBeALinkerInput)
 	}
 	Ok({})
 }

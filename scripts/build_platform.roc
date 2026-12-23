@@ -250,6 +250,9 @@ build_libraries! = |root, zig, ar, source, work, spec| {
 	}
 }
 
+## The pinned sources, unedited, and this repository's adapters. The
+## engine's own `ExecuteCommand`, which goes through a shell, is renamed where it
+## is defined, and `src/fuzzer_command.cpp` takes its place.
 build_libfuzzer! : Path, Script.Command, Cmd.Command, Path, Path, Path, Project.TargetSpec => Try({}, _)
 build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 	object_dir = Path.join(work, "${Project.Target.name(spec.target)}-libfuzzer-objects")
@@ -264,22 +267,25 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 	var $index = 0
 	for cpp in cpps {
 		object = Path.join(object_dir, "fuzzer-${$index.to_str()}.o")
-		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(cpp), "-o", Path.to_os_str(object)]))?
+		renamed = if (["FuzzerUtilDarwin.cpp", "FuzzerUtilLinux.cpp", "FuzzerUtilPosix.cpp", "FuzzerUtilWindows.cpp"].any(|name| Script.ends_with(Path.display(cpp), name))) ["-DExecuteCommand=ExecuteCommandInShell"] else []
+		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(renamed).concat(["-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(cpp), "-o", Path.to_os_str(object)]))?
 		$objects = $objects.append(object)
 		$index = $index + 1
 	}
-	all_objects = if spec.target == Project.Target.Arm64Mac {
-		adapter = Path.join(Path.join(root, "src"), "macos_fuzzer_ext_functions.cpp")
-		object = Path.join(object_dir, "macos_fuzzer_ext_functions.o")
+	adapters = match spec.target {
+		Arm64Mac => ["macos_fuzzer_ext_functions", "fuzzer_command"]
+		_ => ["fuzzer_command"]
+	}
+	for name in adapters {
+		adapter = Path.join(Path.join(root, "src"), "${name}.cpp")
+		object = Path.join(object_dir, "${name}.o")
 		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-I", Path.to_os_str(source), "-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(adapter), "-o", Path.to_os_str(object)]))?
-		$objects.append(object)
-	} else {
-		$objects
+		$objects = $objects.append(object)
 	}
 	if Path.exists!(output)? {
 		Path.delete!(output)?
 	}
-	ar.args([archive_flags, Path.to_os_str(output)].concat(all_objects.map(Path.to_os_str))).call!()
+	ar.args([archive_flags, Path.to_os_str(output)].concat($objects.map(Path.to_os_str))).call!()
 }
 
 ## Every library is byte-reproducible: the same sources, Zig release and flags

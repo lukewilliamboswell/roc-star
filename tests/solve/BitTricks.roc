@@ -11,7 +11,7 @@ BitTricks := [].{
 
 	## The trick equals `(a + b) // 2` done with a bit to spare, for all 2^64
 	## pairs, and never overflows.
-	average_is_exact : {} -> Try([Proved, Refuted(Pair), Crashes(Pair)], Solve.Problem)
+	average_is_exact : {} -> Try(Solve.Verdict(Pair), Solve.Problem)
 	average_is_exact = |{}| Solve.prove(
 		{ a: Solve.u32, b: Solve.u32 }.Solve,
 		|v| average(v.a, v.b).to_width(33).eq((v.a.to_width(33) + v.b.to_width(33)) // 2),
@@ -34,14 +34,14 @@ BitTricks := [].{
 		Solve.any($powers)
 	}
 
-	trick_is_right : {} -> Try([Proved, Refuted({ x : Solve.Uint }), Crashes({ x : Solve.Uint })], Solve.Problem)
+	trick_is_right : {} -> Try(Solve.Verdict({ x : Solve.Uint }), Solve.Problem)
 	trick_is_right = |{}| Solve.prove(
 		Solve.map(Solve.u16, |x| { x: x }),
 		|v| power_of_two_trick(v.x).iff(power_of_two(v.x)),
 	)
 
 	## Forgetting the guard is caught as a crash at zero, not as a wrong answer.
-	unguarded : {} -> Try([Proved, Refuted({ x : Solve.Uint }), Crashes({ x : Solve.Uint })], Solve.Problem)
+	unguarded : {} -> Try(Solve.Verdict({ x : Solve.Uint }), Solve.Problem)
 	unguarded = |{}| Solve.prove(
 		Solve.map(Solve.u16, |x| { x: x }),
 		|v| v.x.bitwise_and(v.x - 1).eq(0).iff(power_of_two(v.x)),

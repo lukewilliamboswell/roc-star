@@ -96,6 +96,8 @@ expect {
 		reached: [{ rule: "reaches three", trace: [Up, Up, Up] }, { rule: "comes down from three", trace: [Up, Up, Up, Down] }],
 		unreached: [],
 		bounded_reason: None,
+		resting: NoneSeen,
+		untriggered: [],
 	}
 }
 
@@ -144,6 +146,8 @@ expect Model.explore(stepped(3, 1), { depth: 10, key: whole }) == {
 	reached: [{ rule: "reaches two", trace: [Up, Up] }, { rule: "comes down from the top", trace: [Up, Up, Up, Down] }],
 	unreached: ["goes up from five"],
 	bounded_reason: None,
+	resting: NoneSeen,
+	untriggered: [],
 }
 
 # A step rule that fails is a violation like any other, with a shortest trace.
@@ -209,6 +213,8 @@ expect Model.explore(stepped(3, 12), { depth: 10, key: whole, blame: EveryRule }
 	reached: [],
 	unreached: ["reaches two", "comes down from the top", "goes up from five"],
 	bounded_reason: None,
+	resting: NoneSeen,
+	untriggered: [],
 }
 
 ## A faithful key finds the violation at count 4.
@@ -272,6 +278,8 @@ expect Model.explore(broken_start, { depth: 10, key: whole, blame: EveryRule }) 
 	reached: [],
 	unreached: ["reaches three"],
 	bounded_reason: None,
+	resting: NoneSeen,
+	untriggered: [],
 }
 expect Model.walk(broken_start, [0, 0]) == { trace: [], state: 20, reached: [], verdict: Violated({ rule: "stays below ten" }) }
 expect Model.replay(broken_start, [Up]).verdict == Violated({ rule: "stays below ten" })

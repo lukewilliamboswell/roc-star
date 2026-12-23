@@ -18,6 +18,7 @@ const Suite = struct {
     fixture: []const u8,
     root: []const u8,
     environ: *const std.process.Environ.Map,
+    count_calls: bool = false,
 
     fn path(self: Suite, relative: []const u8) ![]const u8 {
         return std.fs.path.join(self.allocator, &.{ self.root, relative });
@@ -27,40 +28,181 @@ const Suite = struct {
         return std.Io.Dir.cwd().readFileAlloc(self.io, try self.path(relative), self.allocator, .limited(32 * 1024 * 1024));
     }
 
-    fn run(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !std.json.Value {
+    fn execute(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !std.process.RunResult {
         var environ = try self.environ.clone(self.allocator);
         try environ.put("ROCSTAR_FIXTURE_CASE", mode);
-        try environ.put("ROCSTAR_FIXTURE_COUNT", try self.path("calls.txt"));
+        if (self.count_calls) try environ.put("ROCSTAR_FIXTURE_COUNT", try self.path("calls.txt"));
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
         try argv.append(self.allocator, try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}));
-        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
+        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
         if (result.term != .exited or result.term.exited != expected_exit) {
             std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
         }
-        if (arguments.len == 0 or !std.mem.eql(u8, arguments[0], "measure")) try std.testing.expectEqualStrings("", result.stdout);
+        return result;
+    }
+
+    fn run(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !std.json.Value {
+        return (try self.runWithOutput(label, arguments, mode, expected_exit)).report;
+    }
+
+    fn runWithOutput(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !struct { report: std.json.Value, stderr: []const u8 } {
+        const result = try self.execute(label, arguments, mode, expected_exit);
         const report_path = try std.fmt.allocPrint(self.allocator, "{s}/report.json", .{label});
         const report = try std.json.parseFromSlice(std.json.Value, self.allocator, try self.read(report_path), .{});
-        return report.value;
+        const measures = arguments.len > 0 and std.mem.eql(u8, arguments[0], "measure");
+        if (!measures) try self.expectVerdict(report.value, result.stdout);
+        return .{ .report = report.value, .stderr = result.stderr };
+    }
+
+    /// `check`, `run` and `replay` say on stdout the outcome that the report
+    /// holds, and no other command says anything there.
+    fn expectVerdict(self: Suite, report: std.json.Value, stdout: []const u8) !void {
+        const command_name = (try field(report, "command")).string;
+        const judges = for ([_][]const u8{ "check", "run", "replay" }) |one| {
+            if (std.mem.eql(u8, one, command_name)) break true;
+        } else false;
+        if (!judges) return std.testing.expectEqualStrings("", stdout);
+        const outcome = (try field(report, "outcome")).string;
+        const words = [_][2][]const u8{ .{ "passed", "passed" }, .{ "inconclusive", "inconclusive" }, .{ "infrastructure_error", "error" } };
+        const word = for (words) |pair| {
+            if (std.mem.eql(u8, pair[0], outcome)) break pair[1];
+        } else "failed";
+        const nothing = std.mem.eql(u8, outcome, "nothing_to_check");
+        const line = if (nothing) "NIL targets to check\n" else try std.fmt.allocPrint(self.allocator, "{s}: {s}\n", .{ (try field(report, "target")).string, word });
+        if (std.mem.eql(u8, word, "passed")) return std.testing.expectEqualStrings(line, stdout);
+        try std.testing.expectStringStartsWith(stdout, line);
+        // A reason follows, and nothing that differs from run to run.
+        try std.testing.expect(stdout.len > line.len + 3);
+        for ([_][]const u8{ self.root, ".roc-star", " ms", "roc-star:" }) |unstable| try std.testing.expect(std.mem.indexOf(u8, stdout, unstable) == null);
     }
 
     /// A campaign command's console output (stderr) or, with `--agent`, its
     /// report (stdout).
     fn console(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) ![]const u8 {
+        const result = try self.execute(label, arguments, mode, expected_exit);
+        for (arguments) |argument| if (std.mem.eql(u8, argument, "--agent")) return result.stdout;
+        return result.stderr;
+    }
+
+    /// End a campaign from outside while its worker runs an input that does
+    /// not return. The worker, which has a process group of its own, must go
+    /// too, also when the campaign is killed and can do nothing itself.
+    fn leavesNoWorker(self: Suite, signal: std.c.SIG) !void {
+        const label = try std.fmt.allocPrint(self.allocator, "ended-{s}", .{@tagName(signal)});
+        const pid_path = try self.path(try std.fmt.allocPrint(self.allocator, "{s}.pid", .{label}));
         var environ = try self.environ.clone(self.allocator);
-        try environ.put("ROCSTAR_FIXTURE_CASE", mode);
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(self.allocator, self.fixture);
-        try argv.appendSlice(self.allocator, arguments);
-        try argv.append(self.allocator, try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}));
-        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
-        if (result.term != .exited or result.term.exited != expected_exit) {
-            std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
-            return error.UnexpectedExitStatus;
+        try environ.put("ROCSTAR_FIXTURE_CASE", "explore-hang");
+        try environ.put("ROCSTAR_FIXTURE_PID", pid_path);
+        var campaign = try std.process.spawn(self.io, .{
+            .argv = &.{ self.fixture, "run", "--time=60", "--timeout=30", try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}) },
+            .cwd = .{ .path = self.root },
+            .environ_map = &environ,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const worker = for (0..1000) |_| {
+            pause();
+            const text = std.Io.Dir.cwd().readFileAlloc(self.io, pid_path, self.allocator, .limited(32)) catch continue;
+            if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.c.pid_t, text[0 .. text.len - 1], 10);
+        } else return error.WorkerDidNotStart;
+        try std.testing.expectEqual(0, std.c.kill(campaign.id.?, signal));
+        const ended = try campaign.wait(self.io);
+        if (signal == .INT or signal == .TERM) {
+            try std.testing.expect(ended == .exited and ended.exited == 130);
+        } else {
+            try std.testing.expect(ended == .signal and ended.signal == signal);
         }
-        return if (result.stdout.len != 0) result.stdout else result.stderr;
+        for (0..500) |_| {
+            if (std.c.kill(worker, @fromBackingInt(@intCast(0))) != 0) return;
+            pause();
+        }
+        std.debug.print("{s} left the worker {d} running\n", .{ @tagName(signal), worker });
+        _ = std.c.kill(worker, .KILL);
+        return error.WorkerLeftRunning;
+    }
+
+    /// The memory shared with a worker is a file of some megabytes. By now
+    /// checks, campaigns and replays have passed, failed, timed out and been
+    /// ended from outside, and none of them may have left one.
+    fn leavesNoScratch(self: Suite) !void {
+        var root = try std.Io.Dir.cwd().openDir(self.io, self.root, .{ .iterate = true });
+        defer root.close(self.io);
+        var walker = try root.walk(self.allocator);
+        defer walker.deinit();
+        var left: usize = 0;
+        while (try walker.next(self.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".shared")) continue;
+            std.debug.print("scratch file left: {s}\n", .{entry.path});
+            left += 1;
+        }
+        try std.testing.expectEqual(0, left);
+    }
+
+    /// The input gets a small share of one processor here, so it takes far
+    /// longer on the clock than the limit. Only the work it does may count.
+    /// The other processors stay free for the rest of the machine.
+    fn judgesUnderLoad(self: Suite) !void {
+        const before = OneProcessor.take();
+        defer OneProcessor.release(before);
+        var stop = false;
+        var threads: [2]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, burn, .{&stop});
+        defer {
+            @atomicStore(bool, &stop, true, .release);
+            for (threads) |thread| thread.join();
+        }
+        try expectString(try self.run("loaded-slow", &.{ "explore", "--runs=5", "--timeout=1" }, "explore-slow", 0), "outcome", "passed");
+        const looped = try self.run("loaded-loop", &.{ "explore", "--time=60", "--timeout=1" }, "explore-loop", 1);
+        try expectString(looped, "outcome", "finding");
+        try expectString(try field(looped, "exploration"), "finding_kind", "timeout");
+    }
+
+    /// Holds this process, and those it starts, to one processor. macOS has
+    /// no such call, and the test runs there without the load.
+    const OneProcessor = struct {
+        const windows = builtin.os.tag == .windows;
+        const linux = builtin.os.tag == .linux;
+        const Set = if (linux) std.os.linux.cpu_set_t else usize;
+        extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+        extern "kernel32" fn GetProcessAffinityMask(*anyopaque, *usize, *usize) callconv(.winapi) c_int;
+        extern "kernel32" fn SetProcessAffinityMask(*anyopaque, usize) callconv(.winapi) c_int;
+
+        fn take() Set {
+            var before: Set = std.mem.zeroes(Set);
+            if (windows) {
+                var system: usize = 0;
+                std.debug.assert(GetProcessAffinityMask(GetCurrentProcess(), &before, &system) != 0);
+                release(before & (~before +% 1));
+            } else if (linux) {
+                std.debug.assert(std.os.linux.sched_getaffinity(0, @sizeOf(Set), &before) == 0);
+                var one = std.mem.zeroes(Set);
+                for (before, &one) |word, *only| if (word != 0) {
+                    only.* = word & (~word +% 1);
+                    break;
+                };
+                release(one);
+            }
+            return before;
+        }
+
+        fn release(set: Set) void {
+            if (windows) std.debug.assert(SetProcessAffinityMask(GetCurrentProcess(), set) != 0);
+            if (linux) std.os.linux.sched_setaffinity(0, &set) catch unreachable;
+        }
+    };
+
+    fn burn(stop: *const bool) void {
+        var turns: u64 = 0;
+        while (!@atomicLoad(bool, stop, .acquire)) turns +%= 1;
+        std.mem.doNotOptimizeAway(turns);
+    }
+
+    fn pause() void {
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
     }
 
     fn expectBaselineUnchanged(self: Suite, prior: []const u8) !void {
@@ -73,7 +215,7 @@ const Suite = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
-        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
+        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
         if (result.term != .exited or result.term.exited != expected_exit) {
             std.debug.print("arguments={any}; termination={any}; stdout={s}; stderr={s}\n", .{ arguments, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
@@ -129,7 +271,7 @@ pub fn main(init: std.process.Init) !void {
     const root = try std.fmt.allocPrint(allocator, "{s}/.zig-cache/quality-runner-{d}", .{ cwd, getpid() });
     try std.Io.Dir.createDirPath(.cwd(), init.io, root);
     defer std.Io.Dir.cwd().deleteTree(init.io, root) catch {};
-    const suite = Suite{ .allocator = allocator, .io = init.io, .fixture = fixture, .root = root, .environ = init.environ_map };
+    var suite = Suite{ .allocator = allocator, .io = init.io, .fixture = fixture, .root = root, .environ = init.environ_map, .count_calls = true };
 
     const unbaselined = try suite.run("unbaselined", &.{"check"}, "", 0);
     try expectString(unbaselined, "metric_version", "roc-star-allocations/1");
@@ -146,6 +288,7 @@ pub fn main(init: std.process.Init) !void {
     const matched = try suite.run("matched", &.{"check"}, "", 0);
     try expectString(matched, "baseline_status", "matched");
     try assertFreshCalls(try suite.read("calls.txt"), 6);
+    suite.count_calls = false;
     const write_failure = try suite.run("report-write-failure", &.{"accept"}, "report-write-failure", 2);
     try expectString(write_failure, "baseline_status", "write_failed");
     try suite.expectBaselineUnchanged(baseline);
@@ -226,16 +369,17 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(changed_agent, "verdict: baseline_changed (exit 1): 1 example needs acceptance");
     try expectContains(changed_agent, "- `first`: revision 2, accepted 1\n");
     try expectContains(changed_agent, "- record ceilings for them: `TARGET accept --agent`\n");
+    // A failure of roc-star itself is named only when there is one.
+    try std.testing.expect(std.mem.indexOf(u8, changed_agent, "infrastructure error") == null);
 
     // `accept` lowers ceilings and records changed examples by itself, and
     // refuses to raise one without --allow-increase.
-    const refused = try suite.run("accept-refused", &.{"accept"}, "increase", 1);
-    try expectString(refused, "outcome", "finding");
-    try expectString(refused, "baseline_status", "exceeded");
+    const refused = try suite.runWithOutput("accept-refused", &.{"accept"}, "increase", 1);
+    try expectString(refused.report, "outcome", "finding");
+    try expectString(refused.report, "baseline_status", "exceeded");
     try suite.expectBaselineUnchanged(baseline);
-    const refused_console = try suite.console("accept-refused-console", &.{"accept"}, "increase", 1);
-    try expectContains(refused_console, "accept refused: 2 values would rise above the baseline; nothing was written:\n  first: $property allocs 3, accepted 2\n");
-    try expectContains(refused_console, "To raise them, if the increase is intended: TARGET accept --allow-increase\n");
+    try expectContains(refused.stderr, "accept refused: 2 values would rise above the baseline; nothing was written:\n  first: $property allocs 3, accepted 2\n");
+    try expectContains(refused.stderr, "To raise them, if the increase is intended: TARGET accept --allow-increase\n");
     const refused_agent = try suite.console("accept-refused-agent", &.{ "accept", "--agent" }, "increase", 1);
     try expectContains(refused_agent, "verdict: finding (exit 1): accept refused and wrote nothing; 2 allocation values would rise above the baseline, such as first: $property allocs 3, accepted 2");
     try expectContains(refused_agent, "raise the ceilings: `TARGET accept --allow-increase --agent`");
@@ -252,6 +396,21 @@ pub fn main(init: std.process.Init) !void {
     try expectString(recorded, "baseline_status", "accepted");
     try expectString((try field(try field(recorded, "baseline_comparison"), "changed_examples")).array.items[0], "reason", "revision");
     _ = try suite.run("accept-restored", &.{"accept"}, "", 0);
+    // Whatever a target is called, its baseline is accepted and found again.
+    inline for (.{ "is it ok?", "a <b>", "say \"hi\"", "encode/decode", "json: round trip" }, .{ "is it ok%3F", "a %3Cb%3E", "say %22hi%22", "encode%2Fdecode", "json%3A round trip" }, 0..) |name, file, index| {
+        const label = std.fmt.comptimePrint("named-{d}", .{index});
+        try expectString(try suite.run(label ++ "-first", &.{"check"}, "name:" ++ name, 0), "baseline_status", "unbaselined");
+        try expectString(try suite.run(label ++ "-accept", &.{"accept"}, "name:" ++ name, 0), "baseline_status", "accepted");
+        try expectString(try suite.run(label ++ "-check", &.{"check"}, "name:" ++ name, 0), "baseline_status", "matched");
+        try expectContains(try suite.read(file ++ "_baseline.json"), "\"target\"");
+    }
+    // A baseline accepted under a name that only Windows refuses stays in use.
+    if (!is_windows) {
+        const plain = try allocator.dupeSentinel(u8, try suite.path("is it ok?_baseline.json"), 0);
+        const encoded = try allocator.dupeSentinel(u8, try suite.path("is it ok%3F_baseline.json"), 0);
+        if (std.c.rename(encoded.ptr, plain.ptr) != 0) return error.CannotRenameBaseline;
+        try expectString(try suite.run("named-plain", &.{"check"}, "name:is it ok?", 0), "baseline_status", "matched");
+    }
     try suite.expectBaselineUnchanged(baseline);
 
     for ([_][]const u8{ "reject", "invalid", "trace", "unfinished", "crash", "timeout", "assertion", "roc-crash", "leak", "oom" }) |mode| {
@@ -306,6 +465,7 @@ pub fn main(init: std.process.Init) !void {
     try expectString(run, "baseline_status", "matched");
     const campaign = try field(run, "exploration");
     try expectString(campaign, "status", "passed");
+    try std.testing.expectEqual(@as(i64, 40), (try field(campaign, "coverage_counters")).integer);
     try std.testing.expectEqual(@as(i64, 1), (try field(campaign, "accepted")).integer);
     try std.testing.expectEqualStrings("one", try suite.read(".roc-star/corpus/7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed"));
     try std.testing.expectEqualStrings("two", try suite.read(".roc-star/corpus/3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"));
@@ -352,6 +512,102 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expectEqual(@as(i64, 1), (try field(rejected_campaign, "attempted")).integer);
     try std.testing.expectEqual(@as(i64, 0), (try field(rejected_campaign, "accepted")).integer);
     try std.testing.expectEqual(@as(i64, 1), (try field(rejected_campaign, "rejected")).integer);
+    // A campaign that libFuzzer could not guide is no evidence that a property
+    // holds: it never passes, and it says which build would be guided.
+    inline for (.{ "no-counters", "unread-counters" }) |mode| {
+        const blind = try suite.run(mode, &.{ "run", "--runs=5" }, mode, 1);
+        try expectString(blind, "outcome", "inconclusive");
+        const search = try field(blind, "exploration");
+        try expectString(search, "status", "inconclusive");
+        try std.testing.expectEqual(@as(i64, 1), (try field(search, "accepted")).integer);
+        try std.testing.expectEqual(@as(i64, 0), (try field(search, "coverage_counters")).integer);
+        try expectContains((try field(blind, "error_message")).string, "without coverage feedback");
+        const said = try suite.console(mode ++ "-console", &.{ "explore", "--runs=5" }, mode, 1);
+        try expectContains(said, if (std.mem.eql(u8, mode, "no-counters")) "build the target with `roc build --fuzz`" else "libFuzzer did not read the coverage counters");
+        const told = try suite.console(mode ++ "-agent", &.{ "explore", "--runs=5", "--agent" }, mode, 1);
+        try expectContains(told, "verdict: inconclusive (exit 1): exploration ran without coverage feedback");
+        try expectContains(told, "trust: degraded (no_coverage_feedback)");
+    }
+    // What a blind campaign finds is still a finding.
+    try expectString(try suite.run("unread-crash", &.{ "explore", "--runs=5" }, "unread-crash", 1), "outcome", "finding");
+    // A growth limit that the search could not judge is not a limit that holds.
+    _ = try suite.run("growth-judged", &.{ "run", "--runs=5", "--max-growth=allocs:1" }, "growth-judged", 0);
+    for ([_][2][]const u8{ .{ "growth-poor-fit", "too few sizes of input" }, .{ "growth-cut-short", "did not reach its end" } }) |case| {
+        for ([_][]const u8{ "run", "explore" }) |command| {
+            const label = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ case[0], command });
+            const unjudged = try suite.run(label, &.{ command, "--runs=5", "--max-growth=allocs:1" }, case[0], 1);
+            try expectString(unjudged, "outcome", "inconclusive");
+            try expectString(try field(unjudged, "exploration"), "status", "inconclusive");
+            try expectContains((try field(unjudged, "error_message")).string, "the growth limit on allocs was not judged");
+            try expectContains((try field(unjudged, "error_message")).string, case[1]);
+        }
+        const told = try suite.console(try std.fmt.allocPrint(allocator, "{s}-agent", .{case[0]}), &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, case[0], 1);
+        try expectContains(told, "verdict: inconclusive (exit 1): the growth limit on allocs was not judged");
+    }
+    // `check` cannot judge a growth limit. That takes away a pass, and never a
+    // failure that an example showed.
+    try expectString(try suite.run("growth-check", &.{ "check", "--max-growth=allocs:1" }, "", 1), "outcome", "inconclusive");
+    try expectString(try suite.run("growth-check-failing", &.{ "check", "--max-growth=allocs:1" }, "assertion", 1), "outcome", "finding");
+    // Many inputs break a growth limit together, so no replay is offered.
+    const grown = try suite.console("growth-exceeded", &.{ "run", "--runs=5", "--max-growth=allocs:1", "--agent" }, "growth-exceeded", 1);
+    try expectContains(grown, "- reproduce: many inputs broke this limit together");
+    try std.testing.expect(std.mem.indexOf(u8, grown, "TARGET replay ") == null and std.mem.indexOf(u8, grown, "fixture.exe' replay ") == null);
+    // Only the memory that an input held itself is evidence against it.
+    const memory = try suite.console("explore-memory", &.{ "run", "--runs=5", "--memory-limit=64", "--agent" }, "explore-memory", 1);
+    try expectContains(memory, "### 1. exploration: oom");
+    try expectContains(memory, "--memory-limit=64 --agent");
+    const innocent = try suite.run("explore-memory-unclear", &.{ "run", "--runs=5", "--memory-limit=64" }, "explore-memory-unclear", 1);
+    try expectString(innocent, "outcome", "inconclusive");
+    try expectContains((try field(innocent, "error_message")).string, "held at most 3 MiB of it");
+    try std.testing.expect((try field(try field(innocent, "exploration"), "finding_kind")) == .null);
+    // Ctrl-C ends the command as it ends a suite, with what was checked.
+    const interrupted = try suite.run("explore-interrupted", &.{"run"}, "explore-interrupted", 130);
+    try expectString(interrupted, "outcome", "inconclusive");
+    try expectContains((try field(interrupted, "error_message")).string, "it was interrupted");
+    for ((try field(interrupted, "examples")).array.items) |example| try expectString(example, "outcome", "passed");
+    // What ended a run from outside is no finding against the program, and no
+    // pass either: the input that was running is only a lead.
+    for ([_][]const u8{ "check", "run" }) |command| {
+        const stopped = try suite.run(try std.fmt.allocPrint(allocator, "stopped-{s}", .{command}), &.{command}, "stopped", 1);
+        try expectString(stopped, "outcome", "inconclusive");
+        try expectContains((try field(stopped, "error_message")).string, "something outside stopped the run");
+        const first = (try field(stopped, "examples")).array.items[0];
+        try expectString(first, "outcome", "stopped");
+        try std.testing.expect((try field(first, "finding_kind")) == .null);
+        const broken = try suite.run(try std.fmt.allocPrint(allocator, "host-error-{s}", .{command}), &.{command}, "host-error", 2);
+        try expectString(broken, "outcome", "infrastructure_error");
+        try expectContains((try field(broken, "error_message")).string, "the host could not go on");
+    }
+    try expectString(try suite.run("stopped-replay", &.{ "replay", "run/example-0.bin" }, "stopped", 1), "outcome", "inconclusive");
+    for ([_][2][]const u8{ .{ "explore-stopped", "something outside stopped the run" }, .{ "explore-slow-corpus", "while the saved corpus was being read" } }) |case| {
+        const ended = try suite.run(case[0], &.{ "run", "--time=1", "--timeout=1" }, case[0], 1);
+        try expectString(ended, "outcome", "inconclusive");
+        try expectContains((try field(ended, "error_message")).string, case[1]);
+        const search = try field(ended, "exploration");
+        try expectString(search, "status", "inconclusive");
+        try std.testing.expect((try field(search, "finding_kind")) == .null);
+        try std.testing.expectEqualStrings("original entropy", try suite.read(try std.fmt.allocPrint(allocator, "{s}/original-input.bin", .{case[0]})));
+    }
+    const led = try suite.console("explore-stopped-agent", &.{ "explore", "--time=1", "--timeout=1", "--agent" }, "explore-stopped", 1);
+    try expectContains(led, "verdict: inconclusive (exit 1): something outside stopped the run");
+    try expectContains(led, "only a lead");
+    const no_search = try suite.run("explore-host-error", &.{ "run", "--time=1", "--timeout=1" }, "explore-host-error", 2);
+    try expectString(no_search, "outcome", "infrastructure_error");
+    try expectContains((try field(no_search, "error_message")).string, "the search could not go on");
+    // An input that waits and never ends was not slow, and a campaign that has
+    // no more time says how far the input got.
+    const blocked = try suite.run("explore-blocked", &.{ "run", "--runs=5", "--timeout=1" }, "explore-blocked", 1);
+    try expectString(blocked, "outcome", "inconclusive");
+    try expectContains((try field(blocked, "error_message")).string, "it waited for something");
+    try std.testing.expect((try field(try field(blocked, "exploration"), "finding_kind")) == .null);
+    try std.testing.expectEqualStrings("original entropy", try suite.read("explore-blocked/original-input.bin"));
+    const cut_short = try suite.runWithOutput("explore-cut-short", &.{ "run", "--time=1", "--timeout=1" }, "explore-blocked", 1);
+    try expectContains((try field(cut_short.report, "error_message")).string, "the time ran out while one input had been running for");
+    try expectContains(cut_short.stderr, " --timeout=1");
+    const waited = try suite.run("blocked", &.{ "check", "--timeout=1" }, "blocked", 1);
+    try expectString(waited, "outcome", "inconclusive");
+    try expectContains((try field(waited, "error_message")).string, "it waited for something");
+    try suite.judgesUnderLoad();
     const crashed = try suite.run("explore-crash", &.{ "explore", "--runs=5" }, "explore-crash", 1);
     try expectString(crashed, "outcome", "finding");
     try std.testing.expect((try field(try field(crashed, "exploration"), "original_trace_input_matches")).bool);
@@ -498,6 +754,9 @@ pub fn main(init: std.process.Init) !void {
     try expectString(invalid_baseline, "baseline_status", "invalid");
     const empty = try suite.run("empty-accept", &.{"accept"}, "empty", 2);
     try expectString(empty, "error_message", "CannotAcceptEmptyExampleInventory");
+    const unrecorded = try suite.run("empty-check", &.{ "check", "--baseline=empty-baseline.json", "--max-growth=alloc-bytes:1.5" }, "empty", 0);
+    try expectString(unrecorded, "outcome", "nothing_to_check");
+    try expectString((try field(unrecorded, "nothing_to_check")).array.items[0], "target", "fixture_target");
     const listed = try std.process.run(allocator, init.io, .{ .argv = &.{ fixture, "examples" }, .cwd = .{ .path = root } });
     try std.testing.expect(listed.term == .exited and listed.term.exited == 0);
     try std.testing.expect(std.mem.indexOf(u8, listed.stdout, "first\trevision 1\tSHA-256") != null);
@@ -511,20 +770,47 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expect(std.mem.indexOf(u8, failed_listing.stderr, "infrastructure_error") != null);
 
     // Minimize always has a campaign bound. A successful no-op still produces
-    // OUTPUT, while native failure preserves any existing destination.
+    // OUTPUT, while an input that does not fail preserves the destination.
     try suite.command(&.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1", "--report-dir=minimize-report" }, "", 0);
     try std.testing.expectEqualStrings("one", try suite.read("minimum.bin"));
     try std.testing.expectEqualStrings("one", try suite.read("run/example-0.bin"));
-    const minimize_log = try std.json.parseFromSlice([]const []const u8, allocator, try suite.read("minimize-report/run.log"), .{});
-    try expectArgument(minimize_log.value, "-max_total_time=1");
-    try expectArgument(minimize_log.value, "-timeout=10");
-    try suite.command(&.{ "minimize", "run/example-0.bin", "minimum-runs.bin", "--runs=3", "--report-dir=minimize-runs-report" }, "minimize-smaller", 0);
-    try std.testing.expectEqualStrings("m", try suite.read("minimum-runs.bin"));
-    const runs_log = try std.json.parseFromSlice([]const []const u8, allocator, try suite.read("minimize-runs-report/run.log"), .{});
-    try expectArgument(runs_log.value, "-max_total_time=60");
-    try expectArgument(runs_log.value, "-runs=3");
-    try suite.command(&.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1", "--report-dir=minimize-failure-report" }, "raw-failure", 1);
+    const minimize_steps = try engineSteps(allocator, try suite.read("minimize-report/run.log"));
+    // The input on its own, then one search, which ends by itself.
+    try std.testing.expectEqual(@as(usize, 2), minimize_steps.len);
+    for (minimize_steps) |arguments| try expectArgument(arguments, "-timeout=10");
+    try expectContains(try suite.read("minimize-report/run.log"), "no smaller input in a complete pass");
+    const smaller = try suite.console("minimize-smaller", &.{ "minimize", "run/example-0.bin", "minimum-smaller.bin" }, "minimize-smaller", 0);
+    try expectContains(smaller, "no smaller input: there is none to try");
+    try std.testing.expectEqual(@as(usize, 1), (try suite.read("minimum-smaller.bin")).len);
+    // Each other end is told apart, and is no complete pass.
+    for ([_]struct { []const u8, []const u8, []const u8, u8 }{
+        // Mode, limit, words, exit status.
+        .{ "", "--runs=3", "stopped after 3 inputs (--runs)", 0 },
+        .{ "minimize-slow", "--time=1", "stopped at the time limit; a longer --time may find a smaller one", 0 },
+        .{ "minimize-stopped", "--time=60", "got no verdict, so a smaller one may fail: something outside stopped", 0 },
+        .{ "minimize-interrupted", "--time=60", "interrupted; a complete search may find a smaller one", 130 },
+    }) |case| {
+        const said = try suite.console(try std.fmt.allocPrint(allocator, "minimize-end-{s}", .{case[0]}), &.{ "minimize", "run/example-0.bin", "minimum-end.bin", case[1] }, case[0], case[3]);
+        try expectContains(said, case[2]);
+        try std.testing.expect(std.mem.indexOf(u8, said, "complete pass") == null);
+        // What was found before is kept.
+        const kept = try suite.read("minimum-end.bin");
+        try std.testing.expectEqual(@as(usize, if (case[0].len == 0) 3 else 2), kept.len);
+    }
+    const passes = try suite.console("minimize-passes", &.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1" }, "minimize-passes", 1);
+    try expectContains(passes, "the input did not fail when it was run again");
     try std.testing.expectEqualStrings("one", try suite.read("minimum.bin"));
+    // An engine that cannot start is not a failing input.
+    const broken = try suite.console("minimize-broken", &.{ "minimize", "run/example-0.bin", "minimum.bin", "--time=1" }, "minimize-broken", 2);
+    try expectContains(broken, "EngineDidNotRunTheInput");
+    // An input that fails only within a search is not a smaller failure.
+    try suite.command(&.{ "minimize", "run/example-0.bin", "minimum-stable.bin", "--time=1" }, "minimize-unstable", 0);
+    try std.testing.expectEqual(@as(usize, 2), (try suite.read("minimum-stable.bin")).len);
+    // Arguments reach every step whole, whatever is in the paths.
+    try std.Io.Dir.cwd().createDirPath(init.io, try suite.path("a folder & more"));
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try suite.path("a folder & more/an input"), .data = "one" });
+    try suite.command(&.{ "minimize", "a folder & more/an input", "a folder & more/an output", "--time=5" }, "minimize-smaller", 0);
+    try std.testing.expectEqual(@as(usize, 1), (try suite.read("a folder & more/an output")).len);
     try suite.command(&.{ "minimize", "run/example-0.bin", "run/../run/example-0.bin", "--time=1" }, "", 2);
     try suite.command(&.{ "minimize", "run/example-0.bin", "run/missing-parent/../example-0.bin", "--time=1" }, "", 2);
     const original_path = try allocator.dupeSentinel(u8, try suite.path("run/example-0.bin"), 0);
@@ -536,8 +822,20 @@ pub fn main(init: std.process.Init) !void {
     }
     try suite.command(&.{ "minimize", "run/example-0.bin", "input-alias.bin", "--time=1" }, "", 2);
     try std.testing.expectEqualStrings("one", try suite.read("run/example-0.bin"));
-    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1", "--report-dir=reduce-report" }, "reduce-copy", 0);
-    try std.testing.expectEqualStrings("useful", try suite.read("reduced-corpus/retained"));
+    // The step after a failing input goes on with the next one. What is kept
+    // is named by its SHA-1, as libFuzzer names a corpus file.
+    try std.Io.Dir.cwd().createDirPath(init.io, try suite.path("some inputs/more"));
+    for ([_][2][]const u8{ .{ "some inputs/a", "useful" }, .{ "some inputs/more/b", "failing" }, .{ "some inputs/c", "longest one" }, .{ "some inputs/empty", "" } }) |file| {
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try suite.path(file[0]), .data = file[1] });
+    }
+    for ([_][2][]const u8{ .{ "reduce-broken", "libFuzzer could not start" }, .{ "reduce-blind", "no input reached a coverage counter" } }) |case| {
+        const failed = try suite.console(case[0], &.{ "reduce-corpus", "some inputs", "reduced-corpus", "--time=5" }, case[0], 1);
+        try expectContains(failed, case[1]);
+    }
+    const reduced = try suite.console("reduce-console", &.{ "reduce-corpus", "some inputs", "reduced-corpus", "--time=5" }, "", 0);
+    try expectContains(reduced, "kept 2 of 3 inputs; left out 1 that make the target fail");
+    try std.testing.expectEqualStrings("useful", try suite.read("reduced-corpus/" ++ comptime sha1("useful")));
+    try std.testing.expectEqualStrings("longest one", try suite.read("reduced-corpus/" ++ comptime sha1("longest one")));
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1" }, "", 2);
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star/corpus/descendant", "--time=1" }, "", 2);
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star", "--time=1" }, "", 2);
@@ -547,6 +845,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.c.symlink(source_path.ptr, alias_path.ptr) != 0) return error.CannotCreateAliasFixture;
         try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
     }
+    if (!is_windows) for ([_]std.c.SIG{ .INT, .TERM, .HUP, .KILL }) |signal| try suite.leavesNoWorker(signal);
+    try suite.leavesNoScratch();
     std.debug.print("quality runner integration: all checks passed\n", .{});
 }
 
@@ -559,6 +859,23 @@ fn expectContains(text: []const u8, expected: []const u8) !void {
     }
     std.debug.print("expected output to contain:\n{s}\nbut it was:\n{s}\n", .{ expected, text });
     return error.MissingOutput;
+}
+
+/// The arguments of each engine step the fixture recorded in a run's log.
+fn engineSteps(allocator: std.mem.Allocator, log: []const u8) ![]const []const []const u8 {
+    var steps: std.ArrayList([]const []const u8) = .empty;
+    var lines = std.mem.tokenizeAny(u8, log, "\r\n");
+    while (lines.next()) |line| {
+        if (line[0] == '[') try steps.append(allocator, (try std.json.parseFromSlice([]const []const u8, allocator, line, .{})).value);
+    }
+    return steps.items;
+}
+
+fn sha1(bytes: []const u8) [40]u8 {
+    @setEvalBranchQuota(100_000);
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 fn expectArgument(arguments: []const []const u8, expected: []const u8) !void {

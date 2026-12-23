@@ -1,23 +1,19 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
-import pf.Clipboard
-import Draw
 import Chart
+import CheckPage
 import Decode
+import Draw
 import Fmt
-import SliceUi
-import SuiteLenses
+import Outcome
 import ReportTable
+import SliceUi
 
 SolveView := [].{
-	col = ReportTable.column
-
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), CheckPage.Kept(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, active, active_solution| {
+	view = |data, token, active, active_solution, kept| {
 		claims = data.map(|d| SolveView.prioritize(Decode.rows(d, "claims")))
-		assurance = data.map(|d| Decode.first(d, "assurance"))
-		links = data.map(Decode.related_links)
 		claim = SliceUi.selected(claims, "claim_id", active)
 		all_vars = SliceUi.selected_rows(data, claim, "variables", "claim_id")
 		solutions = all_vars.map(
@@ -25,25 +21,25 @@ SolveView := [].{
 				[],
 				|out, row| {
 					id = Decode.text(row, "solution_index")
-					if out.any(|d| Decode.text(d, "solution_index") == id) {
+					if out.any(|s| Decode.text(s, "solution_index") == id) {
 						out
 					} else {
-						out.append([("solution_index", id), ("label", "Solution ${(Decode.uint(row, "solution_index") + 1).to_str()}")])
+						out.append([("solution_index", id), ("label", (Decode.uint(row, "solution_index") + 1).to_str())])
 					}
 				},
 			),
 		)
 		solution = SliceUi.selected(solutions, "solution_index", active_solution)
-		vars = all_vars.map2(solution, |rs, selected| rs.keep_if(|r| Decode.text(r, "solution_index") == Decode.text(selected, "solution_index")))
-		formulas = SliceUi.selected_rows(data, claim, "eval_nodes", "claim_id").map2(
+		vars = all_vars.map2(solution, |rs, s| rs.keep_if(|r| Decode.text(r, "solution_index") == Decode.text(s, "solution_index")))
+		nodes = SliceUi.selected_rows(data, claim, "eval_nodes", "claim_id").map2(
 			solution,
-			|nodes, current| {
-				id = Decode.text(current, "solution_index")
-				nodes.keep_if(
-					|r| {
-						index = Decode.text(r, "solution_index")
+			|ns, s| {
+				id = Decode.text(s, "solution_index")
+				ns.keep_if(
+					|n| {
+						index = Decode.text(n, "solution_index")
 						if id.is_empty() {
-							index.is_empty() or index == "0"
+							["", "0"].contains(index)
 						} else {
 							index == id
 						}
@@ -52,321 +48,915 @@ SolveView := [].{
 			},
 		)
 		ops = SliceUi.selected_rows(data, claim, "blast_ops", "claim_id")
-		Engine.state(
-			"Claim result",
-			|lens| {
-				property = claim.lift()
-				properties = claims.lift()
-				variables = vars.lift()
-				options = solutions.lift()
-				expressions = formulas.lift()
-				operators = ops.lift()
-				strip_items = property.map2(assurance.lift(), SolveView.evidence_items)
-				tabs = ["Claim result", "Solver effort"]
-				shown = lens.signal()
-				Html.div(
-					"suite-discipline",
-					[
-						SliceUi.evidence_strip({
-							test_id: "solve-evidence-strip",
-							items: strip_items,
-							links: links.lift(),
-							token: token.lift(),
-							empty_links_label: "Standalone",
-						}),
-						SuiteLenses.bar(
-							tabs,
-							shown,
-							lens,
+		CheckPage.body({
+			data,
+			row: data.map(|d| Decode.first(d, "target")),
+			token,
+			evidence_title: claim.map2(
+				vars,
+				|c, vs| match vs {
+					[v] => Outcome.assignment(v)
+					_ => if ["Refuted", "Crashes"].contains(Decode.text(c, "verdict")) {
+						"The input that breaks the claim"
+					} else {
+						"What the solver answered"
+					}
+				},
+			),
+			has_figure: vars.map(|vs| !vs.is_empty()),
+			caption: vars.map(SolveView.size_note),
+			figure: [SolveView.input(claims, claim, vars, solutions, nodes, active, active_solution)],
+			evidence: [
+				Engine.when(
+					claims.map(|cs| cs.len() > 1),
+					|| CheckPage.fresh(
+						data,
+						|| ReportTable.typed(
+							Titled("All claims"),
 							[
-								Engine.when(properties.map(|rs| rs.len() > 1), || SliceUi.pick(properties, "claim_id", "property_label", "Property", active), || Engine.text("")),
+								ReportTable.words("Claim", |c| Decode.text(c, "name")),
+								ReportTable.words("Asked", |c| SolveView.asked(Decode.text(c, "query_kind"))),
+								ReportTable.result("Answer", Outcome.claim_words),
 							],
+							claims,
+							"",
 						),
-						Engine.switch(
-							shown,
-							tabs,
-							|mode| if mode == "Solver effort" {
-								Html.div(
-									"suite-lenses",
+					),
+					|| Engine.text(""),
+				),
+				Engine.when(claims.map(|cs| cs.is_empty()), || Html.p("No claim was recorded.", ""), || SolveView.answer(claims, claim, vars, active)),
+			],
+			subjects: Engine.const([]),
+			advice: { claim, vars, nodes }.Engine.Signal.map(|v| SolveView.decide(v.claim, v.vars, v.nodes)),
+			next: [
+				Engine.when(
+					claim.map(|c| !SolveView.advice(c).is_empty()),
+					|| Engine.element(
+						"ul",
+						[Engine.class("check-list"), Engine.test_id("solve-advice")],
+						[
+							Engine.each(claim.map(|c| Engine.Rows.by_position(SolveView.advice(c))), |line| Engine.element("li", [], [Engine.text_s(line.item())])),
+						],
+					),
+					|| Engine.text(""),
+				),
+				CheckPage.snippet({
+					id: "roc",
+					title: "Reproduce this failure in a test",
+					copy: "Copy test template",
+					note: { claim, vars, nodes }.Engine.Signal.map(|v| SolveView.test_note(v.claim, v.vars, v.nodes)),
+					text: claim.map2(vars, SolveView.test_snippet),
+				}),
+			],
+			details: [
+				{
+					id: "working",
+					label: "How the claim works out",
+					hidden: nodes.map(|ns| ns.is_empty()),
+					body: || Html.div(
+						"",
+						[
+							Html.p("Each line is one part of the claim with its value for the input above.", "check-note"),
+							Html.unsafe_html("div", [], nodes.map(SolveView.tree)),
+						],
+					),
+				},
+				{
+					id: "bits",
+					label: "Bits",
+					hidden: vars.map(|rs| rs.all(|r| Decode.text(r, "sort") == "flag")),
+					body: || Html.div(
+						"",
+						[
+							Html.p_s(vars.map(SolveView.bit_legend_text), [Engine.class("check-note")]),
+							Engine.each(
+								vars.map(|xs| Engine.Rows.distinct(xs.keep_if(|r| Decode.text(r, "sort") != "flag"), |r| Decode.text(r, "var_order"))),
+								|entry| Html.div(
+									"suite-bit-row",
 									[
-										Html.div(
-											"suite-split-equal",
-											[
-												Html.div(
-													"suite-panel",
-													[
-														Chart.view("solve-portfolio", "All properties by formula size and solver effort", properties.map2(property, |cs, sel| SolveView.portfolio(cs, Decode.text(sel, "claim_id"))), |id| [active.set(id)]),
-														Html.div("suite-plot-legend", [
-															Html.p("Proved", "plot-key shape-square accepted"),
-															Html.p("Found / listed / UNSAT", "plot-key shape-circle typical"),
-															Html.p("Counterexample, vacuity, defect or unexpected result", "plot-key shape-hollow worst"),
-															Html.p("Budget exhausted or incomplete", "plot-key shape-triangle budget"),
-														]),
-													],
-												),
-												Html.div(
-													"suite-panel",
-													[
-														Html.h2("Solver effort for selected property", ""),
-														Html.unsafe_html("div", [], property.map(SolveView.budget)),
-														SliceUi.detail(
-															"Recorded solver effort",
-															property.map(|r| {
-																grp = |k| if Decode.text(r, k).is_empty() { "—" } else { Fmt.grouped(Decode.uint(r, k)) }
-																wall = match Decode.number(r, "wall_ns") { Ok(ns) => Fmt.unit(ns, "ns"), Err(_) => "—" }
-																assump = Decode.list_text(Decode.text(r, "assumptions_json"))
-																assump_txt = if assump.is_empty() { "None" } else { Str.join_with(assump, ", ") }
-																expect_raw = Decode.text(r, "expect_mode")
-																expect_fmt = if expect_raw.is_empty() { "Either" } else { expect_raw }
-																r.concat([
-																	("clauses_fmt", grp("clauses")),
-																	("bits_fmt", grp("input_bits")),
-																	("vars_fmt", grp("solver_variables")),
-																	("dec_fmt", grp("decisions")),
-																	("prop_fmt", grp("propagations")),
-																	("rest_fmt", grp("restarts")),
-																	("wall_fmt", wall),
-																	("assump_fmt", assump_txt),
-																	("proof_fmt", SolveView.certificate(r).value),
-																	("expect_fmt", expect_fmt),
-																])
-															}),
-															[
-																SolveView.col("clauses_fmt", "Clauses"),
-																SolveView.col("bits_fmt", "Input bits"),
-																SolveView.col("vars_fmt", "Solver variables"),
-																SolveView.col("dec_fmt", "Decisions"),
-																SolveView.col("prop_fmt", "Propagations"),
-																SolveView.col("rest_fmt", "Restarts"),
-																SolveView.col("wall_fmt", "Wall time"),
-																SolveView.col("assump_fmt", "Assumptions"),
-																SolveView.col("proof_fmt", "Proof certificate"),
-																SolveView.col("expect_fmt", "Expectation"),
-															],
-														),
-													],
-												),
-											],
-										),
-										Engine.when(
-											operators.map(|rs| !rs.is_empty()),
-											|| Html.section(
-												"Bit-blast clause costs",
-												"suite-panel",
-												[
-													Engine.each(
-														operators.map(|rows| Engine.Rows.distinct(rows.take_first(12), |r| "${Decode.text(r, "op_name")}:${Decode.text(r, "width_bits")}")),
-														|r| {
-															Html.unsafe_html("div", [], r.field(|row| row).map2(property.lift_row(), SolveView.operator))
-														},
-													),
-													ReportTable.named("Clauses by operator", [SolveView.col("op_name", "Operator"), SolveView.col("width_bits", "Width"), SolveView.col("op_count", "Uses"), SolveView.col("clauses_added", "Clauses")], operators),
-												],
-											),
-											|| Engine.text(""),
-										),
+										Html.p_s(entry.field(|r| "${Decode.text(r, "name")}, ${Decode.text(r, "width_bits")} bits"), [Engine.class("mono")]),
+										Html.p_s(entry.field(SolveView.readings), [Engine.class("mono"), Engine.test_id("solve-readings")]),
+										Html.unsafe_html("div", [], entry.field(SolveView.bit_tape)),
+										Html.p_s(entry.field(SolveView.top_bit), [Engine.class("check-note")]),
 									],
-								)
-							} else {
-								Engine.when(
-									property.map(|c| !Decode.text(c, "verdict").is_empty()),
-									|| Html.div(
-										"suite-panel suite-proof-result",
-										[
-											Html.div("suite-title-row", [
-												Html.h2_s(property.map(|c| {
-																name = Decode.text(c, "name")
-																result = Decode.text(c, "verdict")
-																if ["Refuted", "Crashes"].contains(result) { "Counterexample for ${name}" } else { "${name} · ${result}" }
-															}), [Engine.test_id("solve-verdict")]),
-												Engine.when(
-													property.map(|c| Decode.text(c, "certified") == "1"),
-													|| Html.span_s(property.map(|c| {
-														fmt = SolveView.proof_format(c)
-														if fmt == "LRAT" { "✓ Proof checked (LRAT)" } else { "✓ Proof checked" }
-													}), [
-														Engine.class("suite-badge pass"),
-														Engine.test_id("solve-certified-badge"),
-														Engine.attr_s("title", property.map(|c| {
-															steps = Decode.text(c, "proof_steps")
-															fmt = SolveView.proof_format(c)
-															if steps.is_empty() { "Independent ${fmt} UNSAT certificate verified." } else { "Independent ${fmt} UNSAT certificate verified in ${Fmt.grouped(Decode.uint(c, "proof_steps"))} steps." }
-														})),
-													]),
-													|| Engine.text(""),
-												),
-												Engine.when(
-													property.map(|c| Decode.text(c, "vacuous") == "1" or Decode.text(c, "verdict") == "Vacuous"),
-													|| Engine.element("span", [Engine.class("suite-badge problem"), Engine.test_id("solve-vacuous-badge")], [Engine.text("! Vacuous premise")]),
-													|| Engine.text(""),
-												),
-												Engine.when(
-													property.map(|c| Decode.text(c, "verdict") == "Disabled" or Decode.text(c, "vacuity_status") == "skipped_literal_false"),
-													|| Engine.element("span", [Engine.class("suite-badge caution"), Engine.test_id("solve-disabled-badge")], [Engine.text("◐ Disabled premise")]),
-													|| Engine.text(""),
-												),
-												Engine.when(
-													property.map(|c| {
-														dropped = Decode.text(c, "dropped_hypotheses_json")
-														!dropped.is_empty() and !["[]", "null"].contains(dropped)
-													}),
-													|| Html.span_s(property.map(|c| {
-														n = Decode.list_text(Decode.text(c, "dropped_hypotheses_json")).len()
-														if n > 0 { "! Redundant premises (${n.to_str()})" } else { "! Redundant premises" }
-													}), [Engine.class("suite-badge caution"), Engine.test_id("solve-redundant-badge")]),
-													|| Engine.text(""),
-												),
-												Engine.when(
-													property.map(|c| ["InvalidProof", "Disagreement"].contains(Decode.text(c, "verdict"))),
-													|| Html.span_s(property.map(|c| "× Solver defect (${Decode.text(c, "verdict")})"), [Engine.class("suite-badge problem"), Engine.test_id("solve-defect-badge")]),
-													|| Engine.text(""),
-												),
-												Engine.when(
-													property.map(|c| {
-														em = Decode.text(c, "expect_mode")
-														!em.is_empty() and em != "Either"
-													}),
-													|| Html.span_s(property.map(|c| "Expect: ${Decode.text(c, "expect_mode")}"), [Engine.class("suite-badge"), Engine.test_id("solve-expect-badge")]),
-													|| Engine.text(""),
-												),
-											]),
-											Html.p_s(property.map(SolveView.verdict), [Engine.class("bench-section-note")]),
-											Html.p_s(property.map(|c| Decode.text(c, "error_message")), [Engine.class("muted")]),
-											SolveView.json_list_panel("Minimal unsatisfiable core (UNSAT core)", "solve-unsat-core", "bad", property, "unsat_core_json"),
-											SolveView.json_list_panel("Unused / dropped hypotheses", "solve-dropped-hypotheses", "warn", property, "dropped_hypotheses_json"),
-											SolveView.diagnostic_panel(property),
-											Engine.when(
-												variables.map(|rs| !rs.is_empty()),
-												|| {
-													is_proved = property.map(|c| Decode.text(c, "verdict") == "Proved")
-													example_summary = variables.map(|rs| Str.join_with(rs.map(|r| "${Decode.text(r, "name")} = ${if Decode.text(r, "sort") == "flag" { if Decode.text(r, "value_u64") == "1" { "True" } else { "False" } } else { Decode.text(r, "value_u64") }}"), ", "))
-													bit_legend = variables.map(SolveView.bit_legend_text)
-													assignment_body = Html.div("", [
-														Engine.when(
-															bit_legend.map(|t| !t.is_empty()),
-															|| Html.p_s(bit_legend, [Engine.class("bench-section-note")]),
-															|| Engine.text(""),
-														),
-														Engine.when(options.map(|items| items.len() > 1), || SliceUi.pick(options, "solution_index", "label", "Solution", active_solution), || Engine.text("")),
-														Engine.each(
-															variables.map(|xs| Engine.Rows.distinct(xs, |r| Decode.text(r, "var_order"))),
-															|r| {
-																row = r.field(|v| v)
-																Html.div(
-																	"suite-bit-row",
-																	[
-																		Html.p_s(row.map(SolveView.variable_label), [Engine.class("mono suite-variable")]),
-																		Html.unsafe_html("div", [], row.map(SolveView.bit_tape)),
-																		Html.unsafe_html("div", [], row.map(SolveView.var_grid)),
-																	],
-																)
-															},
-														),
-														Engine.when(
-															is_proved.map(|p| !p),
-															|| SolveView.copy_assignment(variables, property),
-															|| Engine.text(""),
-														),
-													])
-													Engine.when(
-														is_proved,
-														|| Engine.element("details", [Engine.class("suite-panel suite-proof-witness")], [
-															Engine.element("summary", [], [Engine.text_s(example_summary.map(|s| "Example valid input (confirms preconditions can hold: ${s})"))]),
-															assignment_body,
-														]),
-														|| Html.section(
-															"Recorded assignment",
-															"suite-panel",
-															[
-																Html.h3("Recorded assignment", ""),
-																assignment_body,
-															],
-														),
-													)
-												},
-												|| Engine.text(""),
-											),
-											Engine.when(
-												expressions.map(|ns| !ns.is_empty()),
-												|| Engine.when(
-													property.map(|c| Decode.text(c, "verdict") == "Proved"),
-													|| Engine.element("details", [Engine.class("suite-panel")], [
-														Engine.element("summary", [], [Engine.text("Example evaluation (for valid input above)")]),
-														Html.unsafe_html("div", [], expressions.map(SolveView.tree)),
-													]),
-													|| Html.section(
-														"Concrete expression",
-														"suite-panel",
-														[
-															Html.h3("Concrete expression", ""),
-															Html.unsafe_html("div", [], expressions.map(SolveView.tree)),
-														],
-													),
-												),
-												|| Engine.text(""),
-											),
-										],
-									),
-									|| Html.p("No claim result recorded.", "muted"),
-								)
-							},
+								),
+							),
+						],
+					),
+				},
+				{ id: "solver", label: "Solver work", hidden: Engine.const(False), body: || SolveView.effort(claims, claim, ops, active) },
+			],
+			kept,
+		})
+	}
+
+	asked : Str -> Str
+	asked = |kind| match kind {
+		"prove" => "Is it true for every input?"
+		"prove_when" => "Is it true whenever its conditions hold?"
+		"find" | "find_near" => "Is there a solution?"
+		"enumerate" => "What are the solutions?"
+		_ => ""
+	}
+
+	answer : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	answer = |claims, claim, vars, active| Html.div(
+		"suite-lenses",
+		[
+			Engine.when(claims.map2(vars, |cs, vs| cs.len() > 1 and vs.is_empty()), || SolveView.which(claims, claim, vars, active), || Engine.text("")),
+			Engine.when(claim.map(|c| !Decode.text(c, "error_message").is_empty()), || Html.p_s(claim.map(|c| Outcome.plain_line(Decode.text(c, "error_message"))), []), || Engine.text("")),
+			CheckPage.facts(claims.map2(claim, SolveView.behind)),
+		],
+	)
+
+	## The claim to look at, where there is more than one, and its own answer.
+	which : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	which = |claims, claim, vars, active| Html.div(
+		"suite-lenses",
+		[
+			SliceUi.pick(claims, "claim_id", "choice", "Show claim", active),
+			Html.div(
+				"check-result",
+				[
+					Html.span_s(claim.map(|c| Outcome.claim_words(c).text), [Engine.class_s(claim.map(|c| "suite-badge ${Outcome.tone_class(Outcome.claim_words(c).tone)}")), Engine.test_id("solve-verdict")]),
+					Engine.element(
+						"p",
+						[Engine.test_id("solve-sentence")],
+						[
+							CheckPage.rich(
+								claim.map2(
+									vars,
+									|c, vs| {
+										why = Outcome.claim_reason(c, vs)
+										Outcome.stop(
+											if why.is_empty() {
+												Outcome.claim_sentence(c)
+											} else {
+												why
+											},
+										)
+									},
+								),
+							),
+						],
+					),
+				],
+			),
+		],
+	)
+
+	## The recorded input: its bits where they are few, how the claim turns out
+	## for it, and a table where the bits do not say everything.
+	input : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	input = |claims, claim, vars, solutions, nodes, active, active_solution| Html.div(
+		"suite-lenses",
+		[
+			# With one claim the top of the page has said this.
+			Engine.when(claims.map(|cs| cs.len() > 1), || SolveView.which(claims, claim, vars, active), || Engine.text("")),
+			Engine.when(
+				solutions.map(|ss| ss.len() > 1),
+				|| Html.div(
+					"",
+					[
+						Html.p_s(solutions.map(|ss| "${ss.len().to_str()} solutions were recorded."), [Engine.class("check-note")]),
+						SliceUi.pick(solutions, "solution_index", "label", "Solution", active_solution),
+					],
+				),
+				|| Engine.text(""),
+			),
+			Engine.when(claim.map(|c| Decode.text(c, "verdict") == "Proved"), || Html.p("An input that meets the claim's conditions. It shows that the proof is about something.", "check-note"), || Engine.text("")),
+			Engine.each(vars.map(|rs| Engine.Rows.by_position(if (rs.len() > 2) [] else rs.keep_if(SolveView.has_bits))), |v| SolveView.bit_row(v.item())),
+			Engine.when(
+				nodes.map(|ns| !SolveView.broken(ns).is_empty()),
+				|| Html.div(
+					"proof-false",
+					[
+						Engine.each(
+							nodes.map(|ns| Engine.Rows.by_position(SolveView.broken(ns))),
+							|line| Engine.element("p", [Engine.class("mono"), Engine.test_id("proof-false")], [Engine.text_s(line.item().map(|l| "${l.text} → ")), Engine.element("strong", [], [Engine.text("False")]), Engine.text_s(line.item().map(|l| if (l.signed) " as signed numbers" else ""))]),
 						),
 					],
-				)
+				),
+				|| Engine.text(""),
+			),
+			Engine.when(
+				vars.map(|vs| !SolveView.bits_say_all(vs)),
+				|| ReportTable.typed(
+					Called("Values"),
+					[
+						ReportTable.code("Name", |v| Decode.text(v, "name")),
+						ReportTable.code("Value", SolveView.value),
+						ReportTable.quietly(ReportTable.code("In hex", SolveView.hex_of)),
+						ReportTable.quietly(ReportTable.code("Allowed range", SolveView.range_of)),
+						ReportTable.remarks("Remarks", SolveView.remark),
+					],
+					vars,
+					"",
+				),
+				|| Engine.text(""),
+			),
+		],
+	)
+
+	hex_of : Decode.Row -> Str
+	hex_of = |v| if Decode.text(v, "sort") == "flag" or Decode.text(v, "value_u64").is_empty() {
+		""
+	} else {
+		SolveView.hex(Decode.uint(v, "value_u64"), Decode.uint(v, "width_bits").min(64))
+	}
+
+	range_of : Decode.Row -> Str
+	range_of = |v| if Decode.text(v, "range_lo").is_empty() or Decode.text(v, "sort") == "flag" {
+		""
+	} else {
+		"${Decode.text(v, "range_lo")} to ${Decode.text(v, "range_hi")}"
+	}
+
+	remark : Decode.Row -> Str
+	remark = |v| {
+		tag = Decode.text(v, "boundary_tag")
+		near = Decode.text(v, "near_proposal_u64")
+		Str.join_with(
+			[
+				match tag {
+					"" => ""
+					"zero" => "Zero"
+					_ => "The ${tag}"
+				},
+				if near.is_empty() {
+					""
+				} else {
+					"The closest to ${near}"
+				},
+			].drop_if(Str.is_empty),
+			". ",
+		)
+	}
+
+	## One value drawn bit by bit, with its range and its remark below it.
+	bits_say_all : List(Decode.Row) -> Bool
+	bits_say_all = |vars| match vars {
+		[v] => SolveView.has_bits(v)
+		_ => False
+	}
+
+	size_note : List(Decode.Row) -> Str
+	size_note = |vars| match vars {
+		[v] => if Decode.text(v, "sort") == "flag" {
+			""
+		} else {
+			known = SolveView.hex_of(v)
+			"${if (known.is_empty()) "value not recorded" else known} · ${Fmt.plural(Decode.uint(v, "width_bits"), "bit", "bits")}"
+		}
+		_ => Fmt.plural(vars.len(), "value", "values")
+	}
+
+	## `signed` when the comparison reads one of its numbers as negative.
+	Compared : { text : Str, signed : Bool }
+
+	## The comparisons that make the claim false, with their values. A false part
+	## breaks the claim only where every part must hold, so it stops at any other.
+	broken : List(Decode.Row) -> List(SolveView.Compared)
+	broken = |nodes| {
+		is_false = |n| Decode.text(n, "claim_holds") == "0"
+		under = |parent| nodes.keep_if(|n| Decode.text(n, "parent_node_id") == Decode.text(parent, "node_id"))
+		var $open = nodes.keep_if(|n| Decode.text(n, "parent_node_id").is_empty() and is_false(n))
+		var $found = []
+		var $steps = 0.U64
+		while !$open.is_empty() and $steps < 64 {
+			node = $open.first() ?? []
+			$open = $open.drop_first(1)
+			$steps = $steps + 1
+			op = Decode.text(node, "op_name")
+			signed = op.starts_with("signed_")
+			sign = match op.drop_prefix("signed_") {
+				"less" => "<"
+				"less_or_equal" => "<="
+				"equal" => "=="
+				_ => ""
+			}
+			parts = under(node)
+			if ["all", "implies"].contains(op) {
+				$open = $open.concat(parts.keep_if(is_false))
+			} else if !sign.is_empty() {
+				values = parts.map(|n| if (signed and !Decode.text(n, "signed_i64").is_empty()) Decode.text(n, "signed_i64") else Decode.text(n, "value_u64"))
+				match values {
+					[a, b] => if !a.is_empty() and !b.is_empty() {
+						$found = $found.append({ text: "${a} ${sign} ${b}", signed: signed and (a.starts_with("-") or b.starts_with("-")) })
+					}
+					_ => {}
+				}
+			}
+		}
+		$found.take_first(4)
+	}
+
+	expect {
+		node = |id, parent, op, holds, value_| [("node_id", id), ("parent_node_id", parent), ("op_name", op), ("claim_holds", holds), ("value_u64", value_)]
+		less = |id, parent, holds| [node(id, parent, "less", holds, ""), node("${id}1", id, "variable", "", "200"), node("${id}2", id, "literal", "", "9")]
+		text = |nodes| SolveView.broken(nodes).map(|c| c.text)
+		text(less("1", "", "0")) == ["200 < 9"] and text(less("1", "", "1")).is_empty()
+			and text([node("0", "", "all", "0", "")].concat(less("1", "0", "1")).concat(less("2", "0", "0"))) == ["200 < 9"]
+			# Below a `not` a false part is what makes the claim true.
+			and text([node("0", "", "not", "0", "")].concat(less("1", "0", "0"))).is_empty()
+	}
+
+	## What the constant in a claim leaves out of the declared range: the values
+	## from `first` to `last`, but for the one in `except`.
+	Failing : { wants : Str, signed : Bool, lo : I128, hi : I128, first : I128, last : I128, except : Try(I128, [Nothing]) }
+
+	## Every input that breaks this claim. Known only where the whole claim
+	## compares its one input with a constant, and where the declared range is
+	## one range in the order of that comparison. Anything else is `Unknown`:
+	## then the page has no word on which other inputs break the claim.
+	failing : Decode.Row, List(Decode.Row), List(Decode.Row) -> Try(SolveView.Failing, [Unknown])
+	failing = |claim, vars, nodes| {
+		given = Decode.text(claim, "assumptions_json")
+		direct = Decode.text(claim, "verdict") == "Refuted" and Decode.text(claim, "query_kind") == "prove" and ["", "[]"].contains(given)
+		if !direct {
+			return Err(Unknown)
+		}
+		match (vars, nodes) {
+			([v], [root, left, right]) => {
+				width = Decode.uint(v, "width_bits")
+				id = Decode.text(root, "node_id")
+				alike = |n| Decode.text(n, "parent_node_id") == id and Decode.text(n, "width_bits") == Decode.text(v, "width_bits")
+				whole = Decode.text(root, "parent_node_id").is_empty() and Decode.text(root, "claim_holds") == "0" and alike(left) and alike(right)
+				if !whole or Decode.text(v, "sort") != "number" or width == 0 or width > 64 {
+					return Err(Unknown)
+				}
+				is_input = |n| Decode.text(n, "op_name") == "variable" and Decode.text(n, "label") == Decode.text(v, "name") and Decode.text(n, "value_u64") == Decode.text(v, "value_u64")
+				is_constant = |n| Decode.text(n, "op_name") == "literal"
+				op = Decode.text(root, "op_name")
+				signed = op.starts_with("signed_")
+				read = |n| I128.from_str(Decode.text(n, if (signed) "signed_i64" else "value_u64")).map_err(|_| Unknown)
+				(lo, hi) = SolveView.declared(v, signed)?
+				(input_first, x, c) = if is_input(left) and is_constant(right) {
+					(Bool.True, read(left)?, read(right)?)
+				} else if is_constant(left) and is_input(right) {
+					(Bool.False, read(right)?, read(left)?)
+				} else {
+					return Err(Unknown)
+				}
+				found = match (op.drop_prefix("signed_"), input_first) {
+					("less", True) => { wants: "below ${c.to_str()}", first: lo.max(c), last: hi, except: Err(Nothing) }
+					("less_or_equal", True) => { wants: "at most ${c.to_str()}", first: lo.max(c + 1), last: hi, except: Err(Nothing) }
+					("less", False) => { wants: "above ${c.to_str()}", first: lo, last: hi.min(c), except: Err(Nothing) }
+					("less_or_equal", False) => { wants: "at least ${c.to_str()}", first: lo, last: hi.min(c - 1), except: Err(Nothing) }
+					("equal", _) => {
+						wants: "equal to ${c.to_str()}",
+						first: if (c == lo) lo + 1 else lo,
+						last: if (c == hi) hi - 1 else hi,
+						except: if (c > lo and c < hi) Ok(c) else Err(Nothing),
+					}
+					_ => return Err(Unknown)
+				}
+				# The recorded input must be one of them.
+				if x < found.first or x > found.last or found.except == Ok(x) {
+					Err(Unknown)
+				} else {
+					Ok({ wants: found.wants, signed, lo, hi, first: found.first, last: found.last, except: found.except })
+				}
+			}
+			_ => Err(Unknown)
+		}
+	}
+
+	## The declared range in the order of a signed or unsigned comparison. A
+	## range of unsigned numbers that crosses the sign bit is two ranges of
+	## signed ones, unless it holds every number of its width.
+	declared : Decode.Row, Bool -> Try((I128, I128), [Unknown])
+	declared = |v, signed| {
+		lo = I128.from_str(Decode.text(v, "range_lo")).map_err(|_| Unknown)?
+		hi = I128.from_str(Decode.text(v, "range_hi")).map_err(|_| Unknown)?
+		half = SolveView.pow2(Decode.uint(v, "width_bits").max(1) - 1).to_i128()
+		if lo > hi {
+			Err(Unknown)
+		} else if SolveView.signed_range(v) {
+			if (signed and lo >= 0 - half and hi < half) Ok((lo, hi)) else Err(Unknown)
+		} else if hi >= half * 2 {
+			Err(Unknown)
+		} else if !signed or hi < half {
+			Ok((lo, hi))
+		} else if lo >= half {
+			Ok((lo - half * 2, hi - half * 2))
+		} else if lo == 0 and hi == half * 2 - 1 {
+			Ok((0 - half, half - 1))
+		} else {
+			Err(Unknown)
+		}
+	}
+
+	## A range that was declared with a negative end.
+	signed_range : Decode.Row -> Bool
+	signed_range = |v| Decode.text(v, "range_lo").starts_with("-")
+
+	## Which inputs break the claim, and what to do about all of them.
+	about_failing : Str, SolveView.Failing -> Str
+	about_failing = |name, f| {
+		whole = "${f.lo.to_str()} to ${f.hi.to_str()}"
+		breaking = match f.except {
+			Ok(c) => "Every value from ${f.first.to_str()} to ${f.last.to_str()} except ${c.to_str()} breaks it."
+			Err(Nothing) => if f.first == f.last {
+				"In the declared range, ${whole}, only ${f.first.to_str()} breaks it."
+			} else if f.first == f.lo and f.last == f.hi {
+				"Every value in the declared range, ${whole}, breaks it."
+			} else {
+				"Every value from ${f.first.to_str()} to ${f.last.to_str()} breaks it."
+			}
+		}
+		"The claim requires `${name}`${if (f.signed) ", read as a signed number," else ""} to be ${f.wants}. ${breaking} Check which values can reach this code. If all of them can, revisit the claim. If callers guarantee a smaller range, verify that guarantee and declare it in the proof."
+	}
+
+	## What to decide about the answer to this claim, before running it again.
+	decide : Decode.Row, List(Decode.Row), List(Decode.Row) -> Str
+	decide = |claim, vars, nodes| {
+		at = if vars.is_empty() or vars.len() > 3 or vars.any(|v| Decode.text(v, "value_u64").is_empty()) {
+			"this input"
+		} else {
+			"`${Str.join_with(vars.map(Outcome.assignment), ", ")}`"
+		}
+		match Decode.text(claim, "verdict") {
+			"Refuted" => match SolveView.failing(claim, vars, nodes) {
+				Ok(f) => SolveView.about_failing(Decode.text(vars.first() ?? [], "name"), f)
+				Err(Unknown) => "Decide which one is wrong for ${at}: the claim or the code. Keep the input as a test."
+			}
+			"Crashes" => "Decide whether the code must handle ${at}. If this input never occurs, add a condition to the claim that leaves it out."
+			"Found" if Outcome.claim_words(claim).tone == Bad => "Check whether ${at} is a real solution. If it is not one, the question lacks a condition."
+			"None" if Outcome.claim_words(claim).tone == Bad => "Check the declared ranges and the conditions: together they leave no solution."
+			"Vacuous" => "Check the conditions of the claim for a contradiction. No input meets all of them."
+			"Disabled" => "Remove or correct the condition that is always false. The claim is not checked until then."
+			"GaveUp" => "Make the declared ranges smaller, or split the claim. The same question stops at the same work limit."
+			"Listed" if Outcome.list_cut(claim) => "Raise `limit` in this question if you need every solution. The same limit gives the same part of the list."
+			"InvalidProof" | "Disagreement" => "Report this to roc-star with the summary below. It is not a fault in your code."
+			_ => ""
+		}
+	}
+
+	expect {
+		x = [[("name", "x"), ("sort", "number"), ("value_u64", "200")]]
+		SolveView.decide([("verdict", "Proved")], x, []).is_empty()
+			and SolveView.decide([("verdict", "Refuted")], [[("name", "x"), ("sort", "number"), ("value_u64", "")]], []).contains("for this input:")
+			and SolveView.decide([("verdict", "Listed"), ("query_kind", "enumerate"), ("diagnostic_json", "{\"kind\":\"enumeration\",\"exhausted\":false}")], x, []).contains("`limit`")
+	}
+
+	## A value short enough to draw each of its bits. Zero is a value: only one
+	## that was not recorded has no bits.
+	has_bits : Decode.Row -> Bool
+	has_bits = |v| {
+		width = Decode.uint(v, "width_bits")
+		width >= 4 and width <= 16 and Decode.text(v, "sort") != "flag" and !Decode.text(v, "value_u64").is_empty()
+	}
+
+	## The digits of a value, the highest first.
+	bits_of : Decode.Row -> List(U64)
+	bits_of = |v| {
+		var $rest = Decode.uint(v, "value_u64")
+		var $out = []
+		while $out.len() < Decode.uint(v, "width_bits").min(64) {
+			$out = $out.prepend($rest % 2)
+			$rest = $rest // 2
+		}
+		$out
+	}
+
+	## The weight of each bit, the highest first, and whether it is set. The
+	## highest bit of a signed number has a negative weight.
+	bit_list : Decode.Row -> List({ weight : Str, on : Bool })
+	bit_list = |v| {
+		width = Decode.uint(v, "width_bits").min(64)
+		SolveView.bits_of(v).map_with_index(
+			|digit, i| {
+				weight = SolveView.pow2(width - 1 - i).to_str()
+				{ weight: if (i == 0 and SolveView.signed_range(v)) "-${weight}" else weight, on: digit == 1 }
 			},
 		)
 	}
 
-	## Show failures before successful claims, preserving their order within each group.
+	bit_sum : Decode.Row -> Str
+	bit_sum = |v| match SolveView.bit_list(v).keep_if(|b| b.on).map(|b| b.weight) {
+		[] => "No bits set"
+		[_] => "${Decode.text(v, "name")} = ${SolveView.value(v)}"
+		weights => "${Decode.text(v, "name")} = ${Str.join_with(weights, " + ")} = ${SolveView.value(v)}"
+	}
+
+	expect {
+		sum = |n| SolveView.bit_sum([("name", "x"), ("value_u64", n), ("width_bits", "8")])
+		sum("200") == "x = 128 + 64 + 8 = 200" and sum("128") == "x = 128" and sum("0") == "No bits set"
+	}
+
+	## All that a drawing of these bits shows, for a reader who does not see it.
+	in_words : Decode.Row -> Str
+	in_words = |v| {
+		width = Decode.uint(v, "width_bits").min(64)
+		bits = SolveView.bits_of(v)
+		set = bits.map_with_index(|digit, i| if (digit == 1) [(width - 1 - i).to_str()] else []).join()
+		named = match set {
+			[] => "No bits are set."
+			[one] => "Bit ${one} is set."
+			_ => "Bits ${Str.join_with(set.drop_last(1), ", ")} and ${set.last() ?? ""} are set."
+		}
+		"${if (SolveView.signed_range(v)) "Signed" else "Unsigned"} ${width.to_str()}-bit value ${SolveView.value(v)}. Binary ${Str.join_with(bits.map(U64.to_str), " ")}, most significant bit first. ${named}"
+	}
+
+	expect {
+		byte = |n| SolveView.in_words([("name", "x"), ("value_u64", n), ("width_bits", "8")])
+		byte("200") == "Unsigned 8-bit value 200. Binary 1 1 0 0 1 0 0 0, most significant bit first. Bits 7, 6 and 3 are set."
+			and byte("0") == "Unsigned 8-bit value 0. Binary 0 0 0 0 0 0 0 0, most significant bit first. No bits are set."
+			and byte("1") == "Unsigned 8-bit value 1. Binary 0 0 0 0 0 0 0 1, most significant bit first. Bit 0 is set."
+			and byte("128") == "Unsigned 8-bit value 128. Binary 1 0 0 0 0 0 0 0, most significant bit first. Bit 7 is set."
+			and SolveView.in_words([("name", "x"), ("value_u64", "258"), ("width_bits", "16")]) == "Unsigned 16-bit value 258. Binary 0 0 0 0 0 0 0 1 0 0 0 0 0 0 1 0, most significant bit first. Bits 8 and 1 are set."
+	}
+
+	## The same bits read in each way, with the digits in groups of four.
+	readings : Decode.Row -> Str
+	readings = |v| {
+		bits = SolveView.bits_of(v)
+		if Decode.text(v, "value_u64").is_empty() {
+			return "The value was not recorded"
+		}
+		start = bits.len() % 4
+		binary = Str.join_with(bits.map_with_index(|digit, i| if (i > 0 and i % 4 == start) " ${digit.to_str()}" else digit.to_str()), "")
+		signed = Decode.text(v, "signed_i64")
+		Str.join_with(["unsigned ${Decode.text(v, "value_u64")}", if (signed.is_empty()) "" else "signed ${signed}", "hex ${SolveView.hex_of(v)}", "binary ${binary}"].drop_if(Str.is_empty), " · ")
+	}
+
+	expect SolveView.readings([("value_u64", "200"), ("signed_i64", "-56"), ("width_bits", "8")]) == "unsigned 200 · signed -56 · hex 0xC8 · binary 1100 1000"
+	expect SolveView.readings([("value_u64", "5"), ("signed_i64", "5"), ("width_bits", "6")]) == "unsigned 5 · signed 5 · hex 0x05 · binary 00 0101"
+	expect SolveView.readings([("width_bits", "8")]) == "The value was not recorded"
+
+	## What the red top of the highest bit means here.
+	top_bit : Decode.Row -> Str
+	top_bit = |v| match SolveView.bits_of(v) {
+		[1, ..] => {
+			weight = SolveView.pow2(Decode.uint(v, "width_bits").min(64) - 1).to_str()
+			"Red top: the highest bit is set. It counts as ${weight} in an unsigned number and as -${weight} in a signed one."
+		}
+		_ => ""
+	}
+
+	expect SolveView.top_bit([("value_u64", "200"), ("width_bits", "8")]).contains("as 128 in an unsigned number and as -128 in a signed one")
+	expect SolveView.top_bit([("value_u64", "100"), ("width_bits", "8")]).is_empty()
+
+	bit_row : Signal(ctx, Decode.Row) -> Elem(ctx)
+	bit_row = |v| Html.div_attrs(
+		[Engine.class("proof-bits proof-value")],
+		[
+			Engine.element(
+				"div",
+				[Engine.attr("role", "img"), Engine.attr_s("aria-label", v.map(SolveView.in_words))],
+				[
+					Engine.each(
+						v.map(|row| Engine.Rows.by_position(SolveView.bit_list(row))),
+						|bit| Html.div_attrs(
+							[Engine.class_s(bit.item().map(|b| if (b.on) "on" else "")), Engine.attr("aria-hidden", "true")],
+							[
+								Html.span_s(bit.item().map(|b| if (b.on) "1" else "0"), []),
+								Engine.element("small", [], [Engine.text_s(bit.item().map(|b| b.weight))]),
+							],
+						),
+					),
+				],
+			),
+			Html.div(
+				"proof-scale",
+				[
+					Engine.element("p", [Engine.class("mono"), Engine.test_id("proof-bits")], [Engine.text_s(v.map(SolveView.bit_sum))]),
+					Html.p_s(v.map(|row| if (SolveView.range_of(row).is_empty()) "" else "Range ${SolveView.range_of(row)}"), [Engine.class("mono")]),
+					Html.p_s(v.map(SolveView.remark), [Engine.test_id("proof-remark")]),
+				],
+			),
+		],
+	)
+
+	## What was asked, and what the answer rests on.
+	behind : List(Decode.Row), Decode.Row -> List((Str, Str))
+	behind = |claims, c| {
+		# A broken claim answers its question at the top of the page.
+		question = if claims.len() > 1 or Decode.text(c, "verdict") == "Refuted" {
+			""
+		} else {
+			SolveView.asked(Decode.text(c, "query_kind"))
+		}
+		[("Question", question), ("Proof checked independently", SolveView.proof_check(c))].concat(SolveView.conditions(c)).drop_if(|(_, text)| text.is_empty())
+	}
+
+	value : Decode.Row -> Str
+	value = |v| match Outcome.assignment(v).split_first(" = ") {
+		Ok({ after, .. }) => after
+		Err(_) => ""
+	}
+
+	advice : Decode.Row -> List(Str)
+	advice = |claim| Decode.list_text(Decode.text(Decode.object_text(Decode.text(claim, "diagnostic_json")), "suggestions"))
+
+	## Failing claims first, then those without a full answer.
 	prioritize : List(Decode.Row) -> List(Decode.Row)
 	prioritize = |claims| {
-		grouped = claims.fold({ issues: [], rest: [] }, |acc, claim| {
-			verdict_ = Decode.text(claim, "verdict")
-			mode = Decode.text(claim, "expect_mode")
-			issue = match verdict_ {
-				"Found" => mode == "Unsatisfiable"
-				"None" => mode == "Satisfiable"
-				"Proved" | "Listed" => False
-				_ => True
-			}
-			row = claim.append(("property_label", "${Decode.text(claim, "name")} · ${verdict_}"))
-			if issue { { ..acc, issues: acc.issues.append(row) } } else { { ..acc, rest: acc.rest.append(row) } }
-		})
-		grouped.issues.concat(grouped.rest)
+		rows = claims.map(|c| c.append(("choice", "${Decode.text(c, "name")}: ${Outcome.claim_words(c).text}")))
+		[Bad, Caution, Neutral, Good].map(|tone| rows.keep_if(|c| Outcome.claim_words(c).tone == tone)).join()
 	}
+
+	expect {
+		found = [("name", "expected"), ("query_kind", "find"), ("verdict", "Found"), ("expect_mode", "Either")]
+		unexpected = [("name", "unexpected"), ("query_kind", "find"), ("verdict", "Found"), ("expect_mode", "Unsatisfiable")]
+		Decode.text(SolveView.prioritize([found, unexpected]).first() ?? [], "name") == "unexpected"
+	}
+
+	## A test that calls the claim with the recorded values. The values carry
+	## no type suffix, so they take the types of the reader's function.
+	test_snippet : Decode.Row, List(Decode.Row) -> Str
+	test_snippet = |claim, vars| {
+		if !["Refuted", "Crashes"].contains(Decode.text(claim, "verdict")) or vars.is_empty() or vars.any(|v| Decode.text(v, "value_u64").is_empty()) {
+			return ""
+		}
+		names = SolveView.roc_names(vars.map(|v| Decode.text(v, "name")))
+		lines = vars.map_with_index(
+			|v, i| {
+				shown = SolveView.value(v)
+				"    ${names.get(i) ?? "input"} = ${
+					if Decode.text(v, "sort") == "flag" {
+						"Bool.${shown}"
+					} else {
+						shown
+					}
+				}"
+			},
+		)
+		ends = if (Decode.text(claim, "verdict") == "Crashes") "crashes or overflows" else "is false"
+		about = "## Claim \"${Decode.text(claim, "name").replace_each("\n", " ")}\" ${ends} for ${Str.join_with(vars.map(Outcome.assignment), ", ")}.\n## This test passes once the claim is True for that input."
+		"${about}\nexpect {\n${Str.join_with(lines, "\n")}\n    your_claim(${Str.join_with(names, ", ")})\n}"
+	}
+
+	## What the test asserts, and what it leaves open.
+	test_note : Decode.Row, List(Decode.Row), List(Decode.Row) -> Str
+	test_note = |claim, vars, nodes| {
+		signed = nodes.any(|n| Decode.text(n, "op_name").starts_with("signed_"))
+		types = vars.map(SolveView.roc_type)
+		function = if signed or types.any(Str.is_empty) {
+			"your function. It takes these values and returns a `Bool`"
+		} else {
+			"a function from `${Str.join_with(types, ", ")}` to `Bool`"
+		}
+		as_signed = if signed {
+			vars.keep_if(|v| Decode.text(v, "sort") != "flag" and !SolveView.signed_range(v) and Decode.text(v, "signed_i64").starts_with("-")).map(|v| "`${SolveView.value(v)}` is ${Decode.text(v, "signed_i64")} as a signed number. Write the one your function takes.")
+		} else {
+			[]
+		}
+		at = "`${Str.join_with(vars.map(Outcome.assignment), ", ")}`"
+		now = if (Decode.text(claim, "verdict") == "Crashes") "The claim crashes or overflows there now." else "The claim is False there now."
+		instead = match SolveView.failing(claim, vars, nodes) {
+			Ok(f) => match SolveView.edge(f) {
+				Ok((passes, fails)) => ["If your function should reject such values, test that it accepts ${passes.to_str()} and rejects ${fails.to_str()} instead."]
+				Err(Nothing) => []
+			}
+			Err(Unknown) => []
+		}
+		Str.join_with(["Replace `your_claim` with ${function}."].concat(as_signed).concat(["This example expects True for ${at}. ${now}"]).concat(instead).append("The test covers this one input. Run the proof again to cover the full range."), " ")
+	}
+
+	## The last value that keeps the claim and the first that breaks it.
+	edge : SolveView.Failing -> Try((I128, I128), [Nothing])
+	edge = |f| if f.except.is_ok() {
+		Err(Nothing)
+	} else if f.first > f.lo {
+		Ok((f.first - 1, f.first))
+	} else if f.last < f.hi {
+		Ok((f.last + 1, f.last))
+	} else {
+		Err(Nothing)
+	}
+
+	## The Roc type with this many bits, or "" where there is none.
+	roc_type : Decode.Row -> Str
+	roc_type = |v| {
+		width = Decode.text(v, "width_bits")
+		if Decode.text(v, "sort") == "flag" {
+			"Bool"
+		} else if ["8", "16", "32", "64"].contains(width) {
+			"${if (SolveView.signed_range(v)) "I" else "U"}${width}"
+		} else {
+			""
+		}
+	}
+
+	## Recorded names as Roc names, each used once.
+	roc_names : List(Str) -> List(Str)
+	roc_names = |raw| {
+		plain = raw.map(SolveView.lower_name)
+		plain.fold(
+			[],
+			|out, name| {
+				var $name = name
+				var $next = out.len() + 1
+				while $name.is_empty() or out.contains($name) {
+					fresh = "input_${$next.to_str()}"
+					$next = $next + 1
+					# Not a name that another input was recorded with.
+					$name = if (plain.contains(fresh)) "" else fresh
+				}
+				out.append($name)
+			},
+		)
+	}
+
+	## The text as a Roc name, or "" where it gives none.
+	lower_name : Str -> Str
+	lower_name = |text| {
+		name = Str.from_utf8_lossy(
+			text.to_utf8().map(
+				|b| if b >= 'A' and b <= 'Z' {
+					b + 32
+				} else if (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') {
+					b
+				} else {
+					'_'
+				},
+			),
+		)
+		first = name.to_utf8().first() ?? '0'
+		reserved = ["and", "app", "as", "break", "crash", "dbg", "else", "expect", "exposes", "exposing", "for", "generates", "has", "hosted", "if", "implements", "import", "imports", "in", "interface", "match", "module", "or", "package", "packages", "platform", "provides", "requires", "return", "targets", "var", "where", "while", "with", "your_claim"]
+		if first >= 'a' and first <= 'z' and !reserved.contains(name) {
+			name
+		} else {
+			""
+		}
+	}
+
+	expect SolveView.roc_names(["input_2", "if"]) == ["input_2", "input_3"]
+	expect SolveView.roc_names(["if", "x", "x", "input_1", "platform"]) == ["input_2", "x", "input_3", "input_1", "input_5"]
+	expect SolveView.roc_names(["lo", "Hi there", "lo", "if", "", "9x"]) == ["lo", "hi_there", "input_3", "input_4", "input_5", "input_6"]
+
+	## visual/fail.sqlite target 1, and a signed value.
+	expect {
+		vars = [
+			[("name", "lo"), ("sort", "number"), ("width_bits", "32"), ("range_lo", "0"), ("value_u64", "1"), ("signed_i64", "1")],
+			[("name", "hi"), ("sort", "number"), ("width_bits", "8"), ("range_lo", "-128"), ("value_u64", "200"), ("signed_i64", "-56")],
+			[("name", "ok"), ("sort", "flag"), ("value_u64", "1")],
+		]
+		SolveView.test_snippet([("name", "order holds"), ("verdict", "Crashes")], vars) == "## Claim \"order holds\" crashes or overflows for lo = 1, hi = -56, ok = True.\n## This test passes once the claim is True for that input.\nexpect {\n    lo = 1\n    hi = -56\n    ok = Bool.True\n    your_claim(lo, hi, ok)\n}"
+			and SolveView.test_snippet([("verdict", "Proved")], vars).is_empty()
+	}
+
+	conditions : Decode.Row -> List((Str, Str))
+	conditions = |c| {
+		names_of = |key| Str.join_with(Decode.list_text(Decode.text(c, key)), ", ")
+		[
+			(
+				"Can any input meet the conditions?",
+				match Decode.text(c, "vacuity_status") {
+					"checked_witnessed" | "checked_sat" => "Yes"
+					"vacuous" => "No"
+					"ignored" => "Not checked, because the claim asked for that"
+					"incomplete" => "Not known. The solver reached its work limit"
+					"skipped_literal_false" => "No. One of them is always false"
+					_ => ""
+				},
+			),
+			(
+				"Is every condition needed?",
+				match Decode.text(c, "necessity_status") {
+					"necessary" => "Yes"
+					"redundant" => "No"
+					"budget_skipped" => "Not known. The solver reached its work limit"
+					_ => ""
+				},
+			),
+			("Conditions the proof did not use", names_of("dropped_hypotheses_json")),
+			("Conditions that contradict each other", names_of("unsat_core_json")),
+			("Assumed", names_of("assumptions_json")),
+		].drop_if(|(_, text)| text.is_empty())
+	}
+
+	proof_check : Decode.Row -> Str
+	proof_check = |c| if Decode.text(c, "certified") == "1" {
+		"Yes"
+	} else if Decode.text(c, "verdict") == "InvalidProof" {
+		"Yes, and it failed"
+	} else if ["Proved", "None"].contains(Decode.text(c, "verdict")) {
+		if Decode.text(c, "certify_requested") == "1" {
+			"No, although it was asked for"
+		} else {
+			"No. Run with --certify to check it"
+		}
+	} else {
+		""
+	}
+
+	## A request to check proofs says nothing about a claim that has no proof.
+	expect SolveView.proof_check([("verdict", "Refuted"), ("certify_requested", "1")]).is_empty()
+
+	effort : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	effort = |claims, claim, ops, active| Html.div(
+		"suite-lenses",
+		[
+			Html.unsafe_html("div", [], claim.map(SolveView.budget)),
+			CheckPage.facts(
+				claim.map(
+					|c| {
+						count = |key| match Decode.uint_opt(c, key) {
+							Ok(n) => Fmt.grouped(n)
+							Err(_) => ""
+						}
+						[
+							(
+								"Solver time",
+								match Decode.number(c, "wall_ns") {
+									Ok(ns) => Fmt.unit(ns, "ns")
+									Err(_) => ""
+								},
+							),
+							("Size of the formula, in clauses", count("clauses")),
+							("Input bits", count("input_bits")),
+							("Solver variables", count("solver_variables")),
+							("Decisions", count("decisions")),
+							("Propagations", count("propagations")),
+							("Restarts", count("restarts")),
+						].drop_if(|(_, text)| text.is_empty())
+					},
+				),
+			),
+			Engine.when(
+				claims.map(|cs| cs.len() > 1),
+				|| Html.div(
+					"",
+					[
+						Chart.view("solve-portfolio", "All claims by size and work", claims.map2(claim, |cs, c| SolveView.portfolio(cs, Decode.text(c, "claim_id"))), |id| [active.set(id)]),
+					],
+				),
+				|| Engine.text(""),
+			),
+			Engine.when(
+				ops.map(|rs| !rs.is_empty()),
+				|| Html.div(
+					"",
+					[
+						Html.h3("Which operations make the formula large", ""),
+						Engine.each(ops.map(|rs| Engine.Rows.distinct(rs.take_first(12), |r| "${Decode.text(r, "op_name")}:${Decode.text(r, "width_bits")}")), |r| Html.unsafe_html("div", [], r.item().map2(claim.lift_row(), SolveView.operator))),
+						Engine.when(ops.map(|rs| rs.len() > 12), || Html.p_s(ops.map(|rs| "${(rs.len().max(12) - 12).to_str()} smaller ones are not shown."), [Engine.class("check-note")]), || Engine.text("")),
+					],
+				),
+				|| Engine.text(""),
+			),
+		],
+	)
+
+	op_words : Str -> Str
+	op_words = |raw| raw.replace_each("_", " ")
 
 	portfolio : List(Decode.Row), Str -> Chart.Layout
 	portfolio = |claims, selected_id| {
-		coords = claims.keep_if(|r| !Decode.text(r, "clauses").is_empty() and !Decode.text(r, "conflicts").is_empty()).map(|r| {
-			verdict_ = Decode.text(r, "verdict")
-			kind = match verdict_ {
-				"Proved" => 1
-				"Found" => if Decode.text(r, "expect_mode") == "Unsatisfiable" { 4 } else { 0 }
-				"Listed" => 0
-				"None" => if Decode.text(r, "expect_mode") == "Satisfiable" { 4 } else { 0 }
-				"Refuted" => 4
-				"Crashes" => 4
-				"Vacuous" => 4
-				"InvalidProof" => 4
-				"Disagreement" => 4
-				"GaveUp" | "Incomplete" => 3
-				_ => 2
-			}
-			{
-				x: (Decode.number(r, "clauses") ?? 0).max(1),
-				y: (Decode.number(r, "conflicts") ?? 0).max(1),
-				label: "${Decode.text(r, "name")} · ${verdict_} · ${Fmt.grouped(Decode.uint(r, "clauses"))} clauses · ${Fmt.grouped(Decode.uint(r, "conflicts"))} conflicts",
-				id: Decode.text(r, "claim_id"),
-				series: kind,
-			}
-		})
+		coords = claims.keep_if(|r| !Decode.text(r, "clauses").is_empty() and !Decode.text(r, "conflicts").is_empty()).map(
+			|r| {
+				verdict_ = Decode.text(r, "verdict")
+				kind = match verdict_ {
+					"Proved" => 1
+					"Found" => if Decode.text(r, "expect_mode") == "Unsatisfiable" {
+						4
+					} else {
+						0
+					}
+					"Listed" => 0
+					"None" => if Decode.text(r, "expect_mode") == "Satisfiable" {
+						4
+					} else {
+						0
+					}
+					"Refuted" => 4
+					"Crashes" => 4
+					"Vacuous" => 4
+					"InvalidProof" => 4
+					"Disagreement" => 4
+					"GaveUp" | "Incomplete" => 3
+					_ => 2
+				}
+				{
+					x: (Decode.number(r, "clauses") ?? 0).max(1),
+					y: (Decode.number(r, "conflicts") ?? 0).max(1),
+					label: "${Decode.text(r, "name")} · ${Outcome.claim_words(r).text} · ${Fmt.grouped(Decode.uint(r, "clauses"))} clauses · ${Fmt.grouped(Decode.uint(r, "conflicts"))} conflicts",
+					id: Decode.text(r, "claim_id"),
+					series: kind,
+				}
+			},
+		)
+		moved = claims.keep_if(|r| ["clauses", "conflicts"].any(|key| Decode.number(r, key) == Ok(0)) and coords.any(|c| c.id == Decode.text(r, "claim_id"))).len()
+		aside = if moved == 0 {
+			""
+		} else {
+			"${moved.to_str()} of ${Fmt.plural(coords.len(), "claim", "claims")} took zero clauses or conflicts. This scale cannot show zero, so the points are at 1."
+		}
 		budget_val = Decode.number(claims.find_first(|r| Decode.text(r, "claim_id") == selected_id) ?? [], "conflict_budget") ?? 0
 		ceiling = if budget_val > 0 {
-			Ok({ y: budget_val, label: "Selected limit (${Fmt.compact(budget_val)})" })
+			Ok({ y: budget_val, label: "Limit (${Fmt.compact(budget_val)})" })
 		} else {
 			Err(NoCeiling)
 		}
-		Chart.layout_ext("solve-portfolio", "Clauses", "Conflicts (log scale)", Log10, Dots, coords, selected_id, ceiling)
+		keys = [("Proved", 1), ("Solution, or none exists", 0), ("Failed", 4), ("No full answer", 3), ("Not recorded", 2)].keep_if(|(_, series)| coords.any(|c| c.series == series)).map(|(label, series)| Chart.key(label, series))
+		{ ..Chart.layout_ext("solve-portfolio", "Clauses", "Conflicts", Log10, Dots, coords, selected_id, ceiling), keys, aside }
 	}
 
 	operator : Decode.Row, Decode.Row -> Str
@@ -375,259 +965,41 @@ SolveView := [].{
 		uses = Decode.uint(op, "op_count")
 		clauses = Decode.uint(claim, "clauses").max(1)
 		share = count.to_f64() / clauses.to_f64()
-		uses_txt = if uses > 0 { " · ×${Fmt.grouped(uses)}" } else { "" }
-		text = "${Decode.text(op, "op_name")} (${Decode.text(op, "width_bits")}-bit${uses_txt}) · ${Fmt.grouped(count)} clauses (${Fmt.share(share)})"
-		"<svg class=\"suite-svg\" viewBox=\"0 0 600 36\" role=\"img\" aria-label=\"${Fmt.xml(text)}\"><text x=\"0\" y=\"13\" font-size=\"11\" fill=\"var(--ink)\">${Fmt.xml(text)}</text><rect x=\"0\" y=\"20\" width=\"600\" height=\"10\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"0\" y=\"20\" width=\"${Draw.px(share.min(1) * 600)}\" height=\"10\" rx=\"3\" fill=\"var(--c0)\"/></svg>"
-	}
-
-	copy_assignment : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row) -> Elem(ctx)
-	copy_assignment = |vars, claim| {
-		snippet = vars.map2(claim, |rows, proof| {
-			title = Decode.text(proof, "name").replace_each("\n", " ").replace_each("\r", " ")
-			entries = rows.map_with_index(|r, i| {
-				label = Decode.text(r, "name").replace_each("\n", " ").replace_each("\r", " ")
-				name = "input_${(i + 1).to_str()}"
-				value = Decode.uint(r, "value_u64")
-				width = Decode.uint(r, "width_bits")
-				suffix = if width > 0 and width <= 8 { "U8" } else if width > 0 and width <= 16 { "U16" } else if width > 0 and width <= 32 { "U32" } else { "U64" }
-				text = if Decode.text(r, "sort") == "flag" {
-					if value == 0 { "Bool.False" } else { "Bool.True" }
-				} else {
-					"${value.to_str()}.${suffix}"
-				}
-				{ name, definition: "    ${name} = ${text} # ${label}" }
-			})
-			params = Str.join_with(entries.map(|e| e.name), ", ")
-			"# ${title}\nexpect {\n${Str.join_with(entries.map(|e| e.definition), "\n")}\n    claim_under_test(${params})\n}"
-		})
-		Engine.remount_on(snippet, || Engine.state({ box: Engine.outbox({}), notice: "" }, |store|
-			Html.div("suite-proof-template", [
-				Html.div("toolbar", [
-					Html.p("Use this assignment in a Roc test.", "muted"),
-					Html.button("Copy expect template", [], store.update_by(snippet.lift(), |s, text| { box: s.box.post(text), notice: "" })),
-					Html.span_s(store.signal().map(|s| s.notice), [Engine.class("muted"), Engine.attr("role", "status")]),
-					Engine.on_post(store.signal().map(|s| s.box), |text| [Clipboard.text(text)], store.on_result(|s, _, result| {
-						{ ..s, notice: if result.is_ok() { "Copied!" } else { "Copy blocked. Select the template below to copy it." } }
-					})),
-				]),
-				Html.pre_s(snippet.lift(), [Engine.class("suite-source")]),
-			]),
-		))
-	}
-
-	verdict : Decode.Row -> Str
-	verdict = |r| {
-		em = Decode.text(r, "expect_mode")
-		match Decode.text(r, "verdict") {
-			"Proved" => "The solver found no counterexample in the declared input range."
-			"None" => if em == "Satisfiable" {
-				"No solution exists in the declared range (unexpected UNSAT against expect: Satisfiable)."
-			} else {
-				"No solution exists in the declared range."
-			}
-			"Refuted" => "This assignment makes the claim false."
-			"Crashes" => "This assignment makes the claim undefined."
-			"Vacuous" => "The preconditions are mutually unsatisfiable; the claim holds vacuously over zero valid inputs."
-			"Disabled" => "This claim has a literal-False premise and was skipped rather than proved."
-			"GaveUp" => "Budget reached — the solver stopped at its conflict limit. The claim remains unresolved."
-			"InvalidProof" => "The proof certificate failed independent verification. Treat this result as a solver defect."
-			"Disagreement" => "The concrete evaluator rejected the solver’s model. Treat this result as a tool defect."
-			"Problem" => "The solver could not construct this query."
-			"Incomplete" => "Some premise paths could not be checked. Review the recorded limits."
-			"Listed" => {
-				detail = Decode.object_text(Decode.text(r, "diagnostic_json"))
-				match Decode.text(detail, "exhausted") {
-					"true" => "All satisfying assignments were enumerated."
-					"false" => "Enumeration reached the assignment limit. More solutions may exist."
-					_ => "Enumeration returned assignments within the requested limit."
-				}
-			}
-			"Found" => if em == "Unsatisfiable" { "This assignment satisfies a claim expected to have no solution." } else { "The solver found a concrete assignment." }
-			_ => "No recognized solver verdict."
-		}
-	}
-
-	json_list_panel : Str, Str, Str, Signal(ctx, Decode.Row), Str -> Elem(ctx)
-	json_list_panel = |heading, tid, tone, claim, field| {
-		raw_sig = claim.map(|c| Decode.text(c, field))
-		items_sig = raw_sig.map(|raw| Decode.list_text(raw))
-		has_content = raw_sig.map(|raw| !raw.is_empty() and !["[]", "null"].contains(raw))
-		Engine.when(
-			has_content,
-			|| Engine.element("section", [Engine.attr("aria-label", heading), Engine.class("suite-panel"), Engine.test_id(tid)], [
-				Html.h3(heading, ""),
-				Engine.when(
-					items_sig.map(|xs| !xs.is_empty()),
-					|| Html.div("suite-chip-row", [
-						Engine.each(items_sig.map(|xs| Engine.Rows.distinct(xs, |item| item)), |item| Html.span_s(item.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
-					]),
-					|| Html.pre_s(raw_sig, [Engine.class("suite-source")]),
-				),
-			]),
-			|| Engine.text(""),
-		)
-	}
-
-	proof_format : Decode.Row -> Str
-	proof_format = |claim| {
-		fmt = Decode.text(claim, "proof_format")
-		diag = Decode.text(claim, "diagnostic_json")
-		if fmt.contains("LRAT") or fmt.contains("lrat") or diag.contains("LRAT") or diag.contains("lrat") {
-			"LRAT"
+		uses_txt = if uses > 0 {
+			" · ×${Fmt.grouped(uses)}"
 		} else {
-			"DRUP"
+			""
 		}
-	}
-
-	## Both the evidence strip and the effort panel describe the same property.
-	certificate : Decode.Row -> SliceUi.EvidenceItem
-	certificate = |claim| {
-		verdict_ = Decode.text(claim, "verdict")
-		if Decode.text(claim, "certified") == "1" {
-			fmt = SolveView.proof_format(claim)
-			steps = Decode.text(claim, "proof_steps")
-			val = if steps.is_empty() {
-				if fmt == "LRAT" { "Proof checked (LRAT)" } else { "Proof checked" }
-			} else if fmt == "LRAT" {
-				"Proof checked (LRAT · ${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps)"
-			} else {
-				"Proof checked (${Fmt.grouped(Decode.uint(claim, "proof_steps"))} steps)"
-			}
-			SliceUi.item_tip("Certification", val, Good, "Independent ${fmt} UNSAT certificate verified.")
-		} else if verdict_ == "InvalidProof" {
-			SliceUi.item("Certification", "Invalid proof", Problem)
-		} else if ["Found", "Refuted", "Crashes", "Listed"].contains(verdict_) {
-			SliceUi.item("Certification", "N/A", Neutral)
-		} else if Decode.text(claim, "certify_requested") == "1" {
-			SliceUi.item("Certification", "Requested, unverified", Caution)
-		} else {
-			SliceUi.item("Certification", "Uncertified", Neutral)
-		}
-	}
-
-	evidence_items : Decode.Row, Decode.Row -> List(SliceUi.EvidenceItem)
-	evidence_items = |claim, assurance| {
-		cert_item = if !claim.is_empty() {
-			SolveView.certificate(claim)
-		} else {
-			total = Decode.uint(assurance, "certifiable_claims")
-			cert = Decode.uint(assurance, "certified_claims")
-			if total > 0 and cert == total {
-				SliceUi.item("Certification", "Proof checked", Good)
-			} else {
-				SliceUi.item("Certification", "Uncertified", Neutral)
-			}
-		}
-		vac_item = if Decode.text(claim, "verdict") == "Vacuous" or Decode.text(claim, "vacuous") == "1" {
-			SliceUi.item_tip("Preconditions", "Unreachable", Problem, "No input satisfies all preconditions, so the claim holds vacuously.")
-		} else if Decode.text(claim, "verdict") == "Incomplete" or Decode.text(claim, "vacuity_status") == "incomplete" or (claim.is_empty() and Decode.uint(assurance, "capped") > 0 and Decode.uint(assurance, "vacuity_incomplete_claims") == 0) {
-			SliceUi.item("Preconditions", "Incomplete", Caution)
-		} else match Decode.text(claim, "vacuity_status") {
-			"checked_witnessed" => SliceUi.item_tip("Preconditions", "Reachable", Good, "Found an input matching all assumptions, so the proof is not trivially true.")
-			"checked_sat" => SliceUi.item_tip("Preconditions", "Satisfiable", Good, "Preconditions can be satisfied together.")
-			"ignored" => SliceUi.item("Preconditions", "Not checked", Caution)
-			"vacuous" => SliceUi.item_tip("Preconditions", "Unreachable", Problem, "No input satisfies all preconditions, so the claim holds vacuously.")
-			"skipped_literal_false" => SliceUi.item("Preconditions", "Disabled", Caution)
-			"not_applicable" => SliceUi.item("Preconditions", "N/A", Neutral)
-			_ => if Decode.text(claim, "verdict") == "Disabled" {
-				SliceUi.item("Preconditions", "Disabled", Caution)
-			} else {
-				SliceUi.item("Preconditions", "Unknown", Neutral)
-			}
-		}
-		dropped = Decode.text(claim, "dropped_hypotheses_json")
-		has_dropped = !dropped.is_empty() and !["[]", "null"].contains(dropped)
-		nec_item = match Decode.text(claim, "necessity_status") {
-			"necessary" => SliceUi.item("Necessity", "Necessary", Good)
-			"redundant" => SliceUi.item("Necessity", "Redundant", Caution)
-			"budget_skipped" => SliceUi.item("Necessity", "Budget skipped", Caution)
-			_ => if has_dropped {
-				SliceUi.item("Necessity", "Redundant", Caution)
-			} else {
-				SliceUi.item("Necessity", "Not checked", Neutral)
-			}
-		}
-		limit = Decode.uint(claim, "conflict_budget")
-		actual = Decode.uint(claim, "conflicts")
-		budget_item = if limit > 0 and !Decode.text(claim, "conflicts").is_empty() {
-			used_pct = (actual.to_f64() * 100.0 / limit.to_f64()).min(100.0)
-			val = if actual == 0 { "0% used" } else if used_pct < 1.0 { "<1% used" } else { "${Fmt.fixed(used_pct, 0)}% used" }
-			tone = if actual >= limit { Problem } else if used_pct >= 75.0 { Caution } else { Good }
-			SliceUi.item_tip("Conflict budget", val, tone, "${Fmt.grouped(actual)} / ${Fmt.grouped(limit)} conflicts used")
-		} else if !claim.is_empty() {
-			SliceUi.item("Conflict budget", "—", Neutral)
-		} else {
-			match Decode.number(assurance, "max_budget_pct") {
-				Ok(used_pct) => {
-					val = if used_pct == 0 { "0% used" } else if used_pct < 1.0 { "<1% used" } else { "${Fmt.fixed(used_pct, 0)}% used" }
-					tone = if used_pct >= 100.0 { Problem } else if used_pct >= 75.0 { Caution } else { Good }
-					SliceUi.item("Conflict budget", val, tone)
-				}
-				Err(_) => SliceUi.item("Conflict budget", "—", Neutral)
-			}
-		}
-		[cert_item, vac_item, nec_item, budget_item]
-	}
-
-	diagnostic_panel : Signal(ctx, Decode.Row) -> Elem(ctx)
-	diagnostic_panel = |claim| {
-		raw_sig = claim.map(|c| Decode.text(c, "diagnostic_json"))
-		has_content = raw_sig.map(|raw| !raw.is_empty() and !["{}", "null"].contains(raw))
-		parsed = raw_sig.map(|raw| {
-			obj = Decode.object_text(raw)
-			{
-				summary: Decode.text(obj, "summary"),
-				kind: Decode.text(obj, "kind"),
-				suggestions: Decode.list_text(Decode.text(obj, "suggestions")),
-			}
-		})
-		Engine.when(
-			has_content,
-			|| Engine.element("section", [Engine.attr("aria-label", "Solver diagnostics"), Engine.class("suite-panel"), Engine.test_id("solve-diagnostic")], [
-				Html.h3("Solver diagnostics", ""),
-				Engine.when(
-					parsed.map(|d| !d.summary.is_empty()),
-					|| Html.div("", [
-						Html.p_s(parsed.map(|d| d.summary), [Engine.class("banner warn"), Engine.test_id("solve-diagnostic-summary")]),
-						Engine.when(
-							parsed.map(|d| !d.kind.is_empty()),
-							|| Html.p_s(parsed.map(|d| "Cause: ${d.kind.replace_each("_", " ")}"), [Engine.class("muted")]),
-							|| Engine.text(""),
-						),
-						Engine.when(
-							parsed.map(|d| !d.suggestions.is_empty()),
-							|| Engine.element("ul", [], [
-								Engine.each(parsed.map(|d| Engine.Rows.by_position(d.suggestions)), |item| Engine.element("li", [], [Engine.text_s(item.item())])),
-							]),
-							|| Engine.text(""),
-						),
-						Engine.element("details", [Engine.class("suite-lens-details")], [
-							Engine.element("summary", [], [Engine.text("Raw diagnostic JSON")]),
-							Html.pre_s(raw_sig, [Engine.class("suite-source")]),
-						]),
-					]),
-					|| Html.pre_s(raw_sig, [Engine.class("suite-source")]),
-				),
-			]),
-			|| Engine.text(""),
-		)
+		text = "${SolveView.op_words(Decode.text(op, "op_name"))} (${Decode.text(op, "width_bits")}-bit${uses_txt}) · ${Fmt.grouped(count)} clauses (${Fmt.share(share)})"
+		"<div class=\"chart-bullet\"><span class=\"chart-bullet-name\">${Fmt.xml(text)}</span><span class=\"chart-bullet-track\" aria-hidden=\"true\"><i style=\"width:${Fmt.fixed(share.min(1) * 100, 1)}%\"></i></span></div>"
 	}
 
 	budget : Decode.Row -> Str
 	budget = |r| {
 		limit = Decode.uint(r, "conflict_budget")
 		actual = Decode.uint(r, "conflicts")
-		if limit == 0 or Decode.text(r, "conflicts").is_empty() { return "" }
+		if limit == 0 or Decode.text(r, "conflicts").is_empty() {
+			return ""
+		}
 		ratio = actual.to_f64() / limit.to_f64()
-		fill = if ratio >= 1 { "var(--bad)" } else if ratio >= 0.75 { "var(--warnc)" } else { "var(--c0)" }
-		caption = "${Fmt.grouped(actual)} / ${Fmt.grouped(limit)} conflicts (${Fmt.fixed(ratio * 100, 1)}%)"
-		warning = if ratio >= 0.75 and ratio < 1 and Decode.text(r, "verdict") == "Proved" { "<p class=\"banner warn\">This proof is close to its conflict budget.</p>" } else { "" }
-		"<svg viewBox=\"0 0 400 46\" class=\"suite-meter\" role=\"img\" aria-label=\"${caption}\"><text x=\"0\" y=\"12\" font-size=\"11\" fill=\"var(--ink)\">${caption}</text><rect x=\"0\" y=\"19\" width=\"400\" height=\"12\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"0\" y=\"19\" width=\"${Fmt.fixed(ratio.min(1) * 400, 1)}\" height=\"12\" rx=\"3\" fill=\"${fill}\"/><line x1=\"300\" x2=\"300\" y1=\"16\" y2=\"34\" stroke=\"var(--ink)\" stroke-dasharray=\"2 2\"/><text x=\"300\" y=\"44\" text-anchor=\"middle\" font-size=\"9.5\" fill=\"var(--muted)\">75% warning</text></svg>${warning}"
+		fill = if ratio >= 1 {
+			"var(--bad)"
+		} else if ratio >= 0.75 {
+			"var(--warnc)"
+		} else {
+			"var(--c0)"
+		}
+		caption = "${Fmt.plural(actual, "conflict", "conflicts")} · limit ${Fmt.grouped(limit)}"
+		if actual == 0 {
+			# An empty track says less than the words.
+			return "<div class=\"chart-bullet\"><span class=\"chart-bullet-name\">${caption}</span></div>"
+		}
+		"<div class=\"chart-bullet\"><span class=\"chart-bullet-name\">${caption}</span><span class=\"chart-bullet-track\" aria-hidden=\"true\"><i style=\"width:${Fmt.fixed(ratio.min(1) * 100, 1)}%;background:${fill}\"></i></span></div>"
 	}
 
 	hex : U64, U64 -> Str
 	hex = |n, width| {
-		digits = "0123456789abcdef".to_utf8()
+		digits = "0123456789ABCDEF".to_utf8()
 		count = (width + 3) // 4
 		var $value = n
 		var $bytes = []
@@ -638,18 +1010,6 @@ SolveView := [].{
 			$i = $i + 1
 		}
 		"0x${Str.from_utf8_lossy($bytes)}"
-	}
-
-	variable_label : Decode.Row -> Str
-	variable_label = |r| {
-		name = Decode.text(r, "name")
-		width = Decode.uint(r, "width_bits").min(64)
-		u = Decode.text(r, "value_u64")
-		if Decode.text(r, "sort") == "flag" {
-			"${name} · Bool · ${if u == "1" { "True" } else { "False" }}"
-		} else {
-			"${name} (${width.to_str()}-bit)"
-		}
 	}
 
 	pow2 : U64 -> U64
@@ -669,57 +1029,39 @@ SolveView := [].{
 		if bits.is_empty() {
 			return ""
 		}
-		has_msb = bits.any(|r| {
-			w = Decode.uint(r, "width_bits").min(64)
-			n = Decode.uint(r, "value_u64")
-			w > 0 and (n // SolveView.pow2(w - 1)) % 2 == 1
-		})
-		has_hatch = bits.any(|r| {
-			rhi = U64.from_str(Decode.text(r, "range_hi"))
-			match rhi {
-				Ok(hi) => {
-					w = Decode.uint(r, "width_bits").min(64)
-					if w == 0 or w >= 64 { False } else { hi < SolveView.pow2(w) - 1 }
-				}
-				Err(_) => False
-			}
-		})
+		has_hatch = bits.any(|r| SolveView.highest_of(r) < (SolveView.pow2(Decode.uint(r, "width_bits").min(64) - 1) - 1) * 2 + 1)
 		has_diff = bits.any(|r| !Decode.text(r, "near_proposal_u64").is_empty() and Decode.text(r, "near_proposal_u64") != Decode.text(r, "value_u64"))
 		parts = [
-			"Bit cells are grouped in 4-bit nibbles from the least significant bit.",
-			if has_msb { "Red top border = sign/MSB." } else { "" },
-			if has_hatch { "Hatched = fixed 0 by range." } else { "" },
-			if has_diff { "Amber = differs from target." } else { "" },
+			"Bits are in groups of four.",
+			if has_hatch {
+				"Hatched bits are always 0 in the declared range."
+			} else {
+				""
+			},
+			if has_diff {
+				"Amber bits differ from the target."
+			} else {
+				""
+			},
 		].drop_if(Str.is_empty)
 		Str.join_with(parts, " ")
 	}
 
-	var_grid : Decode.Row -> Str
-	var_grid = |r| {
-		if Decode.text(r, "sort") == "flag" { return "" }
-		width = Decode.uint(r, "width_bits").min(64)
-		u = Decode.text(r, "value_u64")
-		signed = Decode.text(r, "signed_i64")
-		rlo = Decode.text(r, "range_lo")
-		rhi = Decode.text(r, "range_hi")
-		sort = Decode.text(r, "sort")
-		show_signed = !signed.is_empty() and (signed != u or rlo.starts_with("-") or sort.starts_with("int") or sort.starts_with("signed"))
-		hex_val = SolveView.hex(U64.from_str(u) ?? 0, width)
-		tag = Decode.text(r, "boundary_tag")
-		near = Decode.text(r, "near_proposal_u64")
-		cell = |k, v| if v.is_empty() { "" } else { "<div><span class=\"muted\">${k}</span> <span class=\"mono\">${Fmt.xml(v)}</span></div>" }
-		range_txt = if rlo.is_empty() or rhi.is_empty() { "" } else { "${rlo} to ${rhi}" }
-		"<div class=\"suite-var-grid\">${cell("Unsigned", u)}${if show_signed { cell("Signed", signed) } else { "" }}${cell("Hex", hex_val)}${cell("Range", range_txt)}${cell("Near target", near)}${cell("Boundary", tag)}</div>"
-	}
+	## The highest number whose bits the declared range can set. A negative
+	## number sets the highest bit, so such a range fixes none.
+	highest_of : Decode.Row -> U64
+	highest_of = |v| if (SolveView.signed_range(v)) U64.highest else U64.from_str(Decode.text(v, "range_hi")) ?? U64.highest
 
 	bit_tape : Decode.Row -> Str
 	bit_tape = |r| {
 		n = Decode.uint(r, "value_u64")
 		width = Decode.uint(r, "width_bits").min(64)
-		if width == 0 or Decode.text(r, "value_u64").is_empty() { return "" }
+		if width == 0 or Decode.text(r, "value_u64").is_empty() {
+			return ""
+		}
 		compare = Decode.text(r, "near_proposal_u64")
 		proposal = U64.from_str(compare) ?? 0
-		range_max = U64.from_str(Decode.text(r, "range_hi")) ?? U64.highest
+		range_max = SolveView.highest_of(r)
 		total_groups = (width - 1) // 4
 		var $i = 0
 		var $value = n
@@ -733,20 +1075,60 @@ SolveView := [].{
 			# Group nibbles from the LSB so each 4-bit block aligns 1:1 with hex digits.
 			group_from_msb = total_groups - ($i // 4)
 			x = ord * 13 + group_from_msb * 5
-			text = if set { "1" } else { "0" }
-			stroke = if diff { " stroke=\"var(--warnc)\" stroke-width=\"2\"" } else { "" }
-			msb_cap = if ord == 0 and set { "<rect x=\"${x.to_str()}\" y=\"2\" width=\"12\" height=\"3\" rx=\"1\" fill=\"var(--bad)\"/>" } else { "" }
-			fill = if $max == 0 { "var(--line)" } else if set { "var(--info-bg)" } else { "var(--sel)" }
-			hatch = if $max == 0 { "<path fill=\"none\" stroke=\"var(--muted)\" stroke-width=\"0.6\" d=\"M ${x.to_str()} 19 l 12 -14\"/>" } else { "" }
-			tip = "bit ${$i.to_str()} = ${text}${if ord == 0 { " (MSB / sign)" } else { "" }}${if diff { " (differs from target)" } else { "" }}${if $max == 0 { " (fixed 0 by range)" } else { "" }}"
-			$rects = $rects.append("<g><title>${tip}</title><rect x=\"${x.to_str()}\" y=\"4\" width=\"12\" height=\"16\" rx=\"2\" fill=\"${fill}\"${stroke}/>${hatch}${msb_cap}<text x=\"${(x + 6).to_str()}\" y=\"16\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--ink)\">${text}</text></g>")
+			text = if set {
+				"1"
+			} else {
+				"0"
+			}
+			stroke = if diff {
+				" stroke=\"var(--warnc)\" stroke-width=\"2\""
+			} else {
+				""
+			}
+			msb_cap = if ord == 0 and set {
+				"<rect x=\"${x.to_str()}\" y=\"2\" width=\"12\" height=\"3\" rx=\"1\" fill=\"var(--bad)\"/>"
+			} else {
+				""
+			}
+			fill = if $max == 0 {
+				"var(--line)"
+			} else if set {
+				"var(--info-bg)"
+			} else {
+				"var(--sel)"
+			}
+			hatch = if $max == 0 {
+				"<path fill=\"none\" stroke=\"var(--muted)\" stroke-width=\"0.6\" d=\"M ${x.to_str()} 19 l 12 -14\"/>"
+			} else {
+				""
+			}
+			tip = "bit ${$i.to_str()} = ${text}${
+				if ord == 0 {
+					" (MSB / sign)"
+				} else {
+					""
+				}
+			}${
+				if diff {
+					" (differs from target)"
+				} else {
+					""
+				}
+			}${
+				if $max == 0 {
+					" (fixed 0 by range)"
+				} else {
+					""
+				}
+			}"
+			$rects = $rects.prepend("<g><title>${tip}</title><rect x=\"${x.to_str()}\" y=\"4\" width=\"12\" height=\"16\" rx=\"2\" fill=\"${fill}\"${stroke}/>${hatch}${msb_cap}<text x=\"${(x + 6).to_str()}\" y=\"16\" text-anchor=\"middle\" fill=\"var(--ink)\">${text}</text></g>")
 			$value = $value // 2
 			$other = $other // 2
 			$max = $max // 2
 			$i = $i + 1
 		}
-		tape_width = (width * 13 + total_groups * 5 + 2).to_str()
-		"<svg class=\"suite-tape\" width=\"${tape_width}\" height=\"24\" viewBox=\"0 0 ${tape_width} 24\" role=\"img\" aria-label=\"${width.to_str()}-bit value\">${Str.join_with($rects, "")}</svg>"
+		tape_width = width * 13 + total_groups * 5 + 2
+		Draw.svg(tape_width, 24, "class=\"suite-tape\" role=\"img\" aria-label=\"${Fmt.xml(SolveView.in_words(r))}\"", "<g aria-hidden=\"true\">${Str.join_with($rects, "")}</g>")
 	}
 
 	tree : List(Decode.Row) -> Str
@@ -754,27 +1136,37 @@ SolveView := [].{
 		ids = Set.from_list(nodes.map(|r| Decode.text(r, "node_id")))
 		parent_of = Dict.from_list(nodes.map(|r| (Decode.text(r, "node_id"), Decode.text(r, "parent_node_id"))))
 		# Auto-expand every ancestor of a fault, undefined, or false node at any depth.
-		expand_ids = nodes.fold(Set.empty(), |acc, r| {
-			hot = Decode.text(r, "is_fault_origin") == "1" or Decode.text(r, "defined") == "0" or Decode.text(r, "claim_holds") == "0"
-			if !hot {
-				acc
-			} else {
-				var $cur = Decode.text(r, "node_id")
-				var $out = acc
-				var $steps = 0.U64
-				while !$cur.is_empty() and $steps < 64 {
-					$out = $out.insert($cur)
-					$cur = parent_of.get($cur) ?? ""
-					$steps = $steps + 1
+		expand_ids = nodes.fold(
+			Set.empty(),
+			|acc, r| {
+				hot = Decode.text(r, "is_fault_origin") == "1" or Decode.text(r, "defined") == "0" or Decode.text(r, "claim_holds") == "0"
+				if !hot {
+					acc
+				} else {
+					var $cur = Decode.text(r, "node_id")
+					var $out = acc
+					var $steps = 0.U64
+					while !$cur.is_empty() and $steps < 64 {
+						$out = $out.insert($cur)
+						$cur = parent_of.get($cur) ?? ""
+						$steps = $steps + 1
+					}
+					$out
 				}
-				$out
-			}
-		})
-		groups = nodes.fold(Dict.empty(), |map, row| {
-			parent = Decode.text(row, "parent_node_id")
-			key = if ids.contains(parent) { parent } else { "" }
-			map.insert(key, (map.get(key) ?? []).append(row))
-		})
+			},
+		)
+		groups = nodes.fold(
+			Dict.empty(),
+			|map, row| {
+				parent = Decode.text(row, "parent_node_id")
+				key = if ids.contains(parent) {
+					parent
+				} else {
+					""
+				}
+				map.insert(key, (map.get(key) ?? []).append(row))
+			},
+		)
 		roots = groups.get("") ?? []
 		"<ul class=\"suite-expression\">${Str.join_with(roots.map(|r| SolveView.expression(r, groups, expand_ids, 0)), "")}</ul>"
 	}
@@ -787,20 +1179,40 @@ SolveView := [].{
 		op = Decode.text(node, "op_name")
 		w_bits = Decode.text(node, "width_bits")
 		show_op = !op.is_empty() and op != raw_label and op.replace_each("_", " ") != raw_label and !raw_label.contains(op)
-		type_txt = if w_bits == "1" { "Bool" } else if w_bits.is_empty() { "" } else { "${w_bits}-bit" }
+		type_txt = if w_bits == "1" {
+			"Bool"
+		} else if w_bits.is_empty() {
+			""
+		} else {
+			"${w_bits}-bit"
+		}
 		op_meta = if !show_op and type_txt.is_empty() {
 			""
 		} else {
-			meta_txt = Str.join_with([if show_op { op } else { "" }, type_txt].drop_if(Str.is_empty), " · ")
+			meta_txt = Str.join_with(
+				[
+					if show_op {
+						op
+					} else {
+						""
+					},
+					type_txt,
+				].drop_if(Str.is_empty),
+				" · ",
+			)
 			" <span class=\"muted\">· ${Fmt.xml(meta_txt)}</span>"
 		}
 		is_fault = Decode.text(node, "is_fault_origin") == "1"
 		undefined = Decode.text(node, "defined") == "0"
 		u_val = Decode.text(node, "value_u64")
 		s_val = Decode.text(node, "signed_i64")
-		val_txt = if !s_val.is_empty() and s_val != u_val { "${u_val} (signed ${s_val})" } else { u_val }
+		val_txt = if !s_val.is_empty() and s_val != u_val {
+			"${u_val} (signed ${s_val})"
+		} else {
+			u_val
+		}
 		(status_txt, status_cls) = if undefined {
-			("Undefined", "suite-removed mono")
+			("Crashes or overflows", "suite-removed mono")
 		} else if Decode.text(node, "claim_holds") == "1" {
 			("True", "suite-added mono")
 		} else if Decode.text(node, "claim_holds") == "0" {
@@ -808,47 +1220,193 @@ SolveView := [].{
 		} else {
 			(val_txt, "mono")
 		}
-		badge = if is_fault { " <strong class=\"suite-removed\">Fault origin</strong>" } else { "" }
+		badge = if is_fault {
+			" <strong class=\"suite-removed\">The problem starts here</strong>"
+		} else {
+			""
+		}
 		label = "${name}${op_meta} <span class=\"${status_cls}\">${Fmt.xml(status_txt)}</span>${badge}"
 		children = groups.get(id) ?? []
 		if depth >= 64 {
-			"<li>${label} · more operands in SQL</li>"
+			"<li>${label} · deeper parts are in the SQL tables</li>"
 		} else if children.is_empty() {
 			"<li>${label}</li>"
 		} else {
-			expanded = if expand_ids.contains(id) or depth < 2 { " open" } else { "" }
+			expanded = if expand_ids.contains(id) or depth < 2 {
+				" open"
+			} else {
+				""
+			}
 			"<li><details${expanded}><summary>${label}</summary><ul>${Str.join_with(children.map(|r| SolveView.expression(r, groups, expand_ids, depth + 1)), "")}</ul></details></li>"
 		}
-	}
-
-	expect {
-		limited = [("verdict", "Listed"), ("diagnostic_json", "{\"exhausted\":false}")]
-		full = [("verdict", "Listed"), ("diagnostic_json", "{\"exhausted\":true}")]
-		SolveView.verdict(limited).contains("limit") and SolveView.verdict(full).contains("All satisfying assignments")
-	}
-
-	# A sibling result cannot supply evidence for the selected claim.
-	expect {
-		group = [("max_budget_pct", "90"), ("capped", "1"), ("vacuity_checked_claims", "1"), ("necessity_checked_claims", "1")]
-		missing = SolveView.evidence_items([("verdict", "Proved")], group)
-		partial = SolveView.evidence_items([("verdict", "Incomplete"), ("necessity_status", "budget_skipped")], group)
-		witnessed = SolveView.evidence_items([("vacuity_status", "checked_witnessed")], [("capped", "1"), ("vacuity_incomplete_claims", "1")])
-		witnessed.any(|i| i.value == "Reachable")
-			and missing.map(|i| i.value) == ["Uncertified", "Unknown", "Not checked", "—"]
-			and partial.map(|i| i.value) == ["Uncertified", "Incomplete", "Budget skipped", "—"]
 	}
 
 	## A missing measurement is not a recorded zero.
 	expect SolveView.portfolio([[("claim_id", "1"), ("verdict", "Proved")]], "1").hits.is_empty()
 
-	## A satisfiable result is evidence of a mismatch only when UNSAT was required.
+	## A claim that needed no conflict keeps its point, which is not at zero.
 	expect {
-		sat = [("name", "expected"), ("verdict", "Found")]
-		unexpected = [("name", "unexpected"), ("verdict", "Found"), ("expect_mode", "Unsatisfiable")]
-		first = SolveView.prioritize([sat, unexpected]).first() ?? []
-		Decode.text(first, "name") == "unexpected" and SolveView.certificate(first).value == "N/A"
+		claim = |id, conflicts| [("claim_id", id), ("verdict", "Proved"), ("clauses", "9"), ("conflicts", conflicts)]
+		said = |claims| SolveView.portfolio(claims, "1").aside
+		said([claim("1", "0"), claim("2", "7"), claim("3", "")]) == "1 of 2 claims took zero clauses or conflicts. This scale cannot show zero, so the points are at 1." and said([claim("2", "7")]).is_empty()
 	}
 
 	expect SolveView.hex(0, 32) == "0x00000000"
-	expect SolveView.hex(18446744073709551615, 64) == "0xffffffffffffffff"
+	expect SolveView.hex(18446744073709551615, 64) == "0xFFFFFFFFFFFFFFFF"
+}
+
+signed_byte : I64 -> I64
+signed_byte = |byte| if (byte > 127) byte - 256 else byte
+
+## A recorded claim that compares the byte `x` with a constant, as
+## `solve_claims`, `solve_variables` and `solve_eval_nodes` hold it.
+compared : { op : Str, input_first : Bool, constant : I64, x : I64, lo : I64, hi : I64 } -> { claim : Decode.Row, vars : List(Decode.Row), nodes : List(Decode.Row) }
+compared = |c| {
+	leaf = |id, op_name, label, byte| [("node_id", id), ("parent_node_id", "0"), ("op_name", op_name), ("label", label), ("width_bits", "8"), ("value_u64", byte.to_str()), ("signed_i64", signed_byte(byte).to_str())]
+	input = |id| leaf(id, "variable", "x", c.x)
+	constant = |id| leaf(id, "literal", c.constant.to_str(), c.constant)
+	{
+		claim: [("claim_id", "1"), ("verdict", "Refuted"), ("query_kind", "prove"), ("name", "every byte is below 200")],
+		vars: [[("claim_id", "1"), ("name", "x"), ("sort", "number"), ("width_bits", "8"), ("range_lo", c.lo.to_str()), ("range_hi", c.hi.to_str()), ("value_u64", c.x.to_str()), ("signed_i64", signed_byte(c.x).to_str())]],
+		nodes: [[("node_id", "0"), ("op_name", c.op), ("label", c.op), ("width_bits", "1"), ("claim_holds", "0")]].concat(if (c.input_first) [input("1"), constant("2")] else [constant("1"), input("2")]),
+	}
+}
+
+below_200 : I64 -> { claim : Decode.Row, vars : List(Decode.Row), nodes : List(Decode.Row) }
+below_200 = |x| compared({ op: "less", input_first: Bool.True, constant: 200, x, lo: 0, hi: 255 })
+
+advice_for : { claim : Decode.Row, vars : List(Decode.Row), nodes : List(Decode.Row) } -> Str
+advice_for = |r| SolveView.decide(r.claim, r.vars, r.nodes)
+
+## What the page says breaks a claim is what breaks it: every comparison,
+## each way round, against each byte of the declared range.
+expect {
+	holds = |op, a, b| match op {
+		"less" => a < b
+		"less_or_equal" => a <= b
+		"equal" => a == b
+		"signed_less" => signed_byte(a) < signed_byte(b)
+		_ => signed_byte(a) <= signed_byte(b)
+	}
+	right = |op, input_first, constant, lo, hi| {
+		var $breaks = []
+		var $x = lo
+		while $x <= hi {
+			if !(if (input_first) holds(op, $x, constant) else holds(op, constant, $x)) {
+				$breaks = $breaks.append($x)
+			}
+			$x = $x + 1
+		}
+		# The first, the last and one between them.
+		[$breaks.first(), $breaks.last(), $breaks.get($breaks.len() // 2)].all(
+			|witness| match witness {
+				Err(_) => Bool.True
+				Ok(x) => {
+					recorded = compared({ op, input_first, constant, x, lo, hi })
+					match SolveView.failing(recorded.claim, recorded.vars, recorded.nodes) {
+						Err(Unknown) => op.starts_with("signed_") and lo < 128 and hi > 127 and !(lo == 0 and hi == 255)
+						Ok(f) => {
+							var $said = []
+							var $y = lo
+							while $y <= hi {
+								n = (if (op.starts_with("signed_")) signed_byte($y) else $y).to_i128()
+								if n >= f.first and n <= f.last and f.except != Ok(n) {
+									$said = $said.append($y)
+								}
+								$y = $y + 1
+							}
+							# And no value that the range does not hold.
+							count = f.last - f.first + (if (f.except.is_ok()) 0 else 1)
+							$said == $breaks and count == $breaks.len().to_i128()
+						}
+					}
+				}
+			},
+		)
+	}
+	["less", "less_or_equal", "equal", "signed_less", "signed_less_or_equal"].all(
+		|op| [Bool.True, Bool.False].all(
+			|input_first| [0, 100, 127, 128, 200, 255].all(
+				|constant| [(0, 255), (0, 100), (0, 200), (90, 210), (150, 220)].all(|(lo, hi)| right(op, input_first, constant, lo, hi)),
+			),
+		),
+	)
+}
+
+## Two inputs that break the same claim get the same advice, and it covers
+## every byte that does. To allow 200 would leave 55 of them.
+expect advice_for(below_200(200)) == advice_for(below_200(231))
+	and advice_for(below_200(200)).starts_with("The claim requires `x` to be below 200. Every value from 200 to 255 breaks it. ")
+
+expect advice_for(compared({ op: "less", input_first: Bool.True, constant: 255, x: 255, lo: 0, hi: 255 })).contains("In the declared range, 0 to 255, only 255 breaks it.")
+expect advice_for(compared({ op: "equal", input_first: Bool.True, constant: 5, x: 9, lo: 0, hi: 255 })).contains("Every value from 0 to 255 except 5 breaks it.")
+expect advice_for(compared({ op: "signed_less_or_equal", input_first: Bool.False, constant: 0, x: 200, lo: 0, hi: 255 })).starts_with("The claim requires `x`, read as a signed number, to be at least 0. Every value from -128 to -1 breaks it. ")
+
+## A claim with conditions, or of more than one part, gives no range. Nor does
+## one whose input is not what the comparison reads.
+expect {
+	plain = below_200(200)
+	root = |op| [("node_id", "9"), ("op_name", op), ("width_bits", "1"), ("claim_holds", "0")]
+	under = |nodes| nodes.map(|n| if (Decode.text(n, "node_id") == "0") n.append(("parent_node_id", "9")) else n)
+	general = |r| advice_for(r) == "Decide which one is wrong for `x = 200`: the claim or the code. Keep the input as a test."
+	changed = |index, key, text| { ..plain, nodes: plain.nodes.map_with_index(|n, i| if (i == index) [(key, text)].concat(n) else n) }
+	general({ ..plain, claim: [("query_kind", "prove_when")].concat(plain.claim) })
+		and general({ ..plain, claim: [("assumptions_json", "[\"x is even\"]")].concat(plain.claim) })
+		and ["implies", "all", "any", "not"].all(|op| general({ ..plain, nodes: [root(op)].concat(under(plain.nodes)) }))
+		and general(changed(1, "op_name", "add"))
+		and general(changed(2, "op_name", "add"))
+		and general(changed(1, "label", "y"))
+		and general(changed(1, "width_bits", "16"))
+		and SolveView.failing(plain.claim, plain.vars.concat(plain.vars), plain.nodes) == Err(Unknown)
+		and general({ ..plain, nodes: [] })
+}
+
+## The note says what the test asserts and what it does not show.
+expect {
+	note = |r| SolveView.test_note(r.claim, r.vars, r.nodes)
+	below = below_200(200)
+	note(below) == "Replace `your_claim` with a function from `U8` to `Bool`. This example expects True for `x = 200`. The claim is False there now. If your function should reject such values, test that it accepts 199 and rejects 200 instead. The test covers this one input. Run the proof again to cover the full range."
+		and note({ ..below_200(231), nodes: [] }).contains("expects True for `x = 231`. The claim is False there now. The test covers")
+		and note({ ..below, claim: [("verdict", "Crashes")].concat(below.claim) }).contains("The claim crashes or overflows there now.")
+		and note(compared({ op: "signed_less_or_equal", input_first: Bool.False, constant: 0, x: 200, lo: 0, hi: 255 })).contains("`200` is -56 as a signed number. Write the one your function takes.")
+}
+
+## The comment above the test names the recorded answer.
+expect {
+	r = below_200(200)
+	SolveView.test_snippet(r.claim, r.vars).starts_with("## Claim \"every byte is below 200\" is false for x = 200.")
+		and SolveView.test_snippet([("verdict", "Crashes")].concat(r.claim), r.vars).starts_with("## Claim \"every byte is below 200\" crashes or overflows for x = 200.")
+}
+
+## Zero is drawn like any other value. One that was not recorded is not zero.
+expect {
+	byte = |n| [("name", "x"), ("sort", "number"), ("width_bits", "8"), ("value_u64", n), ("range_lo", "0"), ("range_hi", "255")]
+	missing = byte("")
+	[byte("0"), byte("1"), byte("3")].all(|v| SolveView.bits_say_all([v]) and SolveView.bit_list(v).len() == 8)
+		and !SolveView.has_bits(missing)
+		and SolveView.value(missing) == "not recorded"
+		and SolveView.size_note([missing]) == "value not recorded · 8 bits"
+		and SolveView.size_note([byte("0")]) == "0x00 · 8 bits"
+		and SolveView.hex_of(missing).is_empty()
+		and SolveView.test_snippet([("verdict", "Refuted")], [missing]).is_empty()
+}
+
+## A range declared with a negative end: the number, the weight of its highest
+## bit and the bits that the range fixes agree.
+expect {
+	v = [("name", "x"), ("sort", "number"), ("width_bits", "8"), ("value_u64", "200"), ("signed_i64", "-56"), ("range_lo", "-128"), ("range_hi", "127")]
+	fixed = "fixed 0 by range"
+	SolveView.bit_sum(v) == "x = -128 + 64 + 8 = -56"
+		and SolveView.in_words(v).starts_with("Signed 8-bit value -56. Binary 1 1 0 0 1 0 0 0,")
+		and !SolveView.bit_tape(v).contains(fixed)
+		and !SolveView.bit_legend_text([v]).contains("Hatched")
+		and SolveView.roc_type(v) == "I8"
+		and SolveView.bit_tape([("range_lo", "0"), ("range_hi", "100"), ("value_u64", "9")].concat(v)).contains(fixed)
+		and SolveView.bit_legend_text([[("range_lo", "0"), ("range_hi", "100"), ("value_u64", "9")].concat(v)]).contains("Hatched")
+}
+
+## The digits of the small drawing stand in the order that it shows.
+expect {
+	v = [("name", "x"), ("width_bits", "8"), ("value_u64", "200")]
+	SolveView.bit_tape(v).split_on("text-anchor=\"middle\" fill=\"var(--ink)\">").drop_first(1).map(|part| part.split_first("<").map_ok(|p| p.before) ?? "") == ["1", "1", "0", "0", "1", "0", "0", "0"]
 }

@@ -1,5 +1,6 @@
 import Bench
 import BenchDraw
+import ChartFrame
 import Profile
 import Flame
 import Fmt
@@ -25,6 +26,7 @@ BenchView := [].{
 		r2 : F64,
 		class : Str,
 		per_case : List(F64),
+
 		## Its inclusive cost is mostly one listed callee's (`callee`).
 		caller : Bool,
 		callee : Str,
@@ -40,6 +42,7 @@ BenchView := [].{
 		largest : U64,
 		headline : Str,
 		verdict : Str,
+
 		## `bad`, `warn`, `ok` or `none`: how the verdict is toned.
 		severity : Str,
 		stability : Str,
@@ -48,16 +51,21 @@ BenchView := [].{
 		spark : Str,
 		rows : List(BenchView.Row),
 		metrics : List(Str),
+
 		## The workload as plain text (`workload_text`).
 		text : Str,
+
 		## The page's last re-run of this workload (0: none), and what it
 		## changed against the version before it.
 		run : U64,
 		change : List(Str),
+
 		## The cases that failed, as "label: why".
 		failed : List(Str),
+
 		## Why the function shares are uncertain ("" when they are not).
 		caveat : Str,
+
 		## The host's notes about this workload.
 		notes : List(Str),
 	}
@@ -104,32 +112,51 @@ BenchView := [].{
 		{ ..p, cards }
 	}
 
-	## How much a metric may move between runs of unchanged code: time by a
-	## few percent, instructions by a fraction of one; the rest are exact.
-	noise : Str -> F64
-	noise = |k| if (k == "ns" or k == "cycles") 0.03 else if (k == "instructions") 0.005 else 0.001
+	## Times differ between two launches of one program by more than the runs
+	## inside either of them show, so two runs never show a change of time.
+	is_time : Str -> Bool
+	is_time = |k| ["ns", "cycles"].contains(k)
 
-	## "24.8x less", "1.3x more", or "same" within the metric's noise.
-	ratio_words : Str, F64, F64 -> Str
-	ratio_words = |k, before, after|
-		if before == after {
+	## The standard error of a median, from the spread of its runs.
+	median_error : Bench.Stat, U64 -> F64
+	median_error = |stat, runs| 1.4826 * stat.mad * 1.2533 / F64.sqrt(runs.max(1).to_f64())
+
+	## Whether a count moved beyond three combined standard errors, beyond 1%,
+	## and for instructions beyond what differs between two processes.
+	changed : Str, { stat : Bench.Stat, runs : U64 }, { stat : Bench.Stat, runs : U64 } -> Bool
+	changed = |k, before, after| {
+		e0 = BenchView.median_error(before.stat, before.runs)
+		e1 = BenchView.median_error(after.stat, after.runs)
+		jitter = if (k == "instructions") 70 else 0
+		least = (3 * F64.sqrt(e0 * e0 + e1 * e1)).max(0.01 * before.stat.median.max(after.stat.median)).max(jitter)
+		(after.stat.median - before.stat.median).abs() > least
+	}
+
+	## "24.8x less", "1.3x more", "within noise", or for a time "not judged".
+	ratio_words : Str, { stat : Bench.Stat, runs : U64 }, { stat : Bench.Stat, runs : U64 } -> Str
+	ratio_words = |k, before, after| {
+		(x, y) = (before.stat.median, after.stat.median)
+		if BenchView.is_time(k) {
+			"not judged"
+		} else if x == y {
 			"same"
-		} else if before <= 0 or after <= 0 {
-			"–"
-		} else if (after - before).abs() <= BenchView.noise(k) * before {
-			"same"
-		} else if after < before {
-			"${BenchView.times(before / after)} less"
+		} else if !BenchView.changed(k, before, after) {
+			"within noise"
+		} else if x <= 0 or y <= 0 {
+			"changed"
+		} else if y < x {
+			"${BenchView.times(x / y)} less"
 		} else {
-			"${BenchView.times(after / before)} more"
+			"${BenchView.times(y / x)} more"
 		}
+	}
 
 	times : F64 -> Str
 	times = |r| "${Fmt.fixed(r, if (r >= 10) 0 else if (r < 1.1) 2 else 1)}x"
 
 	## What a re-run changed: per size both runs measured, the headline
-	## metrics before and after (sizes where nothing moved beyond noise share
-	## one line); the sizes only one of them has; the growth exponents.
+	## metrics before and after (sizes where only counts were measured and none
+	## moved beyond noise share one line); the sizes only one of them has; the growth exponents.
 	change_lines : Bench.Workload, Bench.Workload -> List(Str)
 	change_lines = |before, after| {
 		keys = ["instructions", "ns", "alloc_bytes"]
@@ -139,7 +166,10 @@ BenchView := [].{
 				Ok(b) => {
 					parts = keys.keep_oks(
 						|k| match (Bench.stat(b, k), Bench.stat(c, k)) {
-							(Ok(x), Ok(y)) => Ok({ text: "${Bench.metric_label(k)} ${Fmt.metric_value(x.median, k)} → ${Fmt.metric_value(y.median, k)} (${BenchView.ratio_words(k, x.median, y.median)})", same: BenchView.ratio_words(k, x.median, y.median) == "same" })
+							(Ok(x), Ok(y)) => {
+								words = BenchView.ratio_words(k, { stat: x, runs: b.runs }, { stat: y, runs: c.runs })
+								Ok({ text: "${Bench.metric_label(k)} ${Fmt.metric_value(x.median, k)} → ${Fmt.metric_value(y.median, k)} (${words})", same: ["same", "within noise"].contains(words) })
+							}
 							_ => Err(Missing)
 						},
 					)
@@ -158,7 +188,15 @@ BenchView := [].{
 			if Bench.is_sized(after) and Bench.is_sized(before) {
 				gs = keys.keep_oks(
 					|k| match (BenchView.growth_of(before, k), BenchView.growth_of(after, k)) {
-						(Ok(x), Ok(y)) => Ok("${Bench.metric_label(k)} ${BenchView.power(x.exponent)} → ${BenchView.power(y.exponent)}")
+						(Ok(x), Ok(y)) => Ok(
+							"${Bench.metric_label(k)} ${BenchView.power(x.exponent)} → ${BenchView.power(y.exponent)}${
+								if BenchView.is_time(k) {
+									" (not judged)"
+								} else {
+									""
+								}
+							}",
+						)
 						_ => Err(Missing)
 					},
 				)
@@ -378,6 +416,7 @@ BenchView := [].{
 			|f| {
 				frame = m.frames.get(f.frame) ?? { name: "?", mod_name: "", line: 0, kind: Unknown, inlined: False }
 				id = of_frame.get(f.frame) ?? 0
+
 				## What the table shows: the report's declaration when it has one.
 				shown = {
 					..frame,
@@ -390,6 +429,7 @@ BenchView := [].{
 		)
 		ids = listed.map(|x| x.id)
 		series = BenchView.series_of(w, One(Bench.largest(w)), "cpu")
+
 		## Pairs (caller, callee) of listed functions seen in one stack.
 		pairs = series.weights.fold(
 			Dict.empty(),
@@ -671,11 +711,11 @@ BenchView := [].{
 
 	## The cost chart of one metric, with the top functions' costs when the
 	## metric is one the CPU shares apply to.
-	Chart : { svg : Str, sentence : Str, legend : List({ name : Str, cls : Str }) }
+	Chart : { frame : ChartFrame.Frame, sentence : Str }
 
 	chart : BenchView.Card, Bench.Workload, Str -> BenchView.Chart
 	chart = |cd, w, metric| {
-		cases = Bench.measured(w).keep_if(|c| c.sized)
+		cases = Bench.measured(w).keep_if(|c| c.sized and Bench.stat(c, metric).is_ok())
 		points = cases.map(
 			|c| {
 				s = Bench.stat(c, metric) ?? Bench.empty_stat
@@ -690,20 +730,20 @@ BenchView := [].{
 			Err(_) => NoFit
 		}
 		top = if (Bench.is_time_metric(metric)) cd.rows.keep_if(|r| !r.caller and r.share >= 0.05).take_first(3) else []
-		lines = top.map_with_index(
-			|r, i| {
-				ys = List.map2(r.per_case, w.cases, |s, c| if (c.sized and !Bench.is_failed(c)) s * (Bench.stat(c, metric) ?? Bench.empty_stat).median else -1).keep_if(|y| y != -1)
-				{ name: r.name, ys, cls: "fn${i.to_str()}" }
+		lines = top.map(
+			|r| {
+				ys = List.map2(r.per_case, w.cases, |s, c| if (c.sized and !Bench.is_failed(c) and Bench.stat(c, metric).is_ok()) s * (Bench.stat(c, metric) ?? Bench.empty_stat).median else -1).keep_if(|y| y != -1)
+				{ name: r.name, ys }
 			},
 		)
-		svg = BenchDraw.cost({ uid: "workload-${cd.idx.to_str()}", points, exponent, lines, metric, width: 640, height: 320 })
+		frame = BenchDraw.cost({ points, exponent, lines, metric })
 		sentence = match growth {
 			Ok(g) if g.model and !BenchView.has_curve(g) => "${Bench.metric_label(metric)}: ${g.class} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) if g.model => "${Bench.metric_label(metric)} ≈ ${BenchView.formula(g, metric)} per run: ${g.class}${if (g.fixed_share >= 0.05) ", the fixed part ${Fmt.share(g.fixed_share)} of the largest case" else ""} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) => "${Bench.metric_label(metric)} grows as ${BenchView.power(g.exponent)}: ${g.class} (R² ${Fmt.fixed(g.r2, 2)})."
 			Err(_) => "Too few sizes with ${Bench.metric_label(metric)} to fit its growth."
 		}
-		{ svg, sentence, legend: lines.map(|l| { name: l.name, cls: l.cls }) }
+		{ frame, sentence }
 	}
 
 	## A line of the statistics table, as text.
@@ -720,8 +760,16 @@ BenchView := [].{
 			median: v(s.median),
 			mean: v(s.mean),
 			max: v(s.max),
-			stddev: if runs > 1 { "${v(s.stddev)}${pct(s.stddev)}" } else { "—" },
-			mad: if runs > 1 { v(s.mad) } else { "—" },
+			stddev: if runs > 1 {
+				"${v(s.stddev)}${pct(s.stddev)}"
+			} else {
+				"—"
+			},
+			mad: if runs > 1 {
+				v(s.mad)
+			} else {
+				"—"
+			},
 			outliers: s.outliers.to_str(),
 			hist: BenchDraw.histogram(s.values, s.median, s.mad, 144, 22),
 		}
@@ -741,8 +789,8 @@ BenchView := [].{
 	hot_rows : BenchView.Prepared, Profile.Series -> List(BenchView.HotRow)
 	hot_rows = |p, series|
 		Flame.hot(p.flame, series, False)
-		.take_first(15)
-		.map(|h| { name: BenchView.pretty(h.fn.name), location: BenchView.fn_location(p.model, h.fn), kind: Profile.kind_name(h.fn.kind), key: BenchView.fn_key(h.fn.name, h.fn.mod_name, h.fn.kind), self: Fmt.pct(h.self, series.total), total: Fmt.pct(h.total, series.total) })
+			.take_first(15)
+			.map(|h| { name: BenchView.pretty(h.fn.name), location: BenchView.fn_location(p.model, h.fn), kind: Profile.kind_name(h.fn.kind), key: BenchView.fn_key(h.fn.name, h.fn.mod_name, h.fn.kind), self: Fmt.pct(h.self, series.total), total: Fmt.pct(h.total, series.total) })
 
 	## The source of a focused function with each line's inclusive share of
 	## the series in the gutter, as HTML; "" when the report has no source
@@ -871,13 +919,25 @@ expect {
 	p = BenchView.prepare_live(base, [{ id: 4, model: Bench.decode(rerun.to_utf8()) ?? Bench.empty }])
 	c = p.cards.first() ?? BenchView.empty_card
 	c.run == 4
-	and c.change.first() == Ok("size 1000: instructions 1.00M → 10.0k (100x less); time 10.00 ms → 100.0 µs (100x less)")
-	and c.change.contains("new: size 2000")
-	and c.change.contains("not re-run: size 10, size 100")
-	and (p.cards.get(1) ?? BenchView.empty_card).run == 0
+		and c.change.first() == Ok("size 1000: instructions 1.00M → 10.0k (100x less); time 10.00 ms → 100.0 µs (not judged)")
+		and c.change.contains("new: size 2000")
+		and c.change.contains("not re-run: size 10, size 100")
+		and (p.cards.get(1) ?? BenchView.empty_card).run == 0
 }
 
 expect {
 	row = BenchView.stat_row("single", 1, Bench.empty_stat, "ns")
 	row.mad == "—" and row.stddev == "—"
+}
+
+## A time never counts as changed, and a count only beyond its error and 1%.
+expect {
+	of = |median, mad, runs| { stat: { ..Bench.empty_stat, median, mad }, runs }
+	words = BenchView.ratio_words
+	words("ns", of(10, 0, 100), of(5000, 0, 100)) == "not judged"
+		and words("alloc_bytes", of(1000, 0, 10), of(1009, 0, 10)) == "within noise"
+		and words("alloc_bytes", of(1000, 0, 10), of(1020, 0, 10)) == "1.02x more"
+		and words("alloc_bytes", of(1000, 40, 4), of(1100, 40, 4)) == "within noise"
+		and words("instructions", of(1000, 0, 10), of(1060, 0, 10)) == "within noise"
+		and words("allocs", of(0, 0, 10), of(3, 0, 10)) == "changed"
 }

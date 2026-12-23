@@ -23,6 +23,26 @@
     "goals"
   ],
   "properties": {
+    "nothing_to_check": {
+      "description": "The selected targets that had nothing to check, and why. When no target was checked, `outcome` is `nothing_to_check`.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["target", "reason"],
+        "properties": {
+          "target": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "limits": {
+      "description": "What this target cannot try, however long it runs. Empty when nothing is known to be left out.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "format": {
       "const": "roc-star-quality/2"
     },
@@ -54,6 +74,7 @@
         "passed",
         "finding",
         "baseline_changed",
+        "nothing_to_check",
         "inconclusive",
         "infrastructure_error"
       ]
@@ -350,7 +371,8 @@
         "diagnostics",
         "finding_kind",
         "log",
-        "goals_reached"
+        "goals_reached",
+        "undecided"
       ],
       "properties": {
         "name": {
@@ -376,7 +398,10 @@
             "invalid_metrics",
             "trace_violation",
             "incomplete_observations",
-            "invalid_observations"
+            "invalid_observations",
+            "stopped",
+            "undecided",
+            "error"
           ]
         },
         "duration_ms": {
@@ -396,6 +421,13 @@
         "metric_valid": {
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "undecided": {
+          "description": "Why a trace target decided nothing about this recording, when `outcome` is `undecided`.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -483,6 +515,10 @@
             "string",
             "null"
           ]
+        },
+        "coverage_counters": {
+          "type": "integer",
+          "minimum": 0
         },
         "attempted": {
           "type": "integer",
@@ -730,6 +766,9 @@
             "string",
             "null"
           ]
+        },
+        "allow_unreached_goals": {
+          "type": "boolean"
         },
         "exploration_options": {
           "type": "array",

@@ -10,11 +10,13 @@ pub const supported_read_versions = [_][]const u8{ "roc-star-db/1", schema_versi
 pub const Error = error{
     DatabaseExists,
     DatabaseOpen,
+    DatabaseMissing,
     DatabaseBusy,
     DatabaseConstraint,
     DatabaseIo,
     DatabaseCorrupt,
     UnsupportedSchema,
+    NewerSchema,
     Sql,
     InvalidQuery,
     QueryTimeout,
@@ -33,6 +35,8 @@ pub const Value = union(enum) {
 pub const Database = struct {
     handle: *sqlite.Db,
     read_only: bool,
+    /// Whether a suite held its lock on the file just before it was opened.
+    writer_held: ?bool = null,
 
     /// Reserve a new file without replacing a previous suite's results.
     pub fn create(path: [:0]const u8) Error!Database {
@@ -93,6 +97,25 @@ pub const Database = struct {
         return db;
     }
 
+    /// Whether a new measurement can be written here. A recording of an older
+    /// version lacks columns that this version fills.
+    pub fn takesMeasurements(db: Database) Error!bool {
+        const fresh = try open(":memory:", sqlite.open_readwrite | sqlite.open_create);
+        defer fresh.close();
+        try fresh.exec(@embedFile("report_schema.sql"));
+        const wanted = try fresh.prepare("SELECT t.name,c.name FROM sqlite_schema t JOIN pragma_table_info(t.name) c WHERE t.type='table'");
+        defer wanted.finalize();
+        const held = try db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2");
+        defer held.finalize();
+        while (try wanted.step() == .row) {
+            try held.bindText(1, wanted.column(0).text);
+            try held.bindText(2, wanted.column(1).text);
+            if (try held.step() != .row) return false;
+            try held.reset();
+        }
+        return true;
+    }
+
     /// Append probes to a suite whose original writer has finished.
     pub fn openProbeWriter(path: [:0]const u8) Error!Database {
         const db = try open(path, sqlite.open_readwrite);
@@ -110,8 +133,12 @@ pub const Database = struct {
     }
 
     pub fn openReadOnly(path: [:0]const u8) Error!Database {
-        const db = try open(path, sqlite.open_readonly);
+        // The suite saves its last status before it gives the lock up, so the
+        // lock is looked at before the status is read, never after.
+        const writer_held = WriterLock.held(path);
+        var db = open(path, sqlite.open_readonly) catch |err| return if (err == error.DatabaseOpen and missing(path)) error.DatabaseMissing else err;
         errdefer db.close();
+        db.writer_held = writer_held;
         try db.exec("PRAGMA query_only=ON;");
         const stmt = db.prepare("SELECT schema_version FROM run_meta WHERE id=1") catch |err| switch (err) {
             error.Sql => return error.UnsupportedSchema,
@@ -123,8 +150,32 @@ pub const Database = struct {
         const supported = for (supported_read_versions) |accepted| {
             if (version == .text and std.mem.eql(u8, version.text, accepted)) break true;
         } else false;
-        if (!supported) return error.UnsupportedSchema;
+        if (!supported) return if (version == .text and newerSchema(version.text)) error.NewerSchema else error.UnsupportedSchema;
         return db;
+    }
+
+    fn newerSchema(version: []const u8) bool {
+        const family = "roc-star-db/";
+        if (!std.mem.startsWith(u8, version, family)) return false;
+        const number = std.fmt.parseInt(u32, version[family.len..], 10) catch return false;
+        return number > comptime std.fmt.parseInt(u32, schema_version[family.len..], 10) catch unreachable;
+    }
+
+    fn missing(path: [:0]const u8) bool {
+        std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| return err == error.FileNotFound;
+        return false;
+    }
+
+    /// Whether the suite that writes this recording is gone and left it
+    /// unfinished. Null when the recording cannot say: the run has finished,
+    /// or its suite could not lock the file, or it was made by 0.11 or earlier.
+    pub fn writerGone(self: Database) Error!?bool {
+        const held = self.writer_held orelse return null;
+        // Other systems do not see this one's locks.
+        const stmt = self.prepare("SELECT 1 FROM run_meta WHERE id=1 AND status='running' AND writer_lock=1 AND os=?1") catch |err| return if (err == error.Sql) null else err;
+        defer stmt.finalize();
+        try stmt.bindText(1, @tagName(builtin.os.tag));
+        return if (try stmt.step() == .row) !held else null;
     }
 
     /// Open a database that some other program wrote, for `TARGET validate`.
@@ -435,6 +486,111 @@ pub const Statement = struct {
     }
 };
 
+/// The lock that a suite holds on its recording until it has saved its last
+/// status. The system gives it up when the suite's process ends, however it
+/// ends. It is on one byte far beyond the end of the file, so that neither
+/// SQLite nor a program that reads or copies the file meets it.
+pub const WriterLock = struct {
+    handle: if (native.windows) std.Io.File else c_int,
+
+    const at: i64 = 1 << 62;
+
+    /// Null when this system or its file system has no such locks: another
+    /// look at the file must see this one.
+    pub fn take(path: [:0]const u8) ?WriterLock {
+        const self: WriterLock = .{ .handle = open(path, true) orelse return null };
+        if (self.lock() and held(path) == true) return self;
+        self.release();
+        return null;
+    }
+
+    pub fn release(self: WriterLock) void {
+        if (native.windows) return self.handle.close(std.Io.Threaded.global_single_threaded.io());
+        // The descriptor stays open: see `seen`.
+        var all = range();
+        all.type = std.c.F.UNLCK;
+        _ = std.c.fcntl(self.handle, ofd.set, &all);
+    }
+
+    fn lock(self: WriterLock) bool {
+        if (native.windows) return windows_lock.set(self.handle.handle, true) == true;
+        var wanted = range();
+        return std.c.fcntl(self.handle, ofd.set, &wanted) == 0;
+    }
+
+    /// Whether a suite holds the lock on `path`; null when that is not known.
+    pub fn held(path: [:0]const u8) ?bool {
+        if (native.windows) {
+            const file = open(path, false) orelse return null;
+            defer file.close(std.Io.Threaded.global_single_threaded.io());
+            // Shared, so that two readers never take each other for the suite.
+            return !(windows_lock.set(file.handle, false) orelse return null);
+        }
+        var found = range();
+        if (std.c.fcntl(seen.descriptor(path) orelse return null, ofd.get, &found) != 0) return null;
+        return found.type != std.c.F.UNLCK;
+    }
+
+    fn open(path: [:0]const u8, write: bool) ?@FieldType(WriterLock, "handle") {
+        if (native.windows) return std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), path, .{ .mode = if (write) .read_write else .read_only }) catch null;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = if (write) .RDWR else .RDONLY, .CLOEXEC = true });
+        return if (fd < 0) null else fd;
+    }
+
+    /// POSIX drops every lock that a process has on a file when the process
+    /// closes any descriptor of that file, and SQLite relies on its own. So
+    /// the descriptor to look with stays open, and is kept for the next look.
+    const seen = struct {
+        var fd: c_int = -1;
+        var inode: std.Io.File.INode = 0;
+
+        fn descriptor(path: [:0]const u8) ?c_int {
+            const now = (std.Io.Dir.cwd().statFile(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch return null).inode;
+            if (fd < 0 or inode != now) {
+                fd = open(path, false) orelse return null;
+                inode = now;
+            }
+            return fd;
+        }
+    };
+
+    /// Locks of an open file, not of a process as those of SQLite are.
+    const ofd = switch (builtin.os.tag) {
+        .linux => struct {
+            const get = 36;
+            const set = 37;
+        },
+        else => struct {
+            const get = 92;
+            const set = 90;
+        },
+    };
+
+    fn range() std.c.Flock {
+        var one = std.mem.zeroes(std.c.Flock);
+        one.type = std.c.F.WRLCK;
+        one.whence = std.c.SEEK.SET;
+        one.start = at;
+        one.len = 1;
+        return one;
+    }
+
+    const windows_lock = struct {
+        const Overlapped = extern struct { internal: usize = 0, internal_high: usize = 0, offset: u32 = 0, offset_high: u32 = at >> 32, event: ?*anyopaque = null };
+        extern "kernel32" fn LockFileEx(*anyopaque, u32, u32, u32, u32, *Overlapped) callconv(.winapi) c_int;
+        extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+
+        /// True when the lock was free and is now held by `file`, until it is
+        /// closed; false when another holds it; null when it cannot be asked.
+        fn set(file: *anyopaque, exclusive: bool) ?bool {
+            var place: Overlapped = .{};
+            const at_once = 1;
+            if (LockFileEx(file, if (exclusive) at_once | 2 else at_once, 0, 1, 0, &place) != 0) return true;
+            return if (GetLastError() == 33) false else null; // ERROR_LOCK_VIOLATION
+        }
+    };
+};
+
 fn check(rc: c_int) Error!void {
     return switch (rc & 0xff) {
         sqlite.ok => {},
@@ -521,12 +677,7 @@ fn permitExtraction(_: ?*anyopaque, action: c_int, _: ?[*:0]const u8, detail: ?[
     return sqlite.deny;
 }
 
-fn monotonicMs() usize {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
-    return @as(usize, @intCast(ts.sec)) * 1000 + @as(usize, @intCast(ts.nsec)) / 1_000_000;
-}
+const monotonicMs = native.nowMs;
 
 fn queryProgress(context: ?*anyopaque) callconv(.c) c_int {
     const now = monotonicMs();
@@ -816,7 +967,68 @@ test "openReadOnly accepts both roc-star-db/1 and roc-star-db/2 and rejects unkn
             \\INSERT INTO run_meta (id, schema_version) VALUES (1, 'roc-star-db/99');
         );
     }
-    try std.testing.expectError(error.UnsupportedSchema, Database.openReadOnly(bad_path));
+    try std.testing.expectError(error.NewerSchema, Database.openReadOnly(bad_path));
+}
+
+fn testFile(dir: std.testing.TmpDir, name: []const u8) ![:0]u8 {
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    return std.fs.path.joinZ(std.testing.allocator, &.{ root, name });
+}
+
+test "a recording says that its suite is gone only when it is sure" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testFile(dir, "gone.sqlite");
+    defer std.testing.allocator.free(path);
+    const writer = try Database.create(path);
+    defer writer.close();
+    const Says = struct {
+        fn gone(of: [:0]const u8) !?bool {
+            const reader = try Database.openReadOnly(of);
+            defer reader.close();
+            return reader.writerGone();
+        }
+    };
+    // Nothing was recorded about the suite.
+    try std.testing.expectEqual(null, try Says.gone(path));
+    const lock = WriterLock.take(path) orelse return error.SkipZigTest;
+    try std.testing.expect(WriterLock.take(path) == null);
+    try writer.exec("UPDATE run_meta SET writer_lock=1");
+    try std.testing.expectEqual(false, try Says.gone(path));
+    try std.testing.expectEqual(false, try Says.gone(path));
+    lock.release();
+    try std.testing.expectEqual(true, try Says.gone(path));
+    // The lock of another system cannot be seen from here.
+    try writer.exec("UPDATE run_meta SET os='elsewhere'");
+    try std.testing.expectEqual(null, try Says.gone(path));
+    try writer.run("UPDATE run_meta SET os=?1,status='interrupted'", .{@tagName(builtin.os.tag)});
+    try std.testing.expectEqual(null, try Says.gone(path));
+    // A recording of an earlier release has no such column.
+    try writer.exec("UPDATE run_meta SET status='running'; ALTER TABLE run_meta DROP COLUMN writer_lock;");
+    try std.testing.expectEqual(null, try Says.gone(path));
+}
+
+test "a recording that cannot be read says why" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const absent = try testFile(dir, "absent.sqlite");
+    defer std.testing.allocator.free(absent);
+    try std.testing.expectError(error.DatabaseMissing, Database.openReadOnly(absent));
+    const junk = try testFile(dir, "junk.sqlite");
+    defer std.testing.allocator.free(junk);
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "junk.sqlite", .data = &@as([900]u8, @splat('x')) });
+    try std.testing.expectError(error.DatabaseCorrupt, Database.openReadOnly(junk));
+    for ([_]struct { []const u8, Error }{ .{ "roc-star-db/3", error.NewerSchema }, .{ "roc-star-db/0", error.UnsupportedSchema }, .{ "other/9", error.UnsupportedSchema } }, 0..) |case, i| {
+        var name: [16]u8 = undefined;
+        const path = try testFile(dir, try std.fmt.bufPrint(&name, "v{d}.sqlite", .{i}));
+        defer std.testing.allocator.free(path);
+        const other = try createRawSqlite(path);
+        try other.exec("CREATE TABLE run_meta(id INTEGER, schema_version TEXT)");
+        try other.run("INSERT INTO run_meta VALUES (1,?1)", .{case[0]});
+        other.close();
+        try std.testing.expectError(case[1], Database.openReadOnly(path));
+    }
 }
 
 test "a foreign database opens read-only without the roc-star schema, and only reads compile" {
@@ -1063,6 +1275,45 @@ test "v2 schema views query cleanly over mutant, solve, model, fuzz, and bench d
     try std.testing.expectEqual(.done, try queue.step());
 }
 
+test "views never read missing or partial evidence as success" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/partial.sqlite", .{root}, 0);
+    defer std.testing.allocator.free(path);
+    const d = try Database.create(path);
+    defer d.close();
+    try d.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\ (1,1,'listing','solve','verified'),(2,2,'half','solve','finding'),(3,3,'partial fuzz','fuzz','passed_bounded'),
+        \\ (4,4,'no baseline','model_mutants','error'),(5,5,'some lost','model_mutants','error'),(6,6,'never ran','model_mutants','error'),
+        \\ (7,7,'conditional','model_explore','inconclusive'),(8,8,'bench','bench_workload','verified');
+        \\INSERT INTO solve_claims(target_id,name,query_kind,verdict,conflict_budget,diagnostic_json) VALUES
+        \\ (1,'all','enumerate','Listed',10,'{"exhausted":true}'),(1,'some','enumerate','Listed',10,'{"exhausted":false}'),
+        \\ (2,'a','prove','Proved',10,NULL),(2,'b','prove','Refuted',10,NULL);
+        \\INSERT INTO evidence_links(from_target_id,to_target_id,link_kind) VALUES (2,3,'solve_to_fuzz');
+        \\INSERT INTO mutant_summaries(target_id,mode,baseline_ok,total_mutants,killed_mutants,errored_mutants,mutation_score_pct) VALUES
+        \\ (4,'model_mutants',0,3,0,0,NULL),(5,'model_mutants',1,2,1,1,50.0);
+        \\INSERT INTO model_runs(target_id,mode,verdict,extent) VALUES (7,'bfs_search','Unreached','Conditional');
+        \\INSERT INTO model_rules(target_id,name,rule_kind,verdict) VALUES (7,'safe','always','conditional'),(7,'goal','sometimes','unreached_bounded'),(7,'met','sometimes','reached');
+        \\INSERT INTO bench_cases(case_id,target_id,case_index,label,probe_seq,runs,warmup_runs,wall_ns,cpu_runs,cpu_wall_ns,start_offset_ms) VALUES (1,8,0,'n',0,1,0,5,0,0,0),(2,8,0,'n',1,1,0,9,0,0,0);
+        \\INSERT INTO bench_run_samples(case_id,run_idx,ns) VALUES (1,0,5.0),(2,0,9.0);
+    );
+    for ([_][2][:0]const u8{
+        .{ "SELECT group_concat(evidence_summary,'|') FROM (SELECT * FROM v_assurance_summary WHERE target_id IN (1,2,4,5) ORDER BY target_id)", "1/2 passed · enumeration limit reached|1/2 proved · 1 refuted · uncertified · paired fuzz passed_bounded|baseline does not pass, no mutant tried|1/2 killed (50%) · 1 errored" },
+        .{ "SELECT group_concat(coalesce(baseline_ok,'-') || ':' || coalesce(mutation_score_pct,'-') || ':' || errored_mutants,' ') FROM (SELECT * FROM v_spec_mutation_score ORDER BY target_id)", "0:-:0 1:50.0:1 -:-:0" },
+        .{ "SELECT unreached_rules_json || undecided_rules_json FROM v_model_diagnostics", "[\"goal\"][\"safe\",\"goal\"]" },
+        .{ "SELECT repair_class FROM v_repair_queue WHERE target_id=7", "search_or_generator_blind_spot" },
+        .{ "SELECT group_concat(CAST(ns AS INTEGER) || '') FROM v_bench_run_health", "5" },
+    }) |case| {
+        const stmt = try d.prepare(case[0]);
+        defer stmt.finalize();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqualStrings(case[1], stmt.column(0).text);
+    }
+}
+
 test "v_repair_queue fixes dead solve branch and classifies new formal-methods defects" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -1096,7 +1347,7 @@ test "v_repair_queue fixes dead solve branch and classifies new formal-methods d
         \\  (8,'symbolic_inductive','Holds','Proved'),
         \\  (9,'bfs_search','Holds','Exhausted');
         \\INSERT INTO worker_notes(target_id,severity,code,trust_level,message) VALUES
-        \\  (1,'caveat','solve_certify_budget_exceeded','caveat','DRUP replay hit conflict budget'),
+        \\  (1,'caveat','solve_certify_budget_exceeded','caveat','LRAT replay hit conflict budget'),
         \\  (2,'caveat','solve_redundant_given','caveat','Redundant hypothesis'),
         \\  (3,'caveat','solve_disabled_by_truth_false','caveat','Disabled by false premise'),
         \\  (4,'caveat','solve_vacuous_disjunction','caveat','Vacuous disjunction'),
@@ -1198,7 +1449,7 @@ test "v_assurance_summary summarizes all four disciplines and paired links in on
     try std.testing.expectEqual(@as(i64, 3), stmt.column(3).integer);
     try std.testing.expectEqual(@as(f64, 4.0), stmt.column(4).real);
     try std.testing.expectEqualStrings("arith_fuzz", stmt.column(5).text);
-    try std.testing.expectEqualStrings("3/3 proved · DRUP certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget", stmt.column(8).text);
+    try std.testing.expectEqualStrings("3/3 proved · LRAT certified · vacuity witnessed · premises necessary · paired fuzz passed · 4% budget", stmt.column(8).text);
 
     // 2. Fuzz target
     try std.testing.expectEqual(.row, try stmt.step());
@@ -1215,7 +1466,7 @@ test "v_assurance_summary summarizes all four disciplines and paired links in on
     // 4. Symbolic model_explore target
     try std.testing.expectEqual(.row, try stmt.step());
     try std.testing.expectEqualStrings("ring_sym", stmt.column(0).text);
-    try std.testing.expectEqualStrings("Proved (k=3) · DRUP certified", stmt.column(8).text);
+    try std.testing.expectEqualStrings("Proved (k=3) · LRAT certified", stmt.column(8).text);
 
     // 5. Mutants target
     try std.testing.expectEqual(.row, try stmt.step());

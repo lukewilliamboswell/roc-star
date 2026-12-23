@@ -139,7 +139,10 @@ fn touch(s: *PerStack) void {
 /// The stack of the hook's caller: the walk starts in this function, whose
 /// own record returns into the hook, so that first entry is dropped and the
 /// leaf is the host allocator entry point (`roc_alloc` and friends).
-extern fn star_alloc_stack(boundary: usize, frames: [*]usize, cap: usize, complete: *c_int) usize;
+// Only Windows has these: see `win32` in ../native.zig.
+const win32 = if (builtin.os.tag == .windows) struct {
+    extern fn star_alloc_stack(boundary: usize, frames: [*]usize, cap: usize, complete: *c_int) usize;
+} else struct {};
 
 noinline fn stackId() ?u32 {
     var buffer: [2 + sampler.max_frames]usize = undefined;
@@ -151,7 +154,7 @@ noinline fn stackId() ?u32 {
     }
     if (builtin.os.tag == .windows) {
         var complete: c_int = 0;
-        const len = star_alloc_stack(capture.boundary_fp, &buffer, buffer.len, &complete);
+        const len = win32.star_alloc_stack(capture.boundary_fp, &buffer, buffer.len, &complete);
         if (complete == 0) totals.incomplete_stacks += 1;
         if (len < 2) return null;
         buffer[1] = 0;

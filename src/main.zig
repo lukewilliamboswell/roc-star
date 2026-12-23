@@ -4,9 +4,16 @@ const std = @import("std");
 const native = @import("native.zig");
 const abi = @import("roc_platform_abi.zig");
 const observation = @import("observation.zig");
+const memory_limit = @import("memory_limit.zig");
+const time_limit = @import("time_limit.zig");
+const supervision = @import("supervision.zig");
 const quality = @import("quality_runner.zig");
+const commands = @import("commands.zig");
+const verdicts = @import("verdict.zig");
+const recorded_commands = @import("recorded_commands.zig");
 const bookkeeping = @import("allocation_bookkeeping.zig");
 const goals = @import("goals.zig");
+const coverage = @import("coverage.zig");
 const alloc_profile = @import("perf/alloc_profile.zig");
 const profile_command = @import("perf/profile_command.zig");
 const bench_command = @import("perf/bench_command.zig");
@@ -15,9 +22,9 @@ const perf_budget = @import("perf/budget.zig");
 const agent = @import("perf/agent.zig");
 const suite = @import("suite_command.zig");
 const suite_wire = @import("suite_wire.zig");
-const perf_capture = @import("perf/capture.zig");
 const trace_validate = @import("trace_validate.zig");
 const crash_probe = @import("crash_probe.zig");
+const crash_stack = @import("crash_stack.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -69,7 +76,6 @@ var translated_argv: [max_args][*:0]u8 = undefined;
 var runs_arg: [128]u8 = undefined;
 var time_arg: [128]u8 = undefined;
 var max_input_size_arg: [128]u8 = undefined;
-var memory_limit_arg: [128]u8 = undefined;
 var timeout_arg: [128]u8 = undefined;
 var dictionary_arg: [2048]u8 = undefined;
 var seed_arg: [128]u8 = undefined;
@@ -89,7 +95,19 @@ var standalone_worker = false;
 /// allocator cannot serve ends the run the way a crash does, so the input that
 /// asked for it is saved.
 fn outOfMemory() noreturn {
+    // A program can crash with the next line's words, and not with this line.
+    writeErr("[roc-star out of memory] the system refused an allocation\n");
     writeErr("[roc crashed] out of memory\n");
+    finishRocFailure();
+}
+
+fn impossibleAllocation(length: usize) noreturn {
+    var buffer: [160]u8 = undefined;
+    const said = std.fmt.bufPrint(&buffer, "the program asked for {d} bytes in one allocation, more than any process can address", .{length}) catch unreachable;
+    if (standalone_evidence != null) last_failure = std.heap.c_allocator.dupe(u8, said) catch null;
+    writeErr("[roc crashed] ");
+    writeErr(said);
+    writeErr("\n");
     finishRocFailure();
 }
 
@@ -150,6 +168,7 @@ fn heldTarget() *abi.Target {
 }
 
 fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
+    if (!bookkeeping.addressable(length)) impossibleAllocation(length);
     const metadata = bookkeeping.pack(length, internal) catch |err| invalidMetric(err);
     const actual_alignment = @max(alignment, @alignOf(usize));
     const header_len = actual_alignment;
@@ -284,6 +303,7 @@ pub export fn roc_alloc(length: usize, alignment: usize) callconv(.c) *anyopaque
     }
     checkedAdd(&physical_live_allocs, 1);
     checkedAdd(&physical_live_bytes, length);
+    memory_limit.grew(physical_live_bytes);
     if (!internal) {
         checkedAdd(&g_fresh_alloc_count, 1);
         checkedAdd(&g_alloc_count, 1);
@@ -323,6 +343,7 @@ pub export fn roc_realloc(ptr: *anyopaque, new_length: usize, alignment: usize) 
     if (physical_live_allocs == 0 or physical_live_bytes < old_length) invalidMetric(error.InvalidAllocation);
     physical_live_bytes -= old_length;
     checkedAdd(&physical_live_bytes, new_length);
+    memory_limit.grew(physical_live_bytes);
     if (!internal) {
         checkedAdd(&g_alloc_count, 1);
         checkedAdd(&g_realloc_count, 1);
@@ -533,6 +554,19 @@ fn crashProbeFailInput(msg: []const u8) noreturn {
     finishRocFailure();
 }
 
+/// The probe could not run, which says nothing about the program under test.
+fn crashProbeHostError(msg: []const u8) noreturn {
+    writeErr("roc-star: ");
+    writeErr(msg);
+    writeErr("\n");
+    std.c._exit(2);
+}
+
+fn crashProbeHeld() noreturn {
+    endAfterLimit();
+    unreachable;
+}
+
 /// Star.crash_probe_enter! (hosted): Str, Str => U8.
 fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 {
     var tag_buf: [crash_probe.max_tag_bytes]u8 = undefined;
@@ -567,6 +601,8 @@ fn hostedCrashProbeEnter(tag: abi.RocStr, expected: abi.RocStr) callconv(.c) u8 
             .current_input = &crashProbeCurrentInput,
             .on_goal_matched = &crashProbeGoalMatched,
             .on_fail_input = &crashProbeFailInput,
+            .on_host_error = &crashProbeHostError,
+            .on_held = &crashProbeHeld,
         },
     );
 }
@@ -697,6 +733,11 @@ fn hostedBenchSize(encoded: abi.RocListWith(u8, false)) callconv(.c) void {
     bench_command.reportSize(encoded.items());
 }
 
+/// The check that the platform says is about to crash (Telemetry.failed_check!).
+/// A program cannot call that, so it cannot name a check here.
+var failed_check: [512]u8 = undefined;
+var failed_check_len: usize = 0;
+
 fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callconv(.c) void {
     defer encoded.decref(&roc_host);
     if (tag_number == 23) {
@@ -707,9 +748,28 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
         quality.breadcrumb(encoded.items());
         return;
     }
+    if (tag_number == 64) {
+        failed_check_len = @min(failed_check.len, encoded.items().len);
+        @memcpy(failed_check[0..failed_check_len], encoded.items()[0..failed_check_len]);
+        std.mem.replaceScalar(u8, failed_check[0..failed_check_len], '\n', ' ');
+        return;
+    }
+    if (tag_number == 30) {
+        quality.traceFacts(encoded.items());
+        return;
+    }
     const compact_tag = tag_number & 0xff;
     if (compact_tag >= 24 and compact_tag <= 27) {
         quality.healthModel(@intCast(compact_tag), tag_number >> 8);
+        return;
+    }
+    if (tag_number == 65) {
+        // Empty when the compiled function returned.
+        replaying = if (encoded.items().len == 0) null else std.heap.c_allocator.dupe(u8, encoded.items()) catch outOfMemory();
+        return;
+    }
+    if (compact_tag == 31) {
+        quality.healthWalkChoices(tag_number >> 8);
         return;
     }
     if ((tag_number >= 1 and tag_number <= 11) or tag_number == 29) {
@@ -759,17 +819,30 @@ comptime {
     @export(&hostedCrashProbeDidNotCrash, .{ .name = "roc_star_crash_probe_did_not_crash", .visibility = .hidden });
 }
 
+/// Text of the program under test, after a mark of the host's on the same
+/// line. Its later lines are indented, so that none of them can be read as a
+/// line of the host's or of libFuzzer's (see `host_signs` in the supervisor).
+fn writeProgramText(text: []const u8) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    writeErr(lines.first());
+    while (lines.next()) |line| {
+        writeErr("\n  ");
+        writeErr(line);
+    }
+}
+
 pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
     writeErr("[roc dbg] ");
-    writeErr(bytes[0..len]);
+    writeProgramText(bytes[0..len]);
     writeErr("\n");
 }
 
 pub export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) void {
     if (crash_probe.inChild()) crash_probe.childExpectFailed(bytes[0..len]);
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
+    endReplay(bytes[0..len]);
     writeErr("[roc expect failed] ");
-    writeErr(bytes[0..len]);
+    writeProgramText(bytes[0..len]);
     writeErr("\n");
     finishRocFailure();
 }
@@ -777,8 +850,15 @@ pub export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) voi
 pub export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     if (crash_probe.inChild()) crash_probe.childCrashed(bytes[0..len]);
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
+    endReplay(bytes[0..len]);
+    if (standalone_evidence != null) last_failure = std.heap.c_allocator.dupe(u8, bytes[0..len]) catch null;
+    if (failed_check_len != 0) {
+        writeErr(quality.failed_check_mark);
+        writeErr(failed_check[0..failed_check_len]);
+        writeErr("\n");
+    }
     writeErr("[roc crashed] ");
-    writeErr(bytes[0..len]);
+    writeProgramText(bytes[0..len]);
     writeErr("\n");
     finishRocFailure();
 }
@@ -800,38 +880,17 @@ fn writeErr(bytes: []const u8) void {
     writeFd(2, bytes);
 }
 
-fn printFailureSuggestions() void {
-    const input: []const u8 = if (current_input_len == 0) &.{} else current_input_ptr.?[0..current_input_len];
-    var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(input, &digest, .{});
-    const digest_hex = std.fmt.bytesToHex(digest, .lower);
-    var artifact_buffer: [4096]u8 = undefined;
-    const artifact = std.fmt.bufPrint(&artifact_buffer, "{s}/crash-{s}", .{ artifact_directory, &digest_hex }) catch return;
-
-    // A budget given on the command line must be given again to reproduce.
-    var budget_buffer: [1024]u8 = undefined;
-    const budget_flags = perf.replayFlags(&budget_buffer);
-    writeErr("\nNext steps:\n  ");
-    writeErr(executable_name);
-    writeErr(" show ");
-    writeErr(artifact);
-    writeErr("\n  ");
-    writeErr(executable_name);
-    writeErr(" replay ");
-    writeErr(artifact);
-    writeErr(budget_flags);
-    writeErr("\n  ");
-    writeErr(executable_name);
-    writeErr(" minimize ");
-    writeErr(artifact);
-    writeErr(" .roc-star/minimized-crash");
-    writeErr(budget_flags);
-    writeErr("\n\n");
-}
+/// What the target said when it crashed, for the verdict of a run outside a suite.
+var last_failure: ?[]const u8 = null;
 
 fn finishRocFailure() noreturn {
     if (crash_probe.inChild()) crash_probe.childUnexpectedFailure();
     if (crash_probe.inReexecBeforeTarget()) std.c._exit(crash_probe.exit_nondeterminism);
+    // No command has begun: the program is wrong, and no input is to blame.
+    if (held_target == null) {
+        writeErr("roc-star: the program crashed while it made its target, so nothing was checked\n");
+        std.c._exit(2);
+    }
     perf.flushWitnesses();
     if (bench_command.current_case) |name| {
         // A bench case runs in a process of its own; the bench marks the
@@ -848,18 +907,30 @@ fn finishRocFailure() noreturn {
     }
     // A single-input worker runs outside libFuzzer. The supervisor owns its
     // original bytes and observation storage, including on a fatal exit.
-    if (standalone_worker) std.c._exit(1);
+    if (standalone_worker) {
+        printStandaloneVerdict(.@"error", last_failure);
+        std.c._exit(1);
+    }
     if (friendly_run_active) {
         if (sanitizer_death_callback) |callback| {
             // libFuzzer owns artifact formatting and persistence. Its death
-            // callback writes the current unit before we print the friendly
-            // follow-up commands.
+            // callback writes the current unit.
             callback();
-            printFailureSuggestions();
             std.c._exit(77);
         }
     }
     std.c.abort();
+}
+
+/// End a process whose input used up its time or was given up. The thread that
+/// watches calls this while the input still runs.
+fn endAfterLimit() void {
+    if (!standalone_worker) if (sanitizer_death_callback) |callback| {
+        // libFuzzer writes the input down.
+        callback();
+        std.c._exit(77);
+    };
+    std.c._exit(1);
 }
 
 fn makeInput(bytes: []const u8) abi.RocListWith(u8, false) {
@@ -908,27 +979,43 @@ fn loadBudgets() void {
     const declared = abi.roc_star_budgets(heldTarget(), selected_target);
     defer declared.decref(&roc_host);
     for (declared.items()) |b| {
-        const Tag = @TypeOf(b.tag);
-        const metric: perf_budget.Metric, const per_byte: bool = switch (b.tag) {
-            Tag.MaxInstructions => .{ .instructions, false },
-            Tag.MaxInstructionsPerByte => .{ .instructions, true },
-            Tag.MaxAllocs => .{ .allocs, false },
-            Tag.MaxAllocsPerByte => .{ .allocs, true },
-            Tag.MaxAllocBytes => .{ .alloc_bytes, false },
-            Tag.MaxAllocBytesPerByte => .{ .alloc_bytes, true },
-            Tag.MaxPeakLiveBytes => .{ .peak_live_bytes, false },
-            Tag.MaxReallocMovedBytes => .{ .realloc_moved_bytes, false },
-            Tag.MaxStackBytes => .{ .stack_bytes, false },
-        };
-        // Every payload is the U64 limit.
-        const limit = b.payload_max_instructions();
-        perf_budget.addDeclared(metric, per_byte, limit) catch |err| {
+        const one = declaredBudget(b);
+        perf_budget.addDeclared(one.metric, one.per_byte, one.limit) catch |err| {
             writeErr("roc-star: invalid budgets declared by Target.with_budget: ");
             writeErr(@errorName(err));
             writeErr("\n");
             std.c._exit(2);
         };
     }
+}
+
+fn declaredBudget(b: anytype) perf_budget.Budget {
+    const Tag = @TypeOf(b.tag);
+    const metric: perf_budget.Metric, const per_byte: bool = switch (b.tag) {
+        Tag.MaxInstructions => .{ .instructions, false },
+        Tag.MaxInstructionsPerByte => .{ .instructions, true },
+        Tag.MaxAllocs => .{ .allocs, false },
+        Tag.MaxAllocsPerByte => .{ .allocs, true },
+        Tag.MaxAllocBytes => .{ .alloc_bytes, false },
+        Tag.MaxAllocBytesPerByte => .{ .alloc_bytes, true },
+        Tag.MaxPeakLiveBytes => .{ .peak_live_bytes, false },
+        Tag.MaxReallocMovedBytes => .{ .realloc_moved_bytes, false },
+        Tag.MaxStackBytes => .{ .stack_bytes, false },
+    };
+    // Every payload is the U64 limit.
+    return .{ .metric = metric, .per_byte = per_byte, .limit = b.payload_max_instructions(), .source = .declared };
+}
+
+/// The same budgets for the recording of a suite, as command-line options.
+fn suiteBudgets(allocator: std.mem.Allocator, index: u64) []const []const u8 {
+    const declared = abi.roc_star_budgets(heldTarget(), index);
+    defer declared.decref(&roc_host);
+    const flags = allocator.alloc([]const u8, declared.items().len) catch outOfMemory();
+    for (flags, declared.items()) |*flag, b| {
+        var buffer: [96]u8 = undefined;
+        flag.* = allocator.dupe(u8, perf_budget.flag(&buffer, declaredBudget(b))) catch outOfMemory();
+    }
+    return flags;
 }
 
 fn goalInventoryError(err: goals.Error, name: []const u8) noreturn {
@@ -1006,7 +1093,7 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
     const measured = runInput(input);
     const status = measured.status;
     if (quality.workerLeakDetection() and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
-        reportLeak(physical_live_allocs -| live_before);
+        reportLeak(physical_live_allocs -| live_before, physical_live_bytes -| bytes_before);
     }
     if (status == 0) perf.enforce(input, measured.costs);
     quality.healthFinishStatus(status);
@@ -1027,9 +1114,20 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
 }
 
 /// One call into Roc, measured when a budget or search asked for costs.
+/// Exploration, replay and every saved input run through here, so they agree
+/// that a rejected input breaks no trace rule.
 fn runInput(input: []const u8) perf.Measured {
-    if (!perf.enabled) return .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
-    return perf.measuredRun(makeInput(input));
+    // Every command times the same work: this call, with what the host does in it.
+    memory_limit.begin(physical_live_bytes);
+    defer memory_limit.end();
+    time_limit.begin();
+    defer time_limit.end();
+    const measured: perf.Measured = if (perf.enabled)
+        perf.measuredRun(makeInput(input))
+    else
+        .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
+    if (measured.status != 0) engine.reject();
+    return measured;
 }
 
 fn perfRunRoc(list: abi.RocListWith(u8, false)) u8 {
@@ -1134,30 +1232,29 @@ fn refuseTraceCampaign(argc: c_int, argv: [*][*:0]u8) void {
     const name = std.mem.sliceTo(&selected_name, 0);
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const a = arena.allocator();
-    const exe = agent.shellWord(a, executable_name);
-    const selector: []const u8 = if (abi.roc_star_target_count(heldTarget()) > 1) std.fmt.allocPrint(a, " --target={s}", .{agent.shellWord(a, name)}) catch "" else "";
     const what: []const u8 = if (raw) "raw libFuzzer mode" else command;
+    const Next = struct { label: []const u8, arguments: []const []const u8 };
+    const next = [_]Next{
+        .{ .label = "check the recordings a query makes from a database", .arguments = &.{ "validate", "DB", "--query-file=QUERY.sql" } },
+        .{ .label = "check one recording", .arguments = &.{ "replay", "FILE" } },
+        .{ .label = "list one recording's events, without a verdict", .arguments = &.{ "show", "FILE" } },
+        .{ .label = "check the declared example recordings", .arguments = &.{"check"} },
+    };
+    const said = "it is a trace target, whose input is a recording of a run";
     if (agent.enabled) {
         var doc = agent.Doc.init(a);
         doc.p("# roc-star {s}: {s}\n", .{ what, name });
-        doc.p("verdict: refused (exit 2): {s} is a trace target, whose input is a recording of a run; nothing was generated or checked\n", .{agent.shellWord(a, name)});
+        doc.p("verdict: refused (exit 2): {s}; nothing was generated or checked\n", .{said});
         doc.section("Next commands");
-        doc.command("check the recordings a query makes from a database", std.fmt.allocPrint(a, "{s}{s} validate DB --query-file=QUERY.sql --agent", .{ exe, selector }) catch "");
-        doc.command("check one recording", std.fmt.allocPrint(a, "{s}{s} replay FILE --agent", .{ exe, selector }) catch "");
-        doc.command("list one recording's events", std.fmt.allocPrint(a, "{s}{s} show FILE", .{ exe, selector }) catch "");
-        doc.command("check the declared example recordings", std.fmt.allocPrint(a, "{s}{s} check --agent", .{ exe, selector }) catch "");
+        for (next, 0..) |one, i| {
+            const flags: []const []const u8 = if (i == 2) &.{} else &.{agent.flag};
+            doc.command(one.label, quality.agentCommand(a, name, std.mem.concat(a, []const u8, &.{ one.arguments, flags }) catch outOfMemory()));
+        }
         doc.emit();
         std.c._exit(2);
     }
-    writeErr(std.fmt.allocPrint(a,
-        \\{s}: refused '{s}': it is a trace target, whose input is a recording of a run, so there is nothing to generate or reduce.
-        \\Check a recording instead:
-        \\  {s}{s} validate DB --query-file=QUERY.sql   the recordings a query makes from a database
-        \\  {s}{s} replay FILE                          one recording
-        \\  {s}{s} show FILE                            one recording's events, without a verdict
-        \\  {s}{s} check                                the declared example recordings
-        \\
-    , .{ what, name, exe, selector, exe, selector, exe, selector, exe, selector }) catch "refused: a trace target takes a recording; use validate, replay, show or check\n");
+    writeErr(std.fmt.allocPrint(a, "{s} refused {s}: {s}, so there is nothing to generate or reduce.\nCheck a recording instead:\n", .{ what, name, said }) catch outOfMemory());
+    for (next) |one| writeErr(std.fmt.allocPrint(a, "  {s}: {s}\n", .{ one.label, quality.agentCommand(a, name, one.arguments) }) catch outOfMemory());
     std.c._exit(2);
 }
 
@@ -1179,21 +1276,81 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
             .name = &benchName,
             .kind = &suiteKind,
             .recorded = &isTrace,
-            .instrumented = perf_capture.sancov().counters.len > 0,
+            .instrumented = coverage.built() > 0,
             .mutant_count = &suiteMutantCount,
             .mutant_name = &suiteMutantName,
             .mutant_seconds = &suiteMutantSeconds,
             .paired_target = &suitePairedTarget,
+            .budgets = &suiteBudgets,
         });
     } else if (std.mem.eql(u8, command, "report")) {
+        recorded_commands.serving_target = &hasTarget;
         suite.reportSaved(@intCast(argc.*), argv.*);
     } else if (std.mem.eql(u8, command, "serve")) {
+        recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, false);
     } else if (std.mem.eql(u8, command, "__suite_live")) {
+        recorded_commands.serving_target = &hasTarget;
         suite.serveSaved(@intCast(argc.*), argv.*, true);
     } else if (std.mem.eql(u8, command, "__suite_probe")) {
         suite.probeCli(@intCast(argc.*), argv.*);
     }
+}
+
+/// `replay`, `show`, `minimize` and `retain` take their input from a suite
+/// recording too: `DATABASE --finding=N`. Turn that into the same command on
+/// a file, before the target is built under the recording's lowering policy.
+fn takeRecordedInput(argc: *c_int, argv: *[*][*:0]u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    const arena = arena_state.allocator();
+    const count: usize = @intCast(argc.*);
+    if (count < 3) return;
+    const given = arena.alloc([]const u8, count - 1) catch outOfMemory();
+    for (given, 1..) |*arg, i| arg.* = std.mem.span(argv.*[i]);
+    const threaded = std.Io.Threaded.global_single_threaded;
+    threaded.allocator = std.heap.c_allocator;
+    const program = std.process.executablePathAlloc(threaded.io(), arena) catch executable_name;
+    const resolved = (recorded_commands.resolve(arena, threaded.io(), given, program) catch |err| {
+        writeErr("roc-star: ");
+        writeErr(if (err == error.Refused) recorded_commands.problem else @errorName(err));
+        writeErr("\n");
+        std.c._exit(2);
+    }) orelse return;
+
+    const next = std.heap.c_allocator.alloc([*:0]u8, resolved.arguments.len + 1) catch outOfMemory();
+    next[0] = argv.*[0];
+    for (next[1..], resolved.arguments) |*to, from| to.* = (std.heap.c_allocator.dupeSentinel(u8, from, 0) catch outOfMemory()).ptr;
+    argv.* = next.ptr;
+    argc.* = @intCast(next.len);
+
+    if (resolved.same_program == false) writeErr("roc-star: note: this program is not the one that made the recording\n");
+    if (resolved.policy) |name| if (parseLoweringPolicy(name)) |policy| if (policy != g_lowering_policy) {
+        if (getenv("ROC_STAR_POLICY") != null) {
+            writeErr("roc-star: note: the input was recorded with --policy=");
+            writeErr(name);
+            writeErr(", not the policy given now\n");
+        } else {
+            g_lowering_policy = policy;
+            if (setenv("ROC_STAR_POLICY", loweringPolicyName(policy).ptr, 1) != 0) selectionError("cannot pass lowering policy to workers");
+            syncZigGlobalEnviron();
+        }
+    };
+    quality.setFromRecording(.{
+        .invocation = given,
+        .original = resolved.original,
+        .doubt = if (resolved.finding) |finding| finding.beyond_replay orelse if (resolved.same_program == true)
+            "the input passed in the same program that failed on it, so the failure does not happen on every run and this is no evidence of a fix"
+        else
+            null else null,
+    });
+}
+
+fn hasTarget(wanted: []const u8) bool {
+    initHost();
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    for (0..@intCast(benchTargetCount())) |i| if (std.mem.eql(u8, benchName(arena.allocator(), i), wanted)) return true;
+    return false;
 }
 
 fn dispatchCrashProbe(argc: c_int, argv: [*][*:0]u8) void {
@@ -1258,7 +1415,6 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
             selectionError("standalone Model or Solve targets support only `check` or `run`");
         }
     }
-    var health_path: ?[]const u8 = null;
     var certify = if (getenv("ROC_STAR_SOLVE_CERTIFY")) |val| std.mem.eql(u8, std.mem.span(val), "1") else false;
     const arg_start: usize = if (argc >= 2 and !std.mem.startsWith(u8, std.mem.span(argv[1]), "-")) 2 else 1;
     if (argc > arg_start) {
@@ -1266,45 +1422,95 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
             const arg = std.mem.span(argv[i]);
             if (std.mem.eql(u8, arg, "--certify")) {
                 certify = true;
-            } else if (std.mem.startsWith(u8, arg, "--health=")) {
-                if (arg.len > 9) health_path = arg[9..];
+            } else if (suite_worker and std.mem.startsWith(u8, arg, "--health=")) {
+                quality.attachHealth(arg[9..]) catch selectionError("cannot attach verification health");
+            } else if (suite_worker and std.mem.startsWith(u8, arg, "--time-limit=")) {
+                time_limit.set(std.fmt.parseUnsigned(u64, arg[13..], 10) catch selectionError("invalid time limit"));
             } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
                 return;
-            } else if (!std.mem.startsWith(u8, arg, "-")) {
-                health_path = arg;
             } else if (!suite_worker) {
-                selectionError("unknown option for standalone Model or Solve target; expected `check` or `run` with optional `--certify` or `--health=PATH`");
+                selectionError(std.fmt.allocPrint(std.heap.c_allocator, "a Model or Solve target does not take `{s}`; use `check` or `run`, with `--certify` to check the proofs", .{arg}) catch outOfMemory());
             }
         }
     }
-    if (health_path == null) {
-        if (getenv("ROC_STAR_HEALTH_PATH")) |env_path| {
-            const path = std.mem.span(env_path);
-            if (path.len > 0) health_path = path;
-        }
-    }
-    if (health_path) |path| {
-        quality.attachHealth(path) catch selectionError("cannot attach verification health");
-    }
     standalone_worker = true;
+    if (!suite_worker) {
+        const arena = std.heap.c_allocator.create(std.heap.ArenaAllocator) catch outOfMemory();
+        arena.* = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        standalone_evidence = .{ .arena = arena.allocator() };
+        suite_wire.observer = &observeStandalone;
+    }
+    time_limit.begin();
     const status = abi.roc_star_run(heldTarget(), selected_target, if (certify) makeInput(&.{1}) else makeInput(&.{}));
+    time_limit.end();
+    finishVerification(status);
+}
+
+/// The proof's compiled function that is running on a counterexample, as
+/// `{"code": ..., "before": ...}`.
+var replaying: ?[]const u8 = null;
+
+/// A crash in that function is evidence about it. The proof has failed and is
+/// recorded already, so its finding stands.
+fn endReplay(said: []const u8) void {
+    const payload = replaying orelse return;
+    replaying = null;
+    const a = std.heap.c_allocator;
+    const Replay = struct { code: []const u8, before: []const u8 };
+    const replay = std.json.parseFromSliceLeaky(Replay, a, payload, .{}) catch outOfMemory();
+    const text = std.unicode.fmtUtf8(said);
+    const note = std.json.Stringify.valueAlloc(a, .{
+        .severity = "caveat",
+        .code = replay.code,
+        .trust_level = "full",
+        .message = std.fmt.allocPrint(a, "{s}{f}", .{ replay.before, text }) catch outOfMemory(),
+    }, .{}) catch outOfMemory();
+    suite_wire.emitRaw(.worker_note, note);
+    finishVerification(2);
+}
+
+fn finishVerification(status: u8) noreturn {
     const exit_code: u8 = if (status == 0 or status == 4) 0 else if (status == 3) 2 else 1;
-    if (suite_worker) {
+    if (suite_wire.active()) {
         suite_wire.emit(.verdict, status);
     } else {
-        const name = abi.roc_star_name(heldTarget(), selected_target);
-        defer name.decref(&roc_host);
-        const verdict_label: []const u8 = if (status == 0 or status == 4) "passed" else if (status == 3) "gave up / error" else "failed";
-        var buffer: [512]u8 = undefined;
-        const line = std.fmt.bufPrint(&buffer, "roc-star {s}: {s}: {s} (status {d})\n", .{
-            if (argc >= 2 and std.mem.eql(u8, std.mem.span(argv[1]), "run")) "run" else "check",
-            name.asSlice(),
-            verdict_label,
-            status,
-        }) catch "roc-star check: completed\n";
-        writeFd(1, line);
+        printStandaloneVerdict(switch (status) {
+            0, 4 => .passed,
+            1 => .inconclusive,
+            3 => .@"error",
+            else => .failed,
+        }, null);
+        if (status == 4) writeErr("The search held up to its bound, and did not cover every state.\n");
     }
     std.c._exit(exit_code);
+}
+
+/// What a Model or Solve target outside a suite has shown so far.
+var standalone_evidence: ?verdicts.Evidence = null;
+
+fn observeStandalone(tag: suite_wire.Tag, payload: []const u8) void {
+    if (standalone_evidence) |*evidence| evidence.observe(tag, payload);
+}
+
+/// The verdict on stdout, and on stderr a command that keeps the evidence.
+fn printStandaloneVerdict(verdict: verdicts.Verdict, ended_by: ?[]const u8) void {
+    const evidence = standalone_evidence orelse return;
+    standalone_evidence = null;
+    const a = evidence.arena;
+    const name = std.mem.sliceTo(&selected_name, 0);
+    const why = ended_by orelse evidence.why() orelse switch (verdict) {
+        .inconclusive => "The search ended before it could decide",
+        else => "The run ended without saying why",
+    };
+    verdicts.say(verdicts.format(a, name, verdict, why, evidence.input()) catch outOfMemory());
+    if (evidence.not_judged) |message| {
+        writeErr(message);
+        writeErr("\n");
+    }
+    if (verdict == .passed) return;
+    writeErr("Next:\n  record the evidence and open it: ");
+    writeErr(commands.line(a, &.{ executable_name, "suite", commands.targetOption(a, name), "--serve" }));
+    writeErr("\n");
 }
 
 fn benchTargetCount() u64 {
@@ -1387,6 +1593,7 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
         argv.*[i - 1] = tmp;
     }
     bench_command.run(count, argv.*, .{
+        .hold = &benchHold,
         .target_count = &benchTargetCount,
         .name = &benchName,
         .kind = &benchKind,
@@ -1398,56 +1605,73 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
     });
 }
 
-/// Correctness commands skip a Bench workload: it has no property to check.
-/// A campaign command (run, check, accept, explore) succeeds without running
-/// anything, so a loop over a suite's members keeps working; an input
-/// command refuses.
-fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
+/// What Roc held before the case began, and what the case may hold.
+var bench_held_before: u64 = 0;
+var bench_limit: u64 = 0;
+
+fn benchHold(bytes: u64) void {
+    bench_held_before = physical_live_bytes;
+    bench_limit = bytes;
+    memory_limit.stopAt(physical_live_bytes, physical_live_bytes +| bytes, &benchOverLimit);
+}
+
+fn benchOverLimit(held: u64) void {
+    var buffer: [200]u8 = undefined;
+    writeErr(std.fmt.bufPrint(&buffer, memory_limit.mark ++ "Roc held {d} bytes at once for this case, its input included, over the limit of {d} bytes (--memory-limit)\n", .{ held - bench_held_before, bench_limit }) catch unreachable);
+    finishRocFailure();
+}
+
+/// The Bench workloads among the selected targets. They have no property, so a
+/// command that checks says that it left them out.
+var workloads: std.ArrayList(verdicts.Nothing) = .empty;
+
+fn addWorkload(name: []const u8, kind: bench_command.Kind) void {
+    const a = std.heap.c_allocator;
+    const reason = std.fmt.allocPrint(a, "This is a bench {s}, not a property; measure it with `bench`", .{@tagName(kind)}) catch outOfMemory();
+    workloads.append(a, .{ .target = a.dupe(u8, name) catch outOfMemory(), .reason = reason }) catch outOfMemory();
+}
+
+/// Whether the command checks or searches a property. Without a command, or
+/// with an option in its place, it is `run`.
+fn isCampaign(argc: c_int, argv: [*][*:0]u8) bool {
+    const command: []const u8 = if (argc >= 2) std.mem.span(argv[1]) else "run";
+    for ([_][]const u8{ "run", "check", "accept", "explore" }) |c| if (std.mem.eql(u8, command, c)) return true;
+    return std.mem.startsWith(u8, command, "--");
+}
+
+/// A Bench workload has no property to check. A campaign command says that it
+/// has nothing to check (see `dispatchQuality`), so a loop over a suite's
+/// members keeps working; an input command refuses.
+fn refuseBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
     const command: []const u8 = if (argc >= 2) std.mem.span(argv[1]) else "run";
     const kind = benchKind(selected_target) orelse return;
     const allowed = [_][]const u8{ "examples", "show", "help", "--help", "-h" };
     for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
     // A command's own help is printed whatever the target.
-    if (argc > 2) {
-        for (2..@as(usize, @intCast(argc))) |i| {
-            const arg = std.mem.span(argv[i]);
-            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
-        }
-    }
+    if (argc > 2) for (2..@as(usize, @intCast(argc))) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    };
     // libFuzzer worker protocol and raw flags are never a user's command.
     if (std.mem.startsWith(u8, command, "__") or (std.mem.startsWith(u8, command, "-") and !std.mem.startsWith(u8, command, "--"))) return;
     const name = std.mem.sliceTo(&selected_name, 0);
-    const campaign = [_][]const u8{ "run", "check", "accept", "explore" };
-    var is_campaign = false;
-    for (campaign) |c| if (std.mem.eql(u8, command, c)) {
-        is_campaign = true;
-    };
-    if (std.mem.startsWith(u8, command, "--")) is_campaign = true;
-    var buffer: [2048]u8 = undefined;
-    const message = std.fmt.bufPrint(&buffer, "{s}: skipped {s}: it is a bench {s}, not a fuzz target; measure it with: {s} bench '{s}'\n", .{
-        command,
-        name,
-        @tagName(kind),
-        executable_name,
-        name,
-    }) catch "skipped a bench workload\n";
+    if (isCampaign(argc, argv)) {
+        if (workloads.items.len == 0) addWorkload(name, kind);
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    const a = arena.allocator();
+    const what = std.fmt.allocPrint(a, "it is a bench {s}, not a property", .{@tagName(kind)}) catch outOfMemory();
     if (agent.enabled) {
-        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-        var doc = agent.Doc.init(arena.allocator());
-        const a = arena.allocator();
+        var doc = agent.Doc.init(a);
         doc.p("# roc-star {s}: {s}\n", .{ command, name });
-        doc.p("verdict: skipped (exit {d}): {s} is a bench {s}, not a fuzz target; nothing was checked\n", .{ @as(u8, if (is_campaign) 0 else 2), agent.shellWord(a, name), @tagName(kind) });
+        doc.p("verdict: error (exit 2): {s}\n", .{what});
         doc.section("Next commands");
-        const bench = std.fmt.allocPrint(a, "{s} bench {s} --agent", .{ agent.shellWord(a, executable_name), agent.shellWord(a, name) }) catch "";
-        doc.command("measure it", bench);
+        doc.command("measure it", commands.line(a, &.{ executable_name, "bench", name, "--agent" }));
         doc.emit();
-        std.c._exit(if (is_campaign) 0 else 2);
+        std.c._exit(2);
     }
-    if (is_campaign) {
-        writeOut(message);
-        std.c._exit(0);
-    }
-    writeErr(message);
+    writeErr(std.fmt.allocPrint(a, "{s} refused {s}: {s}\nMeasure it: {s}\n", .{ command, name, what, commands.line(a, &.{ executable_name, "bench", name }) }) catch outOfMemory());
     std.c._exit(2);
 }
 
@@ -1472,6 +1696,8 @@ fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
         .run_one = &runOne,
         .original_snapshot = &originalSnapshot,
         .paired_target = &pairedTargetName,
+        .unchecked = workloads.items,
+        .checks = benchKind(selected_target) == null,
     });
     if (argc.* >= 3 and std.mem.eql(u8, std.mem.span(argv.*[1]), "__quality-explore")) {
         bindSharedEngine();
@@ -1503,6 +1729,9 @@ fn printHelp() void {
         \\                                     (trace_integrity, or --integrity=SQL). Names the goals each
         \\                                     recording reached (--detailed: and missed); exit 1 when a
         \\                                     recording is rejected, incomplete or unreadable
+        \\  TARGET show|replay|minimize|retain RESULTS.sqlite --finding=N
+        \\                                     the same, on the input of a finding in a suite recording;
+        \\                                     --witness=N --target=NAME takes any other recorded input
         \\  TARGET measure INPUT               collect named allocation observations
         \\  TARGET retain INPUT --name NAME --output DIR  preserve original witness
         \\  TARGET minimize INPUT OUTPUT [OPTIONS] minimize within the campaign budget
@@ -1519,6 +1748,8 @@ fn printHelp() void {
         \\                                     run the suite in series and record evidence in SQLite
         \\  TARGET report RESULTS.sqlite [--agent] [--format=json|md] [--target=NAME]
         \\                                     render a saved suite database for an agent or script
+        \\  TARGET report NEW.sqlite --against=OLD.sqlite [--fail-on=loss]
+        \\                                     list what a suite no longer checks compared with an earlier recording
         \\  TARGET serve RESULTS.sqlite [--port=N] [--no-open]
         \\                                     open a saved suite report
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls
@@ -1550,7 +1781,7 @@ fn printHelp() void {
         \\  --report-dir=DIR    write one report and original-run evidence to an empty directory
         \\  --time=SECONDS      campaign budget (default: 60; exploration 0: unbounded)
         \\  --runs=COUNT        bound exploration by executions
-        \\  --timeout=SECONDS   invocation deadline (default: 10)
+        \\  --timeout=SECONDS   processor time one input may use (default: 10)
         \\  --max-input-size=BYTES  input size bound
         \\  --memory-limit=MB   process memory limit
         \\  --dictionary=FILE   mutation tokens
@@ -1593,6 +1824,29 @@ fn pushTranslatedArg(count: *usize, buffer: []u8, native_prefix: []const u8, val
     pushArg(count, translated.ptr);
 }
 
+/// Hold each input to `seconds` of processor time, and set libFuzzer's own
+/// limit, which goes by the clock, so far beyond that it decides nothing.
+fn pushTimeLimit(count: *usize, seconds: []const u8) void {
+    const limit = std.fmt.parseUnsigned(u32, seconds, 10) catch selectionError("the time limit needs a whole number of seconds");
+    time_limit.set(@as(u64, limit) * 1000);
+    var buffer: [24]u8 = undefined;
+    const beyond = if (limit == 0) 0 else time_limit.patience(@as(u64, limit) * 1000) / 1000 + 30;
+    pushTranslatedArg(count, &timeout_arg, "-timeout=", std.fmt.bufPrint(&buffer, "{d}", .{beyond}) catch unreachable);
+}
+
+/// The limit in MiB that libFuzzer has when none is given.
+const default_memory_limit = "2048";
+
+/// Hold each input to `megabytes`, and turn off libFuzzer's own limit.
+fn pushMemoryLimit(count: *usize, megabytes: []const u8) void {
+    setMemoryLimit(megabytes);
+    pushArg(count, mutableLiteral("-rss_limit_mb=0"));
+}
+
+fn setMemoryLimit(megabytes: []const u8) void {
+    memory_limit.set(std.fmt.parseUnsigned(u32, megabytes, 10) catch selectionError("--memory-limit needs a whole number of MiB"));
+}
+
 fn pushCommonFuzzArgs(count: *usize, directory: []const u8) void {
     std.Io.Threaded.global_single_threaded.allocator = std.heap.c_allocator;
     std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), directory) catch {
@@ -1626,6 +1880,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
     pushArg(&count, original[0]);
 
     if (std.mem.eql(u8, command, "explore")) {
+        pushMemoryLimit(&count, default_memory_limit);
         var next: usize = 2;
         var has_bound = false;
         var has_max_len = false;
@@ -1649,9 +1904,9 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
                 has_max_len = true;
                 pushTranslatedArg(&count, &max_input_size_arg, "-max_len=", arg[17..]);
             } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
-                pushTranslatedArg(&count, &memory_limit_arg, "-rss_limit_mb=", arg[15..]);
+                setMemoryLimit(arg[15..]);
             } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
-                pushTranslatedArg(&count, &timeout_arg, "-timeout=", arg[10..]);
+                pushTimeLimit(&count, arg[10..]);
             } else if (std.mem.startsWith(u8, arg, "--dictionary=")) {
                 pushTranslatedArg(&count, &dictionary_arg, "-dict=", arg[13..]);
             } else if (std.mem.startsWith(u8, arg, "--seed=")) {
@@ -1692,16 +1947,57 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
         return;
     }
 
+    // Every process the engine starts from here on is one of its own. It gets
+    // the engine's limit as it was changed here, and the host's in this name.
+    const is_worker = getenv(engine_worker_variable) != null;
+    const inherited = if (is_worker) getenv(engine_limit_variable) else null;
+    const inherited_memory = if (is_worker) getenv(engine_memory_variable) else null;
+    if (setenv(engine_worker_variable, "1", 1) != 0) selectionError("cannot pass the native mode to workers");
     if (std.mem.eql(u8, command, "raw")) {
+        var memory: [*:0]const u8 = inherited_memory orelse default_memory_limit;
         var index: usize = 2;
-        while (index < original_count) : (index += 1) pushArg(&count, original[index]);
+        while (index < original_count) : (index += 1) {
+            const arg = std.mem.span(original[index]);
+            if (std.mem.startsWith(u8, arg, quality.minimize.argument)) {
+                quality.minimize.assign(arg[quality.minimize.argument.len..]) catch selectionError("cannot open the shared state of a search");
+            } else if (std.mem.startsWith(u8, arg, "-rss_limit_mb=")) {
+                if (inherited_memory == null) memory = original[index] + 14;
+            } else if (inherited == null and std.mem.startsWith(u8, arg, "-timeout=")) {
+                pushTimeLimit(&count, arg[9..]);
+                if (setenv(engine_limit_variable, original[index] + 9, 1) != 0) selectionError("cannot pass the time limit to workers");
+            } else pushArg(&count, original[index]);
+        }
+        pushMemoryLimit(&count, std.mem.span(memory));
+        if (setenv(engine_memory_variable, memory, 1) != 0) selectionError("cannot pass the memory limit to workers");
+        if (inherited) |seconds| time_limit.set((std.fmt.parseUnsigned(u64, std.mem.span(seconds), 10) catch 0) * 1000);
         setTranslatedArgs(argc, argv_ptr, count);
         return;
     }
 
-    // libFuzzer workers re-exec this binary with an already translated native
-    // argument list. Passing unknown commands through also keeps that native
-    // interface available for debugging and future libFuzzer flags.
+    // Options given before the command are gone by now.
+    refuseUnknownCommand(argc.*, original);
+    // A single leading dash is native libFuzzer too, without the word `raw`.
+}
+
+const engine_worker_variable = "ROC_STAR_ENGINE_WORKER";
+const engine_limit_variable = "ROC_STAR_ENGINE_TIMEOUT";
+const engine_memory_variable = "ROC_STAR_ENGINE_MEMORY";
+
+/// libFuzzer starts its workers with the arguments it was given, in which
+/// `raw` is no longer there and a corpus directory may come first. Put `raw`
+/// back, so that nothing reads the directory as a command.
+fn recogniseEngineWorker(argc: *c_int, argv: *[*][*:0]u8) void {
+    if (getenv(engine_worker_variable) == null) return;
+    const count: usize = @intCast(argc.*);
+    if (count < 2) return;
+    const first = std.mem.span(argv.*[1]);
+    if (std.mem.eql(u8, first, "raw") or std.mem.startsWith(u8, first, "__")) return;
+    const extended = std.heap.c_allocator.allocSentinel(?[*:0]u8, count + 1, null) catch selectionError("out of memory");
+    extended[0] = argv.*[0];
+    extended[1] = mutableLiteral("raw");
+    for (1..count) |i| extended[i + 1] = argv.*[i];
+    argv.* = @ptrCast(extended.ptr);
+    argc.* += 1;
 }
 
 fn selectionError(message: []const u8) noreturn {
@@ -1728,6 +2024,25 @@ fn listTargets(count: u64) void {
         writeOut("\n");
         name.decref(&roc_host);
     }
+}
+
+fn asksForHelp(argc: c_int, argv: [*][*:0]u8) bool {
+    if (argc != 2) return false;
+    for ([_][]const u8{ "--help", "-h", "help" }) |word| if (std.mem.eql(u8, std.mem.span(argv[1]), word)) return true;
+    return false;
+}
+
+/// A word in the place of the command that is no command is a mistake, never
+/// a run that found nothing.
+fn refuseUnknownCommand(argc: c_int, argv: [*][*:0]u8) void {
+    if (argc < 2) return;
+    const command = std.mem.span(argv[1]);
+    if (std.mem.startsWith(u8, command, "-") or std.mem.startsWith(u8, command, "__")) return;
+    for (commands.target_commands) |one| if (std.mem.eql(u8, command, one)) return;
+    writeErr("roc-star: unknown command ");
+    writeErr(command);
+    writeErr("; TARGET --help lists the commands\n");
+    std.c._exit(2);
 }
 
 // Selection happens before the quality supervisor or libFuzzer sees argv.
@@ -1763,6 +2078,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         listTargets(count);
         std.c._exit(0);
     }
+    refuseUnknownCommand(argc.*, argv.*);
     if (requested == null) {
         if (getenv("ROC_STAR_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
     }
@@ -1771,16 +2087,28 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     if (requested == null and count > 1) {
         var only: ?u64 = null;
         var properties: usize = 0;
+        var benches: u64 = 0;
         for (0..@intCast(count)) |index| {
+            if (benchKind(@intCast(index)) != null) benches += 1;
             if (suiteKind(@intCast(index)) != .fuzz) continue;
             properties += 1;
             only = @intCast(index);
         }
-        if (properties == 0 and output >= 2 and !std.mem.startsWith(u8, std.mem.span(argv.*[1]), "-")) {
-            writeOut("nothing to check: this suite has no property targets; run it with ");
-            writeOut(executable_name);
-            writeOut(" suite\n");
-            std.c._exit(0);
+        const campaign = isCampaign(argc.*, argv.*) and !asksForHelp(argc.*, argv.*);
+        if (campaign and (properties == 1 or benches == count)) for (0..@intCast(count)) |index| {
+            const kind = benchKind(@intCast(index)) orelse continue;
+            const name = abi.roc_star_name(heldTarget(), @intCast(index));
+            defer name.decref(&roc_host);
+            addWorkload(name.asSlice(), kind);
+        };
+        if (campaign and benches == count) {
+            requested = workloads.items[0].target;
+        } else if (properties == 0 and !asksForHelp(argc.*, argv.*)) {
+            var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            writeErr("roc-star: nothing was checked: this suite has no property targets; run it with: ");
+            writeErr(commands.line(arena.allocator(), &.{ executable_name, "suite" }));
+            writeErr("\n");
+            std.c._exit(2);
         }
         if (properties == 1) {
             const name = abi.roc_star_name(heldTarget(), only.?);
@@ -1789,7 +2117,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         }
     }
     if (requested == null and count > 1) {
-        if (output == 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "--help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "-h"))) {
+        if (asksForHelp(argc.*, argv.*)) {
             writeOut("Select a property with --target=NAME, then use its normal runner commands.\n");
             listTargets(count);
             std.c._exit(0);
@@ -1873,22 +2201,29 @@ fn selectMutant(argc: *c_int, argv: *[*][*:0]u8) void {
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
     if (native.windows) native.star_utf8_argv(argc, argv);
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
+    const serves_suite = argc.* > 1 and std.mem.eql(u8, std.mem.span(argv.*[1]), "__suite_live");
+    time_limit.finish = &endAfterLimit;
+    memory_limit.finish = &endAfterLimit;
+    supervision.endWithSupervisor(if (serves_suite) &@import("perf/serve.zig").requestStop else null);
+    recogniseEngineWorker(argc, argv);
     agent.configure(argc, argv);
     configurePolicy(argc, argv);
     crash_probe.configure(argc, argv);
     syncZigGlobalEnviron();
     quality.setDisplayExecutable(executable_name);
     dispatchSuite(argc, argv);
+    takeRecordedInput(argc, argv);
     initHost();
     dispatchBench(argc, argv);
     selectTarget(argc, argv);
     selectMutant(argc, argv);
     dispatchCrashProbe(argc.*, argv.*);
     dispatchVerification(argc.*, argv.*);
-    skipBenchTargets(argc.*, argv.*);
+    refuseBenchTargets(argc.*, argv.*);
     refuseTraceCampaign(argc.*, argv.*);
     crash_probe.validateCommand(argc.*, argv.*, suite_wire.active());
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
+    perf.report_growth = &quality.healthGrowth;
     perf.configure(argc, argv);
     syncZigGlobalEnviron();
     // `TARGET run --help` and the like: the commands share one help.
@@ -1919,18 +2254,32 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.
+    crash_stack.reserve();
     loadGoals();
     quality.healthGoalInventory(goal_tracker.count);
+    coverage.register();
     registerGoalCoverage();
     if (friendly_run_active and argc.* >= 2) perf.startSearch(std.mem.span(argv.*[1]));
     return 0;
 }
 
 pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.c) c_int {
+    // Before anything calls into Roc, which sets counters.
+    if (coverage.probe.observe()) |read| quality.healthCoverage(coverage.built(), read);
     initHost();
     const input: []const u8 = if (size == 0) &.{} else data.?[0..size];
-    current_input_ptr = data;
-    current_input_len = size;
+    if (quality.minimize.work(input, &judgeCandidate)) return 0;
+    return testInput(input);
+}
+
+fn judgeCandidate(input: []const u8) void {
+    _ = testInput(input);
+}
+
+fn testInput(input: []const u8) c_int {
+    memory_limit.start();
+    current_input_ptr = input.ptr;
+    current_input_len = input.len;
     // A completed iteration must free everything it allocated, including the
     // input list built below. Sampling the balance here rather than inside the
     // target keeps this honest for every target, pure ones included, without
@@ -1944,7 +2293,7 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     const measured = runInput(input);
     const status = measured.status;
     if (leak_detection_enabled and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
-        reportLeak(physical_live_allocs -| live_before);
+        reportLeak(physical_live_allocs -| live_before, physical_live_bytes -| bytes_before);
     }
     quality.healthFinishStatus(status);
     if (!engine.complete() or (status == 0 and engine.region_count == 0)) {
@@ -1972,14 +2321,19 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     return if (status == 0) 0 else -1;
 }
 
-fn reportLeak(leaked: u64) void {
-    var buffer: [128]u8 = undefined;
-    const message = std.fmt.bufPrint(
-        &buffer,
-        "[roc-star leak] {d} allocation(s) from this input were never freed\n",
-        .{leaked},
-    ) catch "[roc-star leak] allocations from this input were never freed\n";
-    writeErr(message);
+/// An input can leave as many allocations as before, and larger ones.
+fn leakMessage(buffer: *[160]u8, allocations: u64, bytes: u64) []const u8 {
+    return (if (allocations == 0)
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} more byte(s) stayed allocated after this input, in as many allocations as before it\n", .{bytes})
+    else if (bytes == 0)
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} allocation(s) from this input were never freed\n", .{allocations})
+    else
+        std.fmt.bufPrint(buffer, "[roc-star leak] {d} allocation(s) with {d} byte(s) from this input were never freed\n", .{ allocations, bytes })) catch unreachable;
+}
+
+fn reportLeak(allocations: u64, bytes: u64) void {
+    var buffer: [160]u8 = undefined;
+    writeErr(leakMessage(&buffer, allocations, bytes));
     finishRocFailure();
 }
 

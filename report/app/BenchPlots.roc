@@ -1,37 +1,177 @@
 import Chart
+import ChartFrame
 import Decode
-import Draw
 import DrawFlame
 import Fmt
+import Outcome
 import Stats
 
 BenchPlots := [].{
-	extent : List(F64) -> (F64, F64)
-	extent = |values| {
-		lo = Stats.min(values)
-		hi = Stats.max(values)
-		pad = if hi > lo {
-			(hi - lo) * 0.08
-		} else {
-			1
-		}
-		(lo - pad, hi + pad)
-	}
 
+	## Values a scale can show: a logarithm has no zero, and a cost per unit
+	## needs a size.
 	transform : Chart.Scale, F64, F64 -> Try((F64, F64), [Missing])
 	transform = |mode, x, y| match mode {
 		Linear => Ok((x, y))
 		NormalizedPerX => if x > 0 {
-			Ok((log(x), y / x))
+			Ok((x, y / x))
 		} else {
 			Err(Missing)
 		}
 		Log10 => if x > 0 and y > 0 {
-			Ok((log(x), log(y)))
+			Ok((x, y))
 		} else {
 			Err(Missing)
 		}
 	}
+
+	## The host counts an allocation or a byte, so the figure is what happened
+	## and not an estimate. Times and hardware counters are estimates.
+	is_exact : Str -> Bool
+	is_exact = |metric| !["ns", "cpu_ns", "instructions", "cycles", "ipc", "effective_ghz"].contains(metric)
+
+	## How far a figure may be off, `per` being what it is divided by. An exact
+	## count has no such interval: it can only differ between runs.
+	uncertainty : Decode.Row, Str, F64 -> Str
+	uncertainty = |measure, metric, per| {
+		(low, high) = if (BenchPlots.is_exact(metric)) ("min_val", "max_val") else ("ci_low", "ci_high")
+		match (Decode.number(measure, low), Decode.number(measure, high)) {
+			(Ok(lo), Ok(hi)) => {
+				range = "${Fmt.metric_value(lo / per, metric)} to ${Fmt.metric_value(hi / per, metric)}"
+				if !BenchPlots.is_exact(metric) {
+					"95% CI ${range}"
+				} else if hi > lo {
+					"${range} across runs"
+				} else {
+					""
+				}
+			}
+			_ => ""
+		}
+	}
+
+	## A metric's name inside a sentence. "CPU time" keeps its capitals.
+	in_sentence : Str -> Str
+	in_sentence = |metric| {
+		label = Fmt.metric_label(metric)
+		if label.starts_with("CPU") {
+			label
+		} else {
+			Outcome.lower_first(label)
+		}
+	}
+
+	## Which cases a scale leaves out, and why. A case without a value, a true
+	## zero and a case of size zero are three things. `drawn` counts the failed
+	## cases too, since each has a cross.
+	Gaps : { metric : Str, scale : Chart.Scale, noun : (Str, Str), total : U64, drawn : U64, missing : U64, zero : U64, sizeless : U64, all_zero : Bool }
+
+	gaps : Decode.Slice, Str, Chart.Scale, List(Str) -> BenchPlots.Gaps
+	gaps = |data, metric, scale, allowed| {
+		cases = BenchPlots.case_rows(data, metric, allowed)
+		by_size = Set.from_list(cases.map(|c| c.x)).len() == cases.len()
+		start : BenchPlots.Gaps
+		start = { metric, scale, noun: if (by_size) ("size", "sizes") else ("case", "cases"), total: cases.len(), drawn: 0, missing: 0, zero: 0, sizeless: 0, all_zero: False }
+		counted = cases.fold(
+			start,
+			|g, c| {
+				failed = !Decode.text(c.row, "failed_reason").is_empty()
+				cost = Decode.number(c.metric, "median")
+				if !failed and cost.is_err() {
+					{ ..g, missing: g.missing + 1 }
+				} else if BenchPlots.transform(scale, c.x, 1).is_err() {
+					{ ..g, sizeless: g.sizeless + 1 }
+				} else if !failed and BenchPlots.transform(scale, c.x, cost ?? 0).is_err() {
+					{ ..g, zero: g.zero + 1 }
+				} else {
+					{ ..g, drawn: g.drawn + 1 }
+				}
+			},
+		)
+		{ ..counted, all_zero: !cases.is_empty() and cases.all(|c| Decode.text(c.row, "failed_reason").is_empty() and Decode.number(c.metric, "median") == Ok(0)) }
+	}
+
+	## What the scale leaves out, in words. Empty when it leaves out nothing.
+	left_out : BenchPlots.Gaps -> Str
+	left_out = |g| {
+		name = BenchPlots.in_sentence(g.metric)
+		some = |n| if n == g.total {
+			if n == 1 {
+				"The only ${g.noun.0}"
+			} else {
+				"All ${n.to_str()} ${g.noun.1}"
+			}
+		} else {
+			"${n.to_str()} of ${g.total.to_str()} ${g.noun.1}"
+		}
+		if g.total == 0 {
+			return "No case was measured for this view."
+		}
+		Str.join_with(
+			[
+				if g.zero == 0 {
+					""
+				} else {
+					"${some(g.zero)} recorded zero ${name}, and a log scale has no place for zero."
+				},
+				if g.sizeless == 0 {
+					""
+				} else {
+					"${some(g.sizeless)} had a size of zero, which this scale cannot show."
+				},
+				if g.missing == 0 {
+					""
+				} else {
+					"${some(g.missing)} ${if (g.missing == 1) "has" else "have"} no recorded value for ${name}."
+				},
+				if BenchPlots.linear_shows_more(g) {
+					"Use Linear to see the values."
+				} else {
+					""
+				},
+			].drop_if(Str.is_empty),
+			" ",
+		)
+	}
+
+	linear_shows_more : BenchPlots.Gaps -> Bool
+	linear_shows_more = |g| g.zero + g.sizeless > 0
+
+	## How to read the chart. Nothing can be selected in an empty one.
+	guide : BenchPlots.Gaps -> Str
+	guide = |g| {
+		how = if g.drawn == 0 {
+			""
+		} else if g.all_zero {
+			if g.total == 1 {
+				"The only ${g.noun.0} recorded zero ${BenchPlots.in_sentence(g.metric)}."
+			} else {
+				"All ${g.total.to_str()} ${g.noun.1} recorded zero ${BenchPlots.in_sentence(g.metric)}."
+			}
+		} else {
+			match g.scale {
+				NormalizedPerX => "A flat line means the cost grows in proportion to the size."
+				Log10 => "On this scale a power of the size is a straight line, and the dotted lines show common ones."
+				Linear => ""
+			}
+		}
+		Str.join_with([how, if (g.drawn == 0) "" else "Select a point to choose that case."].drop_if(Str.is_empty), " ")
+	}
+
+	## A repeated measurement of a case has the same label, so say which
+	## repeat it is.
+	case_label : Decode.Row -> Str
+	case_label = |r| {
+		label = Decode.text(r, "label")
+		if BenchPlots.is_repeat(r) {
+			"${label} · repeat ${Decode.text(r, "probe_seq")}"
+		} else {
+			label
+		}
+	}
+
+	is_repeat : Decode.Row -> Bool
+	is_repeat = |r| Decode.uint(r, "probe_seq") > 0
 
 	log : F64 -> F64
 	log = |value| Stats.ln(value) / Stats.ln(10)
@@ -87,6 +227,33 @@ BenchPlots := [].{
 	growth_for : Decode.Slice, Str -> Decode.Row
 	growth_for = |data, metric| Decode.rows(data, "growth").find_first(|r| Decode.text(r, "metric") == metric) ?? []
 
+	## How one fitted cost did against the declared limit. A limit is on the
+	## headline cost alone; older recordings repeat it on every cost. Unless
+	## the recording says it was judged, it was not.
+	verdict : Decode.Slice, Decode.Row -> [NoLimit, Within(Str), Exceeds(Str), NotJudged(Str)]
+	verdict = |data, fit| {
+		limit = Decode.text(fit, "max_growth_declared")
+		headline = Decode.text(Decode.first(data, "run_meta"), "headline_metric")
+		if limit.is_empty() or (!headline.is_empty() and Decode.text(fit, "metric") != headline) {
+			NoLimit
+		} else if Decode.text(fit, "max_growth_judged") != "1" {
+			NotJudged(limit)
+		} else {
+			match Decode.text(fit, "max_growth_over") {
+				"1" => Exceeds(limit)
+				"0" => Within(limit)
+				_ => NotJudged(limit)
+			}
+		}
+	}
+
+	## A case that was stopped from outside did not fail. The words are those of
+	## the bench command, as in the host's own reason for the target.
+	not_judged : Str -> Bool
+	not_judged = |reason| ["timed out after ", "interrupted ", "not run: ", "stopped from outside: ", "ended without an answer: "].any(|start| reason.starts_with(start)) or reason.contains(" instances were not judged: ")
+
+	expect BenchPlots.not_judged("timed out after 5 s (--timeout)") and BenchPlots.not_judged("stopped from outside: measuring (killed)") and !BenchPlots.not_judged("in run: [roc crashed] it timed out after 5 s")
+
 	power : Str -> Try(F64, [Missing])
 	power = |name| match name {
 		"Constant" | "constant" => Ok(0)
@@ -109,276 +276,421 @@ BenchPlots := [].{
 		Ok(anchor_y * ratio)
 	}
 
+	## The fitted cost at a size: a fixed part, and `scale` times the fitted
+	## shape. `power` is the exponent of another fit, the one without a named
+	## shape, so it goes with `scale` only when no named shape was fitted.
+	fitted_cost : Decode.Row, F64 -> Try(F64, [Missing])
+	fitted_cost = |fit, x| {
+		fixed = (Decode.number(fit, "fixed").map_err(|_| Missing)?).max(0)
+		scale = Decode.number(fit, "scale").map_err(|_| Missing)?
+		free = || Decode.number(fit, "power").map_ok(|p| F64.pow(x, p)).map_err(|_| Missing)
+		grown = if Decode.text(fit, "class").starts_with("n^") {
+			free()?
+		} else {
+			match Decode.text(fit, "shape") {
+				"log n" => Stats.ln(x)
+				"linear" => x
+				"n log n" => x * Stats.ln(x)
+				"quadratic" => x * x
+				"cubic" => x * x * x
+				"constant" | "irregular" | "exponential" => return Err(Missing)
+				_ => free()?
+			}
+		}
+		if x > 0 and scale > 0 {
+			Ok(fixed + scale * grown)
+		} else {
+			Err(Missing)
+		}
+	}
+
+	## The lowest and highest cost at a size that the range of exponents
+	## allows, starting from the fitted cost at the smallest fitted size. The
+	## fitted cost itself always lies inside. A recording without the parts of
+	## the fit starts at the measured cost.
+	growth_range : Decode.Row, F64, F64, F64 -> Try({ low : F64, high : F64 }, [Missing])
+	growth_range = |fit, anchor_x, anchor_y, x| {
+		least = Decode.number(fit, "power_low").map_err(|_| Missing)?
+		most = Decode.number(fit, "power_high").map_err(|_| Missing)?
+		if x < anchor_x or anchor_x <= 0 or most <= least {
+			return Err(Missing)
+		}
+		match (BenchPlots.fitted_cost(fit, anchor_x), BenchPlots.fitted_cost(fit, x)) {
+			(Ok(start), Ok(here)) => {
+				fixed = (Decode.number(fit, "fixed") ?? 0).max(0)
+				reach = |p| fixed + (start - fixed) * F64.pow(x / anchor_x, p)
+				Ok({ low: here.min(reach(least)), high: here.max(reach(most)) })
+			}
+			_ => Ok({ low: anchor_y * F64.pow(x / anchor_x, least), high: anchor_y * F64.pow(x / anchor_x, most) })
+		}
+	}
+
+	## The cases the growth estimate was fitted to: not the failed ones, the
+	## ones left out of the fit, or repeated measurements.
+	fitted : List(BenchPlots.Case) -> List(BenchPlots.Case)
+	fitted = |cases| cases.keep_if(|c| Decode.text(c.row, "in_fit") == "1" and !BenchPlots.is_repeat(c.row) and Decode.text(c.row, "failed_reason").is_empty())
+
 	scaling : Decode.Slice, Str, Chart.Scale, List(Str), Str -> Chart.Layout
 	scaling = |data, metric, mode, allowed, selected| {
 		cases = BenchPlots.case_rows(data, metric, allowed)
 		fit = BenchPlots.growth_for(data, metric)
-		measures = cases.fold(
+		at = |x, y| tupled(mode, x, y)
+		placed = cases.keep_if(|c| !at(c.x, 1).is_empty())
+		left = BenchPlots.gaps(data, metric, mode, allowed)
+		if left.drawn == 0 {
+			return ChartFrame.none(BenchPlots.left_out(left))
+		}
+		values = placed.fold(
 			[],
-			|values, row| {
-				observed = ["p5", "q1", "median", "q3", "p95"].fold(
+			|out, c| {
+				observed = ["p5", "q1", "median", "q3", "p95"].concat(if (Decode.number(c.metric, "q1").is_ok()) [] else ["ci_low", "ci_high"]).fold(
 					[],
-					|ps, key| match Decode.number(row.metric, key) {
-						Ok(n) => ps.concat(tupled(mode, row.x, n))
+					|ps, key| match Decode.number(c.metric, key) {
+						Ok(n) => ps.concat(at(c.x, n))
 						Err(_) => ps
 					},
 				)
-				values.concat(observed).concat(row.seeds.fold([], |ps, seed| ps.concat(tupled(mode, row.x, seed.median))))
+				out.concat(observed).concat(c.seeds.fold([], |ps, seed| ps.concat(at(c.x, seed.median))))
 			},
-		)
-		positions = cases.fold([], |xs, r| xs.concat(tupled(mode, r.x, 1).map(|(x, _)| x)))
-		if positions.is_empty() {
-			return empty("No sized measurements for this view.")
-		}
-		(lx, hx) = BenchPlots.extent(positions)
-		(ly, hy) = BenchPlots.extent(measures.map(|(_, y)| y))
-		x_of = |x| 74 + 492 * (x - lx) / (hx - lx)
-		y_of = |y| 213 - 194 * (y - ly) / (hy - ly)
-		y_tick_text = |value| {
-			raw = if mode == Log10 { F64.pow(10, value) } else { value }
-			if mode == NormalizedPerX {
-				Fmt.compact(raw)
-			} else {
-				Fmt.metric_value(raw, metric)
-			}
-		}
-		x_tick_text = |value| Fmt.compact(if mode == Log10 or mode == NormalizedPerX { F64.pow(10, value) } else { value })
-		x_marks = if mode == NormalizedPerX {
-			sorted_xs = Set.from_list(positions).to_list().sort_with(number_order)
-			stride_sample(sorted_xs, 8)
+		).map(|(_, y)| y)
+		high = if values.is_empty() {
+			1
 		} else {
-			Chart.ticks(lx, hx)
+			Stats.max(values)
 		}
-		x_ticks = x_marks.map(|v| {
-			x = Draw.px(x_of(v))
-			"<path class=\"grid\" d=\"M ${x} 19 V 213\"/><text x=\"${x}\" y=\"231\" text-anchor=\"middle\">${x_tick_text(v)}</text>"
-		})
-		y_ticks = Chart.ticks(ly, hy).map(
-			|v| {
-				y = Draw.px(y_of(v))
-				"<path class=\"grid\" d=\"M 74 ${y} H 566\"/><text x=\"67\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${Fmt.xml(y_tick_text(v))}</text>"
+
+		used = BenchPlots.fitted(placed)
+		anchor = used.find_first(|r| r.x > 0 and Decode.text(r.row, "at_floor") != "1" and (Decode.number(r.metric, "median") ?? 0) > 0).map_ok(|r| (r.x, Decode.number(r.metric, "median") ?? 0))
+		curve = |cost| placed.fold(
+			[],
+			|ps, c| match cost(c.x) {
+				Ok(y) => ps.concat(at(c.x, y))
+				Err(_) => ps
 			},
 		)
-		first = cases.find_first(|r| r.x > 0 and Decode.text(r.row, "in_fit") == "1" and Decode.text(r.row, "at_floor") != "1" and Decode.uint(r.row, "probe_seq") == 0 and (Decode.number(r.metric, "median") ?? 0) > 0)
-		anchor = first.map_ok(|r| (r.x, Decode.number(r.metric, "median") ?? 0))
-		boundary = |x, y| tupled(mode, x, y).map(|(px, py)| (x_of(px), y_of(py)))
-		declared_max = Decode.text(fit, "max_growth_declared")
-		allowed_region = match anchor {
-			Ok((ax, ay)) => cases.fold(
-				[],
-				|ps, r| match BenchPlots.ceiling(declared_max, ax, ay, r.x) {
-					Ok(maximum) => ps.concat(boundary(r.x, maximum))
-					Err(_) => ps
-				},
-			)
+		declared = match BenchPlots.verdict(data, fit) {
+			NoLimit => ""
+			Within(name) | Exceeds(name) | NotJudged(name) => name
+		}
+		# The area under a limit says that the cost may be there. A limit that was
+		# not judged says nothing about the cost, so it is only a line.
+		judged = match BenchPlots.verdict(data, fit) {
+			NotJudged(_) => False
+			_ => True
+		}
+		limit_color = if (judged) "var(--c2)" else "var(--muted)"
+		limit = match anchor {
+			Ok((ax, ay)) => curve(|x| BenchPlots.ceiling(declared, ax, ay, x))
 			Err(_) => []
 		}
-		fit_fixed = Decode.number(fit, "fixed")
-		fit_scale = Decode.number(fit, "scale")
-		fit_power = Decode.number(fit, "power")
-		has_model = match (fit_fixed, fit_scale, fit_power) {
-			(Ok(_), Ok(sc), Ok(_)) => sc > 0
-			_ => False
-		}
-		powers = |key| cases.fold(
-			[],
-			|ps, r| match (anchor, Decode.number(fit, key)) {
-				(Ok((ax, ay)), Ok(p)) => if r.x >= ax {
-					y_val = if has_model {
-						fx = fit_fixed ?? 0
-						sc = fit_scale ?? 0
-						pw = fit_power ?? 0
-						ay_fit = fx + sc * F64.pow(ax, pw)
-						grow_a = (ay_fit - fx).max(0)
-						(fx + grow_a * F64.pow(r.x / ax, p)).max(0)
-					} else {
-						ay * F64.pow(r.x / ax, p)
-					}
-					ps.concat(boundary(r.x, y_val))
-				} else {
-					ps
-				}
-				_ => ps
-			},
-		)
-		distinct_powers = match (Decode.number(fit, "power_low"), Decode.number(fit, "power_high")) {
-			(Ok(lo), Ok(hi)) => hi > lo
-			_ => False
-		}
-		confidence = if distinct_powers { powers("power_low").concat(powers("power_high").rev()) } else { [] }
-		corridor = if allowed_region.len() > 1 {
-			(start, _) = allowed_region.first() ?? (0, 0)
-			(end_x, end_y) = allowed_region.last() ?? (0, 0)
-			clamped_y = end_y.max(30).min(206)
-			label_svg = if declared_max.is_empty() {
-				""
-			} else {
-				"<text x=\"${Draw.px((end_x - 4).min(562))}\" y=\"${Draw.px(clamped_y - 5)}\" text-anchor=\"end\" fill=\"var(--c2)\" font-size=\"10\">Max: ${Fmt.xml(declared_max)}</text>"
-			}
-			"<polygon points=\"${coords(allowed_region.concat([(end_x, 213), (start, 213)]))}\" fill=\"var(--c2)\" opacity=\"0.11\"/><polyline points=\"${coords(allowed_region)}\" fill=\"none\" stroke=\"var(--c2)\" stroke-dasharray=\"5 3\"/>${label_svg}"
-		} else {
-			""
-		}
-		band = if confidence.len() >= 4 {
-			"<polygon points=\"${coords(confidence)}\" fill=\"var(--c0)\" opacity=\"0.15\"/>"
-		} else {
-			""
-		}
-		floor_marks = cases.keep_if(|r| Decode.text(r.row, "at_floor") == "1").fold([], |ps, r| ps.concat(boundary(r.x, Decode.number(r.metric, "median") ?? 0)))
-		floor = if floor_marks.is_empty() {
-			""
-		} else if mode == NormalizedPerX {
-			right = Stats.max(floor_marks.map(|(x, _)| x)).max(74).min(566)
-			w = (right - 74 + 6).min(492)
-			"<rect x=\"74\" y=\"19\" width=\"${Draw.px(w)}\" height=\"194\" fill=\"url(#bench-scaling-floor)\"/>"
-		} else {
-			top = Stats.min(floor_marks.map(|(_, y)| y)).max(19).min(213)
-			"<rect x=\"74\" y=\"${Draw.px(top)}\" width=\"492\" height=\"${Draw.px(213 - top)}\" fill=\"url(#bench-scaling-floor)\"/>"
-		}
-		guides = if mode == Log10 {
-			match anchor {
-				Ok((a, b)) => [("Linear", "O(n)"), ("NLogN", "O(n log n)"), ("Quadratic", "O(n²)")].map(
-					|(p, tag)| {
-						ps = cases.fold(
-							[],
-							|rs, r| if r.x >= a {
-								rs.concat(tupled_ceiling(p, a, b, r.x, boundary))
-							} else {
-								rs
-							},
-						)
-						tag_svg = match ps.last() {
-							Ok((gx, gy)) => if gy >= 22 and gy <= 210 {
-								"<text x=\"${Draw.px((gx - 4).min(562))}\" y=\"${Draw.px(gy - 4)}\" text-anchor=\"end\" fill=\"var(--muted)\" font-size=\"9.5\">${tag}</text>"
-							} else {
-								""
-							}
-							Err(_) => ""
-						}
-						"<polyline points=\"${coords(ps)}\" fill=\"none\" stroke=\"var(--muted)\" opacity=\"0.45\" stroke-dasharray=\"3 4\"/>${tag_svg}"
-					},
-				)
-				Err(_) => []
-			}
+		limit_marks = if limit.len() > 1 {
+			(first_x, _) = limit.first() ?? (0, 0)
+			(last_x, _) = limit.last() ?? (0, 0)
+			within = if (judged) [Area(limit.concat([(last_x, 0), (first_x, 0)]), limit_color, 0.1)] else []
+			within.append(Poly(limit, ChartFrame.dashed(limit_color, 2)))
 		} else {
 			[]
 		}
-		cliff_at = Decode.number(fit, "step_to").map_ok(|size| tupled(mode, size, 1).first().map_ok(|(x, _)| x_of(x)) ?? 0) ?? 0
-		cliff = if cliff_at > 74 and cliff_at < 566 {
-			"<path d=\"M ${Draw.px(cliff_at)} 19 V 213\" stroke=\"var(--warnc)\" stroke-dasharray=\"4 3\"/><text x=\"${Draw.px((cliff_at + 4).min(520))}\" y=\"30\" fill=\"var(--warnc)\" font-size=\"10\">Step up</text>"
-		} else {
-			""
+		range = match anchor {
+			Ok((ax, ay)) => placed.keep_oks(|c| BenchPlots.growth_range(fit, ax, ay, c.x).map_ok(|r| { x: c.x, low: r.low, high: r.high }))
+			Err(_) => []
 		}
-		fitted_cases = cases.keep_if(|c| Decode.text(c.row, "in_fit") == "1" and Decode.uint(c.row, "probe_seq") == 0 and Decode.text(c.row, "failed_reason").is_empty())
-		path = fitted_cases.fold([], |points, c| match Decode.number(c.metric, "median") {
-			Ok(value) => points.concat(boundary(c.x, value))
-			Err(_) => points
-		})
-		line = if path.len() > 1 and Set.from_list(fitted_cases.map(|c| c.x)).len() == fitted_cases.len() {
-			"<polyline points=\"${coords(path)}\" fill=\"none\" stroke=\"var(--c0)\" stroke-width=\"1.8\"/>"
-		} else {
-			""
+		edge = |side| range.fold([], |ps, r| ps.concat(at(r.x, side(r))))
+		band = edge(|r| r.low).concat(edge(|r| r.high).rev())
+		guides = match anchor {
+			Ok((ax, ay)) if mode == Log10 => [("Linear", "O(n)"), ("NLogN", "O(n log n)"), ("Quadratic", "O(n²)")].drop_if(|(class, _)| class == declared).fold(
+				[],
+				|out, (class, tag)| {
+					ps = curve(|x| BenchPlots.ceiling(class, ax, ay, x))
+					match ps.last() {
+						Ok((x, y)) if ps.len() > 1 => out.concat([Poly(ps, { color: "var(--muted)", width: 1.2, dash: "2 4" }), Note(x, y, tag, "var(--muted)")])
+						_ => out
+					}
+				},
+			)
+			_ => []
 		}
-		marks = cases.fold([], |rs, r| rs.concat(BenchPlots.case_mark(r, metric, boundary, selected)))
-		axis = Decode.text((cases.first().map_ok(|r| r.row)) ?? [], "axis_name")
-		y_title = "${Fmt.metric_label(metric)}${if mode == NormalizedPerX { " / unit" } else { "" }}"
-		pre = "<defs><clipPath id=\"bench-scaling-clip\"><rect x=\"74\" y=\"19\" width=\"492\" height=\"194\"/></clipPath><pattern id=\"bench-scaling-floor\" width=\"5\" height=\"5\" patternUnits=\"userSpaceOnUse\"><path d=\"M 0 5 L 5 0\" stroke=\"var(--muted)\" opacity=\"0.3\"/></pattern></defs>"
-		frame = "<path d=\"M 74 19 V 213 H 566\" fill=\"none\" stroke=\"var(--line)\"/>"
-		y_axis_lbl = "<text x=\"14\" y=\"116\" text-anchor=\"middle\" transform=\"rotate(-90 14 116)\" font-size=\"10.5\">${Fmt.xml(y_title)}</text>"
-		drawn = "${pre}${Str.join_with(x_ticks.concat(y_ticks), "")}${frame}<g clip-path=\"url(#bench-scaling-clip)\">${floor}${band}${corridor}${Str.join_with(guides, "")}${cliff}${line}${Str.join_with(marks.map(|m| m.svg), "")}</g>${y_axis_lbl}<text x=\"320\" y=\"254\" text-anchor=\"middle\">${
-			Fmt.xml(
+		cliff = match Decode.number(fit, "step_to") {
+			Ok(size) => if at(size, 1).is_empty() {
+				[]
+			} else {
+				[RuleX(size, "Step up", "var(--warnc)")]
+			}
+			Err(_) => []
+		}
+		line = used.fold(
+			[],
+			|ps, c| match Decode.number(c.metric, "median") {
+				Ok(y) => ps.concat(at(c.x, y))
+				Err(_) => ps
+			},
+		)
+		has_line = line.len() > 1 and Set.from_list(used.map(|c| c.x)).len() == used.len()
+		drawn = placed.map(|c| BenchPlots.case_mark(c, metric, mode, at, high))
+		signs = drawn.fold([], |out, d| out.concat(d.marks))
+		kinds = drawn.fold([], |out, d| out.concat(d.keys))
+		present = |key| if kinds.any(|k| k == key.label) {
+			[key]
+		} else {
+			[]
+		}
+		axis = Decode.text(placed.first().map_ok(|r| r.row) ?? [], "axis_name")
+		xs = placed.map(|c| c.x)
+		title = "${Fmt.metric_label(metric)}${
+			if mode == NormalizedPerX {
+				" per unit"
+			} else {
+				""
+			}
+		}"
+		unit = Fmt.field_unit(metric)
+		# Room for the range of the growth, but the cases keep half of the height.
+		most = values.fold(0, |top, v| if (v > top) v else top)
+		band_room = band.map(|(_, y)| if (y > most * 2) most * 2 else y)
+		summary = match (line.first(), line.last()) {
+			(Ok((x0, y0)), Ok((x1, y1))) if line.len() > 1 => "${title} goes from ${Fmt.unit(y0, unit)} at ${BenchPlots.plain_size(x0)} to ${Fmt.unit(y1, unit)} at ${BenchPlots.plain_size(x1)}."
+			_ => "${Fmt.plural(left.drawn, "case", "cases")}."
+		}
+		against = match BenchPlots.verdict(data, fit) {
+			_ if limit_marks.is_empty() => ""
+			NoLimit => ""
+			Within(name) => " The cost stays within the declared ${name} limit."
+			Exceeds(name) => " The cost is over the declared ${name} limit."
+			NotJudged(name) => " The ${name} line is only a reference: the limit was not evaluated."
+		}
+		{
+			..ChartFrame.blank,
+			about: "${summary}${against}${
+				if left.drawn == left.total {
+					""
+				} else {
+					" ${BenchPlots.left_out(left)}"
+				}
+			}",
+			height: 260,
+			x: { ..ChartFrame.axis(
 				if axis.is_empty() {
 					"Size"
 				} else {
 					axis
 				},
+				"",
+				xs,
+			), log: mode != Linear, whole: Chart.is_whole(xs), ticks: BenchPlots.size_ticks(xs) },
+			# A cost starts at zero, so a small wobble does not look like growth.
+			y: { ..ChartFrame.axis(
+				title,
+				unit,
+				values.concat(band_room).concat(
+					if mode == Log10 {
+						[]
+					} else {
+						[0]
+					},
+				),
+			), log: mode == Log10 },
+			marks: (
+				if band.len() >= 4 {
+					[Area(band, "var(--c0)", 0.15)]
+				} else {
+					[]
+				}
+			).concat(limit_marks).concat(guides).concat(cliff).concat(
+				if has_line {
+					[Poly(line, ChartFrame.line("var(--c0)", 2))]
+				} else {
+					[]
+				},
+			).concat(signs),
+			hits: drawn.fold([], |out, d| out.concat(d.hits)),
+			selected,
+			keys: (
+				if has_line {
+					[{ label: BenchPlots.line_words(fit), symbol: Line, color: "var(--c0)" }]
+				} else {
+					[]
+				}
 			)
-		}</text>"
-		{ svg: svg(600, 266, metric, drawn), hits: marks.map(|m| m.hit) }
+				.concat(present({ label: "Case", symbol: Dot, color: "var(--c0)" }))
+				.concat(present({ label: "Repeated measurement, not in the fit", symbol: Square, color: "var(--c2)" }))
+				.concat(present({ label: "Left out of the fit", symbol: Diamond, color: "var(--c1)" }))
+				.concat(present({ label: "Below the measurement floor", symbol: Hollow, color: "var(--c0)" }))
+				.concat(present({ label: "Failed", symbol: Cross, color: "var(--bad)" }))
+				.concat(present({ label: "Not judged", symbol: Cross, color: "var(--warnc)" }))
+				.concat(present({ label: "Middle 50% (thick) and 5% to 95% (thin)", symbol: Range, color: "var(--c0)" }))
+				.concat(present({ label: "95% interval of the CPU time", symbol: Range, color: "var(--c0)" }))
+				.concat(present({ label: "Drift or two cost groups", symbol: Ring, color: "var(--warnc)" }))
+				.concat(present({ label: "One seed's median", symbol: Speck, color: "var(--c1)" }))
+				.concat(
+					if band.len() >= 4 {
+						[{ label: "Growth that fits about as well, from the smallest size", symbol: Band, color: "var(--c0)" }]
+					} else {
+						[]
+					},
+				)
+				.concat(
+					if limit_marks.is_empty() {
+						[]
+					} else {
+						[
+							{
+								label: if (judged) "Declared limit: ${declared}" else "${declared} reference · not evaluated",
+								symbol: Dashed,
+								color: limit_color,
+							},
+						]
+					},
+				),
+		}
 	}
 
-	case_mark : BenchPlots.Case, Str, (F64, F64 -> List((F64, F64))), Str -> List({ svg : Str, hit : Chart.Hit })
-	case_mark = |c, metric, convert, selected| {
-		case_id = Decode.text(c.row, "case_id")
-		name = Decode.text(c.row, "label")
-		failed = Decode.text(c.row, "failed_reason")
-		cost = Decode.number(c.metric, "median") ?? 0
-		median = if failed.is_empty() {
-			convert(c.x, cost)
+	## A size as the names of the cases give it: "size 4096".
+	plain_size : F64 -> Str
+	plain_size = |x| match x.round_to_i64_try() {
+		Ok(whole) if whole.to_f64() == x => whole.to_str()
+		_ => Fmt.unit(x, "")
+	}
+
+	## The measured sizes themselves, so a point can be read off the axis.
+	size_ticks : List(F64) -> ChartFrame.Ticks
+	size_ticks = |xs| At(Set.from_list(xs).to_list().sort_with(|a, b| if (a < b) Before else if (a > b) After else Same).map(|x| (x, BenchPlots.plain_size(x))))
+
+	## The line joins what was measured, and is no fitted curve. How it grows is what the fit found, and
+	## is said only when the fit settled it.
+	line_words : Decode.Row -> Str
+	line_words = |fit| {
+		class = Decode.text(fit, "class")
+		if class.is_empty() or class == "unsettled" {
+			"Case medians"
 		} else {
-			convert(c.x, 1).map(|(x, _)| (x, 26))
+			"Case medians, growth fitted as ${class}"
 		}
-		median.map(
-			|(x, y)| {
-				is_floor = Decode.text(c.row, "at_floor") == "1"
-				in_fit = Decode.text(c.row, "in_fit") == "1"
-				spread = |low, high, stroke| match (Decode.number(c.metric, low), Decode.number(c.metric, high)) {
-					(Ok(lo), Ok(hi)) => match (convert(c.x, lo).first(), convert(c.x, hi).first()) {
-						(Ok((_, a)), Ok((_, b))) => "<path d=\"M ${Draw.px(x)} ${Draw.px(a)} V ${Draw.px(b)}\" stroke=\"var(--c0)\" stroke-width=\"${stroke}\"/>"
-						_ => ""
+	}
+
+	case_mark : BenchPlots.Case, Str, Chart.Scale, (F64, F64 -> List((F64, F64))), F64 -> { marks : List(ChartFrame.Mark), hits : List(ChartFrame.Hit), keys : List(Str) }
+	case_mark = |c, metric, mode, at, high| {
+		id = Decode.text(c.row, "case_id")
+		name = BenchPlots.case_label(c.row)
+		failed = Decode.text(c.row, "failed_reason")
+		measured = Decode.number(c.metric, "median")
+		if !failed.is_empty() {
+			# A failed case has no cost: its cross stands at the top of the plot.
+			(word, color, key) = if (BenchPlots.not_judged(failed)) ("not judged", "var(--warnc)", "Not judged") else ("failed", "var(--bad)", "Failed")
+			return { marks: [Sign(c.x, high, Cross, color)], hits: [{ id, label: "${name} · ${word}: ${failed}", x: c.x, y: high, reach: Near }], keys: [key] }
+		}
+		match measured {
+			Err(_) => { marks: [], hits: [], keys: [] }
+			Ok(cost) => match at(c.x, cost).first() {
+				Err(_) => { marks: [], hits: [], keys: [] }
+				Ok((x, y)) => {
+					spread = |low, high_, width| match (Decode.number(c.metric, low), Decode.number(c.metric, high_)) {
+						(Ok(lo), Ok(hi)) => {
+							ends = at(c.x, lo).concat(at(c.x, hi))
+							if hi > lo and ends.len() == 2 {
+								[Poly(ends, ChartFrame.line("var(--c0)", width))]
+							} else {
+								[]
+							}
+						}
+						_ => []
 					}
-					_ => ""
-				}
-				halo = if Decode.text(c.metric, "bimodal") == "1" or (Decode.number(c.metric, "drift_score") ?? 0).abs() > 0.05 {
-					"<circle cx=\"${Draw.px(x)}\" cy=\"${Draw.px(y)}\" r=\"8\" fill=\"none\" stroke=\"var(--warnc)\"/>"
-				} else {
-					""
-				}
-				outline = if selected == case_id {
-					"<circle cx=\"${Draw.px(x)}\" cy=\"${Draw.px(y)}\" r=\"11\" fill=\"none\" stroke=\"var(--ink)\"/>"
-				} else {
-					""
-				}
-				center = if !failed.is_empty() {
-					"<path d=\"M ${Draw.px(x - 4)} ${Draw.px(y - 4)} l 8 8 m -8 0 l 8 -8\" stroke=\"var(--bad)\" stroke-width=\"2\"/>"
-				} else if is_floor {
-					"<circle cx=\"${Draw.px(x)}\" cy=\"${Draw.px(y)}\" r=\"4\" fill=\"var(--panel)\" stroke=\"var(--c0)\" stroke-width=\"2\"/>"
-				} else {
-					Chart.marker(
-						x,
-						y,
-						if in_fit {
-							0
-						} else {
-							2
-						},
-					)
-				}
-				label = if !failed.is_empty() {
-					"${name} · ${failed}"
-				} else {
-					ci = match (Decode.number(c.metric, "ci_low"), Decode.number(c.metric, "ci_high")) {
-						(Ok(lo), Ok(hi)) => " · 95% CI ${Fmt.metric_value(lo, metric)} to ${Fmt.metric_value(hi, metric)}"
-						_ => ""
-					}
-					per = if c.x > 0 {
-						" · ${Fmt.metric_value(cost / c.x, metric)} per unit"
+					quartiles = Decode.number(c.metric, "q1").is_ok()
+					# CPU time has one value a round, so its error is all that is known.
+					spreads = if quartiles {
+						spread("p5", "p95", 1.5).concat(spread("q1", "q3", 5))
+					} else if BenchPlots.is_exact(metric) {
+						[]
 					} else {
-						""
+						spread("ci_low", "ci_high", 1.5)
+					}
+					unsteady = Decode.text(c.metric, "bimodal") == "1" or (Decode.number(c.metric, "drift_score") ?? 0).abs() > 0.05
+					(kind, shape, color) = if BenchPlots.is_repeat(c.row) {
+						("Repeated measurement, not in the fit", Square, "var(--c2)")
+					} else if Decode.text(c.row, "at_floor") == "1" {
+						("Below the measurement floor", Hollow, "var(--c0)")
+					} else if Decode.text(c.row, "in_fit") != "1" {
+						("Left out of the fit", Diamond, "var(--c1)")
+					} else {
+						("Case", Dot, "var(--c0)")
+					}
+					# The interval is in the unit of the axis.
+					per_unit = mode == NormalizedPerX and c.x > 0
+					within = BenchPlots.uncertainty(c.metric, metric, if (per_unit) c.x else 1)
+					ci = if per_unit and !within.is_empty() {
+						"${within} per unit"
+					} else {
+						within
 					}
 					faults = Decode.uint(c.row, "minor_page_faults")
-					run_n = Decode.uint(c.row, "runs")
-					"${name} · ${Fmt.metric_label(metric)} ${Fmt.metric_value(cost, metric)}${per}${ci} · ${Fmt.plural(run_n, "run", "runs")}${
-						if faults == 0 {
-							""
-						} else {
-							" · ${Fmt.grouped(faults)} minor faults"
-						}
-					}"
+					label = Str.join_with(
+						[
+							name,
+							"${Fmt.metric_label(metric)} ${Fmt.metric_value(cost, metric)} per case",
+							if c.x > 0 {
+								"${Fmt.metric_value(cost / c.x, metric)} per unit"
+							} else {
+								""
+							},
+							ci,
+							Fmt.plural(Decode.uint(c.row, "runs"), "run", "runs"),
+							if faults == 0 {
+								""
+							} else {
+								Fmt.plural(faults, "minor fault", "minor faults")
+							},
+							if kind == "Case" {
+								""
+							} else {
+								kind
+							},
+						].drop_if(Str.is_empty),
+						" · ",
+					)
+					seeds = c.seeds.fold(
+						[],
+						|out, seed| out.concat(
+							at(c.x, seed.median).map(
+								|(sx, sy)| {
+									mark: Sign(sx, sy, Speck, "var(--c1)"),
+									hit: { id: "", label: "${name} · seed ${seed.seed} · ${Fmt.metric_label(metric)} ${Fmt.metric_value(seed.median, metric)}", x: sx, y: sy, reach: Near },
+								},
+							),
+						),
+					)
+					{
+						marks: spreads.concat(
+							if unsteady {
+								[Sign(x, y, Ring, "var(--warnc)")]
+							} else {
+								[]
+							},
+						).append(Sign(x, y, shape, color)).concat(seeds.map(|v| v.mark)),
+						hits: [{ id, label, x, y, reach: Near }].concat(seeds.map(|v| v.hit)),
+						keys: [kind].concat(
+							if spreads.is_empty() {
+								[]
+							} else if quartiles {
+								["Middle 50% (thick) and 5% to 95% (thin)"]
+							} else {
+								["95% interval of the CPU time"]
+							},
+						).concat(
+							if unsteady {
+								["Drift or two cost groups"]
+							} else {
+								[]
+							},
+						).concat(
+							if seeds.is_empty() {
+								[]
+							} else {
+								["One seed's median"]
+							},
+						),
+					}
 				}
-				seeds = c.seeds.map_with_index(
-					|v, i| convert(c.x, v.median).map(
-						|(sx, sy)| {
-							jitter = ((i % 9).to_f64() - 4) * 1.7
-							y_ = sy.max(20).min(212)
-							{ svg: "<circle cx=\"${Draw.px(sx + jitter)}\" cy=\"${Draw.px(y_)}\" r=\"2.3\" fill=\"var(--panel)\" stroke=\"var(--c1)\"/>", hit: hit(case_id, "Seed ${v.seed} · ${metric.replace_each("_", " ")} ${Fmt.metric_value(v.median, metric)}", sx + jitter, y_, 600, 266, 70, 100) }
-						},
-					),
-				).fold([], |all, markers| all.concat(markers))
-				mark = { svg: "${spread("p5", "p95", "1")}${spread("q1", "q3", "4")}${halo}${center}${outline}", hit: hit(case_id, label, x, y.max(19).min(213), 600, 266, 220, 400) }
-				[mark].concat(seeds)
-			},
-		).fold([], |xs, marks| xs.concat(marks))
+			}
+		}
 	}
 
 	param_axes : List(Decode.Row) -> List(Str)
@@ -403,7 +715,7 @@ BenchPlots := [].{
 		xs = param_vals(params, x_name)
 		ys = param_vals(params, y_name)
 		if x_name == y_name or xs.is_empty() or ys.is_empty() {
-			return empty("Choose two varying parameters to compare.")
+			return ChartFrame.none("Choose two varying parameters to compare.")
 		}
 		case_params = params.fold(
 			Dict.empty(),
@@ -419,10 +731,10 @@ BenchPlots := [].{
 				id = Decode.text(c.row, "case_id")
 				p = case_params.get(id) ?? []
 				k = (Decode.text(p, x_name), Decode.text(p, y_name))
-				rate = if c.x > 0 {
-					(Decode.number(c.metric, "median") ?? 0) / c.x
-				} else {
-					0
+				rate = match Decode.number(c.metric, "median") {
+					Ok(_) if c.x <= 0 => Err(NoSize)
+					Ok(whole) => Ok(whole / c.x)
+					Err(_) => Err(NotRecorded)
 				}
 				current = items.get(k) ?? []
 				if !xs.contains(k.0) or !ys.contains(k.1) {
@@ -432,82 +744,118 @@ BenchPlots := [].{
 				}
 			},
 		)
-		fills = cells.to_list().fold([], |values, (_, entries)| values.concat(entries.keep_if(|e| e.rate > 0).map(|e| log(e.rate))))
+		fills = cells.to_list().fold([], |values, (_, entries)| values.concat(entries.map(|e| e.rate ?? 0).keep_if(|rate| rate > 0).map(log)))
 		lo = Stats.min(fills)
 		hi = Stats.max(fills)
 		x_vals = xs.take_first(20)
 		y_vals = ys.take_first(20)
-		dx = (500 / x_vals.len().to_f64()).min(100)
-		dy = 28.F64
-		height = 96 + 28 * y_vals.len()
-		x_labels = x_vals.map_with_index(|value, i| "<text x=\"${Draw.px(82 + (i.to_f64() + 0.5) * dx)}\" y=\"38\" text-anchor=\"middle\">${Fmt.xml(value)}</text>")
-		rows = y_vals.map_with_index(
-			|yv, yi| {
-				y = 44 + yi.to_f64() * dy
-				marks = x_vals.map_with_index(
-					|xv, xi| {
-						x = 82 + xi.to_f64() * dx
-						options = cells.get((xv, yv)) ?? []
-						row = options.find_first(|candidate| candidate.id == selected) ?? (options.first() ?? { c: { row: [], metric: [], x: 0, seeds: [] }, rate: 0, id: "" })
-						opacity = if row.rate <= 0 {
-							0.07
-						} else if hi > lo {
-							0.18 + 0.75 * (log(row.rate) - lo) / (hi - lo)
-						} else {
-							0.55
+		boxes = y_vals.map_with_index(
+			|yv, yi| x_vals.map_with_index(
+				|xv, xi| {
+					options = cells.get((xv, yv)) ?? []
+					entry = options.find_first(|candidate| candidate.id == selected) ?? (options.first() ?? { c: { row: [], metric: [], x: 0, seeds: [] }, rate: Err(NotRecorded), id: "" })
+					rate = entry.rate ?? 0
+					failed = Decode.text(entry.c.row, "failed_reason")
+					level = if rate <= 0 {
+						4
+					} else if hi > lo {
+						8 + 37 * (log(rate) - lo) / (hi - lo)
+					} else {
+						25
+					}
+					ended = if (BenchPlots.not_judged(failed)) "not judged" else "failed"
+					value = if !failed.is_empty() {
+						ended
+					} else {
+						match entry.rate {
+							Ok(known) => Fmt.unit(known, Fmt.field_unit(metric))
+							Err(_) => "—"
 						}
-						failed = !Decode.text(row.c.row, "failed_reason").is_empty()
-						halo = Decode.text(row.c.metric, "bimodal") == "1"
-						is_selected = !row.id.is_empty() and row.id == selected
-						border = if is_selected { " stroke=\"var(--ink)\" stroke-width=\"2\"" } else { "" }
-						text_fill = if opacity >= 0.48 { "#ffffff" } else { "var(--ink)" }
-						pip = if failed or halo {
-							"<circle cx=\"${Draw.px(x + dx - 6)}\" cy=\"${Draw.px(y + 5)}\" r=\"2.6\" fill=\"var(--${
-								if failed {
-									"bad"
-								} else {
-									"warnc"
-								}
-							})\"/>"
+					}
+					(cx, cy) = (xi.to_f64(), 0 - yi.to_f64())
+					place = { x0: cx - 0.5, x1: cx + 0.5, y0: cy + 0.5, y1: cy - 0.5 }
+					notes = [
+						if entry.id.is_empty() {
+							"not measured"
+						} else if !failed.is_empty() {
+							"${ended}: ${failed}"
+						} else {
+							match entry.rate {
+								Ok(_) => "${Fmt.metric_label(metric)} per unit ${value}"
+								Err(NoSize) => "size zero, so there is no cost per unit"
+								Err(NotRecorded) => "${Fmt.metric_label(metric)} not recorded"
+							}
+						},
+						if Decode.text(entry.c.metric, "bimodal") == "1" {
+							"two cost groups"
 						} else {
 							""
-						}
-						value = if failed {
-							"×"
-						} else if row.rate > 0 {
-							Fmt.compact(row.rate)
+						},
+						if options.len() > 1 {
+							"${options.len().to_str()} cases share this cell"
 						} else {
-							"—"
-						}
-						{
-							svg: "<rect x=\"${Draw.px(x)}\" y=\"${Draw.px(y)}\" width=\"${Draw.px(dx - 2)}\" height=\"26\" rx=\"3\" fill=\"var(--c0)\" opacity=\"${Fmt.fixed(opacity, 2)}\"${border}/><text x=\"${Draw.px(x + dx / 2)}\" y=\"${Draw.px(y + 16)}\" text-anchor=\"middle\" fill=\"${text_fill}\">${value}</text>${pip}",
-							hit: hit(
-								row.id,
-								"${x_name} ${xv} · ${y_name} ${yv} · ${Fmt.metric_label(metric)}/unit ${value}${
-									if options.len() > 1 {
-										" · ${options.len().to_str()} cases share this cell"
+							""
+						},
+					]
+					{
+						mark: Cell(
+							place,
+							{
+								text: value,
+								fill: DrawFlame.tint(
+									if failed.is_empty() {
+										"var(--c0)"
 									} else {
-										""
-									}
-								}",
-								x + dx / 2,
-								y + 13,
-								600,
-								height,
-								(dx * 8).round_to_u64_try() ?? 100,
-								130000 // height,
-							),
-						}
-					},
-				)
-				row_label = { svg: "<text x=\"74\" y=\"${Draw.px(y + 16)}\" text-anchor=\"end\">${Fmt.xml(yv)}</text>", hit: hit("@${yv}", "${y_name} = ${yv}", 39, y + 13, 600, height, 600, 130000 // height) }
-				[row_label].concat(marks)
-			},
-		).fold([], |all, row| all.concat(row))
-		ly_leg = (56 + 28 * y_vals.len()).to_f64()
-		swatches = [0.18, 0.36, 0.55, 0.74, 0.93].map_with_index(|op, i| "<rect x=\"${Draw.px(116 + i.to_f64() * 14)}\" y=\"${Draw.px(ly_leg)}\" width=\"12\" height=\"10\" rx=\"2\" fill=\"var(--c0)\" opacity=\"${Fmt.fixed(op, 2)}\"/>")
-		legend = "<text x=\"82\" y=\"${Draw.px(ly_leg + 9)}\" font-size=\"10\" fill=\"var(--muted)\">Lower</text>${Str.join_with(swatches, "")}<text x=\"190\" y=\"${Draw.px(ly_leg + 9)}\" font-size=\"10\" fill=\"var(--muted)\">Higher cost/unit</text>"
-		{ svg: svg(600, height, "Measured parameter combinations", "<text x=\"${Draw.px(82 + x_vals.len().to_f64() * dx / 2)}\" y=\"18\" text-anchor=\"middle\" font-weight=\"600\">${Fmt.xml(x_name)}</text><text x=\"74\" y=\"24\" text-anchor=\"end\" font-weight=\"600\">${Fmt.xml(y_name)}</text>${Str.join_with(x_labels, "")}${Str.join_with(rows.map(|r| r.svg), "")}${legend}"), hits: rows.map(|r| r.hit) }
+										"var(--bad)"
+									},
+									level,
+								),
+								ink: "var(--ink)",
+								strong: !entry.id.is_empty() and entry.id == selected,
+							},
+						),
+						hit: { id: entry.id, label: Str.join_with(["${x_name} ${xv}", "${y_name} ${yv}"].concat(notes).drop_if(Str.is_empty), " · "), x: cx, y: cy, reach: Within(place) },
+					}
+				},
+			),
+		).fold([], |out, row| out.concat(row))
+		cropped = if xs.len() > 20 or ys.len() > 20 {
+			" Only the first 20 values of each parameter are drawn."
+		} else {
+			""
+		}
+		{
+			..ChartFrame.blank,
+			about: "${Fmt.metric_label(metric)} per unit for ${xs.len().to_str()} by ${ys.len().to_str()} parameter values.${cropped}",
+			height: 30 * y_vals.len(),
+			room: AtLeast(64 * x_vals.len() + 60),
+			x: ChartFrame.across(x_name, x_vals),
+			y: ChartFrame.down(y_name, y_vals),
+			marks: boxes.map(|b| b.mark),
+			hits: boxes.map(|b| b.hit),
+			keys: [
+				{ label: "Lower cost per unit", symbol: Fill, color: DrawFlame.tint("var(--c0)", 8) },
+				{ label: "Higher cost per unit", symbol: Fill, color: DrawFlame.tint("var(--c0)", 45) },
+			],
+		}
+	}
+
+	## The cases that have a profile of this series. Recording the stacks can
+	## reach a limit, and then a case has its costs and no profile. A function
+	## without a share there was not measured; it did not cost nothing.
+	profiled : Decode.Slice, Str -> Set(Str)
+	profiled = |data, series| Set.from_list(Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series).map(|r| Decode.text(r, "case_id")))
+
+	## The labels of the cases that ran and lack that profile, when others
+	## have one.
+	unprofiled : Decode.Slice, Str -> List(Str)
+	unprofiled = |data, series| {
+		seen = BenchPlots.profiled(data, series)
+		if seen.is_empty() {
+			[]
+		} else {
+			Decode.rows(data, "cases").keep_if(|r| !BenchPlots.is_repeat(r) and Decode.text(r, "failed_reason").is_empty() and !seen.contains(Decode.text(r, "case_id"))).map(|r| Decode.text(r, "label"))
+		}
 	}
 
 	function_rows : Decode.Slice, Str -> List(Decode.Row)
@@ -524,7 +872,13 @@ BenchPlots := [].{
 				best
 			},
 		)
-		big_id = Decode.text(biggest, "case_id")
+		has_profile = BenchPlots.profiled(data, series)
+		complete = has_profile.is_empty() or has_profile.contains(Decode.text(biggest, "case_id"))
+		big_id = if complete {
+			Decode.text(biggest, "case_id")
+		} else {
+			""
+		}
 		measured = Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series)
 		shares = Dict.from_list(measured.keep_if(|r| Decode.text(r, "case_id") == big_id).map(|r| (Decode.text(r, "frame_id"), Decode.text(r, "share"))))
 		measured_ids = Set.from_list(measured.map(|r| Decode.text(r, "frame_id")))
@@ -533,109 +887,135 @@ BenchPlots := [].{
 				id = Decode.text(r, "frame_id")
 				measured_ids.contains(id) and !estimates.contains(id)
 			},
-		).map(|r| r.append(("share_largest", shares.get(Decode.text(r, "frame_id")) ?? "0")).append(("series", series)))
-		known.concat(other).sort_with(|a, b| number_order(Decode.number(b, "share_largest") ?? 0, Decode.number(a, "share_largest") ?? 0))
+		).map(
+			|r| r.append((
+				"share_largest",
+				shares.get(Decode.text(r, "frame_id")) ?? if complete {
+					"0"
+				} else {
+					""
+				},
+			)).append(("series", series)),
+		)
+		# Without a profile of the largest case nobody knows a share there.
+		stated = if complete {
+			known
+		} else {
+			known.map(
+				|r| r.map(
+					|(key, value)| if key == "share_largest" {
+						(key, "")
+					} else {
+						(key, value)
+					},
+				),
+			)
+		}
+		stated.concat(other).sort_with(|a, b| number_order(Decode.number(b, "share_largest") ?? 0, Decode.number(a, "share_largest") ?? 0))
 	}
 
+	## Each function's inclusive share at every size. One size alone is drawn
+	## as bars.
 	contribution : Decode.Slice, Str, Str, Str, List(Str) -> Chart.Layout
 	contribution = |data, series, active, focus, allowed| {
-		fns = BenchPlots.function_rows(data, series).take_first(6)
-		cases = Decode.rows(data, "cases").keep_if(|r| Decode.uint(r, "probe_seq") == 0 and (allowed.is_empty() or allowed.contains(Decode.text(r, "case_id")))).sort_with(|a, b| number_order(case_size(a), case_size(b)))
+		every = BenchPlots.function_rows(data, series)
+		fns = every.take_first(6)
+		has_profile = BenchPlots.profiled(data, series)
+		cases = Decode.rows(data, "cases").keep_if(|r| !BenchPlots.is_repeat(r) and has_profile.contains(Decode.text(r, "case_id")) and (allowed.is_empty() or allowed.contains(Decode.text(r, "case_id")))).sort_with(|a, b| number_order(case_size(a), case_size(b)))
 		by_trace = Dict.from_list(Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series).map(|r| ((Decode.text(r, "case_id"), Decode.text(r, "frame_id")), Decode.number(r, "share") ?? 0)))
 		if fns.is_empty() or cases.is_empty() or by_trace.len() == 0 {
-			return empty("No function shares by case were recorded for this series.")
+			return ChartFrame.none("No function shares by case were recorded for this series.")
 		}
-		if cases.len() == 1 {
-			only = cases.first() ?? []
-			cid = Decode.text(only, "case_id")
-			clbl = Decode.text(only, "label")
-			row_h = 26.F64
-			bar_h = 22 + fns.len() * 26
-			bars = fns.map_with_index(|r, idx| {
-				id = Decode.text(r, "frame_id")
-				name = Fmt.pretty_fn(Decode.text(r, "name"))
-				share = by_trace.get((cid, id)) ?? 0
-				y = 16 + idx.to_f64() * row_h
-				w = (share.min(1).max(0) * 350).max(if share > 0 { 3 } else { 0 })
-				color = Chart.color(idx)
-				opacity = if focus.is_empty() or focus == id or focus == Decode.text(r, "name") or focus == DrawFlame.frame_key(r) { "0.85" } else { "0.28" }
-				{
-					svg: "<text x=\"164\" y=\"${Draw.px(y + 4)}\" text-anchor=\"end\" font-size=\"10.5\">${Fmt.xml(Fmt.clip(name, 22))}</text><rect x=\"172\" y=\"${Draw.px(y - 6)}\" width=\"350\" height=\"12\" rx=\"2\" fill=\"var(--sel)\"/><rect x=\"172\" y=\"${Draw.px(y - 6)}\" width=\"${Draw.px(w)}\" height=\"12\" rx=\"2\" fill=\"${color}\" opacity=\"${opacity}\"/><text x=\"528\" y=\"${Draw.px(y + 4)}\" font-size=\"10.5\">${Fmt.share(share)}</text>",
-					hit: hit(if share > 0 { "${id}|${cid}" } else { "" }, "${clbl} · ${name} · ${Fmt.share(share)}", 347, y, 600, bar_h, 3000, 120000 // bar_h),
-				}
-			})
-			return { svg: svg(600, bar_h, "Function contribution", Str.join_with(bars.map(|b| b.svg), "")), hits: bars.map(|b| b.hit).keep_if(|h| !h.id.is_empty()) }
-		}
-		x_at = |i| 85 + i.to_f64() * 473 / (cases.len() - 1).to_f64()
-		y_at = |v| 192 - 169 * v.min(1).max(0)
-		svg_h = 272.U64
-		lines = fns.map_with_index(
+		about = "Inclusive share of ${
+			if every.len() > fns.len() {
+				"the ${fns.len().to_str()} largest of ${Fmt.plural(every.len(), "function", "functions")}"
+			} else {
+				Fmt.plural(fns.len(), "function", "functions")
+			}
+		}."
+		percent = ChartFrame.axis("Inclusive share", "%", [0, 100])
+		traces = fns.map_with_index(
 			|r, rank| {
 				id = Decode.text(r, "frame_id")
-				raw_name = Decode.text(r, "name")
-				name = Fmt.pretty_fn(raw_name)
-				shares = cases.map(|c| by_trace.get((Decode.text(c, "case_id"), id)) ?? 0)
-				is_focused = focus == id or focus == raw_name or focus == DrawFlame.frame_key(r)
+				chosen = focus == id or focus == DrawFlame.frame_key(r)
 				color = Chart.color(rank)
-				opacity = if focus.is_empty() or is_focused { "0.92" } else { "0.24" }
-				stroke_w = if is_focused { "2.8" } else { "2.0" }
-				pts = shares.map_with_index(|share, i| (x_at(i), y_at(share)))
-				poly = "<polyline points=\"${coords(pts)}\" fill=\"none\" stroke=\"${color}\" stroke-width=\"${stroke_w}\" opacity=\"${opacity}\"/>"
-				dots = shares.map_with_index(
-					|share, i| {
-						x = x_at(i)
-						y = y_at(share)
-						case_row = cases.get(i) ?? []
-						case_id = Decode.text(case_row, "case_id")
-						case_lbl = Decode.text(case_row, "label")
-						r_px = if is_focused { "4.2" } else { "3.2" }
-						{
-							svg: "<circle cx=\"${Draw.px(x)}\" cy=\"${Draw.px(y)}\" r=\"${r_px}\" fill=\"${color}\" opacity=\"${opacity}\"/>",
-							hit: hit(
-								"${id}|${case_id}",
-								"${case_lbl} · ${name} · ${Fmt.share(share)} inclusive",
-								x,
-								y,
-								600,
-								svg_h,
-								(3300 // cases.len()).max(260),
-								650,
-							),
-						}
+				{
+					rank,
+					id,
+					name: Fmt.pretty_fn(Decode.text(r, "name")),
+					chosen,
+					color: if focus.is_empty() or chosen {
+						color
+					} else {
+						DrawFlame.tint(color, 40)
 					},
-				)
-				{ svg: "${poly}${Str.join_with(dots.map(|d| d.svg), "")}", hits: dots.map(|d| d.hit) }
+					width: if chosen {
+						3.2
+					} else {
+						2
+					},
+				}
 			},
 		)
-		chosen = cases.find_first_index(|r| Decode.text(r, "case_id") == active).map_ok(|i| "<path d=\"M ${Draw.px(x_at(i))} 23 V 192\" stroke=\"var(--ink)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>") ?? ""
-		grid_lines = [0, 25, 50, 75, 100].map(
-			|percent| {
-				y = Draw.px(y_at(percent / 100))
-				"<path class=\"grid\" d=\"M 72 ${y} H 572\"/><text x=\"66\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${Fmt.fixed(percent, 0)}%</text>"
+		# Focus on a function that is not drawn dims nothing.
+		shown = if traces.any(|t| t.chosen) {
+			traces
+		} else {
+			traces.map(|t| { ..t, color: Chart.color(t.rank) })
+		}
+		share_of = |case_, id| 100 * (by_trace.get((Decode.text(case_, "case_id"), id)) ?? 0).max(0).min(1)
+		focus_id = shown.find_first(|t| t.chosen).map_ok(|t| t.id) ?? ""
+		if cases.len() == 1 {
+			only = cases.first() ?? []
+			rows = shown.map(|t| { t, y: 0 - t.rank.to_f64(), share: share_of(only, t.id) })
+			return {
+				..ChartFrame.blank,
+				about,
+				height: 30 * rows.len(),
+				x: { ..percent, pad: False },
+				y: ChartFrame.down("", rows.map(|r| r.t.name)),
+				marks: rows.map(
+					|r| Reach({
+						y: r.y,
+						from: 0,
+						to: r.share,
+						color: if r.t.chosen or focus_id.is_empty() {
+							"var(--c0)"
+						} else {
+							DrawFlame.tint("var(--c0)", 40)
+						},
+					}),
+				).concat(rows.map(|r| Note(r.share, r.y - 0.3, "${Fmt.fixed(r.share, 1)}%", "var(--ink)"))),
+				hits: rows.map(|r| { id: "${r.t.id}|${Decode.text(only, "case_id")}", label: "${Decode.text(only, "label")} · ${r.t.name} · ${Fmt.fixed(r.share, 1)}% inclusive", x: r.share, y: r.y, reach: Within({ x0: 0, x1: 100, y0: r.y + 0.5, y1: r.y - 0.5 }) }),
+			}
+		}
+		lines = shown.map(
+			|t| {
+				points = cases.map_with_index(|c, i| { x: i.to_f64(), y: share_of(c, t.id), c })
+				{
+					line: Poly(points.map(|p| (p.x, p.y)), ChartFrame.line(t.color, t.width)),
+					dots: points.map(|p| Sign(p.x, p.y, Chart.symbol(t.rank), t.color)),
+					hits: points.map(|p| { id: "${t.id}|${Decode.text(p.c, "case_id")}", label: "${Decode.text(p.c, "label")} · ${t.name} · ${Fmt.fixed(p.y, 1)}% inclusive", x: p.x, y: p.y, reach: Near }),
+				}
 			},
 		)
-		label_stride = if cases.len() <= 7 { 1 } else { (cases.len() + 5) // 6 }
-		case_labels = cases.map_with_index(
-			|c, i| if i % label_stride == 0 or i + 1 == cases.len() {
-				"<text x=\"${Draw.px(x_at(i))}\" y=\"210\" text-anchor=\"middle\">${Fmt.xml(Fmt.clip(Decode.text(c, "label"), 11))}</text>"
-			} else {
+		cursor = cases.find_first_index(|r| Decode.text(r, "case_id") == active).map_ok(|i| [RuleX(i.to_f64(), "", "var(--muted)")]) ?? []
+		{
+			..ChartFrame.blank,
+			about,
+			height: 220,
+			x: ChartFrame.across("Case", cases.map(|c| Decode.text(c, "label"))),
+			y: percent,
+			marks: cursor.concat(lines.map(|l| l.line)).concat(lines.fold([], |out, l| out.concat(l.dots))),
+			hits: lines.fold([], |out, l| out.concat(l.hits)),
+			selected: if focus_id.is_empty() {
 				""
+			} else {
+				"${focus_id}|${active}"
 			},
-		)
-		legend_items = fns.map_with_index(|r, idx| {
-			lx_ = 72 + (idx % 3).to_f64() * 170
-			ly_ = 232 + (idx // 3).to_f64() * 18
-			"<line x1=\"${Draw.px(lx_)}\" y1=\"${Draw.px(ly_ - 3)}\" x2=\"${Draw.px(lx_ + 14)}\" y2=\"${Draw.px(ly_ - 3)}\" stroke=\"${Chart.color(idx)}\" stroke-width=\"2.2\"/><circle cx=\"${Draw.px(lx_ + 7)}\" cy=\"${Draw.px(ly_ - 3)}\" r=\"2.8\" fill=\"${Chart.color(idx)}\"/><text x=\"${Draw.px(lx_ + 19)}\" y=\"${Draw.px(ly_)}\" font-size=\"10\">${Fmt.xml(Fmt.clip(Fmt.pretty_fn(Decode.text(r, "name")), 20))}</text>"
-		})
-		{ svg: svg(600, svg_h, "Function contribution", "${Str.join_with(grid_lines, "")}${chosen}${Str.join_with(lines.map(|l| l.svg), "")}${Str.join_with(case_labels, "")}${Str.join_with(legend_items, "")}"), hits: lines.fold([], |acc, l| acc.concat(l.hits)) }
+			keys: shown.map(|t| { label: t.name, symbol: Chart.symbol(t.rank), color: t.color }),
+		}
 	}
-
-}
-
-tupled_ceiling : Str, F64, F64, F64, (F64, F64 -> List((F64, F64))) -> List((F64, F64))
-tupled_ceiling = |kind, ax, ay, x, boundary| match BenchPlots.ceiling(kind, ax, ay, x) {
-	Ok(cost) => boundary(x, cost)
-	Err(_) => []
 }
 
 case_size : Decode.Row -> F64
@@ -669,42 +1049,182 @@ tupled = |mode, x, y| match BenchPlots.transform(mode, x, y) {
 	Err(_) => []
 }
 
-coords : List((F64, F64)) -> Str
-coords = |ps| Str.join_with(ps.map(|(x, y)| "${Draw.px(x)},${Draw.px(y)}"), " ")
+## The range of the growth holds the fitted cost at every size, whichever shape
+## was fitted, and starts on it.
+expect {
+	sizes = [2048.0, 4096, 8192, 16384, 32768, 65536]
+	fit = |shape, class, fixed, scale, power, low, high| [("shape", shape), ("class", class), ("fixed", fixed), ("scale", scale), ("power", power), ("power_low", low), ("power_high", high)]
+	[
+		# "count marks" as it was recorded: its medians are near 2.3 ns per unit.
+		fit("linear", "linear", "0", "2.296543712495424", "1.01", "1.0", "1.03"),
+		fit("linear", "between linear and n log n", "900", "2.3", "1.06", "1.02", "1.11"),
+		fit("n log n", "n log n", "0", "3.1", "1.11", "1.07", "1.15"),
+		fit("quadratic", "quadratic", "50000", "0.4", "2.02", "1.9", "2.1"),
+		fit("quadratic", "n^2.04 (quadratic)", "10", "0.4", "2.04", "2.0", "2.09"),
+		fit("super-linear", "n^1.42 (super-linear)", "10", "7", "1.42", "1.38", "1.45"),
+		fit("log n", "log n", "10", "7", "0.11", "0.08", "0.14"),
+	].all(
+		|row| sizes.all(
+			|x| match (BenchPlots.fitted_cost(row, x), BenchPlots.growth_range(row, 2048, 1, x)) {
+				(Ok(cost), Ok(r)) => r.low <= cost and cost <= r.high and (x > 2048 or r.high - r.low < cost * 0.000001)
+				_ => False
+			},
+		),
+	)
+}
 
-empty : Str -> Chart.Layout
-empty = |message| { svg: "<p class=\"muted\">${Fmt.xml(message)}</p>", hits: [] }
+## A case without a profile is left out of the shares, never drawn as zero.
+expect {
+	data = [
+		("cases", [sized("1", "10", "0", "1"), sized("2", "20", "0", "1"), sized("3", "40", "0", "1")]),
+		("frames", [[("frame_id", "7"), ("name", "work")]]),
+		("functions", [[("frame_id", "7"), ("name", "work"), ("series", "cpu"), ("share_largest", "0")]]),
+		("function_cases", [[("case_id", "1"), ("frame_id", "7"), ("series", "cpu"), ("share", "0.5")], [("case_id", "2"), ("frame_id", "7"), ("series", "cpu"), ("share", "0.6")]]),
+	]
+	frame = BenchPlots.contribution(data, "cpu", "", "", [])
+	BenchPlots.unprofiled(data, "cpu") == ["size 40"]
+		and frame.hits.len() == 2 and !frame.hits.any(|h| h.y == 0)
+		and BenchPlots.function_rows(data, "cpu").map(|r| Decode.text(r, "share_largest")) == [""]
+}
 
-stride_sample : List(F64), U64 -> List(F64)
-stride_sample = |xs, limit| {
-	n = xs.len()
-	if n <= limit or limit < 2 {
-		xs
-	} else {
-		(0.U64).until(limit).fold([], |out, i| {
-			idx = i * (n - 1) // (limit - 1)
-			match xs.get(idx) {
-				Ok(v) => out.append(v)
-				Err(_) => out
-			}
-		})
+## The scale of a named shape does not go with the exponent of the free fit.
+expect {
+	row = [("shape", "linear"), ("class", "linear"), ("fixed", "0"), ("scale", "2.296543712495424"), ("power", "1.01"), ("power_low", "1.0"), ("power_high", "1.03")]
+	match BenchPlots.growth_range(row, 2048, 4700, 2048) {
+		Ok(r) => (r.low / 2048 - 2.2965).abs() < 0.001 and (r.high / 2048 - 2.2965).abs() < 0.001
+		Err(_) => False
 	}
 }
 
-svg : U64, U64, Str, Str -> Str
-svg = |width, height, label, body| "<svg class=\"suite-svg\" role=\"img\" aria-label=\"${Fmt.xml(label)}\" viewBox=\"0 0 ${width.to_str()} ${height.to_str()}\">${body}</svg>"
-
-hit : Str, Str, F64, F64, U64, U64, U64, U64 -> Chart.Hit
-hit = |id, label, x, y, width, height, half_x, half_y| {
-	id,
-	label,
-	half_x,
-	half_y,
-	x: (x * 10000 / width.to_f64()).round_to_u64_try() ?? 0,
-	y: (y * 10000 / height.to_f64()).round_to_u64_try() ?? 0,
-}
-
-expect BenchPlots.transform(NormalizedPerX, 100, 300).map_ok(|(x, y)| (Fmt.fixed(x, 2), y)) == Ok(("2.00", 3))
+expect BenchPlots.transform(NormalizedPerX, 100, 300) == Ok((100, 3))
 expect BenchPlots.transform(Log10, 0, 96) == Err(Missing)
 expect BenchPlots.ceiling("Quadratic", 16, 5, 32) == Ok(20)
 expect BenchPlots.seed_values("[{\"seed\":33,\"failed\":null,\"metrics\":{\"ns\":{\"median\":123}}}]", "ns") == [{ seed: "33", median: 123 }]
+
+sized : Str, Str, Str, Str -> Decode.Row
+sized = |id, x, probe, in_fit| [("case_id", id), ("label", "size ${x}"), ("x_value", x), ("probe_seq", probe), ("in_fit", in_fit)]
+
+cost : Str, Str -> Decode.Row
+cost = |id, median| [("case_id", id), ("metric", "ns"), ("median", median)]
+
+repeated : Decode.Slice
+repeated = [
+	("cases", [sized("1", "10", "0", "1"), sized("2", "10", "1", "1"), sized("3", "20", "0", "1"), sized("4", "40", "0", "0")]),
+	("metrics", [cost("1", "100"), cost("2", "180"), cost("3", "200"), cost("4", "900")]),
+]
+
+## The fit line runs through the fitted cases alone. A repeat is labelled
+## and has its own symbol and legend entry.
+expect {
+	frame = BenchPlots.scaling(repeated, "ns", Linear, [], "")
+	line = frame.marks.fold(
+		[],
+		|found, m| match m {
+			Poly(ps, _) => ps
+			_ => found
+		},
+	)
+	line == [(10, 100), (20, 200)] and frame.hits.any(|h| h.label.starts_with("size 10 · repeat 1")) and frame.keys.map(|k| k.symbol) == [Line, Dot, Square, Diamond]
+}
+
+## The axis is marked at the measured sizes, with a grid line each where there
+## is room, and the text gives a size as it was. The legend says how the line
+## grows once the fit has settled it.
+expect {
+	page = |class| [
+		("cases", [sized("1", "1024", "0", "1"), sized("2", "1100", "0", "1"), sized("3", "4096", "0", "1")]),
+		("metrics", [cost("1", "100"), cost("2", "110"), cost("3", "1600")]),
+		("growth", [[("metric", "ns"), ("class", class)]]),
+	]
+	frame = BenchPlots.scaling(page("quadratic"), "ns", Linear, [], "")
+	svg = ChartFrame.draw(frame, "", 600).svg
+	legend = |class| BenchPlots.scaling(page(class), "ns", Linear, [], "").keys.first().map_ok(|k| k.label)
+	svg.contains(">1024<") and svg.contains(">4096<") and !svg.contains(">1100<") and svg.split_on("class=\"grid\"").len() > ChartFrame.lay_axis(frame.y, 6).ticks.len() + 2
+		and frame.about.starts_with("Wall time goes from 100 ns at 1024 to 1.6 µs at 4096.")
+		and legend("quadratic") == Ok("Case medians, growth fitted as quadratic")
+		and legend("unsettled") == Ok("Case medians") and legend("") == Ok("Case medians")
+}
+
+## The declared limit is not drawn a second time as a guide.
+expect {
+	limited = repeated.append(("growth", [[("metric", "ns"), ("max_growth_declared", "NLogN")]]))
+	notes = BenchPlots.scaling(limited, "ns", Log10, [], "").marks.fold(
+		[],
+		|out, m| match m {
+			Note(_, _, text, _) => out.append(text)
+			_ => out
+		},
+	)
+	notes == ["O(n)", "O(n²)"]
+}
+
+## Only a limit that was judged is drawn as an area that the cost may fill.
+expect {
+	drawn = |judged_| {
+		frame = BenchPlots.scaling(repeated.append(("growth", [[("metric", "ns"), ("max_growth_declared", "Linear"), ("max_growth_judged", judged_), ("max_growth_over", "0")]])), "ns", Linear, [], "")
+		areas = frame.marks.keep_if(
+			|m| match m {
+				Area(_, _, _) => True
+				_ => False
+			},
+		)
+		(areas.len(), frame.keys.last().map_ok(|k| k.label) ?? "")
+	}
+	drawn("1") == (1, "Declared limit: Linear") and drawn("0") == (0, "Linear reference · not evaluated") and drawn("0") != drawn("1")
+}
+
+## A failed case is drawn as the cross that the legend names.
+expect {
+	failed = [("cases", [sized("1", "10", "0", "1").append(("failed_reason", "timeout"))])]
+	frame = BenchPlots.scaling(failed, "ns", Linear, [], "")
+	frame.marks == [Sign(10, 1, Cross, "var(--bad)")] and frame.keys == [{ label: "Failed", symbol: Cross, color: "var(--bad)" }]
+}
+
+## A missing or unknown answer never reads as within the limit.
+expect {
+	of = |fields| BenchPlots.verdict([("run_meta", [[("headline_metric", "ns")]])], [("metric", "ns"), ("max_growth_declared", "Linear")].concat(fields))
+	of([("max_growth_judged", "1"), ("max_growth_over", "0")]) == Within("Linear") and of([("max_growth_judged", "1"), ("max_growth_over", "1")]) == Exceeds("Linear") and of([("max_growth_judged", "0"), ("max_growth_over", "0")]) == NotJudged("Linear") and of([]) == NotJudged("Linear")
+}
+
+## A value that is missing, a true zero and a value that the scale cannot
+## show are told apart: in the chart, in its description and in the caption.
+expect {
+	page = |costs| [
+		("cases", costs.map_with_index(|_, i| sized(i.to_str(), (64 * (i + 1)).to_str(), "0", "1"))),
+		("metrics", costs.map_with_index(|n, i| [("case_id", i.to_str()), ("metric", "allocs"), ("median", n), ("ci_low", n), ("ci_high", n), ("min_val", n), ("max_val", n)]).drop_if(|r| Decode.text(r, "median").is_empty())),
+	]
+	at = |costs, scale| {
+		frame = BenchPlots.scaling(page(costs), "allocs", scale, [], "")
+		g = BenchPlots.gaps(page(costs), "allocs", scale, [])
+		{ points: frame.hits.len(), empty: if (frame.marks.is_empty()) frame.empty else "", about: frame.about, labels: Str.join_with(frame.hits.map(|h| h.label), " / "), guide: BenchPlots.guide(g), linear: BenchPlots.linear_shows_more(g) }
+	}
+	zeros = ["0", "0", "0"]
+	on_log = at(zeros, Log10)
+	mixed = at(["0", "4", "8"], Log10)
+	partial = at(["", "4", "8"], Log10)
+	none = at(["", ""], Linear)
+	positive = [Linear, NormalizedPerX, Log10].map(|scale| at(["2", "4", "8"], scale))
+	on_log.points == 0 and on_log.linear and on_log.guide.is_empty()
+		and on_log.empty == "All 3 sizes recorded zero allocation calls, and a log scale has no place for zero. Use Linear to see the values."
+		and [Linear, NormalizedPerX].map(|scale| at(zeros, scale)).all(|r| r.points == 3 and !r.linear and r.guide.starts_with("All 3 sizes recorded zero allocation calls.") and !r.guide.contains("flat line") and !r.labels.contains("CI"))
+		and mixed.points == 2 and mixed.linear and mixed.about.ends_with("1 of 3 sizes recorded zero allocation calls, and a log scale has no place for zero. Use Linear to see the values.")
+		and partial.points == 2 and !partial.linear and partial.about.ends_with("1 of 3 sizes has no recorded value for allocation calls.")
+		and none.points == 0 and none.guide.is_empty() and none.empty == "All 2 sizes have no recorded value for allocation calls."
+		and positive.all(|r| r.points == 3 and !r.linear and !r.labels.contains("CI") and !r.about.contains(" of 3 sizes"))
+}
+
+## An interval belongs to an estimate. An exact count can only differ.
+expect {
+	row = |lo, hi| [("ci_low", lo), ("ci_high", hi), ("min_val", lo), ("max_val", hi)]
+	BenchPlots.uncertainty(row("0", "0"), "allocs", 1).is_empty()
+		and BenchPlots.uncertainty(row("3", "5"), "allocs", 1) == "3 to 5 across runs"
+		and BenchPlots.uncertainty(row("100", "120"), "cpu_ns", 1) == "95% CI 100 ns to 120 ns"
+}
+
+## A cell of the parameter grid shows zero as a value and a gap as a gap.
+expect {
+	params = [("1", "1"), ("2", "2")].fold([], |out, (id, d)| out.concat([[("case_id", id), ("param_name", "size"), ("param_value", id)], [("case_id", id), ("param_name", "density"), ("param_value", d)]]))
+	data = [("params", params), ("cases", [sized("1", "10", "0", "1"), sized("2", "20", "0", "1")]), ("metrics", [cost("1", "0")])]
+	labels = BenchPlots.grid(data, "size", "density", "ns", "").hits.map(|h| h.label)
+	labels.any(|l| l.ends_with("Wall time per unit 0 ns")) and labels.any(|l| l.ends_with("Wall time not recorded")) and labels.any(|l| l.ends_with("not measured"))
+}

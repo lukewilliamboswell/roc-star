@@ -28,6 +28,45 @@ __declspec(allocate(".SCOVP$A")) const unsigned __int64 __start___sancov_pcs = 0
 __declspec(allocate(".SCOVP$Z")) const unsigned __int64 __stop___sancov_pcs = 0;
 __declspec(thread) size_t __sancov_lowest_stack;
 
+// The C runtime starts with text-mode output, which turns every LF into CR LF.
+// Output is the same bytes on every system, so that a target's name read from
+// --list-targets is one that --target accepts.
+__attribute__((constructor)) static void star_binary_output(void) {
+    (void)_setmode(1, _O_BINARY);
+    (void)_setmode(2, _O_BINARY);
+}
+
+// An application manifest that makes UTF-8 the process's ANSI code page. The
+// host is UTF-8 throughout, and libFuzzer opens files and lists corpora with
+// the ANSI calls: without this a path with a letter outside ASCII, such as a
+// user name, reaches the two in different encodings and the engine refuses to
+// start. The linker takes a program's resources from its .rsrc section; this
+// is a directory with one entry at each level: RT_MANIFEST, 1, language neutral.
+__asm__(
+    ".section .rsrc,\"dr\"\n"
+    ".balign 4\n"
+    "star_resources:\n"
+    ".long 0, 0, 0, 0x10000, 24, 0x80000000 + star_manifest_names - star_resources\n"
+    "star_manifest_names:\n"
+    ".long 0, 0, 0, 0x10000, 1, 0x80000000 + star_manifest_languages - star_resources\n"
+    "star_manifest_languages:\n"
+    ".long 0, 0, 0, 0x10000, 0, star_manifest_entry - star_resources\n"
+    "star_manifest_entry:\n"
+    ".rva star_manifest\n"
+    ".long star_manifest_end - star_manifest, 0, 0\n"
+    "star_manifest:\n"
+    ".ascii \""
+    "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>"
+    "<trustInfo xmlns='urn:schemas-microsoft-com:asm.v3'><security><requestedPrivileges>"
+    "<requestedExecutionLevel level='asInvoker' uiAccess='false'/>"
+    "</requestedPrivileges></security></trustInfo>"
+    "<application xmlns='urn:schemas-microsoft-com:asm.v3'><windowsSettings>"
+    "<activeCodePage xmlns='http://schemas.microsoft.com/SMI/2019/WindowsSettings'>UTF-8</activeCodePage>"
+    "</windowsSettings></application></assembly>\"\n"
+    "star_manifest_end:\n"
+    ".balign 4\n"
+    ".text\n");
+
 static wchar_t *utf8_to_wide(const char *s) {
     if (!s) return NULL;
     int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
@@ -240,14 +279,13 @@ HANDLE star_job_limited(
     limits.BasicLimitInformation.LimitFlags = flags;
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
         !AssignProcessToJobObject(job, child)) {
+        // The caller says why.
+        DWORD error = GetLastError();
         CloseHandle(job);
+        SetLastError(error);
         return NULL;
     }
     return job;
-}
-
-HANDLE star_job(HANDLE child) {
-    return star_job_limited(child, 0, 0);
 }
 
 // -2 means no bytes available yet, 0 means end of stream.
@@ -284,13 +322,49 @@ void star_entry(size_t lo, size_t hi) {
     entry_end = hi;
 }
 
-static size_t walk(CONTEXT *ctx, size_t boundary, size_t *out, size_t cap, int *complete) {
-    size_t n = 0;
+// Steps over a function of this executable that has no unwind record
+// (src/perf/frames_x64.zig): 1 when it did, 0 when the frame is not known, 2
+// for a pc in another module. The registers are the CONTEXT's from Rax to Rip.
+typedef int (*Frames)(DWORD64 *regs, int interrupted, size_t limit);
+static Frames step_without_record;
+void star_frames(Frames step) { step_without_record = step; }
+
+// Whether the instruction before pc is a call. No code below lo is read.
+static int follows_call(size_t pc, size_t lo) {
+    const unsigned char *p = (const unsigned char *)pc;
+    if (pc - lo >= 5 && p[-5] == 0xE8) return 1;
+    // An indirect call: FF, a ModRM byte with 2 in its middle field, then a
+    // SIB byte and a displacement as that byte says.
+    for (size_t len = 2; len <= 7 && len <= pc - lo; len++) {
+        if (p[-(ptrdiff_t)len] != 0xFF) continue;
+        unsigned char modrm = p[1 - (ptrdiff_t)len], mod = modrm >> 6, rm = modrm & 7;
+        if (((modrm >> 3) & 7) != 2) continue;
+        size_t want = 2;
+        if (mod != 3 && rm == 4) {
+            want++;
+            if (len > 2 && mod == 0 && (p[2 - (ptrdiff_t)len] & 7) == 5) want += 4;
+        }
+        if (mod == 1) want++;
+        if (mod == 2 || (mod == 0 && rm == 5)) want += 4;
+        if (want == len) return 1;
+    }
+    return 0;
+}
+
+// As many frames as the other systems walk (max_walk in src/perf/unwind.zig).
+#define MAX_WALK 8192
+
+// Write the return addresses, innermost first. A stack of more than cap
+// frames keeps its innermost and outermost halves; *walked counts them all.
+static size_t walk(CONTEXT *ctx, int interrupted, size_t boundary, size_t *out, size_t cap,
+                   size_t *walked, int *complete) {
+    size_t n = 0, code_start = 0, code_end = 0;
+    const size_t inner = cap / 2, outer = cap - inner;
     *complete = 0;
-    // Sampling may interrupt a prologue or epilogue without valid unwind
-    // metadata. Reject the incomplete walk without faulting the target.
+    // Every read below is bounded. The handler is for a record that Windows
+    // itself follows into memory that is not there.
     __try {
-    while (ctx->Rip && ctx->Rsp < boundary && n < cap) {
+    while (ctx->Rip && ctx->Rsp < boundary && n < MAX_WALK) {
         if (ctx->Rip >= entry_start && ctx->Rip < entry_end) {
             *complete = 1;
             break;
@@ -302,28 +376,59 @@ static size_t walk(CONTEXT *ctx, size_t boundary, size_t *out, size_t cap, int *
             DWORD64 frame;
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx->Rip, fn, ctx, &data, &frame, NULL);
         } else {
-            // A leaf with no unwind metadata has its return PC at RSP.
-            ctx->Rip = *(DWORD64 *)ctx->Rsp;
-            ctx->Rsp += 8;
+            int step = step_without_record ? step_without_record(&ctx->Rax, interrupted, boundary) : 0;
+            if (step == 0) break;
+            if (step == 2) {
+                // Code of a system library without a record is a leaf, which
+                // has its return address at rsp.
+                if ((ctx->Rsp & 7) || boundary - ctx->Rsp < 8) break;
+                ctx->Rip = *(DWORD64 *)ctx->Rsp;
+                ctx->Rsp += 8;
+            }
         }
+        interrupted = 0;
         if (ctx->Rsp <= prev) break;
+        // A return address is in code, after a call. Never report another.
+        if (ctx->Rip < code_start || ctx->Rip >= code_end) {
+            MEMORY_BASIC_INFORMATION region;
+            if (!ctx->Rip || !VirtualQuery((void *)ctx->Rip, &region, sizeof(region)) ||
+                region.State != MEM_COMMIT || !(region.Protect & (PAGE_EXECUTE |
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) break;
+            code_start = (size_t)region.BaseAddress;
+            code_end = code_start + region.RegionSize;
+        }
+        if (!follows_call(ctx->Rip, code_start)) break;
         if (ctx->Rsp >= boundary) {
-            *complete = 1;
+            // Exactly at the boundary: the step returned into the host.
+            *complete = ctx->Rsp == boundary;
             break;
         }
-        // Some Roc functions have no .pdata even when they reserve stack.
-        // Never interpret an arbitrary stack value as a return address.
-        MEMORY_BASIC_INFORMATION region;
-        if (!ctx->Rip || !VirtualQuery((void *)ctx->Rip, &region, sizeof(region)) ||
-            region.State != MEM_COMMIT || !(region.Protect & (PAGE_EXECUTE |
-            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) break;
-        out[n++] = ctx->Rip;
+        out[n < cap ? n : inner + (n - inner) % outer] = ctx->Rip;
+        n++;
     }
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ?
                  EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         *complete = 0;
     }
-    return n;
+    *walked = n;
+    return min(n, cap);
+}
+
+// Put the outer half in order: the walk left it as a ring.
+static void unroll(size_t *out, size_t cap, size_t walked) {
+    if (walked <= cap) return;
+    const size_t inner = cap / 2, outer = cap - inner;
+    size_t turn = (walked - inner) % outer;
+    size_t *ring = out + inner;
+    for (size_t part = 0; part < 3; part++) {
+        // Reverse both parts, then the whole.
+        size_t lo = part == 1 ? turn : 0, hi = part == 0 ? turn : outer;
+        while (lo + 1 < hi) {
+            size_t swap = ring[lo];
+            ring[lo++] = ring[--hi];
+            ring[hi] = swap;
+        }
+    }
 }
 
 int star_function(size_t pc, size_t *bounds) {
@@ -338,17 +443,45 @@ int star_function(size_t pc, size_t *bounds) {
 size_t star_alloc_stack(size_t boundary, size_t *out, size_t cap, int *complete) {
     CONTEXT ctx;
     RtlCaptureContext(&ctx);
-    return walk(&ctx, boundary, out, cap, complete);
+    size_t walked, n = walk(&ctx, 0, boundary, out, cap, &walked, complete);
+    unroll(out, cap, walked);
+    return n;
 }
 
-typedef void (*Sample)(size_t, size_t, size_t *, size_t, int);
+typedef void (*Sample)(size_t pc, size_t bytes, size_t *frames, size_t n, size_t walked, int complete);
 static struct {
     HANDLE thread, stop, target, timer;
     Sample sample;
     volatile const unsigned char *inside;
     const size_t *boundary;
     unsigned interval_us;
+    // In 100 ns: time since the start, with the target paused, and on a CPU.
+    unsigned __int64 started, paused, on_cpu;
 } ticker;
+
+static unsigned __int64 clock_100ns(void) {
+    LARGE_INTEGER now, rate;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&rate);
+    return (unsigned __int64)((double)now.QuadPart * 1e7 / (double)rate.QuadPart);
+}
+
+static unsigned __int64 thread_100ns(HANDLE thread) {
+    ULARGE_INTEGER kernel, user;
+    FILETIME created, exited, k, u;
+    if (!GetThreadTimes(thread, &created, &exited, &k, &u)) return 0;
+    kernel.LowPart = k.dwLowDateTime, kernel.HighPart = k.dwHighDateTime;
+    user.LowPart = u.dwLowDateTime, user.HighPart = u.dwHighDateTime;
+    return kernel.QuadPart + user.QuadPart;
+}
+
+// How long the sampled thread was ready but not running, and how long the
+// sampler paused it, in ns. Call after star_stop_sampler.
+static unsigned __int64 last_waited, last_paused;
+void star_sampler_times(unsigned __int64 *waited, unsigned __int64 *paused) {
+    *waited = last_waited * 100;
+    *paused = last_paused * 100;
+}
 
 static DWORD WINAPI sample_thread(void *unused) {
     (void)unused;
@@ -358,18 +491,21 @@ static DWORD WINAPI sample_thread(void *unused) {
     while (SetWaitableTimer(ticker.timer, &interval, 0, NULL, NULL, FALSE) &&
            WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
         CONTEXT ctx;
-        size_t pc = 0, bytes = 0, frames[1024], n = 0;
+        size_t pc = 0, bytes = 0, frames[1024], n = 0, walked = 0;
         int complete = 0;
+        unsigned __int64 from = clock_100ns();
         if (SuspendThread(ticker.target) == (DWORD)-1) break;
         ctx.ContextFlags = CONTEXT_FULL;
         if (GetThreadContext(ticker.target, &ctx) && *ticker.inside &&
             ctx.Rsp < *ticker.boundary) {
             pc = ctx.Rip;
             bytes = *ticker.boundary - ctx.Rsp;
-            n = walk(&ctx, *ticker.boundary, frames, 1024, &complete);
+            n = walk(&ctx, 1, *ticker.boundary, frames, 1024, &walked, &complete);
         }
         ResumeThread(ticker.target);
-        ticker.sample(pc, bytes, frames, n, complete);
+        ticker.paused += clock_100ns() - from;
+        unroll(frames, 1024, walked);
+        ticker.sample(pc, bytes, frames, n, walked, complete);
     }
     return 0;
 }
@@ -379,6 +515,10 @@ void star_stop_sampler(void) {
         SetEvent(ticker.stop);
         WaitForSingleObject(ticker.thread, INFINITE);
         CloseHandle(ticker.thread);
+        unsigned __int64 wall = clock_100ns() - ticker.started;
+        unsigned __int64 ran = thread_100ns(ticker.target) - ticker.on_cpu + ticker.paused;
+        last_paused = ticker.paused;
+        last_waited = wall > ran ? wall - ran : 0;
     }
     if (ticker.stop) CloseHandle(ticker.stop);
     if (ticker.target) CloseHandle(ticker.target);
@@ -395,8 +535,11 @@ int star_start_sampler(unsigned us, Sample sample, const unsigned char *inside, 
     ticker.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!ticker.timer) ticker.timer = CreateWaitableTimerW(NULL, FALSE, NULL);
     if (ticker.stop && ticker.timer && DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
-        GetCurrentProcess(), &ticker.target, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        GetCurrentProcess(), &ticker.target, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        ticker.started = clock_100ns();
+        ticker.on_cpu = thread_100ns(ticker.target);
         ticker.thread = CreateThread(NULL, 0, sample_thread, NULL, 0, NULL);
+    }
     if (!ticker.thread) star_stop_sampler();
     return ticker.thread != NULL;
 }

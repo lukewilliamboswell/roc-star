@@ -13,20 +13,25 @@
 //! Extraction is all or nothing for each database: a row that cannot be
 //! written (an infinite REAL) or a result over a limit leaves that database
 //! unread, so no verdict is ever given on part of a result. Every database
-//! is read before any recording is checked.
+//! is read before any recording is checked. A query that does not fix the
+//! order of its rows leaves it unread too; see query_order.zig.
 //! One that could not be read is named, the recordings of the others are
 //! still checked, and the command ends with exit code 2: codes 0 and 1 say
 //! that everything asked for was checked.
 //!
 //! An accepted recording is told which of the target's goals it reached, and
 //! the run which goals no recording reached. A recording that was not
-//! accepted reaches no goal.
+//! accepted reaches no goal. When the target declares goals and no accepted
+//! recording reached one, the run is inconclusive, as a campaign is: the
+//! recordings, or the rows the query read, did not exercise the machine.
 
 const std = @import("std");
 const native = @import("native.zig");
 const report_db = @import("report_db.zig");
 const quality = @import("quality_runner.zig");
+const verdicts = @import("verdict.zig");
 const agent = @import("perf/agent.zig");
+const query_order = @import("query_order.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -847,7 +852,7 @@ const usage =
     \\  --query=SQL         SQLite only: the same statement on the command line
     \\  --integrity-file=FILE  SQLite only: SELECT returning lost, ended, and optionally records
     \\  --integrity=SQL     SQLite only: the same statement on the command line
-    \\  --timeout=SECONDS   deadline for the target on each recording (default: 10)
+    \\  --timeout=SECONDS   processor time for each recording (default: 10)
     \\  --query-timeout=SECONDS  deadline for reading each database (default: 60)
     \\  --report-dir=DIR    absent or empty directory for the saved recordings, run.log and report.json
     \\                      (default: a new directory under .roc-star/reports/ in the current directory)
@@ -1017,7 +1022,8 @@ const Checked = struct {
     integrity: Integrity,
     run: quality.SavedInputRun,
 
-    /// `accepted`; `incomplete` when the recording lost records or was cut
+    /// `accepted`; `inconclusive` when the search for hidden steps reached a
+    /// limit; `incomplete` when the recording lost records or was cut
     /// short; `unreadable` when the target could not decode the rows;
     /// `rejected`; or `error` when the worker itself failed.
     fn verdict(self: Checked) []const u8 {
@@ -1025,6 +1031,7 @@ const Checked = struct {
         // target made of it.
         if (self.run.passed()) return if (self.integrity.complete()) "accepted" else "incomplete";
         if (self.infrastructure()) return "error";
+        if (self.undecided() != null) return "inconclusive";
         if (self.told()) |line| {
             if (std.mem.startsWith(u8, line, incomplete_prefix)) return "incomplete";
             if (std.mem.startsWith(u8, line, unreadable_prefix)) return "unreadable";
@@ -1034,6 +1041,16 @@ const Checked = struct {
 
     fn accepted(self: Checked) bool {
         return self.run.passed() and self.integrity.complete();
+    }
+
+    fn undecided(self: Checked) ?[]const u8 {
+        return (self.run.trace orelse return null).undecided;
+    }
+
+    /// The hidden steps an accepted recording needed. Zero when it is
+    /// accepted as it was recorded.
+    fn hiddenSteps(self: Checked) u64 {
+        return if (self.accepted()) (self.run.trace orelse return 0).hidden_steps orelse 0 else 0;
     }
 
     /// The target passed a recording whose header says it is not whole: one
@@ -1049,6 +1066,7 @@ const Checked = struct {
 
     /// The target's own verdict line, when it gave one.
     fn told(self: Checked) ?[]const u8 {
+        if (self.undecided()) |why| return why;
         if (self.run.passed() or self.run.messages.len == 0) return null;
         return verdictLine(self.run.messages[0]);
     }
@@ -1060,7 +1078,10 @@ const Checked = struct {
         return if (self.told() != null) "target verdict" else self.kind();
     }
 
+    /// The worker gave no verdict. One stopped at its deadline did not
+    /// either: a long recording can need more time than it had.
     fn infrastructure(self: Checked) bool {
+        if (self.run.timed_out) return true;
         const finding = self.run.finding_kind orelse return false;
         return std.mem.eql(u8, finding, "infrastructure_error");
     }
@@ -1082,10 +1103,12 @@ fn reasons(allocator: Allocator, checked: Checked, timeout_ms: u64, log_path: []
         out.append(allocator, "the target passed these rows without checking the recording's header, which says so; a target built with Model.trace_target refuses such a recording itself. Replaying the saved file with this target does not repeat this verdict") catch {};
         return out.items;
     }
-    for (checked.run.messages) |message| out.append(allocator, shorten(allocator, verdictLine(message) orelse message, log_path)) catch {};
+    if (checked.undecided()) |why| {
+        out.append(allocator, why) catch {};
+    } else if (!checked.run.timed_out) for (checked.run.messages) |message| out.append(allocator, shorten(allocator, verdictLine(message) orelse message, log_path)) catch {};
     if (out.items.len == 0) {
         out.append(allocator, if (checked.run.timed_out)
-            std.fmt.allocPrint(allocator, "the target did not finish within {d} s; --timeout=SECONDS raises the deadline", .{timeout_ms / 1000}) catch "timeout"
+            std.fmt.allocPrint(allocator, "the target used more than {d} s of processor time; --timeout=SECONDS allows it more", .{timeout_ms / 1000}) catch "timeout"
         else if (std.mem.eql(u8, checked.run.outcome, "rejected"))
             std.fmt.allocPrint(allocator, "the target refused the bytes as an input outside its domain ({s})", .{@tagName(checked.run.reject_reason)}) catch "rejected"
         else if (checked.run.signal) |signal|
@@ -1147,6 +1170,11 @@ pub const GoalSummary = struct {
     recordings: usize = 0,
     accepted: usize = 0,
     inventory: []const GoalCount = &.{},
+
+    /// Goals were declared, recordings were accepted, and none reached one.
+    pub fn exercisedNothing(self: GoalSummary) bool {
+        return self.declared != 0 and self.accepted != 0 and self.reached == 0;
+    }
 };
 
 pub const GoalTally = struct {
@@ -1296,6 +1324,8 @@ const Source = struct {
     /// Its recordings among those of the run.
     first: usize = 0,
     count: usize = 0,
+    /// The rows of those recordings.
+    rows: u64 = 0,
     /// Why none of it was checked. Names the database.
     problem: ?[]const u8 = null,
 };
@@ -1789,6 +1819,9 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
         else => refuse(allocator, source, true, "cannot open the database {s}: {s}", .{ path, @errorName(err) }),
     };
     defer database.close();
+    // One read transaction, so that everything read is one state of a
+    // database that its program may still be writing.
+    database.exec("BEGIN") catch |err| return refuse(allocator, source, true, "cannot read {s}: {s} ({s})", .{ path, database.message(), @errorName(err) });
     // One deadline for everything read from this database.
     const deadline = monotonicMs() + options.query_timeout_ms;
     const damage = database.quickCheck(allocator, @intCast(options.query_timeout_ms)) catch |err| return switch (err) {
@@ -1810,8 +1843,11 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
         error.QueryTimeout => refuse(allocator, source, false, "the query did not finish within {d} s; --query-timeout=SECONDS raises the deadline", .{options.query_timeout_ms / 1000}),
         else => refuse(allocator, source, false, "the query failed: {s} ({s})", .{ database.message(), @errorName(err) }),
     };
-    defer stmt.finalize();
-    for (0..stmt.columns()) |index| {
+    // Finalized before the order is checked: a connection has one deadline.
+    var finalized = false;
+    defer if (!finalized) stmt.finalize();
+    const columns = stmt.columns();
+    for (0..columns) |index| {
         if (std.mem.eql(u8, stmt.columnName(index), split_column)) source.split_by_trace_column = true;
     }
 
@@ -1819,13 +1855,38 @@ fn readSource(allocator: Allocator, source: *Source, sql: [:0]const u8, integrit
     const kept = sink.paths.items.len;
     var origin = from;
     origin.header = .{ .integrity = integrity, .meta = meta };
-    return extract(allocator, stmt, origin, limits, sink, &problem) catch |err| {
+    const recordings = extract(allocator, stmt, origin, limits, sink, &problem) catch |err| {
         // Nothing half-written is left to be mistaken for a recording.
         sink.forget(kept);
         // A disk that cannot be written fails every database after this one.
         if (err == error.CannotWriteRecording) fail("cannot write a recording under {s}", .{output.recordings_dir});
         return refuse(allocator, source, false, "{s}", .{explain(allocator, err, &problem, database, options, limits)});
     };
+    stmt.finalize();
+    finalized = true;
+
+    // A recording of one row has one order.
+    const ordered_rows = for (recordings) |recording| {
+        if (recording.rows > 1) break true;
+    } else false;
+    if (!ordered_rows) return recordings;
+    const order = query_order.check(allocator, database, sql, columns, allowance(monotonicMs() + options.query_timeout_ms, limits)) catch |err| {
+        sink.forget(kept);
+        if (err == error.QueryTimeout) return refuse(allocator, source, false, "reading the query again, to check that it fixes the order of its rows, did not finish within {d} s; --query-timeout=SECONDS raises the deadline", .{options.query_timeout_ms / 1000});
+        return refuse(allocator, source, false, "cannot check that the query fixes the order of its rows: {s} ({s})", .{ database.message(), @errorName(err) });
+    };
+    const advice: []const u8 = if (source.split_by_trace_column) "ORDER BY " ++ split_column ++ ", seq" else "ORDER BY seq";
+    switch (order) {
+        .fixed => return recordings,
+        .unordered => {
+            sink.forget(kept);
+            return refuse(allocator, source, false, "the query has no ORDER BY of its own, so SQLite may return its rows in any order, and a verdict depends on their order. End the query with an ORDER BY on the column that numbers the records, such as {s}. An ORDER BY inside a subquery, a WITH or an OVER does not count", .{advice});
+        },
+        .tied => |row| {
+            sink.forget(kept);
+            return refuse(allocator, source, false, "the query does not fix the order of its rows: two more reads of it differ from row {d} on. Rows that are equal in every ORDER BY column may come in any order, and a verdict depends on their order. Add a column that tells every row apart to the end of the ORDER BY, such as {s}, and select no value that changes from one read to the next", .{ row, advice });
+        },
+    }
 }
 
 /// What one statement on a database may use of the deadline and the limits.
@@ -1862,6 +1923,8 @@ const ReportRecording = struct {
     /// Empty for a recording that was not accepted.
     goals_reached: []const []const u8,
     goals_unreached: []const []const u8,
+    /// What an accepted recording's target said of how it accepted it.
+    acceptance: ?quality.TraceFacts = null,
     log: struct { path: []const u8 = "run.log", offset: u64, length: u64 },
 };
 
@@ -1872,6 +1935,9 @@ const ReportDatabase = struct {
     recordings: usize,
     @"error": ?[]const u8,
     split_by_trace_column: bool,
+    /// The rows the query read from it, over all its recordings.
+    /// `integrity.records` is how many records it holds.
+    rows: u64,
     integrity: ?Integrity,
     meta: std.json.ArrayHashMap([]const u8),
 };
@@ -1900,7 +1966,11 @@ const Report = struct {
     incomplete: usize,
     unreadable: usize,
     errors: usize,
+    /// Recordings whose search for hidden steps reached a limit.
+    inconclusive: usize = 0,
     vacuous_recordings: usize = 0,
+    /// Accepted recordings that need steps they do not hold.
+    needed_hidden_steps: usize = 0,
     goals: GoalSummary,
     recordings: []const ReportRecording,
     configuration: struct { timeout_ms: u64, query_timeout_ms: u64, leak_detection: bool },
@@ -1915,10 +1985,50 @@ fn plural(count: usize, comptime one: []const u8, comptime many: []const u8) []c
     return if (count == 1) one else many;
 }
 
+/// The exit code and outcome of a run. No recording reaching any declared
+/// goal is not a finding, nor is a recording that could not be decided:
+/// nothing says that the program is wrong.
+fn conclude(failed: bool, refused: bool, undecided: bool, goals: GoalSummary) struct { code: u8, outcome: []const u8 } {
+    if (failed) return .{ .code = 2, .outcome = "infrastructure_error" };
+    if (refused) return .{ .code = 1, .outcome = "finding" };
+    if (undecided or goals.exercisedNothing()) return .{ .code = 1, .outcome = "inconclusive" };
+    return .{ .code = 0, .outcome = "passed" };
+}
+
+/// The stdout verdicts of recordings, held back while no recording has
+/// reached a goal: until one does, an accepted recording may yet belong to a
+/// run that exercised nothing, which must not say `passed`.
+const Spoken = struct {
+    allocator: Allocator,
+    held: std.ArrayList(struct { name: []const u8, verdict: verdicts.Verdict, why: []const u8 }) = .empty,
+    /// Whether an accepted recording can be called passed at once.
+    settled: bool,
+
+    fn say(self: *Spoken, name: []const u8, verdict: verdicts.Verdict, why: []const u8) void {
+        self.held.append(self.allocator, .{ .name = name, .verdict = verdict, .why = why }) catch fail("out of memory", .{});
+        if (self.settled) self.flush();
+    }
+
+    fn settle(self: *Spoken) void {
+        self.settled = true;
+        self.flush();
+    }
+
+    fn flush(self: *Spoken) void {
+        for (self.held.items) |one| if (one.verdict == .passed and !self.settled)
+            sayVerdict(self.allocator, one.name, .inconclusive, no_goal_reached)
+        else
+            sayVerdict(self.allocator, one.name, one.verdict, one.why);
+        self.held.clearRetainingCapacity();
+    }
+};
+
+const no_goal_reached = "The rules held, but no recording reached any of the target's goals, so they were hardly tested";
+
 /// Run the command and exit: 0 when every recording of every database was
-/// accepted, 1 when one was rejected, incomplete or unreadable, 2 when the
-/// command could not do all of its work, which includes a database it could
-/// not read.
+/// accepted, 1 when one was rejected, incomplete or unreadable or when no
+/// recording reached any of the target's goals, 2 when the command could not
+/// do all of its work, which includes a database it could not read.
 pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const allocator = arena.allocator();
@@ -1947,7 +2057,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
             readSource(allocator, source, sql.?, integrity_sql, options, limits, origin, &output, &sink)) catch {
             unread += 1;
             // An agent's report names it among the findings.
-            if (!agent.enabled) writeProblem(source.problem.?);
+            if (!agent.enabled) {
+                writeProblem(source.problem.?);
+                sayVerdict(allocator, label, .@"error", unreadReason(source.*));
+            }
             continue;
         };
         source.first = recordings.items.len;
@@ -1956,6 +2069,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
             recordings.append(allocator, recording) catch fail("out of memory", .{});
             owners.append(allocator, index) catch fail("out of memory", .{});
             bytes += recording.bytes;
+            source.rows += recording.rows;
         }
     }
     if (recordings.items.len == 0) {
@@ -1977,7 +2091,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
     var incomplete: usize = 0;
     var unreadable: usize = 0;
     var errors: usize = 0;
+    var undecided: usize = 0;
     var vacuous_recordings: usize = 0;
+    var needed_hidden_steps: usize = 0;
+    var spoken = Spoken{ .allocator = allocator, .settled = inventory.len == 0 };
     for (recordings.items, checked, 0..) |recording, *slot, index| {
         const path = sink.paths.items[index];
         const worker_run = quality.runSavedInput(allocator, executable, path, result_path, log_path, options.timeout_ms, options.detect_leaks) catch |err|
@@ -1986,20 +2103,27 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
         const verdict = slot.verdict();
         if (slot.accepted()) {
             accepted += 1;
+            if (slot.hiddenSteps() != 0) needed_hidden_steps += 1;
             if (inventory.len != 0 and slot.goalsReached().len == 0) vacuous_recordings += 1;
         }
         if (std.mem.eql(u8, verdict, "error")) errors += 1;
         if (std.mem.eql(u8, verdict, "incomplete")) incomplete += 1;
         if (std.mem.eql(u8, verdict, "unreadable")) unreadable += 1;
+        if (std.mem.eql(u8, verdict, "inconclusive")) undecided += 1;
         tally.add(recording.name, if (slot.accepted()) slot.goalsReached() else null);
-        if (!agent.enabled) printVerdict(allocator, slot.*, target_name, inventory, log_path, options);
+        if (!agent.enabled) {
+            if (slot.goalsReached().len != 0) spoken.settle();
+            printVerdict(allocator, slot.*, target_name, inventory, log_path, options, &spoken);
+        }
     }
+    spoken.flush();
     const total = recordings.items.len;
-    const rejected = total - accepted - errors - incomplete - unreadable;
+    const rejected = total - accepted - errors - undecided - incomplete - unreadable;
     const refused = rejected + incomplete + unreadable;
-    const exit_code: u8 = if (errors != 0 or unread != 0) 2 else if (refused != 0) 1 else 0;
-    const outcome: []const u8 = if (exit_code == 2) "infrastructure_error" else if (exit_code == 1) "finding" else "passed";
     const goals = tally.summary(allocator) catch fail("out of memory", .{});
+    const conclusion = conclude(errors != 0 or unread != 0, refused != 0, undecided != 0, goals);
+    const exit_code = conclusion.code;
+    const outcome = conclusion.outcome;
 
     const report_recordings = allocator.alloc(ReportRecording, checked.len) catch fail("out of memory", .{});
     for (checked, report_recordings) |one, *entry| entry.* = .{
@@ -2020,6 +2144,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
         .integrity = one.integrity,
         .goals_declared = inventory.len,
         .goals_reached = one.goalsReached(),
+        .acceptance = if (one.accepted()) one.run.trace else null,
         .goals_unreached = unreachedOf(allocator, inventory, one.goalsReached()) catch fail("out of memory", .{}),
         .log = .{ .offset = one.run.log_offset, .length = one.run.log_length },
     };
@@ -2032,6 +2157,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
             .path = source.path,
             .label = source.label,
             .recordings = source.count,
+            .rows = source.rows,
             .@"error" = source.problem,
             .split_by_trace_column = source.split_by_trace_column,
             .integrity = source.integrity,
@@ -2063,7 +2189,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
         .incomplete = incomplete,
         .unreadable = unreadable,
         .errors = errors,
+        .inconclusive = undecided,
         .vacuous_recordings = vacuous_recordings,
+        .needed_hidden_steps = needed_hidden_steps,
         .goals = goals,
         .recordings = report_recordings,
         .configuration = .{ .timeout_ms = options.timeout_ms, .query_timeout_ms = options.query_timeout_ms, .leak_detection = options.detect_leaks },
@@ -2082,9 +2210,17 @@ pub fn run(argc: usize, argv: [*][*:0]u8, target_name: []const u8) noreturn {
         var summary: std.ArrayList(u8) = .empty;
         appendGoalSummary(&summary, allocator, goals, options.detailed);
         appendRunSummary(&summary, allocator, report, sources, report_path);
-        writeFd(1, summary.items);
+        writeFd(2, summary.items);
     }
     std.c._exit(exit_code);
+}
+
+/// Why a source gave no recording, without the path that its verdict's name
+/// already stands for.
+fn unreadReason(source: Source) []const u8 {
+    const problem = source.problem.?;
+    if (std.mem.startsWith(u8, problem, source.path) and std.mem.startsWith(u8, problem[source.path.len..], ": ")) return problem[source.path.len + 2 ..];
+    return problem;
 }
 
 fn writeProblem(problem: []const u8) void {
@@ -2109,9 +2245,19 @@ fn appendRunSummary(out: *std.ArrayList(u8), allocator: Allocator, report: Repor
         out.print(allocator, "{d} of {d} {s}", .{ sources.len - report.databases_unread, sources.len, if (is_itf) "trace files" else "databases" }) catch {};
     } else out.print(allocator, "{d} {s}", .{ sources.len, if (is_itf) "trace files" else "databases" }) catch {};
     out.print(allocator, ": {d} accepted, {d} rejected, {d} incomplete, {d} unreadable", .{ report.accepted, report.rejected, report.incomplete, report.unreadable }) catch {};
+    if (report.inconclusive != 0) out.print(allocator, ", {d} inconclusive", .{report.inconclusive}) catch {};
     if (report.errors != 0) out.print(allocator, ", {d} not checked", .{report.errors}) catch {};
     if (report.databases_unread != 0) out.print(allocator, "; {d} {s} not read", .{ report.databases_unread, if (is_itf) plural(report.databases_unread, "trace file", "trace files") else plural(report.databases_unread, "database", "databases") }) catch {};
     if (report.goals.declared != 0) out.print(allocator, "; reached {d} of {d} goals{s}", .{ report.goals.reached, report.goals.declared, if (report.goals.accepted == 0) " (only an accepted recording reaches one)" else "" }) catch {};
+    if (!is_itf) {
+        const start = out.items.len;
+        out.appendSlice(allocator, "; ") catch {};
+        const empty = out.items.len;
+        appendRowsRead(out, allocator, sources);
+        if (out.items.len == empty) out.shrinkRetainingCapacity(start);
+    }
+    if (report.needed_hidden_steps != 0) out.print(allocator, "; {d} accepted only with hidden steps", .{report.needed_hidden_steps}) catch {};
+    if (inconclusiveGoals(report)) out.print(allocator, "\nInconclusive: {s}. Check that the query selects the records the goals need, or record a run that reaches one", .{no_goal_reached}) catch {};
     out.print(allocator, "\nReport: {s}\n", .{report_path}) catch {};
 }
 
@@ -2121,12 +2267,7 @@ fn sqlError(database: report_db.Database) ?[]const u8 {
     return if (std.mem.eql(u8, text, "not an error")) null else text;
 }
 
-fn monotonicMs() u64 {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var now: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &now) != 0) return 0;
-    return @as(u64, @intCast(now.sec)) * 1000 + @as(u64, @intCast(now.nsec)) / 1_000_000;
-}
+const monotonicMs = native.nowMs;
 
 fn replayCommand(allocator: Allocator, target_name: []const u8, path: []const u8, for_agent: bool) []const u8 {
     const parts: []const []const u8 = if (for_agent) &.{ "replay", path, agent.flag } else &.{ "replay", path };
@@ -2137,10 +2278,46 @@ fn replayCommand(allocator: Allocator, target_name: []const u8, path: []const u8
 /// `VERDICT<TAB>NAME<TAB>N rows<TAB>N bytes<TAB>SAVED FILE<TAB>NOTE`. Under
 /// an accepted recording, the goals it reached; under any other, the
 /// target's failure message and the command that repeats it. All indented.
-fn printVerdict(allocator: Allocator, checked: Checked, target_name: []const u8, inventory: []const []const u8, log_path: []const u8, options: Options) void {
+/// These lines go to stderr, and the recording's verdict to stdout.
+fn printVerdict(allocator: Allocator, checked: Checked, target_name: []const u8, inventory: []const []const u8, log_path: []const u8, options: Options, spoken: *Spoken) void {
     var out: std.ArrayList(u8) = .empty;
-    appendVerdict(&out, allocator, checked, inventory, options.detailed, options.resolved_format == .itf, reasons(allocator, checked, options.timeout_ms, log_path), replayCommand(allocator, target_name, checked.path, false));
-    writeFd(1, out.items);
+    const why = reasons(allocator, checked, options.timeout_ms, log_path);
+    appendVerdict(&out, allocator, checked, inventory, options.detailed, options.resolved_format == .itf, why, replayCommand(allocator, target_name, checked.path, false));
+    writeFd(2, out.items);
+    spoken.say(displayName(allocator, checked.recording.name), stdoutVerdict(checked.verdict()), stdoutReason(allocator, checked, why));
+}
+
+fn sayVerdict(allocator: Allocator, name: []const u8, verdict: verdicts.Verdict, why: []const u8) void {
+    verdicts.say(verdicts.format(allocator, name, verdict, why, null) catch return);
+}
+
+/// A recording that is not whole decides nothing about the program.
+fn stdoutVerdict(verdict: []const u8) verdicts.Verdict {
+    if (std.mem.eql(u8, verdict, "accepted")) return .passed;
+    if (std.mem.eql(u8, verdict, "rejected")) return .failed;
+    if (std.mem.eql(u8, verdict, "incomplete") or std.mem.eql(u8, verdict, "inconclusive")) return .inconclusive;
+    return .@"error";
+}
+
+fn stdoutReason(allocator: Allocator, checked: Checked, why: []const []const u8) []const u8 {
+    if (checked.accepted()) return "";
+    // The target's own words, or the database's account of its recording.
+    if (checked.told()) |line| return line;
+    if (!checked.integrity.complete()) {
+        var buffer: [160]u8 = undefined;
+        const fault = checked.integrity.fault(&buffer);
+        if (fault.len > 0) return allocator.dupe(u8, fault) catch "the recording is not whole";
+    }
+    return verdicts.reason(allocator, checked.kind(), why) catch "out of memory";
+}
+
+test "a recording that is not whole never reads as passed" {
+    try std.testing.expectEqual(verdicts.Verdict.passed, stdoutVerdict("accepted"));
+    try std.testing.expectEqual(verdicts.Verdict.failed, stdoutVerdict("rejected"));
+    try std.testing.expectEqual(verdicts.Verdict.inconclusive, stdoutVerdict("incomplete"));
+    try std.testing.expectEqual(verdicts.Verdict.inconclusive, stdoutVerdict("inconclusive"));
+    try std.testing.expectEqual(verdicts.Verdict.@"error", stdoutVerdict("unreadable"));
+    try std.testing.expectEqual(verdicts.Verdict.@"error", stdoutVerdict("error"));
 }
 
 fn appendVerdict(out: *std.ArrayList(u8), allocator: Allocator, checked: Checked, inventory: []const []const u8, detailed: bool, is_itf: bool, why: []const []const u8, replay: []const u8) void {
@@ -2150,12 +2327,44 @@ fn appendVerdict(out: *std.ArrayList(u8), allocator: Allocator, checked: Checked
             out.print(allocator, "reached {d} of {d} goals\n", .{ checked.goalsReached().len, inventory.len }) catch {};
             appendRecordingGoals(out, allocator, inventory, checked.goalsReached(), detailed);
         } else out.appendSlice(allocator, "no goals declared\n") catch {};
+        appendAcceptance(out, allocator, checked, "  ");
         return;
     }
     out.print(allocator, "{s}\n", .{checked.note()}) catch {};
     for (why) |message| out.print(allocator, "  {s}\n", .{message}) catch {};
     // A target that ignores the header passes the saved file too.
     if (!checked.unguarded()) out.print(allocator, "  {s}: {s}\n", .{ if (is_itf) "reproduce standalone" else "repeat without the database", replay }) catch {};
+}
+
+const snapshot_note = "Its start state was read from row 1, so the rules hold from there on. Whether the machine can reach that state from `init` was not checked";
+
+/// What qualifies an accepted recording, one line each.
+fn appendAcceptance(out: *std.ArrayList(u8), allocator: Allocator, checked: Checked, indent: []const u8) void {
+    const facts = checked.run.trace orelse return;
+    if (facts.from_snapshot) out.print(allocator, "{s}{s}\n", .{ indent, snapshot_note }) catch {};
+    const steps = facts.hidden_steps orelse return;
+    if (steps == 0) {
+        out.print(allocator, "{s}It needed no hidden step\n", .{indent}) catch {};
+    } else out.print(allocator, "{s}It is allowed only with {d} hidden {s}, the fewest that explain it, for its {d} rows. Without {s}: {s}\n", .{ indent, steps, plural(@intCast(steps), "step", "steps"), checked.recording.rows, if (steps == 1) "it" else "them", facts.without_hidden }) catch {};
+}
+
+/// Whether a run that found nothing wrong also reached no goal.
+fn inconclusiveGoals(report: Report) bool {
+    return std.mem.eql(u8, report.outcome, "inconclusive") and report.goals.exercisedNothing();
+}
+
+/// How much of what the databases hold the query read, as a clause. Empty
+/// when a database does not say how many records it holds. The two are
+/// counted apart: a query may join tables or leave records out.
+fn appendRowsRead(out: *std.ArrayList(u8), allocator: Allocator, sources: []const Source) void {
+    var rows: u64 = 0;
+    var records: u64 = 0;
+    for (sources) |source| {
+        if (source.problem != null) continue;
+        rows += source.rows;
+        records +|= (source.integrity orelse return).records orelse return;
+    }
+    out.print(allocator, "the query read {d} {s} of {d} {s}", .{ rows, plural(@intCast(rows), "row", "rows"), records, plural(@intCast(records), "record", "records") }) catch {};
 }
 
 fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, sources: []const Source, target_name: []const u8, argc: usize, argv: [*][*:0]u8, log_path: []const u8, report_path: []const u8, options: Options) void {
@@ -2173,7 +2382,7 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         const first = for (checked) |one| {
             if (!one.accepted()) break one;
         } else checked[0];
-        doc.p("{d} of {d} {s} not accepted ({d} rejected, {d} incomplete, {d} unreadable), first {s} ({s})", .{ refused, total, plural(total, "recording", "recordings"), report.rejected, report.incomplete, report.unreadable, agent.shellWord(allocator, displayName(allocator, first.recording.name)), first.note() });
+        doc.p("{d} of {d} {s} not accepted ({d} rejected, {d} incomplete, {d} unreadable, {d} inconclusive), first '{s}' ({s})", .{ refused, total, plural(total, "recording", "recordings"), report.rejected, report.incomplete, report.unreadable, report.inconclusive, displayName(allocator, first.recording.name), first.note() });
     }
     if (report.databases_unread != 0) doc.p("; {d} of {d} {s} not read", .{ report.databases_unread, sources.len, src_many });
     if (report.goals.declared != 0) doc.p("; {d} of {d} goals reached", .{ report.goals.reached, report.goals.declared });
@@ -2199,13 +2408,15 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         refused_shown += 1;
         if (refused_shown > shown_limit) continue;
         shown += 1;
-        doc.p("{d}. recording {s} {s} ({s})\n", .{ shown, agent.shellWord(allocator, displayName(allocator, one.recording.name)), one.verdict(), one.note() });
+        doc.p("{d}. recording '{s}' {s} ({s})\n", .{ shown, displayName(allocator, one.recording.name), one.verdict(), one.note() });
         for (reasons(allocator, one, options.timeout_ms, log_path)) |message| doc.p("- message: {s}\n", .{message});
         doc.p("- saved recording: `{s}` ({d} rows, {d} bytes)\n", .{ one.path, one.recording.rows, one.recording.bytes });
         if (!one.unguarded()) doc.command(if (is_itf) "reproduce standalone" else "reproduce without the database", replayCommand(allocator, target_name, one.path, true));
     }
     if (refused_shown > shown_limit) doc.p("- and {d} more recordings not accepted, listed in `{s}`\n", .{ refused_shown - shown_limit, report_path });
-    if (shown == 0) doc.raw("- none\n");
+    if (inconclusiveGoals(report)) {
+        doc.p("- {s}. Check that the query selects the records the goals need, or record a run that reaches one.\n", .{no_goal_reached});
+    } else if (shown == 0) doc.raw("- none\n");
 
     doc.section("Limits");
     if (is_itf) {
@@ -2213,7 +2424,22 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
         if (report.itf_loop) |loop_idx| doc.p("- itf_loop: {d}\n", .{loop_idx});
     } else {
         doc.raw("- A verdict covers the rows the query returned. The header of each saved recording is what its database says of itself (`records`, `lost`, `ended`), and a recording that lost records or did not end is `incomplete`; a database whose own account is wrong is not caught.\n");
+        var read: std.ArrayList(u8) = .empty;
+        appendRowsRead(&read, allocator, sources);
+        if (read.items.len != 0) doc.p("- {s}. No verdict covers a record the query left out.\n", .{read.items});
     }
+    var qualified: usize = 0;
+    for (checked) |one| {
+        if (!one.accepted()) continue;
+        var lines: std.ArrayList(u8) = .empty;
+        appendAcceptance(&lines, allocator, one, "");
+        if (lines.items.len == 0) continue;
+        qualified += 1;
+        if (qualified > shown_limit) continue;
+        var each = std.mem.tokenizeScalar(u8, lines.items, '\n');
+        while (each.next()) |line| doc.p("- '{s}' was accepted. {s}.\n", .{ displayName(allocator, one.recording.name), line });
+    }
+    if (qualified > shown_limit) doc.p("- and {d} more accepted recordings with such a note; `acceptance` in `{s}` has each.\n", .{ qualified - shown_limit, report_path });
     // Goals left unreached are what the recordings did not exercise of the
     // machine, which is a limit of these verdicts and not a finding.
     const goals = report.goals;
@@ -2248,7 +2474,7 @@ fn printAgent(allocator: Allocator, report: Report, checked: []const Checked, so
             if (listed > shown_limit) continue;
             var names: std.ArrayList(u8) = .empty;
             appendNames(&names, allocator, one.goalsReached(), line_goal_limit);
-            doc.p("- {s} was accepted and reached {d} of {d} goals{s}{s}; it did not exercise the others.\n", .{ agent.shellWord(allocator, displayName(allocator, one.recording.name)), one.goalsReached().len, goals.declared, if (names.items.len != 0) ": " else "", names.items });
+            doc.p("- '{s}' was accepted and reached {d} of {d} goals{s}{s}; it did not exercise the others.\n", .{ displayName(allocator, one.recording.name), one.goalsReached().len, goals.declared, if (names.items.len != 0) ": " else "", names.items });
         }
         if (listed > shown_limit) doc.p("- and {d} more accepted recordings left goals unreached; `{s}` lists what each reached.\n", .{ listed - shown_limit, report_path });
     }
@@ -2353,15 +2579,15 @@ test "a trace target's first line is its verdict, and a decode failure is told a
     const recording = Recording{ .name = "run", .rows = 1, .bytes = 2, .sha256 = @splat(0) };
     const verdictOf = struct {
         fn of(one: Recording, outcome: []const u8, finding: ?[]const u8, messages: []const []const u8) []const u8 {
-            return (Checked{ .recording = one, .path = "", .integrity = whole_recording, .run = .{ .outcome = outcome, .finding_kind = finding, .messages = messages } }).verdict();
+            return (Checked{ .recording = one, .path = "", .integrity = whole_recording, .run = .{ .timed_out = std.mem.eql(u8, outcome, "timeout"), .outcome = outcome, .finding_kind = finding, .messages = messages } }).verdict();
         }
     }.of;
     try testing.expectEqualStrings("accepted", verdictOf(recording, "passed", null, &.{}));
     try testing.expectEqualStrings("rejected", verdictOf(recording, "failed", "roc_crash", &.{"[roc crashed] recording rejected: Unfinished after 2 events; state: 2"}));
     try testing.expectEqualStrings("unreadable", verdictOf(recording, "failed", "roc_crash", &.{"[roc crashed] recording unreadable: line 3: Missing field: seq"}));
-    // A target that reports some other way, and a worker that only timed out.
+    // A target that reports some other way, and a worker that was stopped.
     try testing.expectEqualStrings("rejected", verdictOf(recording, "failed", "roc_crash", &.{"[roc crashed] Violated({ rule: \"x\" })"}));
-    try testing.expectEqualStrings("rejected", verdictOf(recording, "timeout", "timeout", &.{}));
+    try testing.expectEqualStrings("error", verdictOf(recording, "timeout", "timeout", &.{}));
     try testing.expectEqualStrings("error", verdictOf(recording, "failed", "infrastructure_error", &.{"roc-star: FileNotFound"}));
 
     try testing.expectEqualStrings("recording rejected: Refused({ at: 2 })", verdictLine("[roc crashed] recording rejected: Refused({ at: 2 })").?);
@@ -2369,6 +2595,18 @@ test "a trace target's first line is its verdict, and a decode failure is told a
     // message, or without the crash marker, are not.
     try testing.expectEqual(null, verdictLine("[roc crashed] decode: recording unreadable: x"));
     try testing.expectEqual(null, verdictLine("recording rejected: said by something else"));
+}
+
+test "a recording that a limit left undecided is neither accepted nor rejected" {
+    const undecided = Checked{
+        .recording = .{ .name = "run", .rows = 1, .bytes = 2, .sha256 = @splat(0) },
+        .path = "",
+        .integrity = whole_recording,
+        .run = .{ .outcome = "rejected", .trace = .{ .undecided = "recording inconclusive: why" } },
+    };
+    try testing.expectEqualStrings("inconclusive", undecided.verdict());
+    try testing.expect(!undecided.accepted());
+    try testing.expectEqualStrings("recording inconclusive: why", undecided.told().?);
 }
 
 test "a saved file's name keeps what is safe in the recording's name" {
@@ -2486,6 +2724,36 @@ test "without a trace column every row is one recording named after the database
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(expected, &digest, .{});
     try testing.expectEqualSlices(u8, &digest, &recordings[0].sha256);
+}
+
+test "rows that tie, or that only a subquery orders, have no fixed order" {
+    var db = try TestDatabase.init(job_schema);
+    defer db.deinit();
+    const Case = struct { sql: [:0]const u8, order: query_order.Order };
+    for ([_]Case{
+        .{ .sql = "SELECT name FROM trace ORDER BY seq", .order = .fixed },
+        .{ .sql = "SELECT name FROM trace ORDER BY seq DESC LIMIT 3 -- the last ones", .order = .fixed },
+        .{ .sql = "SELECT run, name FROM trace ORDER BY run, seq;", .order = .fixed },
+        // Rows 1 and 4 tie, and nothing tells them apart.
+        .{ .sql = "SELECT name FROM trace ORDER BY name", .order = .fixed },
+        .{ .sql = "SELECT run, seq FROM trace ORDER BY run", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq, name FROM trace ORDER BY name", .order = .{ .tied = 2 } },
+        // Which rows the LIMIT keeps is not fixed either.
+        .{ .sql = "SELECT seq FROM trace ORDER BY run LIMIT 2", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq FROM trace ORDER BY 1 + 0", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq FROM trace WHERE run = 'a' UNION ALL SELECT seq FROM trace WHERE run = 'b' ORDER BY seq", .order = .fixed },
+        .{ .sql = "SELECT row_number() OVER () AS n, seq FROM trace ORDER BY 1", .order = .{ .tied = 1 } },
+        .{ .sql = "SELECT seq FROM trace", .order = .unordered },
+        .{ .sql = "SELECT seq FROM (SELECT seq FROM trace ORDER BY seq)", .order = .unordered },
+    }) |case| {
+        const columns: usize = blk: {
+            const stmt = try db.database.prepareExtraction(case.sql, .{ .deadline_ms = 10_000, .max_value_bytes = 1024 });
+            defer stmt.finalize();
+            break :blk stmt.columns();
+        };
+        errdefer std.debug.print("{s}\n", .{case.sql});
+        try testing.expectEqual(case.order, try query_order.check(db.arena.allocator(), db.database, case.sql, columns, .{ .deadline_ms = 10_000, .max_value_bytes = 1024 }));
+    }
 }
 
 test "consecutive rows with one trace value form a recording and the column is left out" {
@@ -2897,6 +3165,9 @@ test "a recording that is not whole is never accepted, whatever the target makes
     const told = Checked{ .recording = recording, .path = "r/0001-run.recording", .integrity = lost, .run = .{ .outcome = "failed", .finding_kind = "roc_crash", .messages = &.{"[roc crashed] recording incomplete: lost 3 of 679 records"} } };
     try testing.expectEqualStrings("incomplete", told.verdict());
     try testing.expectEqualStrings("target verdict", told.note());
+    // A crash that is no verdict is named as the crash that it is.
+    const crashed = Checked{ .recording = recording, .path = "r/0001-run.recording", .integrity = whole_recording, .run = .{ .outcome = "failed", .finding_kind = "roc_crash", .messages = &.{"[roc crashed] Integer addition overflowed"} } };
+    try testing.expectEqualStrings("roc_crash", crashed.note());
     try testing.expect(!told.accepted() and !told.unguarded());
     const told_why = reasons(allocator, told, 10_000, "run.log");
     try testing.expectEqual(@as(usize, 1), told_why.len);
@@ -3151,6 +3422,40 @@ test "the last lines count every verdict and name each database that was not rea
     out.clearRetainingCapacity();
     appendRunSummary(&out, allocator, testReport(recordings[0..1], .{ 1, 0, 0, 0, 0 }, 0, .{}), &one, "r.json");
     try testing.expectEqualStrings("validate: 1 recording from capture.sqlite: 1 accepted, 0 rejected, 0 incomplete, 0 unreadable\nReport: r.json\n", out.items);
+}
+
+test "a run whose recordings reached no goal is inconclusive, and never a finding" {
+    const none = GoalSummary{ .declared = 2, .accepted = 1, .recordings = 1 };
+    try testing.expectEqualStrings("inconclusive", conclude(false, false, false, none).outcome);
+    try testing.expectEqual(@as(u8, 1), conclude(false, false, false, none).code);
+    try testing.expectEqual(@as(u8, 0), conclude(false, false, false, .{ .declared = 2, .reached = 1, .accepted = 1, .recordings = 1 }).code);
+    try testing.expectEqualStrings("inconclusive", conclude(false, false, true, .{ .accepted = 1, .recordings = 2 }).outcome);
+    try testing.expectEqual(@as(u8, 1), conclude(false, false, true, .{ .accepted = 1, .recordings = 2 }).code);
+    // Without goals there is nothing to reach.
+    try testing.expectEqual(@as(u8, 0), conclude(false, false, false, .{ .accepted = 1, .recordings = 1 }).code);
+    try testing.expectEqualStrings("finding", conclude(false, true, true, none).outcome);
+    try testing.expectEqual(@as(u8, 2), conclude(true, true, true, none).code);
+}
+
+test "the last lines say how many records the query read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const sources = [_]Source{
+        .{ .path = "a.sqlite", .label = "a", .rows = 1, .integrity = .{ .records = 5, .lost = 0, .ended = 1 } },
+        .{ .path = "b.sqlite", .label = "b", .problem = "damaged" },
+        .{ .path = "c.sqlite", .label = "c", .rows = 2, .integrity = .{ .records = 7, .lost = 0, .ended = 1 } },
+        .{ .path = "d.sqlite", .label = "d", .rows = 2, .integrity = .{ .records = null, .lost = 0, .ended = 1 } },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    appendRowsRead(&out, allocator, sources[0..1]);
+    try testing.expectEqualStrings("the query read 1 row of 5 records", out.items);
+    out.clearRetainingCapacity();
+    appendRowsRead(&out, allocator, sources[0..3]);
+    try testing.expectEqualStrings("the query read 3 rows of 12 records", out.items);
+    out.clearRetainingCapacity();
+    appendRowsRead(&out, allocator, &sources);
+    try testing.expectEqualStrings("", out.items);
 }
 
 test "convertItfToRecording enforces ADR-015 strictly and emits canonical sorted JSONL" {

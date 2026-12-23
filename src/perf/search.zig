@@ -13,7 +13,7 @@
 //! * `TARGET cost PATH...`: measure saved inputs in-process.
 //!
 //! Options reach every process of a campaign (supervisor, exploration worker,
-//! single-input workers, libFuzzer's minimizer re-executions) through the
+//! single-input workers, the searches of `minimize`) through the
 //! `ROC_STAR_PERF` environment variable; see `configure`.
 
 const std = @import("std");
@@ -23,6 +23,7 @@ const abi = @import("../roc_platform_abi.zig");
 const counters = @import("counters.zig");
 const budget = @import("budget.zig");
 const agent = @import("agent.zig");
+const commands = @import("../commands.zig");
 
 // ---------------------------------------------------------------------------
 // Metrics
@@ -102,19 +103,9 @@ pub inline fn onRealloc(old_len: usize, new_len: usize) void {
 }
 
 extern threadlocal var __sancov_lowest_stack: usize;
-extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
 
-fn nowNs() u64 {
-    if (native.windows) return native.nowNs();
-    if (builtin.os.tag == .macos) return clock_gettime_nsec_np(8);
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
-
-fn nowMs() u64 {
-    return nowNs() / std.time.ns_per_ms;
-}
+const nowNs = native.nowNs;
+const nowMs = native.nowMs;
 
 /// Whether any budget, search or command asked for measurement.
 pub var enabled = false;
@@ -212,17 +203,21 @@ var coverage_saved: []u8 = &.{};
 /// The minimum over `runs` runs (the first already taken) for the noisy
 /// metrics; exact metrics keep the first run's values.
 pub fn confirm(input: []const u8, first: Costs, runs: u32) Costs {
-    var best = first;
     const live = sancovCounters();
     if (coverage_saved.len != live.len) coverage_saved = std.heap.c_allocator.alloc(u8, live.len) catch &.{};
     const save = coverage_saved.len == live.len;
     if (save) @memcpy(coverage_saved, live);
-    var i: u32 = 1;
-    while (i < runs) : (i += 1) {
-        const again = rerun(input);
-        inline for (.{ Metric.instructions, Metric.ns }) |m| best.set(m, @min(best.get(m), again.costs.get(m)));
-    }
+    const best = least(input, first, runs, rerun);
     if (save) @memcpy(live, coverage_saved);
+    return best;
+}
+
+fn least(input: []const u8, first: Costs, runs: u32, run: *const fn ([]const u8) Measured) Costs {
+    var best = first;
+    for (1..runs) |_| {
+        const again = run(input).costs;
+        inline for (.{ Metric.instructions, Metric.ns }) |m| best.set(m, @min(best.get(m), again.get(m)));
+    }
     return best;
 }
 
@@ -241,6 +236,8 @@ var had_keep_cost: bool = false;
 /// `--max-growth=METRIC:EXPONENT`: a complexity claim, judged at the end of
 /// a worst-case search from the fit over the worst input of each size class.
 var growth_claims: [metric_count]?f64 = @splat(null);
+/// Told, at the end of a search, the metrics whose claim it could not judge.
+pub var report_growth: ?*const fn (unjudged: []const u8) void = null;
 /// How far the fitted exponent must exceed the claim, and how good the fit
 /// must be, before a claim fails: fixed per-call overhead bends a log-log
 /// fit, so a small excess is not evidence.
@@ -252,7 +249,7 @@ var progress_fd: c_int = 2;
 const env_name = "ROC_STAR_PERF";
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
-    var buffer: [512]u8 = undefined;
+    var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
     writeFd(2, "roc-star: ");
     writeFd(2, std.fmt.bufPrint(&buffer, fmt, args) catch "invalid performance option");
     writeFd(2, "\n");
@@ -322,8 +319,7 @@ fn parseOption(arg: []const u8) bool {
         return true;
     }
     if (std.mem.startsWith(u8, arg, "--per-byte-floor=")) {
-        budget.per_byte_floor = std.fmt.parseUnsigned(u64, arg["--per-byte-floor=".len..], 10) catch fatal("invalid {s}", .{arg});
-        if (budget.per_byte_floor == 0) budget.per_byte_floor = 1;
+        budget.per_byte_floor = budget.parsePerByteFloor(arg["--per-byte-floor=".len..]) catch fatal("invalid {s}", .{arg});
         return true;
     }
     if (std.mem.startsWith(u8, arg, "--max-growth=")) {
@@ -367,6 +363,9 @@ pub fn hadKeepCost() bool {
     return had_keep_cost;
 }
 
+/// The argument of a worker that looks for a smaller failing input.
+const minimize_step = @import("../minimize.zig").argument;
+
 /// Remove performance options from argv and remember them for every child
 /// process. A process started without them inherits the parent's through
 /// `ROC_STAR_PERF`. Call before any other argument handling.
@@ -380,10 +379,13 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
         const arg = std.mem.span(argv.*[i]);
         // `raw` passes native flags through untouched.
         if (i == 1 and std.mem.eql(u8, arg, "raw")) {
+            for (i..count) |rest| {
+                if (std.mem.startsWith(u8, std.mem.span(argv.*[rest]), minimize_step)) budget.noisy_margin = 0.01;
+            }
             output = count;
             break;
         }
-        if (std.mem.eql(u8, arg, "-minimize_crash_internal_step=1")) budget.noisy_margin = 0.01;
+        if (std.mem.startsWith(u8, arg, minimize_step)) budget.noisy_margin = 0.01;
         if (parseOption(arg)) {
             found = true;
             forward(arg);
@@ -408,11 +410,23 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
             if (parseOption(arg)) forward(arg);
         };
     }
+    if (found and !judgesGrowth(argc.*, argv.*)) for (growth_claims) |claim| if (claim != null) {
+        fatal("--max-growth is judged over the inputs of a search, so it works only with run, explore and suite", .{});
+    };
     if (per_byte_all) {
         const n = spec_count;
         for (specs[0..n]) |s| if (!s.per_byte) addSpec(.{ .metric = s.metric, .per_byte = true });
     }
     refresh();
+}
+
+/// Whether this command searches for costly inputs, or belongs to a suite,
+/// which reports a claim that it could not judge.
+fn judgesGrowth(argc: c_int, argv: [*][*:0]u8) bool {
+    if (argc < 2 or std.c.getenv("ROC_STAR_SUITE_REPORTER") != null) return true;
+    const command = std.mem.span(argv[1]);
+    return std.mem.startsWith(u8, command, "-") or std.mem.startsWith(u8, command, "__") or
+        std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "explore");
 }
 
 /// Recompute what is measured after budgets change (declared budgets arrive
@@ -451,27 +465,71 @@ var progress_arg: [32]u8 = undefined;
 // ---------------------------------------------------------------------------
 // Budgets
 
-/// Judge a kept input against every budget. A noisy metric over budget is
-/// measured again and judged on the minimum of `budget.confirm_runs` runs.
-/// A violation prints the finding and takes the host's failure path.
+/// Judge a kept input against every budget. A violation prints the finding
+/// and takes the host's failure path.
 pub fn enforce(input: []const u8, costs: Costs) void {
     if (!budget.active()) return;
-    var violation = budget.check(costs, input.len) orelse return;
-    if (noisy(violation.budget.metric)) {
-        const confirmed = confirm(input, costs, budget.confirm_runs);
-        violation = budget.check(confirmed, input.len) orelse return;
-        violation.runs = budget.confirm_runs;
-    }
+    const violation = overBudget(input, costs, confirm) orelse return;
     flushWitnesses();
     var buffer: [512]u8 = undefined;
     writeFd(2, budget.describe(&buffer, violation));
     host.?.fail();
 }
 
-/// Every command-line budget as flags, for the follow-up commands printed
-/// with a failure.
-pub fn replayFlags(buffer: []u8) []const u8 {
-    return budget.commandLineFlags(buffer);
+/// A noisy metric over budget is measured again and judged on the minimum of
+/// `budget.confirm_runs` runs.
+fn overBudget(input: []const u8, costs: Costs, again: *const fn ([]const u8, Costs, u32) Costs) ?budget.Violation {
+    var violation = budget.check(costs, input.len) orelse return null;
+    if (!noisy(violation.budget.metric)) return violation;
+    violation = budget.check(again(input, costs, budget.confirm_runs), input.len) orelse return null;
+    if (noisy(violation.budget.metric)) violation.runs = budget.confirm_runs;
+    return violation;
+}
+
+test "a noisy cost is over its budget only when the least of five runs is" {
+    const runs = struct {
+        var times: []const u64 = &.{};
+        var used: usize = 0;
+
+        fn next(_: []const u8) Measured {
+            var costs: Costs = .{};
+            costs.set(.ns, times[used]);
+            used += 1;
+            return .{ .status = 0, .costs = costs };
+        }
+
+        fn again(input: []const u8, first: Costs, count: u32) Costs {
+            return least(input, first, count, next);
+        }
+
+        fn judge(metric: Metric, first: u64, later: []const u64) ?budget.Violation {
+            times = later;
+            used = 0;
+            var costs: Costs = .{};
+            costs.set(metric, first);
+            return overBudget("input", costs, again);
+        }
+    };
+    const saved = budget.count;
+    defer budget.count = saved;
+    budget.count = 0;
+    try budget.addDeclared(.ns, false, 500);
+    try budget.addDeclared(.allocs, false, 10);
+
+    // One run within the limit is enough, and the fifth still counts.
+    try std.testing.expect(runs.judge(.ns, 900, &.{ 800, 700, 600, 500 }) == null);
+    try std.testing.expectEqual(4, runs.used);
+
+    // A sixth is never asked for.
+    const over = runs.judge(.ns, 900, &.{ 800, 501, 600, 700, 1 }).?;
+    try std.testing.expectEqual(501, over.measured);
+    var text: [512]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, budget.describe(&text, over), "minimum of 5 runs") != null);
+
+    // Within the limit, and for an exact metric, the first run decides.
+    try std.testing.expect(runs.judge(.ns, 500, &.{}) == null);
+    const exact = runs.judge(.allocs, 11, &.{}).?;
+    try std.testing.expect(std.mem.indexOf(u8, budget.describe(&text, exact), "minimum") == null);
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +537,7 @@ pub fn replayFlags(buffer: []u8) []const u8 {
 
 /// `minimize INPUT OUTPUT --keep-cost=METRIC[:PERCENT]`: turn "still at
 /// least PERCENT of the original cost" into a budget the minimizer's
-/// re-executions fail on, so libFuzzer's crash minimizer shrinks the input
+/// re-executions fail on, so the search for a smaller input goes on
 /// while keeping it expensive. Runs in the supervisor before dispatch.
 pub fn isBudgetFlagFor(arg: []const u8, metric: Metric, per_byte: bool) bool {
     if (!std.mem.startsWith(u8, arg, "--max-")) return false;
@@ -581,6 +639,20 @@ pub fn prepareKeepCost(argc: c_int, argv: [*][*:0]u8) void {
     keep_cost = null;
 }
 
+test "an attempt to make an input smaller is judged with the margin after `raw` as well" {
+    defer budget.noisy_margin = 0;
+    for ([_]bool{ false, true }) |native_mode| {
+        budget.noisy_margin = 0;
+        var args = [_][*:0]u8{ @constCast("target"), @constCast("raw"), @constCast("-timeout=1"), @constCast(minimize_step ++ "file") };
+        if (!native_mode) args[1] = @constCast("-runs=1");
+        var argc: c_int = args.len;
+        var argv: [*][*:0]u8 = &args;
+        configure(&argc, &argv);
+        try std.testing.expectEqual(@as(f64, 0.01), budget.noisy_margin);
+        try std.testing.expectEqual(@as(c_int, args.len), argc);
+    }
+}
+
 test "mergeKeepCostFlags preserves non-conflicting flags and drops aliasing" {
     var buf: [4096]u8 = undefined;
     var args: [64][]const u8 = undefined;
@@ -605,12 +677,15 @@ test "mergeKeepCostFlags preserves non-conflicting flags and drops aliasing" {
     try std.testing.expectEqualStrings("--per-byte-floor=64\n--max-allocs=200\n--max-instructions=5000\n--max-growth=instructions:1\n--max-instructions-per-byte=123\n", merged.text);
 }
 
+extern "c" fn ferror(file: *std.c.FILE) c_int;
+
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
     defer _ = std.c.fclose(file);
     var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(allocator);
     var chunk: [65536]u8 = undefined;
     while (true) {
         const n = std.c.fread(&chunk, 1, chunk.len, file);
@@ -618,6 +693,7 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         try bytes.appendSlice(allocator, chunk[0..n]);
         if (bytes.items.len > 2 * 1024 * 1024) return error.FileTooBig;
     }
+    if (ferror(file) != 0) return error.CannotReadFile;
     return bytes.toOwnedSlice(allocator);
 }
 
@@ -771,6 +847,10 @@ fn clearSlots() void {
 
 /// After each kept input of the exploration process.
 pub fn observe(input: []const u8, costs: Costs) void {
+    observeWith(input, costs, confirm);
+}
+
+fn observeWith(input: []const u8, costs: Costs, again: *const fn ([]const u8, Costs, u32) Costs) void {
     if (!searching) return;
     clearSlots();
     execs += 1;
@@ -792,7 +872,7 @@ pub fn observe(input: []const u8, costs: Costs) void {
             var class_value = v;
             if (suite_frontier and v > st.class_cost[c] and noisy(s.metric)) {
                 if (confirmed == null) {
-                    confirmed = confirm(input, costs, 3);
+                    confirmed = again(input, costs, 3);
                     confirmations += 1;
                 }
                 class_value = specValue(s, confirmed.?, len);
@@ -811,7 +891,7 @@ pub fn observe(input: []const u8, costs: Costs) void {
         var used = costs;
         if (noisy(s.metric)) {
             if (confirmed == null) {
-                confirmed = confirm(input, costs, 3);
+                confirmed = again(input, costs, 3);
                 confirmations += 1;
             }
             used = confirmed.?;
@@ -842,6 +922,43 @@ pub fn observe(input: []const u8, costs: Costs) void {
             const step = feedbackStep(s.metric);
             st.threshold = if (s.per_byte or noisy(s.metric)) v * (1 + step) else @max(v + 1, v * (1 + step));
         }
+    }
+}
+
+test "without cost feedback a dearer input is recorded and does not steer" {
+    const noConfirm = struct {
+        fn call(_: []const u8, _: Costs, _: u32) Costs {
+            unreachable;
+        }
+    }.call;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const before = .{ worst_dir, feedback, spec_count, specs[0], searching };
+    worst_dir = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer {
+        std.testing.allocator.free(@as([:0]const u8, @ptrCast(worst_dir)));
+        worst_dir, feedback, spec_count, specs[0], searching = before;
+        reservoir_len = 0;
+        execs = 0;
+    }
+    specs[0] = .{ .metric = .allocs, .per_byte = false };
+    spec_count = 1;
+    searching = true;
+    for ([_]bool{ false, true }) |steers| {
+        feedback = steers;
+        states[0] = .{ .printed = std.math.inf(f64) };
+        for ([_]u64{ 5, 3, 9 }, [_]bool{ true, false, true }) |allocs, dearer| {
+            var costs: Costs = .{};
+            costs.set(.allocs, allocs);
+            observeWith("input", costs, noConfirm);
+            // A slot that is set is what libFuzzer sees as new coverage.
+            try std.testing.expectEqual(steers and dearer, std.mem.indexOfScalar(u8, &slot_counters, 1) != null);
+        }
+        try std.testing.expectEqual(9, states[0].best);
+        clearSlots();
+        states[0].best_input.deinit(std.heap.c_allocator);
+        states[0].history.deinit(std.heap.c_allocator);
+        states[0] = .{};
     }
 }
 
@@ -1050,6 +1167,20 @@ const SummaryJson = struct {
     entries: []const SummaryEntry,
 };
 
+fn reportGrowth(unjudged: [metric_count]?f64) void {
+    const report = report_growth orelse return;
+    var buffer: [160]u8 = undefined;
+    var used: usize = 0;
+    inline for (@typeInfo(Metric).@"enum".field_names) |field| {
+        const m = @field(Metric, field);
+        if (unjudged[@backingInt(m)] != null) {
+            const text = std.fmt.bufPrint(buffer[used..], "{s}{s}", .{ if (used == 0) "" else ", ", metricFlag(m) }) catch "";
+            used += text.len;
+        }
+    }
+    report(buffer[0..used]);
+}
+
 fn summaryAtExit() callconv(.c) void {
     if (!searching) return;
     flushWitnesses();
@@ -1063,6 +1194,8 @@ fn summaryAtExit() callconv(.c) void {
     progress("[roc-star worst] summary after {d} kept inputs in {d:.1} s (cost feedback {s}):\n", .{ execs, elapsed, if (feedback) "on" else "off" });
     const values = gpa.alloc(f64, reservoir_len) catch return;
     const sizes = gpa.alloc(f64, reservoir_len) catch return;
+    var unjudged = growth_claims;
+    defer reportGrowth(unjudged);
     for (specs[0..spec_count], 0..) |s, i| {
         const st = &states[i];
         if (st.best < 0) continue;
@@ -1102,6 +1235,7 @@ fn summaryAtExit() callconv(.c) void {
             }
             progress("    growth claim size^{d:.2}: {s}\n", .{ c, if (holds) |h| (if (h) "holds" else "FAILS") else "not judged (too few size classes or a poor fit)" });
         }
+        if (holds != null) unjudged[@backingInt(s.metric)] = null;
         var points: std.ArrayList(SizePoint) = .empty;
         if (!s.per_byte or suite_frontier) for (st.class_cost, st.class_len, st.class_seen, 0..) |c, l, seen, class| {
             if (!seen or (!suite_frontier and c == 0)) continue;
@@ -1181,7 +1315,7 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
             fatal("unknown cost option: {s}", .{arg});
         } else paths.append(gpa, arg) catch fatal("out of memory", .{});
     }
-    if (paths.items.len == 0) paths.append(gpa, ".roc-star/worst") catch {};
+    if (paths.items.len == 0) paths.append(gpa, ".roc-star/worst") catch fatal("out of memory", .{});
     calibrate();
     want_instructions = counters.available;
     enabled = true;
@@ -1189,28 +1323,29 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
     var rows: std.ArrayList(Row) = .empty;
     for (paths.items) |path| {
         var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(gpa);
         if (std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true })) |dir_const| {
             var dir = dir_const;
             defer dir.close(io());
             var it = dir.iterate();
-            while (it.next(io()) catch null) |entry| {
+            while (it.next(io()) catch |err| fatal("cannot list {s}: {s}", .{ path, @errorName(err) })) |entry| {
                 if (entry.kind != .file or std.mem.endsWith(u8, entry.name, ".json") or std.mem.indexOf(u8, entry.name, ".tmp-") != null) continue;
-                names.append(gpa, std.fs.path.join(gpa, &.{ path, entry.name }) catch continue) catch {};
+                const name = std.fs.path.join(gpa, &.{ path, entry.name }) catch fatal("out of memory", .{});
+                names.append(gpa, name) catch fatal("out of memory", .{});
             }
+            if (names.items.len == 0) fatal("no inputs to measure in {s}", .{path});
             std.mem.sort([]const u8, names.items, {}, struct {
                 fn less(_: void, a: []const u8, b: []const u8) bool {
                     return std.mem.order(u8, a, b) == .lt;
                 }
             }.less);
-        } else |_| names.append(gpa, path) catch {};
+        } else |_| names.append(gpa, path) catch fatal("out of memory", .{});
         for (names.items) |name| {
-            const bytes = readFile(gpa, name) catch |err| {
-                progress("{s}: {s}\n", .{ name, @errorName(err) });
-                continue;
-            };
+            const bytes = readFile(gpa, name) catch |err| fatal("cannot read {s}: {s}", .{ name, @errorName(err) });
+            defer gpa.free(bytes);
             const first = rerun(bytes);
             const costs = confirm(bytes, first.costs, runs);
-            rows.append(gpa, .{ .name = name, .len = bytes.len, .accepted = first.status == 0, .costs = costs }) catch {};
+            rows.append(gpa, .{ .name = name, .len = bytes.len, .accepted = first.status == 0, .costs = costs }) catch fatal("out of memory", .{});
         }
     }
     if (agent.enabled) costAgent(gpa, rows.items, runs, argc, argv);
@@ -1268,7 +1403,8 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
     const name = if (host) |h| h.target_name(&name_buffer) else "target";
     // The selected property goes into every command printed, so a command
     // also works on a suite.
-    const exe = if (host != null) (std.fmt.allocPrint(arena, "{s} {s}", .{ agent.shellWord(arena, std.mem.span(argv[0])), agent.targetWord(arena, name) }) catch "TARGET") else agent.shellWord(arena, std.mem.span(argv[0]));
+    const target: []const []const u8 = if (host != null) &.{commands.targetOption(arena, name)} else &.{};
+    const program = std.mem.concat(arena, []const u8, &.{ &.{std.mem.span(argv[0])}, target }) catch &.{};
     var over: std.ArrayList(struct { row: CostRow, text: []const u8 }) = .empty;
     var rejected: usize = 0;
     for (rows) |r| {
@@ -1284,14 +1420,17 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
         }
     }
     doc.p("# roc-star cost: {s}\n", .{name});
-    doc.p("verdict: {s} (exit {d}): {d} inputs measured, {d} over budget, {d} rejected\n", .{ if (over.items.len != 0) "over_budget" else "measured", @as(u8, if (over.items.len != 0) 1 else 0), rows.len, over.items.len, rejected });
+    doc.p("verdict: {s} (exit {d}): {d} {s} measured, {d} over budget, {d} rejected\n", .{ if (over.items.len != 0) "over_budget" else "measured", @as(u8, if (over.items.len != 0) 1 else 0), rows.len, if (rows.len == 1) "input" else "inputs", over.items.len, rejected });
     doc.section("Findings");
     if (over.items.len == 0) doc.raw("none\n");
     var budget_flags: [1024]u8 = undefined;
-    const flags = budget.commandLineFlags(&budget_flags);
+    var flags: std.ArrayList([]const u8) = .empty;
+    var each = std.mem.tokenizeScalar(u8, budget.commandLineFlags(&budget_flags), ' ');
+    while (each.next()) |one| flags.append(arena, one) catch {};
+    flags.append(arena, agent.flag) catch {};
     for (over.items[0..@min(10, over.items.len)], 1..) |o, i| {
         doc.p("### {d}. over budget: {s} ({d} bytes)\n- {s}\n", .{ i, o.row.name, o.row.len, o.text });
-        doc.p("- reproduce: `{s} replay {s}{s} --agent`\n", .{ exe, agent.shellWord(arena, o.row.name), flags });
+        doc.command("reproduce", commands.line(arena, std.mem.concat(arena, []const u8, &.{ program, &.{ "replay", o.row.name }, flags.items }) catch &.{}));
     }
     doc.section("Inputs");
     doc.raw("| input | bytes | instructions | allocs | requested | peak live | stack | time | verdict |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
@@ -1324,11 +1463,17 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
     doc.p("- instructions and time are the minimum of {d} runs; the other metrics are exact; stack is measured only in a --fuzz build\n", .{runs});
     if (!budget.active()) doc.raw("- no budget is set: pass --max-METRIC=N or declare one with Target.with_budget to judge inputs\n");
     doc.section("Next commands");
-    var again: std.ArrayList(u8) = .empty;
-    again.print(arena, "{s} cost", .{exe}) catch {};
-    for (2..@intCast(argc)) |i| again.print(arena, " {s}", .{agent.shellWord(arena, std.mem.span(argv[i]))}) catch {};
-    again.print(arena, "{s} --agent", .{flags}) catch {};
-    doc.p("- re-run: `{s}`\n", .{again.items});
+    var again: std.ArrayList([]const u8) = .empty;
+    again.appendSlice(arena, program) catch {};
+    for (1..@intCast(argc)) |i| {
+        const arg = std.mem.span(argv[i]);
+        const repeated = for (flags.items) |one| {
+            if (std.mem.eql(u8, one, arg)) break true;
+        } else false;
+        if (!repeated) again.append(arena, arg) catch {};
+    }
+    again.appendSlice(arena, flags.items) catch {};
+    doc.command("re-run", commands.line(arena, again.items));
     doc.raw("- no JSON report for cost: the table above is the result\n");
     doc.emit();
     std.c._exit(if (over.items.len != 0) 1 else 0);

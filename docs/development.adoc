@@ -54,7 +54,7 @@ Use the https://lukewilliamboswell.github.io/roc-automation/documentation.html#w
 Install https://nixos.org/download[Nix] and the release of
 https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint] named
 in the platform URL at the top of `Blueprint.roc`. For example, run
-`nix profile install github:lukewilliamboswell/roc-blueprint/0.15.0`
+`nix profile install github:lukewilliamboswell/roc-blueprint/0.16.0`
 or verify the prebuilt binary against its published SHA-256. Windows uses
 no Nix: see xref:development.adoc#run-tasks-on-windows[Run tasks on Windows].
 
@@ -76,6 +76,7 @@ blueprint tasks          # list the declared tasks
 blueprint run check      # repository checks and Roc tests
 blueprint run lean       # type-check the foundational theorems
 blueprint run z3         # compare solver results and generated clauses
+blueprint run second-checker # check solver proofs with cake_lpr
 blueprint run graph      # compare temporal verdicts on small graphs
 blueprint shell          # enter the environment and run scripts/*.roc directly
 ----
@@ -94,19 +95,18 @@ and `rm` from the machine. `check-glue` also needs `gh`. Blueprint fetches
 Roc, Zig, `roc-docs`, `roc-policy` and `release-package` by the digests in
 `Blueprint.lock`.
 
-Blueprint 0.15.0 copies a fetched program into a task's `PATH` on Windows
+Blueprint 0.16.0 copies a fetched program into a task's `PATH` on Windows
 without the files beside it, so the fetched `zig` cannot find its standard
 library: `zig version` and `zig fmt` work, and compiling fails with `unable to
 find zig installation directory`. On Windows today:
 
-* `check-supply-chain`, `compiler-contracts`, `check-glue`, `docs`,
-  `check-docs` and `site` work, and so does `blueprint shell`.
+* `check-promises`, `check-supply-chain`, `compiler-contracts`, `check-glue`,
+  `docs`, `check-docs` and `site` work, and so does `blueprint shell`.
+* `check-report` works.
 * `test-targets` runs once `scripts\build_windows.ps1` has built the host
   with the Zig on `PATH`; see
   xref:development.adoc#generate-platform-inputs[Generate platform inputs].
-  Six goal and suite fixtures fail their `quality` stage there; every other
-  case passes.
-* `check` passes its script, pin and policy checks and stops at
+* `check` passes its promise, script, pin and policy checks and stops at
   `test-quality`, which compiles with Zig. Run the Roc tests that follow it
   from `blueprint shell`, as the Windows job in `ci.yml` lists them.
 * `build-platform` and `run-target`, which build the host, `bundle` and the
@@ -157,6 +157,14 @@ reference test enumerates all 4,096 partial transition graphs with three
 states and two events. It compares three verdicts under fixed fairness
 rules. Keep separate tests for trace reconstruction and reductions.
 
+Run `blueprint run second-checker` after changing `LratCheck`, the clauses or
+the `rocsat` release. It gives the proofs of several claims, and damaged copies
+of them, to `LratCheck` and to https://github.com/tanyongkiam/cake_lpr[cake_lpr],
+a checker whose correctness is proved. The task builds cake_lpr from two files
+at the commit and digests stated in `tests/solve/validate/second_checker.roc`.
+To upgrade it, change all three and the entry in `sbom/composition.json`. The
+build works on x86-64 Linux; elsewhere pass `--checker FILE`.
+
 The `formal` environment extends `dev` with Lean, Python and Z3.
 Platform users need neither Lean nor Z3.
 
@@ -182,7 +190,10 @@ Change the Roc release:: Update the `roc` and `roc-stable` fetches in
 `Blueprint.roc`, every script's `roc` field and `ROC_RELEASE_VERSION` in
 `.github/workflows/release.yml`. Run `blueprint update roc` and
 `blueprint update roc-stable`. Check that both lock entries use identical
-archives on each host. Run `blueprint run check-glue` and review the
+archives on each host. Verify the Windows ZIP against `Blueprint.lock`,
+then update the Roc version and the SHA-256 of the extracted `roc.exe` in
+`.github/actions/windows-tools/action.yml`.
+Run `blueprint run check-glue` and review the
 xref:development.adoc#host-bindings[host bindings] before merging.
 Upgrade Blueprint:: Change the platform URL in the `Blueprint.roc` header, run
 `blueprint check` and then a full `blueprint update`, and review the new lock.
@@ -198,15 +209,25 @@ fetches and compiles the packages under `packages` in `platform/main.roc`. Give
 each release URL a reviewed component in `sbom/composition.json`, with that URL
 as its `download`, its SHA-256 and license, and a `dependsOn` relationship from
 `Subject` with scope `runtime`. The supply-chain check refuses a URL without
-one. `THIRD_PARTY_LICENSES.md` lists only what the bundle contains or links, and
-editing it changes the linker-input fingerprint.
+one. The bundle does not contain these packages, so they need no license notice.
+Update a dashboard package:: The packages `report/app/main.roc` names, and their
+own dependencies, are compiled into the module the host embeds. Give each one a
+reviewed component in `sbom/composition.json` in the same way, with a `contains`
+relationship from `Subject`. The supply-chain check refuses a package the header
+names without one, and `check-report` refuses any other in the tree `roc deps`
+prints. For roc-signals, change the version and digests in
+`scripts/src/ReportAssets.roc` too. Set the version in `DASHBOARD_LICENSES.md`,
+and for a new package add a row with the copyright line of its own `LICENSE`.
+Leave `THIRD_PARTY_LICENSES.md` alone: it is a linker input and covers only the
+native libraries.
 Keep the SBOM composition current:: `sbom/composition.json` gives every input
 `Blueprint.roc` declares (each source, tool, fetched program on each system,
 script package and task) a disposition. A new task, tool or system needs an
 entry there too, or the release dry run's SBOM step refuses the composition.
 A change to what the
 native inputs contain, such as a new library or a new Zig release, changes its
-components.
+components, and `THIRD_PARTY_LICENSES.md` with them. The supply-chain check
+compares both license files with the components the bundle contains.
 Regenerate the host bindings:: See xref:development.adoc#host-bindings[Host bindings].
 
 == Repository scripting convention
@@ -282,8 +303,8 @@ per-target SBOM sidecars and records them in a schema-3 aggregate manifest.
 For publication candidates it attests the manifest, all three archives and
 their SBOM sidecars. It has
 no publication authority. Release new inputs for changes to their sources,
-runtimes/toolchains, flags, targets, security fixes, or the macOS adapter compiled
-into `libfuzzer.a`. The macOS coverage shim stays with `libhost.a`.
+runtimes/toolchains, flags, targets, security fixes, or the adapters
+compiled into the libFuzzer archive. The macOS coverage shim stays with `libhost.a`.
 
 `Publish link inputs` runs trusted controller code pinned to a reviewed full
 `roc-automation` commit. It dispatches the producer at the exact same-repository
@@ -383,7 +404,19 @@ before that dispatch when only candidate validation is authorized.
 The fully static build excludes `FuzzerInterceptors.cpp`. Its wrappers
 locate libc functions through `dlsym`, which is not usable in the static
 musl executable. The standard libFuzzer scheduler, mutators, corpus
-engine, crash handling, minimizer, and merge engine remain unchanged.
+engine, crash handling, and minimization and merge steps remain unchanged.
+
+libFuzzer starts its workers (`-jobs`, `-fork`) and the steps of `-merge` and
+`-minimize_crash` by restarting the program through a shell with unquoted
+arguments. `src/fuzzer_command.cpp` takes the place of those functions on every
+target: it starts the program directly, so any path and target name works, and
+makes a merge fail when its worker stopped before the last input. The upstream
+source stays as published: the build renames its functions with a define.
+`minimize` and `reduce-corpus` do not use these loops. `src/minimize.zig` lists
+the smaller inputs that `minimize` tries, and `src/quality_runner.zig` checks each
+that fails in a process of its own. It also repeats the merge steps for
+`reduce-corpus`.
+
 Roc's compare and switch instrumentation still supplies value feedback.
 
 The macOS target includes `FuzzerInterceptors.cpp`: its `dlsym` lookups
@@ -401,6 +434,20 @@ libFuzzer's `Loaded N modules` line gains one module of G counters for G goals
 and none otherwise; `test-targets` checks both on each host.
 libFuzzer's extra counters are not an option: the pinned source reads them on
 Linux only.
+
+The same entry points register the program's own counters. On Linux and macOS
+the compiled program calls them from a constructor; on Windows it has none, and
+`src/coverage.zig` calls them before the goals. On every host the first input
+then checks that libFuzzer cleared the counters. A campaign for which it did not
+ends `inconclusive`, and `coverage_counters` in its report is `0`. The
+`coverageGuided` target has a planted bug that needs this feedback, and must be
+found in a fixed number of attempts on every host.
+
+`src/crash_stack.zig` gives libFuzzer's crash handler a stack of its own, so
+that a stack overflow is reported and its input saved. `src/c_malloc.zig` lets a
+signal handler allocate while the thread it interrupted holds the allocator. The
+`engineBoundary` target ends in each way that the host has to tell apart, and
+`test-targets` runs its inputs through several commands.
 
 `src/macos_sancov.c` supplies the public TLS slot required by Roc's
 macOS stack-depth coverage instrumentation.
@@ -471,8 +518,10 @@ together with the host.
 
 == Validation
 
-Every bug fix and significant new behavior should include an automated test at
-the narrowest useful layer. Changes to public behavior also update the relevant
+A change that adds or alters something a user relies on comes with a check of
+that promise; see
+xref:development.adoc#behaviour-tests[Test what a command promises]. Every bug
+fix comes with a test that fails without the fix. Changes to public behavior also update the relevant
 examples, interface documentation, or report schema. A pull request should
 explain the behavior changed and the validation performed.
 
@@ -486,15 +535,20 @@ blueprint run test-targets -- --operation check --verbose
 blueprint run test-targets -- --operation build --verbose
 blueprint run test-targets -- --operation seed
 blueprint run test-targets -- --operation fuzz --max-total-time 2
+blueprint run test-targets -- --operation serve
+blueprint run test-examples -- --example csvExport
 ----
 
-`blueprint run check` needs no native inputs: it formats, tests the scripts,
+`blueprint run check` needs no native inputs, so it builds no program against
+the host: it looks for promises without a check, formats, tests the scripts,
 runs the pin and supply-chain checks, the native allocation/trace engine and
 supervisor lifecycle suite, type-checks the platform and runs its
 `expect` tests from `platform/main.roc`, runs the compiler rejection contracts
 in `tests/compiler-contracts.json`, and type-checks every case in
 `tests/targets.json`. After native inputs are prepared, `test-targets`
-provides the focused operations shown above.
+provides the focused operations shown above. `serve` measures a workload twice
+through one `suite --serve` process. `bench`, `verdicts`, `proofs` and
+`reports` are the checks of the repository that belong to no case.
 
 For an application built with `Star.suite`, add a `suites` entry in
 `tests/targets.json` with the case name and its `members`, each containing
@@ -510,16 +564,27 @@ member; `check` and `fuzz` each give the `outcome` (`passed`, `finding` or
 `none_declared`) that the quality and fuzz stages require of `report.json`.
 Seed replay and measurement still follow `expected_failure`.
 
-`test-targets` runs each stage of the operation (check, test, build, seed,
-measure, quality, fuzz) over every selected case and prints one line per step as it
-finishes, with its position, `PASS`, `FAIL` or `SKIP`, and its time in
-milliseconds. A failed step does not stop the run: the case's later stages are
-skipped and every other case carries on. The run ends with each failure and the
-end of its output, each skip with its note, the counts, the total time and the
-slowest steps, and exits non-zero if anything failed. A command's output is
-shown only when its step fails; `--verbose` shows all of it as it runs. Color
-is used only on a terminal and never when `NO_COLOR` is set. `--target NAME`
-and `--path-prefix PREFIX` narrow the selection.
+`test-targets` takes every selected case through the stages of the operation
+(check, test, build, seed, measure, quality, fuzz). When a case ends it prints
+one line per step, with the position of the case, `PASS`, `FAIL` or `SKIP`, and
+the time in milliseconds. A failed step does not stop the run: the case's later
+stages are skipped and every other case carries on. The run ends with each
+failure and the end of its output, each skip with its note, the counts, the
+total time, the time of each stage and the slowest steps, and exits non-zero if
+anything failed. A command's output is shown only when its step fails;
+`--verbose` shows all of it. Color is used only on a terminal and never when
+`NO_COLOR` is set. `--target NAME` and `--path-prefix PREFIX` narrow the
+selection.
+
+Two cases run side by side; `--jobs N` changes that. The checks that measure
+time run alone at the end. A new check that compares times belongs there, in
+`bench` or `reports`.
+
+The `elsewhere` list in `tests/targets.json` names the cases that another check
+already runs, and those that search for faults in Roc's builtins, with the
+reason for each. A run of every case with `--operation all` only runs `roc test`
+on them. `fuzz.yml` searches the ones that can be fuzzed daily, and any other
+selection runs them in full.
 Checked-in examples and test targets use the local platform. The nightly
 compatibility workflow uses the latest release's own archived examples and
 immutable bundle. Validation
@@ -566,6 +631,114 @@ the case's `measure` and `quality` stages; the `check`, `test` and `build`
 stages always run. The `skips` list is the record
 of what is switched off now.
 
+[#behaviour-tests]
+=== Test what a command promises
+
+A user relies on the commands, options, metrics, exit statuses, verdicts and
+status words, on the kinds of target, and on each platform function that makes
+a target. `tests/behaviours.json` must name each of them. When you add one,
+`check` fails within seconds and says what is missing. To add the promise:
+
+. Write a row that uses it. A command, an option and an exit status count as
+  named when a row runs them. Put anything else in the row's `names`, for
+  example `"names": ["Fuzz.from_bytes", "status:improved"]`.
+. Give a verdict its twin: the same check on something that must have the
+  opposite answer.
+. Run the row, and see it fail without your change.
+
+A unit test is enough when a user cannot cause the case, or when only noise or
+a fault of the system shows it. Then add the promise to `without_row` with its
+`names` and `tests`. Each test is a `file` and the `name` of its `test` or Roc
+definition, or the `row` that covers it; the name must exist. A promise that
+nothing tests has `untested` with the reason instead, and every run prints how
+many there are. A string that reads like an option and that no user gives, such
+as one for a worker, goes into `not_offered` in `scripts/src/Promises.roc`.
+
+`blueprint run check-promises` makes only this comparison, without compiling the host. It reads the option
+strings, enumerations and type annotations in the source, so renaming or
+moving code needs no change to the table. It cannot see the wording of a
+message, the fields of a report, the verdict words of `Model` and `Solve`,
+environment variables, or an exit status that has no name in the source, and it
+does not run the tests that it finds. Look for those in review.
+
+`blueprint run test-commands` runs the commands that recordings, reports and
+the console offer. `tests/native/offer_sites.zig` lists each line of the source
+that offers one, with the scenario in `tests/native/offered_commands.zig` that
+shows it. A new line fails the check until it has both. The commands run as
+they are written, in each shell of the machine, and each must end with its
+expected exit status. Three things are changed: the names left to the reader,
+such as `APP.roc`, are filled in; a search or a measurement gets a short limit;
+and one target stands for a whole suite. The `verify_fix` commands run again
+after the bug is fixed.
+
+`test-behaviours` checks what a user sees: the verdict, the exit status, the
+output, the files and the recording of a command. `tests/behaviours.json` holds
+one row for each promise. A row names one of the programs in
+`tests/behaviours/`, which are built once and shared, so add a member to one of
+them instead of a new program:
+
+[source,json]
+----
+{
+  "id": "SUI-04",
+  "case": "within",
+  "promise": "A member that ends before `--timeout` keeps its result.",
+  "why": "What a stopped member did not check must not read as checked.",
+  "verdict": "passes",
+  "program": "battery",
+  "budget_ms": 1000,
+  "run": ["suite", "--db=r.sqlite", "--only=fuzz", "--target=keeps", "--runs=2000", "--timeout=60"],
+  "exit": 0,
+  "state": [{ "db": "r.sqlite", "query": "SELECT status FROM targets", "is": ["verified"] }]
+}
+----
+
+Write the row from the guide, not from what the command does today. The script
+refuses a table that breaks one of these rules:
+
+* `verdict` is `passes`, `fails`, `not judged`, `refuses` or `does`. A row with
+  one of the first three needs a twin with an opposite verdict: another case of
+  the same id, or the row that `twin` names. Otherwise a program that always
+  fails, or never does, would keep the promise.
+* `budget_ms` is at most 10 seconds. A row that no option can make shorter says
+  why in `slow_because`, and may take up to 15 seconds.
+
+The table's own `budget_ms` is what a whole run should take, builds included. A
+run that takes longer says so, and so does a row over its budget. Neither
+fails, because the machine may be slow. Two rows run side by side; `--jobs=N`
+changes that. A row that measures time or memory, or that has an `event`, runs
+alone: the script knows it by its command and options. Add a program only when
+no other can hold the target. One that only has to start, or whose speed does
+not matter, builds in less than a second with `"options": ["--opt=dev"]`.
+
+A row must give the same answer on a machine four times slower. End a campaign
+with `--runs` or with its finding, not with `--time`, unless the row is about a
+campaign that time ends. For a limit, use work that
+never ends, or a limit several times away from what the work needs on both
+sides. No row runs twice. `setup` prepares files,
+recordings and baselines, and `event` kills a worker or interrupts the program
+once it has printed a text.
+
+For a known defect, set `known_defect` with the issue number in `issue`, the
+change needed in `waits_for` and a distinctive part of the mismatch in `shows`.
+Every mismatch must contain that text. A match in the command output alone
+does not count. The runner fails on any other mismatch or an unexpected pass.
+Remove the mark with the fix.
+
+[source,sh]
+----
+blueprint run test-behaviours
+blueprint run test-behaviours -- --row=SUI-04 --programs=DIR
+----
+
+Repeat `--row` to select several IDs or quote an ID and case together, as in
+`--row="CMP-02 gone"`. Every selector must match. The runner skips rows
+excluded on this system before it decides which programs to build.
+
+`--programs=DIR` reuses any executable already in that directory. Use a fresh
+directory after changing the host, platform or test program. Otherwise you
+may be testing the previous build.
+
 A file under `trophy-case/repros/` that can run is a case in
 `tests/targets.json`. Deliberate compile-time rejections, including
 `trophy-case/repros/postcheck_panic_on_type_error.roc` and `Solve` DSL
@@ -576,22 +749,32 @@ compile-time checks under `tests/compiler-contracts/`, are declared in
 
 `ci.yml`:: Does the change work on the pinned compiler? The repository
 job runs `blueprint run check`, the Lean proofs, the Z3 and graph
-comparisons, and the API audit. Another job regenerates the
+comparisons, the second proof checker, and the API audit. Another job regenerates the
 host bindings and compares them with the committed file. One builder
 cross-compiles all three hosts around the locked inputs and assembles a
 single bundle. Linux and macOS runners download that bundle and run every
-case against it. Windows CI builds from source and runs native tests, Roc
-tests and representative targets. `CI required` aggregates these jobs.
+case against it, then try the bug that each example names. With the hosts from
+the bundle in the working tree they also run `test-behaviours`, `test-commands`,
+`test-models` and `test-leaks`. Windows CI builds from source and runs native tests, Roc
+tests, representative targets and the same bugs. One job rebuilds the dashboard and compares
+the embedded files. Another runs `test-dashboard` against the bundle on Linux
+and Windows, and on macOS without the browser, and uploads the screenshots and
+findings. `CI required` aggregates these jobs.
 `release.yml`:: Do these exact bytes work? On a pull request it is a dry run
 under the version `0.0.1-dryrun`: it builds the bundle, the examples archive,
 the SBOM, the documentation archive and the release notes, and tests the
-archive against the bundle on Linux and macOS. `Release required` aggregates it.
+archive against the bundle on Linux, macOS and Windows. There `test-examples`
+types the commands of the archived examples, both READMEs and the
+getting-started guide into a shell, in a folder whose name has a space.
+`Release required` aggregates it.
 `nightly.yml`:: Does the latest release still work with today's compiler? It
 runs daily; see xref:development.adoc#release-bundle[Release bundle].
-`fuzz.yml`:: Can a longer search find a failing example input? Once a day
-on `trunk`, the job fuzzes each example in `tests/targets.json` for a few
-seconds with the pinned compiler. It runs
-`blueprint run test-targets -- --operation fuzz --campaign-dir DIR --path-prefix examples/`. The corpus
+`fuzz.yml`:: Can a longer search find a failing input? Once a day
+on `trunk`, the job fuzzes the examples, and the property, model and solver
+targets under `tests/`, for a few seconds each with the pinned compiler. It runs
+`blueprint run test-targets -- --operation fuzz --campaign-dir DIR` with a
+`--path-prefix` for each directory. A prefix that matches no target is an
+error, so a moved directory cannot drop out of the search unnoticed. The corpus
 under `DIR/corpus/` carries over between runs through the Actions cache. Each
 target's failing inputs are kept under `DIR/failures/` and uploaded as the
 `fuzz-failures` artifact. Every target runs before the job fails. Reproduce a
@@ -639,13 +822,92 @@ Separately, the runner checks after every input that the target freed
 everything it allocated, and fails the input otherwise. Pass
 `--no-detect-leaks` to a run to turn that off.
 
-The applications under `examples/` are an end-user gallery and should
-prefer `Fuzz.target`, typed generators, and the `.Fuzz` record builder.
+The applications under `examples/` are for somebody who is new to roc-star.
+Keep them few. Each one solves a problem a Roc developer would recognize and
+teaches one thing. Its opening comment says what it shows, gives commands that
+work from its own directory on every platform, names a one-line bug to try with
+the output that bug produces, and says what to change to adapt it. Every
+example is a case in `tests/targets.json`, and `tests/examples.json` records its
+commands, what they print, and the bug. `test-examples` types those commands
+and tries that bug, so change the comment and the record together. A test, a benchmark or a malformed
+input belongs under `tests/`: properties of Roc's builtins in
+`tests/targets/properties/`, workloads in `tests/targets/bench/`, and larger
+models, solver targets and recordings in `tests/model/`, `tests/solve/` and
+`tests/trace/`.
 Compiler builtin oracles now live in `roc-lang/roc` under
 `test/builtin-oracles/`.
 A multi-file example must live in its own directory with `main.roc` as
 its app root; the test driver enforces this so editor tooling can
 discover the project naturally.
+
+[#dashboard]
+== Dashboard
+
+The dashboard is a Roc application under `report/app`. The host embeds the
+files built from it, which are committed under `src/perf/assets`.
+
+[source,sh]
+----
+blueprint run check-report               # run its tests and compare the embedded files
+blueprint run check-report -- --update   # write the rebuilt files
+blueprint run test-dashboard             # record known failures and open every page
+----
+
+On Windows, run `roc scripts/test_dashboard.roc` with Zig on `PATH` in place of
+the last task.
+
+After changing `report/app`, run `check-report` with `--update`, commit
+`src/perf/assets` and rebuild the host. `--tests-only` stops after the expects
+and the interaction specs in `report/app/specs`, and `--skip-tests` leaves them
+out. The browser runtime comes from the roc-signals release that
+`report/app/main.roc` names, checked against the digests in
+`scripts/src/ReportAssets.roc`. The comparison is of uncompressed bytes.
+
+=== Test the dashboard on a recording
+
+`test-dashboard` needs a built host, Node.js 22 and Chrome or Chromium.
+Blueprint supplies Node.js on Linux and macOS. Name the browser with
+`--chrome PATH` or `CHROME` when it is not in the usual place. The task:
+
+. builds and records `tests/dashboard/checks.roc`, a suite with one known
+failure of every kind;
+. checks the recording with `tests/native/dashboard_artifact.zig`;
+. checks a recorded run that breaks its model with `validate`;
+. opens every view and tab in Chrome with `tests/dashboard/browser.mjs`, at
+desktop and phone widths and in both themes, and measures twice on one server;
+. runs every saved SQL query, follows links in the results and comes back, and
+checks the SQL page on a phone, with `tests/dashboard/sql.mjs`;
+. steps through every check and compares positions on each frame with
+`tests/dashboard/motion.mjs`;
+. goes from a row to its evidence and back with the keyboard, and checks what
+the focus and the tabs keep in sight, with `tests/dashboard/keys.mjs`;
+. checks what the page of a target says to do about a failure, its links to
+other targets, the focus after a button, and that the stack graph stays in
+place through its controls, with `tests/dashboard/panes.mjs`;
+. checks which inputs the page of a proof says break a claim, against every
+byte, and its drawings of bits, with `tests/dashboard/proof.mjs`;
+. runs one offered command of each shape, in each of its shells and from an
+empty directory, with searches limited to five seconds as in the recording; and
+. compiles every Roc snippet they offer, and runs the tests offered for a claim
+with a function that passes and one that does not.
+
+`--bundle PATH` builds against a platform bundle, as CI does, and
+`--skip-browser` stops after the third step. While you work on the dashboard or
+on this test, `--keep-recording` and `--keep-executable` use those of the last
+run. Run the task without them before you commit. Each failure names the page, the
+check and the rule. `.test-cache/dashboard` keeps the recording,
+`report/findings.json` with every place a rule fails, and
+`report/screenshots`. No test compares the screenshots: look at them when you
+change a page.
+
+The fixture is a `--fuzz` build, so its growth limits are judged only where
+instructions can be counted. Test how a limit on time is judged or shown with
+made-up measurements, so that no result depends on how busy the machine is.
+
+When you add a kind of check or a verdict, add a target with that failure to
+`tests/dashboard/checks.roc` and its expected facts to
+`dashboard_artifact.zig`. When you add a rule to `tests/dashboard/audit.mjs`, add
+a defect it must find to `tests/dashboard/defects.html`.
 
 [#release-bundle]
 == Release bundle
@@ -659,7 +921,7 @@ blueprint run bundle -- --output-dir dist
 ----
 
 `build_bundle.roc` verifies every generated input checksum, then includes the
-archives and license notices in
+archives and the notices that `scripts/src/Notices.roc` names in
 `roc bundle`. Test the resulting bundle from an external
 target with:
 
@@ -801,9 +1063,17 @@ the bindings check and by compilation.
 
 The examples ZIP has one root named
 `roc-star-examples-VERSION`, containing `README.md`, `spec.json`, and `examples/`.
-The specification derives from the published examples in `tests/targets.json`.
-Each app requests `build_args: ["--fuzz"]` and records replay and one-second
-seeded smoke cases. Cases keep exact stdout and exit expectations while
+The specification derives from `tests/targets.json` and `tests/examples.json`.
+Packaging fails when an application under `examples/` is missing from either, or
+when its opening comment and its record disagree. Each app has the build options
+from its comment except `--debug`, which the shared schema excludes.
+`test-examples` still runs the full commands in the archive so profiles can
+show source lines. The shared suite checks every documented command with
+exact output. It also replays seeds and runs one-second campaigns for fuzz
+targets. A standalone workload takes no input, so it must supply exact
+`bench --list` output. The release and nightly runners allow 20 seconds per
+case so a ten-second campaign can start up and write its report.
+Cases keep exact stdout and exit expectations while
 `stderr_match: "ignore"` allows libFuzzer statistics to vary; raw stderr remains
 available for diagnosis. Seeds and local harness metadata live under
 `examples/.roc-star/`. The local driver also accepts flat archives.

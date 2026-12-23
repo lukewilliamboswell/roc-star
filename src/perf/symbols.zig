@@ -9,8 +9,9 @@
 //! Layout:
 //! - `ObjectFile` (Mach-O / ELF) finds the DWARF sections, code sections and
 //!   function symbols. Nothing outside it knows the container format.
-//! - `DwarfIndex` parses DWARF 4 (and the DWARF 5 forms that are cheap) from
-//!   those byte slices and builds sorted range indexes once at open time.
+//! - `DwarfIndex` parses DWARF 4 and the DWARF 5 that Roc's compiler writes
+//!   from those byte slices and builds sorted range indexes once at open time.
+//!   `source_files.zig` says what it calls each file.
 //! - `Symbolizer` combines both and applies the load slide.
 //!
 //! std.debug.Dwarf is not used: in Zig 0.17.1 it resolves only the innermost
@@ -21,6 +22,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const origins = @import("origins.zig");
+const source_files = @import("source_files.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Kind = enum { roc, platform, builtin, runtime, host, unknown };
@@ -28,7 +31,8 @@ pub const Kind = enum { roc, platform, builtin, runtime, host, unknown };
 pub const Frame = struct {
     /// Readable function name; never empty.
     name: []const u8,
-    /// Roc module name, or "" outside Roc code.
+    /// What the source file is called (`source_files.File.label`: a module name
+    /// that no other file of the build has), or "" outside Roc code.
     module: []const u8,
     /// Line inside `name` for this pc / call site; 0 = unknown.
     line: u32,
@@ -39,15 +43,8 @@ pub const Frame = struct {
 
 pub const max_frames_per_pc = 64;
 
-pub const Function = struct { name: []const u8, module: []const u8, decl_line: u32, low_pc: usize, high_pc: usize };
-pub const LineRow = struct { pc: usize, module: []const u8, line: u32 };
-
-/// Modules that belong to the roc-star platform rather than the user's app.
-pub const platform_modules = [_][]const u8{
-    "Fuzz",     "Star",     "Target",        "Arbitrary", "Binary", "Blast",  "Circuit",
-    "Engine",   "Bench",    "Model",         "Solve",     "Term",   "solver", "main",
-    "RupCheck", "SolveDsl", "SymbolicModel", "Telemetry", "Health",
-};
+pub const Function = struct { name: []const u8, module: []const u8, decl_line: u32, low_pc: usize, high_pc: usize, kind: Kind = .roc };
+pub const LineRow = struct { pc: usize, module: []const u8, line: u32, kind: Kind = .roc };
 
 const none: u32 = std.math.maxInt(u32);
 
@@ -62,12 +59,24 @@ pub const Symbolizer = struct {
     /// Slid copies of the tables returned by `functions` / `lineRows`.
     functions_slid: []const Function,
     rows_slid: []const LineRow,
+    declared: []const Function,
     /// Names generated at resolve time for addresses nothing knows ("0x...").
     hex_names: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
 
     /// Open an executable file; addresses passed later are file (unslid) addresses.
     pub fn openPath(gpa: Allocator, path: []const u8) !Symbolizer {
-        return openWithSlide(gpa, path, 0);
+        return openPathOf(gpa, path, origins.listing);
+    }
+
+    /// The same for a program of another platform than this one, whose
+    /// functions `declarations` lists (see `origins.zig`).
+    fn openPathOf(gpa: Allocator, path: []const u8, declarations: []const u8) !Symbolizer {
+        const bytes = try readWholeFile(gpa, path);
+        errdefer gpa.free(bytes);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const obj = try ObjectFile.parse(arena.allocator(), bytes);
+        return finishOpen(gpa, &arena, bytes, obj, 0, declarations);
     }
 
     /// Open the running executable; addresses passed later are runtime PCs.
@@ -80,22 +89,13 @@ pub const Symbolizer = struct {
         errdefer arena.deinit();
         const obj = try ObjectFile.parse(arena.allocator(), bytes);
         const slide = try selfSlide(&obj);
-        return finishOpen(gpa, &arena, bytes, obj, slide);
+        return finishOpen(gpa, &arena, bytes, obj, slide, origins.listing);
     }
 
-    fn openWithSlide(gpa: Allocator, path: []const u8, slide: usize) !Symbolizer {
-        const bytes = try readWholeFile(gpa, path);
-        errdefer gpa.free(bytes);
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
-        const obj = try ObjectFile.parse(arena.allocator(), bytes);
-        return finishOpen(gpa, &arena, bytes, obj, slide);
-    }
-
-    fn finishOpen(gpa: Allocator, arena: *std.heap.ArenaAllocator, bytes: []u8, obj: ObjectFile, slide: usize) !Symbolizer {
+    fn finishOpen(gpa: Allocator, arena: *std.heap.ArenaAllocator, bytes: []u8, obj: ObjectFile, slide: usize, declarations: []const u8) !Symbolizer {
         const a = arena.allocator();
         // Broken or unsupported DWARF degrades to symbol-table-only symbolization.
-        const dwarf = DwarfIndex.build(a, obj.dwarf) catch DwarfIndex{};
+        const dwarf = DwarfIndex.build(a, obj.dwarf, declarations) catch DwarfIndex{};
 
         const funcs = try a.alloc(Function, dwarf.functions.len);
         for (dwarf.functions, funcs) |f, *out| {
@@ -109,8 +109,10 @@ pub const Symbolizer = struct {
             if (r.end_sequence) continue;
             // Keep only the last row at an address; it is the one that applies.
             if (i + 1 < dwarf.rows.len and dwarf.rows[i + 1].addr == r.addr and !dwarf.rows[i + 1].end_sequence) continue;
-            rows.appendAssumeCapacity(.{ .pc = @as(usize, @intCast(r.addr)) +% slide, .module = r.module, .line = r.line });
+            rows.appendAssumeCapacity(.{ .pc = @as(usize, @intCast(r.addr)) +% slide, .module = r.module, .line = r.line, .kind = dwarf.kindAt(r.module, r.line, dwarf.nodeAt(r.addr)) });
         }
+        const declared = try a.alloc(Function, dwarf.funcs.len);
+        for (dwarf.funcs, declared, 0..) |f, *out, i| out.* = .{ .name = f.display, .module = f.module, .decl_line = f.decl_line, .low_pc = 0, .high_pc = 0, .kind = compilerModule(f.module) orelse kindOfOrigin(dwarf.origin.ofFunction(@intCast(i))) };
         return .{
             .gpa = gpa,
             .arena_state = arena.state,
@@ -120,6 +122,7 @@ pub const Symbolizer = struct {
             .dwarf = dwarf,
             .functions_slid = funcs,
             .rows_slid = rows.items,
+            .declared = declared,
         };
     }
 
@@ -196,6 +199,17 @@ pub const Symbolizer = struct {
         // a module's code into a builtin it calls: neither is shared code.
         if (std.mem.eql(u8, other, "Builtin") or std.mem.eql(u8, module, "Builtin")) return "";
         return other;
+    }
+
+    /// The Roc source files, by the name the debug info gives them.
+    pub fn sourceFiles(self: *const Symbolizer) []const source_files.File {
+        return self.dwarf.files.values();
+    }
+
+    /// Every Roc function, also those that exist only inlined; without
+    /// addresses.
+    pub fn declaredFunctions(self: *const Symbolizer) []const Function {
+        return self.declared;
     }
 
     /// Line-table rows for Roc code, sorted by address (for line coverage).
@@ -689,9 +703,16 @@ fn parsePE(a: Allocator, bytes: []const u8) !ObjectFile {
         var idx: usize = 0;
         const total = symtab.len();
         while (idx < total) {
+            // `std.coff` stops the program at an absolute symbol, whose
+            // section number is negative. Nothing here needs one.
+            const number: i16 = @bitCast(std.mem.readInt(u16, symtab.buffer[idx * std.coff.Symbol.sizeOf() ..][12..14], .little));
+            if (number < 0) {
+                idx += 1 + @as(usize, symtab.buffer[idx * std.coff.Symbol.sizeOf() + 17]);
+                continue;
+            }
             const sym = symtab.at(idx, .symbol).symbol;
             idx += 1 + @as(usize, sym.number_of_aux_symbols);
-            const sec_num = @intFromEnum(sym.section_number);
+            const sec_num = @backingInt(sym.section_number);
             if (sec_num <= 0 or @as(usize, @intCast(sec_num)) > sections.len) continue;
             const sec = &sections[@intCast(sec_num - 1)];
             if (!sec.isCode()) continue;
@@ -988,80 +1009,31 @@ pub fn classifySymbol(name: []const u8) Kind {
     return .host;
 }
 
-/// The platform's `main.roc` and an app file named `main.roc` are both
-/// module `main` in debug info, so a `main` frame is the platform's only when
-/// it is one of these functions, an exported `roc_star_` wrapper, or a
-/// closure on one of their lines. The test below keeps the lists in step
-/// with platform/main.roc.
-pub const platform_main_functions = [_][]const u8{
-    "build_for_host",         "target_count_for_host",   "selected",               "name_for_host",
-    "example_count_for_host", "example_for_host",        "goals_for_host",         "run_for_host!",
-    "show_for_host",          "kind_for_host",           "mutant_count_for_host",  "mutant_name_for_host",
-    "mutant_target_for_host", "mutant_seconds_for_host", "paired_target_for_host", "budgets_for_host",
-    "plan_for_host",          "bench_floor_for_host!",
-};
-pub const platform_main_lines = [_]u32{ 79, 82, 85, 88, 91, 94, 97, 100, 103, 106, 109, 112, 115, 118, 121, 124, 127, 130 };
-
-/// The kind of a frame of `module` named `name`; see `platform_main_functions`.
-pub fn kindForFrame(module: []const u8, name: []const u8) Kind {
-    if (!std.mem.eql(u8, module, "main")) return kindForModule(module);
-    return if (isPlatformMain(name)) .platform else .roc;
+/// The kind of Roc code that is neither the compiler's nor its builtins'.
+/// `origins.zig` tells the application's modules from the platform's.
+fn kindOfOrigin(origin: origins.Origin) Kind {
+    return switch (origin) {
+        .app => .roc,
+        .platform => .platform,
+        .unknown => .unknown,
+    };
 }
 
-pub fn isPlatformMain(name: []const u8) bool {
-    if (std.mem.startsWith(u8, name, "roc_star_")) return true;
-    const bare = if (std.mem.startsWith(u8, name, "main.")) name[5..] else name;
-    for (platform_main_functions) |f| if (std.mem.eql(u8, bare, f)) return true;
-    // A closure: `main:LINE#N`.
-    if (std.mem.startsWith(u8, name, "main:")) {
-        const end = std.mem.indexOfScalar(u8, name, '#') orelse name.len;
-        const line = std.fmt.parseInt(u32, name[5..end], 10) catch return false;
-        for (platform_main_lines) |l| if (l == line) return true;
-    }
-    return false;
+/// A frame of code whose file is one of two of the same name names neither,
+/// nor a line in it.
+fn placed(name: []const u8, module: []const u8, line: u32, kind: Kind, inlined: bool) Frame {
+    if (kind == .unknown) return .{ .name = name, .module = "", .line = 0, .kind = kind, .inlined = inlined };
+    return .{ .name = name, .module = module, .line = line, .kind = kind, .inlined = inlined };
 }
 
-test "platform main functions match platform/main.roc" {
-    const a = std.testing.allocator;
-    const text = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "platform/main.roc", a, .limited(1 << 20)) catch return error.SkipZigTest;
-    defer a.free(text);
-    var found: usize = 0;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var number: u32 = 0;
-    while (lines.next()) |line| {
-        number += 1;
-        if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
-        const eq = std.mem.indexOf(u8, line, " = ") orelse continue;
-        const name = line[0..eq];
-        if (std.mem.indexOfAny(u8, name, " :") != null) continue;
-        try std.testing.expect(isPlatformMain(name));
-        var on_line = false;
-        for (platform_main_lines) |l| on_line = on_line or l == number;
-        try std.testing.expect(on_line);
-        found += 1;
-    }
-    try std.testing.expectEqual(platform_main_functions.len, found);
-    try std.testing.expectEqual(platform_main_lines.len, found);
-    try std.testing.expect(isPlatformMain("main:100#2"));
-    try std.testing.expect(!isPlatformMain("main:18#1"));
-    try std.testing.expect(!isPlatformMain("push"));
-    try std.testing.expectEqual(Kind.roc, kindForFrame("main", "push"));
-    try std.testing.expectEqual(Kind.platform, kindForFrame("Fuzz", "push"));
-}
-
-pub fn kindForModule(module: []const u8) Kind {
+/// The kind a module's name settles by itself.
+fn compilerModule(module: []const u8) ?Kind {
     if (std.mem.eql(u8, module, "Builtin")) return .builtin;
     if (std.mem.eql(u8, module, "<roc-generated>")) return .runtime;
-    for (platform_modules) |m| if (std.mem.eql(u8, module, m)) return .platform;
-    return .roc;
-}
-
-/// "./Fuzz" -> "Fuzz"; "/abs/path/Fuzz.roc" -> "Fuzz".
-fn moduleFromFileName(name: []const u8) []const u8 {
-    var s = name;
-    if (std.mem.findScalarLast(u8, s, '/')) |i| s = s[i + 1 ..];
-    if (std.mem.endsWith(u8, s, ".roc")) s = s[0 .. s.len - 4];
-    return s;
+    // The compiler records no file for some functions, most of them its own
+    // and the platform's. Nothing then says whose they are.
+    if (module.len == 0) return .unknown;
+    return null;
 }
 
 fn isHashName(name: []const u8) bool {
@@ -1093,6 +1065,11 @@ const DW = struct {
     const AT_str_offsets_base = 0x72;
     const AT_addr_base = 0x73;
     const AT_rnglists_base = 0x74;
+
+    // What a DWARF 5 line table says of a file.
+    const LNCT_path = 1;
+    const LNCT_directory_index = 2;
+    const LNCT_MD5 = 5;
 };
 
 const AbbrevAttr = struct { at: u64, form: u64, implicit: i64 };
@@ -1115,7 +1092,8 @@ const Cu = struct {
     str_offsets_base: u64 = 8,
     addr_base: u64 = 8,
     rnglists_base: u64 = 0,
-    /// Module names by file index (DWARF 4: index 0 unused).
+    /// Source files by file index, as `Builder.files` calls them (DWARF 4:
+    /// index 0 unused).
     files: []const []const u8 = &.{},
 };
 
@@ -1170,6 +1148,35 @@ const DwarfIndex = struct {
     /// Sorted, merged Roc CU address ranges.
     cu_ranges: []const PcRange = &.{},
     functions: []const Function = &.{},
+    origin: origins.Origins = .{},
+    files: source_files.Files = .empty,
+
+    fn file(d: *const DwarfIndex, label: []const u8) ?*const source_files.File {
+        for (d.files.values()) |*f| if (std.mem.eql(u8, f.label, label)) return f;
+        return null;
+    }
+
+    /// The kind of code of `module` at `line` in node `n`. The function may
+    /// be declared elsewhere: a builtin inlined there without a record.
+    fn kindAt(d: *const DwarfIndex, module: []const u8, line: u32, n: u32) Kind {
+        if (compilerModule(module)) |kind| return kind;
+        const named = d.file(module);
+        if (named) |f| if (f.origin) |origin| return kindOfOrigin(origin);
+        const base = if (named) |f| f.base else module;
+        var around: ?origins.Origin = null;
+        var at = n;
+        while (at != none) : (at = d.nodes[at].parent) {
+            const f = d.nodes[at].func;
+            if (std.mem.eql(u8, d.funcs[f].module, module)) {
+                around = d.origin.ofFunction(f);
+                break;
+            }
+            if (origins.Origins.isBuiltin(d.funcs[f].module, d.funcs[f].display)) continue;
+            if (d.funcs[f].module.len == 0) around = d.origin.ofName(base, d.funcs[f].display, line);
+            break;
+        }
+        return kindOfOrigin(d.origin.ofCode(base, line, around));
+    }
 
     fn inRocCu(d: *const DwarfIndex, addr: u64) bool {
         var lo: usize = 0;
@@ -1215,14 +1222,14 @@ const DwarfIndex = struct {
         var i: usize = 0;
         if (n == none) {
             // Roc CU code outside any subprogram DIE.
-            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = kindForFrame(loc_module, ""), .inlined = false };
+            out[0] = placed("<roc code>", loc_module, loc_line, d.kindAt(loc_module, loc_line, none), false);
             return 1;
         }
         while (n != none and i < max_frames_per_pc) : (i += 1) {
             const node = d.nodes[n];
             const f = d.funcs[node.func];
             const module = if (loc_module.len != 0) loc_module else f.module;
-            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = kindForFrame(module, f.display), .inlined = node.inlined };
+            out[i] = placed(f.display, module, loc_line, d.kindAt(module, loc_line, n), node.inlined);
             loc_module = node.call_module;
             loc_line = node.call_line;
             n = node.parent;
@@ -1241,9 +1248,9 @@ const DwarfIndex = struct {
         return out[0..i];
     }
 
-    fn build(a: Allocator, sec: DwarfSections) !DwarfIndex {
+    fn build(a: Allocator, sec: DwarfSections, declarations: []const u8) !DwarfIndex {
         if (sec.info.len == 0 or sec.abbrev.len == 0) return .{};
-        var b: Builder = .{ .a = a, .sec = sec };
+        var b: Builder = .{ .a = a, .sec = sec, .declarations = declarations };
         try b.run();
         return b.finish();
     }
@@ -1254,6 +1261,7 @@ const RawNode = struct {
     cu: u32,
     parent: u32,
     depth: u16,
+    /// `none` when the call has no file; 0 is a file from DWARF 5 on.
     call_file: u32,
     call_line: u32,
     inlined: bool,
@@ -1263,12 +1271,15 @@ const RawRange = struct { lo: u64, hi: u64, node: u32, depth: u16 };
 const Builder = struct {
     a: Allocator,
     sec: DwarfSections,
+    /// What the platform declares (see `origins.zig`).
+    declarations: []const u8,
     cus: std.ArrayList(Cu) = .empty,
     subs: std.AutoHashMapUnmanaged(u64, RawSub) = .empty,
     raw_nodes: std.ArrayList(RawNode) = .empty,
     ranges: std.ArrayList(RawRange) = .empty,
     cu_ranges: std.ArrayList(PcRange) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    files: source_files.Files = .empty,
     abbrev_cache: std.AutoHashMapUnmanaged(u64, std.AutoHashMapUnmanaged(u64, Abbrev)) = .empty,
 
     fn run(b: *Builder) !void {
@@ -1331,8 +1342,9 @@ const Builder = struct {
             0x06 => .{ .kind = .uint, .u = try r.int(u32) },
             0x07 => .{ .kind = .uint, .u = try r.int(u64) },
             0x1e => blk: {
+                const at = r.pos;
                 try r.skip(16);
-                break :blk .{};
+                break :blk .{ .kind = .block, .s = r.buf[at..r.pos] };
             },
             0x0d => .{ .kind = .sint, .u = @bitCast(try r.sleb()) },
             0x0f => .{ .kind = .uint, .u = try r.uleb() },
@@ -1618,7 +1630,7 @@ const Builder = struct {
                         .cu = cu_index,
                         .parent = this_node,
                         .depth = depth,
-                        .call_file = if (call_file) |v| @truncate(v.u) else 0,
+                        .call_file = if (call_file) |v| @truncate(v.u) else none,
                         .call_line = if (call_line) |v| @truncate(v.u) else 0,
                         .inlined = inlined,
                     });
@@ -1638,8 +1650,20 @@ const Builder = struct {
         try b.cus.append(b.a, cu);
     }
 
+    /// Notes a line table's entry and returns the name `files` has it under.
+    fn addFile(b: *Builder, directory: []const u8, name: []const u8, md5: ?source_files.Digest) ![]const u8 {
+        if (name.len == 0) return "";
+        const file: source_files.File = .init(try source_files.join(b.a, directory, name), md5);
+        const e = try b.files.getOrPut(b.a, file.path);
+        if (!e.found_existing) e.value_ptr.* = file;
+        // Two checksums of one file say nothing about its version.
+        const known = e.value_ptr;
+        if (known.md5 != null and !(file.md5 != null and std.mem.eql(u8, &known.md5.?, &file.md5.?))) known.md5 = null;
+        return known.path;
+    }
+
     /// Parses one line program (DWARF 2-5) and appends its rows; returns the
-    /// module name for each file index.
+    /// file for each file index.
     fn lineProgram(b: *Builder, off: u64, cu: *const Cu) ![]const []const u8 {
         if (off >= b.sec.line.len) return &.{};
         var r: Reader = .{ .buf = b.sec.line, .pos = @intCast(off) };
@@ -1668,18 +1692,21 @@ const Builder = struct {
 
         var files: std.ArrayList([]const u8) = .empty;
         if (version < 5) {
-            while (true) { // include directories
+            var folders: std.ArrayList([]const u8) = .empty;
+            try folders.append(b.a, ""); // index 0 is the compilation directory
+            while (true) {
                 const s = try r.cstr();
                 if (s.len == 0) break;
+                try folders.append(b.a, s);
             }
             try files.append(b.a, ""); // index 0 is unused before DWARF 5
             while (true) {
                 const s = try r.cstr();
                 if (s.len == 0) break;
+                const folder = try r.uleb();
                 _ = try r.uleb();
                 _ = try r.uleb();
-                _ = try r.uleb();
-                try files.append(b.a, moduleFromFileName(s));
+                try files.append(b.a, try b.addFile(if (folder < folders.items.len) folders.items[@intCast(folder)] else "", s, null));
             }
         } else {
             // Directory and file entry formats.
@@ -1689,9 +1716,15 @@ const Builder = struct {
             for (0..dfmt_count) |k| dfmt[k] = .{ try r.uleb(), try r.uleb() };
             const ndirs = try r.uleb();
             const lcu: Cu = .{ .offset = 0, .end = 0, .version = 5, .is64 = is64, .addr_size = addr_size, .str_offsets_base = cu.str_offsets_base };
-            for (0..ndirs) |_| for (dfmt[0..dfmt_count]) |f| {
-                _ = try b.readVal(&r, f[1], 0, &lcu);
-            };
+            var folders: std.ArrayList([]const u8) = .empty;
+            for (0..ndirs) |_| {
+                var folder: []const u8 = "";
+                for (dfmt[0..dfmt_count]) |f| {
+                    const v = try b.readVal(&r, f[1], 0, &lcu);
+                    if (f[0] == DW.LNCT_path) folder = b.str(v, &lcu);
+                }
+                try folders.append(b.a, folder);
+            }
             const ffmt_count = try r.byte();
             var ffmt: [16][2]u64 = undefined;
             if (ffmt_count > ffmt.len) return error.InvalidDebugInfo;
@@ -1699,11 +1732,20 @@ const Builder = struct {
             const nfiles = try r.uleb();
             for (0..nfiles) |_| {
                 var fname: []const u8 = "";
+                var folder: u64 = 0;
+                var md5: ?source_files.Digest = null;
                 for (ffmt[0..ffmt_count]) |f| {
                     const v = try b.readVal(&r, f[1], 0, &lcu);
-                    if (f[0] == 1) fname = b.str(v, &lcu); // DW_LNCT_path
+                    switch (f[0]) {
+                        DW.LNCT_path => fname = b.str(v, &lcu),
+                        DW.LNCT_directory_index => folder = v.u,
+                        DW.LNCT_MD5 => if (v.s.len == 16) {
+                            md5 = v.s[0..16].*;
+                        },
+                        else => {},
+                    }
                 }
-                try files.append(b.a, moduleFromFileName(fname));
+                try files.append(b.a, try b.addFile(if (folder < folders.items.len) folders.items[@intCast(folder)] else "", fname, md5));
             }
         }
 
@@ -1782,7 +1824,7 @@ const Builder = struct {
             off = s.origin;
         }
         if (name.len == 0) name = linkage;
-        if (module.len == 0) module = modulePrefix(name);
+        if (module.len == 0) module = source_files.labelOf(&b.files, modulePrefix(name));
         var display = name;
         if (display.len == 0) display = "<anonymous roc function>";
         const anonymous = isHashName(display) and module.len == 0;
@@ -1821,8 +1863,86 @@ const Builder = struct {
         }
     }
 
+    fn findOrigins(a: Allocator, declarations: []const u8, named: *const DwarfIndex, funcs: []const ResolvedFunc, nodes: []const Node, rows: []const Row, seg_start: []const u64, seg_node: []const u32) !origins.Origins {
+        const functions = try a.alloc(origins.Function, funcs.len);
+        for (funcs, functions) |f, *out| {
+            const file = named.file(f.module);
+            out.* = .{ .name = f.display, .module = if (file) |x| x.base else f.module, .line = f.decl_line, .known = if (file) |x| x.origin else null };
+        }
+        for (nodes) |n| if (n.parent != none and functions[n.func].parent == null) {
+            const parent = nodes[n.parent].func;
+            if (parent != n.func) functions[n.func].parent = parent;
+        };
+        const located: DwarfIndex = .{ .seg_start = seg_start, .seg_node = seg_node };
+        var lines: std.ArrayList(origins.Row) = .empty;
+        for (nodes) |n| {
+            if (n.parent == none or !n.inlined) continue;
+            const caller = nodes[n.parent].func;
+            if (n.call_line != 0 and std.mem.eql(u8, funcs[caller].module, n.call_module)) try lines.append(a, .{ .function = caller, .line = n.call_line });
+        }
+        for (rows) |row| {
+            if (row.end_sequence or row.line == 0) continue;
+            const n = located.nodeAt(row.addr);
+            if (n == none) continue;
+            const f = nodes[n].func;
+            if (std.mem.eql(u8, funcs[f].module, row.module)) try lines.append(a, .{ .function = f, .line = row.line });
+        }
+        return origins.findIn(a, declarations, functions, lines.items);
+    }
+
+    /// The path of the platform's `main.roc`: of the files of that name, the
+    /// one with the most of the platform's functions on their lines. An
+    /// application's may have one of them there, but not several; where two
+    /// files have as many, or none has enough, the platform is not found.
+    fn platformMain(b: *const Builder) !?[]const u8 {
+        const main: origins.PlatformMain = try .init(b.a, b.declarations);
+        var found: std.StringArrayHashMapUnmanaged(std.StringHashMapUnmanaged(void)) = .empty;
+        var subs = b.subs.valueIterator();
+        while (subs.next()) |s| {
+            const files = b.cus.items[s.cu].files;
+            if (!s.has_decl_file or s.decl_line == 0 or s.decl_file >= files.len) continue;
+            const file = b.files.getPtr(files[s.decl_file]) orelse continue;
+            if (!file.hasPath() or !std.mem.eql(u8, file.base, "main") or !main.has(s.name, s.decl_line)) continue;
+            const e = try found.getOrPut(b.a, file.path);
+            if (!e.found_existing) e.value_ptr.* = .empty;
+            try e.value_ptr.put(b.a, s.name, {});
+        }
+        var best: ?[]const u8 = null;
+        var most: u32 = 2;
+        for (found.keys(), found.values()) |path, names| {
+            if (names.count() < most or (best == null and names.count() == most)) continue;
+            best = if (names.count() == most) null else path;
+            most = names.count();
+        }
+        return best;
+    }
+
+    /// From here on a file goes by its label.
+    fn labelFiles(b: *Builder) !void {
+        try source_files.place(b.a, &b.files, try b.platformMain(), origins.platformPackage(b.declarations));
+        for (b.cus.items) |*cu| {
+            const labels = try b.a.alloc([]const u8, cu.files.len);
+            for (cu.files, labels) |path, *label| label.* = b.labelFor(path);
+            cu.files = labels;
+        }
+        var last: []const u8 = "";
+        var label: []const u8 = "";
+        for (b.rows.items) |*row| {
+            if (row.module.ptr != last.ptr or row.module.len != last.len) {
+                last = row.module;
+                label = b.labelFor(last);
+            }
+            row.module = label;
+        }
+    }
+
+    fn labelFor(b: *const Builder, path: []const u8) []const u8 {
+        return if (b.files.getPtr(path)) |file| file.label else "";
+    }
+
     fn finish(b: *Builder) !DwarfIndex {
         const a = b.a;
+        try b.labelFiles();
         // Resolve functions, deduplicated by the DIE they were resolved from.
         var func_by_die: std.AutoHashMapUnmanaged(u64, u32) = .empty;
         var funcs: std.ArrayList(ResolvedFunc) = .empty;
@@ -1978,10 +2098,26 @@ const Builder = struct {
             fn_hi[rg.node] = @max(fn_hi[rg.node], rg.hi);
         }
         var functions: std.ArrayList(Function) = .empty;
+        var function_index: std.ArrayList(u32) = .empty;
         for (nodes, 0..) |n, i| {
             if (n.inlined) continue;
             const f = funcs.items[n.func];
+            try function_index.append(a, n.func);
             try functions.append(a, .{ .name = f.display, .module = f.module, .decl_line = f.decl_line, .low_pc = @intCast(fn_lo[i]), .high_pc = @intCast(fn_hi[i]) });
+        }
+        const origin = try findOrigins(a, b.declarations, &.{ .files = b.files }, funcs.items, nodes, b.rows.items, seg_start.items, seg_node.items);
+        // The name of a closure is a file and a line in it. Of two files with
+        // that name, say that it is not known which is meant.
+        for (funcs.items, 0..) |*f, index| if (compilerModule(f.module) == null and origin.ofFunction(@intCast(index)) == .unknown) {
+            f.display = try std.fmt.allocPrint(a, "{s} (of the app or of the platform)", .{f.display});
+        };
+        for (functions.items, function_index.items) |*f, index| {
+            f.name = funcs.items[index].display;
+            f.kind = compilerModule(f.module) orelse kindOfOrigin(origin.ofFunction(index));
+            if (f.kind == .unknown) {
+                f.module = "";
+                f.decl_line = 0;
+            }
         }
         std.mem.sort(Function, functions.items, {}, struct {
             fn lt(_: void, x: Function, y: Function) bool {
@@ -1997,6 +2133,8 @@ const Builder = struct {
             .rows = b.rows.items,
             .cu_ranges = merged.items,
             .functions = functions.items,
+            .origin = origin,
+            .files = b.files,
         };
     }
 };
@@ -2052,12 +2190,10 @@ test "classify symbols" {
 }
 
 test "module kinds" {
-    try std.testing.expectEqual(Kind.builtin, kindForModule("Builtin"));
-    try std.testing.expectEqual(Kind.platform, kindForModule("Fuzz"));
-    try std.testing.expectEqual(Kind.platform, kindForModule("Star"));
-    try std.testing.expectEqual(Kind.roc, kindForModule("jsonRoundTrip"));
-    try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("./Fuzz"));
-    try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("/a/b/Fuzz.roc"));
+    try std.testing.expectEqual(Kind.builtin, compilerModule("Builtin").?);
+    try std.testing.expectEqual(Kind.runtime, compilerModule("<roc-generated>").?);
+    try std.testing.expectEqual(Kind.unknown, compilerModule("").?);
+    try std.testing.expectEqual(null, compilerModule("Fuzz"));
     try std.testing.expectEqualStrings("Builtin", modulePrefix("Builtin.List.append"));
     try std.testing.expectEqualStrings("", modulePrefix("test!"));
 }
@@ -2075,4 +2211,87 @@ test "openSelf resolves its own code through the symbol table" {
 
 noinline fn selfTestAnchor() callconv(.c) void {
     std.mem.doNotOptimizeAway(@as(u32, 1));
+}
+
+/// A program whose application and platform both have a `main.roc` with
+/// `count_for_host` on one line and a `Text.roc` with `step` on one line.
+/// `platform/targets/host.c` there says how the executables were built.
+pub const TwoSides = struct {
+    symbolizer: Symbolizer,
+
+    pub const folder = "tests/native/source_files/";
+
+    pub fn open(a: Allocator, name: []const u8) !TwoSides {
+        var declarations: std.ArrayList(u8) = .empty;
+        origins.listDirectory(a, &declarations, folder ++ "platform") catch return error.SkipZigTest;
+        const path = try std.mem.concat(a, u8, &.{ folder, name });
+        return .{ .symbolizer = try .openPathOf(std.testing.allocator, path, declarations.items) };
+    }
+
+    fn file(self: *const TwoSides, path: []const u8) !source_files.File {
+        for (self.symbolizer.sourceFiles()) |f| if (std.mem.eql(u8, f.path, path)) return f;
+        return error.NoSuchFile;
+    }
+
+    fn hasRow(self: *const TwoSides, module: []const u8, line: u32, kind: Kind) bool {
+        for (self.symbolizer.lineRows()) |r| if (r.line == line and r.kind == kind and std.mem.eql(u8, r.module, module)) return true;
+        return false;
+    }
+
+    fn hasFunction(self: *const TwoSides, name: []const u8, module: []const u8, line: u32, kind: Kind) bool {
+        for (self.symbolizer.declaredFunctions()) |f| {
+            if (f.decl_line == line and f.kind == kind and std.mem.eql(u8, f.name, name) and std.mem.eql(u8, f.module, module)) return true;
+        }
+        return false;
+    }
+};
+
+test "the application's code and the platform's on one line of files of one name are told apart" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { name: []const u8, checksums: bool }{
+        // LLVM's DWARF 5, in an ELF and a Windows file; its DWARF 4 for macOS;
+        // and the development backend's.
+        .{ .name = "paths-checksums.elf", .checksums = true },
+        .{ .name = "paths-checksums.exe", .checksums = true },
+        .{ .name = "paths.macho", .checksums = false },
+        .{ .name = "paths-dev.elf", .checksums = false },
+    }) |build| {
+        errdefer std.debug.print("in {s}\n", .{build.name});
+        var program = try TwoSides.open(a, build.name);
+        defer program.symbolizer.deinit();
+        for ([_]struct { path: []const u8, label: []const u8, kind: Kind }{
+            .{ .path = "main.roc", .label = "main", .kind = .roc },
+            .{ .path = "Text.roc", .label = "Text", .kind = .roc },
+            .{ .path = "platform/main.roc", .label = "platform main", .kind = .platform },
+            .{ .path = "platform/Text.roc", .label = "platform Text", .kind = .platform },
+        }) |expected| {
+            const file = try program.file(expected.path);
+            try std.testing.expectEqualStrings(expected.label, file.label);
+            const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.mem.concat(a, u8, &.{ TwoSides.folder, expected.path }), a, .limited(1 << 16));
+            try std.testing.expectEqual(if (build.checksums) source_files.digestOf(source) else null, file.md5);
+            const in_main = std.mem.eql(u8, file.base, "main");
+            const line: u32 = if (in_main) 22 else 3;
+            try std.testing.expect(program.hasRow(expected.label, line, expected.kind));
+            try std.testing.expect(!program.hasRow(expected.label, line, if (expected.kind == .roc) .platform else .roc));
+            try std.testing.expect(program.hasFunction(if (in_main) "count_for_host" else "Text.step", expected.label, line, expected.kind));
+        }
+        try std.testing.expectEqualStrings("Builtin", source_files.labelOf(&program.symbolizer.dwarf.files, "Builtin"));
+        for (program.symbolizer.lineRows()) |r| try std.testing.expect(r.kind != .unknown and (r.module[0] != '<' or std.mem.eql(u8, r.module, "<roc-generated>")));
+    }
+}
+
+test "an executable of an older compiler names modules, and nothing is known of their files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program = try TwoSides.open(arena.allocator(), "modules.elf");
+    defer program.symbolizer.deinit();
+    for ([_][]const u8{ "main", "Text" }) |name| {
+        const file = try program.file(name);
+        try std.testing.expectEqualStrings(name, file.label);
+        try std.testing.expect(!file.hasPath() and file.md5 == null and file.origin == null);
+    }
+    // Only the platform's `run_for_host` is on this line.
+    try std.testing.expect(program.hasRow("main", 19, .platform));
 }

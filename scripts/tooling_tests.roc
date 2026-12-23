@@ -11,14 +11,22 @@ app [main!] {
 
 import cli.Stdout
 import src/ApiCoverage
+import src/Promises
 import src/ReleaseExamples
 import src/LinkInputs
 import src/Archive
+import src/ApiDocs
+import src/Behaviours
+import src/DashboardOffers
+import src/ExampleDocs
 import src/Glue
 import src/Integrity
 import src/LibrarySource
+import src/Notices
 import src/RocSource
+import src/SbomPackages
 import src/Report
+import src/ReportAssets
 import src/SkipNotes
 import src/Tooling
 

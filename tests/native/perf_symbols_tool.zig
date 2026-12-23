@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("usage: perf_symbols_tool BIN (--stats | --sample N | --atos ADDR... | ADDR...) | --self\n", .{});
         return;
     }
-    var t: Timer = .start();
+    var t: Timer = .start(init.io);
     var s = try symbols.Symbolizer.openPath(gpa, args[1]);
     defer s.deinit();
     const open_ns = t.read();
@@ -69,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
         }
         try out.print("distinct frame names over all rows: {d} (hash-derived: {d}); max chain depth {d}\n", .{ seen.count(), seen_hash, max_depth });
         for (kinds, 0..) |c, i| try out.print("  {s}: {d}\n", .{ @tagName(@as(symbols.Kind, @fromBackingInt(@intCast(i)))), c });
-        for (fs) |f| try out.print("  fn {s} [{s}:{d}] 0x{x}-0x{x}\n", .{ f.name, f.module, f.decl_line, f.low_pc, f.high_pc });
+        for (fs) |f| try out.print("  fn {s} [{s}:{d}] {s} 0x{x}-0x{x}\n", .{ f.name, f.module, f.decl_line, @tagName(f.kind), f.low_pc, f.high_pc });
         return;
     }
     if (std.mem.eql(u8, args[2], "--sample")) {
@@ -130,20 +130,16 @@ fn printChain(out: *std.Io.Writer, s: *symbols.Symbolizer, pc: usize) !void {
 }
 
 const Timer = struct {
-    t0: u64,
-    fn now() u64 {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.MONOTONIC, &ts);
-        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-    }
-    fn start() Timer {
-        return .{ .t0 = now() };
+    io: std.Io,
+    t0: std.Io.Timestamp,
+    fn start(io: std.Io) Timer {
+        return .{ .io = io, .t0 = .now(io, .awake) };
     }
     fn read(self: *const Timer) u64 {
-        return now() - self.t0;
+        return @intCast(self.t0.durationTo(.now(self.io, .awake)).nanoseconds);
     }
     fn reset(self: *Timer) void {
-        self.t0 = now();
+        self.t0 = .now(self.io, .awake);
     }
 };
 

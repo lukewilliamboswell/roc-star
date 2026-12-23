@@ -11,7 +11,8 @@ powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
 No Visual Studio, MSVC, or Windows SDK installation is required. The script:
 
 1. Downloads and verifies the pinned `libfuzzer-sys` source archive and builds
-   `libfuzzer.lib` for `x86_64-windows-gnu`.
+   `libfuzzer.lib` for `x86_64-windows-gnu`, with
+   `src/fuzzer_command.cpp` in place of its shell commands.
 2. Extracts Zig's bundled open-source MinGW-w64 UCRT and LLVM C++/unwind/rt
    runtime (`crt2.obj`, `c++.lib`, `c++abi.lib`, `unwind.lib`, `libmingw32.lib`,
    `zigc.lib`, `compiler_rt.lib`, and the `api-ms-win-crt-*-l1-1-0.lib` stubs).

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <!-- One defect for each rule in audit.mjs, beside text and charts that have
+       none. browser.mjs opens this page first and requires exactly these. -->
+  <meta charset="utf-8">
+  <title>Known defects</title>
+  <style>
+    :root { --small: 12px; --text: 14px; --title: 26px; }
+    body { margin: 0; background: #fff; color: #111; font: 14px sans-serif; }
+    h1, button, input { font: inherit; }
+    h1 { font-size: 26px; }
+    td { width: 40px; overflow-wrap: anywhere; }
+    table { table-layout: fixed; width: 80px; }
+  </style>
+  <h1>Known defects</h1>
+  <p class="faint" style="color: #999">faint text</p>
+  <p class="layered" style="background: #111"><span style="color: #eee">light on dark</span></p>
+  <p class="odd-size" style="font-size: 13px">a size of its own</p>
+  <p class="wide" style="width: 2000px">wide</p>
+  <table><tr><td class="broken">Reached</td><td>a b c</td></tr></table>
+  <div class="bench-metrics ragged"><p class="bench-metric-row"><span>Wall time</span> <span>1 ms</span></p><p class="bench-metric-row"><span>Bytes</span> <span>1 B</span></p></div>
+  <div class="bench-metrics even"><p class="bench-metric-row" style="display: grid; grid-template-columns: 90px 50px"><span>Wall time</span><span>1 ms</span></p><p class="bench-metric-row" style="display: grid; grid-template-columns: 90px 50px"><span>Bytes</span><span>1 B</span></p></div>
+  <!-- Beside each bad control are ones that are fine: a name from a label, a
+       small link in a line of text, a small button with space around it. -->
+  <p style="margin: 40px 0"><button class="nameless" style="width: 30px; height: 30px"></button> <label>Named <input class="named"></label></p>
+  <p style="margin: 40px 0"><button class="tiny" style="width: 16px; height: 16px; padding: 0">x</button><button class="beside" style="height: 30px">Beside it</button> <a class="inline" href="#line">A link</a> in a line</p>
+  <p style="margin: 40px 0"><button class="lone" style="width: 16px; height: 16px; padding: 0">y</button></p>
+  <p style="margin: 40px 0"><button class="unmarked" style="outline: none; height: 30px">No ring</button></p>
+  <p style="margin: 40px 0"><button class="faint-ring" style="outline-color: #ddd; height: 30px">Faint ring</button></p>
+  <svg aria-label="small text" width="100" viewBox="0 0 400 80"><text x="0" y="20" font-size="12">tiny</text></svg>
+  <svg aria-label="dark bar" width="200" viewBox="0 0 200 40"><rect width="200" height="40" fill="#333"/><text x="10" y="20" font-size="12" fill="#444">hidden</text></svg>
+  <svg aria-label="light bar" width="200" viewBox="0 0 200 40"><rect width="200" height="40" fill="#333"/><text x="10" y="20" font-size="12" fill="#eee">shown</text></svg>
+  <svg aria-label="repeated ticks" width="300" viewBox="0 0 300 40"><g font-size="12"><text x="10" y="20">16</text><text x="60" y="20">17</text><text x="110" y="20">17</text><text x="160" y="20">18</text></g></svg>
+  <svg aria-label="cut names" width="300" viewBox="0 0 300 40"><g font-size="12"><text x="10" y="20">0x…</text><text x="60" y="20">0x…</text><text x="110" y="20">5%…</text></g></svg>
+  <svg aria-label="repeated values" width="300" viewBox="0 0 300 140"><g font-size="12"><text x="10" y="20">3</text><text x="10" y="40">1</text><text x="10" y="60">1</text><text x="10" y="80">3</text></g></svg>
+  <svg aria-label="same names" width="300" viewBox="0 0 300 40"><path d="M 40 19 H 130" stroke="#111" fill="none"/><rect x="10" y="8" width="60" height="22" rx="6" fill="#eee"/><text x="40" y="23" font-size="12" text-anchor="middle">Placed…</text><rect x="100" y="8" width="60" height="22" rx="6" fill="#eee"/><text x="130" y="23" font-size="12" text-anchor="middle">Placed…</text></svg>
+  <svg aria-label="overlapping states" width="300" viewBox="0 0 300 40"><path d="M 40 19 H 130" stroke="#111" fill="none"/><rect x="10" y="8" width="60" height="22" rx="6" fill="#eee"/><text x="40" y="23" font-size="12" text-anchor="middle">Idle</text><rect x="50" y="8" width="60" height="22" rx="6" fill="#eee"/><text x="80" y="23" font-size="12" text-anchor="middle">Busy</text></svg>
+  <svg aria-label="clear states" width="300" viewBox="0 0 300 40"><path d="M 40 19 H 130" stroke="#111" fill="none"/><rect x="10" y="8" width="60" height="22" rx="6" fill="#eee"/><text x="40" y="23" font-size="12" text-anchor="middle">Idle</text><rect x="100" y="8" width="60" height="22" rx="6" fill="#eee"/><text x="130" y="23" font-size="12" text-anchor="middle">Busy</text></svg>
+  <svg aria-label="bits" width="300" viewBox="0 0 300 40"><rect x="10" y="8" width="22" height="22" rx="3" fill="#eee"/><text x="21" y="23" font-size="12" text-anchor="middle">0</text><rect x="40" y="8" width="22" height="22" rx="3" fill="#eee"/><text x="51" y="23" font-size="12" text-anchor="middle">0</text></svg>
+  <script>
+    fetch("missing.json");
+    console.error("a reported error");
+    setTimeout(() => { throw new Error("a thrown error"); });
+  </script>
+</html>

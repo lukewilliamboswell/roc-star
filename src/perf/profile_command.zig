@@ -31,6 +31,8 @@ const model = @import("model.zig");
 const report = @import("report.zig");
 const unwind = @import("unwind.zig");
 const suite_wire = @import("../suite_wire.zig");
+const memory_limit = @import("../memory_limit.zig");
+const verdicts = @import("../verdict.zig");
 const bench_stats = @import("bench_stats.zig");
 const serve = @import("profile_serve.zig");
 const agent = @import("agent.zig");
@@ -76,6 +78,7 @@ pub const Options = struct {
     timer: sampler.Mode = .ticker,
     unwind: UnwindChoice = .auto,
     source_dirs: std.ArrayList([]const u8) = .empty,
+    memory_limit_mb: u32 = 0,
     serve: bool = false,
     port: ?u16 = null,
     open_browser: bool = true,
@@ -108,40 +111,8 @@ pub fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.c._exit(2);
 }
 
-extern "c" fn clock_getres(clock: std.c.clockid_t, resolution: *std.c.timespec) c_int;
-
-pub fn clockTickNs() ?f64 {
-    if (native.windows) return 1e9 / @as(f64, @floatFromInt(native.frequency()));
-    if (builtin.os.tag == .macos) {
-        if (timebase.denom == 0 and mach_timebase_info(&timebase) != 0) return null;
-        return @as(f64, @floatFromInt(timebase.numer)) / @as(f64, @floatFromInt(timebase.denom));
-    }
-    var ts: std.c.timespec = undefined;
-    if (clock_getres(.MONOTONIC, &ts) != 0) return null;
-    return @floatFromInt(ts.sec * std.time.ns_per_s + ts.nsec);
-}
-
-const MachTimebase = extern struct { numer: u32, denom: u32 };
-extern "c" fn mach_timebase_info(info: *MachTimebase) c_int;
-extern "c" fn mach_absolute_time() u64;
-var timebase: MachTimebase = .{ .numer = 0, .denom = 0 };
-
-/// Monotonic nanoseconds. On macOS, `mach_absolute_time` (the 24 MHz tick,
-/// 41.7 ns) with the timebase read once: `clock_gettime(CLOCK_MONOTONIC)`
-/// has only microseconds, and `clock_gettime_nsec_np` asks for the timebase
-/// on every call.
-pub fn nowNs() u64 {
-    if (native.windows) return native.nowNs();
-    if (builtin.os.tag == .macos) {
-        if (timebase.denom == 0) _ = mach_timebase_info(&timebase);
-        const t = mach_absolute_time();
-        if (timebase.numer == timebase.denom) return t;
-        return @intCast(@as(u128, t) * timebase.numer / timebase.denom);
-    }
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
+pub const clockTickNs = native.clockTickNs;
+pub const nowNs = native.nowNs;
 
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
@@ -200,6 +171,8 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
         } else if (std.mem.startsWith(u8, arg, "--interval-us=")) {
             options.interval_us = std.fmt.parseInt(u32, arg[14..], 10) catch fail("invalid --interval-us: {s}", .{arg[14..]});
             if (options.interval_us == 0) fail("--interval-us must be positive", .{});
+        } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
+            options.memory_limit_mb = std.fmt.parseInt(u32, arg[15..], 10) catch fail("invalid --memory-limit: {s} (megabytes)", .{arg[15..]});
         } else if (std.mem.startsWith(u8, arg, "--source-dir=")) {
             try options.source_dirs.append(allocator, arg[13..]);
         } else if (std.mem.startsWith(u8, arg, "--unwind=")) {
@@ -211,6 +184,7 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
         } else if (std.mem.eql(u8, arg, "--no-open")) {
             options.open_browser = false;
         } else if (std.mem.eql(u8, arg, "--timer=itimer")) {
+            if (native.windows) fail("Windows requires --timer=ticker", .{});
             options.timer = .itimer;
         } else if (std.mem.eql(u8, arg, "--timer=ticker")) {
             options.timer = .ticker;
@@ -224,8 +198,9 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
                 \\  --time=SECONDS        length of the CPU sampling pass (default 5)
                 \\  --iterations=N        or this many passes over the inputs
                 \\  --interval-us=N       sampling interval (default 250)
-                \\  --timer=ticker|itimer what drives the sampling signal (default ticker)
+                \\  --timer=ticker|itimer what drives the sampling signal (default ticker; Windows has no itimer)
                 \\  --unwind=auto|frame-pointers|tables  how stacks are walked (default auto)
+                \\  --memory-limit=MB     stop when the profile's process holds more, 0 for no limit (default none)
                 \\  --output=DIR          where profile.json and the reports go (default .roc-star/profile)
                 \\  --source-dir=DIR      also look for the app's .roc files here
                 \\  --serve [--port=N] [--no-open]  keep serving the report to profile inputs again
@@ -422,8 +397,12 @@ pub fn openSession(arena: std.mem.Allocator, options: *const Options) *Session {
     // call sites), else the unwind tables. `roc_star_run` is Roc-generated,
     // so its prologue tells whether Roc's code keeps a chain at all.
     s.unwinder = unwind.Unwinder.init(gpa, image, .{ 0, 0 });
-    if (native.windows) capture.setWindowsEntry(@intFromPtr(&abi.roc_star_run), gpa);
-    s.entry_start = functionStart(&s.unwinder, @intFromPtr(&abi.roc_star_run));
+    var entry = @intFromPtr(&abi.roc_star_run);
+    if (native.windows) {
+        entry = capture.jumpTarget(entry);
+        capture.setWindowsEntry(entry, gpa);
+    }
+    s.entry_start = functionStart(&s.unwinder, entry);
     const boundary = s.unwinder.functionOf(@intFromPtr(&invoke));
     s.boundary_bounds = boundary orelse .{ 0, 0 };
     s.boundary_start = if (boundary) |bounds| bounds[0] else null;
@@ -568,6 +547,8 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
             .edges = if (instrumented) edges else null,
         };
     }
+    var accepted: usize = 0;
+    for (rows) |row| accepted += @intFromBool(row.accepted);
     if (!counters.available) for (rows) |*row| {
         row.instructions = null;
         row.cycles = null;
@@ -685,7 +666,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     const expected_samples = @as(f64, @floatFromInt(cpu_wall)) / 1e3 / @as(f64, @floatFromInt(interval_us));
     note(&notes, arena, "cpu: {s} timer delivered {d} signals ({d:.0} Hz) against {d:.0} expected at the requested rate", .{ @tagName(settings.timer), all_signals, @as(f64, @floatFromInt(all_signals)) * 1e9 / @as(f64, @floatFromInt(cpu_wall)), expected_samples });
     if (native.windows) {
-        note(&notes, arena, "unwind: Windows x64 runtime function tables, {d} CPU samples and {d} allocation stacks short of the host boundary", .{ stats.incomplete, totals.incomplete_stacks });
+        note(&notes, arena, "unwind: Windows x64 runtime function tables, and the code itself for functions without one, {d} CPU samples and {d} allocation stacks short of the host boundary", .{ stats.incomplete, totals.incomplete_stacks });
     } else if (use_tables) {
         std.mem.sort(u32, stack_sizes.items, {}, std.sort.asc(u32));
         const sizes = stack_sizes.items;
@@ -802,11 +783,19 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         .instrumented = instrumented,
         .notes = notes.items,
         .source_dirs = s.source_dirs,
+        .complete = .{
+            .cpu = if (settings.cpu and s.entry_start != null) reaching(rooted, stats.samples + stats.dropped) else null,
+            .alloc = if (settings.allocs) reaching(totals.allocs -| totals.incomplete_stacks, totals.allocs) else null,
+        },
     }) catch |err| fail("cannot build profile: {s}", .{@errorName(err)});
     cpu_weights.deinit(gpa);
     stack_sizes.deinit(gpa);
-    last_summary = .{ .inputs = workload.len, .metrics_ns = metrics_ns, .cpu_runs = cpu_runs, .samples = stats.samples, .outside = stats.outside, .allocs = totals.allocs, .bytes = totals.bytes, .peak = alloc_profile.peakBytes(), .matches = matches };
+    last_summary = .{ .inputs = workload.len, .accepted = accepted, .metrics_ns = metrics_ns, .cpu_runs = cpu_runs, .samples = stats.samples, .outside = stats.outside, .allocs = totals.allocs, .bytes = totals.bytes, .peak = alloc_profile.peakBytes(), .matches = matches };
     return .{ .json = json, .rows = rows };
+}
+
+fn reaching(complete: u64, all: u64) ?f64 {
+    return if (all == 0) null else @as(f64, @floatFromInt(@min(complete, all))) / @as(f64, @floatFromInt(all));
 }
 
 pub const Folded = struct {
@@ -927,8 +916,33 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
     return .{ .rooted = rooted, .lr_used = lr_used, .slot_used = slot_used, .in_trace_hooks = in_trace_hooks, .depth_total = depth_total, .in_boundary = in_boundary, .unwind_stats = cpu_unwind_stats, .stack_sizes = stack_sizes };
 }
 
-const Summary = struct { inputs: usize = 0, metrics_ns: u64 = 0, cpu_runs: u64 = 0, samples: u64 = 0, outside: u64 = 0, allocs: u64 = 0, bytes: u64 = 0, peak: u64 = 0, matches: bool = true };
+const Summary = struct { inputs: usize = 0, accepted: usize = 0, metrics_ns: u64 = 0, cpu_runs: u64 = 0, samples: u64 = 0, outside: u64 = 0, allocs: u64 = 0, bytes: u64 = 0, peak: u64 = 0, matches: bool = true };
 var last_summary: Summary = .{};
+
+/// Why the profile of a target has nothing to measure.
+pub const no_input = "it has no example or saved input to profile; add an example to `examples`, or search for inputs with `run` in a `--fuzz` build";
+
+/// End a profile that has no input. A target that nobody recorded an input for
+/// has nothing to check. Paths that were given and hold none are another
+/// matter: a campaign searched there and kept nothing, or a name is wrong.
+fn endWithoutInput(arena: std.mem.Allocator, options: *const Options) noreturn {
+    const given = options.paths.items.len != 0;
+    if (suite_wire.active()) {
+        if (given) writeFd(2, verdicts.worker_mark ++ "Not profiled: the campaign before it kept no input\n");
+        suite_wire.emit(.profile_report, .{ .notes = &[_][]const u8{"No saved inputs or declared examples are available for profiling."} });
+        suite_wire.emit(.verdict, @as(u8, if (given) 1 else 6));
+        std.c._exit(if (given) 1 else verdicts.nothing_exit);
+    }
+    if (given) fail("no inputs: the target declares no examples, and the given paths have no files", .{});
+    const nothing = [_]verdicts.Nothing{.{ .target = host.target_name, .reason = no_input }};
+    const text = verdicts.formatNothing(arena, .targets, &nothing) catch fail("out of memory", .{});
+    if (agent.enabled) {
+        var doc = agent.Doc.init(arena);
+        doc.p("# roc-star profile: {s}\nverdict: nothing_to_check (exit {d}): {s}", .{ host.target_name, verdicts.nothing_exit, text });
+        doc.emit();
+    } else verdicts.say(text);
+    std.c._exit(verdicts.nothing_exit);
+}
 
 /// Read the workload: the target's examples, then each path (a directory's
 /// files sorted by name), else `.roc-star/corpus` when it exists.
@@ -947,16 +961,57 @@ fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]co
         for (options.paths.items) |path| addPath(arena, &items, path) catch |err| fail("cannot read {s}: {s}", .{ path, @errorName(err) });
         source.* = std.mem.join(arena, " ", options.paths.items) catch "paths";
     }
-    if (items.items.len == 0) {
-        const message = "No saved inputs or declared examples are available for profiling.";
-        if (suite_wire.active()) {
-            suite_wire.emit(.profile_report, .{ .notes = &[_][]const u8{message} });
-            suite_wire.emit(.verdict, @as(u8, 1));
-            std.c._exit(1);
-        }
-        fail("no inputs: the target declares no examples and no corpus was given", .{});
-    }
+    if (items.items.len == 0) endWithoutInput(arena, options);
     return items.items;
+}
+
+extern "c" fn pthread_sigmask(how: c_int, set: ?*const std.c.sigset_t, old: ?*std.c.sigset_t) c_int;
+
+/// Whether the memory of this process has been judged, by the thread that
+/// watches it or at the end of the profile.
+var memory_judged: std.atomic.Value(bool) = .init(false);
+
+/// Hold this process to the limit from now on, also in an input that never
+/// returns.
+fn watchMemory(megabytes: u32) void {
+    if (megabytes == 0) return;
+    memory_limit.set(megabytes);
+    if (memory_limit.exceeded() == null) fail("--memory-limit cannot be kept: this system does not say how much memory a process holds", .{});
+    const thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, struct {
+        fn poll(limit: u32) void {
+            // The sampling signal is for the thread that runs the target.
+            if (!native.windows) {
+                var every: std.c.sigset_t = undefined;
+                _ = std.c.sigfillset(&every);
+                _ = pthread_sigmask(std.c.SIG.BLOCK, &every, null);
+            }
+            while (!memory_judged.load(.acquire)) {
+                if (native.windows) native.Sleep(20) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+                if (memory_limit.exceeded() orelse false) endOverLimit(limit);
+            }
+        }
+    }.poll, .{megabytes}) catch fail("--memory-limit cannot be kept: no thread to watch the memory", .{});
+    thread.detach();
+}
+
+/// The peak decides, so a short excess that the thread missed counts too.
+fn settleMemory(megabytes: u32) void {
+    if (megabytes == 0) return;
+    if (memory_limit.exceeded() orelse true) endOverLimit(megabytes);
+    // The thread has begun to say that the limit is passed.
+    if (memory_judged.swap(true, .acq_rel)) while (true) std.Thread.yield() catch {};
+}
+
+/// One process runs every input and holds roc-star's recording too, so the
+/// excess belongs to no input: the profile is inconclusive.
+fn endOverLimit(megabytes: u32) void {
+    if (memory_judged.swap(true, .acq_rel)) return;
+    const why = "Not profiled: the inputs and roc-star's recording of them together held more than the limit of {d} MiB (--memory-limit)";
+    if (!suite_wire.active()) fail(why, .{megabytes});
+    var buffer: [256]u8 = undefined;
+    writeFd(2, std.fmt.bufPrint(&buffer, verdicts.worker_mark ++ why ++ "\n", .{megabytes}) catch "");
+    suite_wire.emit(.verdict, @as(u8, 1));
+    std.c._exit(1);
 }
 
 pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
@@ -976,6 +1031,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     var source: []const u8 = "";
     const workload = loadWorkload(arena, &options, &source);
     const s = openSession(arena, &options);
+    watchMemory(options.memory_limit_mb);
     const result = profile(s, arena, workload, .{
         .time_s = options.time_s,
         .iterations = options.iterations,
@@ -984,9 +1040,16 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         .source = source,
     });
     const json = result.json;
+    settleMemory(options.memory_limit_mb);
     if (suite_wire.active()) {
         for (workload) |item| suite_wire.emitWitness(item.bytes, show(arena, item.bytes));
         suite_wire.emitRaw(.profile_report, json);
+        if (last_summary.accepted == 0) {
+            // The costs of refusing an input say nothing about the target.
+            writeFd(2, verdicts.worker_mark ++ "The target rejected every input that was profiled\n");
+            suite_wire.emit(.verdict, @as(u8, 1));
+            std.c._exit(1);
+        }
         std.c._exit(0);
     }
 

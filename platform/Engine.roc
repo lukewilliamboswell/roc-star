@@ -276,10 +276,28 @@ Engine := [].{
 		Ok({ ..session, sat: sat2 })
 	}
 
+	## What is known about the proof behind an answer. `TooLarge` says that
+	## the proof passed a size limit before it was checked to the end: it was
+	## neither accepted nor rejected. `NoProof` goes with every answer that
+	## needs none.
+	Certificate : [Checked(U64), TooLarge, NoProof]
+
 	## Verify a Binary LRAT proof against flat zero-terminated clauses and map
-	## any `LratCheck.Err` into `Term.Fault.InvalidProof(step)`.
+	## a rejection by `LratCheck` into `Term.Fault.InvalidProof(step)`.
 	verify_lrat : List(I32), List(U8) -> Try(U64, Term.Fault)
 	verify_lrat = |flat, proof| LratCheck.verify_flat(flat, proof, LratCheck.Limits.{}).map_err(|err| InvalidProof(lrat_error_step(err)))
+
+	## `verify_lrat`, with reaching a limit kept apart from a wrong proof.
+	certificate : List(I32), Try(List(U8), [ProofTooLarge]), LratCheck.Limits -> Try(Certificate, Term.Fault)
+	certificate = |flat, logged, limits| match logged {
+		Err(ProofTooLarge) => Ok(TooLarge)
+		Ok(proof) => match LratCheck.verify_flat(flat, proof, limits) {
+			Ok(steps) => Ok(Checked(steps))
+			Err(LimitExceeded(_)) => Ok(TooLarge)
+			Err(FuelExhausted(_)) => Ok(TooLarge)
+			Err(err) => Err(InvalidProof(lrat_error_step(err)))
+		}
+	}
 
 	lrat_error_step : LratCheck.Err -> U64
 	lrat_error_step = |err| match err {
@@ -305,16 +323,15 @@ Engine := [].{
 
 	## Load flat clauses into a Binary LRAT proof-logging solver, solve with
 	## empty assumptions, and verify any UNSAT result via `LratCheck.verify_flat`.
-	prove_certified_clauses : List(I32), List(I32), U64 -> Try(([Unsat(U64), Sat(Rocsat.State), Unknown(Effort)], Effort), Term.Fault)
+	prove_certified_clauses : List(I32), List(I32), U64 -> Try(([Unsat(Certificate), Sat(Rocsat.State), Unknown(Effort)], Effort), Term.Fault)
 	prove_certified_clauses = |flat, preferred, budget| {
 		sat0 = Rocsat.add_clauses_flat(Rocsat.new_with_lrat_proof({}), flat) ? Solver
 		(sat1, outcome, did) = Rocsat.solve_with(sat0, { assumptions: [], preferred, max_conflicts: budget }) ? Solver
 		spent = cost(did)
 		match outcome {
 			Unsat => {
-				proof = Rocsat.lrat_proof_bytes(sat1).map_err(|_| InvalidProof(0))?
-				steps = verify_lrat(flat, proof)?
-				Ok((Unsat(steps), spent))
+				checked = certificate(flat, Rocsat.lrat_proof_bytes(sat1), LratCheck.Limits.{})?
+				Ok((Unsat(checked), spent))
 			}
 			Sat => Ok((Sat(sat1), spent))
 			Unknown => Ok((Unknown(spent), spent))
@@ -322,12 +339,12 @@ Engine := [].{
 	}
 
 	## Run with Binary LRAT proof verification enabled on UNSAT (no assumptions).
-	check_certified : Compiled, [Holding, Failing], List(U64), U64 -> Try((Answer, Effort, U64), Term.Fault)
+	check_certified : Compiled, [Holding, Failing], List(U64), U64 -> Try((Answer, Effort, Certificate), Term.Fault)
 	check_certified = |compiled, wanted, proposed, budget| check_certified_assuming(compiled, wanted, proposed, [], budget)
 
 	## Run with Binary LRAT proof verification enabled, inlining any `assumed`
 	## extras as unit clauses into the verified CNF.
-	check_certified_assuming : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try((Answer, Effort, U64), Term.Fault)
+	check_certified_assuming : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try((Answer, Effort, Certificate), Term.Fault)
 	check_certified_assuming = |compiled, wanted, proposed, assumed, budget| {
 		wires = assumptions(compiled.extras, assumed)?
 		var $flat = clauses(compiled, wanted)
@@ -337,12 +354,12 @@ Engine := [].{
 		preferred = preferences(compiled.inputs, compiled.decls, proposed)
 		(outcome, spent) = prove_certified_clauses($flat, preferred, budget)?
 		match outcome {
-			Unsat(steps) => Ok((Nothing, spent, steps))
-			Unknown(s) => Ok((GaveUp(s), spent, 0))
+			Unsat(checked) => Ok((Nothing, spent, checked))
+			Unknown(s) => Ok((GaveUp(s), spent, NoProof))
 			Sat(sat1) => {
 				values = read(sat1, compiled.inputs)
 				if confirmed(asked(compiled, wanted), values, assumed) {
-					Ok((Values(values), spent, 0))
+					Ok((Values(values), spent, NoProof))
 				} else {
 					Err(Disagreement)
 				}
@@ -393,12 +410,15 @@ Engine := [].{
 	## bit differ, and the same solver carries on. `stopped` says why the list
 	## ends: `Finished` when there are no more answers, `Limit` when the cap was reached,
 	## `GaveUp` when the budget ran out first.
-	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, Limit, GaveUp(Effort)], spent : Effort }, Term.Fault)
+	##
+	## `blocked` holds the clauses that were added, in the form of `clauses`.
+	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, Limit, GaveUp(Effort)], spent : Effort, blocked : List(I32) }, Term.Fault)
 	many_within = |compiled, wanted, limit, budget| {
 		question = asked(compiled, wanted)
 		var $sat = load(compiled, wanted)?
 		var $spent = { conflicts: 0, decisions: 0, propagations: 0, restarts: 0 }
 		var $found = []
+		var $blocked = []
 		var $stopped = if limit == 0 {
 			Limit
 		} else {
@@ -427,6 +447,7 @@ Engine := [].{
 							wire
 						},
 					)
+					$blocked = $blocked.concat(differ).append(0)
 					if differ.is_empty() or $found.len() >= limit {
 						if !differ.is_empty() {
 							$stopped = Limit
@@ -439,7 +460,19 @@ Engine := [].{
 				}
 			}
 		}
-		Ok({ found: $found, stopped: $stopped, spent: $spent })
+		Ok({ found: $found, stopped: $stopped, spent: $spent, blocked: $blocked })
+	}
+
+	## Prove with a checked certificate that no answer is left once those that
+	## `blocked` forbids are taken away: what `Finished` claims.
+	certify_finished : Compiled, [Holding, Failing], List(I32), U64 -> Try((Answer, Effort, Certificate), Term.Fault)
+	certify_finished = |compiled, wanted, blocked, budget| {
+		(outcome, spent) = prove_certified_clauses(clauses(compiled, wanted).concat(blocked), [], budget)?
+		match outcome {
+			Unsat(checked) => Ok((Nothing, spent, checked))
+			Unknown(s) => Ok((GaveUp(s), spent, NoProof))
+			Sat(_) => Err(Disagreement)
+		}
 	}
 
 	## Up to `limit` different answers, with no limit on the solver.
@@ -491,7 +524,7 @@ expect {
 	oob = Compare(Eq, Select([Const(1, 8), Const(1, 8)], Var(0, 8)), Const(1, 8))
 	match (Engine.compile(decls, safe), Engine.compile([decls.get(0) ?? { sort: Number(8), lo: 0, hi: 255 }], oob)) {
 		(Ok(c_safe), Ok(c_oob)) => match (Engine.check_certified(c_safe, Failing, [], Engine.no_limit), Engine.one(c_oob, Failing, [])) {
-			(Ok((Nothing, _, steps)), Ok(Values([v]))) => steps > 0 and v >= 2
+			(Ok((Nothing, _, Checked(steps))), Ok(Values([v]))) => steps > 0 and v >= 2
 			_ => Bool.False
 		}
 		_ => Bool.False
@@ -543,6 +576,35 @@ expect {
 	]
 	Engine.verify_lrat(cnf, proof) == Ok(2)
 		and Engine.verify_lrat(cnf, tampered) == Err(InvalidProof(2))
+}
+
+## A proof past a size limit is `TooLarge`, neither accepted nor called wrong.
+## A wrong proof within the limits is still `InvalidProof`.
+expect {
+	cnf = [1, 2, 0, 1, -2, 0, -1, 2, 0, -1, -2, 0]
+	match Rocsat.add_clauses_flat(Rocsat.new_with_lrat_proof({}), cnf) {
+		Ok(sat0) => match Rocsat.solve_with(sat0, { assumptions: [], preferred: [], max_conflicts: U64.highest }) {
+			Ok((sat1, Unsat, _)) => {
+				logged = Rocsat.lrat_proof_bytes(sat1)
+				roomy = LratCheck.Limits.{}
+				accepted = match Engine.certificate(cnf, logged, roomy) {
+					Ok(Checked(steps)) => steps > 0
+					_ => Bool.False
+				}
+				broken = match Engine.certificate(cnf, Ok([0x61]), roomy) {
+					Err(InvalidProof(_)) => Bool.True
+					_ => Bool.False
+				}
+				accepted
+					and broken
+					and Engine.certificate(cnf, logged, LratCheck.Limits.{ max_proof_bytes: 1 }) == Ok(TooLarge)
+					and Engine.certificate(cnf, logged, LratCheck.Limits.{ step_fuel: 1 }) == Ok(TooLarge)
+					and Engine.certificate(cnf, Err(ProofTooLarge), roomy) == Ok(TooLarge)
+			}
+			_ => Bool.False
+		}
+		Err(_) => Bool.False
+	}
 }
 
 ## Real `Rocsat.new_with_proof` round-trip over a bit-blasted `Blast.holds` claim.
