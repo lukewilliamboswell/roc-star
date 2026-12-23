@@ -5862,6 +5862,16 @@
       ]
     },
     {
+      "id": "MOD-19",
+      "promise": "Temporal search distinguishes a failed obligation, a checked rule, an unreachable trigger and a machine that cannot take a step.",
+      "because": "The graph test compares all three temporal rules with independent path search on 4,096 machines.",
+      "tests": [
+        {
+          "file": "tests/model/run_graph_diff.py"
+        }
+      ]
+    },
+    {
       "id": "SOL-12",
       "promise": "Unneeded hypotheses are reported.",
       "because": "tests/solve/CoresAndQualityTests.roc. It is a note, and changes no verdict.",
@@ -6295,6 +6305,16 @@
         {
           "file": "scripts/render_release_notes.roc",
           "name": "release_subsections"
+        }
+      ]
+    },
+    {
+      "id": "REL-02",
+      "promise": "The release includes SPDX and CycloneDX documents for the exact platform archive.",
+      "because": "The release dry run generates and verifies the documents against the candidate bundle with the project's Blueprint version.",
+      "tests": [
+        {
+          "file": ".github/workflows/release.yml"
         }
       ]
     },
