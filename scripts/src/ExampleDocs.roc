@@ -123,7 +123,20 @@ ExampleDocs := [].{
 
 	## A command that keeps serving a report until it is stopped.
 	serves : Str -> Bool
-	serves = |command| Script.starts_with(command, "./main serve ")
+	serves = |command| Script.starts_with(command, "./") and Str.split_on(command, " ").get(1) == Ok("serve")
+
+	## Check the served targets, since a name can also occur in a note or a command.
+	report_matches : Str, Str -> Bool
+	report_matches = |command, body| {
+		report : { assurance : List({ name : Str, kind : Str }) }
+		report = Json.parse(body) ?? return Bool.False
+		has_target = |name, kind| report.assurance.contains({ name, kind })
+		match Str.split_on(command, " ") {
+			["./midpoint", "serve", ..] => has_target("midpoint-proof", "solve") and has_target("midpoint-check", "fuzz")
+			["./main", "serve", ..] => has_target("any-split-is-fair", "fuzz")
+			_ => Bool.False
+		}
+	}
 
 	## The code blocks of a document that start with `open` and end with `close`.
 	blocks : Str, Str, Str -> List(Str)
@@ -215,6 +228,19 @@ expect ExampleDocs.problems(fixture_example, Str.replace_each(fixture_source, "x
 ## What is profiled is built with `--debug`.
 expect ExampleDocs.without_source(["roc build --fuzz main.roc", "./main check", "./main suite --time=5", "roc build --fuzz --debug main.roc", "./main suite", "./main profile x"]) == ["./main suite --time=5"]
 expect ExampleDocs.without_source(["./main suite"]) == []
+
+## The README and the invoice example serve different reports.
+served_reports = {
+	midpoint = "./midpoint serve report.sqlite"
+	invoice = "./main serve invoice.sqlite"
+	proof = "{\"assurance\":[{\"name\":\"midpoint-proof\",\"kind\":\"solve\"},{\"name\":\"midpoint-check\",\"kind\":\"fuzz\"}]}"
+	shares = "{\"assurance\":[{\"name\":\"any-split-is-fair\",\"kind\":\"fuzz\"}]}"
+	ExampleDocs.serves(midpoint) and ExampleDocs.serves(invoice) and !ExampleDocs.serves("./midpoint suite --db=report.sqlite") and
+		ExampleDocs.report_matches(midpoint, proof) and ExampleDocs.report_matches(invoice, shares) and
+			!ExampleDocs.report_matches(midpoint, shares) and !ExampleDocs.report_matches(invoice, proof)
+}
+
+expect served_reports
 
 ## Only a command of the built program with exact output is archived.
 expect fixture_example.commands.keep_oks(ExampleDocs.archived_args) == [["check"]]

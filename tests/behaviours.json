@@ -6345,6 +6345,21 @@
       ]
     },
     {
+      "id": "REL-04",
+      "promise": "The README and invoice example open the dashboard for the suite they just ran.",
+      "because": "The release dry run starts each documented server, checks its targets through the suite API and stops it.",
+      "tests": [
+        {
+          "file": "scripts/src/ExampleDocs.roc",
+          "name": "served_reports"
+        },
+        {
+          "file": "scripts/test_examples.roc",
+          "name": "serve!"
+        }
+      ]
+    },
+    {
       "id": "HAR-01",
       "promise": "The behaviour runner checks each requested row name, runs measurements alone and excuses only the mismatches a known defect describes.",
       "because": "A row cannot check the runner that decides whether it passed.",
