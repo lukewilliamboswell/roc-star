@@ -415,8 +415,6 @@ jobs:
       - name: Install Zig and Roc
         if: runner.os == 'Windows'
         uses: ./.github/actions/windows-tools
-        with:
-          token: ${{ github.token }}
 
       - name: Record the compiler on the release test path
         shell: bash
