@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: lukewilliamboswell/roc-automation/.github/workflows/nightly-compatibility.yml@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+    uses: lukewilliamboswell/roc-automation/.github/workflows/nightly-compatibility.yml@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
     with:
       nightly-tag: ${{ inputs.nightly-tag || '' }}
       release-tag: ${{ inputs.release-version || '' }}

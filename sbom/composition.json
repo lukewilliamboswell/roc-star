@@ -686,6 +686,31 @@
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },
     {
+      "input": "task:check-promises",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-examples",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-commands",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-models",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-leaks",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
       "input": "task:run-target",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
