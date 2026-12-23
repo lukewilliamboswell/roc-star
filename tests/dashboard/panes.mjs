@@ -35,8 +35,19 @@ export async function check_panes({ server, targets, page, look, until, settle, 
   const coverage = (await texts(".chart-frame .visually-hidden")).find((s) => s.startsWith("Code reached over time."));
   if (coverage && !coverage.includes("1 goal was reached.")) fail(here, "goal count", coverage);
   if (!coverage && (await server.sql(`SELECT 1 FROM fuzz_progress_ticks WHERE target_id=${tidy.target_id} AND cov_edges IS NOT NULL LIMIT 1`)).length) fail(here, "goal count", "the chart has no summary");
-  await look(phone);
-  holds("goal and its source fit on the phone", await evaluate("(() => { const table = document.querySelector('[data-testid=check-evidence] .suite-table-wrap'); return table.scrollWidth <= table.clientWidth; })()"), true);
+  for (const width of [phone.width, 320]) {
+    await look({ ...phone, width });
+    const layout = await evaluate(`(() => {
+      const table = document.querySelector("[data-testid=check-evidence] .suite-table-wrap");
+      const cells = [...table.querySelectorAll("tbody td")];
+      return { available: table.clientWidth, required: table.scrollWidth,
+        visible: cells.filter((c) => c.checkVisibility()).map((c) => c.textContent),
+        widths: cells.map((c) => c.offsetWidth) };
+    })()`);
+    if (layout.required > layout.available || !layout.visible.includes("a line changed") || !layout.visible.includes("An example")) {
+      fail(here, "goal and its source fit on the phone", `${width}px viewport: ${JSON.stringify(layout)}`);
+    }
+  }
   await look(wide);
 
   for (const target of targets.filter((t) => ["finding", "error", "inconclusive"].includes(t.status))) {

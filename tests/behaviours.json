@@ -6016,7 +6016,7 @@
     },
     {
       "id": "DAS-01",
-      "promise": "A fuzz report distinguishes kept inputs and passing examples from missing evidence. It explains how to investigate rejected inputs and missed goals. The chart counts goals reached by examples even without a timestamp. The navigation, order selector and a short goal with its source fit on a 390 px phone.",
+      "promise": "A fuzz report distinguishes kept inputs and passing examples from missing evidence. It explains how to investigate rejected inputs and missed goals. The chart counts goals reached by examples even without a timestamp. The navigation and order selector fit on a 390 px phone. A short goal and its source fit at both 320 and 390 px.",
       "because": "Dashboard tests can open older recordings that say verified even when every input was rejected.",
       "tests": [
         {
