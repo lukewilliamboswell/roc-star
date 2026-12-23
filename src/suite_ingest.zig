@@ -1157,6 +1157,25 @@ test "a declared limit is judged on the headline fit alone, and an unjudged one 
     try std.testing.expectEqualStrings("max_growth Linear cannot be checked. Try these values of n: [2, 4].", (try reasons.target(arena.allocator(), database, 5)).?);
 }
 
+test "an uncheckable growth limit remains a spec defect even when the machine looks busy" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+    try database.exec("INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES (1,1,'too few sizes','bench_workload','inconclusive')");
+    var state: State = .{};
+    defer state.deinit();
+    try state.record(
+        &database,
+        1,
+        .bench_report,
+        "{\"instrumented\":false,\"validity\":{\"machine_busy\":true,\"sentinel_drift\":0.12},\"workloads\":[{\"axis\":{\"name\":\"size\"},\"growth\":[],\"axes\":[],\"max_growth\":{\"declared\":\"Linear\",\"judged\":false,\"over\":false,\"cannot_be_checked\":true,\"note\":\"max_growth Linear cannot be checked.\"}}]}",
+    );
+    try testQuery(database, "SELECT failure_mode || ' ' || repair_class FROM v_repair_queue WHERE target_id=1", "max_growth_cannot_be_checked spec_or_invariant_defect");
+}
+
 test "a case keeps the CPU time that its growth is fitted to, and none when it was not measured" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
