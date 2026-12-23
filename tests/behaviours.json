@@ -6044,6 +6044,19 @@
       ]
     },
     {
+      "id": "DAS-03",
+      "promise": "The wall-time chart marks the slowest run and names it in the legend without covering nearby measurements.",
+      "because": "The chart test checks the marker, the full and zoomed legends and the absence of text over the points. The dashboard spec checks the displayed time.",
+      "tests": [
+        {
+          "file": "report/app/BenchRuns.roc"
+        },
+        {
+          "file": "report/app/specs/suite-bench-sampled-runs.scm"
+        }
+      ]
+    },
+    {
       "id": "DAS-09",
       "promise": "`--port` in use exits 2; `--port=0` prints the port.",
       "because": "A row starts one server. killed_suite_step! starts a second one on the port of the first.",

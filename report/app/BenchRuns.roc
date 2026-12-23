@@ -347,8 +347,10 @@ BenchRuns := [].{
 			},
 		).keep_if(|part| part.len() > 1)
 		slowest = points.fold(points.first() ?? { id: "", x: 0, y: 0 }, |top, p| if (p.y > top.y) p else top)
-		named_point = if key == "ns" and range.is_err() and points.len() > 1 {
-			[Note(slowest.x, slowest.y, "Run ${Fmt.grouped(slowest.x.floor_to_u64_try() ?? 0)}: ${BenchRuns.format_cell(key, slowest.y)}", "var(--ink)")]
+		show_slowest = key == "ns" and range.is_err() and points.len() > 1
+		# A label over a tight cluster of times would cover the adjacent runs.
+		slowest_key = if show_slowest {
+			[{ label: "Run ${Fmt.grouped(slowest.x.floor_to_u64_try() ?? 0)} · ${BenchRuns.format_cell(key, slowest.y)} (slowest)", symbol: Diamond, color: "var(--c1)" }]
 		} else {
 			[]
 		}
@@ -369,24 +371,15 @@ BenchRuns := [].{
 			x: { ..ChartFrame.axis("Run", "", points.map(|p| p.x)), whole: True },
 			# The zoom is there to see small differences. Without it they look small.
 			y: ChartFrame.axis(name.title, unit, if (key == "ns" and range.is_ok()) ys else ys.append(0)),
-			marks: [RuleY(middle, "", "var(--muted)")].concat(parts.map(|part| Poly(part, ChartFrame.line("var(--c0)", 1.5)))).concat(named_point).concat(current.map(|p| RuleX(p.x, "", "var(--ink)"))).concat(
-				points.map(
-					|p| Sign(
-						p.x,
-						p.y,
-						if points.len() > 60 {
-							Speck
-						} else {
-							Dot
-						},
-						"var(--c0)",
-					),
-				),
+			marks: [RuleY(middle, "", "var(--muted)")].concat(parts.map(|part| Poly(part, ChartFrame.line("var(--c0)", 1.5)))).concat(current.map(|p| RuleX(p.x, "", "var(--ink)"))).concat(
+				points.drop_if(|p| show_slowest and p.id == slowest.id).map(|p| Sign(p.x, p.y, if (points.len() > 60) Speck else Dot, "var(--c0)")),
+			).concat(
+				if (show_slowest) [Sign(slowest.x, slowest.y, Diamond, "var(--c1)")] else [],
 			),
 			hits: points.map(|p| { id: p.id, label: "Run ${p.id} · ${name.title} ${BenchRuns.format_cell(key, p.y)}", x: p.x, y: p.y, reach: Above }),
 			selected: picked,
 			# In the plot this text would lie on the runs, which are most dense here.
-			keys: [{ label: "Median of all runs: ${BenchRuns.format_cell(key, middle)}", symbol: Dashed, color: "var(--muted)" }],
+			keys: [{ label: "Median of all runs: ${BenchRuns.format_cell(key, middle)}", symbol: Dashed, color: "var(--muted)" }].concat(slowest_key),
 		}
 	}
 
@@ -586,8 +579,12 @@ expect {
 	)
 	whole = drawn(Err(Nothing))
 	zoomed = drawn(middle)
-	lines(whole) == [5] and whole.y.include.contains(0) and !zoomed.y.include.contains(0) and notes(whole) == ["Run 2: 900 ns"] and whole.keys.map(|k| k.label) == ["Median of all runs: 6 ns"]
+	lines(whole) == [5] and whole.y.include.contains(0) and !zoomed.y.include.contains(0) and notes(whole).is_empty()
+		and whole.keys.map(|k| k.label) == ["Median of all runs: 6 ns", "Run 2 · 900 ns (slowest)"]
+		and whole.keys.last().map_ok(|k| k.symbol) == Ok(Diamond)
+		and whole.marks.contains(Sign(2, 900, Diamond, "var(--c1)"))
 		and lines(zoomed) == [2, 2] and notes(zoomed).is_empty() and zoomed.hits.len() == 4
+		and zoomed.keys.map(|k| k.label) == ["Median of all runs: 6 ns"]
 		and BenchRuns.zoom_words(middle, True) == "The wall-time charts show 5 ns to 7 ns. 921 runs are outside this range."
 		and BenchRuns.zoom_words(middle, False).is_empty()
 		and BenchRuns.middle_of([("middle", [[("lo", "5"), ("hi", "7"), ("below", "0"), ("above", "0")]])]).is_err() and BenchRuns.middle_of([]).is_err()

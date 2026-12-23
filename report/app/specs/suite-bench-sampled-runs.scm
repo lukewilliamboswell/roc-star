@@ -15,5 +15,6 @@
     (run-effect 4)
     (expect-text (test-id "bench-runs-shown") "Every 3rd run and the slowest shown · 4 of 9")
     (expect-text (test-id "bench-histogram-scope") "All 9 runs by wall time")
+    (expect-visible (text "Run 4 · 900 ns (slowest)"))
     (expect-visible (text "Slowest runs"))
   ))
