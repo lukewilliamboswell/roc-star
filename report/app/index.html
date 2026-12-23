@@ -249,6 +249,12 @@
         .suite-fold .suite-table td { padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
         .suite-fold .suite-table td:first-child { font-weight: var(--strong); }
         .suite-fold .suite-table td:nth-child(n + 3) { grid-column: 1 / -1; }
+        /* Keep the goal and result together. Label each count and source below them. */
+        .suite-goals .suite-table tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .suite-goals .suite-table td { min-width: 0; }
+        .suite-goals .suite-table .suite-result { text-align: right; }
+        .suite-goals .suite-table td:nth-child(n + 3) { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; text-align: right; }
+        .suite-goals .suite-table td:nth-child(n + 3)::before { content: attr(data-column); color: var(--muted); text-align: left; }
       }
       [data-next-in-view] .check-jump { display: none; }
       .suite-report .suite-quiet.check-jump { padding: 6px 0; color: var(--accent); }

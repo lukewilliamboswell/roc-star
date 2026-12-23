@@ -93,7 +93,11 @@ FuzzView := [].{
 					|| Engine.text(""),
 				),
 				CheckPage.facts(data.map(FuzzView.tried)),
-				Engine.when(data.map(|d| !Decode.rows(d, "goals").is_empty()), || CheckPage.fresh(data, || FuzzView.goal_table(data)), || Engine.text("")),
+				Engine.when(
+					data.map(|d| !Decode.rows(d, "goals").is_empty()),
+					|| CheckPage.fresh(data, || Html.div("suite-fold suite-goals", [FuzzView.goal_table(data)])),
+					|| Engine.text(""),
+				),
 			],
 			subjects: data.map2(
 				finding,
