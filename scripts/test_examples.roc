@@ -214,7 +214,7 @@ serve! = |shell, directory, line| {
 	reply = server.get!("/api/suite")
 	server.stop!()?
 	answer = reply?
-	if (answer.status == 200 and answer.body.contains("any-split-is-fair")) Ok("") else Err(ReportNotServed(answer.status))
+	if (answer.status == 200 and ExampleDocs.report_matches(line, answer.body)) Ok("") else Err(ReportNotServed(line, answer.status))
 }
 
 open! = |shell, directory, line| {
