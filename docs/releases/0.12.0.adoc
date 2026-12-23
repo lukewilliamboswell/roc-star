@@ -1,15 +1,18 @@
 = roc-star 0.12.0
 
-Fuzzing on Windows now follows coverage. Up to 0.11.0 it searched without
-coverage feedback and could still report `passed`, so run your Windows fuzz
-campaigns again. On every system, failures now say what went wrong, copied
-commands run as they are, and `passed` is claimed only with evidence.
+If you fuzz on Windows, rebuild your targets and run your campaigns again.
+Through 0.11.0 a campaign could report `passed` even though the fuzzer had
+no coverage feedback. Windows now uses coverage to guide the search.
+
+On every platform you can replay a failure directly from its recording and
+compare two runs to see which checks you lost. If you match on proof or
+model results, see *Upgrade and migration* before rebuilding.
 
 == Use this release
 
 Use Roc 0.1.0 on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or
-Windows x64. To update your own target, replace its platform URL and keep the
-imports it uses:
+Windows x64. Update the platform URL in your application header and keep
+the imports your target uses.
 
 [source,roc]
 ----
@@ -19,16 +22,21 @@ import star.Fuzz
 import star.Star
 ----
 
-From an unpacked examples archive, check that a CSV export reads back as it was
-written. In `examples/csvExport`:
+To try the release, unpack the examples archive. From its root, check that a
+CSV export reads back unchanged.
 
 [source,sh]
 ----
+cd examples/csvExport
 roc build --fuzz main.roc
 ./main check
+./main run --time=10
 ----
 
-In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
+In PowerShell, use `.\main.exe` in place of `./main`. Both checks should print
+`csv-round-trip: passed`. Now try the one-line change to `Csv.roc` described
+in `main.roc`. Build again and repeat both commands. The two examples still
+pass, but the fuzzer can find a row containing a quote that the export loses.
 
 == Highlights
 
@@ -36,30 +44,30 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
 
 * Coverage feedback reaches the fuzzer. A campaign without it, on any system,
   ends `inconclusive` instead of `passed`.
-* A campaign runs fewer inputs per second than in 0.11.0, because it now follows
-  coverage: about half as many in a small program, and about a quarter in one
-  with many targets. It can find bugs that 0.11.0 missed.
+* Tracking coverage costs time. Expect fewer inputs per second than in 0.11.0.
+  Check which goals the campaign reached when you compare runs.
 * `minimize`, `reduce-corpus` and the fuzzer's own workers (`raw -jobs`,
   `-fork`, `-merge`) work with an `.exe` program and in folders with a space.
 * Targets whose names hold characters that Windows does not allow in a file
   name can be checked.
 * A command no longer stops now and then with `CannotSuperviseChild` when a
   process that it started ends at once.
-* Measuring again from `serve` and `suite --serve` works every time, and the
-  profiler finds the sources of downloaded packages.
+* You can repeat measurements from `serve` and `suite --serve`. The profiler
+  can find the sources of downloaded packages.
 
 === Failures and commands
 
 * `check`, `run`, `replay` and `validate` print one line on standard output,
   such as `csv-round-trip: failed`, then the reason and the input. The lines
   hold no paths or times, so a script can compare them exactly.
-* `suite`, the agent report and the dashboard give the same reason: the crash
-  message, the broken rule or claim with its values, or the budget passed.
+* `suite`, the agent report and the dashboard show the crash message, the
+  broken rule or claim with its values, or the budget the input exceeded.
 * `replay`, `show`, `minimize` and `retain` read an input straight from a
   recording, for example `TARGET replay results.sqlite --finding=1`. `replay`
   exits with `0` only when the failure is gone, so it also verifies a fix.
-* The command that verifies a fix runs under the limits that the recorded run
-  was judged by, such as `--max-growth` and `--memory-limit`.
+* Commands to verify a fix keep the recorded limits, including `--max-growth`
+  and `--memory-limit`. The replay commands in `cost --agent` also keep a
+  custom `--per-byte-floor`.
 * Reports no longer offer a command that the target refuses, such as `run` for a
   trace target, or `accept` for a target without examples.
 * `suite --memory-limit=MB` also holds profiles and benchmarks to the limit.
@@ -83,17 +91,20 @@ In PowerShell, run `.\main.exe check`. It prints `csv-round-trip: passed`.
 
 === Compare two recordings
 
-* `TARGET report new.sqlite --against=old.sqlite` lists what a suite no longer
-  checks: targets, examples, goals, rules, claims and mutants that are gone,
-  limits that were loosened, with both values, and smaller bounds. Slower
-  times, another machine and chance are never a loss.
-* It only informs, unless `--fail-on=loss` makes CI fail. Recordings of 0.10 and
-  0.11 can be compared too.
+* Run `TARGET report new.sqlite --against=old.sqlite` to find removed targets,
+  examples, goals, rules, claims and mutants, looser limits and smaller
+  search bounds. You can compare recordings from 0.10 and 0.11 too.
+* Check the new suite's verdict first. A model can crash before recording its
+  rules. The comparison reports the crash and leaves the rules unexamined.
+* Add `--fail-on=loss` to make CI fail when coverage shrinks. Omitting
+  `--per-byte-floor=32` keeps the default. Raising the floor weakens a
+  per-byte budget for small inputs.
 
 === Dashboard
 
-* Every check page has the same structure: the result and its reason, the
-  evidence, what to do next, and what was not checked.
+* Each page shows the result, the evidence behind it, what to try next and
+  what the check left out. If an older fuzz recording shows neither a kept
+  input nor a passing example, the page says *Evidence incomplete*.
 * Commands are offered for PowerShell and Bash, with the program's full path.
 * Profiles and benchmarks separate your code from the platform's and Roc's.
   Coverage is no longer shown against another program's file with the same
@@ -117,10 +128,17 @@ roc-star then prints.
 * `Solve.prove`, `prove_within`, `prove_detailed`, `prove_detailed_with` and
   `prove_certified` can now also return `Vacuous(_)` and `Incomplete(_)`, and
   `Model.check` can return `Vacuous(_)`. Add these cases to a `match` that lists
-  every outcome. Treat them as failures: the claim or rule was not shown.
-* The results of `SymbolicModel` have new outcomes and fields: `Vacuous`,
-  `not_reached` and `looked_within` in `Proved`, and `longest_run` in `Holds`.
-  Match with `..` instead of comparing the whole record.
+  every outcome. A vacuous result means the premise never held or the model
+  never exercised the rule. An incomplete result leaves a premise unchecked.
+* `Solve.prove_checked` adds `folded` to `Proved`. When it is true, the claim
+  simplified to true before the solver ran.
+* Handle `Vacuous` in model mutation results. For bounded model checking,
+  also handle `VacuousAction`. The induction result `Proved` now includes
+  `not_reached` and `looked_within`. A bounded `Holds` includes `longest_run`.
+  Use `..` in record patterns to ignore fields you do not need.
+* If you construct a `Model.Report` yourself, add `resting` and `untriggered`.
+  A `Solve.Domain` now requires `settle`. Use `Solve.domain` to derive the
+  domain from your variables.
 * In a `SolveDsl` claim, `=>` beside `<=>` needs brackets. Write
   `a => (b <=> c)` for what `a => b <=> c` meant.
 * A `validate` query must fix the order of its rows. End it with an `ORDER BY`
@@ -128,9 +146,13 @@ roc-star then prints.
   recording reaches any goal of the machine, the run is now `inconclusive`.
 * An unknown command is refused with exit status `2`. A suite without a fuzz
   target used to exit with `0`, as if it had passed.
-* `check` prints `NIL targets to check`, or `No recording to replay` for a trace
-  target, when there was nothing to check. The exit status is `0`, and `outcome`
-  in `report.json` is `nothing_to_check`, not `passed`.
+* When `check` has nothing to check, it prints `NIL targets to check`, or
+  `No recording to replay` for a trace target. It exits with `0`. If CI
+  requires a check to run, inspect `outcome` in `report.json` and reject
+  `nothing_to_check`.
+* `cost` exits with `2` for a missing or unreadable input, even if another
+  file was valid. Each directory must contain at least one input. Metadata
+  files alone do not count.
 * `--timeout` now limits the processor time of an input, so a busy machine cannot
   make it fail. An input that waits without working is `inconclusive`. For
   `suite`, the limit is still time on the clock.
@@ -151,7 +173,8 @@ roc-star then prints.
   `bench` exits with `1` and a suite is `inconclusive`, because the limit can
   never be checked. The message suggests sizes. Declare five, since a limit on
   time takes five to fail.
-* A benchmark case fails when any of its seeds fails.
+* A benchmark case fails when any seed fails. If the measured code crashes,
+  fix that first, even if the workload also lacks enough sizes to check growth.
 * Do not rely on `--seed` to repeat a campaign: two campaigns with the same seed
   can save different inputs, and the manual no longer says otherwise. Keep the
   input that a failure saves, and `replay` it.
@@ -164,6 +187,7 @@ roc-star then prints.
 * Recordings from 0.11.0 open in this release. Details they do not hold are
   shown as not recorded.
 
-The supported hosts are Apple Silicon macOS, Linux x86-64 and Windows x64. See
-[the manual]({manual-url}) for worked examples, API details, and report
-options.
+See [the manual]({manual-url}) for worked examples and report options.
+When [reporting a problem](https://github.com/lukewilliamboswell/roc-star/issues),
+include your operating system, Roc version, build flags and the smallest
+example that reproduces it.
