@@ -354,8 +354,6 @@ jobs:
       - name: Install Zig and Roc
         if: runner.os == 'Windows'
         uses: ./.github/actions/windows-tools
-        with:
-          token: ${{ github.token }}
 
       - name: Download the platform bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -367,7 +365,7 @@ jobs:
         if: runner.os != 'Windows'
         env:
           OPTIONS: ${{ matrix.options }}
-        run: blueprint run test-dashboard -- --bundle .test-cache/ci-bundle/*.tar.zst $OPTIONS
+        run: blueprint run test-dashboard -- --bundle .test-cache/ci-bundle/*.tar.zst ${OPTIONS:+"$OPTIONS"}
 
       - name: Record the known failures and check the dashboard
         if: runner.os == 'Windows'
@@ -404,57 +402,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache Zig and Roc toolchains for Windows x64
-        id: win-tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig
-            ${{ runner.temp }}/roc
-          key: win-tools-v1-roc-0.1.0-${{ hashFiles('scripts/native-deps.json') }}
-
-      - name: Install Zig from scripts/native-deps.json
-        shell: pwsh
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP "zig"
-          $zigExe = Get-ChildItem $dest -Recurse -Filter zig.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (!$zigExe) {
-            $deps = Get-Content scripts/native-deps.json -Raw | ConvertFrom-Json
-            $ver = $deps.zig_version
-            $index = Invoke-RestMethod -Uri 'https://ziglang.org/download/index.json'
-            $entry = $index.$ver.'x86_64-windows'
-            if (!$entry) { throw "Zig $ver x86_64-windows entry not found" }
-            $zip = Join-Path $env:RUNNER_TEMP "zig-$ver.zip"
-            Invoke-WebRequest -Uri $entry.tarball -OutFile $zip
-            $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $entry.shasum.ToLowerInvariant()) { throw "Zig checksum mismatch: $actual" }
-            Expand-Archive -Path $zip -DestinationPath $dest -Force
-            $zigExe = Get-ChildItem $dest -Recurse -Filter zig.exe | Select-Object -First 1
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $zigExe.DirectoryName
-
-      - name: Install Roc 0.1.0 for Windows x64
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP "roc"
-          $rocExe = Get-ChildItem $dest -Recurse -Filter roc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (!$rocExe) {
-            $release = gh api repos/roc-lang/roc/releases/tags/0.1.0 | ConvertFrom-Json
-            $asset = $release.assets | Where-Object { $_.name -match 'windows_x86_64.*\.zip$' } | Select-Object -First 1
-            if (!$asset) { throw 'Windows x64 asset not found in Roc 0.1.0 release' }
-            $zip = Join-Path $env:RUNNER_TEMP $asset.name
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
-            if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
-              $want = $asset.digest.Substring(7).ToLowerInvariant()
-              $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-              if ($got -ne $want) { throw "Roc checksum mismatch: $got != $want" }
-            }
-            Expand-Archive -Path $zip -DestinationPath $dest -Force
-            $rocExe = Get-ChildItem $dest -Recurse -Filter roc.exe | Select-Object -First 1
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $rocExe.DirectoryName
+      - name: Install Zig and Roc
+        uses: ./.github/actions/windows-tools
 
       - name: Build Windows x64 host, runtime, and DLL import stubs
         shell: pwsh

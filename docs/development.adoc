@@ -190,7 +190,10 @@ Change the Roc release:: Update the `roc` and `roc-stable` fetches in
 `Blueprint.roc`, every script's `roc` field and `ROC_RELEASE_VERSION` in
 `.github/workflows/release.yml`. Run `blueprint update roc` and
 `blueprint update roc-stable`. Check that both lock entries use identical
-archives on each host. Run `blueprint run check-glue` and review the
+archives on each host. Verify the Windows ZIP against `Blueprint.lock`,
+then update the Roc version and the SHA-256 of the extracted `roc.exe` in
+`.github/actions/windows-tools/action.yml`.
+Run `blueprint run check-glue` and review the
 xref:development.adoc#host-bindings[host bindings] before merging.
 Upgrade Blueprint:: Change the platform URL in the `Blueprint.roc` header, run
 `blueprint check` and then a full `blueprint update`, and review the new lock.
