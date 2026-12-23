@@ -111,7 +111,11 @@ const Suite = struct {
         } else return error.WorkerDidNotStart;
         try std.testing.expectEqual(0, std.c.kill(campaign.id.?, signal));
         const ended = try campaign.wait(self.io);
-        try std.testing.expect(ended == .signal and ended.signal == signal);
+        if (signal == .INT or signal == .TERM) {
+            try std.testing.expect(ended == .exited and ended.exited == 130);
+        } else {
+            try std.testing.expect(ended == .signal and ended.signal == signal);
+        }
         for (0..500) |_| {
             if (std.c.kill(worker, @fromBackingInt(@intCast(0))) != 0) return;
             pause();
@@ -146,7 +150,7 @@ const Suite = struct {
         defer OneProcessor.release(before);
         var stop = false;
         var threads: [2]std.Thread = undefined;
-        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, burn, .{&stop});
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, burn, .{&stop});
         defer {
             @atomicStore(bool, &stop, true, .release);
             for (threads) |thread| thread.join();
@@ -174,7 +178,7 @@ const Suite = struct {
                 std.debug.assert(GetProcessAffinityMask(GetCurrentProcess(), &before, &system) != 0);
                 release(before & (~before +% 1));
             } else if (linux) {
-                std.debug.assert(std.os.linux.sched_getaffinity(0, @sizeOf(Set), &before) > 0);
+                std.debug.assert(std.os.linux.sched_getaffinity(0, @sizeOf(Set), &before) == 0);
                 var one = std.mem.zeroes(Set);
                 for (before, &one) |word, *only| if (word != 0) {
                     only.* = word & (~word +% 1);
