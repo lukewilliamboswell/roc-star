@@ -22,4 +22,6 @@ jobs:
     with:
       nightly-tag: ${{ inputs.nightly-tag || '' }}
       release-tag: ${{ inputs.release-version || '' }}
+      # Match the release runner for ten-second campaigns plus reporting.
+      case-timeout-ms: '20000'
       runners: '["ubuntu-22.04", "macos-26"]'

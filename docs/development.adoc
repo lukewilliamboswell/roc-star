@@ -1063,8 +1063,14 @@ The examples ZIP has one root named
 The specification derives from `tests/targets.json` and `tests/examples.json`.
 Packaging fails when an application under `examples/` is missing from either, or
 when its opening comment and its record disagree. Each app has the build options
-that its comment gives, replay and one-second seeded smoke cases, and a case for
-every documented command whose output is exact. Cases keep exact stdout and exit expectations while
+from its comment except `--debug`, which the shared schema excludes.
+`test-examples` still runs the full commands in the archive so profiles can
+show source lines. The shared suite checks every documented command with
+exact output. It also replays seeds and runs one-second campaigns for fuzz
+targets. A standalone workload takes no input, so it must supply exact
+`bench --list` output. The release and nightly runners allow 20 seconds per
+case so a ten-second campaign can start up and write its report.
+Cases keep exact stdout and exit expectations while
 `stderr_match: "ignore"` allows libFuzzer statistics to vary; raw stderr remains
 available for diagnosis. Seeds and local harness metadata live under
 `examples/.roc-star/`. The local driver also accepts flat archives.
