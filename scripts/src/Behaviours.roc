@@ -1,4 +1,5 @@
 import cli.Path
+import Project
 import "../../tests/behaviours.json" as written : Str
 
 ## The promises of tests/behaviours.json, each with the command that shows it.
@@ -83,6 +84,32 @@ Behaviours := [].{
 		Err(Missing) => row.id
 	}
 
+	select : List(Row), List(Str) -> Try(List(Row), [NoSuchBehaviour(List(Str))])
+	select = |rows, selected| {
+		missing = selected.keep_if(|selector| !rows.any(|row| selector == row.id or selector == Behaviours.name(row)))
+		if !missing.is_empty() {
+			return Err(NoSuchBehaviour(missing))
+		}
+		chosen = rows.keep_if(|row| selected.is_empty() or selected.contains(row.id) or selected.contains(Behaviours.name(row)))
+		if (chosen.is_empty()) Err(NoSuchBehaviour(selected)) else Ok(chosen)
+	}
+
+	## A known defect must show itself in the way that its mark describes, so that
+	## another failure does not hide behind it.
+	assess : Row, List(Str) -> [Holds, Known(Str), Wrong(List(Str))]
+	assess = |row, mismatches|
+		match row.known_defect {
+			Ok({ waits_for, shows, .. }) =>
+				if mismatches.is_empty() {
+					Wrong(["this holds now: remove `known_defect` (${waits_for}) from the row"])
+				} else if !shows.trim().is_empty() and mismatches.all(|line| line.contains(shows)) {
+					Known(waits_for)
+				} else {
+					Wrong(mismatches.append("only mismatches containing `${shows}` count as the known defect"))
+				}
+			Err(Missing) => if (mismatches.is_empty()) Holds else Wrong(mismatches)
+		}
+
 	verdicts = ["passes", "fails", "not judged", "refuses", "does"]
 
 	## Whether `other` fails under a check that always gives `verdict`. A
@@ -100,7 +127,42 @@ Behaviours := [].{
 	runs_alone = |row| {
 		setups = (row.setup ?? []).map(|step| step.run ?? [])
 		limits = ["--time", "--timeout", "--query-timeout", "--memory-limit", "--max-ns", "--max-growth=ns", "--crash-probe-timeout"]
-		row.event != Err(Missing) or [row.run].concat(setups).any(|run| run.any(|word| ["bench", "profile", "--only=profile", "--only=bench"].contains(word) or limits.any(|limit| word.starts_with(limit))))
+		measures = |kind| kind == "bench" or kind == "profile"
+		needs_isolation = |word| match word.split_first("=") {
+			Ok({ before: "--only", after }) => after.split_on(",").any(measures)
+			_ => measures(word) or limits.any(|limit| word.starts_with(limit))
+		}
+		row.event != Err(Missing) or [row.run].concat(setups).any(|run| run.any(needs_isolation))
+	}
+
+	## Decide which rows can run together before building their programs.
+	plan : List(Row), Project.Target -> { together : List(Row), alone : List(Row), skipped : List(Str) }
+	plan = |rows, host| {
+		var $together = []
+		var $alone = []
+		var $skipped = []
+		for row in rows {
+			reason = match row.not_on {
+				Ok({ windows, linux, macos }) => match host {
+					X64Mingw => windows
+					Arm64Mac => macos
+					X64Musl => linux
+				}
+				Err(Missing) => Err(Missing)
+			}
+			match reason {
+				Ok(why) => {
+					$skipped = $skipped.append("${Behaviours.name(row)}: ${why}")
+				}
+				Err(Missing) if Behaviours.runs_alone(row) => {
+					$alone = $alone.append(row)
+				}
+				Err(Missing) => {
+					$together = $together.append(row)
+				}
+			}
+		}
+		{ together: $together, alone: $alone, skipped: $skipped }
 	}
 
 	## Share the rows among `workers`, each to the one with the least to do so
@@ -108,7 +170,7 @@ Behaviours := [].{
 	shares : List(Row), U64 -> List(List(Str))
 	shares = |rows, workers| {
 		longest_first = rows.sort_with(|a, b| if (a.budget_ms > b.budget_ms) Before else if (a.budget_ms < b.budget_ms) After else Same)
-		var $shares = List.repeat({ names: [], total: 0 }, U64.max(workers, 1))
+		var $shares = List.repeat({ names: [], total: 0 }, U64.min(rows.len(), U64.max(workers, 1)))
 		for row in longest_first {
 			least = $shares.fold(U64.highest, |found, share| U64.min(found, share.total))
 			at = $shares.find_first_index(|share| share.total == least) ?? 0
@@ -201,6 +263,37 @@ problems_of = |rows| Behaviours.problems({
 })
 
 passes = a_row("A-01", "good", "passes")
+
+selection_checks = {
+	rows = [passes, a_row("A-01", "bad", "fails")]
+	Behaviours.select(rows, ["A-01", "B-01"]) == Err(NoSuchBehaviour(["B-01"]))
+		and Behaviours.select(rows, ["A-01 good", "A-01"]) == Ok(rows)
+		and Behaviours.select(rows, ["A-01 bad"]) == Ok(rows.drop_first(1))
+		and Behaviours.select(rows, []) == Ok(rows)
+		and Behaviours.runs_alone({ ..passes, run: ["suite", "--only=fuzz,profile"] })
+		and Behaviours.runs_alone({ ..passes, run: ["suite", "--only=bench,model"] })
+		and !Behaviours.runs_alone({ ..passes, run: ["suite", "--only=solve,model"] })
+}
+
+expect selection_checks
+
+expect {
+	skip = { ..passes, case: Ok("skip"), not_on: Ok({ windows: Err(Missing), linux: Ok("reason"), macos: Err(Missing) }) }
+	bench = { ..passes, case: Ok("timed"), run: ["bench"] }
+	Behaviours.plan([skip, bench, passes], Project.Target.(X64Musl)) == { together: [passes], alone: [bench], skipped: ["A-01 skip: reason"] }
+		and Behaviours.plan([skip], Project.Target.(X64Mingw)).together == [skip]
+}
+
+defect_checks = {
+	row = { ..passes, known_defect: Ok({ issue: 1, waits_for: "the fix", shows: "missing" }) }
+	Behaviours.assess(row, ["out is missing"]) == Known("the fix")
+		and Behaviours.assess(row, ["out is missing", "ended with Exited(2)"]) != Known("the fix")
+		and Behaviours.assess(row, []) == Wrong(["this holds now: remove `known_defect` (the fix) from the row"])
+		and Behaviours.assess({ ..row, known_defect: Ok({ issue: 1, waits_for: "the fix", shows: "" }) }, ["failed"]) != Known("the fix")
+		and Behaviours.assess(row, ["ended with Exited(2)"]) != Known("the fix")
+}
+
+expect defect_checks
 
 expect problems_of([passes, a_row("A-01", "bad", "fails")]) == []
 

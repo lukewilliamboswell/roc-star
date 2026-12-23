@@ -1,14 +1,28 @@
 [#run-validation-in-ci]
 = Run continuous validation in CI
 
-Build your targets with Roc 0.1.0. For the full `--fuzz` versus `--debug`
-matrix, see xref:suite-and-telemetry.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both];
-for suite reports and SQLite views, see
-xref:suite-and-telemetry.adoc#inspect-a-suite-report[Run a suite and open its report].
+Choose a build for each job. With Roc 0.1.0, you can run the following
+checks on the same source file.
 
-* *Model searches and integer proofs:* `roc test quality/main.roc`
-* *Examples, baselines, and fuzz exploration:* `roc build --fuzz quality/main.roc --output=verify` then `./verify check` or `./verify run` (or `./verify suite --only=solve,model,fuzz --db=results.sqlite`)
-* *Growth limits and profiling:* `roc build --debug quality/main.roc --output=measure` then `./measure bench`
+[cols="2,3,3",options="header"]
+|===
+|Job |Build or test |Run
+|Model and proof assertions
+|`roc test quality/main.roc`
+|`roc test` runs the file's `expect` checks directly.
+|Examples, allocation baselines and exploration
+|`roc build --fuzz quality/main.roc --output=verify`
+|`./verify run` checks examples before exploring. Use `./verify check` for examples alone.
+|Correctness suite
+|Reuse the fuzz build.
+|`./verify suite --only=solve,model,fuzz --db=results.sqlite`
+|Growth limits
+|`roc build --debug quality/main.roc --output=measure`
+|`./measure bench` checks growth without the overhead of fuzz instrumentation.
+|===
+
+See xref:suite-and-telemetry.adoc#choose-a-build-mode[build modes] and
+xref:suite-and-telemetry.adoc#inspect-a-suite-report[suite reports and SQLite views].
 
 == Run a bounded campaign in CI
 
@@ -100,12 +114,27 @@ decoded representative. Keep the binary witness when storage shape matters.
 The xref:campaigns.adoc#read-the-verdict[verdict line] on standard output says
 what failed, and `summary.md` adds the commands to run next.
 
-Exit status `0` means that nothing failed: the targets passed, or had
-xref:campaigns.adoc#read-the-verdict[nothing to check]; `1` means a finding (including an allocation
-above its ceiling, a performance budget or growth-ceiling violation, an example
-that needs fresh acceptance, or an inconclusive campaign); and `2` means an
-infrastructure or configuration failure. Native child termination remains
-reported separately in the report.
+[#triage-a-campaign]
+=== Decide what to do after a campaign
+
+Gate the job on the exit status. Read `outcome` in `report.json` to decide
+what to investigate. Keep the report and the original input together.
+
+[cols="1,3,6",options="header"]
+|===
+|Exit |Result |Next step
+|0 |`passed` |Check how many inputs the target kept and which goals they reached.
+|0 |xref:campaigns.adoc#read-the-verdict[`nothing_to_check`] |Add a declared example or run a search. Require a passing outcome in CI if the job must exercise the target.
+|1 |`finding` |Replay the input with the recorded limits. Check the rule and the input domain before changing the code. For a budget failure, check the measured cost against the ceiling.
+|1 |`baseline_changed` |Review the example and its allocations before accepting the change.
+|1 |`inconclusive` |Read the reason. If most inputs were rejected, change the generator. For a missed goal, add a passing example that reaches it. Check the build flags if coverage feedback was missing.
+|2 |`infrastructure_error` |Fix the configuration or worker failure and rerun the job.
+|130 |Interrupted |Keep the partial report and rerun the unfinished checks.
+|===
+
+For suites, also xref:suite-and-telemetry.adoc#compare-two-recordings[compare the recording with the main branch].
+A comparison can find a deleted check even when both suites passed. It cannot
+tell you whether the new code passed the checks that remain.
 
 == Keep project policy in the project
 

@@ -18,6 +18,7 @@ const Suite = struct {
     fixture: []const u8,
     root: []const u8,
     environ: *const std.process.Environ.Map,
+    count_calls: bool = false,
 
     fn path(self: Suite, relative: []const u8) ![]const u8 {
         return std.fs.path.join(self.allocator, &.{ self.root, relative });
@@ -27,10 +28,10 @@ const Suite = struct {
         return std.Io.Dir.cwd().readFileAlloc(self.io, try self.path(relative), self.allocator, .limited(32 * 1024 * 1024));
     }
 
-    fn run(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !std.json.Value {
+    fn execute(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !std.process.RunResult {
         var environ = try self.environ.clone(self.allocator);
         try environ.put("ROCSTAR_FIXTURE_CASE", mode);
-        try environ.put("ROCSTAR_FIXTURE_COUNT", try self.path("calls.txt"));
+        if (self.count_calls) try environ.put("ROCSTAR_FIXTURE_COUNT", try self.path("calls.txt"));
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
@@ -40,11 +41,20 @@ const Suite = struct {
             std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
             return error.UnexpectedExitStatus;
         }
+        return result;
+    }
+
+    fn run(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !std.json.Value {
+        return (try self.runWithOutput(label, arguments, mode, expected_exit)).report;
+    }
+
+    fn runWithOutput(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !struct { report: std.json.Value, stderr: []const u8 } {
+        const result = try self.execute(label, arguments, mode, expected_exit);
         const report_path = try std.fmt.allocPrint(self.allocator, "{s}/report.json", .{label});
         const report = try std.json.parseFromSlice(std.json.Value, self.allocator, try self.read(report_path), .{});
         const measures = arguments.len > 0 and std.mem.eql(u8, arguments[0], "measure");
         if (!measures) try self.expectVerdict(report.value, result.stdout);
-        return report.value;
+        return .{ .report = report.value, .stderr = result.stderr };
     }
 
     /// `check`, `run` and `replay` say on stdout the outcome that the report
@@ -72,17 +82,7 @@ const Suite = struct {
     /// A campaign command's console output (stderr) or, with `--agent`, its
     /// report (stdout).
     fn console(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) ![]const u8 {
-        var environ = try self.environ.clone(self.allocator);
-        try environ.put("ROCSTAR_FIXTURE_CASE", mode);
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(self.allocator, self.fixture);
-        try argv.appendSlice(self.allocator, arguments);
-        try argv.append(self.allocator, try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}));
-        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
-        if (result.term != .exited or result.term.exited != expected_exit) {
-            std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
-            return error.UnexpectedExitStatus;
-        }
+        const result = try self.execute(label, arguments, mode, expected_exit);
         for (arguments) |argument| if (std.mem.eql(u8, argument, "--agent")) return result.stdout;
         return result.stderr;
     }
@@ -271,7 +271,7 @@ pub fn main(init: std.process.Init) !void {
     const root = try std.fmt.allocPrint(allocator, "{s}/.zig-cache/quality-runner-{d}", .{ cwd, getpid() });
     try std.Io.Dir.createDirPath(.cwd(), init.io, root);
     defer std.Io.Dir.cwd().deleteTree(init.io, root) catch {};
-    const suite = Suite{ .allocator = allocator, .io = init.io, .fixture = fixture, .root = root, .environ = init.environ_map };
+    var suite = Suite{ .allocator = allocator, .io = init.io, .fixture = fixture, .root = root, .environ = init.environ_map, .count_calls = true };
 
     const unbaselined = try suite.run("unbaselined", &.{"check"}, "", 0);
     try expectString(unbaselined, "metric_version", "roc-star-allocations/1");
@@ -288,6 +288,7 @@ pub fn main(init: std.process.Init) !void {
     const matched = try suite.run("matched", &.{"check"}, "", 0);
     try expectString(matched, "baseline_status", "matched");
     try assertFreshCalls(try suite.read("calls.txt"), 6);
+    suite.count_calls = false;
     const write_failure = try suite.run("report-write-failure", &.{"accept"}, "report-write-failure", 2);
     try expectString(write_failure, "baseline_status", "write_failed");
     try suite.expectBaselineUnchanged(baseline);
@@ -373,13 +374,12 @@ pub fn main(init: std.process.Init) !void {
 
     // `accept` lowers ceilings and records changed examples by itself, and
     // refuses to raise one without --allow-increase.
-    const refused = try suite.run("accept-refused", &.{"accept"}, "increase", 1);
-    try expectString(refused, "outcome", "finding");
-    try expectString(refused, "baseline_status", "exceeded");
+    const refused = try suite.runWithOutput("accept-refused", &.{"accept"}, "increase", 1);
+    try expectString(refused.report, "outcome", "finding");
+    try expectString(refused.report, "baseline_status", "exceeded");
     try suite.expectBaselineUnchanged(baseline);
-    const refused_console = try suite.console("accept-refused-console", &.{"accept"}, "increase", 1);
-    try expectContains(refused_console, "accept refused: 2 values would rise above the baseline; nothing was written:\n  first: $property allocs 3, accepted 2\n");
-    try expectContains(refused_console, "To raise them, if the increase is intended: TARGET accept --allow-increase\n");
+    try expectContains(refused.stderr, "accept refused: 2 values would rise above the baseline; nothing was written:\n  first: $property allocs 3, accepted 2\n");
+    try expectContains(refused.stderr, "To raise them, if the increase is intended: TARGET accept --allow-increase\n");
     const refused_agent = try suite.console("accept-refused-agent", &.{ "accept", "--agent" }, "increase", 1);
     try expectContains(refused_agent, "verdict: finding (exit 1): accept refused and wrote nothing; 2 allocation values would rise above the baseline, such as first: $property allocs 3, accepted 2");
     try expectContains(refused_agent, "raise the ceilings: `TARGET accept --allow-increase --agent`");
@@ -601,8 +601,9 @@ pub fn main(init: std.process.Init) !void {
     try expectContains((try field(blocked, "error_message")).string, "it waited for something");
     try std.testing.expect((try field(try field(blocked, "exploration"), "finding_kind")) == .null);
     try std.testing.expectEqualStrings("original entropy", try suite.read("explore-blocked/original-input.bin"));
-    try expectContains((try field(try suite.run("explore-cut-short", &.{ "run", "--time=1", "--timeout=1" }, "explore-blocked", 1), "error_message")).string, "the time ran out while one input had been running for");
-    try expectContains(try suite.console("explore-blocked-console", &.{ "run", "--time=1", "--timeout=1" }, "explore-blocked", 1), " --timeout=1");
+    const cut_short = try suite.runWithOutput("explore-cut-short", &.{ "run", "--time=1", "--timeout=1" }, "explore-blocked", 1);
+    try expectContains((try field(cut_short.report, "error_message")).string, "the time ran out while one input had been running for");
+    try expectContains(cut_short.stderr, " --timeout=1");
     const waited = try suite.run("blocked", &.{ "check", "--timeout=1" }, "blocked", 1);
     try expectString(waited, "outcome", "inconclusive");
     try expectContains((try field(waited, "error_message")).string, "it waited for something");

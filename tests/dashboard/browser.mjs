@@ -319,8 +319,8 @@ async function check_limits(server, target, all) {
   const clock_note = (kind) => (kind === "profile" ? ["hardware counters were unavailable", "the time of an input is wall time, which includes waits"] : ["hardware counters were unavailable", "growth", "cpu time of the measured", "wall times"]);
   const held = ({ code, message }) => (code === "no_pmu" ? clock_note(target.kind).every((words) => said.includes(words)) && !(target.kind === "profile" && said.includes("growth")) : code.startsWith("max_growth_") ? plain(all).includes(plain(message)) : said.includes(plain(message)));
   for (const { code, message } of notes) if (!reworded.includes(code) && !held({ code, message })) fail(at, "limit", `the recording says "${message}" and the page does not`);
-  // Beside the result it is not said a second time.
-  const beside = plain(await evaluate(`document.querySelector("[data-testid=check-sentence]")?.innerText ?? ""`));
+  // A failure keeps its own sentence and puts the measurement warning just below it.
+  const beside = plain(await evaluate(`${shown("[data-testid=check-sentence], [data-testid=check-limit]")}.map((e) => e.innerText).join(" ")`));
   if (measured && run.instrumented && !`${beside} ${said}`.includes("instrumentation was on")) fail(at, "limit", "the build was instrumented and the page does not say so");
   const top = await evaluate(`document.querySelector("[data-testid=suite-pane]")?.innerText ?? ""`);
   // A trace is stored as a fuzz check with a note, and has words of its own.

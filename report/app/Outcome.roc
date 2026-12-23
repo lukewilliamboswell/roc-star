@@ -39,7 +39,7 @@ Outcome := [].{
 
 	## `extent` says how much was covered. For a model it is the recorded
 	## extent. For a proof it is "Proved", "ProvedUnchecked", "ListCut" or
-	## "Answered", and for a fuzz check "ExamplesOnly" or "", as returned by
+	## "Answered". A fuzz check may have only examples or no input evidence. See
 	## `Outcome.extent_of`. `reason` is the most specific sentence known; empty
 	## gives a general one.
 	of : { kind : Str, status : Str, trust : Str, extent : Str, reason : Str } -> Outcome.Reading
@@ -131,7 +131,7 @@ Outcome := [].{
 		} else if extent == "NoneKept" {
 			say("Examples only", Caution, "The declared examples passed. Every random input was rejected, so none was checked")
 		} else {
-			say("Passed", Good, "No tried input failed. Fuzzing tries many inputs, not all of them")
+			say("Passed", Good, "No input failed in this run. Other inputs may still fail")
 		}
 		"trace_replay" => say("Passed", Good, "The recorded run follows the model")
 		"model_mutants" | "fuzz_mutants" => say("Passed", Good, "Every deliberate fault was caught")
@@ -320,12 +320,14 @@ Outcome := [].{
 		recorded = Decode.text(row, "trust_level")
 		passed = ["verified", "improved"].contains(status)
 		weakened = passed and recorded == "full" and Outcome.limits(data, row).any(|l| Outcome.changes_result(l.weight))
-		trust = if weakened {
+		extent = Outcome.extent_of(data, row)
+		trust = if passed and ["full", "caveat"].contains(recorded) and extent == "NoInputEvidence" {
+			"degraded"
+		} else if weakened {
 			"caveat"
 		} else {
 			recorded
 		}
-		extent = Outcome.extent_of(data, row)
 		reason = Outcome.reason_of(data, row)
 		kind = Outcome.kind_of(data, row)
 		Outcome.of({
@@ -399,6 +401,8 @@ Outcome := [].{
 				tried = Decode.uint(assurance, "fuzz_attempted")
 				if Outcome.kind_of(data, row) != "fuzz" {
 					""
+				} else if !Outcome.input_gap(assurance).is_empty() {
+					"NoInputEvidence"
 				} else if tried == 0 {
 					"ExamplesOnly"
 				} else if Decode.uint(assurance, "fuzz_accepted") == 0 {
@@ -408,6 +412,19 @@ Outcome := [].{
 				}
 			}
 			_ => ""
+		}
+	}
+
+	## Older recordings could say "verified" even when every input was
+	## rejected. Only a recorded example or a kept input supports a pass.
+	input_gap : Decode.Row -> Str
+	input_gap = |a| {
+		examples = Decode.uint(a, "fuzz_examples_total")
+		match (Decode.uint_opt(a, "fuzz_attempted"), Decode.uint_opt(a, "fuzz_accepted")) {
+			(Ok(0), _) if examples > 0 => ""
+			(Ok(tried), Ok(kept)) if kept <= tried and (kept > 0 or examples > 0) => ""
+			(Ok(tried), Ok(0)) if tried > 0 => "The target kept no random inputs. The recording shows no examples."
+			_ => "The recording does not show which inputs the target checked."
 		}
 	}
 
@@ -1425,16 +1442,21 @@ Outcome := [].{
 				tried = count("fuzz_attempted")
 				goals = Decode.rows(data, "goals").keep_if(|g| Decode.text(g, "reached") == "0").map(|g| "`${Outcome.goal_name(Decode.text(g, "name"))}`")
 				told_by_note = notes_here("fuzz_build_required")
+				gap = if (["verified", "improved"].contains(status)) Outcome.input_gap(a) else ""
 				[
+					noted(!gap.is_empty(), gap),
 					when_(
-						tried == 0 and !["pending", "running"].contains(status) and !told_by_note,
+						gap.is_empty() and tried == 0 and !["pending", "running"].contains(status) and !told_by_note,
 						if ["finding", "error"].contains(status) {
 							"Random inputs. The target stopped before it tried any."
+						} else if count("fuzz_examples_total") == 0 {
+							"The recording shows no random inputs or examples."
 						} else {
 							"Random inputs. Only the declared examples ran."
 						},
 					),
-					beyond(tried > 0, "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}.").map(|l| { ..l, shared: "Inputs the campaign did not try.", figure: "tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}" }),
+					# The target page already shows both counts. Keep them in the run summary.
+					beyond(gap.is_empty() and tried > 0 and Decode.uint_opt(a, "fuzz_accepted").is_ok(), "Inputs the campaign did not try. It tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}.").map(|l| { ..l, says: "Other inputs may still fail.", shared: "Inputs the campaign did not try.", figure: "tried ${Fmt.grouped(tried)} and kept ${Fmt.grouped(count("fuzz_accepted"))}" }),
 					when_(
 						!goals.is_empty(),
 						"${Str.join_with(goals.take_first(6), ", ")}: no passing input reached ${
@@ -1651,8 +1673,17 @@ expect Outcome.unchecked([], [("target_id", "4"), ("kind", "model_mutants"), ("s
 expect Outcome.unchecked([("assurance", [[("target_id", "1"), ("certified_claims", "1")]])], [("target_id", "1"), ("kind", "solve"), ("status", "verified")]) == ["Values outside the declared ranges, if the inputs can have any."]
 expect Outcome.unchecked([("assurance", [[("target_id", "1"), ("fuzz_attempted", "2"), ("fuzz_accepted", "2"), ("fuzz_goals_reached", "1")]])], [("target_id", "1"), ("kind", "fuzz"), ("status", "verified")]) == ["Inputs the campaign did not try. It tried 2 and kept 2."]
 
-## evidence/apps/fuzz.sqlite target 4: a campaign that rejected every input.
-expect Outcome.target([("assurance", [[("target_id", "4"), ("fuzz_attempted", "900"), ("fuzz_accepted", "0")]])], [("target_id", "4"), ("kind", "fuzz"), ("status", "verified"), ("trust_level", "full")]).badge == "Examples only"
+## Examples can pass without a progress tick. Missing counts cannot establish a pass.
+expect {
+	row = [("target_id", "4"), ("kind", "fuzz"), ("status", "verified"), ("trust_level", "full")]
+	read = |counts| Outcome.target([("assurance", [[("target_id", "4")].concat(counts)])], row)
+	none = [("fuzz_attempted", "900"), ("fuzz_accepted", "0")]
+	read(none).is == Partial and read([]).is == Partial
+		and read([("fuzz_attempted", "900")]).is == Partial
+		and read(none.append(("fuzz_examples_total", "1"))).badge == "Examples only"
+		and read([("fuzz_attempted", "0"), ("fuzz_examples_total", "1")]).badge == "Examples only"
+		and read([("fuzz_attempted", "900"), ("fuzz_accepted", "1")]).is == Passed
+}
 
 ## evidence/apps/tmo.sqlite target 1: a check that hung checked nothing.
 expect {

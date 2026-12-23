@@ -3,43 +3,68 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lukewilliamboswell/roc-star/badge)](https://scorecard.dev/viewer/?uri=github.com/lukewilliamboswell/roc-star)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14753/badge)](https://www.bestpractices.dev/projects/14753)
 
-roc-star brings **continuous model validation** and performance measurement to
-pure Roc code. Instead of treating formal specs, tests, fuzzers, production
-traces, and benchmarks as separate artefacts that drift apart, roc-star checks
-them against one shared model:
+roc-star checks pure Roc code. Write a rule, test it on compiled code with a
+fuzzer, and keep any input that breaks it. A suite can also prove arithmetic
+claims, explore state machines, check recorded runs and measure performance.
+Each check has its own result in a SQLite report.
 
-- **Prove & explore the model** — exhaustively check finite state machines
-  (`Model`), prove fixed-width bit-vector properties (`Solve`, `Solve.Prop`,
-  `Solve.rule`), and derive symbolic models (`Model.auto_symbolic_machine`,
-  `Model.symbolic_step`).
-- **Test the compiled SUT against that model** — derive fuzz generators,
-  witness seeds, and domain guards from the same declaration
-  (`Solve.prove_and_check_derived`, `Model.reference_machine`,
-  `Fuzz.differential_target`), verify expected panics in isolated child
-  processes (`Star.expect_crash!`), and check allocation ceilings and scaling
-  growth (`Bench.from_model`, `Star.measure!`).
-- **Validate real & external traces** — replay recorded SQLite execution traces
-  (`Star.event!`) and Quint ADR-015 `.itf.json` traces (`Model.from_itf`,
-  `TARGET validate`) against the same state machine.
-- **Observe everything in one suite** — compose proofs, models, fuzz
-  properties, trace checks, and benchmarks with `Star.spec_suite` and save
-  verdicts, validation depth, failing witnesses, and performance data in one
-  `roc-star-db/2` SQLite report with an embedded interactive dashboard
-  (`TARGET serve`).
+## Run a suite and read the results
 
-![roc-star suite report dashboard showing paired proof, fuzz, and profile verdicts](docs/images/suite-dashboard.png)
+Suppose three people split a $10 bill. Rounding each share down loses a cent.
+The [invoice example](examples/invoiceSuite/main.roc) checks that the shares
+add up and that the largest and smallest shares differ by at most one cent.
 
-Use [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on
+Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on
 Linux x86-64 with musl, Apple Silicon macOS 11 or later, or Windows x64
-(`x64mingw`). Download and
-unpack the examples archive from [GitHub Releases](https://github.com/lukewilliamboswell/roc-star/releases).
-Each example names its platform bundle, which Roc downloads when you build it.
+(`x64mingw`). Unpack the [examples archive](https://github.com/lukewilliamboswell/roc-star/releases)
+and run these commands from its root. Roc downloads the platform on the first build.
 
-## A complete example
+```sh
+cd examples/invoiceSuite
+roc build --fuzz --debug main.roc
+./main suite --db=report.sqlite --time=5
+./main serve report.sqlite
+```
 
-The file below shows how one specification drives a bit-vector proof, a
-derived fuzz cross-check against compiled code, an isolated crash contract,
-and performance budgets inside a single `Star.spec_suite`:
+Open **three-shares-add-up** in the browser. The proof covers every bill
+from zero to 100 million cents split three ways. **any-split-is-fair** runs
+the compiled code for groups of up to 50. Its result covers only the inputs
+it kept. Check how many it tried and whether it rejected any.
+
+To see the failure, stop the server with Ctrl-C and try the edit at the top
+of `main.roc`. Build again and run `./main suite --db=bug.sqlite --time=5`.
+The proof and the fuzz test both catch the rounding error. Run
+`./main serve bug.sqlite` and open the failed property to see the input and
+the command to replay it. Keep both databases so you can compare the runs.
+
+The benchmark in this run includes the overhead of `--fuzz`. For timing,
+rebuild with `--debug` alone. See [build modes and reports](docs/suite-and-telemetry.adoc).
+
+![Suite dashboard showing proof, fuzz and profile results](docs/images/suite-dashboard.png)
+
+## Start with your own code
+
+Follow the [stack walkthrough](docs/getting-started.adoc) to write a property,
+require a case that matters, and save a failing input as a regression test.
+For another task, pick an example and follow the instructions at the top of its file.
+
+| Example | What it shows |
+| --- | --- |
+| [csvExport](examples/csvExport/main.roc) | Check that every exported row reads back unchanged |
+| [undoHistory](examples/undoHistory/main.roc) | Explore a small editor model, then fuzz longer undo and redo sessions |
+| [midpoint](examples/midpoint.roc) | Prove the midpoint stays in range for every ordered pair of `U32` bounds |
+| [dedupeContacts](examples/dedupeContacts/main.roc) | Check how the cost of removing duplicate contacts grows with the input |
+| [filterExpression](examples/filterExpression/main.roc) | Search for the input that uses the most stack, within a budget |
+| [cartTrace](examples/cartTrace/main.roc) | Check a recorded run of an app against its rules |
+| [invoiceSuite](examples/invoiceSuite/main.roc) | Put a proof, a property and a benchmark in one report |
+
+<details>
+<summary>Pair a proof with a fuzz test and an expected crash</summary>
+
+The [midpoint example](examples/midpoint.roc) checks a binary search formula.
+This version also checks the original overflow in isolation and sets an
+allocation limit. To run it, copy the platform URL from the example in your
+downloaded archive into the first line below.
 
 ```roc
 app [target] { star: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/<version>/<bundle>.tar.zst" }
@@ -48,17 +73,14 @@ import star.Fuzz
 import star.Solve
 import star.Star
 
-## The code under test: binary-search midpoint, written once.
-## Because `+`, `-`, and `//` are method calls in Roc, the exact same
-## definition runs symbolically on `Solve.Uint` (for proofs) and concretely
-## on compiled `U32` (for fuzzing and production).
+## Roc calls methods for arithmetic. Both definitions work on symbolic
+## numbers in the proof and on U32 in the compiled program.
 naive = |lo, hi| (lo + hi) // 2
 
 careful = |lo, hi| lo + (hi - lo) // 2
 
-## 1. Prove the contract for all 2^64 U32 pairs directly in `roc test`.
-##    `naive` overflows; the solver returns a concrete crashing counterexample.
-##    `careful` is proved to never overflow and always stay between `lo` and `hi`.
+## For every ordered pair of U32 values, the midpoint must lie in range.
+## The first formula can overflow. The solver gives a pair that shows why.
 stays_between = |middle| Solve.prove(
 	{ lo: Solve.u32, hi: Solve.u32 }.Solve,
 	|v| {
@@ -70,9 +92,8 @@ stays_between = |middle| Solve.prove(
 expect stays_between(naive) == Ok(Crashes({ lo: 1, hi: 4_294_967_295 }))
 expect stays_between(careful) == Ok(Proved)
 
-## 2. Pair the proof with a derived fuzz target against compiled `U32` code.
-##    `prove_and_check_derived` derives the fuzz generator, domain guard
-##    (`lo <= hi`), and witness seed from `vars` — nothing drifts apart.
+## Check the compiled formula against the symbolic one. The property
+## uses the same variables and skips pairs where lo exceeds hi.
 midpoint_pair = Solve.prove_and_check_derived({
 	name: "midpoint",
 	vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
@@ -82,9 +103,8 @@ midpoint_pair = Solve.prove_and_check_derived({
 	concrete: |v| careful(v.lo.value().to_u32_wrap(), v.hi.value().to_u32_wrap()).to_u64(),
 })
 
-## 3. Pin an expected crash contract in an isolated child process.
-##    During `check`, `replay`, and `suite`, roc-star forks/re-execs the probe
-##    so an expected panic is verified without killing the test runner.
+## Run the overflowing formula in a child process. The check fails if
+## the formula returns normally for a pair whose sum overflows.
 overflow_contract = Fuzz.target_with!({
 	name: "naive-overflows",
 	generator: { lo: Fuzz.u32, hi: Fuzz.u32 }.Fuzz,
@@ -104,8 +124,7 @@ overflow_contract = Fuzz.target_with!({
 	show: Str.inspect,
 })
 
-## 4. Compose proof, derived cross-check, crash contract, and cost budgets
-##    into one suite executable with a single SQLite report and dashboard.
+## Run the checks together and limit each property to 16 allocations.
 target = Star.spec_suite({
 	name: "midpoint-validation",
 	proofs: [midpoint_pair],
@@ -114,32 +133,7 @@ target = Star.spec_suite({
 })
 ```
 
-## Try continuous model validation
-
-Unpack the examples archive and pick the example nearest to your problem. Its
-opening comment has the commands to run and a bug to try:
-
-| Example | What it shows |
-| --- | --- |
-| [csvExport](examples/csvExport/main.roc) | Fuzz your own code: every exported row must read back unchanged |
-| [undoHistory](examples/undoHistory/main.roc) | Model an editor's undo and redo, and try every sequence of actions |
-| [midpoint](examples/midpoint.roc) | Prove that a binary search cannot overflow, for every input |
-| [dedupeContacts](examples/dedupeContacts/main.roc) | Benchmark at growing sizes, and fail when the growth is too fast |
-| [filterExpression](examples/filterExpression/main.roc) | Search for the input that uses the most stack, within a budget |
-| [cartTrace](examples/cartTrace/main.roc) | Check a recorded run of an app against its rules |
-| [invoiceSuite](examples/invoiceSuite/main.roc) | Put a proof, a property and a benchmark in one report |
-
-For example, to check a model and then see a whole suite in the browser:
-
-```sh
-cd examples/undoHistory
-roc test main.roc
-
-cd ../invoiceSuite
-roc build --fuzz --debug main.roc
-./main suite --db=report.sqlite --time=5
-./main serve report.sqlite
-```
+</details>
 
 ## Choose a task
 

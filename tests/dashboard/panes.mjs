@@ -25,6 +25,20 @@ export async function check_panes({ server, targets, page, look, until, settle, 
   const named = (name, kind) => targets.find((t) => t.name === name && t.kind === kind);
 
   await look(wide);
+  // An example can reach a goal before the clock for random inputs starts.
+  // The chart's spoken summary must count it even though it has no marker.
+  step("a goal first reached by an example");
+  const tidy = named("tidy is stable", "fuzz");
+  const [goals] = await server.sql(`SELECT count(*) AS reached, count(first_elapsed_ms) AS timed FROM fuzz_goals WHERE target_id=${tidy.target_id} AND reached=1`);
+  holds("reached and timed goals", [Number(goals.reached), Number(goals.timed)], [1, 0]);
+  await load(route_to(tidy));
+  const coverage = (await texts(".chart-frame .visually-hidden")).find((s) => s.startsWith("Code reached over time."));
+  if (coverage && !coverage.includes("1 goal was reached.")) fail(here, "goal count", coverage);
+  if (!coverage && (await server.sql(`SELECT 1 FROM fuzz_progress_ticks WHERE target_id=${tidy.target_id} AND cov_edges IS NOT NULL LIMIT 1`)).length) fail(here, "goal count", "the chart has no summary");
+  await look(phone);
+  holds("goal and its source fit on the phone", await evaluate("(() => { const table = document.querySelector('[data-testid=check-evidence] .suite-table-wrap'); return table.scrollWidth <= table.clientWidth; })()"), true);
+  await look(wide);
+
   for (const target of targets.filter((t) => ["finding", "error", "inconclusive"].includes(t.status))) {
     step(`what to do about ${target.name}`);
     await load(route_to(target));
@@ -94,6 +108,21 @@ export async function check_panes({ server, targets, page, look, until, settle, 
   await evaluate("document.querySelector('[data-testid=suite-reset-empty]').focus()");
   await click("[data-testid=suite-reset-empty]");
   holds("focus after the button in the empty list", await focused(), "suite-search");
+
+  step("the order and navigation on a phone");
+  await look(phone);
+  const clipped = await evaluate(`(() => {
+    const select = document.querySelector("[data-testid=suite-order]");
+    const natural = select.cloneNode(true);
+    natural.style.cssText = "position:absolute; visibility:hidden; width:max-content";
+    select.after(natural);
+    const tooSmall = select.offsetWidth < natural.offsetWidth;
+    natural.remove();
+    const outside = [...document.querySelectorAll(".suite-views a, .suite-nav-button")].filter((e) => e.getBoundingClientRect().right > document.documentElement.clientWidth);
+    return [...outside.map((e) => e.textContent), ...(tooSmall ? ["Order"] : [])];
+  })()`);
+  holds("clipped controls", clipped, []);
+  await look(wide);
 
   step("the place in the list after Show list");
   await load();

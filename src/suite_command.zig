@@ -3605,9 +3605,11 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             if (f.unsettled_reason != null) unsettled = true;
         }
         var setup_fail = false;
-        for (t.bench_failed_cases) |c| if (std.mem.eql(u8, c.failed_stage, "setup")) {
-            setup_fail = true;
-        };
+        var run_fail = false;
+        for (t.bench_failed_cases) |c| {
+            if (std.mem.eql(u8, c.failed_stage, "setup")) setup_fail = true;
+            if (std.mem.eql(u8, c.failed_stage, "run")) run_fail = true;
+        }
         t.failure_mode = if (t.bench_failed_cases.len > 0)
             "bench_case_failed"
         else if (over)
@@ -3622,12 +3624,16 @@ fn classifyTarget(a: Allocator, t: *TargetReportData) !void {
             "unsettled_growth_fit"
         else
             t.status;
-        t.repair_class = if (caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
+        // Keep the order in v_repair_queue. A crash takes priority over
+        // anything that limits what the measurements can tell us.
+        t.repair_class = if (setup_fail)
+            "spec_or_invariant_defect"
+        else if (run_fail and std.mem.eql(u8, t.status, "finding"))
+            "code_defect"
+        else if (std.mem.eql(u8, t.status, "inconclusive") and std.mem.eql(u8, t.kind, "bench_workload") and caveatHasCode(caveats.items, "max_growth_cannot_be_checked"))
             "spec_or_invariant_defect"
         else if (t.machine_busy or (t.sentinel_drift != null and @abs(t.sentinel_drift.?) > 0.05) or caveatHasCode(caveats.items, "instrumented"))
             "artifact_or_environment_drift"
-        else if (setup_fail)
-            "spec_or_invariant_defect"
         else if (std.mem.eql(u8, t.status, "finding"))
             "code_defect"
         else
@@ -5393,6 +5399,46 @@ test "uncheckable growth limit stays a spec defect in reports even when instrume
     defer ro.close();
     const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
     try std.testing.expect(std.mem.indexOf(u8, md, "[spec_or_invariant_defect] too few sizes (bench_workload)") != null);
+}
+
+test "benchmark crashes take priority over insufficient sizes and runner noise" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try testSuiteDbPath(dir, "bench-crashes.sqlite");
+    defer std.testing.allocator.free(path);
+    {
+        var writer = try db.Database.create(path);
+        defer writer.close();
+        try writer.exec(
+            \\UPDATE run_meta SET status='findings', executable='./suite' WHERE id=1;
+            \\INSERT INTO targets(target_id,seq_order,name,kind,status,validity_json) VALUES
+            \\ (1,1,'one size','bench_workload','finding',NULL),
+            \\ (2,2,'noisy run','bench_workload','finding','{"machine_busy":true}'),
+            \\ (3,3,'noisy setup','bench_workload','finding','{"sentinel_drift":0.12}'),
+            \\ (4,4,'stopped worker','bench_workload','inconclusive','{"machine_busy":true}');
+            \\INSERT INTO notes(target_id,severity,code,message) VALUES
+            \\ (1,'caveat','max_growth_cannot_be_checked','max_growth Linear cannot be checked.');
+            \\INSERT INTO bench_cases(target_id,case_index,label,runs,warmup_runs,wall_ns,cpu_runs,cpu_wall_ns,start_offset_ms,failed_stage,failed_reason)
+            \\ SELECT target_id,0,'first',0,0,0,0,0,0,
+            \\ CASE target_id WHEN 3 THEN 'setup' WHEN 4 THEN 'worker' ELSE 'run' END,
+            \\ CASE target_id WHEN 4 THEN 'stopped from outside: TERM' ELSE '[roc crashed] boom' END FROM targets;
+        );
+        try writer.finish();
+    }
+    var ro = try db.Database.openReadOnly(path);
+    defer ro.close();
+    const md = try renderSuiteReport(a, ro, path, "TARGET", .{ .command = "suite", .format = .md });
+    const queue = try ro.prepare("SELECT repair_class, target_name FROM v_repair_queue ORDER BY target_id");
+    defer queue.finalize();
+    for ([_][]const u8{ "code_defect", "code_defect", "spec_or_invariant_defect", "artifact_or_environment_drift" }) |expected| {
+        try std.testing.expectEqual(.row, try queue.step());
+        try std.testing.expectEqualStrings(expected, queue.column(0).text);
+        const heading = try std.fmt.allocPrint(a, "[{s}] {s} (bench_workload): bench_case_failed", .{ expected, queue.column(1).text });
+        try std.testing.expect(std.mem.indexOf(u8, md, heading) != null);
+    }
 }
 
 test "the files of a run do not depend on the length of the working directory" {

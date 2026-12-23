@@ -126,6 +126,17 @@ target = Star.suite([
 			spin(size)
 		},
 	),
+	Bench.workload({
+		name: "crash with too few sizes",
+		cases: [1],
+		setup: |size| size,
+		run: |size| if size > 0 {
+			crash "the measured code failed"
+		} else {
+			size
+		},
+		max_growth: Linear,
+	}),
 	one_bad_seed,
 	two_sizes,
 	no_cases,

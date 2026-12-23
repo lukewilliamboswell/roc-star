@@ -716,9 +716,11 @@ sides. No row runs twice. `setup` prepares files,
 recordings and baselines, and `event` kills a worker or interrupts the program
 once it has printed a text.
 
-Mark a promise that does not hold yet with `known_defect`: the number of its
-`issue`, what it waits for, and a text that the mismatch contains. The run fails when the row fails in
-another way, and also when it passes, so remove the mark with the fix.
+For a known defect, set `known_defect` with the issue number in `issue`, the
+change needed in `waits_for` and a distinctive part of the mismatch in `shows`.
+Every mismatch must contain that text. A match in the command output alone
+does not count. The runner fails on any other mismatch or an unexpected pass.
+Remove the mark with the fix.
 
 [source,sh]
 ----
@@ -726,7 +728,13 @@ blueprint run test-behaviours
 blueprint run test-behaviours -- --row=SUI-04 --programs=DIR
 ----
 
-`--programs=DIR` keeps the built programs in `DIR` and uses them again.
+Repeat `--row` to select several IDs or quote an ID and case together, as in
+`--row="CMP-02 gone"`. Every selector must match. The runner skips rows
+excluded on this system before it decides which programs to build.
+
+`--programs=DIR` reuses any executable already in that directory. Use a fresh
+directory after changing the host, platform or test program. Otherwise you
+may be testing the previous build.
 
 A file under `trophy-case/repros/` that can run is a case in
 `tests/targets.json`. Deliberate compile-time rejections, including

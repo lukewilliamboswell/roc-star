@@ -249,7 +249,7 @@ var progress_fd: c_int = 2;
 const env_name = "ROC_STAR_PERF";
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
-    var buffer: [512]u8 = undefined;
+    var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
     writeFd(2, "roc-star: ");
     writeFd(2, std.fmt.bufPrint(&buffer, fmt, args) catch "invalid performance option");
     writeFd(2, "\n");
@@ -319,8 +319,7 @@ fn parseOption(arg: []const u8) bool {
         return true;
     }
     if (std.mem.startsWith(u8, arg, "--per-byte-floor=")) {
-        budget.per_byte_floor = std.fmt.parseUnsigned(u64, arg["--per-byte-floor=".len..], 10) catch fatal("invalid {s}", .{arg});
-        if (budget.per_byte_floor == 0) budget.per_byte_floor = 1;
+        budget.per_byte_floor = budget.parsePerByteFloor(arg["--per-byte-floor=".len..]) catch fatal("invalid {s}", .{arg});
         return true;
     }
     if (std.mem.startsWith(u8, arg, "--max-growth=")) {
@@ -678,12 +677,15 @@ test "mergeKeepCostFlags preserves non-conflicting flags and drops aliasing" {
     try std.testing.expectEqualStrings("--per-byte-floor=64\n--max-allocs=200\n--max-instructions=5000\n--max-growth=instructions:1\n--max-instructions-per-byte=123\n", merged.text);
 }
 
+extern "c" fn ferror(file: *std.c.FILE) c_int;
+
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = native.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
     defer _ = std.c.fclose(file);
     var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(allocator);
     var chunk: [65536]u8 = undefined;
     while (true) {
         const n = std.c.fread(&chunk, 1, chunk.len, file);
@@ -691,6 +693,7 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         try bytes.appendSlice(allocator, chunk[0..n]);
         if (bytes.items.len > 2 * 1024 * 1024) return error.FileTooBig;
     }
+    if (ferror(file) != 0) return error.CannotReadFile;
     return bytes.toOwnedSlice(allocator);
 }
 
@@ -1312,7 +1315,7 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
             fatal("unknown cost option: {s}", .{arg});
         } else paths.append(gpa, arg) catch fatal("out of memory", .{});
     }
-    if (paths.items.len == 0) paths.append(gpa, ".roc-star/worst") catch {};
+    if (paths.items.len == 0) paths.append(gpa, ".roc-star/worst") catch fatal("out of memory", .{});
     calibrate();
     want_instructions = counters.available;
     enabled = true;
@@ -1320,28 +1323,29 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
     var rows: std.ArrayList(Row) = .empty;
     for (paths.items) |path| {
         var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(gpa);
         if (std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true })) |dir_const| {
             var dir = dir_const;
             defer dir.close(io());
             var it = dir.iterate();
-            while (it.next(io()) catch null) |entry| {
+            while (it.next(io()) catch |err| fatal("cannot list {s}: {s}", .{ path, @errorName(err) })) |entry| {
                 if (entry.kind != .file or std.mem.endsWith(u8, entry.name, ".json") or std.mem.indexOf(u8, entry.name, ".tmp-") != null) continue;
-                names.append(gpa, std.fs.path.join(gpa, &.{ path, entry.name }) catch continue) catch {};
+                const name = std.fs.path.join(gpa, &.{ path, entry.name }) catch fatal("out of memory", .{});
+                names.append(gpa, name) catch fatal("out of memory", .{});
             }
+            if (names.items.len == 0) fatal("no inputs to measure in {s}", .{path});
             std.mem.sort([]const u8, names.items, {}, struct {
                 fn less(_: void, a: []const u8, b: []const u8) bool {
                     return std.mem.order(u8, a, b) == .lt;
                 }
             }.less);
-        } else |_| names.append(gpa, path) catch {};
+        } else |_| names.append(gpa, path) catch fatal("out of memory", .{});
         for (names.items) |name| {
-            const bytes = readFile(gpa, name) catch |err| {
-                progress("{s}: {s}\n", .{ name, @errorName(err) });
-                continue;
-            };
+            const bytes = readFile(gpa, name) catch |err| fatal("cannot read {s}: {s}", .{ name, @errorName(err) });
+            defer gpa.free(bytes);
             const first = rerun(bytes);
             const costs = confirm(bytes, first.costs, runs);
-            rows.append(gpa, .{ .name = name, .len = bytes.len, .accepted = first.status == 0, .costs = costs }) catch {};
+            rows.append(gpa, .{ .name = name, .len = bytes.len, .accepted = first.status == 0, .costs = costs }) catch fatal("out of memory", .{});
         }
     }
     if (agent.enabled) costAgent(gpa, rows.items, runs, argc, argv);
@@ -1416,7 +1420,7 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
         }
     }
     doc.p("# roc-star cost: {s}\n", .{name});
-    doc.p("verdict: {s} (exit {d}): {d} inputs measured, {d} over budget, {d} rejected\n", .{ if (over.items.len != 0) "over_budget" else "measured", @as(u8, if (over.items.len != 0) 1 else 0), rows.len, over.items.len, rejected });
+    doc.p("verdict: {s} (exit {d}): {d} {s} measured, {d} over budget, {d} rejected\n", .{ if (over.items.len != 0) "over_budget" else "measured", @as(u8, if (over.items.len != 0) 1 else 0), rows.len, if (rows.len == 1) "input" else "inputs", over.items.len, rejected });
     doc.section("Findings");
     if (over.items.len == 0) doc.raw("none\n");
     var budget_flags: [1024]u8 = undefined;

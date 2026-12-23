@@ -40,20 +40,17 @@ main! = |args| {
 		[] => {}
 		problems => return Err(BehavioursTable(problems))
 	}
-	share : List(Str)
-	share = match options.share {
-		Ok(file) => Json.parse(Path.read_utf8!(file)?)?
-		Err(NoValue) => []
-	}
-	is_chosen = |row|
-		if options.share != Err(NoValue) {
-			share.contains(Behaviours.name(row))
-		} else {
-			options.selected.is_empty() or options.selected.contains(row.id) or options.selected.contains(Behaviours.name(row))
+	rows = match options.share {
+		Ok(file) => {
+			share : List(Str)
+			share = Json.parse(Path.read_utf8!(file)?)?
+			found = table.rows.keep_if(|row| share.contains(Behaviours.name(row)))
+			if found.is_empty() or found.len() != share.len() {
+				return Err(NoSuchBehaviour(share))
+			}
+			found
 		}
-	rows = table.rows.keep_if(is_chosen)
-	if rows.is_empty() {
-		return Err(NoSuchBehaviour(options.selected))
+		Err(NoValue) => Behaviours.select(table.rows, options.selected)?
 	}
 	Env.with_temp_dir!(
 		|temporary| {
@@ -62,22 +59,30 @@ main! = |args| {
 				Err(NoValue) => temporary
 			}
 			started = Monotonic.now!()
-			result = match options.share {
+			match options.share {
 				Ok(file) => {
 					found = check_rows!(rows, root, programs, temporary)?
 					Path.write_utf8!(file, Json.to_str(found))?
 					return Ok({})
 				}
-				Err(NoValue) => {
-					needed = table.programs.keep_if(|program| rows.any(|row| row.program == program.name))
-					build!(needed, root, programs, U64.max(options.jobs, 1))?
-					# What measures runs last, with nothing beside it.
-					together = check_beside!(rows.keep_if(|row| !Behaviours.runs_alone(row)), programs, temporary, options.jobs)?
-					combine([together, check_rows!(rows.keep_if(Behaviours.runs_alone), root, programs, temporary)?])
-				}
+				Err(NoValue) => {}
 			}
-			if result.checked + result.skipped != rows.len() {
-				return Err(RowsLost({ rows: rows.len(), checked: result.checked, skipped: result.skipped }))
+			{ together, alone, skipped } = Behaviours.plan(rows, Project.host_target!()?)
+			for reason in skipped {
+				Script.info!("SKIP", reason)?
+			}
+			runnable = together.concat(alone)
+			needed = table.programs.keep_if(|program| runnable.any(|row| row.program == program.name))
+			build!(needed, root, programs, U64.max(options.jobs, 1))?
+			# Leave measurements until workers finish. A single worker needs no subprocess.
+			result = if options.jobs < 2 or together.len() < 2 {
+				check_rows!(runnable, root, programs, temporary)?
+			} else {
+				parallel = check_beside!(together, programs, temporary, options.jobs)?
+				combine([parallel, check_rows!(alone, root, programs, temporary)?])
+			}
+			if result.checked + skipped.len() != rows.len() {
+				return Err(RowsLost({ rows: rows.len(), checked: result.checked, skipped: skipped.len() }))
 			}
 			took = Monotonic.elapsed!(started)
 			if options.selected.is_empty() {
@@ -87,18 +92,26 @@ main! = |args| {
 					Script.info!("SLOW", "the whole table is meant to take ${(table.budget_ms // 1000).to_str()} s at most. This machine may be slow; if yours is not, look for the slowest rows above")?
 				}
 			}
-			Script.info!("TIME", "${result.checked.to_str()} rows checked and ${result.skipped.to_str()} skipped on this system, in ${seconds(took)}, builds included")?
-			if (result.wrong.is_empty()) Script.pass!("The commands keep their promises.") else Err(PromisesNotKept(result.wrong))
+			Script.info!("TIME", "${result.checked.to_str()} rows checked and ${skipped.len().to_str()} skipped on this system, in ${seconds(took)}, builds included")?
+			if !result.wrong.is_empty() {
+				Err(PromisesNotKept(result.wrong))
+			} else if result.checked == 0 {
+				Ok({})
+			} else if runnable.any(|row| row.known_defect != Err(Missing)) {
+				Script.info!("NOTE", "Only rows marked KNOWN failed.")
+			} else {
+				Script.pass!("All checked rows passed.")
+			}
 		},
 	)
 }
 
-Result : { wrong : List(Str), checked : U64, skipped : U64 }
+Result : { wrong : List(Str), checked : U64 }
 
 combine : List(Result) -> Result
-combine = |results| results.fold({ wrong: [], checked: 0, skipped: 0 }, |sum, one| { wrong: sum.wrong.concat(one.wrong), checked: sum.checked + one.checked, skipped: sum.skipped + one.skipped })
+combine = |results| results.fold({ wrong: [], checked: 0 }, |sum, one| { wrong: sum.wrong.concat(one.wrong), checked: sum.checked + one.checked })
 
-expect combine([{ wrong: ["a"], checked: 2, skipped: 0 }, { wrong: ["b"], checked: 1, skipped: 1 }]) == { wrong: ["a", "b"], checked: 3, skipped: 1 }
+expect combine([{ wrong: ["a"], checked: 2 }, { wrong: ["b"], checked: 1 }]) == { wrong: ["a", "b"], checked: 3 }
 
 ## Start the next item when one of the `limit` that run has ended, and give
 ## each output to `finish!`.
@@ -121,7 +134,9 @@ side_by_side! = |items, limit, start!, finish!| {
 			}
 		}
 		$running = $still
-		Sleep.millis!(20)?
+		if !$running.is_empty() and ($waiting.is_empty() or $running.len() == limit) {
+			Sleep.millis!(20)?
+		}
 	}
 	Ok({})
 }
@@ -182,34 +197,25 @@ check_beside! = |rows, programs, temporary, jobs| {
 check_rows! = |rows, root, programs, temporary| {
 	var $wrong = []
 	var $checked = 0.U64
-	var $skipped = 0.U64
 	for row in rows {
-		directory = Path.join(temporary, "row ${($checked + $skipped).to_str()}")
+		directory = Path.join(temporary, "row ${$checked.to_str()}")
 		Path.create_all!(directory)?
 		name = Behaviours.name(row)
-		match skipped!(row)? {
-			Ok(reason) => {
-				$skipped = $skipped + 1
-				Script.info!("SKIP", "${name}: ${reason}")?
-			}
-			Err(Runs) => {
-				$checked = $checked + 1
-				row_started = Monotonic.now!()
-				mismatches = check!(row, root, Path.join(programs, "${row.program}.exe"), directory)?
-				elapsed = Monotonic.elapsed!(row_started)
-				took = if (Duration.to_millis(elapsed) > row.budget_ms) "${seconds(elapsed)}, over its ${seconds(Duration.millis(row.budget_ms))}" else seconds(elapsed)
-				match verdict(row, mismatches) {
-					Holds => Script.pass!("${name} (${took})")?
-					Known(defect) => Script.info!("KNOWN", "${name} (${took}): waits for ${defect}")?
-					Wrong(why) => {
-						$wrong = $wrong.append(name)
-						Stdout.line!("FAIL ${name} (${took}): ${row.promise}\n  command: ${row.program} ${Str.join_with(row.run, " ")}\n  ${Str.join_with(why, "\n  ")}")?
-					}
-				}
+		$checked = $checked + 1
+		row_started = Monotonic.now!()
+		{ mismatches, printed } = check!(row, root, Path.join(programs, "${row.program}.exe"), directory)?
+		elapsed = Monotonic.elapsed!(row_started)
+		took = if (Duration.to_millis(elapsed) > row.budget_ms) "${seconds(elapsed)}, over its ${seconds(Duration.millis(row.budget_ms))}" else seconds(elapsed)
+		match Behaviours.assess(row, mismatches) {
+			Holds => Script.pass!("${name} (${took})")?
+			Known(defect) => Script.info!("KNOWN", "${name} (${took}): waits for ${defect}")?
+			Wrong(why) => {
+				$wrong = $wrong.append(name)
+				Stdout.line!("FAIL ${name} (${took}): ${row.promise}\n  command: ${row.program} ${Str.join_with(row.run, " ")}\n  ${Str.join_with(why, "\n  ")}\n  it printed:\n${printed}")?
 			}
 		}
 	}
-	Ok({ wrong: $wrong, checked: $checked, skipped: $skipped })
+	Ok({ wrong: $wrong, checked: $checked })
 }
 
 seconds = |duration| {
@@ -217,40 +223,13 @@ seconds = |duration| {
 	"${(tenths // 10).to_str()}.${(tenths % 10).to_str()} s"
 }
 
-skipped! = |row| {
-	reason = match row.not_on {
-		Ok({ windows, linux, macos }) => match Project.host_target!()? {
-			X64Mingw => windows
-			Arm64Mac => macos
-			_ => linux
-		}
-		Err(Missing) => Err(Missing)
-	}
-	Ok(reason.map_err(|_| Runs))
-}
-
-## A known defect must show itself in the way that its mark describes, so that
-## another failure does not hide behind it.
-verdict = |row, mismatches|
-	match row.known_defect {
-		Ok({ waits_for, shows, .. }) =>
-			if mismatches.is_empty() {
-				Wrong(["this holds now: remove `known_defect` (${waits_for}) from the row"])
-			} else if mismatches.any(|line| line.contains(shows)) {
-				Known(waits_for)
-			} else {
-				Wrong(mismatches.append("the known defect shows itself as `${shows}`"))
-			}
-		Err(Missing) => if (mismatches.is_empty()) Holds else Wrong(mismatches)
-	}
-
 ## Every way in which the command did something else than its row says.
 check! = |row, root, executable, directory| {
 	for step in row.setup ?? [] {
 		match prepare!(step, root, executable, directory) {
 			Ok({}) => {}
 			# The program is under test here too, and the other rows still count.
-			Err(PreparationFailed(arguments, status, printed)) => return Ok(["the setup `${Str.join_with(arguments, " ")}` ended with ${Str.inspect(status)}\n${printed}"])
+			Err(PreparationFailed(arguments, status, printed)) => return Ok({ mismatches: ["the setup `${Str.join_with(arguments, " ")}` ended with ${Str.inspect(status)}"], printed })
 			Err(err) => return Err(err)
 		}
 	}
@@ -287,7 +266,7 @@ check! = |row, root, executable, directory| {
 	for fact in row.files ?? [] {
 		$wrong = $wrong.concat(file_problems!(fact, directory)?)
 	}
-	if ($wrong.is_empty()) Ok([]) else Ok($wrong.append("it printed:\n${outcome.printed}"))
+	Ok({ mismatches: $wrong, printed: outcome.printed })
 }
 
 file_problems! = |fact, directory| {

@@ -158,6 +158,7 @@ const scenarios = [_]Scenario{
     .{ .name = "name no target", .arguments = &.{ "suite", "--target=no such target", "--db=none.sqlite" }, .exit = 2, .anywhere = true },
     .{ .name = "compare two recordings", .arguments = &.{ "report", "@crash", "--against=@crash" }, .exit = 0, .anywhere = true },
     .{ .name = "measure a cost", .arguments = &.{ "--target=square", "cost", "in", "--max-allocs=2" }, .files = &.{.{ "in", "abcdefgh" }}, .exit = 1, .exits = &.{ .{ "reproduce", 1 }, .{ "re-run", 1 } } },
+    .{ .name = "measure a cost per byte", .arguments = &.{ "--target=square", "cost", "in", "--max-alloc-bytes-per-byte=10", "--per-byte-floor=8" }, .files = &.{.{ "in", "abcdefgh" }}, .exit = 1, .modes = &.{.agent}, .exits = &.{ .{ "reproduce", 1 }, .{ "re-run", 1 } } },
     .{ .name = "profile a slow target", .arguments = &.{ "--target=square", "profile", "c", "--iterations=20", "--source-dir=@source" }, .files = &.{ .{ "c/1", bytes(16) }, .{ "c/2", bytes(64) }, .{ "c/3", bytes(256) }, .{ "c/4", bytes(1024) }, .{ "c/5", bytes(4096) } }, .exit = 0 },
     .{ .name = "measure a crash", .arguments = &.{ "bench", "crashes at 256", "--time=0.05", "--no-cpu" }, .exit = 1, .exits = &.{ .{ "re-check", 1 }, .{ "re-run every workload", 1 } } },
     .{ .name = "measure a growth", .program = .benchmarks, .arguments = &.{ "bench", "slow sum", "--time=0.05", "--no-cpu", "--source-dir=@source" }, .exit = 1, .exits = &.{ .{ "re-check", 1 }, .{ "re-run every workload", 1 } } },
