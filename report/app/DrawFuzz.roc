@@ -30,7 +30,9 @@ DrawFuzz := [].{
 		path = observed.map(|(at, edges)| (DrawFuzz.ms(at), edges))
 		(first_x, _) = path.first() ?? (0, 0)
 		(last_x, _) = path.last() ?? (0, 0)
-		reached = goal_rows.fold(
+		# Examples can reach a goal before the campaign clock starts.
+		reached = goal_rows.keep_if(|g| Decode.text(g, "reached") == "1")
+		timed = reached.fold(
 			[],
 			|out, g| match Decode.number(g, "first_elapsed_ms") {
 				Ok(at) => out.append({ at, name: Decode.text(g, "name"), id: Decode.text(g, "witness_id") })
@@ -49,7 +51,7 @@ DrawFuzz := [].{
 		{
 			..ChartFrame.blank,
 			about: "The inputs reached ${Fmt.compact(high)} branches in ${DrawFuzz.seconds(end)}. ${Fmt.plural(reached.len(), "goal was", "goals were")} reached.",
-			x: { ..ChartFrame.axis("Time", "ns", [0, DrawFuzz.ms(end.max(1))].concat(reached.map(|g| DrawFuzz.ms(g.at)))), pad: False },
+			x: { ..ChartFrame.axis("Time", "ns", [0, DrawFuzz.ms(end.max(1))].concat(timed.map(|g| DrawFuzz.ms(g.at)))), pad: False },
 			y: ChartFrame.counts("Branches", [high]),
 			marks: [Area(path.concat([(last_x, 0), (first_x, 0)]), "var(--c0)", 0.12), Poly(path, ChartFrame.line("var(--c0)", 2))].concat(
 				if path.len() == 1 {
@@ -57,8 +59,8 @@ DrawFuzz := [].{
 				} else {
 					[]
 				},
-			).concat(reached.map(|g| Sign(DrawFuzz.ms(g.at), edges_at(g.at), Diamond, "var(--ok)"))),
-			hits: reached.map(
+			).concat(timed.map(|g| Sign(DrawFuzz.ms(g.at), edges_at(g.at), Diamond, "var(--ok)"))),
+			hits: timed.map(
 				|g| {
 					id: g.id,
 					label: "Goal reached: ${g.name} at ${DrawFuzz.seconds(g.at)}${
@@ -73,10 +75,10 @@ DrawFuzz := [].{
 					reach: Near,
 				},
 			).concat(observed.map(|(at, edges)| { id: "", label: "${DrawFuzz.seconds(at)} · ${Fmt.compact(edges)} coverage edges", x: DrawFuzz.ms(at), y: edges, reach: Above })),
-			keys: if reached.is_empty() {
+			keys: if timed.is_empty() {
 				[]
 			} else {
-				[{ label: "Branches reached", symbol: Line, color: "var(--c0)" }, { label: "Goal first reached", symbol: Diamond, color: "var(--ok)" }]
+				[{ label: "Branches reached", symbol: Line, color: "var(--c0)" }, { label: "Goal first reached (time recorded)", symbol: Diamond, color: "var(--ok)" }]
 			},
 		}
 	}
@@ -314,6 +316,6 @@ expect DrawFuzz.region_bullet([("name", "decode"), ("peak_live_bytes", "50")], 0
 
 ## A goal's marker is on the curve and can be selected; samples only read out.
 expect {
-	frame = DrawFuzz.coverage([[("elapsed_ms", "10"), ("cov_edges", "17")], [("elapsed_ms", "20"), ("cov_edges", "18")]], [[("name", "full"), ("first_elapsed_ms", "15"), ("witness_id", "9")]])
+	frame = DrawFuzz.coverage([[("elapsed_ms", "10"), ("cov_edges", "17")], [("elapsed_ms", "20"), ("cov_edges", "18")]], [[("name", "full"), ("reached", "1"), ("first_elapsed_ms", "15"), ("witness_id", "9")]])
 	frame.hits.map(|h| (h.id, h.y)) == [("9", 17), ("", 17), ("", 18)] and frame.y.whole
 }

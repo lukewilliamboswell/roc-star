@@ -294,6 +294,9 @@ Open the browser report with `TARGET serve results.sqlite`:
   the targets that share a limit, and *About this run* has the slowest ones. *Run
   details* has the time, the machine and the versions. *By module* shows which
   kinds of target each module has.
+* For a fuzz target, check how many random inputs it kept and which goals
+  they reached. An example can reach a goal before exploration starts, so
+  the goal table can show a hit without a timed mark on the chart.
 * For a benchmark, choose a case from the list or the chart. The chart
   opens on the cost that went over its declared limit, if one did.
 * For a profile with several inputs, a live report can measure some of them again.
@@ -319,6 +322,9 @@ Open the browser report with `TARGET serve results.sqlite`:
   holds the access key of this server, so do not share it.
 * Use *Query with SQL* to inspect the saved rows. Select *Targets needing
   attention* or *Unreached and unevaluated goals* to run a preset immediately.
+  The first query lists recorded findings, errors and inconclusive results.
+  The *Needs attention* filter also flags incomplete evidence, such as an
+  older recording that reports success without any inputs to support it.
   `stored_kind` is the value to use in `WHERE`, and `display_kind` is the word on
   the pages. In the list of goals, `evaluation` tells a goal that was searched
   for and missed from one that nothing evaluated. To run an edited `SELECT`,
@@ -549,9 +555,11 @@ is empty when nothing is ruled out.
 A benchmark or profile is fully trusted only when at least 80% of its recorded
 stacks reach the program's entry point. These notes lower the trust to `caveat`:
 
-* `max_growth_cannot_be_checked`: the benchmark declares a growth limit and too few
-  sizes to check it. The target is `inconclusive`, because nothing is known
-  about the code. The message suggests sizes.
+* `max_growth_cannot_be_checked` means the benchmark declares too few sizes
+  to check its growth limit. If the cases ran successfully, the result is
+  `inconclusive`. Try the sizes in the message. If a case crashed, investigate
+  that failure first. A crash in `setup` points to the benchmark, and a crash
+  in `run` points to the code it measures.
 * `max_growth_not_judged`: a declared growth limit could not be checked. The message says
   which growth is ruled out all the same.
 * `stacks_incomplete`: too few stacks are whole, so time or allocations may be
@@ -671,11 +679,18 @@ An empty section is left out. The others mean:
 |`Not compared` |Differences that prove nothing, with the reason: another machine or other counters, chance in two runs of the same build, or a fact that one recording does not hold.
 |===
 
-Times are not compared, and neither are profiles. When a target fails in the
-newer recording, only what it declares is compared, because a failure ends the
-rest early. A limit inside a property, such as
-`Star.expect_allocs_at_most!`, is not recorded, so a change of it is not seen.
-Neither is a change of what a rule or a property says under the same name.
+Read the newer suite result first. A model can crash before it records its
+rules. The crash still fails the suite, but the comparison cannot tell whether
+you removed a rule. Fix the crash and compare again. For other failed targets,
+the comparison checks declarations and skips work the failure cut short.
+
+For per-byte limits, omitting `--per-byte-floor` has the same effect as setting
+it to `32`. Raising the floor allows short inputs to cost more, so the report
+lists that change under `Checks less` when both runs have per-byte budgets.
+
+The comparison skips timings and profiles. It cannot detect a change inside
+a property, such as a call to `Star.expect_allocs_at_most!`, or a change in
+what a rule checks under the same name.
 
 The comparison informs, and exits with 0. To make CI fail, keep the recording of
 your main branch and add `--fail-on=loss`. The exit status is then 1 for each

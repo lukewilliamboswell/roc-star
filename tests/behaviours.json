@@ -170,6 +170,64 @@
       ]
     },
     {
+      "id": "BEN-20",
+      "case": "crash",
+      "promise": "A crash in the measured code takes priority over too few sizes.",
+      "why": "The report and repair queue should point to the same fix.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_ms": 1200,
+      "run": [
+        "suite",
+        "--only=bench",
+        "--target=crash with too few sizes",
+        "--db=r.sqlite",
+        "--agent"
+      ],
+      "exit": 1,
+      "prints": [
+        "[code_defect] crash with too few sizes (bench_workload): bench_case_failed"
+      ],
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT failure_mode || ' ' || repair_class FROM v_repair_queue",
+          "is": [
+            "bench_case_failed code_defect"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BEN-20",
+      "case": "sizes",
+      "promise": "A benchmark with no sizes needs a change to the benchmark itself.",
+      "why": "The report and repair queue should point to the same fix.",
+      "verdict": "does",
+      "program": "recorded",
+      "budget_ms": 1200,
+      "run": [
+        "suite",
+        "--only=bench",
+        "--target=no cases",
+        "--db=r.sqlite",
+        "--agent"
+      ],
+      "exit": 1,
+      "prints": [
+        "[spec_or_invariant_defect] no cases (bench_workload): max_growth_cannot_be_checked"
+      ],
+      "state": [
+        {
+          "db": "r.sqlite",
+          "query": "SELECT failure_mode || ' ' || repair_class FROM v_repair_queue",
+          "is": [
+            "max_growth_cannot_be_checked spec_or_invariant_defect"
+          ]
+        }
+      ]
+    },
+    {
       "id": "ENT-01",
       "promise": "Each function that makes a proof makes one that is proved, or not, as it should be.",
       "why": "A function whose targets always pass, or never do, would mislead every suite that uses it.",
@@ -1175,6 +1233,34 @@
       "budget_ms": 600
     },
     {
+      "id": "BUD-09",
+      "promise": "The replay and cost commands in the agent report keep the per-byte floor.",
+      "why": "Using the default floor on a small input can hide the original failure.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "abcdefgh"
+        }
+      ],
+      "run": [
+        "--target=square",
+        "cost",
+        "in",
+        "--max-alloc-bytes-per-byte=10",
+        "--per-byte-floor=8",
+        "--agent"
+      ],
+      "exit": 1,
+      "prints": [
+        "replay in --max-alloc-bytes-per-byte=10 --per-byte-floor=8 --agent",
+        "cost in --max-alloc-bytes-per-byte=10 --per-byte-floor=8 --agent"
+      ],
+      "budget_ms": 600
+    },
+    {
       "id": "BUD-10",
       "case": "within",
       "promise": "`cost` exits with 0 when every input keeps the limit.",
@@ -1225,6 +1311,128 @@
       "exit": 1,
       "prints": [
         "OVER"
+      ],
+      "budget_ms": 600
+    },
+    {
+      "id": "BUD-15",
+      "case": "missing",
+      "promise": "A missing cost input is an error.",
+      "why": "A cost check can only judge the files it reads.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "run": [
+        "--target=linear",
+        "cost",
+        "missing.bin",
+        "--max-allocs=50"
+      ],
+      "exit": 2,
+      "prints": [
+        "cannot read missing.bin"
+      ],
+      "not_prints": [
+        "verdict: measured",
+        "other metrics exact"
+      ],
+      "budget_ms": 600
+    },
+    {
+      "id": "BUD-15",
+      "case": "partial",
+      "promise": "One valid file cannot hide a missing file in an agent report.",
+      "why": "A cost check can only judge the files it reads.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "in",
+          "text": "x"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "cost",
+        "in",
+        "missing.bin",
+        "--agent",
+        "--max-allocs=50"
+      ],
+      "exit": 2,
+      "prints": [
+        "cannot read missing.bin"
+      ],
+      "not_prints": [
+        "verdict: measured",
+        "other metrics exact"
+      ],
+      "budget_ms": 600
+    },
+    {
+      "id": "BUD-15",
+      "case": "metadata",
+      "promise": "A directory of search metadata alone has no inputs to measure.",
+      "why": "A cost check can only judge the files it reads.",
+      "verdict": "refuses",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "saved/summary.json",
+          "text": "{}"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "cost",
+        "saved",
+        "--agent",
+        "--max-allocs=50"
+      ],
+      "exit": 2,
+      "prints": [
+        "no inputs to measure in saved"
+      ],
+      "not_prints": [
+        "verdict: measured",
+        "other metrics exact"
+      ],
+      "budget_ms": 600
+    },
+    {
+      "id": "BUD-15",
+      "case": "directory",
+      "promise": "A directory with a saved input and its metadata measures the input once.",
+      "why": "A cost check can only judge the files it reads.",
+      "verdict": "does",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "write": "saved/summary.json",
+          "text": "{}"
+        },
+        {
+          "write": "saved/input",
+          "text": "x"
+        }
+      ],
+      "run": [
+        "--target=linear",
+        "cost",
+        "saved",
+        "--agent",
+        "--max-allocs=50"
+      ],
+      "exit": 0,
+      "prints": [
+        "verdict: measured (exit 0): 1 input measured",
+        "kept"
+      ],
+      "not_prints": [
+        "summary.json"
       ],
       "budget_ms": 600
     },
@@ -4530,6 +4738,50 @@
       "budget_ms": 800
     },
     {
+      "id": "CMP-02",
+      "case": "crash",
+      "promise": "A model crash that left no rule list does not count as a deletion of every rule.",
+      "why": "Fix the crash before comparing which rules the model checks.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=old.sqlite",
+            "--only=model",
+            "--target=three steps"
+          ],
+          "exit": 0
+        },
+        {
+          "copy": "old.sqlite",
+          "to": "new.sqlite"
+        },
+        {
+          "sql": "new.sqlite",
+          "script": "UPDATE run_meta SET status='findings',binary_sha256='other'; UPDATE targets SET status='finding'; UPDATE model_runs SET verdict='Crashed',extent='Counterexample'; DELETE FROM model_rules"
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 0,
+      "prints": [
+        "verdict: no loss",
+        "it fails in NEW"
+      ],
+      "not_prints": [
+        "Checks less",
+        "is gone"
+      ],
+      "budget_ms": 800
+    },
+    {
       "id": "CMP-03",
       "case": "partial",
       "promise": "A target that a filtered run left out is neither lost nor passed.",
@@ -4756,6 +5008,103 @@
         "--against=OLD.sqlite"
       ],
       "budget_ms": 600
+    },
+    {
+      "id": "CMP-07",
+      "case": "default",
+      "promise": "Omitting an explicit default per-byte floor keeps the same limit.",
+      "why": "The comparison should flag a change in the cost allowed for an input.",
+      "verdict": "passes",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=old.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--runs=64",
+            "--max-allocs-per-byte=50",
+            "--per-byte-floor=32"
+          ],
+          "exit": 0
+        },
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--runs=64",
+            "--max-allocs-per-byte=50"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 0,
+      "prints": [
+        "verdict: no loss"
+      ],
+      "not_prints": [
+        "Checks less",
+        "Newly checked"
+      ],
+      "budget_ms": 2500
+    },
+    {
+      "id": "CMP-07",
+      "case": "raised",
+      "promise": "Raising the per-byte floor above the default weakens the limit on small inputs.",
+      "why": "The comparison should flag a change in the cost allowed for an input.",
+      "verdict": "fails",
+      "program": "battery",
+      "budget_s": 1,
+      "setup": [
+        {
+          "run": [
+            "suite",
+            "--db=old.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--runs=64",
+            "--max-allocs-per-byte=50"
+          ],
+          "exit": 0
+        },
+        {
+          "run": [
+            "suite",
+            "--db=new.sqlite",
+            "--only=fuzz",
+            "--target=linear",
+            "--runs=64",
+            "--max-allocs-per-byte=50",
+            "--per-byte-floor=64"
+          ],
+          "exit": 0
+        }
+      ],
+      "run": [
+        "report",
+        "new.sqlite",
+        "--against=old.sqlite",
+        "--fail-on=loss"
+      ],
+      "exit": 1,
+      "prints": [
+        "the limit `--per-byte-floor` is 64, was 32"
+      ],
+      "not_prints": [
+        "no loss"
+      ],
+      "budget_ms": 2500
     },
     {
       "id": "REC-04",
@@ -5656,6 +6005,35 @@
       ]
     },
     {
+      "id": "DAS-01",
+      "promise": "A fuzz report distinguishes kept inputs and passing examples from missing evidence. It explains how to investigate rejected inputs and missed goals. The chart counts goals reached by examples even without a timestamp. The navigation, order selector and a short goal with its source fit on a 390 px phone.",
+      "because": "Dashboard tests can open older recordings that say verified even when every input was rejected.",
+      "tests": [
+        {
+          "file": "report/app/specs/suite-fuzz-unchecked.scm"
+        },
+        {
+          "file": "report/app/specs/suite-fuzz-assurance.scm"
+        },
+        {
+          "file": "tests/dashboard/panes.mjs"
+        }
+      ]
+    },
+    {
+      "id": "DAS-02",
+      "promise": "A benchmark page warns when fuzz instrumentation affects measurements. The saved query for each case shows CPU speed when counters are available and run times otherwise. Following a result link and going back restores focus to that result.",
+      "because": "The browser tests check_limits and check_way_back compare the warning and keyboard navigation with the measurements in the recording.",
+      "tests": [
+        {
+          "file": "tests/dashboard/browser.mjs"
+        },
+        {
+          "file": "tests/dashboard/sql.mjs"
+        }
+      ]
+    },
+    {
       "id": "DAS-09",
       "promise": "`--port` in use exits 2; `--port=0` prints the port.",
       "because": "A row starts one server. killed_suite_step! starts a second one on the port of the first.",
@@ -5906,6 +6284,21 @@
         {
           "file": "src/perf/search.zig",
           "name": "without cost feedback a dearer input is recorded and does not steer"
+        }
+      ]
+    },
+    {
+      "id": "HAR-01",
+      "promise": "The behaviour runner checks each requested row name, runs measurements alone and excuses only the mismatches a known defect describes.",
+      "because": "A row cannot check the runner that decides whether it passed.",
+      "tests": [
+        {
+          "file": "scripts/src/Behaviours.roc",
+          "name": "selection_checks"
+        },
+        {
+          "file": "scripts/src/Behaviours.roc",
+          "name": "defect_checks"
         }
       ]
     }

@@ -9,6 +9,7 @@ const std = @import("std");
 const db = @import("report_db.zig");
 const suite = @import("suite_command.zig");
 const agent = @import("perf/agent.zig");
+const budget = @import("perf/budget.zig");
 const commands = @import("commands.zig");
 const growth_limit = @import("perf/growth_limit.zig");
 const hasColumn = @import("recorded_commands.zig").hasColumn;
@@ -372,9 +373,12 @@ const Pass = struct {
             // An earlier release called this a pass.
             return if (to.checks_nothing) self.weaker(.target_not_checked, "the verdict", from.standing.word(), now) else self.loss(.target_not_checked, "the verdict", from.standing.word(), now);
         }
-        try self.declarations(from, to);
+        // After a model crash the supervisor recovers the trace, but the
+        // worker never sent its rules. Neither recording can show a change.
+        const crashed = try modelCrashed(self.to, to);
+        if (!crashed and !try modelCrashed(self.from, from)) try self.declarations(from, to);
         if (to.standing == .failed) {
-            if (from.standing != .failed) try self.put(.not_compared, .target_failed, "it fails in NEW", null, null, "how much it checked before that is not compared");
+            if (from.standing != .failed) try self.put(.not_compared, .target_failed, "it fails in NEW", null, null, if (crashed) "the model crashed before it recorded its rules" else "how much it checked before that is not compared");
             return;
         }
         const before = self.sizes();
@@ -399,6 +403,11 @@ const Pass = struct {
             };
         }
         return false;
+    }
+
+    fn modelCrashed(recording: *const Recording, target: Target) !bool {
+        if (target.standing != .failed or !is(target.kind, "model_explore")) return false;
+        return (try recording.rows("SELECT 1 FROM model_runs WHERE target_id=?1 AND verdict='Crashed'", target.id)).len > 0;
     }
 
     /// What the target declares. A target that fails declares it too.
@@ -723,6 +732,8 @@ const Limit = struct { flag: []const u8, text: []const u8, value: f64 };
 /// replaces the budget that the program declares for the same quantity.
 fn limitsOf(a: Allocator, recording: *const Recording, target: Target) ![]const Limit {
     var out: std.ArrayList(Limit) = .empty;
+    // Omitting the option restores the default divisor for short inputs.
+    try setLimit(a, &out, std.fmt.comptimePrint("--per-byte-floor={d}", .{budget.default_per_byte_floor}));
     if (target.budgets) |text| for (try std.json.parseFromSliceLeaky([]const []const u8, a, text, .{})) |option| try setLimit(a, &out, option);
     const config = try configOf(a, target);
     for (config.performance_options) |option| try setLimit(a, &out, option);
@@ -744,7 +755,9 @@ fn setLimit(a: Allocator, out: *std.ArrayList(Limit), option: []const u8) !void 
     const growth = std.mem.startsWith(u8, option, "--max-growth=");
     if (!std.mem.startsWith(u8, option, "--max-") and !std.mem.startsWith(u8, option, "--per-byte-floor=") or std.mem.startsWith(u8, option, "--max-input-size=")) return;
     const at = std.mem.indexOfScalar(u8, option, if (growth) ':' else '=') orelse return;
-    const limit: Limit = .{ .flag = option[0..at], .text = option[at + 1 ..], .value = std.fmt.parseFloat(f64, option[at + 1 ..]) catch return };
+    const raw = option[at + 1 ..];
+    const text = if (is(option[0..at], "--per-byte-floor")) try print(a, "{d}", .{budget.parsePerByteFloor(raw) catch return}) else raw;
+    const limit: Limit = .{ .flag = option[0..at], .text = text, .value = std.fmt.parseFloat(f64, text) catch return };
     for (out.items) |*other| if (is(other.flag, limit.flag)) {
         other.* = limit;
         return;
@@ -1120,6 +1133,7 @@ test "a comparison names each thing that is no longer checked, and nothing else"
         .{ .code = .limit_value, .new = "UPDATE targets SET budgets_json='[\"--max-stack-bytes=200\"]' WHERE target_id=1;", .says = "## Checks less\n- `parse` (fuzz): the limit `--max-stack-bytes` is 200, was 100" },
         .{ .code = .limit_value, .new = "UPDATE targets SET config_json=replace(config_json,'\"-runs','\"-rss_limit_mb=4096\",\"-runs');", .says = "## Checks less\n- `parse` (fuzz): the limit `--memory-limit` is 4096 MB, was 2048 MB" },
         .{ .code = .limit_value, .new = "UPDATE targets SET config_json=replace(config_json,'floor=16','floor=64');", .says = "## Checks less\n- `parse` (fuzz): the limit `--per-byte-floor` is 64, was 16" },
+        .{ .code = .limit_value, .new = "UPDATE targets SET config_json=replace(config_json,',\"--per-byte-floor=16\"','');", .says = "## Checks less\n- `parse` (fuzz): the limit `--per-byte-floor` is 32, was 16" },
         .{ .code = .limit_value, .new = "UPDATE targets SET config_json=replace(config_json,'allocs:1.5','allocs:2');", .says = "## Checks less\n- `parse` (fuzz): the limit `--max-growth=allocs` is 2, was 1.5" },
         .{ .code = .limit_value, .new = "UPDATE bench_growth_fits SET max_growth_declared='Quadratic';", .says = "## Checks less\n- `sort` (bench_workload): the declared `max_growth` is Quadratic, was Linear" },
         .{ .code = .limit_presence, .new = "UPDATE targets SET budgets_json='[]' WHERE target_id=1;", .says = "## Checks less\n- `parse` (fuzz): the limit `--max-stack-bytes` is gone" },
@@ -1164,6 +1178,7 @@ test "a comparison names each thing that is no longer checked, and nothing else"
         .{ .code = .target_not_checked, .new = "UPDATE targets SET status='pending' WHERE target_id=6; UPDATE run_meta SET status='interrupted';", .says = "## Left out of NEW\n- `sort` (bench_workload): NEW did not check it: the suite ended before it" },
         // A failure decides as much as a pass, and may end before the rest.
         .{ .code = .target_failed, .new = "UPDATE targets SET status='finding' WHERE target_id=2; UPDATE model_runs SET extent='Counterexample',total_states=2 WHERE target_id=2;", .says = "## Not compared\n- `lock` (model_explore): it fails in NEW: how much it checked before that is not compared" },
+        .{ .code = .target_failed, .new = "UPDATE targets SET status='finding' WHERE target_id=2; UPDATE model_runs SET verdict='Crashed',extent='Counterexample' WHERE target_id=2; DELETE FROM model_rules WHERE target_id=2;", .says = "## Not compared\n- `lock` (model_explore): it fails in NEW: the model crashed before it recorded its rules" },
         // Another name.
         .{ .code = .target_renamed, .new = "UPDATE targets SET name='mutex' WHERE target_id=2;", .says = "## Renamed\n- `mutex` (model_explore): the name is `mutex`, was `lock`" },
         .{ .code = .target_maybe_renamed, .new = "UPDATE targets SET name='order' WHERE target_id=6;", .says = "## Not compared\n- `sort` (bench_workload): the target is gone: NEW has `order` with the same contents, so this one may have been renamed" },
@@ -1209,6 +1224,22 @@ test "a comparison names each thing that is no longer checked, and nothing else"
     for (std.enums.values(Code)) |code| {
         errdefer std.debug.print("no case has {t}\n", .{code});
         try testing.expect(covered.contains(code));
+    }
+}
+
+test "a comparison treats equivalent per-byte floors alike" {
+    var bed = Bed.init();
+    defer bed.deinit();
+    for ([_][2][]const u8{
+        .{ ",\"--per-byte-floor=32\"", "" },
+        .{ ",\"--per-byte-floor=0\"", ",\"--per-byte-floor=1\"" },
+    }) |pair| {
+        const change = "UPDATE targets SET config_json=replace(config_json,',\"--per-byte-floor=16\"','{s}');";
+        const old = try bed.make(try std.fmt.allocPrintSentinel(bed.arena.allocator(), change, .{pair[0]}, 0));
+        defer old.close();
+        const new = try bed.make(try std.fmt.allocPrintSentinel(bed.arena.allocator(), later ++ change, .{pair[1]}, 0));
+        defer new.close();
+        try testing.expectEqualStrings("", try bed.body(new, old, .{ .fail_on_loss = true }));
     }
 }
 

@@ -152,21 +152,37 @@ FuzzView := [].{
 		})
 	}
 
-	## A trace without a recording needs one before it can say anything.
+	## Suggest an input that can answer the question the run left open.
 	advice : Decode.Slice -> Str
 	advice = |d| {
 		row = Decode.first(d, "target")
-		if Outcome.extent_of(d, row) == "ExamplesOnly" and Decode.text(row, "status") == "verified" {
-			return "Build with `--fuzz`, then run this target again, to try random inputs as well as the examples."
-		}
+		status = Outcome.status_of(d, row)
+		missed = Decode.rows(d, "goals").keep_if(|g| Decode.text(g, "required") == "1" and Decode.text(g, "reached") == "0").map(|g| "`${Decode.text(g, "name").replace_each("`", "")}`")
 		if !FuzzView.is_trace_target(d) {
-			return ""
+			if !["verified", "improved", "inconclusive"].contains(status) {
+				return ""
+			}
+			a = Decode.first(d, "assurance")
+			if Decode.uint(a, "fuzz_attempted") > 0 and Decode.uint_opt(a, "fuzz_accepted") == Ok(0) {
+				return "Check why the target rejects inputs. Add an example it accepts and adjust the generator to produce more like it."
+			}
+			if status == "inconclusive" and !missed.is_empty() {
+				return if missed.len() == 1 {
+					"Add a passing example that reaches ${Str.join_with(missed, "")}, then run this target again."
+				} else {
+					"Add a passing example for each missed goal, then run this target again."
+				}
+			}
+			return match Outcome.extent_of(d, row) {
+				"ExamplesOnly" => "Build with `--fuzz` and run this target again to try random inputs."
+				"NoInputEvidence" => "Run this target again and check the input counts before relying on the result."
+				_ => ""
+			}
 		}
 		# Before 0.12 a trace without a recording was stored as inconclusive.
-		bare = Outcome.status_of(d, row) == "nothing_to_check" or Decode.text(row, "summary_line").starts_with("the trace target declares no recording")
+		bare = status == "nothing_to_check" or Decode.text(row, "summary_line").starts_with("the trace target declares no recording")
 		if !bare {
-			missed = Decode.rows(d, "goals").keep_if(|g| Decode.text(g, "required") == "1" and Decode.text(g, "reached") == "0").map(|g| "`${Decode.text(g, "name").replace_each("`", "")}`")
-			return if Decode.text(row, "status") != "inconclusive" or missed.is_empty() {
+			return if status != "inconclusive" or missed.is_empty() {
 				""
 			} else {
 				"No recording that was checked reaches ${Str.join_with(missed, " or ")}. Add one that does, or change the goal if it asks for something else than you mean."
@@ -297,7 +313,7 @@ FuzzView := [].{
 				# The page says it as a limit.
 				[]
 			} else {
-				[("Random inputs tried", Fmt.grouped(attempted)), ("Kept", Fmt.grouped(Decode.uint(a, "fuzz_accepted")))]
+				[("Random inputs", Fmt.grouped(attempted))].concat(count("fuzz_accepted", "Kept"))
 			},
 			some("property_rejected", "Rejected by the target"),
 			some("decode_rejected", "Did not decode"),
@@ -578,7 +594,7 @@ FuzzView := [].{
 		[
 			ReportTable.words("Goal", |g| Outcome.goal_name(Decode.text(g, "name"))),
 			ReportTable.result("Result", FuzzView.goal_result),
-			ReportTable.quietly(ReportTable.number("Inputs that reached it", FuzzView.goal_hits)),
+			ReportTable.quietly(ReportTable.number("Inputs", FuzzView.goal_hits)),
 			ReportTable.remarks(
 				"First reached by",
 				|g| match Decode.text(g, "first_source") {
@@ -641,22 +657,7 @@ FuzzView := [].{
 			[
 				Engine.when(
 					ticks.map(|ts| ts.any(|t| !Decode.text(t, "cov_edges").is_empty())),
-					|| Html.div(
-						"",
-						[
-							Chart.view("fuzz-discovery", "Code reached over time", ticks.map2(goals, DrawFuzz.coverage), |id| [witness.set(id)]),
-							Html.p_s(
-								goals.map(
-									|gs| if gs.any(|g| !Decode.text(g, "first_elapsed_ms").is_empty()) {
-										"The line counts the branches of the code that some input has taken. A diamond marks the first input that reached a goal."
-									} else {
-										"The line counts the branches of the code that some input has taken."
-									},
-								),
-								[Engine.class("check-note")],
-							),
-						],
-					),
+					|| Chart.view("fuzz-discovery", "Code reached over time", ticks.map2(goals, DrawFuzz.coverage), |id| [witness.set(id)]),
 					|| Engine.text(""),
 				),
 				Engine.when(pin.map(|id| !id.is_empty()), || FuzzView.saved(data, token, pin, "goal", Engine.const(""), shell), || Engine.text("")),

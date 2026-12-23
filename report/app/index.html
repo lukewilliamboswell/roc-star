@@ -750,11 +750,10 @@
       }
       @media (max-width: 560px) {
         /* Kind and result beside each other, then the search, then the order. */
-        .suite-check-tools { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-        .suite-check-tools select { width: 100%; }
-        .suite-check-tools .suite-search { grid-column: 1 / -1; width: 100%; }
-        .suite-check-tools .suite-order { grid-area: 3 / 1; margin: 0; }
-        .suite-check-tools > button { grid-area: 3 / 2; justify-self: end; }
+        .suite-check-tools > select { min-width: 0; flex: 1 1 calc(50% - 5px); }
+        .suite-check-tools .suite-search { width: 100%; }
+        .suite-check-tools .suite-order { margin: 0; }
+        .suite-check-tools > button { order: 1; margin-left: auto; }
         .suite-run-heading { flex-direction: column; align-items: flex-start; padding: 16px 0 10px; }
         .suite-strip { gap: 8px; }
         .suite-match-count { max-width: 64px; }
@@ -782,7 +781,8 @@
         .suite-recording { display: none; }
         .suite-recorded { white-space: normal; font-size: var(--small); line-height: 1.25; max-width: 90px; }
         .suite-theme > span { display: none; }
-        .suite-views { order: 1; flex: 1 1 100%; margin-left: -8px; }
+        .suite-views { order: 1; flex: 1 1 100%; flex-wrap: wrap; margin-inline: -4px; }
+        .suite-report .suite-views :is(a, button) { padding-inline: 4px; }
         .in-page .suite-views { display: none; }
         .suite-views > * { white-space: nowrap; }
         .suite-report .suite-outcomes { gap: 4px 8px; }
@@ -793,7 +793,6 @@
       /* The views and the outcomes stay on one line each, where they can. */
       @media (max-width: 360px) {
         .suite-report .suite-views, .suite-report .suite-views > *, .suite-report .suite-views button { font-size: var(--small); }
-        .suite-report .suite-views :is(a, button) { padding-left: 4px; padding-right: 4px; }
         .suite-report .suite-run-heading h1 { font-size: var(--large); }
         .suite-report .suite-outcomes { gap: 4px 10px; }
         .suite-report .suite-outcomes button { gap: 4px; padding: 4px 1px; font-size: var(--small); }

@@ -792,8 +792,14 @@ row per input showing instructions, instructions per byte, allocations,
 requested bytes, peak live bytes, reallocation-moved bytes, stack bytes, wall
 time (`ns`), input length, and budget verdict, then fits instruction growth
 across the measured inputs. Instructions and `ns` take the minimum of `N` runs
-(default `7`), while every other metric is exact. Exits `1` if any kept input
-exceeds an active budget, and supports `--agent`.
+(default `7`). The other metrics are exact. Rejected inputs appear in the table
+and do not count against a budget. The command exits `1` if any kept input exceeds a budget.
+The replay and repeat commands in `--agent` keep your per-byte floor.
++
+Each directory must contain at least one input file at its top level.
+Directory scans skip `.json` files and temporary files with `.tmp-` in the name.
+If a directory has no inputs, a file exceeds 2 MiB or a path cannot be read,
+`cost` names the path and exits `2`, even if it already measured other files.
 `TARGET minimize INPUT OUTPUT --keep-cost=METRIC[:PERCENT]`:: Shrink an
 expensive witness while keeping at least `PERCENT` of its original cost
 (default `90`, for example `--keep-cost=instructions-per-byte:90`). Internally,

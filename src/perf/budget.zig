@@ -30,11 +30,16 @@ pub const Budget = struct {
 
 pub var list: [max_budgets]Budget = undefined;
 pub var count: usize = 0;
+pub const default_per_byte_floor = 32;
 /// Inputs shorter than this are charged as if they were this long by a
 /// per-byte budget. `--per-byte-floor=N` changes it.
-pub var per_byte_floor: u64 = 32;
+pub var per_byte_floor: u64 = default_per_byte_floor;
 /// Runs taken (minimum) before a budget on a noisy metric fails an input.
 pub const confirm_runs = 5;
+
+pub fn parsePerByteFloor(text: []const u8) !u64 {
+    return @max(1, try std.fmt.parseUnsigned(u64, text, 10));
+}
 
 pub fn active() bool {
     return count != 0;
@@ -150,6 +155,10 @@ pub fn commandLineFlags(buffer: []u8) []const u8 {
         if (b.source != .command_line) continue;
         var one: [96]u8 = undefined;
         const text = std.fmt.bufPrint(buffer[used..], " {s}", .{flag(&one, b)}) catch break;
+        used += text.len;
+    }
+    if (per_byte_floor != default_per_byte_floor) {
+        const text = std.fmt.bufPrint(buffer[used..], " --per-byte-floor={d}", .{per_byte_floor}) catch return buffer[0..used];
         used += text.len;
     }
     return buffer[0..used];

@@ -1,11 +1,11 @@
 [#validate-your-first-subsystem]
 = Validate your first sub-system
 
-Test a stack by checking one rule: pushing an item and popping it again
-returns both the item and the original stack. You will declare a required goal
-so `check` marks the run `inconclusive` if key cases go unreached, find a real
-bug, save and fix the failing input, and evolve the file into a suite with a
-benchmark and a SQLite report.
+Push an item onto a stack and pop it again. You should get back the item
+and the original stack. In this walkthrough, two examples pass even though
+the stack is broken. You’ll see why, find an input that exposes the bug and
+keep it as a regression test. Then you’ll add a benchmark and inspect the
+results in a SQLite report.
 
 Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
 on Linux x86-64 with musl, Apple Silicon macOS 11 or later, or Windows x64.
@@ -32,10 +32,9 @@ Stack := [].{
 }
 ----
 
-This module has a realistic mistake: `push` appends the new item to the back
-of the list, while `pop` removes from the front. Notice how easy that bug is to
-miss with small hand-picked tests: an `expect` on an empty stack `[]` passes,
-and even a test pushing `0` onto `[0]` passes because both ends look the same.
+`push` adds the item at the back, but `pop` takes it from the front. Try
+pushing `0` onto `[1]`. The next pop returns `1`. An empty stack or a stack
+containing only `0` hides the bug because both ends look the same.
 
 The roc-star target is a separate development application that imports
 `Stack`; the shipped application never needs to depend on roc-star.
@@ -132,7 +131,9 @@ Build a self-contained executable with coverage instrumentation enabled:
 roc build --fuzz main.roc
 ----
 
-Run the default bounded campaign:
+Run the default bounded campaign. Expect exit status `1` here and on each
+replay before the fix. If the campaign finds no failure, use a fresh report
+directory and try again.
 
 [source,sh]
 ----
@@ -140,10 +141,9 @@ Run the default bounded campaign:
 ----
 
 First, `run` checks both declared seeds (`[]` and `[0]`). Both happen to pass
-even with the bug. Then coverage-guided exploration starts mutating from those
-seeds and almost immediately produces a non-empty stack containing a non-zero
-value, exposing the mismatch between `push` and `pop`. The supervisor prints
-the outcome and report path:
+even with the bug. Exploration then mutates the seeds. Any generated stack that
+contains a nonzero value exposes the mismatch between `push` and `pop`.
+The supervisor prints the outcome and report path.
 
 [source,console]
 ----
@@ -242,10 +242,9 @@ Run it with `roc test`:
 roc test Stack.roc
 ----
 
-A clean bounded run means the oracle held for every case explored within that
-budget, not that the module is proved bug-free. The retained witness and
-`expect` permanently guard the regression you found while future campaigns keep
-searching new territory.
+A passing campaign covers only the inputs it kept. Commit the retained file
+and its `Fuzz.saved` entry so `check` tries this case on every build where you
+run it. The `expect` covers the same bug in `roc test`.
 
 == Understand a normal run
 

@@ -83,6 +83,7 @@ export function sql_page({ page, until, settle, fail, at, look, wide }) {
     const found = await evaluate(`(() => { const b = [...document.querySelectorAll(".suite-sql-view button")].find((e) => e.checkVisibility() && e.textContent.trim() === ${JSON.stringify(name)}); b?.click(); return !!b; })()`);
     if (!found) fail(where, "button", `there is no button "${name}"`);
     await settle();
+    return found;
   };
   let where = "";
   const name = (text) => { where = text; at(text); };
@@ -101,11 +102,15 @@ export function sql_page({ page, until, settle, fail, at, look, wide }) {
       page of its own and as a list. */
   async function check_way_back(server) {
     let tried = 0;
-    for (const [width, height, query, list, next] of [[1440, 900, "Bench case summary", false, true], [1440, 900, "Run times by case", false, false], [390, 844, "Bench case summary", true, true], [320, 700, "Targets needing attention", false, false]]) {
+    // The fixture uses the host's counters. Check the expected query against
+    // the recording so a missing button is still a failure.
+    const [run] = await server.sql("SELECT counter_backend, EXISTS(SELECT 1 FROM notes WHERE code='no_pmu') AS no_pmu FROM run_meta");
+    const byCase = run.counter_backend && run.counter_backend !== "none" && !Number(run.no_pmu) ? "CPU speed by case" : "Run times by case";
+    for (const [width, height, query, list, next] of [[1440, 900, "Bench case summary", false, true], [1440, 900, byCase, false, false], [390, 844, "Bench case summary", true, true], [320, 700, "Targets needing attention", false, false]]) {
       name(`back to "${query}" (${width} px${list ? ", as a list" : ""})`);
       await look({ ...wide, width: 1440 });
       await open(server);
-      await click(query);
+      if (!await click(query)) continue;
       await answered();
       await look({ ...wide, width, height });
       if (list) await click("List");

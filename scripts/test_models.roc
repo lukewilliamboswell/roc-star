@@ -73,7 +73,9 @@ idle_models! = |temporary| {
 	require!("an agent's report of walk-257", wide, 0, [], ["walk_events_beyond_byte", beyond_byte])?
 	explored = binary.output!(["--target=walk-257", "run", "--runs=200"], temporary)?
 	require!("exploring walk-257", explored, 0, ["walk-257: passed\n"], ["Limit: ${beyond_byte}"])?
-	suite = binary.output!(["suite", "--db=idle.sqlite"], temporary)?
+	# Both walks start with the byte 255 as a declared example. The number of
+	# choices is fixed in every state, so a short search exercises the warning.
+	suite = binary.output!(["suite", "--only=model,fuzz", "--runs=200", "--db=idle.sqlite"], temporary)?
 	require!(
 		"the suite of idle models",
 		suite,
@@ -96,6 +98,8 @@ idle_models! = |temporary| {
 			"[inconclusive] model_explore k-proof-no-step:",
 			"[inconclusive] model_mutants idle-mutant: 0/1 killed",
 			"[inconclusive] model_mutants idle-baseline: baseline does not pass",
+			"[verified] fuzz walk-256:",
+			"[verified/caveat] fuzz walk-257:",
 			"can stop for good after Send, Ack",
 			not_reached,
 			beyond_byte,

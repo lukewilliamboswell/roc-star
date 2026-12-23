@@ -8,6 +8,7 @@
     (expect-text (test-id "check-badge") "Inconclusive")
     (expect-text (test-id "check-sentence") "Goal too long was not reached.")
     (expect-visible (text "Not reached"))
+    (expect-text (test-id "check-advice") "Add a passing example that reaches too long, then run this target again.")
     (expect-absent (text "No failures were recorded.") :never-drawn)
     (expect-absent (text "Passed. ") :never-drawn)
   ))
