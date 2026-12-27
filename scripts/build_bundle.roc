@@ -15,6 +15,7 @@ import weaver.Cli
 import weaver.Opt
 import src/CliValues
 import src/Files
+import src/Notices
 import src/PlatformInputs
 import src/Project
 import src/Script
@@ -73,9 +74,9 @@ build_bundles! = |root, specs, output, compression, roc| {
 				}
 			}
 
-			Path.copy!(Path.join(root, "LICENSE"), Path.join(bundle_root, "LICENSE"))?
-			Path.copy!(Path.join(root, "THIRD_PARTY_LICENSES.md"), Path.join(bundle_root, "THIRD_PARTY_LICENSES.md"))?
-			Path.copy!(Path.join(root, "src/sqlite/README.md"), Path.join(bundle_root, "SQLITE_NOTICE.md"))?
+			for notice in Notices.bundled {
+				Path.copy!(Path.join(root, notice.source), Path.join(bundle_root, notice.name))?
+			}
 			files = Files.files!(bundle_root)?
 			prefix_len = Path.display(bundle_root).to_utf8().len() + 1
 			relative_files = files.map(|path| OsStr.from_str(Str.from_utf8_lossy(Path.display(path).to_utf8().drop_first(prefix_len))))

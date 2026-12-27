@@ -30,11 +30,16 @@ pub const Budget = struct {
 
 pub var list: [max_budgets]Budget = undefined;
 pub var count: usize = 0;
+pub const default_per_byte_floor = 32;
 /// Inputs shorter than this are charged as if they were this long by a
 /// per-byte budget. `--per-byte-floor=N` changes it.
-pub var per_byte_floor: u64 = 32;
+pub var per_byte_floor: u64 = default_per_byte_floor;
 /// Runs taken (minimum) before a budget on a noisy metric fails an input.
 pub const confirm_runs = 5;
+
+pub fn parsePerByteFloor(text: []const u8) !u64 {
+    return @max(1, try std.fmt.parseUnsigned(u64, text, 10));
+}
 
 pub fn active() bool {
     return count != 0;
@@ -102,11 +107,11 @@ pub fn value(b: Budget, costs: metrics.Costs, length: usize) f64 {
 
 pub const Violation = struct { budget: Budget, measured: f64, length: usize, runs: u32 };
 
-/// Extra headroom a noisy metric must exceed its budget by. libFuzzer's crash
-/// minimizer drives an input to the edge of its budget; inside its search
-/// steps a candidate must clear the budget by this fraction, so the fresh
+/// Extra headroom a noisy metric must exceed its budget by. The search
+/// of `minimize` drives an input to the edge of its budget; inside it
+/// a candidate must clear the budget by this fraction, so the fresh
 /// process that verifies the result (judged without it) agrees. Set from
-/// `-minimize_crash_internal_step=1`; see search.zig `configure`.
+/// the argument of a search; see search.zig `configure`.
 pub var noisy_margin: f64 = 0;
 
 pub fn check(costs: metrics.Costs, length: usize) ?Violation {
@@ -127,7 +132,7 @@ pub fn flag(buffer: []u8, b: Budget) []const u8 {
 /// The line the supervisor classifies as a `performance_budget` finding.
 pub fn describe(buffer: []u8, v: Violation) []const u8 {
     var flag_buffer: [96]u8 = undefined;
-    const runs: []const u8 = if (v.runs > 1) ", minimum of 5 runs" else "";
+    const runs: []const u8 = if (v.runs > 1) std.fmt.comptimePrint(", minimum of {d} runs", .{confirm_runs}) else "";
     if (v.budget.per_byte) {
         return std.fmt.bufPrint(buffer, "[roc-star budget exceeded] {s} per byte: measured {d:.1} ({d} over {d} bytes{s}{s}), budget {d} ({s}, {s})\n", .{
             metrics.metricFlag(v.budget.metric),                                                           v.measured,
@@ -150,6 +155,10 @@ pub fn commandLineFlags(buffer: []u8) []const u8 {
         if (b.source != .command_line) continue;
         var one: [96]u8 = undefined;
         const text = std.fmt.bufPrint(buffer[used..], " {s}", .{flag(&one, b)}) catch break;
+        used += text.len;
+    }
+    if (per_byte_floor != default_per_byte_floor) {
+        const text = std.fmt.bufPrint(buffer[used..], " --per-byte-floor={d}", .{per_byte_floor}) catch return buffer[0..used];
         used += text.len;
     }
     return buffer[0..used];

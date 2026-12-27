@@ -110,7 +110,7 @@ FontDirectory := [].{
 	lies_inside : Record(Solve.Uint) -> Solve.Claim
 	lies_inside = |v| "${v.offset} <= ${v.len} and ${v.offset} + ${v.length} <= ${v.len}"
 
-	Answer : Try([Proved, Refuted(Record(Solve.Uint)), Crashes(Record(Solve.Uint))], Solve.Problem)
+	Answer : Try(Solve.Verdict(Record(Solve.Uint)), Solve.Problem)
 
 	## Does every reachable record the guard lets through lie inside the bytes?
 	accepted_tables_lie_inside : (Record(Solve.Uint) -> Solve.Claim) -> Answer

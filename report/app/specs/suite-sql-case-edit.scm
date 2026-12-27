@@ -1,0 +1,21 @@
+(test "An edit of the query that the report wrote for a case is a draft"
+  (setup (initial-location "/#/sql?token=abcd"))
+  (steps
+    (stub-http "suite" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"status\":\"completed\",\"counter_backend\":\"none\"}],\"targets\":[{\"target_id\":2,\"name\":\"Parser\",\"kind\":\"bench_workload\",\"status\":\"verified\"}]}")
+    (run-effect 1)
+    (stub-http "cases" :url "/api/sql" :status 200 :body "{\"columns\":[\"target_id\",\"case_id\",\"label\",\"runs\",\"slowest_ns\"],\"rows\":[[2,14,\"size 4096\",90,70]],\"elapsed_ms\":2,\"truncated\":false}")
+    (click (role button :name "Run times by case"))
+    (run-effect 2)
+    (stub-http "runs" :url "/api/sql" :status 200 :body "{\"columns\":[\"target_id\",\"case_id\",\"run_idx\",\"ns\"],\"rows\":[[2,14,1,6000]],\"elapsed_ms\":2,\"truncated\":false}")
+    (click (test-id "suite-sql-runs"))
+    (run-effect 3)
+    ; What the report wrote itself is not a draft.
+    (expect-absent (test-id "suite-sql-restore"))
+    (fill (test-id "suite-sql-text") "SELECT target_id, case_id, run_idx, ns, instructions, cycles, effective_ghz\nFROM v_bench_run_health WHERE case_id = 14 AND ns > 5000\nORDER BY ns DESC, run_idx")
+    (stub-http "usage" :url "/api/sql" :status 200 :body "{\"columns\":[\"target_id\"],\"rows\":[],\"elapsed_ms\":2,\"truncated\":false}")
+    (click (role button :name "Proof solver usage"))
+    (run-effect 4)
+    (click (test-id "suite-sql-restore"))
+    (expect-value (test-id "suite-sql-text") "SELECT target_id, case_id, run_idx, ns, instructions, cycles, effective_ghz\nFROM v_bench_run_health WHERE case_id = 14 AND ns > 5000\nORDER BY ns DESC, run_idx")
+    (expect-pending-effects 0)
+  ))

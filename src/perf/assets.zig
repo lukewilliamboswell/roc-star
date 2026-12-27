@@ -1,9 +1,12 @@
 //! The report app is compiled from Roc to Wasm and embedded as gzip
 //! assets for the local report server.
 //!
-//! Run report/build.sh --embed to refresh assets/ before rebuilding the host.
+//! `blueprint run build-platform` and `scripts/build_windows.ps1` compile
+//! `assets/app.wasm.gz` from `report/app`; `blueprint run check-report -- --update`
+//! refreshes `STAMP`, `index.html.gz`, and the pinned runtime `.mjs.gz` files.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Asset = struct {
     path: []const u8,
@@ -17,7 +20,9 @@ pub const embedded = !std.mem.startsWith(u8, stamp, "placeholder");
 
 pub const list = [_]Asset{
     .{ .path = "/index.html", .mime = "text/html; charset=utf-8", .gz = @embedFile("assets/index.html.gz") },
-    .{ .path = "/app.wasm", .mime = "application/wasm", .gz = @embedFile("assets/app.wasm.gz") },
+    // `app.wasm.gz` is built when compiling the host and is not committed, so
+    // `zig test` runs on a fresh checkout without it.
+    .{ .path = "/app.wasm", .mime = "application/wasm", .gz = if (builtin.is_test) "" else @embedFile("assets/app.wasm.gz") },
     .{ .path = "/runtime.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/runtime.mjs.gz") },
     .{ .path = "/startup.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/startup.mjs.gz") },
     .{ .path = "/environment.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/environment.mjs.gz") },

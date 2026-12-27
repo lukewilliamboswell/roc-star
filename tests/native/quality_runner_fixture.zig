@@ -8,6 +8,8 @@ const is_windows = builtin.os.tag == .windows;
 extern "c" fn _getpid() c_int;
 extern "c" fn _write(c_int, [*]const u8, c_uint) c_int;
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+extern "kernel32" fn GetConsoleProcessList([*]u32, u32) callconv(.winapi) u32;
+extern "kernel32" fn GenerateConsoleCtrlEvent(u32, u32) callconv(.winapi) c_int;
 extern fn star_fast_crash() void;
 
 fn getpid() c_int {
@@ -31,11 +33,72 @@ fn sleepSeconds(secs: u32) void {
     }
 }
 
+/// Compute until `milliseconds` of processor time are used, however long the
+/// machine takes to give them. 0 is for ever.
+fn compute(milliseconds: u64) !void {
+    const started = quality.time_limit.usedHere() orelse return error.NoClock;
+    var turns: u64 = 0;
+    while (milliseconds == 0 or (quality.time_limit.usedHere() orelse return error.NoClock) - started < milliseconds) turns += 1;
+    std.mem.doNotOptimizeAway(turns);
+}
+
+/// End this process as `kill -9` or `taskkill` would.
+fn stopFromOutside() noreturn {
+    if (is_windows) std.c._exit(1);
+    _ = std.c.raise(.KILL);
+    unreachable;
+}
+
+/// The length of the input that a search makes smaller.
+var searched: usize = 0;
+
+/// One input of a search for a smaller one, which ends the process if it fails.
+fn smallerInput(input: []const u8) void {
+    if (searched == 3 and input.len == 1) return;
+    if (modeIs("minimize-interrupted") and input.len == 1) interruptSupervisor();
+    if (modeIs("minimize-slow") and input.len == 1) return sleepSeconds(2);
+    for ([_][]const u8{ "minimize-smaller", "minimize-unstable", "minimize-stopped", "minimize-interrupted", "minimize-slow" }) |mode| {
+        if (modeIs(mode)) std.c._exit(77);
+    }
+}
+
+/// Ask the supervisor to stop, as Ctrl-C does. On Windows that reaches every
+/// process of the console, and the test gives the supervisor one of its own.
+fn interruptSupervisor() void {
+    if (is_windows) {
+        var others: [4]u32 = undefined;
+        if (GetConsoleProcessList(&others, others.len) != 2 or GenerateConsoleCtrlEvent(1, 0) == 0) return writeErr("no console of its own to interrupt\n");
+    } else _ = std.c.kill(std.c.getppid(), .INT);
+    sleepSeconds(60);
+}
+
 var call_count: usize = 0;
 var worker_output_directory: ?[]const u8 = null;
 
 fn env(name: [*:0]const u8) []const u8 {
     return if (std.c.getenv(name)) |value| std.mem.span(value) else "";
+}
+
+fn targetName() []const u8 {
+    const mode = env("ROCSTAR_FIXTURE_CASE");
+    return if (std.mem.startsWith(u8, mode, "name:")) mode[5..] else "fixture_target";
+}
+
+/// What libFuzzer's inner merge step does with the control file, for three
+/// files of which the second one fails.
+fn mergeStep(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
+    if (modeIs("reduce-broken")) std.c._exit(1);
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024));
+    const blind = modeIs("reduce-blind");
+    const first = std.mem.indexOf(u8, text, "STARTED") == null;
+    const more = if (blind)
+        "STARTED 0 1\nFT 0\nCOV 0\nSTARTED 1 1\nFT 1\nCOV 1\nSTARTED 2 1\nFT 2\nCOV 2\n"
+    else if (first)
+        "STARTED 0 1\nFT 0 4 5\nCOV 0 1\nSTARTED 1 1\n"
+    else
+        "STARTED 2 1\nFT 2 6\nCOV 2\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(allocator, u8, &.{ text, more }) });
+    if (first and !blind) std.c._exit(77);
 }
 
 fn modeIs(expected: []const u8) bool {
@@ -83,7 +146,7 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
     quality.healthObservationReady();
     const first = std.mem.eql(u8, input, "one");
     if (modeIs("mixed-failures") or (first and (modeIs("assertion") or modeIs("roc-crash") or modeIs("leak") or modeIs("oom")))) {
-        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
+        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc-star out of memory] the system refused an allocation\n[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
         writeErr(message);
         std.c._exit(1);
     }
@@ -91,8 +154,17 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         const summary_path = try std.fs.path.join(allocator, &.{ worker_output_directory.?, "summary.md" });
         try std.Io.Dir.createDirPath(.cwd(), std.Io.Threaded.global_single_threaded.io(), summary_path);
     }
+    quality.time_limit.begin();
+    defer quality.time_limit.end();
+    if (modeIs("blocked") and first) sleepSeconds(60);
+    if (modeIs("slow") and std.mem.eql(u8, input, "one")) try compute(700);
+    if (modeIs("stopped") and std.mem.eql(u8, input, "one")) stopFromOutside();
+    if (modeIs("host-error") and std.mem.eql(u8, input, "one")) {
+        writeErr("roc-star: the host could not go on\n");
+        std.c._exit(2);
+    }
     if (modeIs("crash") and std.mem.eql(u8, input, "one")) std.c.abort();
-    if (modeIs("timeout") and std.mem.eql(u8, input, "one")) sleepSeconds(20);
+    if (modeIs("timeout") and first) try compute(0);
     // Allocation cases: `increase` and `reduction` move the property's
     // allocations, `peak-trade` lowers them and raises the peak, and
     // `regions` adds a measured region.
@@ -162,8 +234,15 @@ pub fn main(init: std.process.Init) !void {
     } else if (is_windows) {
         star_fast_crash();
     }
+    quality.supervision.endWithSupervisor(null);
     const allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(allocator);
+    var kept: std.ArrayList([:0]const u8) = .empty;
+    var performance: std.ArrayList([]const u8) = .empty;
+    for (try init.minimal.args.toSlice(allocator)) |argument| {
+        if (std.mem.startsWith(u8, argument, "--max-growth=")) try performance.append(allocator, argument) else try kept.append(allocator, argument);
+    }
+    const args = kept.items;
+    quality.setPerformanceArguments(performance.items);
     if (args.len >= 4 and std.mem.eql(u8, args[1], "__quality-worker")) worker_output_directory = std.fs.path.dirname(args[3]);
     const argv = try allocator.alloc([*:0]u8, args.len);
     for (args, argv) |argument, *slot| slot.* = (try allocator.dupeSentinel(u8, argument, 0)).ptr;
@@ -171,40 +250,85 @@ pub fn main(init: std.process.Init) !void {
     var argc: c_int = @intCast(argv.len);
     var argv_ptr: [*][*:0]u8 = argv.ptr;
     quality.agent.configure(&argc, &argv_ptr);
-    if (quality.dispatch(@intCast(argc), argv_ptr, "fixture_target", adapter)) return;
+    if (quality.dispatch(@intCast(argc), argv_ptr, targetName(), adapter)) return;
     if (args.len >= 2 and std.mem.eql(u8, args[1], "raw")) {
         const encoded = try std.json.Stringify.valueAlloc(allocator, args, .{});
         writeErr(encoded);
         writeErr("\n");
         for (args) |argument| {
-            if (std.mem.startsWith(u8, argument, "-exact_artifact_path=")) {
-                if (modeIs("minimize-smaller") or modeIs("raw-failure")) try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = argument[21..], .data = "m" });
-            }
+            if (std.mem.startsWith(u8, argument, "-merge_control_file=")) return mergeStep(init.io, allocator, argument[20..]);
         }
-        if (modeIs("reduce-copy")) {
-            const path = try std.fs.path.join(allocator, &.{ args[args.len - 2], "retained" });
-            try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = path, .data = "useful" });
+        const input = try std.Io.Dir.cwd().readFileAlloc(init.io, args[args.len - 1], allocator, .limited(4 * 1024 * 1024));
+        for (args) |argument| {
+            // The search for a smaller input than the last argument.
+            if (!std.mem.startsWith(u8, argument, quality.minimize.argument)) continue;
+            try quality.minimize.assign(argument[quality.minimize.argument.len..]);
+            searched = input.len;
+            if (!quality.minimize.work(input, &smallerInput)) std.c._exit(2);
+            return;
         }
-        if (modeIs("raw-failure")) std.c._exit(1);
-        return;
+        // One input on its own: it fails, unless the case says otherwise.
+        if (modeIs("minimize-broken")) std.c._exit(1);
+        writeErr("Running: the input\n");
+        if (modeIs("minimize-passes") or (modeIs("minimize-unstable") and input.len == 1)) return;
+        if (modeIs("minimize-stopped") and input.len == 1) stopFromOutside();
+        std.c._exit(77);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "__quality-explore")) {
         const storage = quality.sharedObservation(u64).?;
         storage.* = 31;
+        for (args) |argument| if (std.mem.startsWith(u8, argument, "--timeout=")) quality.time_limit.set(try std.fmt.parseInt(u64, argument[10..], 10) * 1000);
         const input = if (modeIs("large-input-crash"))
             try std.Io.Dir.cwd().readFileAlloc(init.io, "large-input.bin", allocator, .limited(2 * 1024 * 1024 + 1))
         else
             "original entropy";
+        if (modeIs("no-counters")) quality.healthCoverage(0, 0) else quality.healthCoverage(40, if (modeIs("unread-counters") or modeIs("unread-crash")) 0 else 40);
         quality.healthAttempt(input);
         quality.healthObservationReady();
         quality.healthFinish(!modeIs("all-rejected"));
         quality.breadcrumb("{\"mark\":\"original-run\"}");
+        if (modeIs("growth-judged")) quality.healthGrowth("");
+        if (modeIs("growth-poor-fit")) quality.healthGrowth("allocs");
         if (goalMode()) {
             for (args) |argument| if (std.mem.startsWith(u8, argument, "--goal-dir=")) quality.setGoalDirectory(argument[11..]);
             quality.healthGoalInventory(3);
             if (modeIs("goals-explore") or modeIs("goals-explore-crash")) quality.healthGoalsReached(&.{2}, "original entropy");
         }
-        if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash")) std.c.abort();
+        if (modeIs("growth-exceeded")) {
+            writeErr("[roc-star budget exceeded] growth of allocs: 2.00 (r2 0.99) claimed at most 1.00\n");
+            std.c._exit(77);
+        }
+        if (modeIs("explore-memory") or modeIs("explore-memory-unclear")) {
+            writeErr(if (modeIs("explore-memory")) "[roc-star memory limit] one input held 99 MiB, over the limit of 64 MiB\n" else "[roc-star memory unclear] process 99 MiB, input 3 MiB, limit 64 MiB\n");
+            std.c._exit(77);
+        }
+        if (modeIs("explore-stopped")) stopFromOutside();
+        if (modeIs("explore-interrupted")) interruptSupervisor();
+        if (modeIs("explore-host-error")) {
+            writeErr("roc-star: the search could not go on\n");
+            std.c._exit(2);
+        }
+        // A saved corpus that takes longer to read than the campaign may last,
+        // though none of its inputs is slow.
+        if (modeIs("explore-slow-corpus")) while (true) {
+            quality.healthAttempt(input);
+            if (is_windows) Sleep(100) else _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
+            quality.healthFinish(true);
+        };
+        if (modeIs("explore-loop") or modeIs("explore-blocked") or modeIs("explore-slow")) {
+            quality.healthAttempt(input);
+            quality.time_limit.begin();
+            if (modeIs("explore-blocked")) sleepSeconds(60) else try compute(if (modeIs("explore-slow")) 700 else 0);
+            quality.time_limit.end();
+            quality.healthFinish(true);
+        }
+        if (modeIs("explore-hang")) {
+            const pid_path = env("ROCSTAR_FIXTURE_PID");
+            if (pid_path.len != 0) try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = pid_path, .data = try std.fmt.allocPrint(allocator, "{d}\n", .{getpid()}) });
+            quality.healthAttempt(input);
+            sleepSeconds(20);
+        }
+        if (modeIs("explore-crash") or modeIs("goals-explore-crash") or modeIs("large-input-crash") or modeIs("unread-crash")) std.c.abort();
         return;
     }
     return error.UnhandledCommand;

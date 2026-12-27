@@ -2,9 +2,9 @@
 """Throwaway dev server for the roc-signals profile report.
 
 Stands in for the server the target runs (`TARGET profile --serve`): it
-serves report/dist/ and answers the profile part of the report's API from a
-fixture. It needs no access token. A bench fixture loads too, without the
-live bench API (`POST /api/bench/runs`); test that against a real target
+serves the files `blueprint run check-report` built and answers the profile
+part of the report's API from a fixture. It needs no access token. A bench
+fixture loads too, without the live bench API (`POST /api/bench/runs`); test that against a real target
 (`TARGET bench --serve`).
 
     python3 report/dev/serve.py [--fixture realistic] [--port 8765] [--latency-ms 0]
@@ -19,7 +19,7 @@ import argparse, hashlib, json, os, random, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DIST = os.path.join(HERE, "..", "dist")
+DIST = os.path.join(HERE, "..", "..", ".test-cache", "report", "dist")
 MIME = {".html": "text/html; charset=utf-8", ".mjs": "text/javascript", ".js": "text/javascript",
         ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml"}
 
@@ -138,6 +138,12 @@ def main():
     ap.add_argument("--latency-ms", type=int, default=0)
     a = ap.parse_args()
     path = a.fixture if os.path.isfile(a.fixture) else os.path.join(HERE, "fixtures", a.fixture + ".json")
+    if not os.path.isfile(path):
+        sys.exit(
+            f"fixture not found: {path}\n"
+            "Generate profile fixtures with: python3 report/dev/gen_profiles.py report/dev/fixtures\n"
+            "Generate bench fixtures with:   python3 report/dev/gen_bench.py report/dev/fixtures"
+        )
     with open(path, "rb") as fh:
         STATE["raw"] = fh.read()
     STATE["doc"] = json.loads(STATE["raw"])

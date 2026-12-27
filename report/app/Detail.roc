@@ -41,7 +41,7 @@ Detail := [].{
 			Scan.str(src, at).map_ok(|r| { value: { ..d, note: r.value }, at: r.at })
 		} else if key == "metrics" {
 			Scan.object(src, at, [], |ms, k, s, i| Scan.num(s, i).map_ok(|r| { value: ms.append({ key: k, value: r.value }), at: r.at }))
-			.map_ok(|r| { value: { ..d, metrics: r.value }, at: r.at })
+				.map_ok(|r| { value: { ..d, metrics: r.value }, at: r.at })
 		} else {
 			Scan.skip(src, at).map_ok(|end| { value: d, at: end })
 		}

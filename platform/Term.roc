@@ -31,7 +31,9 @@ Term := [
 	BitNot(Term),
 
 	## Shift by a fixed count. Like Roc, the count is taken modulo the width.
-	Shift([Left, Right], Term, U8),
+	## `Right` fills with zeros, as `shr_wrap` does on `U8` to `U64`.
+	## `RightSigned` fills with the sign bit, as it does on `I8` to `I64`.
+	Shift([Left, Right, RightSigned], Term, U8),
 
 	## Change width. Widening adds zero bits. Narrowing either crashes when the
 	## value does not fit (`Checked`) or drops the high bits (`Wrap`).
@@ -232,6 +234,7 @@ Term := [
 			code = match direction {
 				Left => 0
 				Right => 1
+				RightSigned => 2
 			}
 			(a0, a1) = fingerprint128(a)
 			mix128_u64(mix128(mix128_u64(seed128(8), code), a0, a1), count.to_u64())
@@ -1475,6 +1478,14 @@ Term := [
 			match direction {
 				Left => Ok(Word(x.shl_wrap(by).bitwise_and(mask(width)), width))
 				Right => Ok(Word(x.shr_wrap(by), width))
+				RightSigned => {
+					filled = if is_negative(x, width) {
+						mask(width).bitwise_xor(mask(width - by))
+					} else {
+						0
+					}
+					Ok(Word(x.shr_wrap(by).bitwise_or(filled), width))
+				}
 			}
 		}
 		Resize(mode, a, to) => {
@@ -1725,6 +1736,7 @@ Term := [
 		BitNot(a) => { name: "bit_not", args: [a] }
 		Shift(Left, a, _) => { name: "shift_left", args: [a] }
 		Shift(Right, a, _) => { name: "shift_right", args: [a] }
+		Shift(RightSigned, a, _) => { name: "signed_shift_right", args: [a] }
 		Resize(Checked, a, _) => { name: "resize_checked", args: [a] }
 		Resize(Wrap, a, _) => { name: "resize_wrap", args: [a] }
 		Overflows(op, a, b) => { name: "${basic_arith_name(op)}_overflows", args: [a, b] }

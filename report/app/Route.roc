@@ -7,10 +7,13 @@ Route := [].{
 	parse = |url| {
 		fragment = (url.split_first("#").map_ok(|parts| parts.after)) ?? ""
 		parts = fragment.split_first("?") ?? { before: fragment, after: "" }
-		query = parts.after.split_on("&").fold([], |acc, item| match item.split_first("=") {
-			Ok({ before, after }) => acc.append((before, after))
-			Err(_) => acc
-		})
+		query = parts.after.split_on("&").fold(
+			[],
+			|acc, item| match item.split_first("=") {
+				Ok({ before, after }) => acc.append((before, after))
+				Err(_) => acc
+			},
+		)
 		page = match parts.before.split_on("/") {
 			["", "suite"] => Suite
 			["", "modules"] => Modules
@@ -54,6 +57,13 @@ Route := [].{
 		Unknown => "/suite"
 	}
 
+	## The number of the target that a page is about, or 0.
+	id_of : Route.Page -> U64
+	id_of = |page| match page {
+		Bench(id) | Fuzz(id) | Model(id) | Solve(id) | Profile(id) | Mutants(id) => id
+		Suite | Modules | Sql | Unknown => 0
+	}
+
 	link : Route.Page, Str -> Str
 	link = |page, token| "#${Route.path(page)}?token=${token}"
 
@@ -66,19 +76,49 @@ Route := [].{
 		_ => 0
 	}
 
+	## The address of what is on screen, so that a reload or a copied link
+	## opens the same tab and the same item.
+	address : Route.Location, List((Str, Str)) -> Str
+	address = |loc, choices| {
+		kept = if Route.probe_id(loc) == 0 {
+			choices
+		} else {
+			choices.prepend(("probe", Route.probe_id(loc).to_str()))
+		}
+		shown = kept.drop_if(|(_, value)| value.is_empty() or !value.to_utf8().all(|b| (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '-' or b == '_'))
+		"${Route.link(loc.page, loc.token)}${Str.join_with(shown.map(|(key, value)| "&${key}=${value}"), "")}"
+	}
+
+	expect {
+		loc = Route.parse("#/profile/3?token=k&probe=9&tab=old")
+		url = Route.address(loc, [("case", "4"), ("tab", "search"), ("diff_case", "")])
+		url == "#/profile/3?token=k&probe=9&case=4&tab=search" and Route.selection(Route.parse(url), "tab") == "search"
+	}
+
+	## The state of the whole run and the list of its checks.
+	run_api = "/api/suite"
+
 	api : Route.Location -> Str
 	api = |loc| match loc.page {
-		Mutants(_) => "/api/suite"
-		Modules => "/api/suite"
+		Suite | Modules | Sql | Unknown => Route.run_api
 		_ => {
 			id = Route.probe_id(loc)
 			path_ = "/api${Route.path(loc.page)}"
-			if id == 0 { path_ } else { "${path_}?probe=${id.to_str()}" }
+			if id == 0 {
+				path_
+			} else {
+				"${path_}?probe=${id.to_str()}"
+			}
 		}
 	}
 
+	## The single-target report has no page in its address.
 	is_suite : Str -> Bool
-	is_suite = |url| Route.parse(url).page != Unknown
+	is_suite = |url| {
+		loc = Route.parse(url)
+		fragment = (url.split_first("#").map_ok(|parts| parts.after)) ?? ""
+		loc.page != Unknown or fragment.starts_with("/")
+	}
 
 	target : Str, U64 -> Route.Page
 	target = |kind, id| match kind {
@@ -102,5 +142,7 @@ Route := [].{
 	expect Route.target("fuzz_mutants", 8) == Mutants(8)
 	expect Route.selection(Route.parse("#/bench/3?token=key&case=24&diff_case=1"), "case") == "24"
 	expect Route.selection(Route.parse("#/bench/3?token=key"), "diff_case") == ""
-	expect !Route.is_suite("http://localhost/#token=abc")
+	expect !Route.is_suite("http://localhost/#token=abc") and !Route.is_suite("http://localhost/")
+	# A mistyped page is answered by this report, not by the single-target one.
+	expect Route.is_suite("http://localhost/#/nowhere/3?token=abc")
 }

@@ -15,15 +15,30 @@ Api := [].{
 	post_json : Str, Str, Str -> Engine.Ask(Engine.Response, Engine.HttpFailure)
 	post_json = |token, url, body| Engine.http({ url, method: "POST", headers: [("content-type", "application/json"), (Live.token_header, token)], body, cache: NoStore })
 
+	no_access = "This page was opened without the access key of the report. Open the full address that roc-star printed. It has the form http://127.0.0.1:PORT/#/suite?token=…"
+	not_found = "This report has no such target. It may be from another recording."
+
+	## Whether asking again can help.
+	can_retry : Str -> Bool
+	can_retry = |why| why != Api.no_access and why != Api.not_found
+
 	answer : Try(Engine.Response, Engine.HttpFailure) -> Try(Str, Str)
 	answer = |result| match result {
 		Ok(response) => if response.status >= 200 and response.status < 300 {
 			Ok(response.body)
 		} else if response.status == 401 {
-			Err("Open the full report URL printed by the target to load its data.")
+			Err(Api.no_access)
+		} else if response.status == 404 {
+			Err(Api.not_found)
 		} else {
 			message = Decode.error_message(response.body)
-			Err(if message.is_empty() { "The server answered HTTP ${response.status.to_str()}." } else { message })
+			Err(
+				if message.is_empty() {
+					"The server answered HTTP ${response.status.to_str()}."
+				} else {
+					message
+				},
+			)
 		}
 		Err(Network(_)) => Err("Could not reach the report server.")
 		Err(Timeout) => Err("The report request timed out.")
@@ -33,33 +48,72 @@ Api := [].{
 
 	loaded : Try(Engine.Response, Engine.HttpFailure) -> Api.Load
 	loaded = |result| match Api.answer(result).map_ok(Decode.slice) {
-		Ok(Ok(data)) => Loaded(data)
+		Ok(Ok(data)) => Loaded(Decode.with_cpu_time(data))
 		Ok(Err(why)) => Failed(why)
 		Err(why) => Failed(why)
 	}
 
+	## The same, with the address it answers. A view that stays from one check
+	## to the next tells them apart by it.
+	from : Str, Try(Engine.Response, Engine.HttpFailure) -> Api.Load
+	from = |path, result| match Api.loaded(result) {
+		Loaded(data) => Loaded(data.append(("answer_for", [[("path", path)]])))
+		other => other
+	}
+
 	contents : Api.Load -> Decode.Slice
-	contents = |state| match state { Loaded(data) => data, _ => [] }
+	contents = |state| match state {
+		Loaded(data) => data
+		_ => []
+	}
 
 	## Watch a nested slice only while it has an active URL. A saved run's
 	## source or sample set is read when its inspector is opened.
 	slice : Signal(ctx, Str), Signal(ctx, Str), (Signal(Engine.In(ctx, Api.Load), Decode.Slice) -> Elem(Engine.In(ctx, Api.Load))) -> Elem(ctx)
-	slice = |token, url, view| Engine.state(Waiting, |state| {
-		request = url.lift().map2(token.lift(), |u, t| (u, t))
-		Html.div("", [
-			Engine.keep_current(request, |(u, t)| if u.is_empty() { [] } else { [Api.get(t, u)] }, state.on_result(|_, _, result| Api.loaded(result))),
-			Api.display(state.signal(), view),
-		])
-	})
+	slice = |token, url, view| Engine.state(
+		Waiting,
+		|state| {
+			request = url.lift().map2(token.lift(), |u, t| (u, t))
+			Html.div(
+				"",
+				[
+					Engine.keep_current(
+						request,
+						|(u, t)| if u.is_empty() {
+							[]
+						} else {
+							[Api.get(t, u)]
+						},
+						state.on_result(|_, _, result| Api.loaded(result)),
+					),
+					Api.display(state.signal(), view),
+				],
+			)
+		},
+	)
 
 	display : Signal(ctx, Api.Load), (Signal(ctx, Decode.Slice) -> Elem(ctx)) -> Elem(ctx)
 	display = |state, view| Engine.switch(
-		state.map(|s| match s { Waiting => "loading", Failed(_) => "error", Loaded(_) => "ready" }),
+		state.map(
+			|s| match s {
+				Waiting => "loading"
+				Failed(_) => "error"
+				Loaded(_) => "ready"
+			},
+		),
 		["loading", "error", "ready"],
 		|status| if status == "ready" {
 			view(state.map(Api.contents))
 		} else if status == "error" {
-			Html.p_s(state.map(|s| match s { Failed(why) => why, _ => "" }), [Engine.class("status error")])
+			Html.p_s(
+				state.map(
+					|s| match s {
+						Failed(why) => why
+						_ => ""
+					},
+				),
+				[Engine.class("status error")],
+			)
 		} else {
 			Html.p("Loading report data…", "muted")
 		},

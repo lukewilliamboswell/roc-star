@@ -1,0 +1,37 @@
+name: Zig and Roc on Windows
+description: Install the pinned compilers with Zig's standard library on Windows x64.
+runs:
+  using: composite
+  steps:
+    - name: Read the native build's Zig version
+      id: zig
+      shell: pwsh
+      run: |
+        $deps = Get-Content scripts/native-deps.json -Raw | ConvertFrom-Json
+        if (!$deps.zig_version) { throw "Missing zig_version in scripts/native-deps.json" }
+        "version=$($deps.zig_version)" >> $env:GITHUB_OUTPUT
+
+    - name: Install signed Zig from a community mirror
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: ${{ steps.zig.outputs.version }}
+        mirror: https://pkg.machengine.org/zig
+        use-cache: 'false'
+
+    - name: Install Roc
+      uses: roc-lang/setup-roc@c4ad532054c48a3a67f9eba42371d9b02e0dee55 # Windows 7-Zip fix, setup-roc#15
+      with:
+        version: '0.1.0'
+        # Cache setup would run roc version before we verify the executable.
+        cache: 'false'
+
+    - name: Verify the compilers on PATH
+      shell: pwsh
+      env:
+        ZIG_VERSION: ${{ steps.zig.outputs.version }}
+      run: |
+        # SHA-256 of roc.exe from the Windows archive pinned in Blueprint.lock.
+        $expected = 'fdc0d8f1bcbbb618fcb6e861fa37943b17762d413a8d449d03e2c6cd5c377f64'
+        $actual = (Get-FileHash (Get-Command roc.exe).Source -Algorithm SHA256).Hash
+        if ($actual -ne $expected) { throw "Unexpected roc.exe SHA-256 $actual" }
+        if ((zig version) -ne $env:ZIG_VERSION) { throw "Expected Zig $env:ZIG_VERSION" }

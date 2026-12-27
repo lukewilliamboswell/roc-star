@@ -9,7 +9,7 @@
 # The script shebangs use roc-stable, and each task names it because Windows
 # does not read a shebang. Platform builds and tests use roc. Both names
 # resolve to the same locked release.
-app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.15.0/5giAmGTfXJEHeG1gewGLv1fCGsF8cWowLJLkk7qij9di.tar.zst" }
+app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.16.0/AaHvGQD7YiPWwCoFP2yodtMvyXCX7paXPngb6gCFCtG3.tar.zst" }
 
 import pf.Config
 import pf.Recipes
@@ -57,11 +57,17 @@ config = [
 	Shell("default", [Use("dev")]),
 	# Only the proof checks need these independent oracles.
 	Environment("formal", [Extend("dev")].concat(unix_tools(["nix#lean4", "nix#python3", "nix#z3"]))),
+	# The browser test of the dashboard drives Chrome with Node.
+	Environment("browser", [Extend("dev")].concat(unix_tools(["nix#nodejs"]))),
 	Task("lean", [Use("formal"), Run(["lean", "-DwarningAsError=true", "proofs/Assurance.lean"])]),
 	Task("z3", [Use("formal"), Run(["python3", "tests/solve/validate/run_z3_diff.py", "--strict"])]),
+	# cake_lpr is fetched and built by this task, at the commit and the digests
+	# that the program states.
+	Task("second-checker", [Use("formal"), Run(["roc", "tests/solve/validate/second_checker.roc"])]),
 	Task("graph", [Use("formal"), Run(["python3", "tests/model/run_graph_diff.py"])]),
 	# Script, platform and target checks.
 	Task("check", [Use("dev"), Run(["roc-stable", "scripts/check_all.roc"])]),
+	Task("check-promises", [Use("dev"), Run(["roc-stable", "scripts/check_promises.roc"])]),
 	Task("audit-coverage", [Use("dev"), Run(["roc-stable", "scripts/audit_coverage.roc"])]),
 	Task("compiler-contracts", [Use("dev"), Run(["release-package", "check-compiler-contracts", "tests/compiler-contracts.json", "--output", ".tmp/compiler-contracts"])]),
 	Task("check-supply-chain", [Use("dev"), Run(["roc-stable", "scripts/check_supply_chain.roc"])]),
@@ -75,8 +81,25 @@ config = [
 	Task("check-glue", [Use("dev"), Run(["roc-stable", "scripts/check_glue.roc"])]),
 	Task("link-inputs", [Use("dev"), Run(["roc-stable", "scripts/link_input_artifacts.roc"])]),
 	Task("check-link-inputs", [Use("dev"), Run(["roc-stable", "scripts/check_native_libraries.roc"])]),
+	# The dashboard under report/app: its tests, and the built files the host
+	# embeds. `-- --update` rewrites those.
+	Task("check-report", [Use("dev"), Run(["roc-stable", "scripts/check_report.roc"])]),
+	# Record a suite with known failures, and check the dashboard it gives.
+	Task("test-dashboard", [Use("browser"), Run(["roc-stable", "scripts/test_dashboard.roc"])]),
 	# Targets: check, build and run the cases in tests/targets.json.
 	Task("test-targets", [Use("dev"), Run(["roc-stable", "scripts/test_targets.roc"])]),
+	# Type the commands that the examples, the READMEs and the getting-started
+	# guide give, and try the bug that each example names.
+	Task("test-examples", [Use("dev"), Run(["roc-stable", "scripts/test_examples.roc"])]),
+	# Run commands on small programs with a known answer, and check what each
+	# promise in tests/behaviours.json says a user sees.
+	Task("test-behaviours", [Use("dev"), Run(["roc-stable", "scripts/test_behaviours.roc"])]),
+	# Run the commands that roc-star offers, in each shell.
+	Task("test-commands", [Use("dev"), Run(["roc-stable", "scripts/test_commands.roc"])]),
+	# Models and recordings that test nothing must say so.
+	Task("test-models", [Use("dev"), Run(["roc-stable", "scripts/test_models.roc"])]),
+	# Link the host with an application that leaks on purpose.
+	Task("test-leaks", [Use("dev"), Run(["roc-stable", "scripts/test_leaks.roc"])]),
 	Task("run-target", [Use("dev"), Run(["roc-stable", "scripts/run_target.roc"])]),
 	# The steps of a release, which .github/workflows/release.yml runs in order.
 	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build_bundle.roc"])]),
@@ -116,7 +139,7 @@ persistent_path : Str -> Config.TaskSetting
 persistent_path = |program|
 	Run(["sh", "-c", "found=$(command -v ${program}) && test -L \"$found\" && realpath \"$found\" || { echo \"${program} has no path that outlives this task: blueprint copied it here instead of linking it\" >&2; exit 1; }"])
 
-## Blueprint 0.15.0 puts a copy of zig.exe alone on a Windows task's PATH,
+## Blueprint 0.16.0 puts a copy of zig.exe alone on a Windows task's PATH,
 ## where it cannot find the standard library beside it in the archive: there
 ## `zig version` and `zig fmt` work and compiling does not.
 zig_archive : System -> Config.Download

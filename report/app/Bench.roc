@@ -24,9 +24,11 @@ Bench := [].{
 		wall_ns : U64,
 		metrics : List(Bench.Metric),
 		profiles : List(Profile.Series),
+
 		## Why the case failed (its process crashed, an `expect` failed, ..);
 		## "" when it ran.
 		failed : Str,
+
 		## CPU samples, and how many of their stacks stop short of the entry
 		## point (the case's `unwind`); 0 when not reported.
 		samples : U64,
@@ -296,11 +298,36 @@ Bench := [].{
 		} else if key == "findings" {
 			Scan.strs(src, at).map_ok(|r| { value: { ..w, findings: r.value }, at: r.at })
 		} else if key == "notes" {
-			Scan.strs(src, at).map_ok(|r| { value: { ..w, notes: r.value }, at: r.at })
+			Scan.strs(src, at).map_ok(|r| { value: { ..w, notes: w.notes.concat(r.value) }, at: r.at })
+		} else if key == "max_growth" {
+			# A limit that was not judged is no pass, so the report says why, in
+			# the host's words, and which growth is ruled out all the same.
+			Scan.object(src, at, { judged: True, note: "" }, Bench.limit_field).map_ok(
+				|r| {
+					value: if r.value.judged or r.value.note.is_empty() {
+						w
+					} else {
+						{ ..w, notes: w.notes.append(r.value.note) }
+					},
+					at: r.at,
+				},
+			)
 		} else if key == "stacks" {
 			Scan.object(src, at, w.stacks, Bench.stacks_field).map_ok(|r| { value: { ..w, stacks: r.value }, at: r.at })
 		} else {
 			Bench.skip_as(w, src, at)
+		}
+
+	limit_field : { judged : Bool, note : Str }, Str, List(U8), U64 -> Profile.Step({ judged : Bool, note : Str })
+	limit_field = |x, key, src, at|
+		if Scan.is_null(src, at) {
+			Bench.skip_as(x, src, at)
+		} else if key == "judged" {
+			Scan.bool(src, at).map_ok(|r| { value: { ..x, judged: r.value }, at: r.at })
+		} else if key == "note" {
+			Scan.str(src, at).map_ok(|r| { value: { ..x, note: r.value }, at: r.at })
+		} else {
+			Bench.skip_as(x, src, at)
 		}
 
 	stacks_field : Bench.Stacks, Str, List(U8), U64 -> Profile.Step(Bench.Stacks)
@@ -339,10 +366,10 @@ Bench := [].{
 			Profile.stacks(src, at).map_ok(|r| { value: { ..m, stacks: r.value }, at: r.at })
 		} else if key == "sources" {
 			Scan.object(src, at, [], |xs, k, s, i| if (Scan.is_null(s, i)) Bench.skip_as(xs, s, i) else Scan.str(s, i).map_ok(|r| { value: xs.append({ mod_name: k, text: r.value }), at: r.at }))
-			.map_ok(|r| { value: { ..m, sources: r.value }, at: r.at })
+				.map_ok(|r| { value: { ..m, sources: r.value }, at: r.at })
 		} else if key == "source_paths" {
 			Scan.object(src, at, [], |xs, k, s, i| if (Scan.is_null(s, i)) Bench.skip_as(xs, s, i) else Scan.str(s, i).map_ok(|r| { value: xs.append({ mod_name: k, path: r.value }), at: r.at }))
-			.map_ok(|r| { value: { ..m, source_paths: r.value }, at: r.at })
+				.map_ok(|r| { value: { ..m, source_paths: r.value }, at: r.at })
 		} else if key == "workloads" {
 			Bench.objects(src, at, Bench.empty_workload, Bench.workload_field).map_ok(|r| { value: { ..m, workloads: r.value }, at: r.at })
 		} else if key == "notes" {
@@ -513,22 +540,22 @@ expect {
 	ns = Bench.stat(c, "ns") ?? Bench.empty_stat
 	cpu = c.profiles.first() ?? { key: "", unit: "", total: 0, interval_ns: 0, weights: [] }
 	m.schema == "roc-star-bench/0"
-	and m.stacks == [[0], [0, 1], [0]]
-	and m.sources.len() == 1
-	and w.cases.len() == 2
-	and c.sized
-	and c.size == 4
-	and ns.median == 2.5
-	and ns.values.len() == 4
-	and c.metrics.len() == 1
-	and cpu.weights.len() == 1
-	and w.functions.len() == 1
-	and (w.functions.first() ?? Bench.empty_function).fitted
-	and s.kind == "scenario"
-	and !((s.cases.first() ?? Bench.empty_case).sized)
-	and Bench.largest(w) == 1
-	and Bench.is_sized(w)
-	and !Bench.is_sized(s)
+		and m.stacks == [[0], [0, 1], [0]]
+		and m.sources.len() == 1
+		and w.cases.len() == 2
+		and c.sized
+		and c.size == 4
+		and ns.median == 2.5
+		and ns.values.len() == 4
+		and c.metrics.len() == 1
+		and cpu.weights.len() == 1
+		and w.functions.len() == 1
+		and (w.functions.first() ?? Bench.empty_function).fitted
+		and s.kind == "scenario"
+		and !((s.cases.first() ?? Bench.empty_case).sized)
+		and Bench.largest(w) == 1
+		and Bench.is_sized(w)
+		and !Bench.is_sized(s)
 }
 
 expect Bench.decode("{\"schema\":\"roc-star-bench/0\"}".to_utf8()).map_ok(|m| m.workloads.len()) == Ok(0)
@@ -543,13 +570,24 @@ expect {
 	c0 = w.cases.first() ?? Bench.empty_case
 	c1 = w.cases.get(1) ?? Bench.empty_case
 	g.model and g.fixed == 500 and g.shape == "linear" and g.fixed_share == 0.4
-	and !Bench.is_failed(c0) and c0.samples == 200 and c0.incomplete == 20
-	and c1.failed == "[roc crashed] boom"
-	and Bench.measured(w).len() == 1
-	and w.stacks.cpu_complete == 0.62 and w.stacks.alloc_complete == -1 and w.stacks.caveat_below == 0.9
-	and (w.functions.first() ?? Bench.empty_function).decl_inferred
-	and Bench.source_path(m, "app") == "src/app.roc"
-	and w.notes == ["n"]
+		and !Bench.is_failed(c0) and c0.samples == 200 and c0.incomplete == 20
+		and c1.failed == "[roc crashed] boom"
+		and Bench.measured(w).len() == 1
+		and w.stacks.cpu_complete == 0.62 and w.stacks.alloc_complete == -1 and w.stacks.caveat_below == 0.9
+		and (w.functions.first() ?? Bench.empty_function).decl_inferred
+		and Bench.source_path(m, "app") == "src/app.roc"
+		and w.notes == ["n"]
+}
+
+## Only a limit that was not judged leaves a note, before the workload's own.
+expect {
+	notes = |limit| {
+		doc = "{\"schema\":\"roc-star-bench/0\",\"workloads\":[{\"name\":\"w\",\"max_growth\":${limit},\"notes\":[\"n\"]}]}"
+		(Bench.decode(doc.to_utf8()) ?? Bench.empty).workloads.first().map_ok(|w| w.notes) ?? []
+	}
+	notes("{\"declared\":\"Linear\",\"over\":false,\"judged\":false,\"axis\":\"size\",\"growth_ruled_out\":1.3,\"note\":\"max_growth Linear is not judged: growth of n^1.3 or more is ruled out\"}") == ["max_growth Linear is not judged: growth of n^1.3 or more is ruled out", "n"]
+		and notes("{\"declared\":\"Linear\",\"over\":false,\"judged\":true,\"note\":\"within max_growth Linear\"}") == ["n"]
+		and notes("null") == ["n"]
 }
 
 expect Bench.decode("{\"schema\":".to_utf8()).is_err()
@@ -564,10 +602,10 @@ expect {
 	c = w.cases.first() ?? Bench.empty_case
 	cpu = c.profiles.first() ?? { key: "", unit: "", total: 0, interval_ns: 0, weights: [] }
 	r.model.frames.len() == 3
-	and r.model.stacks.get(3) == Ok([2])
-	and r.model.workloads.len() == 2
-	and c.size == 16
-	and cpu.weights.map(|x| x.stack) == [3]
-	and w.functions.map(|f| f.frame) == [2]
-	and r.replaced.map(|x| x.cases.len()) == [2]
+		and r.model.stacks.get(3) == Ok([2])
+		and r.model.workloads.len() == 2
+		and c.size == 16
+		and cpu.weights.map(|x| x.stack) == [3]
+		and w.functions.map(|f| f.frame) == [2]
+		and r.replaced.map(|x| x.cases.len()) == [2]
 }

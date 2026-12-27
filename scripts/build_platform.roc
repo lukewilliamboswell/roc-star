@@ -14,6 +14,7 @@ import cli.Cmd
 import cli.Env
 import cli.OsStr
 import cli.Path
+import deflate.Gzip
 import weaver.Base exposing [InvalidValue]
 import weaver.Cli
 import weaver.Opt
@@ -159,11 +160,31 @@ build_targets! = |build, work| {
 	} else {
 		NotNeeded
 	}
+	dashboard_wasm = if build.mode != LibrariesOnly {
+		Built(build_dashboard_wasm!(build.root, work)?)
+	} else {
+		NotNeeded
+	}
 	for spec in build.specs {
 		Script.info!("TARGET", "preparing ${Project.Target.name(spec.target)}")?
-		prepare_target!(build, work, spec, libfuzzer)?
+		prepare_target!(build, work, spec, libfuzzer, dashboard_wasm)?
 	}
 	Ok({})
+}
+
+## Compile the dashboard to wasm32 and compress it for embedding in the host.
+## Leaving `app.wasm.gz` out of the source tree keeps it out of git while
+## `src/perf/assets/STAMP` and `check-report` still verify its digest.
+build_dashboard_wasm! = |root, work| {
+	source = Path.join(root, "report/app")
+	wasm = Path.join(work, "app.wasm")
+	packed = Path.join(work, "app.wasm.gz")
+	roc = Script.roc!()?
+	Script.info!("DASHBOARD", "building report/app/main.roc to wasm32")?
+	roc.cmd(["check", "main.roc"].map(OsStr.from_str)).cwd(source).call!()?
+	roc.cmd(["build", "--target=wasm32", "--opt=size", "main.roc", "--output=${Path.display(wasm)}"].map(OsStr.from_str)).cwd(source).call!()?
+	Path.write_bytes!(packed, Gzip.compress(Path.read_bytes!(wasm)?, 12))?
+	Ok(packed)
 }
 
 verify_zig_version! = |build| {
@@ -176,7 +197,7 @@ verify_zig_version! = |build| {
 	}
 }
 
-prepare_target! = |build, work, spec, libfuzzer| {
+prepare_target! = |build, work, spec, libfuzzer, dashboard_wasm| {
 	if build.mode != HostOnly {
 		match libfuzzer {
 			Available(source) => {
@@ -191,7 +212,7 @@ prepare_target! = |build, work, spec, libfuzzer| {
 	}
 	if build.mode != LibrariesOnly {
 		Script.info!("HOST", "building the Roc platform host for ${Project.Target.name(spec.target)}")?
-		build_host!(build.root, build.zig, build.ar, work, spec)?
+		build_host!(build.root, build.zig, build.ar, work, spec, dashboard_wasm)?
 		manifest = PlatformInputs.write_manifest!(build.root, spec)?
 		Script.pass!("recorded platform input checksums in ${Path.display(manifest)}")?
 	}
@@ -250,6 +271,9 @@ build_libraries! = |root, zig, ar, source, work, spec| {
 	}
 }
 
+## The pinned sources, unedited, and this repository's adapters. The
+## engine's own `ExecuteCommand`, which goes through a shell, is renamed where it
+## is defined, and `src/fuzzer_command.cpp` takes its place.
 build_libfuzzer! : Path, Script.Command, Cmd.Command, Path, Path, Path, Project.TargetSpec => Try({}, _)
 build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 	object_dir = Path.join(work, "${Project.Target.name(spec.target)}-libfuzzer-objects")
@@ -264,22 +288,25 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 	var $index = 0
 	for cpp in cpps {
 		object = Path.join(object_dir, "fuzzer-${$index.to_str()}.o")
-		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(cpp), "-o", Path.to_os_str(object)]))?
+		renamed = if (["FuzzerUtilDarwin.cpp", "FuzzerUtilLinux.cpp", "FuzzerUtilPosix.cpp", "FuzzerUtilWindows.cpp"].any(|name| Script.ends_with(Path.display(cpp), name))) ["-DExecuteCommand=ExecuteCommandInShell"] else []
+		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(renamed).concat(["-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(cpp), "-o", Path.to_os_str(object)]))?
 		$objects = $objects.append(object)
 		$index = $index + 1
 	}
-	all_objects = if spec.target == Project.Target.Arm64Mac {
-		adapter = Path.join(Path.join(root, "src"), "macos_fuzzer_ext_functions.cpp")
-		object = Path.join(object_dir, "macos_fuzzer_ext_functions.o")
+	adapters = match spec.target {
+		Arm64Mac => ["macos_fuzzer_ext_functions", "fuzzer_command"]
+		_ => ["fuzzer_command"]
+	}
+	for name in adapters {
+		adapter = Path.join(Path.join(root, "src"), "${name}.cpp")
+		object = Path.join(object_dir, "${name}.o")
 		zig.run!(["c++", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-I", Path.to_os_str(source), "-std=c++17", "-O2", "-g0", "-fno-omit-frame-pointer", "-w", "-c", Path.to_os_str(adapter), "-o", Path.to_os_str(object)]))?
-		$objects.append(object)
-	} else {
-		$objects
+		$objects = $objects.append(object)
 	}
 	if Path.exists!(output)? {
 		Path.delete!(output)?
 	}
-	ar.args([archive_flags, Path.to_os_str(output)].concat(all_objects.map(Path.to_os_str))).call!()
+	ar.args([archive_flags, Path.to_os_str(output)].concat($objects.map(Path.to_os_str))).call!()
 }
 
 ## Every library is byte-reproducible: the same sources, Zig release and flags
@@ -507,8 +534,8 @@ capture_combined! = |command| {
 ## size wherever the build runs.
 host_build_dir = "/tmp/roc-star-host-build"
 
-build_host! : Path, Script.Command, Cmd.Command, Path, Project.TargetSpec => Try({}, _)
-build_host! = |root, zig, ar, work, spec| {
+build_host! : Path, Script.Command, Cmd.Command, Path, Project.TargetSpec, [Built(Path), NotNeeded] => Try({}, _)
+build_host! = |root, zig, ar, work, spec, dashboard_wasm| {
 	directory = Project.Target.dir(spec.target, root)
 	Path.create_all!(directory)?
 	host_name = if (spec.target == Project.Target.X64Mingw) "host.lib" else "libhost.a"
@@ -519,6 +546,10 @@ build_host! = |root, zig, ar, work, spec| {
 	}
 	Path.create_all!(fixed)?
 	Path.copy_dir!(Path.join(root, "src"), Path.join(fixed, "src"))?
+	match dashboard_wasm {
+		Built(packed) => Path.copy!(packed, Path.join(fixed, "src/perf/assets/app.wasm.gz"))?
+		NotNeeded => {}
+	}
 	Path.copy_dir!(zig_lib_dir!(zig, work)?, Path.join(fixed, "zig-lib"))?
 	raw = Path.join(fixed, host_name)
 	target_flags = if (spec.target == Project.Target.X64Mingw) ["-mcpu=baseline"] else ["-fPIC"]

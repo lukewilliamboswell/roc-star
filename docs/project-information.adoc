@@ -17,8 +17,14 @@ https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases].
 
 roc-star is released under the
 https://github.com/lukewilliamboswell/roc-star/blob/trunk/LICENSE[MIT License];
-https://github.com/lukewilliamboswell/roc-star/blob/trunk/THIRD_PARTY_LICENSES.md[third-party
-licenses] covers the native software bundled into platform releases.
+https://github.com/lukewilliamboswell/roc-star/blob/trunk/THIRD_PARTY_LICENSES.md[THIRD_PARTY_LICENSES.md]
+covers the native libraries in platform releases, and
+https://github.com/lukewilliamboswell/roc-star/blob/trunk/DASHBOARD_LICENSES.md[DASHBOARD_LICENSES.md]
+the packages in the dashboard.
+
+The manual's Space Grotesk and Plus Jakarta Sans fonts are licensed under the SIL
+Open Font License 1.1. The documentation site has both license texts beside the
+font files.
 
 == Origins and acknowledgments
 

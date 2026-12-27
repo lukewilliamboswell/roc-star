@@ -250,7 +250,14 @@ Two helpers check property and witness strength across edits:
 
 `Fuzz.mutants_target`:: Runs seeded property mutants in isolated subprocesses
   after confirming the baseline passes, reporting killed versus survived mutants
-  in both `--agent` output and the SQLite report.
+  in both `--agent` output and the SQLite report. Each mutant runs its declared
+  examples, the baseline's examples and the saved inputs, and a `--fuzz` build then
+  searches for `seconds_per_mutant`. A mutant that none of these ran is
+  `NotTried`: it has neither survived nor been killed, and there is no score. A
+  mutant is killed only by an input that passes without it. When the input fails
+  without the mutant too, the suite reports a finding in the property itself and
+  leaves the mutant `Inconclusive`. A mutant is also `Inconclusive` when it uses
+  up its processor time on an input that did not run without it.
 `Fuzz.saved` (`shown_sha256`):: Accepts an optional `shown_sha256` printed by
   `retain`. `check` compares it against the freshly rendered witness to detect
   silent codec or generator drift.
@@ -263,8 +270,10 @@ Two helpers check property and witness strength across edits:
 Treat your first target as a starting point and iterate as you learn from its
 reports. Watch the report's `attempted`, `accepted`, and `rejected` counts: if
 most inputs are rejected, tighten the generator so it constructs valid values
-directly. When you discover an edge case or uncovered code path, add a
-purposeful `Fuzz.example` seed or declare
+directly. A campaign that rejects more than nine of ten inputs is
+`inconclusive`. If the property says what must happen to an invalid input, check
+that and return `Fuzz.keep` instead of rejecting it. When you discover an edge
+case or uncovered code path, add a purposeful `Fuzz.example` seed or declare
 xref:observations.adoc#campaign-goals[campaign goals] to confirm exploration
 reaches it.
 
@@ -299,7 +308,13 @@ Crash probes obey a single-threaded execution contract:
   `ROC_STAR_CRASH_PROBE_MODE`). `auto` (the default) uses `fork` on POSIX and
   `reexec` on Windows; `--crash-probes=fork` is rejected on Windows.
 * Bound probes with `--max-crash-probes=N` (default `64`, max `256`) and
-  `--crash-probe-timeout-ms=MS` (default `2000`, max `600000`).
+  `--crash-probe-timeout-ms=MS` (default `2000`, max `600000`). This is
+  processor time, counted from the probe, so a busy machine cannot make a probe
+  time out. A probe that waits and uses no processor time is given up after ten
+  times the limit, and at least ten seconds; the outcome is then `inconclusive`.
+  With `reexec` the child first replays the input up to the probe, once for each
+  probe. If the replay does not get there before the input would be given up, the
+  run says that the probe was not checked.
 * Pass `--require-crash-probes` in CI when you want to prevent silent skips:
   it exits with status `2` if passed to `explore` or `run`, because crash
   probes execute only in `check`, `replay`, and `suite`.

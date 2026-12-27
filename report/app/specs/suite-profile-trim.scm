@@ -1,0 +1,22 @@
+(test "One stack of the host beside the Roc stacks does not keep the harness in the graph, and a series without a harness says that there is nothing to trim"
+  (setup (initial-location "/#/profile/2?token=abcd"))
+  (steps
+    (stub-http "profile" :url "/api/profile/2" :status 200 :body "{\"run_meta\":[{\"debug_info\":1}],\"target\":[{\"target_id\":2,\"name\":\"Queue\",\"kind\":\"profile\",\"status\":\"verified\",\"trust_level\":\"full\"}],\"notes\":[],\"inputs\":[{\"input_id\":1,\"name\":\"example/one\",\"source_kind\":\"example\",\"byte_len\":8,\"ns_median\":90,\"probe_seq\":0}],\"weights\":[{\"series\":\"cpu\",\"stack_id\":1,\"weight\":60},{\"series\":\"cpu\",\"stack_id\":2,\"weight\":40},{\"series\":\"allocs\",\"stack_id\":2,\"weight\":2}],\"stacks\":[{\"stack_id\":1,\"frame_ids_json\":\"[10,20,25,30]\"},{\"stack_id\":2,\"frame_ids_json\":\"[40]\"}],\"frames\":[{\"frame_id\":10,\"name\":\"roc_star_run\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"frame_id\":20,\"name\":\"run_for_host!\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"frame_id\":25,\"name\":\"Target.run!\",\"module\":\"Target\",\"line\":1,\"kind\":\"platform\"},{\"frame_id\":30,\"name\":\"scan\",\"module\":\"Queue\",\"line\":4,\"kind\":\"roc\"},{\"frame_id\":40,\"name\":\"[host] outside the Roc call\",\"module\":\"\",\"line\":0,\"kind\":\"host\"}],\"functions\":[],\"lines\":[],\"sources\":[]}")
+    (run-effect 1)
+    (stub-http "run" :url "/api/suite" :status 200 :body "{\"run_meta\": [{\"status\": \"ok\"}], \"targets\": [], \"assurance\": [], \"notes\": [], \"evidence_links\": []}")
+    (run-effect 2)
+    (stub-http "probes" :url "/api/probes?target=2" :status 200 :body "{\"live\":[{\"enabled\":0,\"busy\":0}],\"probes\":[]}")
+    (run-effect 3)
+    ; The profile opens with its stacks.
+    (expect-text (test-id "flame-trimmed") "Collapsed up to 3 outer frames (roc_star_run … Target.run!).")
+    (expect-text (test-id "flame-ranking-count") "Functions by share (2)")
+    (expect-text (test-id "flame-readout") "Whole width: 100 samples. Callers are above callees.")
+    (click (role button :name "Trim outer harness"))
+    (expect-attr (role button :name "Trim outer harness") "aria-pressed" "false")
+    (expect-text (test-id "flame-ranking-count") "Functions by share (5)")
+    (click (role button :name "Trim outer harness"))
+    (select-option (label "Profile series") "allocs")
+    (expect-attr (role button :name "Trim outer harness") "aria-pressed" "false")
+    (expect-disabled (role button :name "Trim outer harness") true)
+    (expect-text (test-id "flame-trimmed") "There is no outer harness to trim in these stacks.")
+  ))

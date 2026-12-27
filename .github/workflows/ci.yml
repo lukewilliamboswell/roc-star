@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -49,7 +49,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -75,7 +75,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -100,6 +100,9 @@ jobs:
 
       - name: Cross-check the solver and generated clauses with Z3
         run: blueprint run z3
+
+      - name: Check the solver's proofs with a second, verified checker
+        run: blueprint run second-checker
 
       - name: Generate and audit the API reference
         env:
@@ -129,7 +132,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -188,7 +191,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -244,7 +247,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -262,8 +265,129 @@ jobs:
           name: platform-bundle
           path: .test-cache/ci-bundle
 
+      # The Linux and Windows jobs run every solver test, this one included.
+      - name: Ask the solver random claims with a known answer
+        if: runner.os == 'macOS'
+        run: roc test tests/solve/KnownAnswers.roc
+
       - name: Run every target against the bundle
         run: blueprint run test-bundle -- .test-cache/ci-bundle/*.tar.zst
+
+      # release.yml types the documented commands. This tries the bug that
+      # each example's opening comment names, and requires what it shows.
+      - name: Try the bug that each example names
+        run: blueprint run test-examples -- --operation bugs --bundle .test-cache/ci-bundle/*.tar.zst
+
+      # These build programs against the platform in the working tree, which
+      # is the one in the bundle except for its hosts.
+      - name: Put the hosts from the bundle into the working tree
+        run: |
+          mkdir -p .test-cache/unbundled
+          bundle=$(echo "$PWD"/.test-cache/ci-bundle/*.tar.zst)
+          (cd .test-cache/unbundled && roc unbundle "$bundle")
+          cp -R .test-cache/unbundled/*/targets/. platform/targets/
+
+      - name: Check what each command promises, on programs with a known answer
+        run: blueprint run test-behaviours
+
+      - name: Check what the commands offer and say of idle models
+        run: |
+          blueprint run test-commands
+          blueprint run test-models
+          blueprint run test-leaks
+
+  # Rebuilding must give the files the host embeds, so a change under report/app
+  # cannot merge without them.
+  report:
+    name: Dashboard source
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout roc-star
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix and the verified blueprint binary
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        with:
+          install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
+
+      - name: Run the expects and specs, and compare the embedded files
+        run: blueprint run check-report
+
+  # Every kind of check must report the bug it is given, on every system. On
+  # Linux and Windows a browser then opens every page of that recording, and
+  # everything the pages offer to copy is run.
+  dashboard:
+    name: Dashboard on ${{ matrix.os }}
+    needs: bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+          - os: macos-26
+            options: --skip-browser
+          - os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout roc-star
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix and the verified blueprint binary
+        if: runner.os != 'Windows'
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        with:
+          install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
+
+      - name: Install Zig and Roc
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-tools
+
+      - name: Download the platform bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: platform-bundle
+          path: .test-cache/ci-bundle
+
+      - name: Record the known failures and check the dashboard
+        if: runner.os != 'Windows'
+        env:
+          OPTIONS: ${{ matrix.options }}
+        run: blueprint run test-dashboard -- --bundle .test-cache/ci-bundle/*.tar.zst ${OPTIONS:+"$OPTIONS"}
+
+      - name: Record the known failures and check the dashboard
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundle = Get-ChildItem .test-cache/ci-bundle/*.tar.zst | Select-Object -First 1
+          roc scripts/test_dashboard.roc --bundle $bundle.FullName
+          exit $LASTEXITCODE
+
+      # Nothing compares the screenshots. They are for a person to look at.
+      - name: Keep the findings, the screenshots and the recording
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dashboard-${{ matrix.os }}
+          path: |
+            .test-cache/dashboard/report/findings.json
+            .test-cache/dashboard/report/offered.json
+            .test-cache/dashboard/report/screenshots
+            .test-cache/dashboard/recording.sqlite
+          if-no-files-found: warn
+          retention-days: 14
 
   # Native Windows x64 validation (x64mingw: Zig + MinGW-w64 UCRT + dlltool
   # DLL import stubs; requires no MSVC or Windows SDK installation).
@@ -278,57 +402,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache Zig and Roc toolchains for Windows x64
-        id: win-tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig
-            ${{ runner.temp }}/roc
-          key: win-tools-v1-roc-0.1.0-${{ hashFiles('scripts/native-deps.json') }}
-
-      - name: Install Zig from scripts/native-deps.json
-        shell: pwsh
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP "zig"
-          $zigExe = Get-ChildItem $dest -Recurse -Filter zig.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (!$zigExe) {
-            $deps = Get-Content scripts/native-deps.json -Raw | ConvertFrom-Json
-            $ver = $deps.zig_version
-            $index = Invoke-RestMethod -Uri 'https://ziglang.org/download/index.json'
-            $entry = $index.$ver.'x86_64-windows'
-            if (!$entry) { throw "Zig $ver x86_64-windows entry not found" }
-            $zip = Join-Path $env:RUNNER_TEMP "zig-$ver.zip"
-            Invoke-WebRequest -Uri $entry.tarball -OutFile $zip
-            $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $entry.shasum.ToLowerInvariant()) { throw "Zig checksum mismatch: $actual" }
-            Expand-Archive -Path $zip -DestinationPath $dest -Force
-            $zigExe = Get-ChildItem $dest -Recurse -Filter zig.exe | Select-Object -First 1
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $zigExe.DirectoryName
-
-      - name: Install Roc 0.1.0 for Windows x64
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP "roc"
-          $rocExe = Get-ChildItem $dest -Recurse -Filter roc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (!$rocExe) {
-            $release = gh api repos/roc-lang/roc/releases/tags/0.1.0 | ConvertFrom-Json
-            $asset = $release.assets | Where-Object { $_.name -match 'windows_x86_64.*\.zip$' } | Select-Object -First 1
-            if (!$asset) { throw 'Windows x64 asset not found in Roc 0.1.0 release' }
-            $zip = Join-Path $env:RUNNER_TEMP $asset.name
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
-            if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
-              $want = $asset.digest.Substring(7).ToLowerInvariant()
-              $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-              if ($got -ne $want) { throw "Roc checksum mismatch: $got != $want" }
-            }
-            Expand-Archive -Path $zip -DestinationPath $dest -Force
-            $rocExe = Get-ChildItem $dest -Recurse -Filter roc.exe | Select-Object -First 1
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $rocExe.DirectoryName
+      - name: Install Zig and Roc
+        uses: ./.github/actions/windows-tools
 
       - name: Build Windows x64 host, runtime, and DLL import stubs
         shell: pwsh
@@ -337,6 +412,8 @@ jobs:
       - name: Run native Zig unit and supervisor lifecycle tests
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           zig test -target x86_64-windows-gnu src/allocation_bookkeeping.zig -lc
           zig test -target x86_64-windows-gnu src/observation.zig
           zig test -target x86_64-windows-gnu src/goals.zig
@@ -352,6 +429,8 @@ jobs:
       - name: Run platform, model, and solver expect tests
         shell: pwsh
         run: |
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           roc check platform/main.roc
           roc test platform/main.roc
           roc test tests/model/main.roc
@@ -359,12 +438,30 @@ jobs:
           roc test tests/solve/proofs/main.roc
           roc test tests/solve/validate/main.roc
 
+      - name: Try the bug that each example names
+        shell: pwsh
+        run: roc scripts/test_examples.roc --operation bugs
+
       - name: Build and run representative Windows targets
         shell: pwsh
         run: |
-          roc build --fuzz --output=out/ci/list.exe examples/listConcatLength.roc
+          # Stop at the first program that fails, not only at the last.
+          $PSNativeCommandUseErrorActionPreference = $true
+          roc build --fuzz --output=out/ci/list.exe tests/targets/properties/listConcatLength.roc
           ./out/ci/list.exe check
           ./out/ci/list.exe run --time=1 --report-dir=out/ci/list_rep
+          # Coverage feedback must work: this finds planted bugs and goal
+          # witnesses in a fixed number of attempts, and reduces a corpus.
+          roc scripts/test_targets.roc --operation=seed --target=coverageGuided --target=engineBoundary --target=qualityGoals --target=qualityLifetimes --target=qualitySuite
+          roc scripts/test_targets.roc --operation=serve
+          roc scripts/test_targets.roc --operation=verdicts
+          roc scripts/test_targets.roc --operation=bench
+          # Every command that roc-star offers, in Git Bash and PowerShell.
+          roc scripts/test_commands.roc
+          # Models that test nothing must say so.
+          roc scripts/test_models.roc
+          # The host must report what an input leaves allocated.
+          roc scripts/test_leaks.roc
           roc build --fuzz --output=out/ci/goals.exe tests/targets/fixtures/qualityGoals.roc
           $uDir = "out/ci/path with spaces/café_日本語"
           New-Item -ItemType Directory -Force $uDir | Out-Null
@@ -372,10 +469,22 @@ jobs:
           roc build --opt=speed --output=out/ci/suite.exe tests/targets/fixtures/suiteVerification.roc
           ./out/ci/suite.exe suite "--db=$uDir/suite.sqlite" --certify
 
+      # Steps of their own, which run although an earlier one failed: that
+      # failure must not hide what else a user would notice.
+      - name: Look for what users rely on and no behaviour test names
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: roc scripts/check_promises.roc
+
+      - name: Check what each command promises, on programs with a known answer
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: roc scripts/test_behaviours.roc
+
   required:
     name: CI required
     if: always()
-    needs: [check, native-sanitizers, host-bindings, recipe, bundle, test, windows-x64]
+    needs: [check, native-sanitizers, host-bindings, recipe, bundle, test, report, dashboard, windows-x64]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:

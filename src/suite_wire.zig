@@ -3,6 +3,7 @@
 //! on exec. The supervisor commits complete frames, independently of exit.
 const std = @import("std");
 const native = @import("native.zig");
+const verdicts = @import("verdict.zig");
 
 pub const max_payload = 64 * 1024 * 1024;
 pub const header_size = 8;
@@ -88,19 +89,46 @@ pub fn detachForProbeChild() void {
     fd = null;
 }
 
+/// End the worker, and say why on the line that the supervisor takes the
+/// target's reason from.
+fn stop(comptime fmt: []const u8, args: anytype) noreturn {
+    var buffer: [512]u8 = undefined;
+    const line = std.fmt.bufPrint(&buffer, verdicts.worker_mark ++ fmt ++ "\n", args) catch verdicts.worker_mark ++ "the worker could not report to the suite\n";
+    _ = native.write(2, line.ptr, line.len);
+    std.c._exit(2);
+}
+
+/// The most bytes one message may hold. A test lowers it with
+/// ROC_STAR_SUITE_MESSAGE_LIMIT, in bytes; nothing raises it.
+pub fn messageLimit() usize {
+    const lower = std.c.getenv("ROC_STAR_SUITE_MESSAGE_LIMIT") orelse return max_payload;
+    return @min(max_payload, std.fmt.parseUnsigned(usize, std.mem.span(lower), 10) catch stop("ROC_STAR_SUITE_MESSAGE_LIMIT needs a whole number of bytes", .{}));
+}
+
+fn checkLength(tag: Tag, length: usize) void {
+    const limit = messageLimit();
+    if (length > limit) stop("the {s} message to the suite holds {d} bytes, over the limit of {d}", .{ @tagName(tag), length, limit });
+}
+
 fn write(channel: c_int, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
         const n = native.write(channel, left.ptr, left.len);
         if (!native.windows and n < 0 and std.posix.errno(n) == .INTR) continue;
-        if (n <= 0) std.c._exit(2);
+        if (n <= 0) stop("the suite stopped reading what its worker reports", .{});
         left = left[@intCast(n)..];
     }
 }
 
+/// Set by a run outside a suite that reports on its own rows.
+pub var observer: ?*const fn (Tag, []const u8) void = null;
+
 pub fn emitRaw(tag: Tag, payload: []const u8) void {
-    const channel = fd orelse return;
-    if (payload.len > max_payload) std.c._exit(2);
+    const channel = fd orelse {
+        if (observer) |observe| observe(tag, payload);
+        return;
+    };
+    checkLength(tag, payload.len);
     var header: [header_size]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], @backingInt(tag), .little);
     std.mem.writeInt(u32, header[4..8], @intCast(payload.len), .little);
@@ -111,7 +139,7 @@ pub fn emitRaw(tag: Tag, payload: []const u8) void {
 pub fn emit(tag: Tag, value: anytype) void {
     if (!active()) return;
     const gpa = std.heap.c_allocator;
-    const bytes = std.json.Stringify.valueAlloc(gpa, value, .{}) catch std.c._exit(2);
+    const bytes = std.json.Stringify.valueAlloc(gpa, value, .{}) catch stop("out of memory for the {s} message to the suite", .{@tagName(tag)});
     defer gpa.free(bytes);
     emitRaw(tag, bytes);
 }
@@ -120,7 +148,7 @@ pub fn emit(tag: Tag, value: anytype) void {
 pub fn emitWitness(bytes: []const u8, shown: ?[]const u8) void {
     const channel = fd orelse return;
     const shown_text = shown orelse "";
-    if (bytes.len + shown_text.len + 4 > max_payload) std.c._exit(2);
+    checkLength(.profile_witness, bytes.len + shown_text.len + 4);
     var header: [header_size + 4]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], @backingInt(Tag.profile_witness), .little);
     std.mem.writeInt(u32, header[4..8], @intCast(bytes.len + shown_text.len + 4), .little);

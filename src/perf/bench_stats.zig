@@ -327,6 +327,8 @@ pub const Growth = struct {
     /// more than 0.5: that slope, from size `top_from` to `max_size`.
     top_slope: f64 = 0,
     top_from: f64 = 0,
+    /// The steepest slope that two standard errors allow between those sizes.
+    top_high: f64 = 0,
     /// For `.exponential`: the factor one unit of size multiplies the cost
     /// by. For `.irregular`: the largest cost over the smallest.
     base: f64 = 0,
@@ -454,6 +456,13 @@ fn leastSquares(xs: []const f64, ys: []const f64) ?Ls {
 /// tolerance through the best fit's reduced chi-square instead.
 pub const noise_floor = 0.002;
 
+/// Relative noise a caller adds to a time: how far medians of the same case
+/// differ between processes, which the spread of the runs in one process does
+/// not show. In 15 launches of 59 unchanged cases on a shared machine the
+/// medians varied by 2% at the least and 7% typically (one standard deviation),
+/// while the runs of one launch put the error of its median at 0.25%.
+pub const time_noise = 0.02;
+
 /// How much worse than the best fit (in chi-square) a shape may fit and
 /// still be accepted: about two standard errors.
 const tolerance = 4.0;
@@ -510,6 +519,67 @@ fn chi2Of(p: Points, g: []const f64, a: f64, b: f64) f64 {
 
 const max_points = 64;
 
+/// A value measured in rounds, and its relative standard error.
+pub const Estimate = struct { value: f64 = 0, err: f64 = 0 };
+
+/// What the rounds of one case were seen to differ by (one standard
+/// deviation), for a sweep in which no case has two.
+const unseen_spread = 0.1;
+
+/// Each case's estimate from its rounds, which are sorted: their median. A few
+/// rounds of one case say little about how much rounds differ, so all cases of
+/// the sweep do; a case whose own rounds differ by more has its own error.
+pub fn fromRounds(cases: []const []f64, estimates: []Estimate) void {
+    var squares: f64 = 0;
+    var freedom: f64 = 0;
+    for (cases, estimates) |rounds, *e| {
+        e.* = .{};
+        if (rounds.len == 0) continue;
+        std.mem.sort(f64, rounds, {}, std.sort.asc(f64));
+        e.value = (rounds[rounds.len / 2] + rounds[(rounds.len - 1) / 2]) / 2;
+        if (rounds.len < 2 or rounds[0] <= 0) continue;
+        e.err = spreadOf(rounds);
+        const free: f64 = @floatFromInt(rounds.len - 1);
+        squares += e.err * e.err * free;
+        freedom += free;
+    }
+    const shared = if (freedom > 0) @sqrt(squares / freedom) else unseen_spread;
+    for (cases, estimates) |rounds, *e| if (rounds.len > 0) {
+        // 1.2533: a median is that much less certain than a mean.
+        e.err = 1.2533 * @max(shared, e.err) / @sqrt(@as(f64, @floatFromInt(rounds.len)));
+    };
+}
+
+/// The standard deviation of positive values, relative to them.
+pub fn spreadOf(values: []const f64) f64 {
+    var mean: f64 = 0;
+    for (values) |v| mean += @log(v) / @as(f64, @floatFromInt(values.len));
+    var squares: f64 = 0;
+    for (values) |v| squares += (@log(v) - mean) * (@log(v) - mean);
+    return @sqrt(squares / @as(f64, @floatFromInt(values.len - 1)));
+}
+
+/// The fewest different sizes above 1 that show how a cost grows, and how many
+/// times the smallest the largest must be. Every growth of a benchmark needs
+/// them.
+pub const min_sizes = 4;
+pub const min_span = 4;
+
+/// Whether these sizes, of which those up to 1 do not count, are enough to
+/// measure a growth.
+pub fn enoughSizes(sizes: []const f64) bool {
+    var distinct: usize = 0;
+    var least = std.math.inf(f64);
+    var most: f64 = 0;
+    for (sizes, 0..) |size, i| {
+        if (size <= 1) continue;
+        least = @min(least, size);
+        most = @max(most, size);
+        distinct += @intFromBool(std.mem.indexOfScalar(f64, sizes[0..i], size) == null);
+    }
+    return distinct >= min_sizes and most >= min_span * least;
+}
+
 /// Fit cost against size, assuming `noise_floor` relative noise per point.
 pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {
     return fitWithNoise(sizes, costs, null);
@@ -517,9 +587,17 @@ pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {
 
 /// Fit cost against size. `noise` is each point's relative standard error
 /// (the spread of its runs, or the sampling error of a profile share), to
-/// which `noise_floor` is added. Needs three points with positive size
-/// spanning a factor of four; a point with no cost is left out.
+/// which `noise_floor` is added. Null without `enoughSizes`; a point with no
+/// cost is left out.
 pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
+    var measured: [max_points]f64 = undefined;
+    var count: usize = 0;
+    for (sizes, costs) |size, cost| {
+        if (size <= 1 or cost <= 0 or !std.math.isFinite(cost) or count == max_points) continue;
+        measured[count] = size;
+        count += 1;
+    }
+    if (!enoughSizes(measured[0..count])) return null;
     var full = fitOnce(sizes, costs, noise) orelse return null;
     // Shapes beyond the polynomials are whole verdicts on their own.
     if (full.low == .exponential or full.low == .irregular or (full.low == .exponential_or_worse and full.power >= max_power - 0.01)) return full;
@@ -536,7 +614,7 @@ pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64)
         if (sz <= 1 or c <= 0) continue;
         if (smallest == null or sz < sizes[smallest.?]) smallest = i;
     }
-    if (full.points < 4 or sizes.len > max_points) return full;
+    if (sizes.len > max_points) return full;
     var ts: [max_points]f64 = undefined;
     var tc: [max_points]f64 = undefined;
     var tn: [max_points]f64 = undefined;
@@ -578,7 +656,6 @@ fn stepOf(sizes: []const f64, costs: []const f64, g: Growth) ?[2]f64 {
         ys[k] = c;
         k += 1;
     }
-    if (k < 3) return null;
     // Sizes arrive sorted from the bench; sort anyway (insertion sort).
     for (1..k) |i| {
         var j = i;
@@ -602,6 +679,8 @@ fn stepOf(sizes: []const f64, costs: []const f64, g: Growth) ?[2]f64 {
     return .{ ns[at], ns[at + 1] };
 }
 
+/// `fitWithNoise` also asks this without the smallest size, so it takes one
+/// size fewer than `min_sizes`.
 fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
     var ns: [max_points]f64 = undefined;
     var ys: [max_points]f64 = undefined;
@@ -627,7 +706,7 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
             max_cost = c;
         }
     }
-    if (k < 3 or max_size < 4 * min_size) return null;
+    if (k < min_sizes - 1 or max_size < min_span * min_size) return null;
     const loglog = leastSquares(lx[0..k], ly[0..k]) orelse return null;
     const p: Points = .{ .n = ns[0..k], .y = ys[0..k], .w = ws[0..k] };
     var g: [max_points]f64 = undefined;
@@ -749,7 +828,7 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
             .fixed_share = if (max_cost > 0) @min(f.fixed / max_cost, 1) else 0,
             .misfit = best.chi2 / dof,
             .max_cost = max_cost,
-        }, ns[0..k], ys[0..k]);
+        }, ns[0..k], ys[0..k], ws[0..k]);
     }
     // No named shape fits: report the free power with its own coefficient.
     const class = Class.ofFreePower(best_k);
@@ -771,12 +850,13 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         .misfit = best.chi2 / dof,
         .max_cost = max_cost,
         .free = true,
-    }, ns[0..k], ys[0..k]);
+    }, ns[0..k], ys[0..k], ws[0..k]);
 }
 
 /// Note when the slope between the two largest sizes departs from the fit
-/// (a search budget saturating, a cache filling).
-fn withTopSlope(g: Growth, ns: []const f64, ys: []const f64) Growth {
+/// (a search budget saturating, a cache filling), and how steep it may be.
+/// `ws` weights each cost by its inverse variance.
+fn withTopSlope(g: Growth, ns: []const f64, ys: []const f64, ws: []const f64) Growth {
     var out = g;
     var a: usize = 0;
     var b: usize = 0;
@@ -788,6 +868,8 @@ fn withTopSlope(g: Growth, ns: []const f64, ys: []const f64) Growth {
     };
     if (a == b or ys[a] <= 0 or ys[b] <= 0) return out;
     const local = @log(ys[b] / ys[a]) / @log(ns[b] / ns[a]);
+    const err = @sqrt(1 / (ws[a] * ys[a] * ys[a]) + 1 / (ws[b] * ys[b] * ys[b]));
+    out.top_high = local + 2 * err / @log(ns[b] / ns[a]);
     if (@abs(local - g.power) > 0.5) {
         out.top_from = ns[a];
         out.top_slope = local;
@@ -1183,4 +1265,23 @@ test "bootstrap intervals preserve odd and even median distributions" {
         try std.testing.expect(ci[1] > 510 and ci[1] < 550);
         try std.testing.expectEqual(ci, bootstrapMedian(ordered));
     }
+}
+
+test "a growth takes four different sizes, the largest four times the smallest" {
+    for ([_]struct { []const f64, bool }{
+        .{ &.{ 1000, 4000 }, false },
+        .{ &.{ 1000, 2000, 4000 }, false },
+        .{ &.{ 1000, 2000, 3000, 4000 }, true },
+        .{ &.{ 1000, 2000, 3000, 3900 }, false },
+        .{ &.{ 1000, 1000, 2000, 4000 }, false },
+        .{ &.{ 1, 2, 4, 8 }, false },
+        .{ &.{ 1, 2, 4, 8, 16 }, true },
+        .{ &.{}, false },
+    }) |case| {
+        const sizes, const enough = case;
+        try std.testing.expectEqual(enough, enoughSizes(sizes));
+        try std.testing.expectEqual(enough, fit(sizes, sizes) != null);
+    }
+    // A size without a cost was not measured.
+    try std.testing.expectEqual(null, fit(&.{ 1000, 2000, 4000, 8000 }, &.{ 10, 0, 40, 80 }));
 }

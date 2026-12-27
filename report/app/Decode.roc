@@ -36,6 +36,87 @@ Decode := [].{
 	rows : Decode.Slice, Str -> List(Decode.Row)
 	rows = |data, key| data.find_first(|(k, _)| k == key).map_ok(|(_, list)| list) ?? []
 
+	## Since 0.12 a bench fits the growth of time to the CPU time of each case
+	## and calls that cost `ns`, the name of the wall time of the runs. Here the
+	## two costs have two names, so that no view puts the growth of one beside
+	## the measurements of the other. Older recordings fitted the wall time.
+	with_cpu_time : Decode.Slice -> Decode.Slice
+	with_cpu_time = |data| {
+		timed = Decode.rows(data, "cases").keep_if(|c| (Decode.number(c, "cpu_ns") ?? 0) > 0)
+		if timed.is_empty() {
+			return data
+		}
+		costs = timed.map(
+			|c| {
+				median = Decode.number(c, "cpu_ns") ?? 0
+				# The error is relative: one standard error of the rounds.
+				reach = 1.96 * median * (Decode.number(c, "cpu_ns_error") ?? 0)
+				[
+					("case_id", Decode.text(c, "case_id")),
+					("metric", "cpu_ns"),
+					("n", Decode.text(c, "cpu_rounds")),
+					("median", Decode.text(c, "cpu_ns")),
+					("ci_low", (median - reach).to_str()),
+					("ci_high", (median + reach).to_str()),
+				]
+			},
+		)
+		renamed = |row, column| row.map(
+			|(key, value)| if key == column and value == "ns" {
+				(key, "cpu_ns")
+			} else {
+				(key, value)
+			},
+		)
+		data.map(
+			|(name, found)| match name {
+				"metrics" => (name, costs.concat(found))
+				"growth" => (name, found.map(|r| renamed(r, "metric")))
+				"run_meta" => (name, found.map(|r| renamed(r, "headline_metric")))
+				_ => (name, found)
+			},
+		)
+	}
+
+	expect {
+		named = |data, section, column| Decode.rows(data, section).map(|r| Decode.text(r, column))
+		data = |cpu| [
+			("run_meta", [[("headline_metric", "ns")]]),
+			("cases", [[("case_id", "1"), ("cpu_ns", cpu), ("cpu_ns_error", "0.01"), ("cpu_rounds", "5")]]),
+			("metrics", [[("case_id", "1"), ("metric", "ns"), ("median", "200")]]),
+			("growth", [[("metric", "ns")], [("metric", "alloc_bytes")]]),
+		]
+		new = Decode.with_cpu_time(data("100"))
+		named(new, "growth", "metric") == ["cpu_ns", "alloc_bytes"]
+			and named(new, "metrics", "metric") == ["cpu_ns", "ns"]
+			and named(new, "metrics", "median") == ["100", "200"]
+			and named(new, "run_meta", "headline_metric") == ["cpu_ns"]
+			and Decode.with_cpu_time(data("")) == data("")
+	}
+
+	## Sections this page needs that the server did not send. The server sends
+	## every section, empty when the recording has no such data, so an absent
+	## one is a fault to show and never the same as "none".
+	## Which address an answer is for. `Api.from` writes it.
+	subject : Decode.Slice -> Str
+	subject = |data| Decode.text(Decode.first(data, "answer_for"), "path")
+
+	missing : Decode.Slice, List(Str) -> List(Str)
+	missing = |data, keys| keys.keep_if(|key| data.find_first(|(k, _)| k == key).is_err())
+
+	expect Decode.missing([("target", []), ("claims", [])], ["target", "claims", "commands"]) == ["commands"]
+
+	## A column written only by newer versions of roc-star.
+	recorded : Decode.Row, Str -> Str
+	recorded = |row, key| {
+		value = Decode.text(row, key)
+		if value.is_empty() {
+			"Not recorded"
+		} else {
+			value
+		}
+	}
+
 	first : Decode.Slice, Str -> Decode.Row
 	first = |data, key| Decode.rows(data, key).first() ?? []
 
@@ -50,19 +131,23 @@ Decode := [].{
 	}
 
 	related_links : Decode.Slice -> List(Decode.RelatedLink)
-	related_links = |data| Decode.rows(data, "related_links").map(|row| {
-		link_id: Decode.text(row, "link_id"),
-		link_kind: Decode.text(row, "link_kind"),
-		direction: Decode.text(row, "direction"),
-		note: Decode.text(row, "note"),
-		peer_target_id: Decode.uint(row, "peer_target_id"),
-		peer_name: Decode.text(row, "peer_name"),
-		peer_kind: Decode.text(row, "peer_kind"),
-		peer_status: Decode.text(row, "peer_status"),
-		peer_trust_level: Decode.text(row, "peer_trust_level"),
-		peer_mutation_score_pct: Decode.number(row, "peer_mutation_score_pct"),
-	})
+	related_links = |data| Decode.rows(data, "related_links").map(
+		|row| {
+			link_id: Decode.text(row, "link_id"),
+			link_kind: Decode.text(row, "link_kind"),
+			direction: Decode.text(row, "direction"),
+			note: Decode.text(row, "note"),
+			peer_target_id: Decode.uint(row, "peer_target_id"),
+			peer_name: Decode.text(row, "peer_name"),
+			peer_kind: Decode.text(row, "peer_kind"),
+			peer_status: Decode.text(row, "peer_status"),
+			peer_trust_level: Decode.text(row, "peer_trust_level"),
+			peer_mutation_score_pct: Decode.number(row, "peer_mutation_score_pct"),
+		},
+	)
 
+	## The links of one check. The answer for the whole run, which mutants use,
+	## has every link once and leaves the other end to be looked up.
 	describe : Scan.Problem -> Str
 	describe = |Bad(at, why)| "Invalid response at byte ${at.to_str()}. ${why}."
 
@@ -79,25 +164,45 @@ Decode := [].{
 	}
 
 	read_row : List(U8), U64 -> Try({ value : Decode.Row, at : U64 }, Scan.Problem)
-	read_row = |src, at| Scan.object(src, at, [], |fields, name, b, i| {
-		v = Decode.read_value(b, i)?
-		Ok({ value: fields.append((name, v.value)), at: v.at })
-	})
+	read_row = |src, at| Scan.object(
+		src,
+		at,
+		[],
+		|fields, name, b, i| {
+			v = Decode.read_value(b, i)?
+			Ok({ value: fields.append((name, v.value)), at: v.at })
+		},
+	)
 
 	slice : Str -> Try(Decode.Slice, Str)
-	slice = |body| Scan.object(body.to_utf8(), 0, [], |sections, name, src, at| {
-		rs = Scan.array(src, at, [], |list, b, i| {
-			r = Decode.read_row(b, i)?
-			Ok({ value: list.append(r.value), at: r.at })
-		})?
-		Ok({ value: sections.append((name, rs.value)), at: rs.at })
-	}).map_ok(|decoded| decoded.value).map_err(Decode.describe)
+	slice = |body| Scan.object(
+		body.to_utf8(),
+		0,
+		[],
+		|sections, name, src, at| {
+			rs = Scan.array(
+				src,
+				at,
+				[],
+				|list, b, i| {
+					r = Decode.read_row(b, i)?
+					Ok({ value: list.append(r.value), at: r.at })
+				},
+			)?
+			Ok({ value: sections.append((name, rs.value)), at: rs.at })
+		},
+	).map_ok(|decoded| decoded.value).map_err(Decode.describe)
 
 	values : List(U8), U64 -> Try({ value : List(Str), at : U64 }, Scan.Problem)
-	values = |src, at| Scan.array(src, at, [], |xs, b, i| {
-		v = Decode.read_value(b, i)?
-		Ok({ value: xs.append(v.value), at: v.at })
-	})
+	values = |src, at| Scan.array(
+		src,
+		at,
+		[],
+		|xs, b, i| {
+			v = Decode.read_value(b, i)?
+			Ok({ value: xs.append(v.value), at: v.at })
+		},
+	)
 
 	list_text : Str -> List(Str)
 	list_text = |json| (Decode.values(json.to_utf8(), 0).map_ok(|r| r.value)) ?? []
@@ -111,21 +216,38 @@ Decode := [].{
 	## Only the query editor needs to distinguish a null from an empty string.
 	## Named report rows retain their usual empty-field convention.
 	sql_cells : Str -> Try(Decode.SqlResult(Decode.SqlCell), Str)
-	sql_cells = |body| Decode.sql_with(body, |value, is_null| if is_null { Null } else { Value(value) })
+	sql_cells = |body| Decode.sql_with(
+		body,
+		|value, is_null| if is_null {
+			Null
+		} else {
+			Value(value)
+		},
+	)
 
 	sql_with : Str, (Str, Bool -> a) -> Try(Decode.SqlResult(a), Str)
 	sql_with = |body, cell| {
 		blank = { columns: [], rows: [], elapsed_ms: 0, truncated: False }
 		read_field = |result, name, src, at| match name {
 			"columns" => Decode.values(src, at).map_ok(|v| { value: { ..result, columns: v.value }, at: v.at })
-			"rows" => Scan.array(src, at, [], |list, b, i| {
-				row_ = Scan.array(b, i, [], |cells, bytes, j| {
-					v = Decode.read_value(bytes, j)?
-					is_null = Scan.peek(bytes, Scan.ws(bytes, j)) == 'n'
-					Ok({ value: cells.append(cell(v.value, is_null)), at: v.at })
-				})?
-				Ok({ value: list.append(row_.value), at: row_.at })
-			}).map_ok(|v| { value: { ..result, rows: v.value }, at: v.at })
+			"rows" => Scan.array(
+				src,
+				at,
+				[],
+				|list, b, i| {
+					row_ = Scan.array(
+						b,
+						i,
+						[],
+						|cells, bytes, j| {
+							v = Decode.read_value(bytes, j)?
+							is_null = Scan.peek(bytes, Scan.ws(bytes, j)) == 'n'
+							Ok({ value: cells.append(cell(v.value, is_null)), at: v.at })
+						},
+					)?
+					Ok({ value: list.append(row_.value), at: row_.at })
+				},
+			).map_ok(|v| { value: { ..result, rows: v.value }, at: v.at })
 			"elapsed_ms" => Scan.uint(src, at).map_ok(|v| { value: { ..result, elapsed_ms: v.value }, at: v.at })
 			"truncated" => Scan.bool(src, at).map_ok(|v| { value: { ..result, truncated: v.value }, at: v.at })
 			_ => Scan.skip(src, at).map_ok(|end| { value: result, at: end })
@@ -141,13 +263,19 @@ Decode := [].{
 
 	error_message : Str -> Str
 	error_message = |body|
-		(Scan.object(body.to_utf8(), 0, "", |message, name, src, at|
-			if name == "error" {
-				Scan.str(src, at)
-			} else {
-				Scan.skip(src, at).map_ok(|end| { value: message, at: end })
-			}
-		).map_ok(|result| result.value)) ?? ""
+		(
+			Scan.object(
+				body.to_utf8(),
+				0,
+				"",
+				|message, name, src, at|
+					if name == "error" {
+						Scan.str(src, at)
+					} else {
+						Scan.skip(src, at).map_ok(|end| { value: message, at: end })
+					},
+			).map_ok(|result| result.value)
+		) ?? ""
 
 	expect Decode.slice("{\"t\":[{\"value\":\"18446744073709551615\",\"empty\":null}]}") == Ok([("t", [[("value", "18446744073709551615"), ("empty", "")]])])
 	expect Decode.sql("{\"columns\":[\"x\"],\"rows\":[[0]],\"elapsed_ms\":1,\"truncated\":true}") == Ok({ columns: ["x"], rows: [["0"]], elapsed_ms: 1, truncated: True })

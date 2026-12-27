@@ -48,7 +48,7 @@ roc build --fuzz formats.roc --output=formats
 
 When a sub-system combines proofs, models, properties, traces, and workloads
 under one name, `Star.spec_suite` packages them from a single
-`SpecBundleConfig` record (see `examples/midpoint.roc`):
+`SpecBundleConfig` record:
 
 [source,roc]
 ----
@@ -199,11 +199,8 @@ Keep the compiler version and build mode consistent whenever you compare
 allocation baselines or benchmark numbers. Single-target executables need no
 `--target` selector.
 
-Runnable suite examples: `examples/multipleTargets/main.roc` groups
-collection and text fuzz properties from separate modules;
-`examples/numberFormats.roc` groups signed and unsigned decimal round trips;
-and `examples/bench/jsonBench.roc` pairs a fuzz property with `Bench.workload`
-and `Bench.scenario` targets.
+For a runnable suite, `examples/invoiceSuite/` checks one module with a proof, a
+fuzz property and a `Bench.workload`.
 
 Each property in a suite keeps its own declared examples, corpus encoding,
 allocation baseline, and report identity. `--target=NAME` propagates across
@@ -237,12 +234,13 @@ Common `suite` options:
 `--only=solve,model` or `--only=bench`.
 `--target=NAME`:: Run only one named target from the suite.
 `--time=SECONDS`:: Set the duration of each fuzz campaign.
-`--timeout=SECONDS`:: Bound each target's execution time.
+`--timeout=SECONDS`:: Bound the time on the clock that each target may take.
 `--certify`:: Force independent Binary LRAT proof checking for every `Solve` and
 symbolic `Model` claim in the suite, including proofs above the default
 `certify: Auto` clause cap (equivalent to setting `ROC_STAR_SOLVE_CERTIFY=1`).
-`--sentinel`:: Remeasure the smallest benchmark case at the end of a sweep to
-check for machine timing drift.
+`--sentinel`:: Report how much the speed of the machine changed between the first
+and the last round of a benchmark: the mean change over its cases, when it is
+larger than three times its standard error. The suite adds a caveat above 5%.
 `--source-dir=DIR`:: Add a source lookup root for the `Bench` and `Profile`
 source views.
 `--crash-probes=MODE`:: Control supervised crash-contract isolation (`auto`,
@@ -266,25 +264,127 @@ even when the solver found no counterexample. See
 xref:quality.adoc#coverage-limits[Coverage limits] for how to interpret these
 results.
 
+`Ctrl-C` ends the suite with exit code 130 and keeps what it has recorded.
+Checks that it did not start or finish are listed as `not run`: they are neither
+passes nor failures. The suite, its workers and the live report always end
+together, also when the suite is killed. To keep a suite running after you close
+the terminal, start it with `nohup`.
+
 Open the browser report with `TARGET serve results.sqlite`:
 
-* Start with *Needs attention*. In *Checks*, search for a target or module and
-  filter by outcome and type. The match count changes as you filter; the
-  headline still describes the entire run. Use *Reset filters* to see every
-  target.
-* Open a check to inspect its evidence. The arrows beside its name step through
-  the full run in execution order. *All checks* returns to your filtered list.
-  *Coverage by module* shows which kinds of checks each module has.
-* For a proof, check the certificate and look for `Vacuous`,
-  `Vacuity incomplete` or `Necessity skipped`. For a state machine, check the
-  search extent and any reduction assumptions, and follow a paired fuzz link to
-  see the inputs it exercised. A fuzz target with findings opens on *Failures*,
-  where you can inspect the saved input, copy its replay command, and compare
-  original and minimized bytes when both were saved.
-* Use *Query data (SQL)* to inspect the saved rows. Select *Repair queue* or
-  *Missed fuzz goals* to run a preset immediately. To run an edited `SELECT`,
+* The headline counts the targets that need attention, and each result beside it
+  is a filter: click it to list those targets, and click it again to list all.
+* Each target has a number, which is its `target_id` in this recording. The list,
+  the filters and the arrows never change it. To find a target in another
+  recording, use its name and kind.
+* Filter by kind and result, or search for a name, module, result or number, such
+  as `#07`. *Order* can put the targets that need attention first. *Reset filters*
+  shows every target again.
+* The strip has one mark for each target and stays in sight. Marks that the
+  filters leave out are dim. With the focus on a mark, the left and right arrow
+  keys, Home and End go to other marks, and Enter opens the target.
+* A wide window shows the selected target beside the list. *Expand* gives it the
+  whole width, and *Show list* or Escape brings the list back. On a phone a target
+  has its own page, and *← Targets* returns to the list. The arrows step through
+  the list as it is filtered and ordered.
+* Read a target from the top: the result in one sentence, the evidence, what to do
+  next, what was not checked, then details. When a limit could change or distort
+  the result, such as an instrumented build, it is named beside the result.
+* Below the list, *Limits across all targets* names what the run left out and links
+  the targets that share a limit, and *About this run* has the slowest ones. *Run
+  details* has the time, the machine and the versions. *By module* shows which
+  kinds of target each module has.
+* For a fuzz target, check how many random inputs it kept and which goals
+  they reached. An example can reach a goal before exploration starts, so
+  the goal table can show a hit without a timed mark on the chart.
+* For a benchmark, choose a case from the list or the chart. The chart
+  opens on the cost that went over its declared limit, if one did.
+* For a profile with several inputs, a live report can measure some of them again.
+  Drag across them in the chart, or tick them in *Saved inputs table*, then choose
+  *Profile … selected inputs* under *What to do next*. A saved report
+  shows the inputs without this offer.
+* For a state machine, *States and events* draws the states and the events
+  between them for up to 60 states and 180 transitions. The table lists every
+  transition at any size. A failure shows a small graph first, with the step
+  that fails in red, and the same path as a list below it.
+* *What to do next* first says what to look at or decide after a failure, then
+  has the most useful command for this recording; *Other commands* has the rest. Choose *PowerShell* or
+  *Bash* when both are offered; the browser remembers the choice. It also links
+  the related targets and those of the same name. The same name does not mean
+  that they use the same inputs. For a broken rule or a refuted claim it can also
+  offer a test template. Replace `your_machine` or `your_claim` with the name in
+  your code, and the test fails until the fault is fixed. A test for a claim
+  holds one input. Run the proof again to cover the others.
+* A claim that only compares one input with a constant, such as `x.lt(200)`, also
+  shows every value of the declared range that breaks it. For any other claim the
+  page shows the input that was found, and does not say whether it is the only one.
+* The address keeps the open tab, so you can bookmark or reload it. It also
+  holds the access key of this server, so do not share it.
+* Use *Query with SQL* to inspect the saved rows. Select *Targets needing
+  attention* or *Unreached and unevaluated goals* to run a preset immediately.
+  The first query lists recorded findings, errors and inconclusive results.
+  The *Needs attention* filter also flags incomplete evidence, such as an
+  older recording that reports success without any inputs to support it.
+  `stored_kind` is the value to use in `WHERE`, and `display_kind` is the word on
+  the pages. In the list of goals, `evaluation` tells a goal that was searched
+  for and missed from one that nothing evaluated. To run an edited `SELECT`,
   choose *Run query*, press Command+Enter on macOS, or press Ctrl+Enter on
-  Linux. *Restore last query* recovers the SQL that produced the current table.
+  Linux or Windows. *Revert to displayed query* recovers the SQL that produced
+  the current table. A query that you wrote is kept when a preset replaces it:
+  *Restore saved draft* brings it back.
+
+The words describe how much was shown:
+
+[cols="1,3",options="header"]
+|===
+|Result |Meaning
+
+|Proved
+|A solver proof covers every input in the declared ranges, or every state.
+
+|Passed
+|The target did everything it set out to do and found no failure. A fuzz target
+still tries only some of the possible inputs.
+
+|Failed
+|The target found a failure. The page starts with the evidence.
+
+|Inconclusive
+|The target ended without an answer, for example at a search limit with a goal not
+reached. It is not a pass.
+
+|Stopped early
+|The target did not finish. It is not a pass.
+
+|Evidence incomplete
+|No failure was recorded, but part of the evidence is missing.
+
+|Checked in part, Checked with limits, Measured with limits, Examples only
+|No failure was found, but part of the work was not done or a limit applies. Read
+*What was not checked*. The filter calls all of these *With limits*.
+
+|No recording to replay
+|A trace target has no recording among its examples, so nothing was replayed.
+
+|NIL targets to check
+|The target had nothing to check. It is not a pass.
+
+|Not run
+|The run was over before this target had a result. It is not a pass.
+
+|Running, Pending
+|The suite still runs, and this target is running or waiting.
+
+|No result
+|The recording is still marked as running, and nothing shows whether the suite
+still runs.
+
+|Not recorded
+|The recording does not hold this fact. Older recordings lack some of them.
+|===
+
+A red banner at the top names any section the server did not send.
+Open the recording with the version of roc-star that made it, or a newer one.
 
 Instruction counts use a process-wide hardware counter on macOS and a
 user-space thread counter on Linux; Windows records `no_pmu` and falls back to
@@ -292,7 +392,8 @@ wall time. A single measurement has unknown dispersion.
 
 The finished `results.sqlite` is a self-contained artifact containing captured
 inputs and source text. Finished targets remain recorded even if a later worker
-crashes. `serve` listens on `127.0.0.1` only; pass `--port=N` to pick a port
+crashes. `serve` listens on `127.0.0.1` only; pass `--port=N` to pick a port,
+`--port=0` to let the system pick a free one,
 and `--no-open` to print the URL without launching a browser.
 
 [#sqlite-observatory-views]
@@ -311,21 +412,31 @@ diagnostics, model search extent, acceptance ratios, and recording integrity:
 |One row per target: `seq_order`, `name`, `kind`, `status`, `trust_level`,
 vacuity/necessity/Binary LRAT counts, model extent/reduction/dead-event counts,
 `fuzz_goals_reached`, `fuzz_goals_total`, `mutation_score_pct`,
-`paired_fuzz_name`, and `evidence_summary`.
+`paired_fuzz_name`, `failure_reason`, and `evidence_summary`.
 
 |`v_repair_queue`
 |Actionable targets ordered by `priority`: `target_name`, `kind`, `status`,
-`trust_level`, `repair_class`, `failure_mode`, and `summary_line`.
+`trust_level`, `repair_class`, `failure_mode`, `failure_reason`, and
+`summary_line`.
+
+|`v_not_run`
+|Targets that were not checked, because the run ended first or because they had
+no recorded input: `target_name`,
+`kind`, `status`, and `stopped_by`. `v_repair_queue` leaves them out.
 
 |`v_suite_overview`
 |Execution order and timing: `seq_order`, `name`, `kind`, `module_hint`,
-`status`, `trust_level`, `started_ms`, `duration_ms`, and `summary_line`.
+`status`, `trust_level`, `started_ms`, `duration_ms`, `failure_reason`, and
+`summary_line`.
 
 |`v_spec_mutation_score`
 |Per-mutant-target score (`total_mutants`, `killed_mutants`,
-`survived_mutants`, `crashed_mutants`, `mutation_score_pct`) for
-`model_mutants` and `fuzz_mutants`; `spec_mutants` exposes individual mutant
-rows.
+`survived_mutants`, `crashed_mutants`, `errored_mutants`, `not_run_mutants`,
+`baseline_ok`,
+`mutation_score_pct`) for `model_mutants` and `fuzz_mutants`; `spec_mutants`
+exposes individual mutant rows. The score is `NULL` when the checks do not pass
+without a mutant, because then no mutant is tried, and when the run ended before
+every mutant was tried.
 
 |`v_fuzz_health`, `v_fuzz_goal_gaps`
 |Acceptance/rejection counts, `finding_count`, `finding_kinds`,
@@ -334,7 +445,8 @@ rows.
 
 |`v_model_diagnostics`
 |`mode`, `verdict`, `extent`, `bounded_reason`, `por_mode`, `dedup_mode`,
-`blamed_rules_json`, `unreached_rules_json`, `dead_events_json`,
+`blamed_rules_json`, `unreached_rules_json`, `undecided_rules_json` (rules a
+partial search could not settle), `dead_events_json`,
 `shortest_counterexample_len`.
 
 |`v_solve_bottlenecks`, `v_solve_pressure`
@@ -343,7 +455,7 @@ origin (`fault_label`), `unsat_core_json`, `clause_var_ratio`, `budget_pct`,
 and `props_per_decision`.
 
 |`v_bench_health`, `v_bench_case_summary`, `v_bench_run_health`
-|`failed_cases`, `max_growth_over`, `unsettled_reasons`, `machine_busy`,
+|`failed_cases`, `max_growth_over`, `max_growth_not_judged`, `unsettled_reasons`, `machine_busy`,
 `sentinel_drift`, medians, `iqr`, `mad`, `ci_low`/`ci_high`, `unwind_pct`,
 `ipc`, and `effective_ghz`.
 
@@ -353,7 +465,7 @@ and `props_per_decision`.
 |===
 
 Query these views directly with `sqlite3 -readonly results.sqlite` or inside
-the report's SQL tab:
+the report's *Query with SQL* tab:
 
 [source,sql]
 ----
@@ -363,7 +475,7 @@ FROM v_assurance_summary
 ORDER BY seq_order;
 
 -- 2. Prioritized repair queue (6 repair_class values)
-SELECT priority, repair_class, failure_mode, target_name, summary_line
+SELECT priority, repair_class, failure_mode, target_name, failure_reason
 FROM v_repair_queue;
 
 -- 3. Survived spec mutants that show weak invariants or generators
@@ -381,6 +493,81 @@ WHERE required = 1 AND reached = 0;
 values: `platform_defect` (solver or model `Disagreement` / `InvalidProof`),
 `code_defect`, `spec_or_invariant_defect`, `search_or_generator_blind_spot`,
 `resource_or_horizon_ceiling`, or `artifact_or_environment_drift`.
+
+==== Read partial evidence correctly
+
+`targets.failure_reason` says in one sentence what failed, or why a target did
+not run. It is `NULL` when nothing failed. For a fuzz finding, `fuzz_findings`
+also has the parts: `contract_expected` and `contract_actual` for a crash
+contract, and `budget_metric`, `budget_limit` and `budget_value` for a budget.
+
+`targets.stopped_by` says what ended a target from outside, which is no fault of
+your program: `interrupted` (Ctrl-C), `deadline` (`--timeout`), `signal` (another
+program killed the worker) or `host` (roc-star could not run or record it).
+
+`targets.status` is `nothing_to_check` for a target without a recorded input,
+such as a property without examples in a build without `--fuzz`, or a profile
+that has no input to measure. A profile whose inputs were all rejected, or whose
+campaign kept none, is `inconclusive`. The suite lists
+it as not run, with the reason, and never among the passed.
+
+While a suite runs, `run_meta.status` is `running`. If the suite was killed, it
+stays `running`: such a recording is not complete, whatever its targets say.
+
+A model search that did not cover every state decides less than one that did,
+and `model_rules.verdict` says so:
+
+[cols="1,3",options="header"]
+|===
+|Verdict |Meaning
+
+|`held`
+|The search covered every state and the rule holds in all of them.
+
+|`bounded`, `conditional`
+|Nothing broke the rule in the states that were searched. A limit stopped the
+search, or the result depends on a reduction or a state fingerprint.
+
+|`vacuous`
+|The search covered every state and the trigger of this `leads_to` rule held in
+none of them, so the rule was not tested. The target is `inconclusive`.
+
+|`unreached`
+|The search covered every state and none satisfies the goal.
+
+|`unreached_bounded`
+|The goal was not reached, and the search did not cover every state.
+
+|`unchecked`
+|The engine does not decide this kind of rule.
+|===
+
+In `model_trace_steps`, `enabled_events_json` and `disabled_events_json` list
+the events of the state after the step when `enabled_state` is `after`.
+Otherwise they belong to the state before it.
+
+In `bench_growth_fits`, only the row with a `max_growth_declared` is held to the
+limit. If its `max_growth_judged` is 0 the limit was not checked, and
+`unsettled_reason` says why. `growth_ruled_out` is then a power of `n`: growth
+that fast or faster is ruled out at the measured sizes. It is not a verdict, and
+is empty when nothing is ruled out.
+
+A benchmark or profile is fully trusted only when at least 80% of its recorded
+stacks reach the program's entry point. These notes lower the trust to `caveat`:
+
+* `max_growth_cannot_be_checked` means the benchmark declares too few sizes
+  to check its growth limit. If the cases ran successfully, the result is
+  `inconclusive`. Try the sizes in the message. If a case crashed, investigate
+  that failure first. A crash in `setup` points to the benchmark, and a crash
+  in `run` points to the code it measures.
+* `max_growth_not_judged`: a declared growth limit could not be checked. The message says
+  which growth is ruled out all the same.
+* `stacks_incomplete`: too few stacks are whole, so time or allocations may be
+  missing from the callers.
+
+Tables such as `bench_cases` and `profile_inputs` also hold the measurements
+repeated from the live report. Those rows have a `probe_seq` above 0. Add
+`WHERE probe_seq = 0` to read the original run only, as the views do.
 
 [#hand-the-results-to-a-coding-agent]
 == Hand the results to a coding agent
@@ -402,7 +589,12 @@ when the command itself fails. Every report uses the same sections:
 
 * `# roc-star COMMAND: TARGET`, followed by `verdict:` (outcome and exit code);
 * `## Findings`, ordered by priority (`repair_class`, failure mode, saved
-  witness or diagnostic detail, and exact reproduction command);
+  witness or diagnostic detail, and a `verify_fix` command that fails until the
+  finding is fixed);
+* `## Not run`: the targets that the suite did not check (`not_run` in JSON), each
+  with the reason. The report of a suite that ended early never has exit code 0,
+  and that of an interrupted one has 130. A target with nothing to check does not
+  change the exit code;
 * `## Limits`, one line for each factor limiting what the result proves; and
 * `## Next commands` (plus `## Passed` for suites).
 
@@ -411,7 +603,7 @@ Example output from `TARGET report results.sqlite --agent`:
 [source,markdown]
 ----
 # roc-star suite: results.sqlite
-verdict: findings (exit 1): 3 target(s) (1 verified, 0 bounded, 0 improved, 2 finding, 0 inconclusive, 0 error)
+verdict: findings (exit 1): 3 target(s) (1 verified, 0 bounded, 0 improved, 2 finding, 0 inconclusive, 0 error, 0 not run)
 trust: full
 repair_classes: code_defect, spec_or_invariant_defect
 schema: roc-star-db/2 | db: results.sqlite | instrumented: yes | metric: instructions
@@ -422,12 +614,12 @@ schema: roc-star-db/2 | db: results.sqlite | instrumented: yes | metric: instruc
 - where: status `finding` | trust `full`
 - summary: crash on non-empty stack
 - finding `crash`: pop did not undo push (bytes=3, witness=...)
-- verify_fix: `./stack-target --target=stack-push-pop check --agent`
+- verify_fix: `/work/stack-target replay /work/results.sqlite --finding=1 --agent`
 
 ### 2. [spec_or_invariant_defect] stack-mutants (model_mutants): survived_mutants
 - where: status `finding` | trust `full`
 - summary: 1/5 mutants survived
-- verify_fix: `./stack-target suite --target=stack-mutants --agent`
+- verify_fix: `/work/stack-target suite --target=stack-mutants --only=model --agent`
 
 ## Limits
 - none
@@ -444,6 +636,72 @@ schema: roc-star-db/2 | db: results.sqlite | instrumented: yes | metric: instruc
 Commands that already emit structured data (`show`, `measure`, `examples`)
 ignore `--agent`. For benchmark diffing with `bench --agent`, see
 xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate].
+
+[#compare-two-recordings]
+== See what a suite no longer checks
+
+A suite stays green when a target is deleted, a goal is removed or a budget is
+raised. Compare its recording with an earlier one to see that:
+
+[source,sh]
+----
+TARGET report new.sqlite --against=old.sqlite
+----
+
+[source,markdown]
+----
+# roc-star report: new.sqlite against old.sqlite
+verdict: checks less: 3 losses (exit 0)
+compared: 11 targets in both recordings
+
+## Checks less
+- `stack-drain` (bench_workload): the target is gone
+- `stack-push-pop` (fuzz): goal `pop an empty stack` is gone
+- `stack-push-pop` (fuzz): the limit `--max-allocs` is 50, was 6
+
+## Changed
+- `stack-model` (model_explore): the number of states is 212, was 340
+
+## Next commands
+- read what NEW found: `./stack-target report new.sqlite`
+----
+
+An empty section is left out. The others mean:
+
+[cols="1,3",options="header"]
+|===
+|Section |What it lists
+|`Checks less` |What is gone: a target, example, goal, rule, claim, mutant, benchmark case or allocation baseline. A limit that is higher, gone or no longer judged. A search with a smaller bound, a proof about fewer values or without its certificate, a verdict that decides less.
+|`Left out of NEW` |Targets that the newer run did not check, because of `--only` or `--target` or because it ended early. They are neither lost nor passed.
+|`Renamed` |Targets with another name and exactly the same contents.
+|`Newly checked` |The opposite of `Checks less`.
+|`Changed` |Differences that are neither more nor less. When both searches of a model visited every state, a smaller number means that the model or the code is another one.
+|`Not compared` |Differences that prove nothing, with the reason: another machine or other counters, chance in two runs of the same build, or a fact that one recording does not hold.
+|===
+
+Read the newer suite result first. A model can crash before it records its
+rules. The crash still fails the suite, but the comparison cannot tell whether
+you removed a rule. Fix the crash and compare again. For other failed targets,
+the comparison checks declarations and skips work the failure cut short.
+
+For per-byte limits, omitting `--per-byte-floor` has the same effect as setting
+it to `32`. Raising the floor allows short inputs to cost more, so the report
+lists that change under `Checks less` when both runs have per-byte budgets.
+
+The comparison skips timings and profiles. It cannot detect a change inside
+a property, such as a call to `Star.expect_allocs_at_most!`, or a change in
+what a rule checks under the same name.
+
+The comparison informs, and exits with 0. To make CI fail, keep the recording of
+your main branch and add `--fail-on=loss`. The exit status is then 1 for each
+loss, for a target that was left out, and for one that may have been renamed but
+is not certain to be. When the change is intended, use the new recording as the
+earlier one from then on.
+
+`--target=NAME` compares one target, and `--format=json` prints the same facts
+for a script, each with a `code`, `old`, `new` and `text`. Recordings of 0.10 and
+later can be compared. Those before 0.12 do not hold the budgets of
+`Target.with_budget` or the ranges of a proof, and the output says so.
 
 == Audit public-API coverage traceability
 

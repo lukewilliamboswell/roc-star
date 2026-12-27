@@ -87,7 +87,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -122,7 +122,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -149,7 +149,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -220,7 +220,7 @@ jobs:
         uses: roc-lang/release-package/actions/prepare-bundles@d2560ead9f724bfaabfbc8134b8895e120171064 # main
         with:
           bundle_glob: dist/*.tar.zst
-          test_os_json: '["ubuntu-22.04", "macos-26"]'
+          test_os_json: '["ubuntu-22.04", "macos-26", "windows-2025"]'
 
       - name: Select compatibility checks for each target
         id: compatibility
@@ -259,7 +259,7 @@ jobs:
       # from a locked supplier file, so there is no supplier SBOM to fetch.
       - id: sbom
         name: Bind the bundle's SBOM sidecars
-        uses: lukewilliamboswell/roc-automation/actions/sbom-sidecars@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/sbom-sidecars@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           files: ${{ steps.bundle.outputs.file }}
           version: ${{ needs.validate.outputs.release_version }}
@@ -317,7 +317,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -331,14 +331,14 @@ jobs:
 
       - id: renderer
         name: Locate the roc-docs renderer Blueprint.lock pins
-        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           task: docs-path
           label: roc-docs tools-0.14.0
 
       - id: docs
         name: Build versioned HTML, PDF, and API documentation
-        uses: lukewilliamboswell/roc-automation/actions/build-docs@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/build-docs@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           renderer-binary: ${{ steps.renderer.outputs.binary }}
           site-url: https://lukewilliamboswell.github.io/roc-star/
@@ -370,7 +370,9 @@ jobs:
   # Each target downloads the bundle and the examples archive the build job
   # made, serves the bundle on a loopback address, and runs the archived
   # examples against it. The files are unchanged; only the download location
-  # differs for the duration of the test.
+  # differs for the duration of the test. Windows has no Nix, so there the
+  # pinned tools come from windows-tools, and test_examples.roc runs the
+  # archive's specification in place of the shared engine.
   test:
     name: Test the release assets (${{ matrix.os }}, Roc ${{ matrix.compiler }})
     needs: [validate, build]
@@ -388,7 +390,8 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        if: runner.os != 'Windows'
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -396,18 +399,25 @@ jobs:
 
       - name: Locate the reviewed release-package binary Blueprint.lock pins
         id: shared-suite
-        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        if: runner.os != 'Windows'
+        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           task: release-package-path
           label: release-package tools-0.14.0
 
       - name: Use the compiler locked by Blueprint
+        if: runner.os != 'Windows'
         run: |
           compiler=$(blueprint run roc-path)
           test "$("$compiler" version)" = "Roc compiler version $ROC_RELEASE_VERSION"
           dirname "$compiler" >> "$GITHUB_PATH"
 
+      - name: Install Zig and Roc
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-tools
+
       - name: Record the compiler on the release test path
+        shell: bash
         run: roc version | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Download the bundle
@@ -423,16 +433,19 @@ jobs:
           path: .release/assets
 
       - name: Unpack the examples archive
+        if: runner.os != 'Windows'
         run: blueprint run release-examples -- --operation unpack --archive .release/assets/*.zip --output .release/example-suite
 
       # Fetch Blueprint's configuration dependencies while the bundle cache
       # is fresh. Test-bundle still fetches and verifies the bundle itself.
       - name: Fetch pinned Blueprint configuration dependencies
+        if: runner.os != 'Windows'
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/roc-release-cache
         run: blueprint tasks || { sleep 2; blueprint tasks; } || { sleep 5; blueprint tasks; }
 
       - name: Run the archived examples against the bundle
+        if: runner.os != 'Windows'
         env:
           ROC_STAR_SUITE_ROOT: .release/example-suite
           XDG_CACHE_HOME: ${{ runner.temp }}/roc-release-cache
@@ -443,12 +456,31 @@ jobs:
           bundle_name: ${{ matrix.bundle_name }}
           release_version: ${{ needs.validate.outputs.release_version }}
 
+      # A reader's view of the same files: the commands in the examples, in both
+      # READMEs and in the getting-started guide, typed into a shell of this
+      # system, in a folder whose name has a space.
+      - name: Follow the archive's instructions
+        if: runner.os != 'Windows'
+        run: blueprint run test-examples -- --operation commands --archive .release/assets/*.zip --bundle .release/test-bundles/*.tar.zst
+
+      - name: Follow the archive's instructions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem .release/assets/*.zip | Select-Object -First 1
+          $bundle = Get-ChildItem .release/test-bundles/*.tar.zst | Select-Object -First 1
+          roc scripts/test_examples.roc --operation commands --archive $archive.FullName --bundle $bundle.FullName
+          exit $LASTEXITCODE
+
       - name: Test the exact canonical archive through the shared engine
+        if: runner.os != 'Windows'
         env:
           RP_REPOSITORY: ${{ github.repository }}
           RP_NAME: roc-star
           RP_OUTPUT: ${{ github.workspace }}/.release/shared-suite
           RP_DIRECTORY: ${{ runner.temp }}/shared-suite-evidence
+          # The examples request ten seconds of exploration before reporting.
+          RP_CASE_TIMEOUT_MS: '20000'
           SHARED_TESTER: ${{ steps.shared-suite.outputs.binary }}
         run: |
           mkdir -p "$RP_OUTPUT"
@@ -483,7 +515,7 @@ jobs:
           RP_COMPILER="$compiler" ROC_STAR_TEST_COMPILER="$(command -v roc)" "$SHARED_TESTER" test-archive
 
       - name: Preserve shared archive test evidence
-        if: always()
+        if: always() && runner.os != 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shared-suite-${{ matrix.os }}-${{ matrix.compiler }}
@@ -610,7 +642,7 @@ jobs:
       # publishes. It refuses a tag that already exists.
       - id: publish
         name: Stage a draft, verify every asset, then publish
-        uses: lukewilliamboswell/roc-automation/actions/publish-release@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        uses: lukewilliamboswell/roc-automation/actions/publish-release@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
         with:
           version: ${{ needs.validate.outputs.release_version }}
           prerelease: ${{ needs.validate.outputs.is_prerelease }}

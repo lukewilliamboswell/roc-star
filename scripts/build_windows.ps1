@@ -170,13 +170,21 @@ try {
         $idx = 0
         foreach ($src in $sources) {
             $obj = Join-Path $fuzzerObjDir "fuzzer-$idx.o"
+            # src/fuzzer_command.cpp takes the place of these functions.
+            $renamed = @(if ($src.Name -eq 'FuzzerUtilWindows.cpp') { '-DExecuteCommand=ExecuteCommandInShell' })
             # Clear the random Zig temporary path in CodeView even with -g0.
-            & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -std=c++17 -O2 -g0 '-object-file-name=' `
+            & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -std=c++17 -O2 -g0 '-object-file-name=' @renamed `
                 -fno-omit-frame-pointer -w -c $src.FullName -o $obj
             if ($LASTEXITCODE -ne 0) { throw "Cannot compile libFuzzer source $($src.Name)." }
             $fuzzerObjs += $obj
             $idx++
         }
+        $adapterObj = Join-Path $fuzzerObjDir 'fuzzer_command.o'
+        & $Zig c++ -target x86_64-windows-gnu -mcpu=baseline -std=c++17 -O2 -g0 '-object-file-name=' `
+            -fno-omit-frame-pointer -w -I (Join-Path $work $sourceRel) `
+            -c "$root\src\fuzzer_command.cpp" -o $adapterObj
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot compile src/fuzzer_command.cpp.' }
+        $fuzzerObjs += $adapterObj
         $libfuzzerOut = Join-Path $target 'libfuzzer.lib'
         if (Test-Path $libfuzzerOut) { Remove-Item -Force $libfuzzerOut }
         & $Zig ar rcsD $libfuzzerOut @fuzzerObjs
@@ -267,7 +275,37 @@ try {
         }
     }
 
-    # 4. Build the roc-star native host (Zig + Windows runtime + SQLite) for x86_64-windows-gnu.
+    # 4. Compile the dashboard to wasm32 and compress it for embedding in host.lib.
+    $reportDir = Join-Path $root 'report\app'
+    $wasmOut = Join-Path $work 'app.wasm'
+    $wasmGzOut = Join-Path $root 'src\perf\assets\app.wasm.gz'
+    Push-Location $reportDir
+    try {
+        & roc check main.roc
+        if ($LASTEXITCODE -ne 0) { throw 'Dashboard check (report/app/main.roc) failed.' }
+        & roc build --target=wasm32 --opt=size main.roc "--output=$wasmOut"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot compile report/app/main.roc to wasm32.' }
+    } finally {
+        Pop-Location
+    }
+    $inStream = [IO.File]::OpenRead($wasmOut)
+    try {
+        $outStream = [IO.File]::Create($wasmGzOut)
+        try {
+            $gzip = New-Object IO.Compression.GZipStream($outStream, [IO.Compression.CompressionLevel]::Optimal)
+            try {
+                $inStream.CopyTo($gzip)
+            } finally {
+                $gzip.Dispose()
+            }
+        } finally {
+            $outStream.Dispose()
+        }
+    } finally {
+        $inStream.Dispose()
+    }
+
+    # 5. Build the roc-star native host (Zig + Windows runtime + SQLite) for x86_64-windows-gnu.
     $hostWork = Join-Path $work 'host-obj'
     if (Test-Path $hostWork) { Remove-Item -Recurse -Force $hostWork }
     New-Item -ItemType Directory -Force -Path $hostWork | Out-Null
@@ -309,7 +347,7 @@ try {
     & $Zig ar rcsD $hostOut @hostArchiveArgs
     if ($LASTEXITCODE -ne 0) { throw 'Cannot archive host.lib.' }
 
-    # 5. Record SHA256SUMS for every x64mingw target input.
+    # 6. Record SHA256SUMS for every x64mingw target input.
     $manifestLines = foreach ($name in $allInputs) {
         $hash = (Get-FileHash (Join-Path $target $name) -Algorithm SHA256).Hash.ToLowerInvariant()
         "$hash  $name"

@@ -18,11 +18,27 @@
 /platform/targets/x64mingw/*.obj
 /platform/targets/*/SHA256SUMS
 /platform/targets/*/NATIVE_LIBRARIES.json
+# What the commands in the examples' comments build and write.
 /examples/**/main
+/examples/midpoint
+/examples/**/*.exe
+/examples/**/*.sqlite
+!/examples/cartTrace/capture.sqlite
 
 # Generated tooling bytecode and release staging.
 __pycache__/
 /.release/
+
+# Generated dev dashboard fixtures (regenerate with report/dev/gen_*.py).
+/report/dev/fixtures/bench.json
+/report/dev/fixtures/bench-degenerate.json
+/report/dev/fixtures/minimal.json
+/report/dev/fixtures/nodebug.json
+/report/dev/fixtures/realistic.json
+/report/dev/fixtures/tiny.json
+
+# Built by build-platform / build_windows.ps1 from report/app/main.roc.
+/src/perf/assets/app.wasm.gz
 
 # Native unit-test build and lifecycle fixture scratch files.
 /.zig-cache

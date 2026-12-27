@@ -2,6 +2,7 @@ import cli.Env
 import cli.Path
 import Archive
 import AutomationIO
+import ExampleDocs
 import Files
 import Integrity
 import RocSource
@@ -17,7 +18,7 @@ ReleaseExamples := [].{
 	Release : { id : U64, tag_name : Str, draft : Bool, prerelease : Bool, assets : List(GitHubAsset) }
 	Selection : { schema : U64, repository : Str, release_id : U64, version : Str, source_sha : Str, compiler : Str, bundle : Asset, examples : List(Asset) }
 	Manifest : { schema : U64, version : Str, source_sha : Str, platform_url : Str, compiler : Str }
-	Case : { name : Str, path : Str, seed_hex : Str, expected_failure : Bool, skip_seed : Bool, skip_fuzz : Bool }
+	Case : { name : Str, path : Str, seed_hex : Str, expected_failure : Bool, skip_seed : Bool, skip_fuzz : Bool, target : Try(Str, [Missing]) }
 	Inventory : { schema : U64, cases : List(Case) }
 	ArchivedInventory : { schema : U64, cases : List(Case), skips : List(SkipNotes.Note), suites : List(TargetSuites.Suite) }
 	SharedCase : { name : Str, args : List(Str), stdin : Str, stdout : Str, stderr : Str, stderr_match : Str, exit_code : I32, skip : Try({ reason : Str, issue : Str }, [Missing]) }
@@ -33,7 +34,7 @@ ReleaseExamples := [].{
 		}
 		var $names = []
 		for item in inventory.cases {
-			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/targets/") or Script.starts_with(item.path, "tests/trace/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
+			if !Files.safe_name(item.path) or !(Script.starts_with(item.path, "examples/") or Script.starts_with(item.path, "tests/")) or !Script.ends_with(item.path, ".roc") or !Files.safe_name(item.name) or item.name.contains("/") or $names.contains(item.name) {
 				return Err(InvalidTargetInventory)
 			}
 			if item.seed_hex.to_utf8().len() % 2 != 0 or !Integrity.is_hex(item.seed_hex, item.seed_hex.to_utf8().len()) {
@@ -92,7 +93,24 @@ ReleaseExamples := [].{
 		suites = TargetSuites.load!(Path.join(root, "tests/targets.json"))?.keep_if(|suite| cases.any(|item| item.name == suite.name))
 		archived : ArchivedInventory
 		archived = { schema: inventory.schema, cases, suites, skips: notes.keep_if(|note| cases.any(|item| item.name == note.name)) }
-		names = AutomationIO.tracked!(root, ["examples"])?.concat(["tests/targets.json"])
+		tracked = AutomationIO.tracked!(root, ["examples"])?
+		names = tracked.concat(["tests/targets.json"])
+		# A published application that nothing tests is not packaged.
+		examples = ExampleDocs.load!(root)?
+		var $apps_found = []
+		for name in tracked.keep_if(|item| Script.ends_with(item, ".roc")) {
+			source = Path.read_utf8!(Path.join(root, name))?
+			if ExampleDocs.is_app(source)? {
+				$apps_found = $apps_found.append(name)
+				for example in examples.keep_if(|item| item.path == name) {
+					match ExampleDocs.problems(example, source) {
+						[] => {}
+						problems => return Err(ExampleCommentDisagrees(name, problems))
+					}
+				}
+			}
+		}
+		ExampleDocs.complete(examples, $apps_found, cases.map(|item| item.path))?
 		Env.with_temp_dir!(
 			|temporary| {
 				archive_root = "roc-star-examples-${manifest.version}"
@@ -117,7 +135,7 @@ ReleaseExamples := [].{
 					}
 				}
 				AutomationIO.json!(Path.join(staging, "release.json"), manifest)?
-				Path.write_utf8!(Path.join(staging, "README.md"), "# roc-star ${manifest.version} examples\n\nThese are the repository's examples at the commit of release ${manifest.version}. Each application depends on that release's platform bundle:\n\n    ${manifest.platform_url}\n\nApplication sources differ only in that dependency, and no example pins a compiler. The archive adds the shared test specification, seeds, and local harness metadata. The release was built and tested with Roc `${manifest.compiler}`.\n\n```sh\nroc build --fuzz examples/jsonRoundTrip.roc\n./examples/jsonRoundTrip run\n```\n")?
+				Path.write_utf8!(Path.join(staging, "README.md"), "# roc-star ${manifest.version} examples\n\nThese are the repository's examples at the commit of release ${manifest.version}. Each application depends on that release's platform bundle:\n\n    ${manifest.platform_url}\n\nApplication sources differ only in that dependency, and no example pins a compiler. Each example's opening comment says what it shows, the commands to run from its own directory, and a bug to try. The archive adds the shared test specification, seeds, and local harness metadata. The release was built and tested with Roc `${manifest.compiler}`.\n\n```sh\ncd examples/csvExport\nroc build --fuzz main.roc\n./main check\n./main run --time=10\n```\n")?
 				_ = ReleaseExamples.validate_release!(staging)?
 				# Retain the local harness metadata inside the canonical examples tree.
 				metadata = "examples/.roc-star"
@@ -130,6 +148,11 @@ ReleaseExamples := [].{
 					members = TargetSuites.members(suites, item.name)
 					selections = if (members.is_empty()) [{ name: "", expected_failure: item.expected_failure }] else members
 					var $checks = []
+					replay_skip = shared_skip(item.skip_seed, item.name, "seed", notes)?
+					fuzz_skip = shared_skip(item.skip_fuzz, item.name, "fuzz", notes)?
+					# Only a standalone workload has no input. Keep issue-backed
+					# skips visible so they still block compatibility.
+					workload = members.is_empty() and workload_note(replay_skip) and workload_note(fuzz_skip)
 					for member in selections {
 						corpus_name = if (member.name.is_empty()) item.name else "${item.name}/${member.name}"
 						seed = "${metadata}/corpus/${corpus_name}/seed"
@@ -138,15 +161,35 @@ ReleaseExamples := [].{
 						corpus = "${Str.repeat("../", parent_depth)}.roc-star/corpus/${corpus_name}"
 						selector = if (member.name.is_empty()) [] else ["--target=${member.name}"]
 						suffix = if (member.name.is_empty()) "" else "-${member.name}"
-						code = if (member.expected_failure) 1 else 0
-						replay_skip = shared_skip(item.skip_seed, item.name, "seed", notes)?
-						fuzz_skip = shared_skip(item.skip_fuzz, item.name, "fuzz", notes)?
-						$checks = $checks.concat([
-							{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: replay_skip },
-							shared_campaign_case(selector, suffix, corpus, code, fuzz_skip),
-						])
+						if member.expected_failure {
+							# A failing case prints its reason, which the inventory does not hold.
+							return Err(ArchivedExampleMustPass(corpus_name))
+						}
+						target = if (!member.name.is_empty()) member.name else item.target.map_err(|_| MissingTargetName(item.name))?
+						if !workload {
+							$checks = $checks.concat([
+								{ name: "replay${suffix}", args: selector.concat(["replay", "${corpus}/seed"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: replay_skip },
+								shared_campaign_case(selector, suffix, corpus, target, fuzz_skip),
+							])
+						}
 					}
-					$apps = $apps.append({ path: item.path, build_args: ["--fuzz"], cases: $checks })
+					example = examples.keep_if(|entry| entry.path == item.path).first()?
+					# What the comment tells a reader to run, with the output it prints.
+					var $number : U64
+					var $number = 0
+					for command in example.commands {
+						$number = $number + 1
+						match (ExampleDocs.archived_args(command), command.stdout) {
+							(Ok(args), Ok(stdout)) => {
+								$checks = $checks.append({ name: "documented-${$number.to_str()}", args, stdin: "", stdout, stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) })
+							}
+							_ => {}
+						}
+					}
+					if workload and !$checks.any(|check| check.args == ["bench", "--list"] and !check.stdout.is_empty()) {
+						return Err(MissingBenchmarkListing(item.name))
+					}
+					$apps = $apps.append({ path: item.path, build_args: ExampleDocs.build_args(example), cases: $checks })
 				}
 				suite : SharedSuite
 				suite = { schema_version: 1, release: manifest.version, dependencies: [manifest.platform_url], apps: $apps }
@@ -405,14 +448,19 @@ fixture_release = |version, draft, prerelease| { id: 1, tag_name: version, draft
 ## select_release chooses the newest stable release over drafts, prereleases, and non-version tags.
 expect ReleaseExamples.select_release([fixture_release("1.2.0", Bool.False, Bool.False), fixture_release("1.10.0", Bool.False, Bool.False), fixture_release("9.0.0", Bool.True, Bool.False), fixture_release("2.0.0-rc1", Bool.False, Bool.True), fixture_release("linker-inputs-sha256-abc", Bool.False, Bool.False)]).map_ok(|release| release.tag_name) == Ok("1.10.0")
 
-shared_campaign_case : List(Str), Str, Str, I32, Try({ reason : Str, issue : Str }, [Missing]) -> ReleaseExamples.SharedCase
-shared_campaign_case = |selector, suffix, corpus, code, fuzz_skip|
+shared_campaign_case : List(Str), Str, Str, Str, Try({ reason : Str, issue : Str }, [Missing]) -> ReleaseExamples.SharedCase
+shared_campaign_case = |selector, suffix, corpus, target, fuzz_skip|
 	match fuzz_skip {
 		Ok(note) if Script.ends_with(note.issue, "/docs/traces.adoc") =>
-			{ name: "check${suffix}", args: selector.concat(["check"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: Err(Missing) }
+			{ name: "check${suffix}", args: selector.concat(["check"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }
 		_ =>
-			{ name: "smoke${suffix}", args: selector.concat(["run", corpus, "--time=1", "--seed=1"]), stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: code, skip: fuzz_skip }
+			{ name: "smoke${suffix}", args: selector.concat(["run", corpus, "--time=1", "--seed=1"]), stdin: "", stdout: "${target}: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: fuzz_skip }
 	}
+
+workload_note = |skip| match skip {
+	Ok(note) => note.issue == "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/performance.adoc"
+	Err(Missing) => Bool.False
+}
 
 shared_skip = |disabled, name, operation, notes| {
 	if !disabled {
@@ -449,7 +497,7 @@ expect shared_skip(Bool.True, "example", "seed", []) == Err(MissingSharedSkipNot
 expect shared_skip(Bool.True, "example", "seed", [{ name: "example", operation: "seed", reason: "broken", issue: "https://github.com/o/r/issues/1" }]) == Ok(Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" }))
 
 ## Trace targets run `check` in the archived suite instead of declaring a skipped fuzz smoke case.
-expect shared_campaign_case([], "", "corpus", 0, Ok({ reason: "trace", issue: "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc" })) == { name: "check", args: ["check"], stdin: "", stdout: "", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }
+expect shared_campaign_case([], "", "corpus", "jobs", Ok({ reason: "trace", issue: "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/traces.adoc" })) == { name: "check", args: ["check"], stdin: "", stdout: "jobs: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }
 
 ## Issue-backed fuzz skips remain skipped smoke cases so the shared runner never reports a silent pass.
-expect shared_campaign_case([], "", "corpus", 0, Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })).skip == Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })
+expect shared_campaign_case([], "", "corpus", "jobs", Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })).skip == Ok({ reason: "broken", issue: "https://github.com/o/r/issues/1" })

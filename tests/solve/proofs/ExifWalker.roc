@@ -279,7 +279,7 @@ ExifWalker := [].{
 	segments : Solve.Vars(Segment(Solve.Uint))
 	segments = { start: Solve.u64, length: Solve.u64, len: Solve.u64 }.Solve
 
-	SegmentAnswer : Try([Proved, Refuted(Segment(Solve.Uint)), Crashes(Segment(Solve.Uint))], Solve.Problem)
+	SegmentAnswer : Try(Solve.Verdict(Segment(Solve.Uint)), Solve.Problem)
 
 	## Stage one. Given what the caller is assumed to have checked, does the
 	## header stage run without overflow, read inside the list, and leave
@@ -309,7 +309,7 @@ ExifWalker := [].{
 
 	## Stage two, from any state `after_header` allows and any directory
 	## offset a 32-bit field can hold.
-	directory_is_safe : {} -> Try([Proved, Refuted(Directory), Crashes(Directory)], Solve.Problem)
+	directory_is_safe : {} -> Try(Solve.Verdict(Directory), Solve.Problem)
 	directory_is_safe = |{}| Solve.prove(
 		{ tiff: Solve.u64, end: Solve.u64, len: Solve.u64, offset: Solve.u64_in(0, 0xffff_ffff) }.Solve,
 		|v| after_header(v.tiff, v.end, v.len).implies(
@@ -326,7 +326,7 @@ ExifWalker := [].{
 	## the table is no larger than `largest_table`, and any turn of the loop
 	## ends inside it. `index` is given the range of `count` because the loop
 	## only runs while `index < count`.
-	products_are_safe : {} -> Try([Proved, Refuted(Turn), Crashes(Turn)], Solve.Problem)
+	products_are_safe : {} -> Try(Solve.Verdict(Turn), Solve.Problem)
 	products_are_safe = |{}| Solve.prove(
 		{ count: Solve.u64_in(0, 0xffff), index: Solve.u64_in(0, 0xffff) }.Solve,
 		|v| {
@@ -341,7 +341,7 @@ ExifWalker := [].{
 	## guard runs without overflow for any table up to `largest_table`, and a
 	## turn that ends inside the table reads inside the list. `table_bytes`
 	## and `step` have the range `products_are_safe` puts them in.
-	entries_are_safe : {} -> Try([Proved, Refuted(Entries), Crashes(Entries)], Solve.Problem)
+	entries_are_safe : {} -> Try(Solve.Verdict(Entries), Solve.Problem)
 	entries_are_safe = |{}| Solve.prove(
 		{ ifd: Solve.u64, end: Solve.u64, len: Solve.u64, table_bytes: Solve.u64_in(0, largest_table), step: Solve.u64_in(0, largest_table) }.Solve,
 		|v| after_directory(v.ifd, v.end, v.len).implies(
@@ -379,7 +379,7 @@ ExifWalker := [].{
 
 	## Do the caller's guards hand every walker a segment inside the bytes?
 	## Line 160 has already rejected `code_index >= bytes.len()`.
-	caller_hands_over_a_segment : Solve.Vars(Solve.Uint) -> Try([Proved, Refuted(Marker), Crashes(Marker)], Solve.Problem)
+	caller_hands_over_a_segment : Solve.Vars(Solve.Uint) -> Try(Solve.Verdict(Marker), Solve.Problem)
 	caller_hands_over_a_segment = |list_lengths| Solve.prove(
 		{ code_index: Solve.u64, segment_length: Solve.u64_in(0, 0xffff), len: list_lengths }.Solve,
 		|v| v.code_index.lt(v.len).implies(

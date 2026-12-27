@@ -9,6 +9,14 @@ import Stats
 ## on the wrapper's zone are hit-tested in Roc (`Flame.hit`).
 Draw := [].{
 
+	## A picture drawn at its own size, so that its text and lines are as large
+	## as they say. Every picture of the report starts here.
+	svg : U64, U64, Str, Str -> Str
+	svg = |width, height, attributes, body| {
+		(w, h) = (width.to_str(), height.to_str())
+		"<svg width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\" ${attributes}>${body}</svg>"
+	}
+
 	row_h : U64
 	row_h = 18
 
@@ -64,61 +72,7 @@ Draw := [].{
 				"${acc}${box}${label}"
 			},
 		)
-		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width.to_str()}\" height=\"${h.to_str()}\" viewBox=\"0 0 ${width.to_str()} ${h.to_str()}\" class=\"flame-svg\">${body}</svg>"
-	}
-
-	## A log-log scatter of `points` (size, value) with the fitted line
-	## `y = c·x^k` through their means, `width`×`height` pixels.
-	scatter : List({ x : F64, y : F64, mark : Bool }), [NoFit, Fitted(F64, F64)], U64, U64, Str, Str -> Str
-	scatter = |points, fit, width, height, x_label, y_label| {
-		pts = points.keep_if(|p| p.x > 0 and p.y > 0)
-		if pts.is_empty() {
-			return "<p class=\"muted\">No inputs with a positive size and ${Fmt.xml(y_label)}.</p>"
-		}
-		lx = pts.map(|p| Stats.ln(p.x))
-		ly = pts.map(|p| Stats.ln(p.y))
-		x0 = Stats.min(lx) - 0.1
-		x1 = Stats.max(lx) + 0.1
-		y0 = Stats.min(ly) - 0.1
-		y1 = Stats.max(ly) + 0.1
-		ml = 56.0
-		mb = 34.0
-		mt = 10.0
-		mr = 12.0
-		pw = width.to_f64() - ml - mr
-		ph = height.to_f64() - mt - mb
-		sx = |l| ml + (l - x0) / (x1 - x0) * pw
-		sy = |l| mt + ph - (l - y0) / (y1 - y0) * ph
-		dots = List.map2(
-			lx,
-			ly,
-			|a, b| "<circle cx=\"${Draw.px(sx(a))}\" cy=\"${Draw.px(sy(b))}\" r=\"2.5\"/>",
-		)
-		line = match fit {
-			Fitted(k, c) => "<line class=\"fit\" x1=\"${Draw.px(sx(x0))}\" y1=\"${Draw.px(sy(c + k * x0))}\" x2=\"${Draw.px(sx(x1))}\" y2=\"${Draw.px(sy(c + k * x1))}\"/>"
-			NoFit => ""
-		}
-		ticks = |lo, hi, f| Stats.decades(lo, hi).map(f)
-		xt = ticks(x0, x1, |l| "<text x=\"${Draw.px(sx(l))}\" y=\"${Draw.px(mt + ph + 16)}\" text-anchor=\"middle\">${Draw.tick(l)}</text><line class=\"grid\" x1=\"${Draw.px(sx(l))}\" y1=\"${Draw.px(mt)}\" x2=\"${Draw.px(sx(l))}\" y2=\"${Draw.px(mt + ph)}\"/>")
-		yt = ticks(y0, y1, |l| "<text x=\"${Draw.px(ml - 6)}\" y=\"${Draw.px(sy(l) + 4)}\" text-anchor=\"end\">${Draw.tick(l)}</text><line class=\"grid\" x1=\"${Draw.px(ml)}\" y1=\"${Draw.px(sy(l))}\" x2=\"${Draw.px(ml + pw)}\" y2=\"${Draw.px(sy(l))}\"/>")
-		axes = "<rect class=\"frame\" x=\"${Draw.px(ml)}\" y=\"${Draw.px(mt)}\" width=\"${Draw.px(pw)}\" height=\"${Draw.px(ph)}\"/>"
-		labels = "<text x=\"${Draw.px(ml + pw / 2)}\" y=\"${Draw.px(height.to_f64() - 4)}\" text-anchor=\"middle\" class=\"axis\">${Fmt.xml(x_label)} (log)</text><text x=\"12\" y=\"${Draw.px(mt + ph / 2)}\" text-anchor=\"middle\" class=\"axis\" transform=\"rotate(-90 12 ${Draw.px(mt + ph / 2)})\">${Fmt.xml(y_label)} (log)</text>"
-		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width.to_str()}\" height=\"${height.to_str()}\" viewBox=\"0 0 ${width.to_str()} ${height.to_str()}\" class=\"scatter-svg\">${Str.join_with(xt, "")}${Str.join_with(yt, "")}${axes}<g class=\"dots\">${Str.join_with(dots, "")}</g>${line}${labels}</svg>"
-	}
-
-	## A decade tick's label, e.g. `10k`.
-	tick : F64 -> Str
-	tick = |l| {
-		v = Stats.exp(l) * 1.000001
-		if v >= 1000000000 {
-			"${Fmt.fixed(v / 1000000000, 0)}G"
-		} else if v >= 1000000 {
-			"${Fmt.fixed(v / 1000000, 0)}M"
-		} else if v >= 1000 {
-			"${Fmt.fixed(v / 1000, 0)}k"
-		} else {
-			Fmt.fixed(v, 0)
-		}
+		Draw.svg(width, h, "class=\"flame-svg\"", body)
 	}
 }
 

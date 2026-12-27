@@ -8,6 +8,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const frames_x64 = @import("frames_x64.zig");
+const Symbolizer = @import("symbols.zig").Symbolizer;
 
 const native_os = builtin.os.tag;
 const native_arch = builtin.cpu.arch;
@@ -66,24 +68,69 @@ const DlInfo = extern struct {
 };
 extern "c" fn dladdr(address: *const anyopaque, info: *DlInfo) c_int;
 
-extern fn star_entry(lo: usize, hi: usize) void;
+// Only Windows has these: see `win32` in ../native.zig.
+const win32 = if (native_os == .windows) struct {
+    extern fn star_entry(lo: usize, hi: usize) void;
+    extern fn star_frames(step: *const @TypeOf(stepWithoutRecord)) void;
+    extern fn star_function(pc: usize, bounds: *[2]usize) c_int;
+} else struct {};
 var roc_bounds: [2]usize = .{ 0, 0 };
+
+/// The functions of this executable that have no Windows unwind record.
+var without_records: frames_x64.Table = .{};
+
+fn stepWithoutRecord(regs: *frames_x64.Regs, interrupted: c_int, limit: usize) callconv(.c) frames_x64.Table.Step {
+    return without_records.step(regs, interrupted != 0, limit);
+}
+
+fn readFunctionsWithoutRecords(symbols: *const Symbolizer, gpa: std.mem.Allocator) !void {
+    for (symbols.syms) |sym| {
+        const start = @as(usize, @intCast(sym.start)) +% symbols.slide;
+        const len: usize = @intCast(sym.end - sym.start);
+        var bounds: [2]usize = undefined;
+        if (len == 0 or win32.star_function(start, &bounds) != 0) continue;
+        try without_records.add(gpa, start, @as([*]const u8, @ptrFromInt(start))[0..len]);
+    }
+    without_records.finish(gpa);
+}
+
+/// A `roc build --opt=dev` program exports each entry as a jump to its code.
+pub fn jumpTarget(address: usize) usize {
+    const code: [*]const u8 = @ptrFromInt(address);
+    if (code[0] != 0xE9) return address;
+    return address +% 5 +% @as(usize, @bitCast(@as(isize, std.mem.readInt(i32, code[1..5], .little))));
+}
 
 // The Roc entry can lack .pdata. Use its DWARF range as the stopping
 // point instead of stepping into the host across an unknown frame.
 pub fn setWindowsEntry(pc: usize, gpa: std.mem.Allocator) void {
-    var symbols = @import("symbols.zig").Symbolizer.openSelf(gpa) catch return;
+    const base = @intFromPtr(&__ImageBase);
+    const header = base + @as(usize, @as(*const u32, @ptrFromInt(base + 0x3C)).*);
+    // Until they are read below, every function without a record is refused.
+    without_records.deinit(gpa);
+    without_records.image = .{ base, base + @as(*const u32, @ptrFromInt(header + 24 + 56)).* };
+    win32.star_frames(&stepWithoutRecord);
+    var symbols = Symbolizer.openSelf(gpa) catch return;
     defer symbols.deinit();
+    readFunctionsWithoutRecords(&symbols, gpa) catch without_records.functions.clearRetainingCapacity();
     for (symbols.functions()) |f| {
         if (f.low_pc == pc and f.high_pc > pc) {
             roc_bounds = .{ pc, f.high_pc };
-            star_entry(pc, f.high_pc);
+            win32.star_entry(pc, f.high_pc);
             return;
         }
     }
+    // Without --debug the symbol table still bounds it.
+    for (symbols.syms) |sym| {
+        const start = @as(usize, @intCast(sym.start)) +% symbols.slide;
+        const end = @as(usize, @intCast(sym.end)) +% symbols.slide;
+        if (start != pc or end <= pc) continue;
+        roc_bounds = .{ pc, end };
+        win32.star_entry(pc, end);
+        return;
+    }
 }
 
-extern fn star_function(pc: usize, bounds: *[2]usize) c_int;
 extern const __ImageBase: u8;
 
 pub const Image = struct {
@@ -109,7 +156,7 @@ pub const Image = struct {
         if (native_os == .windows) {
             if (pc >= roc_bounds[0] and pc < roc_bounds[1]) return roc_bounds;
             var bounds: [2]usize = undefined;
-            return if (star_function(pc, &bounds) != 0) bounds else null;
+            return if (win32.star_function(pc, &bounds) != 0) bounds else null;
         }
         if (self.contains(pc) and self.function_starts.len >= 2) {
             const starts = self.function_starts;
@@ -530,3 +577,54 @@ pub const RawStacks = struct {
         return entry.value_ptr.*;
     }
 };
+
+test "a stack deeper than its record keeps both ends and counts every frame" {
+    if (native_os != .windows) return error.SkipZigTest;
+    const windows = struct {
+        extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]u8;
+        extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) c_int;
+        extern fn star_alloc_stack(boundary: usize, frames: [*]usize, cap: usize, complete: *c_int) usize;
+    };
+    const Request = extern struct { walk: *const @TypeOf(windows.star_alloc_stack), boundary: usize, frames: [*]usize, cap: usize, complete: *c_int };
+    const outer = "\x53\x48\x83\xEC\x30" ++ // push rbx; sub rsp, 48
+        "\x48\x89\xD3\x48\x89\x63\x08" ++ // mov rbx, rdx; mov [rbx+8], rsp
+        "\xE8\x06\x00\x00\x00" ++ // call middle
+        "\x48\x83\xC4\x30\x5B\xC3"; // add rsp, 48; pop rbx; ret
+    const middle = "\x50\xE8\x02\x00\x00\x00\x58\xC3"; // push rax; call recurse; pop rax; ret
+    const recurse = "\x48\x83\xEC\x28\xFF\xC9\x74\x0A" ++ // sub rsp, 40; dec ecx; jz bottom
+        "\xE8\xF3\xFF\xFF\xFF\x48\x83\xC4\x28\xC3" ++ // call recurse; add rsp, 40; ret
+        "\x48\x8B\x4B\x08\x48\x8B\x53\x10\x4C\x8B\x43\x18\x4C\x8B\x4B\x20" ++ // bottom: the request
+        "\xFF\x13\x48\x83\xC4\x28\xC3"; // call [rbx]; add rsp, 40; ret
+    const code = windows.VirtualAlloc(null, 4096, 0x3000, 0x40) orelse return error.OutOfMemory;
+    defer _ = windows.VirtualFree(code, 0, 0x8000);
+    const all = outer ++ middle ++ recurse;
+    @memcpy(code[0..all.len], all);
+    const base = @intFromPtr(code);
+
+    const gpa = std.testing.allocator;
+    const table = without_records;
+    defer without_records = table;
+    without_records = .{ .image = .{ base, base + all.len } };
+    defer without_records.deinit(gpa);
+    try without_records.add(gpa, base, code[0..outer.len]);
+    try without_records.add(gpa, base + outer.len, code[outer.len..][0..middle.len]);
+    try without_records.add(gpa, base + outer.len + middle.len, code[outer.len + middle.len ..][0..recurse.len]);
+    without_records.finish(gpa);
+    win32.star_frames(&stepWithoutRecord);
+
+    const run: *const fn (depth: usize, request: *Request) callconv(.winapi) void = @ptrCast(code);
+    const in_middle = base + outer.len + 6;
+    const in_recurse = base + outer.len + middle.len + 13;
+    const in_bottom = base + outer.len + middle.len + 36;
+    for ([_]usize{ 3, 62, 63, 64, 65, 1000 }) |depth| {
+        var frames: [64]usize = @splat(0);
+        var complete: c_int = 0;
+        var request: Request = .{ .walk = &windows.star_alloc_stack, .boundary = 0, .frames = &frames, .cap = frames.len, .complete = &complete };
+        run(depth, &request);
+        const kept = @min(depth + 1, frames.len);
+        try std.testing.expectEqual(1, complete);
+        try std.testing.expectEqual(in_bottom, frames[0]);
+        for (frames[1 .. kept - 1]) |frame| try std.testing.expectEqual(in_recurse, frame);
+        try std.testing.expectEqual(in_middle, frames[kept - 1]);
+    }
+}

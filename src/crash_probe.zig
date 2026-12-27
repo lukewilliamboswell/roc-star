@@ -4,8 +4,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const native = @import("native.zig");
+const job_child = @import("job_child.zig");
 const observation = @import("observation.zig");
 const goals = @import("goals.zig");
+const time_limit = @import("time_limit.zig");
+const exit_cause = @import("exit_cause.zig");
 
 pub const frame_magic = "RCP1";
 pub const frame_header_size: usize = 24;
@@ -16,6 +19,9 @@ pub const default_max_probes: usize = 64;
 pub const hard_max_probes: usize = 256;
 pub const default_timeout_ms: u64 = 2000;
 pub const max_timeout_ms: u64 = 600_000;
+/// The deadline of one input when `--timeout` does not set it, as in
+/// quality_runner.zig.
+const default_input_timeout_ms: u64 = 10_000;
 pub const windows_job_memory_bytes: u64 = 512 * 1024 * 1024;
 pub const windows_job_active_processes: u32 = 1;
 
@@ -24,6 +30,10 @@ pub const exit_matched: u8 = 86;
 pub const exit_mismatch: u8 = 87;
 pub const exit_did_not_crash: u8 = 88;
 pub const exit_nondeterminism: u8 = 89;
+/// The probe used up its processor time.
+pub const exit_timed_out: u8 = 90;
+/// It was given up before it had, and has said so.
+pub const exit_held: u8 = 91;
 
 /// Outcome codes returned to `Star.crash_probe_enter!`.
 pub const status_run_here: u8 = 0;
@@ -37,6 +47,7 @@ pub const status_skipped_in_explore: u8 = 6;
 const env_mode = "ROC_STAR_CRASH_PROBE_MODE";
 const env_max_probes = "ROC_STAR_CRASH_PROBE_MAX";
 const env_timeout_ms = "ROC_STAR_CRASH_PROBE_TIMEOUT_MS";
+const env_input_timeout_ms = "ROC_STAR_INPUT_TIMEOUT_MS";
 const env_require = "ROC_STAR_REQUIRE_CRASH_PROBES";
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
@@ -89,12 +100,21 @@ pub const HostHooks = struct {
     on_goal_matched: *const fn (tag: []const u8) void,
     /// Fails the current input loudly (does not return).
     on_fail_input: *const fn (msg: []const u8) noreturn,
+    /// The probe itself could not run: ends with exit status 2, which is no
+    /// finding against the program (does not return).
+    on_host_error: *const fn (msg: []const u8) noreturn,
+    /// The probe was given up before it had used its time. A line says so, and
+    /// the input is not judged (does not return).
+    on_held: *const fn () noreturn,
 };
 
 var configured_mode: Mode = .auto;
 var configured_max_probes: usize = default_max_probes;
 var configured_timeout_ms: u64 = default_timeout_ms;
 var configured_require: bool = false;
+/// The supervisor stops this worker's input after this long.
+var input_timeout_ms: u64 = default_input_timeout_ms;
+var input_started: u64 = 0;
 
 var in_child: bool = false;
 var in_reexec_mode: bool = false;
@@ -153,12 +173,7 @@ fn fatalUsage(message: []const u8) noreturn {
     std.c._exit(2);
 }
 
-fn nowMs() u64 {
-    if (native.windows) return native.nowNs() / std.time.ns_per_ms;
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ms_per_s + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
-}
+const nowMs = native.nowMs;
 
 fn sleepOneMs() void {
     if (native.windows) {
@@ -403,6 +418,8 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
         configured_timeout_ms = default_timeout_ms;
     }
 
+    configureInputTimeout(argv.*[1..@intCast(@max(argc.*, 1))]);
+
     if (require_arg) {
         configured_require = true;
         setEnvOrFatal(env_require, "1");
@@ -411,6 +428,26 @@ pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
     } else {
         configured_require = false;
     }
+}
+
+/// A command says how long one input may take, or takes the default, and its
+/// workers inherit that. A suite's own `--timeout` is for a whole target, and
+/// each of its workers is a command that sets this again.
+fn configureInputTimeout(arguments: []const [*:0]u8) void {
+    var seconds: ?u64 = null;
+    for (arguments) |argument| {
+        const arg = std.mem.span(argument);
+        if (std.mem.eql(u8, arg, "__quality-worker")) {
+            const inherited = getenv(env_input_timeout_ms) orelse return;
+            input_timeout_ms = std.fmt.parseUnsigned(u64, std.mem.span(inherited), 10) catch default_input_timeout_ms;
+            return;
+        }
+        if (std.mem.startsWith(u8, arg, "--timeout=")) seconds = std.fmt.parseUnsigned(u64, arg["--timeout=".len..], 10) catch null;
+    }
+    input_timeout_ms = if (seconds) |given| given *| std.time.ms_per_s else default_input_timeout_ms;
+    var buf: [32]u8 = undefined;
+    const val = std.fmt.bufPrintSentinel(&buf, "{d}", .{input_timeout_ms}, 0) catch unreachable;
+    setEnvOrFatal(env_input_timeout_ms, val.ptr);
 }
 
 /// Whether `--require-crash-probes` must reject `command` with exit code 2.
@@ -436,6 +473,7 @@ pub fn beginInput() void {
     probe_count = 0;
     probe_depth = 0;
     in_child = false;
+    input_started = nowMs();
 }
 
 pub fn inChild() bool {
@@ -561,10 +599,13 @@ pub fn enter(
         }
         reexec_entered_target = true;
         reexec_cursor += 1;
+        // The parent starts the probe's clock when it sees this.
+        writeFd(probe_status_fd, &.{at_probe});
         active_expected_len = expected.len;
         @memcpy(active_expected_buf[0..expected.len], expected);
         probe_depth = 1;
         in_child = true;
+        time_limit.beginProbe(configured_timeout_ms, &leaveTimedOut, &leaveHeld);
         return status_run_here;
     }
     if (!standalone_worker) {
@@ -583,6 +624,8 @@ pub fn enter(
     const result = switch (outcome) {
         .status => |code| code,
         .fail => |msg| hooks.on_fail_input(msg),
+        .host => |msg| hooks.on_host_error(msg),
+        .held => hooks.on_held(),
     };
 
     prior_outcomes[probe_count] = result;
@@ -608,8 +651,84 @@ fn emitMismatchDiagnostic(tag: []const u8, captured: []const u8) void {
 
 const ProbeOutcome = union(enum) {
     status: u8,
+    /// The input is at fault.
     fail: []const u8,
+    /// The host could not run the probe, so the input is not judged.
+    host: []const u8,
+    /// The probe did not end, and is not known to be slow.
+    held,
 };
+
+fn leaveTimedOut() void {
+    std.c._exit(exit_timed_out);
+}
+
+fn leaveHeld() void {
+    std.c._exit(exit_held);
+}
+
+/// The child holds the probe to its time itself. This parent goes by the clock,
+/// and only for a child that can no longer do so.
+fn probeDeadline() u64 {
+    return time_limit.patience(configured_timeout_ms) + 5000;
+}
+
+fn giveUp(waited_ms: u64) ProbeOutcome {
+    time_limit.giveUp(waited_ms);
+    return .held;
+}
+
+/// The first byte of a status file: the child reached the probe. What the
+/// child has to say follows it.
+const at_probe: u8 = 1;
+
+/// A re-executed child replays the input before it reaches the probe, and the
+/// probe's own limit is only for what follows. The replay takes about as long
+/// as the input has taken so far. What is left of the time on the clock that the
+/// supervisor gives the input bounds it.
+const Deadline = struct {
+    spawned: u64,
+    replay_ms: u64,
+    probe_ms: u64,
+    reached: ?u64 = null,
+
+    fn check(self: *Deadline, now: u64, child_at_probe: bool) enum { running, replay_over, probe_over } {
+        if (self.reached == null and child_at_probe) self.reached = now;
+        if (self.reached) |since| return if (now - since >= self.probe_ms) .probe_over else .running;
+        return if (now - self.spawned >= self.replay_ms) .replay_over else .running;
+    }
+};
+
+/// What is left of an input's time, less a margin: the supervisor stops this
+/// process at the end of it, before it could say why.
+fn replayBudget(input_ms: u64, used_ms: u64) u64 {
+    const timeout_ms = time_limit.patience(input_ms);
+    return timeout_ms -| used_ms -| @max(timeout_ms / 10, 250);
+}
+
+var replay_message: [512]u8 = undefined;
+
+fn replayTooSlow(tag: []const u8) ProbeOutcome {
+    return .{ .host = std.fmt.bufPrint(&replay_message, "crash probe \"{s}\" was not checked: the probe replays the input in a second process, and that did not reach the probe within the {d} s after which an input is given up. Give it longer with --timeout=SECONDS", .{ tag, time_limit.patience(input_timeout_ms) / std.time.ms_per_s }) catch "a crash probe was not checked: replaying the input took longer than the input's time. Give it longer with --timeout=SECONDS" };
+}
+
+fn probeTimedOut(tag: []const u8) ProbeOutcome {
+    writeErr("[roc-star crash probe] \"");
+    writeErr(tag);
+    writeErr("\" timed out before crashing\n");
+    return .{ .status = status_timed_out };
+}
+
+/// How a child ended that gave no answer. Only a fault is one of the probe's.
+fn endedOtherwise(tag: []const u8, status: ?exit_cause.Status) ProbeOutcome {
+    if (exit_cause.cause(status, false) != .target) return .{ .host = std.fmt.bufPrint(&replay_message, "crash probe \"{s}\" was not checked: its process ended without an answer, or something outside stopped it", .{tag}) catch "a crash probe was not checked: its process ended without an answer" };
+    var buf: [256]u8 = undefined;
+    writeErr(switch (status.?) {
+        .exit => |code| std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died with status 0x{X}\n", .{ tag, code }),
+        .signal => |signal| std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died from signal {d}\n", .{ tag, signal }),
+    } catch "[roc-star crash probe] child died\n");
+    return .{ .status = status_signaled };
+}
 
 fn mapExitCode(tag: []const u8, exit_code: u8, captured: []const u8) ProbeOutcome {
     return switch (exit_code) {
@@ -624,12 +743,10 @@ fn mapExitCode(tag: []const u8, exit_code: u8, captured: []const u8) ProbeOutcom
             emitMismatchDiagnostic(tag, captured);
             break :blk .{ .status = status_wrong_message };
         },
+        exit_timed_out => probeTimedOut(tag),
+        exit_held => .held,
         exit_nondeterminism => .{ .fail = "crash probe child reported nondeterminism or forbidden nesting" },
-        else => blk: {
-            var buf: [256]u8 = undefined;
-            writeErr(std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" exited unexpectedly with status {d}\n", .{ tag, exit_code }) catch "[roc-star crash probe] child exited unexpectedly\n");
-            break :blk .{ .status = status_signaled };
-        },
+        else => endedOtherwise(tag, .{ .exit = exit_code }),
     };
 }
 
@@ -676,7 +793,7 @@ fn drainNonblocking(fd: c_int, out: []u8, len: *usize) void {
 
 fn runForkProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOutcome {
     var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return .{ .fail = "cannot create crash-probe status pipe" };
+    if (std.c.pipe(&fds) != 0) return .{ .host = "cannot create crash-probe status pipe" };
     _ = std.c.fcntl(fds[0], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
     _ = std.c.fcntl(fds[1], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
 
@@ -684,7 +801,7 @@ fn runForkProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOu
     if (pid < 0) {
         _ = std.c.close(fds[0]);
         _ = std.c.close(fds[1]);
-        return .{ .fail = "cannot fork crash-probe child" };
+        return .{ .host = "cannot fork crash-probe child" };
     }
     if (pid == 0) {
         hooks.detach_for_child();
@@ -702,6 +819,7 @@ fn runForkProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOu
         probe_status_written = false;
         probe_depth = 1;
         in_child = true;
+        time_limit.beginProbe(configured_timeout_ms, &leaveTimedOut, &leaveHeld);
         return .{ .status = status_run_here };
     }
 
@@ -721,20 +839,17 @@ fn runForkProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOu
         if (reaped > 0) break;
         if (reaped < 0) {
             if (std.posix.errno(reaped) == .INTR) continue;
-            return .{ .status = status_signaled };
+            return endedOtherwise(tag, null);
         }
-        if (nowMs() - started >= configured_timeout_ms) {
+        const waited = nowMs() - started;
+        if (waited >= probeDeadline()) {
             _ = std.c.kill(pid, .KILL);
             while (true) {
                 const killed = std.c.waitpid(pid, &wait_status, 0);
                 if (killed < 0 and std.posix.errno(killed) == .INTR) continue;
                 break;
             }
-            drainNonblocking(fds[0], &status_buf, &status_len);
-            writeErr("[roc-star crash probe] \"");
-            writeErr(tag);
-            writeErr("\" timed out before crashing\n");
-            return .{ .status = status_timed_out };
+            return giveUp(waited);
         }
         sleepOneMs();
     }
@@ -744,12 +859,7 @@ fn runForkProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOu
     if (std.c.W.IFEXITED(bits)) {
         return mapExitCode(tag, @intCast(std.c.W.EXITSTATUS(bits)), status_buf[0..status_len]);
     }
-    if (std.c.W.IFSIGNALED(bits)) {
-        var buf: [256]u8 = undefined;
-        writeErr(std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died from signal {d}\n", .{ tag, @backingInt(std.c.W.TERMSIG(bits)) }) catch "[roc-star crash probe] child died from signal\n");
-        return .{ .status = status_signaled };
-    }
-    return .{ .status = status_signaled };
+    return endedOtherwise(tag, exit_cause.Status.of(bits));
 }
 
 fn tempBaseDir(buf: []u8) []const u8 {
@@ -768,50 +878,120 @@ fn tempBaseDir(buf: []u8) []const u8 {
     return "/tmp";
 }
 
-fn writeAllFile(path_z: [*:0]const u8, bytes: []const u8) !void {
-    const file = native.fopen(path_z, "wb") orelse return error.CannotWriteFrame;
-    var ok = true;
-    if (bytes.len > 0 and std.c.fwrite(bytes.ptr, 1, bytes.len, file) != bytes.len) {
-        ok = false;
-    }
-    if (std.c.fclose(file) != 0) ok = false;
-    if (!ok) {
-        _ = native.unlink(path_z);
-        return error.CannotWriteFrame;
-    }
-}
+/// A file that did not exist before and that only this user can open. The
+/// temporary directory may be shared, and a name in it can be guessed: a file
+/// or link that another user put there first is refused, never followed.
+const OwnFile = struct {
+    fd: c_int,
+    stream: if (native.windows) *std.c.FILE else void,
 
-fn readStatusFile(path_z: [*:0]const u8, out: []u8) usize {
-    const file = native.fopen(path_z, "rb") orelse return 0;
-    defer _ = std.c.fclose(file);
-    return std.c.fread(out.ptr, 1, out.len, file);
+    fn create(path: [*:0]const u8) ?OwnFile {
+        if (native.windows) {
+            const stream = native.star_fopen(path, "w+bx") orelse return null;
+            return .{ .fd = native.fileno(stream), .stream = stream };
+        }
+        const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        return if (fd < 0) null else .{ .fd = fd, .stream = {} };
+    }
+
+    fn close(self: OwnFile) void {
+        if (native.windows) _ = std.c.fclose(self.stream) else _ = std.c.close(self.fd);
+    }
+
+    fn writeAll(self: OwnFile, bytes: []const u8) bool {
+        var rest = bytes;
+        while (rest.len > 0) {
+            const n = native.write(self.fd, rest.ptr, rest.len);
+            if (!native.windows and n < 0 and std.posix.errno(n) == .INTR) continue;
+            if (n <= 0) return false;
+            rest = rest[@intCast(n)..];
+        }
+        return true;
+    }
+
+    fn read(self: OwnFile, out: []u8, offset: i64) usize {
+        const n = native.pread(self.fd, out.ptr, out.len, offset);
+        return if (n > 0) @intCast(n) else 0;
+    }
+};
+
+/// The frame that a re-executed child reads, and the file it answers in.
+const Exchange = struct {
+    frame_path: [1200]u8 = undefined,
+    status_path: [1200]u8 = undefined,
+    status: OwnFile = undefined,
+
+    fn framePath(self: *const Exchange) [:0]const u8 {
+        return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.frame_path)), 0);
+    }
+
+    fn statusPath(self: *const Exchange) [:0]const u8 {
+        return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.status_path)), 0);
+    }
+
+    /// Create both files under new names, passing over any that is taken.
+    fn open(self: *Exchange, base: []const u8, frame_bytes: []const u8) error{ PathTooLong, CannotCreate, CannotWrite }!void {
+        const sep: []const u8 = if (native.windows) "\\" else "/";
+        for (0..16) |_| {
+            const seq = spawn_seq;
+            spawn_seq += 1;
+            const name = .{ base, sep, native.getpid(), seq };
+            _ = std.fmt.bufPrintSentinel(&self.frame_path, "{s}{s}roc-star-probe-{d}-{d}.bin", name, 0) catch return error.PathTooLong;
+            _ = std.fmt.bufPrintSentinel(&self.status_path, "{s}{s}roc-star-probe-{d}-{d}.out", name, 0) catch return error.PathTooLong;
+            const frame = OwnFile.create(self.framePath().ptr) orelse continue;
+            const written = frame.writeAll(frame_bytes);
+            frame.close();
+            if (!written) {
+                _ = native.unlink(self.framePath().ptr);
+                return error.CannotWrite;
+            }
+            self.status = OwnFile.create(self.statusPath().ptr) orelse {
+                _ = native.unlink(self.framePath().ptr);
+                continue;
+            };
+            return;
+        }
+        return error.CannotCreate;
+    }
+
+    fn atProbe(self: *const Exchange) bool {
+        var first: [1]u8 = undefined;
+        return self.status.read(&first, 0) == 1 and first[0] == at_probe;
+    }
+
+    fn said(self: *const Exchange, out: []u8) []const u8 {
+        return out[0..self.status.read(out, 1)];
+    }
+
+    fn remove(self: *const Exchange) void {
+        self.status.close();
+        _ = native.unlink(self.statusPath().ptr);
+        _ = native.unlink(self.framePath().ptr);
+    }
+};
+
+fn holdProbe(process: *anyopaque) ?*anyopaque {
+    return job_child.limited(process, windows_job_memory_bytes, windows_job_active_processes);
 }
 
 fn runReexecCommand(
     tag: []const u8,
-    frame_bytes: []const u8,
-    frame_path: [:0]const u8,
-    status_path: [:0]const u8,
+    exchange: *const Exchange,
     command_argv: []const []const u8,
 ) ProbeOutcome {
-    writeAllFile(frame_path.ptr, frame_bytes) catch return .{ .fail = "cannot write crash-probe frame file" };
-    defer _ = native.unlink(frame_path.ptr);
-    writeAllFile(status_path.ptr, &.{}) catch return .{ .fail = "cannot create crash-probe status file" };
-    defer _ = native.unlink(status_path.ptr);
-
-    var child = std.process.spawn(io(), .{
+    var deadline: Deadline = .{ .spawned = nowMs(), .replay_ms = replayBudget(input_timeout_ms, nowMs() - input_started), .probe_ms = probeDeadline() };
+    const held = job_child.spawn(io(), .{
         .argv = command_argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .inherit,
-    }) catch return .{ .fail = "cannot spawn crash-probe reexec child" };
+    }, &holdProbe) catch |err| return .{ .host = if (err == error.CannotSuperviseChild) "cannot limit Windows crash-probe job" else "cannot spawn crash-probe reexec child" };
+    var child = held.child;
 
     var status_buf: [max_status_bytes]u8 = undefined;
     if (native.windows) {
         defer child.kill(io());
-        const job = native.star_job_limited(child.id.?, windows_job_memory_bytes, windows_job_active_processes) orelse return .{ .fail = "cannot limit Windows crash-probe job" };
-        defer _ = native.CloseHandle(job);
-        const started = nowMs();
+        defer _ = native.CloseHandle(held.job.?);
         while (true) {
             const wait = native.WaitForSingleObject(child.id.?, 10);
             switch (wait) {
@@ -819,22 +999,19 @@ fn runReexecCommand(
                     var raw_code: u32 = 1;
                     const got_code = native.GetExitCodeProcess(child.id.?, &raw_code) != 0;
                     _ = child.wait(io()) catch {};
-                    const status_len = readStatusFile(status_path.ptr, &status_buf);
-                    if (!got_code or raw_code > 255) return .{ .status = status_signaled };
-                    return mapExitCode(tag, @intCast(raw_code), status_buf[0..status_len]);
+                    if (!got_code or raw_code > 255) return endedOtherwise(tag, if (got_code) .{ .exit = raw_code } else null);
+                    return mapExitCode(tag, @intCast(raw_code), exchange.said(&status_buf));
                 },
-                258 => if (nowMs() - started >= configured_timeout_ms) {
-                    writeErr("[roc-star crash probe] \"");
-                    writeErr(tag);
-                    writeErr("\" timed out before crashing\n");
-                    return .{ .status = status_timed_out };
+                258 => switch (deadline.check(nowMs(), exchange.atProbe())) {
+                    .running => {},
+                    .replay_over => return replayTooSlow(tag),
+                    .probe_over => return giveUp(probeDeadline()),
                 },
-                else => return .{ .status = status_signaled },
+                else => return endedOtherwise(tag, null),
             }
         }
     }
 
-    const started = nowMs();
     var wait_status: c_int = 0;
     while (true) {
         const reaped = std.c.waitpid(child.id.?, &wait_status, std.c.W.NOHANG);
@@ -845,9 +1022,10 @@ fn runReexecCommand(
         if (reaped < 0) {
             if (std.posix.errno(reaped) == .INTR) continue;
             child.kill(io());
-            return .{ .status = status_signaled };
+            return endedOtherwise(tag, null);
         }
-        if (nowMs() - started >= configured_timeout_ms) {
+        const late = deadline.check(nowMs(), exchange.atProbe());
+        if (late != .running) {
             _ = std.c.kill(child.id.?, .KILL);
             while (true) {
                 const killed = std.c.waitpid(child.id.?, &wait_status, 0);
@@ -855,25 +1033,16 @@ fn runReexecCommand(
                 break;
             }
             child.id = null;
-            writeErr("[roc-star crash probe] \"");
-            writeErr(tag);
-            writeErr("\" timed out before crashing\n");
-            return .{ .status = status_timed_out };
+            return if (late == .replay_over) replayTooSlow(tag) else giveUp(probeDeadline());
         }
         sleepOneMs();
     }
 
-    const status_len = readStatusFile(status_path.ptr, &status_buf);
     const bits: u32 = @bitCast(wait_status);
     if (std.c.W.IFEXITED(bits)) {
-        return mapExitCode(tag, @intCast(std.c.W.EXITSTATUS(bits)), status_buf[0..status_len]);
+        return mapExitCode(tag, @intCast(std.c.W.EXITSTATUS(bits)), exchange.said(&status_buf));
     }
-    if (std.c.W.IFSIGNALED(bits)) {
-        var buf: [256]u8 = undefined;
-        writeErr(std.fmt.bufPrint(&buf, "[roc-star crash probe] \"{s}\" died from signal {d}\n", .{ tag, @backingInt(std.c.W.TERMSIG(bits)) }) catch "[roc-star crash probe] child died from signal\n");
-        return .{ .status = status_signaled };
-    }
-    return .{ .status = status_signaled };
+    return endedOtherwise(tag, exit_cause.Status.of(bits));
 }
 
 fn runReexecProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) ProbeOutcome {
@@ -884,28 +1053,26 @@ fn runReexecProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) Probe
         .expected = expected,
         .input = hooks.current_input(),
         .prior_outcomes = prior_outcomes[0..probe_count],
-    }) catch return .{ .fail = "cannot encode crash-probe frame" };
+    }) catch return .{ .host = "cannot encode crash-probe frame" };
     defer allocator.free(frame_bytes);
 
     var tmp_buf: [1024]u8 = undefined;
     const base = tempBaseDir(&tmp_buf);
-    const sep: []const u8 = if (native.windows) "\\" else "/";
-    const pid_val = native.getpid();
-    const seq = spawn_seq;
-    spawn_seq += 1;
+    var exchange: Exchange = .{};
+    exchange.open(base, frame_bytes) catch |err| return .{ .host = switch (err) {
+        error.PathTooLong => "crash-probe temp path too long",
+        error.CannotCreate => "cannot create the files of a crash probe in the temporary directory",
+        error.CannotWrite => "cannot write crash-probe frame file",
+    } };
+    defer exchange.remove();
 
-    var frame_path_buf: [1200]u8 = undefined;
-    const frame_path = std.fmt.bufPrintSentinel(&frame_path_buf, "{s}{s}roc-star-probe-{d}-{d}.bin", .{ base, sep, pid_val, seq }, 0) catch return .{ .fail = "crash-probe temp path too long" };
-    var status_path_buf: [1200]u8 = undefined;
-    const status_path = std.fmt.bufPrintSentinel(&status_path_buf, "{s}{s}roc-star-probe-{d}-{d}.out", .{ base, sep, pid_val, seq }, 0) catch return .{ .fail = "crash-probe temp path too long" };
-
-    const self_exe = std.process.executablePathAlloc(io(), allocator) catch return .{ .fail = "cannot resolve executable path for crash-probe reexec" };
+    const self_exe = std.process.executablePathAlloc(io(), allocator) catch return .{ .host = "cannot resolve executable path for crash-probe reexec" };
     defer allocator.free(self_exe);
 
     var frame_arg_buf: [1240]u8 = undefined;
-    const frame_arg = std.fmt.bufPrint(&frame_arg_buf, "--probe-frame={s}", .{frame_path}) catch return .{ .fail = "crash-probe frame argument too long" };
+    const frame_arg = std.fmt.bufPrint(&frame_arg_buf, "--probe-frame={s}", .{exchange.framePath()}) catch return .{ .host = "crash-probe frame argument too long" };
     var status_arg_buf: [1240]u8 = undefined;
-    const status_arg = std.fmt.bufPrint(&status_arg_buf, "--probe-status={s}", .{status_path}) catch return .{ .fail = "crash-probe status argument too long" };
+    const status_arg = std.fmt.bufPrint(&status_arg_buf, "--probe-status={s}", .{exchange.statusPath()}) catch return .{ .host = "crash-probe status argument too long" };
 
     const target_arg = hooks.target_arg();
     var argv_buf: [6][]const u8 = undefined;
@@ -923,18 +1090,18 @@ fn runReexecProbe(tag: []const u8, expected: []const u8, hooks: HostHooks) Probe
     argv_buf[argc_len] = status_arg;
     argc_len += 1;
 
-    return runReexecCommand(tag, frame_bytes, frame_path, status_path, argv_buf[0..argc_len]);
+    return runReexecCommand(tag, &exchange, argv_buf[0..argc_len]);
 }
 
-/// Open a raw writable status file descriptor for a `reexec` child.
+/// Open the status file that the parent created for a `reexec` child.
 pub fn openStatusFd(path: []const u8) !c_int {
     var path_buf: [1280]u8 = undefined;
     const path_z = std.fmt.bufPrintSentinel(&path_buf, "{s}", .{path}, 0) catch return error.InvalidFrame;
     if (native.windows) {
-        const file = native.star_fopen(path_z.ptr, "wb") orelse return error.InvalidFrame;
+        const file = native.star_fopen(path_z.ptr, "r+b") orelse return error.InvalidFrame;
         return native.fileno(file);
     }
-    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true, .CLOEXEC = true });
     if (fd < 0) return error.InvalidFrame;
     return fd;
 }
@@ -1077,6 +1244,10 @@ fn testOnGoalMatched(tag: []const u8) void {
     test_matched_goal_len = tag.len;
 }
 
+fn testOnHeld() noreturn {
+    @panic("unexpected held probe");
+}
+
 fn testOnFailInput(_: []const u8) noreturn {
     @panic("unexpected fail input");
 }
@@ -1094,6 +1265,8 @@ test "POSIX fork probe isolates engine, ignores roc_dbg, and maps exit statuses"
         .current_input = &testCurrentInput,
         .on_goal_matched = &testOnGoalMatched,
         .on_fail_input = &testOnFailInput,
+        .on_host_error = &testOnFailInput,
+        .on_held = &testOnHeld,
     };
 
     // 1. Matching crash with roc_dbg noise and child engine mutation leaves parent clean.
@@ -1136,9 +1309,7 @@ test "POSIX fork probe isolates engine, ignores roc_dbg, and maps exit statuses"
     configured_timeout_ms = 50;
     const timed = enter("slow_tag", "", true, false, &test_parent_engine, hooks);
     if (timed == status_run_here) {
-        var req: std.c.timespec = .{ .sec = 5, .nsec = 0 };
-        _ = std.c.nanosleep(&req, null);
-        childDidNotCrash();
+        while (true) std.atomic.spinLoopHint();
     }
     try std.testing.expectEqual(status_timed_out, timed);
 
@@ -1164,28 +1335,104 @@ test "shouldRejectRequireCommand blocks single-dash, double-dash, explore, and r
     try std.testing.expect(!shouldRejectRequireCommand("suite", false));
 }
 
-test "runReexecCommand unlinks temp files on spawn failure and exit 89" {
-    if (native.windows) return;
+fn openTestExchange(exchange: *Exchange) !void {
     var tmp_buf: [1024]u8 = undefined;
-    const base = tempBaseDir(&tmp_buf);
-    const pid_val = native.getpid();
+    try exchange.open(tempBaseDir(&tmp_buf), "RCP1");
+}
 
-    var frame_buf: [1200]u8 = undefined;
-    const frame_path = try std.fmt.bufPrintSentinel(&frame_buf, "{s}/roc-star-probe-test-{d}.bin", .{ base, pid_val }, 0);
-    var status_buf: [1200]u8 = undefined;
-    const status_path = try std.fmt.bufPrintSentinel(&status_buf, "{s}/roc-star-probe-test-{d}.out", .{ base, pid_val }, 0);
+fn expectRemoved(exchange: *const Exchange) !void {
+    try std.testing.expect(native.fopen(exchange.framePath().ptr, "rb") == null);
+    try std.testing.expect(native.fopen(exchange.statusPath().ptr, "rb") == null);
+}
 
-    // 1. Spawn failure returns .fail and removes both temp files.
-    const spawn_fail = runReexecCommand("spawn_fail", "RCP1", frame_path, status_path, &.{"/nonexistent/roc-star-probe-missing-bin"});
-    try std.testing.expect(spawn_fail == .fail);
-    try std.testing.expect(std.c.access(frame_path.ptr, 0) != 0);
-    try std.testing.expect(std.c.access(status_path.ptr, 0) != 0);
+test "runReexecCommand reports a spawn failure as the host's and exit 89 as the input's" {
+    if (native.windows) return;
+    beginInput();
+    var exchange: Exchange = .{};
+    try openTestExchange(&exchange);
+    const spawn_fail = runReexecCommand("spawn_fail", &exchange, &.{"/nonexistent/roc-star-probe-missing-bin"});
+    try std.testing.expect(spawn_fail == .host);
 
-    // 2. Child exit 89 (nondeterminism) returns .fail and removes both temp files.
     configured_timeout_ms = 2000;
-    const exit89 = runReexecCommand("exit_89", "RCP1", frame_path, status_path, &.{ "/bin/sh", "-c", "exit 89" });
+    const exit89 = runReexecCommand("exit_89", &exchange, &.{ "/bin/sh", "-c", "exit 89" });
     try std.testing.expect(exit89 == .fail);
     try std.testing.expectEqualStrings("crash probe child reported nondeterminism or forbidden nesting", exit89.fail);
-    try std.testing.expect(std.c.access(frame_path.ptr, 0) != 0);
-    try std.testing.expect(std.c.access(status_path.ptr, 0) != 0);
+    exchange.remove();
+    try expectRemoved(&exchange);
+}
+
+test "the probe's clock starts when a re-executed child reaches the probe" {
+    if (native.windows) return;
+    defer configured_timeout_ms = default_timeout_ms;
+    defer input_timeout_ms = default_input_timeout_ms;
+    configured_timeout_ms = 200;
+    beginInput();
+    // The replay takes longer than the probe may, and the probe then crashes.
+    var slow_replay: Exchange = .{};
+    try openTestExchange(&slow_replay);
+    defer slow_replay.remove();
+    const matched = runReexecCommand("late", &slow_replay, &.{ "/bin/sh", "-c", "sleep 0.6; printf '\\001boom' > \"$0\"; exit 86", slow_replay.statusPath() });
+    try std.testing.expectEqual(status_matched, matched.status);
+    var said: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("boom", slow_replay.said(&said));
+
+    // The replay does not finish: nothing is known about the probe.
+    beginInput();
+    input_started -|= time_limit.patience(input_timeout_ms);
+    var no_probe: Exchange = .{};
+    try openTestExchange(&no_probe);
+    defer no_probe.remove();
+    const unjudged = runReexecCommand("never", &no_probe, &.{ "/bin/sh", "-c", "exec sleep 5" });
+    try std.testing.expect(std.mem.indexOf(u8, unjudged.host, "\"never\" was not checked") != null);
+}
+
+test "Deadline gives the replay and the probe a limit each" {
+    var deadline: Deadline = .{ .spawned = 100, .replay_ms = 9000, .probe_ms = 2000 };
+    try std.testing.expect(deadline.check(6000, false) == .running);
+    try std.testing.expect(deadline.check(6001, true) == .running);
+    try std.testing.expect(deadline.check(8000, true) == .running);
+    try std.testing.expect(deadline.check(8001, true) == .probe_over);
+    var stuck: Deadline = .{ .spawned = 100, .replay_ms = 9000, .probe_ms = 2000 };
+    try std.testing.expect(stuck.check(9099, false) == .running);
+    try std.testing.expect(stuck.check(9100, false) == .replay_over);
+
+    try std.testing.expectEqual(@as(u64, 86_000), replayBudget(10_000, 4000));
+    try std.testing.expectEqual(@as(u64, 0), replayBudget(10_000, 95_000));
+    try std.testing.expectEqual(@as(u64, 9000), replayBudget(1000, 0));
+}
+
+test "a crash probe times out only when its child says that it used its time" {
+    try std.testing.expectEqual(ProbeOutcome{ .status = status_timed_out }, mapExitCode("slow", exit_timed_out, ""));
+    try std.testing.expectEqual(ProbeOutcome.held, mapExitCode("blocked", exit_held, ""));
+    // A child that was killed says nothing about the probe.
+    try std.testing.expect(mapExitCode("killed", 1, "") == .host);
+    if (!native.windows) try std.testing.expect(endedOtherwise("killed", .{ .signal = @backingInt(std.c.SIG.KILL) }) == .host);
+    try std.testing.expectEqual(ProbeOutcome{ .status = status_signaled }, endedOtherwise("fault", .{ .signal = @backingInt(std.c.SIG.SEGV) }));
+    // The clock alone never says so.
+    try std.testing.expect(probeDeadline() > time_limit.patience(configured_timeout_ms));
+    try std.testing.expectEqual(ProbeOutcome.held, giveUp(probeDeadline()));
+}
+
+test "probe files are new ones, never a file or link that was there" {
+    beginInput();
+    var tmp_buf: [1024]u8 = undefined;
+    const base = tempBaseDir(&tmp_buf);
+    const sep: []const u8 = if (native.windows) "\\" else "/";
+    var planted_buf: [1200]u8 = undefined;
+    // The name that the next probe would use.
+    const planted = try std.fmt.bufPrintSentinel(&planted_buf, "{s}{s}roc-star-probe-{d}-{d}.out", .{ base, sep, native.getpid(), spawn_seq }, 0);
+    const file = OwnFile.create(planted.ptr) orelse return error.CannotPlant;
+    try std.testing.expect(file.writeAll("keep"));
+    file.close();
+    defer _ = native.unlink(planted.ptr);
+
+    var exchange: Exchange = .{};
+    try exchange.open(base, "RCP1");
+    try std.testing.expect(!std.mem.eql(u8, planted, exchange.statusPath()));
+    exchange.remove();
+    try expectRemoved(&exchange);
+    const left = native.fopen(planted.ptr, "rb") orelse return error.PlantedFileRemoved;
+    defer _ = std.c.fclose(left);
+    var bytes: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", bytes[0..std.c.fread(&bytes, 1, bytes.len, left)]);
 }

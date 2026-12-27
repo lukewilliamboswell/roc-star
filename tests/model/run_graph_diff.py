@@ -1,8 +1,9 @@
 """Compare Model's temporal verdicts with direct path search on 4096 graphs.
 
 Each graph has three states, two event labels and initial state zero.
-The three mask bits encode failed eventually, leads_to and always_reachable
-obligations. For the first two, avoiding state two leaves at most two states.
+The low three bits encode failed eventually, leads_to and always_reachable
+obligations. Bits 3 and 4 distinguish an unreachable leads_to trigger from
+an initial halt. For the first two rules, avoiding state two leaves at most two states.
 A simple stem followed by a closed walk that visits both states and takes
 all cycle edges needed for fairness fits within six steps.
 """
@@ -50,8 +51,10 @@ def solve(graph):
             bad(dest(s, e), history + (s,), events + (e,)) for e in enabled(s)
         )
 
-    return (int(bad(0)) + 2*int(1 in reach(0) and bad(1))
-            + 4*int(any(2 not in reach(s) for s in reach(0))))
+    reachable = reach(0)
+    idle = 16 if not enabled(0) else 8 if 1 not in reachable else 0
+    return (int(bad(0)) + 2*int(1 in reachable and bad(1))
+            + 4*int(any(2 not in reach(s) for s in reachable)) + idle)
 
 
 def differential(path):
@@ -64,7 +67,9 @@ Differential := [].{}
 dest : U64, U64, U64 -> U64
 dest = |g,s,e| g.shr_wrap((4*s + 2*e).to_u8_wrap()) % 4
 
-one : U64, Model.Rule(U64,U64,Bool), Bool -> Bool
+Outcome : [Passed, Failed, NoStep, NeverTriggered]
+
+one : U64, Model.Rule(U64,U64,Bool), Bool -> Outcome
 one = |g,rule,recovery| {
     machine : Model.Machine(U64,U64)
     machine = {
@@ -74,10 +79,12 @@ one = |g,rule,recovery| {
         rules: [rule,Model.weakly_fair("w",|e|e==0),Model.strongly_fair("s",|e|e==1)],
     }
     match Model.check(machine,{depth: 5}).verdict {
-        Holds(Exhausted) => Bool.False
-        Unfulfilled(_) if !recovery => Bool.True
-        Stranded(_) if recovery => Bool.True
-        _ => crash "unexpected verdict on graph ${g.to_str()}"
+        Holds(Exhausted) => Passed
+        Unfulfilled(_) if !recovery => Failed
+        Stranded(_) if recovery => Failed
+        Vacuous({reason: NoStep}) => NoStep
+        Vacuous({reason: NeverTriggered(["l"])}) => NeverTriggered
+        other => crash "unexpected verdict ${Str.inspect(other)} on graph ${g.to_str()}"
     }
 }
 
@@ -85,9 +92,12 @@ compare : U64,List(U64) -> Bool
 compare = |offset, want| {
     var $g = offset
     for x in want {
-        if one($g, Model.eventually("e",|s|s==2), Bool.False) != (x%2==1) { crash "eventually mismatch on graph ${$g.to_str()}" }
-        if one($g, Model.leads_to("l",|s|s==1,|s|s==2), Bool.False) != (x%4>=2) { crash "leads_to mismatch on graph ${$g.to_str()}" }
-        if one($g, Model.always_reachable("a",|s|s==2), Bool.True) != (x>=4) { crash "always_reachable mismatch on graph ${$g.to_str()}" }
+        eventually = if x%2==1 Failed else Passed
+        leads = if x>=16 NoStep else if x>=8 NeverTriggered else if x%4>=2 Failed else Passed
+        reachable = if x%8>=4 Failed else Passed
+        if one($g, Model.eventually("e",|s|s==2), Bool.False) != eventually { crash "eventually mismatch on graph ${$g.to_str()}" }
+        if one($g, Model.leads_to("l",|s|s==1,|s|s==2), Bool.False) != leads { crash "leads_to mismatch on graph ${$g.to_str()}" }
+        if one($g, Model.always_reachable("a",|s|s==2), Bool.True) != reachable { crash "always_reachable mismatch on graph ${$g.to_str()}" }
         $g = $g+1
     }
     Bool.True

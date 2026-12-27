@@ -142,7 +142,7 @@ Target := [
 		})
 	}
 
-	## Decode the suite-level DRUP certification flag passed into a
+	## Decode the suite-level LRAT certification flag passed into a
 	## verification target's `run!` buffer (`[1, ..]` forces certification).
 	verification_certify : List(U8) -> [Forced, Default]
 	verification_certify = |flags| match flags {

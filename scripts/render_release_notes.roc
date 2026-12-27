@@ -191,12 +191,11 @@ render_lines = |lines, platform_url, manual_url, state, output|
 	}
 
 heading = |line|
-	match Str.split_on(line, "== ") {
-		["", title] => Ok("## ${title}")
-		_ => match Str.split_on(line, "= ") {
-			["", title] => Ok("# ${title}")
-			_ => Err(NotHeading)
-		}
+	match line.split_first(" ") {
+		Ok({ before: "=", after }) => Ok("# ${after}")
+		Ok({ before: "==", after }) => Ok("## ${after}")
+		Ok({ before: "===", after }) => Ok("### ${after}")
+		_ => Err(NotHeading)
 	}
 
 source_language = |line|
@@ -221,6 +220,15 @@ expect render(
 ) == Ok(
 	"# roc-star 1.2.3\n\n## Use this release\n\n```roc\napp [target] { star: platform \"https://example.test/1.2.3/hash.tar.zst\" }\n```\n\nManual: https://example.test/1.2.3/manual.pdf\n",
 )
+
+## The Highlights section has subsections. Leave the same text inside code alone.
+release_subsections = render(
+	"== Highlights\n\n=== Compare two recordings\n\n[source,sh]\n----\n=== inside code\n----",
+	"platform",
+	"manual",
+) == Ok("## Highlights\n\n### Compare two recordings\n\n```sh\n=== inside code\n```")
+
+expect release_subsections
 
 ## render rejects source block declarations not followed by a delimiter.
 expect render("= roc-star 1.2.3\n\n[source,roc]\nnot-a-delimiter\n", "platform", "manual") == Err(MissingSourceBlockDelimiter)

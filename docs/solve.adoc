@@ -113,7 +113,15 @@ solver only 20 bits to choose.
 
 |`Ok(Proved)`
 |The claim evaluates to true without crashing for every combination of its free
-variables.
+variables, and some values satisfy its premises.
+
+|`Ok(Vacuous(_))`
+|Nothing breaks the claim, but the left side of an `implies` can never hold, so
+the claim says nothing. Correct the premise.
+
+|`Ok(Incomplete(_))`
+|Nothing breaks the claim, but its premises could not all be checked. See
+xref:solve-advanced.adoc#impossible-premises[Catching impossible premises].
 
 |`Ok(Refuted(v))`
 |The concrete values in `v` make the claim false.
@@ -153,10 +161,21 @@ that contains no free variables.
 == Overflow crashes, wrapping, and signed arithmetic
 
 `Solve` terms follow Roc's runtime semantics. `+`, `-`, and `*` crash on
-overflow, and `//` and `%` crash on a zero divisor. A `Proved` verdict
-therefore establishes *both* your logical property and crash-freedom. When
-modeling hardware or C code that wraps silently, use the `_wrap` methods
-instead.
+overflow, and `//` and `%` crash on a zero divisor. A `Proved` verdict covers
+both your logical property and every crash in the arithmetic that the term
+evaluates. When modeling hardware or C code that wraps silently, use the
+`_wrap` methods instead.
+
+A compiled function can still crash after `Proved`, because it may evaluate
+more than the term does:
+
+* `Solve.if_else` skips the branch it does not take. A Roc function that
+  computes `sum = a + b` before its `if` always runs the addition.
+* A value that is computed and never used, such as `_span = hi - lo`, leaves no
+  trace in the term. `Solve` cannot see it or warn about it.
+
+xref:solve-advanced.adoc#tie-symbolic-proofs-to-compiled-code[Pair the proof with compiled code]
+to run the real function on such inputs.
 
 [cols="1,2",options="header"]
 |===
@@ -231,8 +250,10 @@ Key rules of the expression DSL:
   Table updates use `update(elems, idx, val)` (`Term.Update`), matching
   `Solve.update`.
 * Prefix `not` binds looser than comparisons (`not a < b` parses as
-  `not (a < b)`), `<=>` binds tighter than right-associative `=>`, and `!=`
-  does not chain.
+  `not (a < b)`), `=>` is right-associative, and `!=` does not chain.
+* `=>` and `<=>` side by side need brackets: write `(a => b) <=> c` or
+  `a => (b <=> c)`.
+* `>>` fills with zeros. Use `shr_signed` on the `Solve.Uint` to keep the sign.
 * User `let` bindings are eager: a closed literal-only binding that fails
   evaluation, or a non-trivial binding whose RHS may fault (such as checked
   arithmetic, division, `select`, `update`, `bits`, or `concat`) and is not
@@ -260,11 +281,14 @@ Symbolic tables:: `Solve.select(elems, idx)` looks up a fixed-length
 `List(Uint)` and crashes with `OutOfBounds` when `idx >= elems.len()`.
 `Solve.select_or(elems, idx, fallback)` returns `fallback` when out of bounds.
 `Solve.update(elems, idx, val)` returns a new list with slot `idx` replaced
-(unchanged when out of bounds). All three short-circuit faults in unselected
-elements.
+(unchanged when out of bounds). All three ignore a crash in an element that is
+not selected. A compiled list computes every element first.
 Variable-width shifts and rotates:: `shl_by`, `shr_by`, `rotl_by`, and
 `rotr_by` shift or rotate modulo the value's bit width, accepting any count
 width from 1 to 64 bits.
+Signed right shift:: `shr_signed(count)` copies the sign bit, as Roc's `shr_wrap`
+does on `I8` to `I64`. On a `Solve.Uint`, `shr_wrap` and `shr_by` fill with
+zeros, as they do on `U8` to `U64`.
 Bit slicing and concatenation:: `x.bits(lo, hi)` extracts bits `[lo, hi)` and
 `hi.concat(lo)` joins two sized `Uint` values (up to 64 bits combined). Both
 cost zero SAT clauses.
@@ -413,12 +437,11 @@ for certification status, premise checks, and SQLite views):
 
 A standalone `Solve.prove_target` (or `Model` explore target) executable also
 accepts `check` or `run` with optional `--certify` (equivalent to
-`ROC_STAR_SOLVE_CERTIFY=1`) and `--health=PATH` (equivalent to
-`ROC_STAR_HEALTH_PATH`):
+`ROC_STAR_SOLVE_CERTIFY=1`):
 
 [source,sh]
 ----
-./midpoint check --certify --health=/tmp/midpoint.health
+./midpoint check --certify
 ----
 
 To export any claim as a standalone dual-rail `QF_BV` SMT-LIB2 script (for
@@ -448,9 +471,8 @@ xref:solve-advanced.adoc#spec-quality-proof-chains-and-steering[Specification qu
 * *A term can drift from compiled code.* Compare the two with
   `Solve.prove_and_check*`, `Solve.cross_check*`, or `Solve.evaluate`.
   A passing cross-check covers only the accepted inputs you exercised.
-* *Plain `Solve.prove` does not check premise satisfiability.* Use
-  `Solve.prove_when`, `Solve.prove_checked`, `Solve.prove_target`, or
-  `Solve.prove_when_target` when claims carry preconditions.
+* *A proof covers the term, not the compiled function.* Work that the term
+  skips can still crash in compiled code.
 * *Shared terms use a 128-bit scope-aware fingerprint.* `x.shared()`,
   `Solve.let_`, and DSL `let` bindings deduplicate structurally identical
   sub-terms inside matching scopes by a 128-bit fingerprint.

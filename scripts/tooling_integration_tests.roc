@@ -28,16 +28,18 @@ main! = |_args| {
 	Env.with_temp_dir!(
 		|temp| {
 			source = Path.join(temp, "source")
-			AutomationIO.write!(Path.join(source, "examples/nested/main.roc"), "app [target] { pf: platform \"../../platform/main.roc\", model: \"../shared/main.roc\" }\nvalue = {roc: \"body\"}\n".to_utf8())?
+			AutomationIO.write!(Path.join(source, "examples/nested/main.roc"), "app [target] { pf: platform \"../../platform/main.roc\", model: \"../shared/main.roc\" }\n\n#     roc build --fuzz --debug main.roc\n#     ./main check\n#\n# Write `value = 2`:\n#\n#     nested: failed\n\nimport pf.Fuzz\nvalue = {roc: \"body\"}\n".to_utf8())?
 			AutomationIO.write!(Path.join(source, "examples/shared/main.roc"), "package [] {}\n".to_utf8())?
 			AutomationIO.write!(Path.join(source, "examples/nested/Other.roc"), "answer = 42\n".to_utf8())?
 			AutomationIO.write!(Path.join(source, "examples/nested/witnesses/regression.bin"), [0, 1, 255, 0, 82, 70, 90])?
 			AutomationIO.write!(Path.join(source, "tests/targets/internal.roc"), "internal test target must remain outside example packaging\n".to_utf8())?
 			inventory : ReleaseExamples.Inventory
-			inventory = { schema: 1, cases: [{ name: "nested", path: "examples/nested/main.roc", seed_hex: "00", expected_failure: Bool.False, skip_seed: Bool.False, skip_fuzz: Bool.False }] }
+			inventory = { schema: 1, cases: [{ name: "nested", path: "examples/nested/main.roc", seed_hex: "00", expected_failure: Bool.False, skip_seed: Bool.False, skip_fuzz: Bool.False, target: Ok("nested") }] }
 			AutomationIO.json!(Path.join(source, "tests/targets.json"), inventory)?
+			documented = "{\"schema\":1,\"examples\":[{\"path\":\"examples/nested/main.roc\",\"commands\":[{\"run\":\"roc build --fuzz --debug main.roc\"},{\"run\":\"./main check\",\"stdout\":\"nested: passed\\n\"}],\"bug\":{\"file\":\"main.roc\",\"find\":\"value = 1\",\"replace\":\"value = 2\",\"named\":[\"value = 2\"],\"still_passes\":[],\"caught_by\":\"./main check\",\"exit_code\":1,\"prints\":[\"nested: failed\"]}}]}"
+			AutomationIO.write!(Path.join(source, "tests/examples.json"), documented.to_utf8())?
 			AutomationIO.write!(Path.join(source, "scripts/native-deps.json"), Path.read_bytes!(Path.join(root, "scripts/native-deps.json"))?)?
-			for name in ["src/macos_fuzzer_ext_functions.cpp", "src/macos_compat/sys/syscall.h"] {
+			for name in ["src/macos_fuzzer_ext_functions.cpp", "src/fuzzer_command.cpp", "src/macos_compat/sys/syscall.h"] {
 				AutomationIO.write!(Path.join(source, name), Path.read_bytes!(Path.join(root, name))?)?
 			}
 			AutomationIO.write!(Path.join(source, "Blueprint.lock"), "locked tools\n".to_utf8())?
@@ -60,7 +62,8 @@ main! = |_args| {
 			shared = Json.parse(Path.read_utf8!(Path.join(canonical, "spec.json"))?)?
 			Script.require!(shared.release == manifest.version and shared.dependencies == [manifest.platform_url], "Shared suite must name the exact released bundle")?
 			example = shared.apps.first()?
-			Script.require!(example.build_args == ["--fuzz"] and example.cases.len() == 2, "Every example must replay and smoke a fuzz build")?
+			Script.require!(example.build_args == ["--fuzz"] and example.cases.len() == 3, "Every example must replay, smoke a fuzz build and run its documented commands")?
+			Script.require!(example.cases.last()? == { name: "documented-2", args: ["check"], stdin: "", stdout: "nested: passed\n", stderr: "", stderr_match: "ignore", exit_code: 0, skip: Err(Missing) }, "A documented command must carry its exact output")?
 			Script.require!(example.cases.first()?.args == ["replay", "../.roc-star/corpus/nested/seed"], "Nested examples resolve seeds from their own directory")?
 			Script.require!(Path.read_bytes!(Path.join(canonical, "examples/.roc-star/corpus/nested/seed"))? == [0], "Archive must carry decoded seed bytes")?
 			Script.require!(Path.read_bytes!(Path.join(canonical, "examples/nested/witnesses/regression.bin"))? == [0, 1, 255, 0, 82, 70, 90], "Archive must preserve original witness bytes and relative paths")?
@@ -68,7 +71,7 @@ main! = |_args| {
 			Script.require!(entries.all(|entry| Script.starts_with(entry.name, "roc-star-examples-1.2.3/")), "Archive must have one canonical root")?
 			Script.require!(!entries.any(|entry| entry.name.contains("tests/targets/")), "Internal test targets must remain outside example packaging and URL rewrites")?
 			# Suite metadata survives packaging and selects every member from one build.
-			members = [{ name: "passing", expected_failure: Bool.False }, { name: "finding", expected_failure: Bool.True }]
+			members = [{ name: "passing", expected_failure: Bool.False }, { name: "second", expected_failure: Bool.False }]
 			suites = [{ name: "nested", members }]
 			AutomationIO.json!(Path.join(source, "tests/targets.json"), { schema: inventory.schema, cases: inventory.cases, suites })?
 			multi = Path.join(temp, "multi.zip")
@@ -79,15 +82,55 @@ main! = |_args| {
 			multi_spec : ReleaseExamples.SharedSuite
 			multi_spec = Json.parse(Path.read_utf8!(Path.join(multi_root, "roc-star-examples-1.2.3/spec.json"))?)?
 			checks = multi_spec.apps.first()?.cases
-			Script.require!(multi_spec.apps.len() == 1 and checks.len() == 4, "One suite build must exercise every member")?
+			Script.require!(multi_spec.apps.len() == 1 and checks.len() == 5, "One suite build must exercise every member")?
 			Script.require!(checks.take_first(2).all(|check| check.args.first() == Ok("--target=passing") and check.exit_code == 0), "Passing member selection must survive packaging")?
-			Script.require!(checks.drop_first(2).all(|check| check.args.first() == Ok("--target=finding") and check.exit_code == 1), "Finding member selection must retain its exit code")?
+			Script.require!(checks.drop_first(2).take_first(2).all(|check| check.args.first() == Ok("--target=second") and check.stdout == "second: passed\n"), "Each member must expect its own verdict")?
 			Script.require!(checks.first()?.args == ["--target=passing", "replay", "../.roc-star/corpus/nested/passing/seed"], "Each suite member must have its own corpus")?
-			Script.require!(checks.get(2)?.args == ["--target=finding", "replay", "../.roc-star/corpus/nested/finding/seed"], "Distinct member encodings must not share a corpus")?
-			for name in ["passing", "finding"] {
+			Script.require!(checks.get(2)?.args == ["--target=second", "replay", "../.roc-star/corpus/nested/second/seed"], "Distinct member encodings must not share a corpus")?
+			for name in ["passing", "second"] {
 				Script.require!(Path.read_bytes!(Path.join(multi_root, "examples/.roc-star/corpus/nested/${name}/seed"))? == [0], "Each archived member must retain its seed")?
 			}
+			# The archive cannot say what a failing example prints, or what an unnamed one is called.
+			AutomationIO.json!(Path.join(source, "tests/targets.json"), { schema: inventory.schema, cases: inventory.cases, suites: [{ name: "nested", members: [{ name: "finding", expected_failure: Bool.True }] }] })?
+			Script.require!(ReleaseExamples.package!(source, Path.join(temp, "failing.zip"), manifest) |> Try.is_err, "Archived examples must pass")?
+			unnamed : ReleaseExamples.Inventory
+			unnamed = { ..inventory, cases: inventory.cases.map(|item| { ..item, target: Err(Missing) }) }
+			AutomationIO.json!(Path.join(source, "tests/targets.json"), unnamed)?
+			Script.require!(ReleaseExamples.package!(source, Path.join(temp, "unnamed.zip"), manifest) |> Try.is_err, "Archived examples must name their target")?
+			# A workload accepts no input. The shared tester requires a runnable case.
+			workload = inventory.cases.map(|item| { ..item, skip_seed: Bool.True, skip_fuzz: Bool.True })
+			notes = ["seed", "fuzz"].map(|operation| { name: "nested", operation, reason: "workload", issue: "https://github.com/lukewilliamboswell/roc-star/blob/trunk/docs/performance.adoc" })
+			AutomationIO.json!(Path.join(source, "tests/targets.json"), { schema: inventory.schema, cases: workload, skips: notes })?
+			Script.require!(is_err(ReleaseExamples.package!(source, Path.join(temp, "no-bench.zip"), manifest), |err| err == CallbackErr(MissingBenchmarkListing("nested"))), "A workload must provide an exact benchmark listing")?
+			AutomationIO.write!(Path.join(source, "examples/nested/main.roc"), Str.replace_each(original, "./main check", "./main bench --list").to_utf8())?
+			AutomationIO.write!(Path.join(source, "tests/examples.json"), Str.replace_each(documented, "./main check", "./main bench --list").to_utf8())?
+			bench_zip = Path.join(temp, "bench.zip")
+			bench_root = Path.join(temp, "bench-suite")
+			ReleaseExamples.package!(source, bench_zip, manifest)?
+			_ = ReleaseExamples.unpack!(bench_zip, bench_root)?
+			bench_spec : ReleaseExamples.SharedSuite
+			bench_spec = Json.parse(Path.read_utf8!(Path.join(bench_root, "roc-star-examples-1.2.3/spec.json"))?)?
+			bench_cases = bench_spec.apps.first()?.cases
+			Script.require!(bench_cases.len() == 1 and bench_cases.first()?.args == ["bench", "--list"] and bench_cases.first()?.skip == Err(Missing), "A workload must run its benchmark listing without dummy replay or fuzz cases")?
+			AutomationIO.write!(Path.join(source, "examples/nested/main.roc"), original.to_utf8())?
 			AutomationIO.json!(Path.join(source, "tests/targets.json"), inventory)?
+			# A comment that says something else, and an application that nothing tests, stop the release.
+			AutomationIO.write!(Path.join(source, "tests/examples.json"), Str.replace_each(documented, "./main check", "./main run").to_utf8())?
+			Script.require!(
+				is_err(
+					ReleaseExamples.package!(source, Path.join(temp, "stale.zip"), manifest),
+					|err| match err {
+						ExampleCommentDisagrees(_, _) => Bool.True
+						_ => Bool.False
+					},
+				),
+				"A stale comment must stop packaging",
+			)?
+			AutomationIO.write!(Path.join(source, "tests/examples.json"), documented.to_utf8())?
+			AutomationIO.write!(Path.join(source, "examples/untested.roc"), "app [target] { pf: platform \"../platform/main.roc\" }\n".to_utf8())?
+			AutomationIO.run!("git", ["add", "examples/untested.roc"], source)?
+			Script.require!(is_err(ReleaseExamples.package!(source, Path.join(temp, "untested.zip"), manifest), |err| err == ExampleNotInTargets("examples/untested.roc")), "A published application without a test case must stop packaging")?
+			AutomationIO.run!("git", ["rm", "-q", "-f", "examples/untested.roc"], source)?
 			flat = Path.join(temp, "legacy.zip")
 			Archive.pack!(Archive.Format.Zip, suite, ["release.json", "tests/targets.json", "examples/nested/main.roc", "examples/nested/Other.roc", "examples/shared/main.roc"], flat)?
 			Script.require!(ReleaseExamples.unpack!(flat, Path.join(temp, "legacy-suite"))? == manifest, "Historical flat archives must remain readable")?
@@ -153,6 +196,11 @@ main! = |_args| {
 	)
 }
 
+is_err = |result, wanted| match result {
+	Ok(_) => Bool.False
+	Err(err) => wanted(err)
+}
+
 native_tests! = |root, source, temp| {
 	# The repository's committed schema-1 lock remains valid alongside schema 3.
 	committed_lock = LinkInputs.read_lock!(root)?
@@ -168,12 +216,13 @@ native_tests! = |root, source, temp| {
 	AutomationIO.run!("git", ["add", "."], source)?
 	fingerprint = LinkInputs.fingerprint!(source)?
 	library = Path.join(Project.Target.dir(Project.Target.X64Musl, source), "libc.a")
-	# Tooling is not an input: editing it never demands a release.
-	for name in ["README.md", "Blueprint.lock", "scripts/build_platform.roc"] {
+	# Neither tooling nor a dashboard package is an input: a change to one never
+	# demands a release.
+	for name in ["README.md", "Blueprint.lock", "scripts/build_platform.roc", "DASHBOARD_LICENSES.md", "report/app/main.roc", "sbom/composition.json"] {
 		AutomationIO.write!(Path.join(source, name), "edited\n".to_utf8())?
 		Script.require!(LinkInputs.fingerprint!(source)? == fingerprint, "${name} must not invalidate native inputs")?
 	}
-	for name in ["scripts/native-deps.json", "LICENSE", "src/macos_fuzzer_ext_functions.cpp"] {
+	for name in ["scripts/native-deps.json", "LICENSE", "THIRD_PARTY_LICENSES.md", "src/macos_fuzzer_ext_functions.cpp", "src/fuzzer_command.cpp"] {
 		original = Path.read_bytes!(Path.join(source, name))?
 		AutomationIO.write!(Path.join(source, name), original.concat("changed\n".to_utf8()))?
 		Script.require!(LinkInputs.fingerprint!(source)? != fingerprint, "${name} must invalidate native inputs")?

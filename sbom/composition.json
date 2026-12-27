@@ -72,6 +72,20 @@
       "origin": "reviewed"
     },
     {
+      "id": "mingw-w64",
+      "name": "MinGW-w64 runtime and Windows import libraries as bundled by Zig 0.17.1",
+      "version": "0.17.1",
+      "producer": "Organization: mingw-w64 project",
+      "license": "ZPL-2.1",
+      "license_url": "",
+      "identity": "pkg:generic/zig-mingw-w64@0.17.1?download_url=https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "download": "https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "sha256": "1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
       "id": "llvm-runtimes",
       "name": "LLVM libc++, libc++abi, libunwind and compiler-rt as bundled by Zig 0.17.1",
       "version": "0.17.1",
@@ -128,6 +142,90 @@
       "origin": "reviewed"
     },
     {
+      "id": "roc-signals",
+      "name": "roc-signals platform and browser runtime",
+      "version": "0.10.1",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-signals@0.10.1?download_url=https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/J6Dq7kXvGEmY7EeG4fTz5A2Zz5PNmZn2yk6qaTrqUtVY.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/J6Dq7kXvGEmY7EeG4fTz5A2Zz5PNmZn2yk6qaTrqUtVY.tar.zst",
+      "sha256": "52dc1e8a7b1e4d2d6138e9be978479901b89a087354063d3ef572c7c55311004",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-signals-engine",
+      "name": "roc-signals engine Roc package",
+      "version": "0.10.1",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-signals-engine@0.10.1?download_url=https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.1/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+      "sha256": "2ff8372745b93322f81f65229959073d6a6556b056b3f7614ee1264ed6d768f6",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-cbor",
+      "name": "roc-cbor Roc package",
+      "version": "0.6.3",
+      "producer": "Person: Heorhii Bulakh",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-cbor@0.6.3?download_url=https://github.com/lukewilliamboswell/roc-cbor/releases/download/0.6.3/J3xX4n61WoMZKK3tdWTnZBdKaVbi8SvXvmtC5i3qDAER.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-cbor/releases/download/0.6.3/J3xX4n61WoMZKK3tdWTnZBdKaVbi8SvXvmtC5i3qDAER.tar.zst",
+      "sha256": "4561a855add4d5f0f52c27d422674971e3bd4bf14d48796cbf9f8d3cf6f5d489",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-parser",
+      "name": "roc-parser Roc package",
+      "version": "6.0.0-rc.5",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-parser@6.0.0-rc.5?download_url=https://github.com/lukewilliamboswell/roc-parser/releases/download/6.0.0-rc.5/822J9njyNR1vgyX1KG4ck496dBx3AnLfvn2zHXn15Ksw.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-parser/releases/download/6.0.0-rc.5/822J9njyNR1vgyX1KG4ck496dBx3AnLfvn2zHXn15Ksw.tar.zst",
+      "sha256": "7ed3ffb964ad567ac1ec7e12a2a4378d1a8897f5d3e79cdf64eca063fd18863a",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-unicode",
+      "name": "roc-lang/unicode Roc package, with Unicode character data",
+      "version": "4.3.3",
+      "producer": "Organization: Roc contributors",
+      "license": "UPL-1.0 AND Unicode-3.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-unicode@4.3.3?download_url=https://github.com/roc-lang/unicode/releases/download/4.3.3/AJfFMmhvmbgn7THAF1E1sofC3dZaVWPFmVV7GH8Bc7k7.tar.zst",
+      "download": "https://github.com/roc-lang/unicode/releases/download/4.3.3/AJfFMmhvmbgn7THAF1E1sofC3dZaVWPFmVV7GH8Bc7k7.tar.zst",
+      "sha256": "e4bdde8dea6abe4952844c37b77cb01adc2df8d8e5f6f1b6d8b091329e27dcab",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "roc-graph-layout",
+      "name": "roc-graph-layout Roc package",
+      "version": "0.5.0",
+      "producer": "Person: Luke Boswell",
+      "license": "UPL-1.0",
+      "license_url": "",
+      "identity": "pkg:generic/roc-graph-layout@0.5.0?download_url=https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.5.0/layout-GYNv1c9YMtJtqRVUBmERrZYvpVWWdydRWc3yjamdtW64.tar.zst",
+      "download": "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.5.0/layout-GYNv1c9YMtJtqRVUBmERrZYvpVWWdydRWc3yjamdtW64.tar.zst",
+      "sha256": "977233475611e82fce19869a44991e9943343d9cdaa5cdf8faa36d03c00b395d",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
       "id": "roc",
       "name": "Roc compiler",
       "version": "0.1.0",
@@ -176,7 +274,14 @@
       "to": "musl",
       "relation": "contains",
       "scope": "",
-      "basis": "targets/x64musl/libc.a and crt1.o are Zig's bundled musl"
+      "basis": "targets/x64musl/libc.a and rcrt1.o are Zig's bundled musl"
+    },
+    {
+      "from": "Subject",
+      "to": "mingw-w64",
+      "relation": "contains",
+      "scope": "",
+      "basis": "targets/x64mingw/crt2.obj, libmingw32.lib and the import libraries of the Windows system DLLs are from Zig's bundled MinGW-w64. THIRD_PARTY_LICENSES.md has the terms of the files that are not under ZPL-2.1"
     },
     {
       "from": "Subject",
@@ -184,6 +289,48 @@
       "relation": "contains",
       "scope": "",
       "basis": "targets/*/libc++.a, libc++abi.a, libunwind.a and libcompiler_rt.a"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-signals",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled from Roc into the dashboard module app.wasm, and served as six .mjs files; targets/*/libhost.a and host.lib embed both"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-signals-engine",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-cbor",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-parser",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-unicode",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
+    },
+    {
+      "from": "Subject",
+      "to": "roc-graph-layout",
+      "relation": "contains",
+      "scope": "",
+      "basis": "Compiled into the dashboard module app.wasm, which targets/*/libhost.a and host.lib embed"
     },
     {
       "from": "Subject",
@@ -312,6 +459,11 @@
       "input": "tool:nix#jq",
       "component": "",
       "reason": "jq is a development and release tool; nothing it provides ships"
+    },
+    {
+      "input": "tool:nix#nodejs",
+      "component": "",
+      "reason": "Node.js runs the browser test of the dashboard; nothing it provides ships"
     },
     {
       "input": "tool:nix#llvm",
@@ -504,6 +656,16 @@
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
     },
     {
+      "input": "task:check-report",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
+      "input": "task:test-dashboard",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
       "input": "task:link-inputs",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
@@ -517,6 +679,36 @@
       "input": "task:test-targets",
       "component": "",
       "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
+      "input": "task:test-behaviours",
+      "component": "",
+      "reason": "Development or release task; the bundle's contents are stated by its components and archive members"
+    },
+    {
+      "input": "task:check-promises",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-examples",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-commands",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-models",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
+    },
+    {
+      "input": "task:test-leaks",
+      "component": "",
+      "reason": "Development check that does not ship in the platform bundle"
     },
     {
       "input": "task:run-target",
@@ -602,6 +794,11 @@
       "input": "task:z3",
       "component": "",
       "reason": "Compares arithmetic and solver results with Z3."
+    },
+    {
+      "input": "task:second-checker",
+      "component": "",
+      "reason": "Checks solver proofs in CI with cake_lpr v1.0.0 (https://github.com/tanyongkiam/cake_lpr, commit 033aad53d1733bd4b8ca41cf6f1b5fb5d84f8de2, BSD-3-Clause), whose two source files the task fetches by SHA-256 and builds. Nothing from it ships."
     },
     {
       "input": "task:graph",
