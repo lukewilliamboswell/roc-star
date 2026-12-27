@@ -114,8 +114,16 @@ bad_example = raw("bad example", [9], |bytes| if (bytes.first() == Ok(9)) Fuzz.r
 ## Allows two allocations, and needs one for each byte.
 declared = raw("declared limit", [1], |bytes| if (copies(bytes, bytes.len()) == 1) Fuzz.reject else Fuzz.keep).with_budget([MaxAllocs(2)])
 
-## Allocates only for the inputs that it rejects.
-costly_rejects = raw("costly rejects", [1], |bytes| if (bytes.len() > 1 and copies(bytes, 50) > 0) Fuzz.reject else Fuzz.keep)
+## Allocates only for the inputs that it rejects. Reject roughly half the
+## domain so exploration stays well above the inconclusive rejection floor.
+costly_rejects = raw(
+	"costly rejects",
+	[1],
+	|bytes| match bytes.first() {
+		Ok(b) if b % 2 == 0 and copies(bytes, 50) > 0 => Fuzz.reject
+		_ => Fuzz.keep
+	},
+)
 
 ## The first byte picks a contract: from `a` on, one that holds and then the
 ## ways to break one.
