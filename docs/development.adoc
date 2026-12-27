@@ -843,21 +843,24 @@ discover the project naturally.
 [#dashboard]
 == Dashboard
 
-The dashboard is a Roc application under `report/app`. The host embeds the
-files built from it, which are committed under `src/perf/assets`.
+The dashboard is a Roc application under `report/app`. `build-platform` and
+`scripts/build_windows.ps1` compile it to `app.wasm.gz` when building the host;
+`STAMP`, `index.html.gz`, and the pinned `roc-signals` runtime files stay
+committed under `src/perf/assets`.
 
 [source,sh]
 ----
-blueprint run check-report               # run its tests and compare the embedded files
-blueprint run check-report -- --update   # write the rebuilt files
+blueprint run check-report               # run its tests and verify STAMP and runtime files
+blueprint run check-report -- --update   # update STAMP, index.html.gz, and runtime files
 blueprint run test-dashboard             # record known failures and open every page
 ----
 
 On Windows, run `roc scripts/test_dashboard.roc` with Zig on `PATH` in place of
 the last task.
 
-After changing `report/app`, run `check-report` with `--update`, commit
-`src/perf/assets` and rebuild the host. `--tests-only` stops after the expects
+After changing `report/app`, run `check-report` with `--update`, commit the
+updated `STAMP` (and `index.html.gz` or runtime files if they changed), and
+rebuild the host. `--tests-only` stops after the expects
 and the interaction specs in `report/app/specs`, and `--skip-tests` leaves them
 out. The browser runtime comes from the roc-signals release that
 `report/app/main.roc` names, checked against the digests in

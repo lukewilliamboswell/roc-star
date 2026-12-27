@@ -275,7 +275,37 @@ try {
         }
     }
 
-    # 4. Build the roc-star native host (Zig + Windows runtime + SQLite) for x86_64-windows-gnu.
+    # 4. Compile the dashboard to wasm32 and compress it for embedding in host.lib.
+    $reportDir = Join-Path $root 'report\app'
+    $wasmOut = Join-Path $work 'app.wasm'
+    $wasmGzOut = Join-Path $root 'src\perf\assets\app.wasm.gz'
+    Push-Location $reportDir
+    try {
+        & roc check main.roc
+        if ($LASTEXITCODE -ne 0) { throw 'Dashboard check (report/app/main.roc) failed.' }
+        & roc build --target=wasm32 --opt=size main.roc "--output=$wasmOut"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot compile report/app/main.roc to wasm32.' }
+    } finally {
+        Pop-Location
+    }
+    $inStream = [IO.File]::OpenRead($wasmOut)
+    try {
+        $outStream = [IO.File]::Create($wasmGzOut)
+        try {
+            $gzip = New-Object IO.Compression.GZipStream($outStream, [IO.Compression.CompressionLevel]::Optimal)
+            try {
+                $inStream.CopyTo($gzip)
+            } finally {
+                $gzip.Dispose()
+            }
+        } finally {
+            $outStream.Dispose()
+        }
+    } finally {
+        $inStream.Dispose()
+    }
+
+    # 5. Build the roc-star native host (Zig + Windows runtime + SQLite) for x86_64-windows-gnu.
     $hostWork = Join-Path $work 'host-obj'
     if (Test-Path $hostWork) { Remove-Item -Recurse -Force $hostWork }
     New-Item -ItemType Directory -Force -Path $hostWork | Out-Null
@@ -317,7 +347,7 @@ try {
     & $Zig ar rcsD $hostOut @hostArchiveArgs
     if ($LASTEXITCODE -ne 0) { throw 'Cannot archive host.lib.' }
 
-    # 5. Record SHA256SUMS for every x64mingw target input.
+    # 6. Record SHA256SUMS for every x64mingw target input.
     $manifestLines = foreach ($name in $allInputs) {
         $hash = (Get-FileHash (Join-Path $target $name) -Algorithm SHA256).Hash.ToLowerInvariant()
         "$hash  $name"

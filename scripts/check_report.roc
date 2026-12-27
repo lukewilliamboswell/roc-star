@@ -26,7 +26,9 @@ import src/Script
 import src/WeaverCli
 
 ## Test the dashboard under `report/app`, rebuild the files the host embeds,
-## and compare them with `src/perf/assets`.
+## and compare `STAMP`, `index.html.gz`, and the runtime `.mjs.gz` files with
+## `src/perf/assets`. `app.wasm.gz` is built during the host build and is not
+## committed; `STAMP` covers its digest.
 ##
 ## The browser runtime comes from the roc-signals release the app names, each
 ## file checked by SHA-256. Files are compared uncompressed, so only a
@@ -109,9 +111,11 @@ stamp_of = |files| ReportAssets.stamp(Integrity.digest_bytes(files.map(|file| fi
 
 update! = |assets, files| {
 	for file in files {
-		packed = Gzip.compress(file.bytes, 12)
-		Path.write_bytes!(Path.join(assets, "${file.name}.gz"), packed)?
-		Script.info!("WROTE", "${file.name}: ${file.bytes.len().to_str()} bytes, ${packed.len().to_str()} compressed")?
+		if file.name != "app.wasm" {
+			packed = Gzip.compress(file.bytes, 12)
+			Path.write_bytes!(Path.join(assets, "${file.name}.gz"), packed)?
+			Script.info!("WROTE", "${file.name}: ${file.bytes.len().to_str()} bytes, ${packed.len().to_str()} compressed")?
+		}
 	}
 	Path.write_utf8!(Path.join(assets, "STAMP"), stamp_of(files))?
 	Script.pass!("Updated src/perf/assets. Rebuild the host to embed them.")
@@ -120,11 +124,13 @@ update! = |assets, files| {
 compare! = |assets, files| {
 	var $compared = [{ name: "STAMP", built: stamp_of(files).to_utf8(), committed: Path.read_bytes!(Path.join(assets, "STAMP")).map_ok(|bytes| ReportAssets.normalized("index.html", bytes)).map_err(|_| Missing) }]
 	for file in files {
-		committed = match Path.read_bytes!(Path.join(assets, "${file.name}.gz")) {
-			Ok(packed) => Gzip.decompress(packed, Deflate.Bounds.{ max_output: embedded_limit }).map_err(|_| Missing)
-			Err(_) => Err(Missing)
+		if file.name != "app.wasm" {
+			committed = match Path.read_bytes!(Path.join(assets, "${file.name}.gz")) {
+				Ok(packed) => Gzip.decompress(packed, Deflate.Bounds.{ max_output: embedded_limit }).map_err(|_| Missing)
+				Err(_) => Err(Missing)
+			}
+			$compared = $compared.append({ name: file.name, built: file.bytes, committed })
 		}
-		$compared = $compared.append({ name: file.name, built: file.bytes, committed })
 	}
 	match ReportAssets.stale($compared) {
 		[] => Script.pass!("The embedded dashboard matches report/app.")

@@ -138,6 +138,12 @@ def main():
     ap.add_argument("--latency-ms", type=int, default=0)
     a = ap.parse_args()
     path = a.fixture if os.path.isfile(a.fixture) else os.path.join(HERE, "fixtures", a.fixture + ".json")
+    if not os.path.isfile(path):
+        sys.exit(
+            f"fixture not found: {path}\n"
+            "Generate profile fixtures with: python3 report/dev/gen_profiles.py report/dev/fixtures\n"
+            "Generate bench fixtures with:   python3 report/dev/gen_bench.py report/dev/fixtures"
+        )
     with open(path, "rb") as fh:
         STATE["raw"] = fh.read()
     STATE["doc"] = json.loads(STATE["raw"])
