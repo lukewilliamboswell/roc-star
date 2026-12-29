@@ -21,6 +21,6 @@ If your own code reports `closing over a var`, assign the value to a constant
 first, such as `limit = $limit`, and use the constant inside the function.
 
 The API, the recording format and saved inputs are unchanged from 0.12.0, so
-nothing else needs to change. The platform now uses `rocsat` 0.1.1-rc1, which has
+nothing else needs to change. The platform now uses `rocsat` 0.1.1, which has
 the same fix. It also copies less while solving, and gives the same answers. See
 [the manual]({manual-url}) for the full workflow.

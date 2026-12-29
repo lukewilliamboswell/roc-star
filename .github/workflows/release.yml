@@ -198,11 +198,21 @@ jobs:
           echo "url=$(jq -er .bundle.url .release/previous-release.json)" >> "$GITHUB_OUTPUT"
           echo "version=$(jq -er .version .release/previous-release.json)" >> "$GITHUB_OUTPUT"
 
+      # While docs/releases/ holds notes for an unreleased version, the pull
+      # request fails when that version understates the change, as the release
+      # would. Otherwise no version is claimed and this only reports.
       - name: Report the bump this change needs
         if: github.event_name != 'workflow_dispatch'
         env:
           PREVIOUS_URL: ${{ steps.previous.outputs.url }}
-        run: roc bump --old "$PREVIOUS_URL" platform/main.roc
+          PREVIOUS_VERSION: ${{ steps.previous.outputs.version }}
+        run: |
+          next=$(ls docs/releases | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+)(-rc[0-9]+)?\.adoc$/\1/p' | sort -V | tail -n 1)
+          if [ "$next" = "$PREVIOUS_VERSION" ]; then
+            roc bump --old "$PREVIOUS_URL" platform/main.roc
+          else
+            roc bump --old "$PREVIOUS_URL" --expect "$next" platform/main.roc
+          fi
 
       # A dry run skips this. A release fails here when the requested version
       # understates the change to the public API.

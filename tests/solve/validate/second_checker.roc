@@ -10,7 +10,7 @@
 ## Elsewhere, `--checker FILE` runs one that is built already.
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.1-rc1/CMECwp8eauZ556wQ2X8kWwtrec1PzrFfQXrvYhYuvzkX.tar.zst",
+	sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.1/CMECwp8eauZ556wQ2X8kWwtrec1PzrFfQXrvYhYuvzkX.tar.zst",
 	solver: "../../../platform/solver.roc",
 }
 

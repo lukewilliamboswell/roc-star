@@ -1026,6 +1026,11 @@ choosing a version:
 roc bump --old <previous release bundle URL> platform/main.roc
 ----
 
+A pull request fails this check when the highest version under `docs/releases/`
+is unreleased and understates the change. Pin final releases of packages whose
+types the public API names: Roc keeps a prerelease suffix such as `-rc1` in the
+type's name, so pinning a release candidate counts as a breaking change.
+
 A release candidate is the same dispatch with an `X.Y.Z-rcN` version. It uses
 the nightly compatibility check, holds the same kinds of assets, and is published as a
 prerelease that is never the latest release. Nightly compatibility and the
