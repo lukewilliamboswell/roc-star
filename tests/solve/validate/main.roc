@@ -1,6 +1,6 @@
 package
 	[SmtValidate, Validate]
 	{
-		sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.0/GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc.tar.zst",
+		sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.1-rc1/CMECwp8eauZ556wQ2X8kWwtrec1PzrFfQXrvYhYuvzkX.tar.zst",
 		solver: "../../../platform/solver.roc",
 	}

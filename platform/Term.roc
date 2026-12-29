@@ -1833,10 +1833,12 @@ Term := [
 		Given(defs, body) => {
 			var $widths = List.with_capacity(defs.len())
 			for def in defs {
-				w = report_width(def, |i| $widths.get(i) ?? 0)
+				prior = $widths
+				w = report_width(def, |i| prior.get(i) ?? 0)
 				$widths = $widths.append(w)
 			}
-			report_width(body, |i| $widths.get(i) ?? 0)
+			widths = $widths
+			report_width(body, |i| widths.get(i) ?? 0)
 		}
 		Ref(id) => ref_width(id)
 		_ => 1
@@ -1897,8 +1899,9 @@ Term := [
 			Given(defs, body) => {
 				var $locals = List.with_capacity(defs.len())
 				for def in defs {
-					prior = $locals.map(|binding| binding.result)
-					bits = report_width(def, |index| ($locals.get(index).map_ok(|binding| binding.width) ?? 0))
+					locals = $locals
+					prior = locals.map(|binding| binding.result)
+					bits = report_width(def, |index| (locals.get(index).map_ok(|binding| binding.width) ?? 0))
 					$locals = $locals.append({ term: def, result: run(def, values, prior), width: bits })
 				}
 				trace_value(body, values, names, { id, bindings: $locals }, Ok(id), started)

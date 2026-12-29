@@ -139,6 +139,12 @@ platform URL. Nothing else in an archived example differs from the repository.
 The `Nightly compatibility` workflow runs the latest release's archive, exactly
 as published, on the latest nightly every day.
 
+The `Platform on a Roc nightly` job in `ci.yml` tests the working tree on a
+fixed nightly before a change merges. When a later nightly refuses the
+platform, or a package it uses, set `nightly-tag` in that job to the failing
+nightly, make the source pass there and on Roc 0.1.0, and publish a patch
+release.
+
 === Check proof obligations
 
 Use `blueprint run lean` after changing a proof rule. Match the premises

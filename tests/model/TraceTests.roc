@@ -394,7 +394,7 @@ rows_in = |bytes| {
 	found = Model.check_recording(
 		{
 			name: "rows",
-			machine: { init: [], enabled: |_| [], step: |kept, row| kept.append(row), rules: [] },
+			machine: { init: [], enabled: |_| [], step: |earlier, row| earlier.append(row), rules: [] },
 			needs: [],
 			decode: |{ meta: _, rows }| Ok(rows),
 			allows: |_, _| Ok({}),

@@ -6360,6 +6360,16 @@
       ]
     },
     {
+      "id": "REL-05",
+      "promise": "An application builds and runs with Roc 0.1.0 and with a current Roc nightly.",
+      "because": "A row runs with one compiler. The `nightly-compiler` job checks and tests the platform on a fixed nightly and runs each example's commands against the bundle.",
+      "tests": [
+        {
+          "file": ".github/workflows/ci.yml"
+        }
+      ]
+    },
+    {
       "id": "HAR-01",
       "promise": "The behaviour runner checks each requested row name, runs measurements alone and excuses only the mismatches a known defect describes.",
       "because": "A row cannot check the runner that decides whether it passed.",

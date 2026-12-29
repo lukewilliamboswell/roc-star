@@ -1007,7 +1007,8 @@ Validate := [].{
 		var $best = Empty
 		var $more = Bool.True
 		while $more {
-			holding = Term.holds(term, $values) == Ok(Bool.True) and extras.all(|extra| Term.holds(extra, $values) == Ok(Bool.True))
+			values = $values
+			holding = Term.holds(term, values) == Ok(Bool.True) and extras.all(|extra| Term.holds(extra, values) == Ok(Bool.True))
 			if holding {
 				here = distance(decls, proposed, $values)
 				$best = match $best {

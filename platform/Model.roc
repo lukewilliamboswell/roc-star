@@ -2089,6 +2089,7 @@ Model := [].{
 				})
 			}
 		}
+		updates = $updates
 		Ok(
 			|s, e| {
 				s_toks = encode_sym(s)
@@ -2103,7 +2104,7 @@ Model := [].{
 				}
 				leaves = s_leaves.concat(e_leaves)
 				var $patched = s_toks
-				for upd in $updates {
+				for upd in updates {
 					val_term = SolveDsl.eval_with_leaves(upd.expr, leaves)
 					tok = match upd.sort {
 						Word(_) => SymbolicShape.word(val_term)
@@ -2403,11 +2404,12 @@ Model := [].{
 			$events = $events.append(ev)
 			$idx = $idx + 1
 		}
+		events = $events
 		{
 			lift_state,
 			lift_event: |ev| ev,
-			action_index: |ev| position($events, ev) ?? $events.len(),
-			probe_events: |_| $events,
+			action_index: |ev| position(events, ev) ?? events.len(),
+			probe_events: |_| events,
 		}
 	}
 
@@ -4817,7 +4819,8 @@ stranded = |graph, rules| {
 	var $strands = []
 	var $place = 0
 	for rule in rules {
-		var $can = graph.map(|visited| !visited.stepped or (visited.meets.get($place) ?? Bool.True))
+		place = $place
+		var $can = graph.map(|visited| !visited.stepped or (visited.meets.get(place) ?? Bool.True))
 		var $work = []
 		var $at = 0
 		for can in $can {
@@ -7918,7 +7921,8 @@ covers_unit_actions = |ctx, state, enabled| {
 	events = enabled.concat((ctx.bridge.probe_events)(state))
 	var $idx = 0.U64
 	for domain in ctx.lowered.event_domains {
-		if !events.any(|e| (ctx.bridge.action_index)(e) == $idx and (domain.member)((ctx.bridge.lift_event)(e)).eval() == Ok(Bool.True)) {
+		idx = $idx
+		if !events.any(|e| (ctx.bridge.action_index)(e) == idx and (domain.member)((ctx.bridge.lift_event)(e)).eval() == Ok(Bool.True)) {
 			return Bool.False
 		}
 		$idx = $idx + 1

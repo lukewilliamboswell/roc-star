@@ -1,7 +1,8 @@
 name: CI
 
 # The platform, scripts and bundles use the compiler in Blueprint.lock.
-# nightly.yml checks the published release separately.
+# One job also tries the platform on a fixed nightly; nightly.yml checks the
+# published release on the latest one.
 on:
   pull_request:
   push:
@@ -296,6 +297,65 @@ jobs:
           blueprint run test-models
           blueprint run test-leaks
 
+  # An application may use a newer compiler than the release this repository
+  # pins. A nightly can refuse source that Roc 0.1.0 accepts, so the platform
+  # must pass on both. The tag is fixed, so a new nightly cannot fail a pull
+  # request; nightly.yml tries the published release on the latest one.
+  nightly-compiler:
+    name: Platform on a Roc nightly
+    needs: bundle
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout roc-star
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix and the verified blueprint binary
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        with:
+          install-nix: 'true'
+          cache: 'true'
+          cache-workload: dev
+
+      # The scripts keep the pinned compiler, under the name they start with.
+      - name: Put the pinned compiler on PATH as roc-stable
+        run: |
+          compiler=$(blueprint run roc-path)
+          mkdir -p "$RUNNER_TEMP/stable"
+          ln -s "$compiler" "$RUNNER_TEMP/stable/roc-stable"
+          echo "$RUNNER_TEMP/stable" >> "$GITHUB_PATH"
+
+      - name: Install the nightly as roc
+        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        with:
+          nightly-tag: nightly-2026-12-28-23ebd0a
+
+      - name: Check and test the platform
+        run: |
+          roc version
+          roc check platform/main.roc
+          roc check platform/checker.roc
+          roc test platform/main.roc
+          roc test tests/model/main.roc
+          roc test tests/trace/main.roc
+          roc test tests/solve/main.roc
+          roc test tests/solve/LratTests.roc
+          roc test tests/solve/proofs/main.roc
+          roc test tests/solve/validate/main.roc
+
+      - name: Download the platform bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: platform-bundle
+          path: .test-cache/ci-bundle
+
+      - name: Run the documented commands of every example against the bundle
+        run: roc-stable scripts/test_examples.roc --operation commands --bundle .test-cache/ci-bundle/*.tar.zst
+
   # Rebuilding must give the files the host embeds, so a change under report/app
   # cannot merge without them.
   report:
@@ -484,7 +544,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [check, native-sanitizers, host-bindings, recipe, bundle, test, report, dashboard, windows-x64]
+    needs: [check, native-sanitizers, host-bindings, recipe, bundle, test, nightly-compiler, report, dashboard, windows-x64]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
