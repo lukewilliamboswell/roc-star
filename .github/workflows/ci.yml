@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -133,7 +133,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -192,7 +192,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -248,7 +248,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -315,7 +315,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -330,7 +330,7 @@ jobs:
           echo "$RUNNER_TEMP/stable" >> "$GITHUB_PATH"
 
       - name: Install the nightly as roc
-        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           nightly-tag: nightly-2026-12-28-23ebd0a
 
@@ -370,7 +370,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix and the verified blueprint binary
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
@@ -405,7 +405,7 @@ jobs:
 
       - name: Install Nix and the verified blueprint binary
         if: runner.os != 'Windows'
-        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@8dceb5974c9171c2cb4660521ff39a5c084ae73d # tools-0.14.0 + Blueprint 0.16.0
+        uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@5972e4b0211283afbe4dc159477dc81e0975ac76 # tools-0.14.0 + Blueprint 0.16.0
         with:
           install-nix: 'true'
           cache: 'true'
