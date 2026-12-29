@@ -1,6 +1,6 @@
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.0/GYFo1gp8RhQ5ZU8Txu1TPKahaKGhVeDwLcWst7SFHfFc.tar.zst",
+	sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.1/cH836RoEpWZeZHUyckat7GshqU69v9eaPQnR1FCWjnd.tar.zst",
 	solver: "../../../platform/solver.roc",
 }
 

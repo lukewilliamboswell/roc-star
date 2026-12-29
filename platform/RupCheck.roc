@@ -412,12 +412,13 @@ RupCheck := [].{
 									}
 								}
 								if $deleted {
-									kept_bucket = bucket.keep_if(|id| $alive.get(id) ?? Bool.False)
+									alive = $alive
+									kept_bucket = bucket.keep_if(|id| alive.get(id) ?? Bool.False)
 									# Update the pruned bucket in place (`Dict.remove` on refcounted list
 									# values hangs under Roc's LLVM backend).
 									$index = $index.insert(h, kept_bucket)
 									if target.len() == 1 {
-										$units = $units.keep_if(|id| $alive.get(id) ?? Bool.False)
+										$units = $units.keep_if(|id| alive.get(id) ?? Bool.False)
 									}
 								}
 							}

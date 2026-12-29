@@ -599,6 +599,7 @@ SymbolicModel := [].{
 				return Ok({ verdict: GaveUp({ k: $k, phase: Step, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
 			}
 			vars = { start: machine.vars, choices: Solve.several(step_choice_vars(machine.actions), $k) }.Solve
+			depth = $k
 			step_claim = |v| {
 				var $cur = v.start
 				var $visited = [v.start]
@@ -609,7 +610,7 @@ SymbolicModel := [].{
 				for choice in v.choices {
 					$premises = $premises.append(chosen_guard(machine.actions, $cur, choice))
 					next = chosen_step(machine, $cur, choice)
-					if $t + 1 < $k {
+					if $t + 1 < depth {
 						$premises = $premises.append(checked_successor(machine, $cur, choice, next))
 						$premises = $premises.append(all_always(rules.always, next))
 						$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
@@ -680,7 +681,7 @@ SymbolicModel := [].{
 								$premises = $premises.append(checked_successor(machine, $cur, choice, next))
 								$premises = $premises.append(all_always(rules.always, next))
 								$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
-								if $t + 1 < $k {
+								if $t + 1 < depth {
 									for earlier in $visited {
 										$premises = $premises.append((machine.same)(earlier, next).not())
 									}
